@@ -1063,6 +1063,7 @@ natsAuthCalloutService:
 {{- if $llmEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "llm" (dict "request-router" (dict "worker-address" $llmRequestRouterWorkerAddress)) }}
 {{- end }}
+{{- $_ := set $stackNvcfRemoteConfig "worker" (dict "delegated-token-enabled" true) }}
 {{- if $stackNvcfRemoteConfig }}
 {{- $_ := set $stackApiRemoteConfigData "nvcf" $stackNvcfRemoteConfig }}
 {{- end }}
@@ -1412,6 +1413,7 @@ nvctApi:
     {{- /* Keep the legacy worker alias until all NVCT builds consume the base URL directly. */}}
     NVCT_ESS_WORKER_BASE_URL: {{ . | quote }}
     {{- end }}
+    NVCT_WORKER_DELEGATED_TOKEN_ENABLED: "true"
     {{- with dig "nvctApi" "icmsBaseUrl" nil .Values }}
     NVCT_ICMS_BASE_URL: {{ . | quote }}
     {{- end }}
