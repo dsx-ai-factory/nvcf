@@ -1096,6 +1096,14 @@ func (c K8sComputeBackend) CreatePodArtifactInstances(ctx context.Context, pod *
 		// short-circuits to "no stamping" (pod cold-starts as before).
 		// See pkg/nvca/nvsnap_hook.go.
 		c.stampNvSnapAnnotations(ctx, pod, req, plog)
+		if c.bk8s.workerIdentityEnabled {
+			if _, saErr := ensureWorkerServiceAccount(ctx, c.clients, pod.Namespace, pod.Name); saErr != nil {
+				plog.WithError(saErr).Warn("Failed to ensure worker ServiceAccount; skipping worker identity injection")
+			} else {
+				injectWorkerIdentity(pod, c.bk8s.clusterID, pod.Name)
+				plog.Debug("Injected worker identity into pod")
+			}
+		}
 
 		if _, err := c.clients.K8s.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
@@ -1910,6 +1918,11 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 			failureCategory = nvcametrics.ICMSInstanceStateToFailureCategory(tc)
 		}
 
+		var workerAuth *types.WorkerAuth
+		if c.bk8s.workerIdentityEnabled && !needsPurge {
+			workerAuth = buildWorkerAuth(ctx, c.clients, c.bk8s.podInstanceNamespace, p)
+		}
+
 		return types.ICMSRequestUpdateInfo{
 			RequestID:  req.Spec.RequestID,
 			InstanceID: id,
@@ -1926,6 +1939,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 				SystemFailure:   string(tc),
 				InstanceIPs:     instanceIPs,
 				FailureCategory: string(failureCategory),
+				WorkerAuth:      workerAuth,
 			},
 		}, nil
 	}
