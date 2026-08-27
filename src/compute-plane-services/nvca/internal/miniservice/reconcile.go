@@ -197,7 +197,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		// Inject span data from the request.
 		ctx = nvcaotel.ContextWithParentSpanFromICMS(ctx, icmsReq.Spec.GetTraceContext())
 		// TODO: trace for reconciles like in storage request controller
-		// https://github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
+		// https://github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
 	} else {
 		log.Info("ICMSRequest for MiniService was deleted, cleaning up",
 			"icmsRequest", ms.Spec.ICMSRequestName)
@@ -849,6 +849,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if err := k8sutil.ValidateAllContainerResourcesSet(utilsPod); err != nil {
 		log.Error(err, "Helm utils pod resources are invalid")
 		return reconcile.Result{}, reconcile.TerminalError(err)
+	}
+
+	if r.WorkerIdentityEnabled {
+		if err := ensureWorkerIdentity(ctx, r.Client, ms.Spec.Namespace); err != nil {
+			return reconcile.Result{}, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
+		}
+		injectWorkerTokenVolume(utilsPod, r.ClusterID)
 	}
 
 	infraObjs = append(infraObjs, utilsPod)
