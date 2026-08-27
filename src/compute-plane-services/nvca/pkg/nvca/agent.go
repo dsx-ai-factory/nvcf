@@ -1236,11 +1236,6 @@ func (a *Agent) Start(ctx context.Context) error {
 		WithNotFoundInstanceStatusReporter(func(ctx context.Context, reqID, instanceID string) error {
 			return a.handleNotFoundInstanceStatusSyncAction(ctx, reqID, instanceID, ICMSInstanceReconcileTerminateAndUpdate)
 		}).
-		WithWorkerIdentity(
-			a.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.SelfHosted) &&
-				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT,
-			a.ClusterID,
-		).
 		Start(ctx)
 	if err != nil {
 		log.WithError(err).Error("Failed to configure the Backend K8s Cache")
