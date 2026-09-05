@@ -326,7 +326,8 @@ nvcf:
   event-ledger:
     enabled: true
   worker:
-    delegated-token-enabled: false
+    delegated-token:
+      enabled: false
   notary:
     jwt:
       issuer-uri: ${nvcf.notary.base-url}
