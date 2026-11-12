@@ -1610,11 +1610,18 @@ func TestModelVolumeController_CacheSetNotPublishedWhileCollectorVolumeHeld(t *t
 	waitUntil(t, "collection attempt recorded as failed", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return c.attempts["set:cache://abc123"] == 1
+		return c.attempts["set:"+testCacheURI] == 1
 	})
-	if st, _ := cache.Lookup(ctx, "cache://abc123"); st.Complete {
+	if st, _ := cache.Lookup(ctx, testCacheURI); st.Complete {
 		t.Fatal("the set was published while its volume was still attached read-write; its read-only views are what NVMesh refuses")
 	}
+	// The refused publication releases the set claim, so a later attempt
+	// (once the driver has let go of the volume) collects afresh instead of
+	// inheriting a half-published one.
+	waitUntil(t, "set claim released after the refused publication", func() bool {
+		_, cerr := kc.CoreV1().PersistentVolumeClaims("nvsnap-system").Get(ctx, cache.Cfg.ClaimName(testCacheURI), metav1.GetOptions{})
+		return cerr != nil
+	})
 	pv, err := kc.CoreV1().PersistentVolumes().Get(ctx, pvName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("get the set volume: %v", err)
