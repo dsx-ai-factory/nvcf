@@ -256,13 +256,41 @@ func (a *Agent) noteCaptureShortfall(findings []PreflightFinding, now time.Time)
 // noteDiskWanted keeps the free space want for the next sweeps
 // (retireForDisk), unless a larger want is still noted.
 func (a *Agent) noteDiskWanted(want int64, now time.Time) {
-	if want <= 0 || a.config.CheckpointDir == "" || a.diskWanted(now) >= want {
+	if want <= 0 || a.config.CheckpointDir == "" {
 		return
 	}
+	a.diskNoteMu.Lock()
+	defer a.diskNoteMu.Unlock()
+	if a.diskWanted(now) >= want {
+		return
+	}
+	diskNoteBetween()
+	// Written whole, then renamed: a sweep never reads a partial note.
 	p := filepath.Join(a.config.CheckpointDir, diskWantedFile)
-	if err := os.WriteFile(p, []byte(fmt.Sprintf("%d %d\n", want, now.Unix())), 0o644); err != nil { //nolint:gosec // node-local note, no secret
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %d\n", want, now.Unix())), 0o644); err != nil { //nolint:gosec // node-local note, no secret
+		a.log.WithError(err).Warn("record retirement: cannot note the free space a capture needs")
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
 		a.log.WithError(err).Warn("record retirement: cannot note the free space a capture needs")
 	}
+}
+
+// diskNoteBetween runs between a note's read and its write; a hook for
+// tests.
+var diskNoteBetween = func() {}
+
+// clearDiskWanted removes the note once the space it asked for is free.
+func (a *Agent) clearDiskWanted(want int64) {
+	a.diskNoteMu.Lock()
+	defer a.diskNoteMu.Unlock()
+	// A larger need noted since this sweep read the note stays.
+	if a.diskWanted(time.Now()) > want {
+		return
+	}
+	_ = os.Remove(filepath.Join(a.config.CheckpointDir, diskWantedFile))
 }
 
 // diskWanted returns the free space noted within diskWantedTTL; 0 when none.
@@ -328,7 +356,7 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 	need := want - int64(avail) - pending //nolint:gosec // bounded by the filesystem size
 	if need <= 0 {
 		if int64(avail) >= want { //nolint:gosec // bounded by the filesystem size
-			_ = os.Remove(filepath.Join(a.config.CheckpointDir, diskWantedFile))
+			a.clearDiskWanted(want)
 		}
 		return pending > 0
 	}
@@ -342,6 +370,8 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 		u     recordUnit
 		last  time.Time
 		bytes int64
+		// each is what u's records, in retirement order, hold here.
+		each []int64
 	}
 	var cands []candidate
 	for _, u := range recordUnits(records) {
@@ -350,8 +380,9 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 			continue
 		}
 		var bytes int64
+		each := make([]int64, len(u))
 		eligible := true
-		for _, r := range u {
+		for i, r := range u {
 			if !recordFinal(r.Data) {
 				eligible = false // a capture or a verification of it is under way
 				break
@@ -369,15 +400,16 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 				}
 				dir := filepath.Join(a.config.CheckpointDir, id)
 				if _, err := os.Stat(dir); err == nil {
-					bytes += dirBytes(dir)
+					each[i] += dirBytes(dir)
 				}
 			}
 			if !eligible {
 				break
 			}
+			bytes += each[i]
 		}
 		if eligible && bytes > 0 {
-			cands = append(cands, candidate{u, last, bytes})
+			cands = append(cands, candidate{u, last, bytes, each})
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].last.Before(cands[j].last) })
@@ -388,12 +420,12 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 			break
 		}
 		fields := map[string]any{"node": a.config.NodeName, "bytes": c.bytes, "needed": need}
-		if n := a.retireUnit(ctx, c.u, retireDisk, fields); n == len(c.u) {
-			freed += c.bytes
-			retired = true
-		} else if n > 0 {
-			retired = true // part of a pool: its checkpoints here are partly freed
+		// A pool retired only in part frees what its retired slots held.
+		n := a.retireUnit(ctx, c.u, retireDisk, fields)
+		for _, b := range c.each[:n] {
+			freed += b
 		}
+		retired = retired || n > 0
 	}
 	if freed < need {
 		a.log.WithField("needed", need).WithField("freed", freed).WithField("node", a.config.NodeName).

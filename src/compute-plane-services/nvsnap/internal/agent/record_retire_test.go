@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -471,5 +472,68 @@ func TestReapCheckpointsRetiresIdleRecords(t *testing.T) {
 	}
 	if exists(dir, "ck-idle") || !exists(dir, "ck-live") {
 		t.Fatalf("checkpoints: idle kept=%v live kept=%v, want idle removed and live kept", exists(dir, "ck-idle"), exists(dir, "ck-live"))
+	}
+}
+
+// Two member preflights of one node note at once: the larger need is kept,
+// even when the smaller one read the note first and writes last.
+func TestNoteDiskWantedKeepsTheLargerUnderConcurrency(t *testing.T) {
+	a := &Agent{log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: t.TempDir()}}
+	now := time.Now()
+	orig := diskNoteBetween
+	t.Cleanup(func() { diskNoteBetween = orig })
+	read := make(chan struct{})
+	var first atomic.Bool
+	diskNoteBetween = func() {
+		// Only the first writer pauses (sync.Once would make the second
+		// wait for it, serializing them without the lock).
+		if first.CompareAndSwap(false, true) {
+			close(read)
+			// Give the larger note every chance to land between this
+			// read and this write.
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	done := make(chan struct{})
+	go func() { a.noteDiskWanted(100, now); close(done) }()
+	<-read
+	a.noteDiskWanted(200, now)
+	<-done
+	if got := a.diskWanted(now); got != 200 {
+		t.Fatalf("noted %d, want the larger 200", got)
+	}
+}
+
+// A pool retired only in part (a later slot's delete failed) frees what
+// its retired slots held, and no other capture is taken for that.
+func TestRetireForDiskCountsAPartlyRetiredPool(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	ago := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339) }
+	for _, id := range []string{"ck-p0", "ck-p1", "ck-other"} {
+		fillCheckpoint(t, dir, id, now.Add(-48*time.Hour), 1<<20)
+	}
+	complete := func(ck string, last time.Duration) map[string]string {
+		return map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": ck, "startedAt": ago(last)}
+	}
+	kc := fake.NewSimpleClientset(
+		diskTestRecord("p", complete("ck-p0", 50*time.Hour)),
+		diskTestRecord("p-s1", complete("ck-p1", 50*time.Hour)),
+		diskTestRecord("other", complete("ck-other", 10*time.Hour)),
+	)
+	kc.PrependReactor("delete", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.DeleteActionImpl).Name == criuGroupConfigMapName("p") {
+			return true, nil, apierrors.NewInternalError(os.ErrDeadlineExceeded)
+		}
+		return false, nil, nil
+	})
+	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
+	h.install(t)
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+dirBytes(filepath.Join(dir, "ck-p1"))/2, now)
+	a.retireForDisk(context.Background(), listRecords(t, a), nil, now)
+	if got := recordKeys(t, a); len(got) != 2 || got[0] != "other" || got[1] != "p" {
+		t.Fatalf("kept %v, want [other p]: the retired slot covers the need", got)
 	}
 }
