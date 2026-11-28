@@ -353,6 +353,7 @@ func (a *Agent) diskFindings(procBase string, initPID int, pids []int, pod, cont
 	}
 	f.DiskBytes, f.DiskRoom = size, room
 	if size > room {
+		a.noteDiskWanted(size-room, time.Now())
 		f.Severity = preflightBlock
 		f.Detail = fmt.Sprintf("the capture writes about %d GiB but the checkpoint filesystem has %d GiB above its %d%% kept free; the kubelet evicts every pod on a node whose disk runs this low",
 			size>>30, room>>30, a.config.CaptureDiskKeepPercent)
