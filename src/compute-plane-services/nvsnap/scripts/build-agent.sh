@@ -212,7 +212,9 @@ build_base() {
             "${PROJECT_ROOT}"
         docker pull --platform linux/amd64 "${BASE_IMAGE}"
     else
-        docker buildx build \
+        # The Engine's own builder: the app build reads the base from the
+        # Engine image store, which a docker-container builder cannot.
+        docker buildx build --builder default \
             $cache_flag \
             --platform "${PLATFORMS:-linux/amd64}" \
             --load \
@@ -332,7 +334,7 @@ build_app() {
             "${PROJECT_ROOT}"
         docker pull --platform linux/amd64 "${APP_IMAGE}"
     else
-        docker buildx build \
+        docker buildx build --builder default \
             $cache_flag \
             --platform "${PLATFORMS:-linux/amd64}" \
             --load \
