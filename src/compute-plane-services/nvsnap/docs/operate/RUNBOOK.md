@@ -233,7 +233,8 @@ until the driver recovers them (minutes).
 A capture `failed`, its pods never started under the GPU library
 (`gpushare-failed`), or it restored but its pods never served
 (`unverified`). The configuration's next deployment captures again, up to
-three times.
+three times; past them it starts cold until its record is retired, 7 days
+after its last use ([Record retirement](#record-retirement)).
 
 - The capture: `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`,
   then [follow it](#following-one-capture-or-restore). The record's
