@@ -282,33 +282,51 @@ func (a *Agent) noteDiskWanted(want int64, now time.Time) {
 // tests.
 var diskNoteBetween = func() {}
 
-// clearDiskWanted removes the note once the space it asked for is free.
-func (a *Agent) clearDiskWanted(want int64) {
+// clearDiskWanted removes note, the one a sweep read and found met, unless
+// another has replaced it since: a later capture's need stays.
+func (a *Agent) clearDiskWanted(note diskNote) {
 	a.diskNoteMu.Lock()
 	defer a.diskNoteMu.Unlock()
-	// A larger need noted since this sweep read the note stays.
-	if a.diskWanted(time.Now()) > want {
+	if cur, ok := a.readDiskNote(); !ok || cur != note {
 		return
 	}
 	_ = os.Remove(filepath.Join(a.config.CheckpointDir, diskWantedFile))
 }
 
-// diskWanted returns the free space noted within diskWantedTTL; 0 when none.
-func (a *Agent) diskWanted(now time.Time) int64 {
+// diskNote is a noted need: the free space wanted and when (unix seconds).
+type diskNote struct{ want, at int64 }
+
+// readDiskNote returns the note as written, however old.
+func (a *Agent) readDiskNote() (diskNote, bool) {
 	b, err := os.ReadFile(filepath.Join(a.config.CheckpointDir, diskWantedFile))
 	if err != nil {
-		return 0
+		return diskNote{}, false
 	}
 	f := strings.Fields(string(b))
 	if len(f) != 2 {
-		return 0
+		return diskNote{}, false
 	}
 	n, err1 := strconv.ParseInt(f[0], 10, 64)
 	at, err2 := strconv.ParseInt(f[1], 10, 64)
-	if err1 != nil || err2 != nil || now.Sub(time.Unix(at, 0)) > diskWantedTTL {
-		return 0
+	if err1 != nil || err2 != nil {
+		return diskNote{}, false
 	}
-	return n
+	return diskNote{n, at}, true
+}
+
+// currentDiskNote returns the note noted within diskWantedTTL.
+func (a *Agent) currentDiskNote(now time.Time) (diskNote, bool) {
+	n, ok := a.readDiskNote()
+	if !ok || now.Sub(time.Unix(n.at, 0)) > diskWantedTTL {
+		return diskNote{}, false
+	}
+	return n, true
+}
+
+// diskWanted returns the free space noted within diskWantedTTL; 0 when none.
+func (a *Agent) diskWanted(now time.Time) int64 {
+	n, _ := a.currentDiskNote(now)
+	return n.want
 }
 
 // dirBytes is the space the files under dir take on disk.
@@ -336,8 +354,9 @@ func dirBytes(dir string) int64 {
 // remove, and what their checkpoints hold here. It reports whether
 // anything is to be freed, so the reaper reclaims at once.
 func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, pods []corev1.Pod, now time.Time) bool {
-	want := a.diskWanted(now)
-	if want <= 0 {
+	note, ok := a.currentDiskNote(now)
+	want := note.want
+	if !ok || want <= 0 {
 		return false
 	}
 	avail, _, err := diskSpace(a.config.CheckpointDir)
@@ -356,7 +375,7 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 	need := want - int64(avail) - pending //nolint:gosec // bounded by the filesystem size
 	if need <= 0 {
 		if int64(avail) >= want { //nolint:gosec // bounded by the filesystem size
-			a.clearDiskWanted(want)
+			a.clearDiskWanted(note)
 		}
 		return pending > 0
 	}

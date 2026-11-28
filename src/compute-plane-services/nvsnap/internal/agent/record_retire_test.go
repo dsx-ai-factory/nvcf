@@ -537,3 +537,26 @@ func TestRetireForDiskCountsAPartlyRetiredPool(t *testing.T) {
 		t.Fatalf("kept %v, want [other p]: the retired slot covers the need", got)
 	}
 }
+
+// A met note is removed; one that replaced it since the sweep read it (a
+// later capture's need) stays.
+func TestClearDiskWantedRemovesOnlyTheNoteItRead(t *testing.T) {
+	a := &Agent{log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: t.TempDir()}}
+	now := time.Now()
+	a.noteDiskWanted(100, now)
+	read, ok := a.currentDiskNote(now)
+	if !ok {
+		t.Fatal("no note")
+	}
+	a.clearDiskWanted(read)
+	if _, ok := a.readDiskNote(); ok {
+		t.Fatal("the met note it read was not removed")
+	}
+	a.noteDiskWanted(100, now.Add(-2*diskWantedTTL)) // read, then expired
+	read, _ = a.readDiskNote()
+	a.noteDiskWanted(80, now) // a later capture's need replaces it
+	a.clearDiskWanted(read)
+	if got := a.diskWanted(now); got != 80 {
+		t.Fatalf("noted %d after clearing a replaced note, want the later 80 kept", got)
+	}
+}
