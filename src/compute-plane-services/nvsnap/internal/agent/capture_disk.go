@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -351,9 +352,15 @@ func (a *Agent) diskFindings(procBase string, initPID int, pids []int, pod, cont
 		f.Severity, f.Detail = preflightBlock, err.Error()+"; the capture is skipped rather than risk filling the checkpoint disk"
 		return []PreflightFinding{f}
 	}
+	if size > room {
+		// dumpBytes stops counting past room; the whole estimate tells how
+		// much a node must free for the capture (noteCaptureShortfall).
+		if full, err := a.dumpBytes(procBase, initPID, pids, math.MaxInt64); err == nil {
+			size = full
+		}
+	}
 	f.DiskBytes, f.DiskRoom = size, room
 	if size > room {
-		a.noteDiskWanted(size-room, time.Now())
 		f.Severity = preflightBlock
 		f.Detail = fmt.Sprintf("the capture writes about %d GiB but the checkpoint filesystem has %d GiB above its %d%% kept free; the kubelet evicts every pod on a node whose disk runs this low",
 			size>>30, room>>30, a.config.CaptureDiskKeepPercent)

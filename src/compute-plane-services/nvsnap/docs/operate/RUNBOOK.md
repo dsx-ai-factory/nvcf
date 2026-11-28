@@ -419,7 +419,10 @@ What the agent does:
   - any part can't be measured (GPU memory unreadable, for example);
   - a member's host checks did not run, or its node sent no disk check (its agent has the check off or predates it).
 
-  The check keeps no state, and the on-demand preflight report changes nothing.
+  The check itself keeps no state, and the on-demand preflight report (`GET /v1/capture-preflight/<namespace>/<pod>`,
+  or the per-member `GET /v1/capture-preflight/pod/<namespace>/<pod>`) changes nothing. Only a capture's own
+  preflight, which asks each member's node with `capture=1`, makes a refused member's node note the free space the
+  capture needed; a later sweep may retire records for it ([Record retirement](#record-retirement)).
 - **While the filesystem has less than the setting plus 10 points free:** the reaper retires checkpoints no record names after 15 minutes instead of 3 hours. Checkpoints of a capture still running are kept.
 - **Records abandoned during verification** (their namespace is gone) no longer keep their checkpoints.
 - **Records unused for a week, and least recently used ones on a node a capture found short,** are retired (see
@@ -446,10 +449,12 @@ named. Each retirement logs `record retirement: retired the record` with `record
 - **`idle`:** a configuration whose records are all in a final state (`complete`, `failed`, `restore-failed`,
   `gpushare-failed`, or `verifying` with `abandonedAt`) and that has had no capture, verification or restore for 7
   days. It starts cold once if it comes back, and is captured again with its attempts counted afresh.
-- **`disk`:** when a capture's preflight finds a node's checkpoint disk too small for it, the node notes the shortfall
-  (`<checkpoint dir>/.disk-wanted`, acted on for an hour). Its next sweep retires the configurations with complete
-  captures on that node, least recently used first, until their checkpoints there cover the shortfall; the reaper
-  removes them in the same sweep. The refused capture is not retried: its instance serves cold, and the next
+- **`disk`:** when a capture's own preflight finds a node's checkpoint disk too small for a member, that node notes
+  the free space the capture needed: the kept-free reserve plus the member's whole estimate
+  (`<checkpoint dir>/.disk-wanted`, acted on for an hour, until that much is free). Each sweep counts what is free and
+  what the reaper is about to remove (records the idle pass or an earlier sweep retired), then retires the
+  configurations with complete captures on that node, least recently used first, until their checkpoints there cover
+  the rest; the reaper removes them in the same sweep. The refused capture is not retried: its instance serves cold, and the next
   capture of a configuration on that node has the room. A low filesystem alone retires nothing.
 - **Never retired:** a record being captured or verified; one whose age nothing tells; for `disk`, one used within
   the last hour or one a pod on the node restores from. A configuration's identity pool is retired whole, highest

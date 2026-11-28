@@ -204,6 +204,8 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
 	} else {
 		a.retireIdleRecords(ctx, records.Items, now)
+		// What the idle pass retired is no longer named, and retireForDisk
+		// counts it among what the reaper is about to free.
 		freeing = a.retireForDisk(ctx, records.Items, pods, now)
 	}
 	age := checkpointRetireAge

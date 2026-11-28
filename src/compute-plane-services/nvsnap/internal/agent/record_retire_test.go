@@ -5,12 +5,18 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -152,8 +159,11 @@ func TestRetireForDiskLeastRecentlyUsedFirst(t *testing.T) {
 	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)} // not low: only the noted shortfall counts
 	h.install(t)
 	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
-	// Short by a little more than one checkpoint: two are retired.
-	a.noteDiskWanted(dirBytes(filepath.Join(dir, "ck-oldest"))+1, now)
+	// Short by a little more than one checkpoint beyond what the reaper
+	// removes anyway (the failed record's, which no usable record names):
+	// two are retired.
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+dirBytes(filepath.Join(dir, "ck-failed"))+dirBytes(filepath.Join(dir, "ck-oldest"))+1, now)
 	pods := []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "restoring", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck-held"}}}}
 	a.reapCheckpoints(context.Background(), pods, now)
 
@@ -171,9 +181,6 @@ func TestRetireForDiskLeastRecentlyUsedFirst(t *testing.T) {
 		if exists(dir, id) != kept {
 			t.Errorf("checkpoint %s kept=%v, want %v", id, exists(dir, id), kept)
 		}
-	}
-	if a.diskWanted(now) != 0 {
-		t.Error("the shortfall is covered but still noted")
 	}
 }
 
@@ -203,7 +210,8 @@ func TestRetireForDiskOnlyWhenShort(t *testing.T) {
 		t.Fatal("retired a record with no shortfall")
 	}
 	// A shortfall noted over an hour ago is stale.
-	a.noteDiskWanted(1<<30, now.Add(-2*time.Hour))
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+1<<30, now.Add(-2*time.Hour))
 	if a.retireForDisk(context.Background(), listRecords(t, a), nil, now) {
 		t.Fatal("retired a record for a stale shortfall")
 	}
@@ -215,17 +223,109 @@ func TestRetireForDiskOnlyWhenShort(t *testing.T) {
 	}
 }
 
-// A capture the disk check refuses notes this node's shortfall.
-func TestDiskFindingsNoteTheShortfall(t *testing.T) {
-	h := &diskHost{avail: 584 << 30, total: uint64(4 * tib), gpu: 560 << 30}
+// The disk check itself changes nothing (an on-demand report runs it
+// too), and a refused member's finding carries its whole estimate, not
+// the count dumpBytes stopped at.
+func TestDiskFindingsArePureAndCarryTheWholeEstimate(t *testing.T) {
+	h := &diskHost{avail: 584 << 30, total: uint64(4 * tib), gpu: 560 << 30, mounts: []mountinfo.MountInfo{{MountPoint: "/", FsType: "overlay"}},
+		upperdir: "/upper", upperdirBytes: 300 << 30}
 	h.install(t)
 	a := diskAgent(t, 20)
 	fs := a.diskFindings(diskProc(t, 7, 10<<30, true), 7, []int{7}, "rank-0", "main")
 	if len(fs) != 1 || fs[0].Severity != preflightBlock {
 		t.Fatalf("findings = %+v, want one disk block", fs)
 	}
-	if got, want := a.diskWanted(time.Now()), fs[0].DiskBytes-fs[0].DiskRoom; got != want || got <= 0 {
-		t.Fatalf("noted shortfall %d, want %d", got, want)
+	if want := int64(10<<30 + 560<<30 + 300<<30); fs[0].DiskBytes != want {
+		t.Errorf("estimate %d GiB, want the whole %d GiB (memory, GPU and rootfs diff)", fs[0].DiskBytes>>30, want>>30)
+	}
+	if a.diskWanted(time.Now()) != 0 {
+		t.Error("the disk check noted a need: an on-demand report would make the node retire captures")
+	}
+}
+
+// Through the member's handler: only a capture's own preflight
+// (capture=1) notes the free space it needs, the reserve plus its whole
+// estimate; an on-demand report notes nothing.
+func TestPodPreflightHandlerNotesOnlyForACapture(t *testing.T) {
+	h := &diskHost{avail: 584 << 30, total: uint64(4 * tib)}
+	h.install(t)
+	orig := hostPreflightOf
+	t.Cleanup(func() { hostPreflightOf = orig })
+	hostPreflightOf = func(a *Agent, _ context.Context, _, pod, container string) ([]PreflightFinding, error) {
+		return []PreflightFinding{{Pod: pod, Container: container, Check: diskCheck, Severity: preflightBlock, Node: a.config.NodeName,
+			DiskBytes: 900 << 30, DiskRoom: 584<<30 - 4*tib/5}}, nil
+	}
+	for _, capture := range []bool{false, true} {
+		a := diskAgent(t, 20)
+		u := "/v1/capture-preflight/pod/ns/w0?container=main"
+		if capture {
+			u += "&capture=1"
+		}
+		req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, u, http.NoBody), map[string]string{"namespace": "ns", "pod": "w0"})
+		rec := httptest.NewRecorder()
+		a.podPreflightHandler(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("capture=%v: status %d", capture, rec.Code)
+		}
+		got, want := a.diskWanted(time.Now()), int64(0)
+		if capture {
+			want = 4*tib/100*20 + 900<<30
+		}
+		if got != want {
+			t.Errorf("capture=%v: noted %d, want %d", capture, got, want)
+		}
+	}
+}
+
+// A capture's preflight asks each member's node with capture=1; an
+// on-demand report does not.
+func TestCapturePreflightMarksItsOwnRequests(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		queries = append(queries, r.URL.Query().Get("capture"))
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode([]PreflightFinding{})
+	}))
+	defer srv.Close()
+	port := srv.URL[strings.LastIndexByte(srv.URL, ':'):]
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "127.0.0.1"}}}}
+	rank := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w0", Namespace: "ns"}, Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "main"}}}}
+	a := &Agent{kubeClient: fake.NewSimpleClientset(node), log: logrus.New(), config: Config{ListenAddr: port}}
+	a.capturePreflight(context.Background(), []*corev1.Pod{rank}, nil, nil, logrus.NewEntry(logrus.New()))
+	a.capturePreflight(withCaptureIntent(context.Background()), []*corev1.Pod{rank}, nil, nil, logrus.NewEntry(logrus.New()))
+	if len(queries) != 2 || queries[0] != "" || queries[1] != "1" {
+		t.Fatalf("capture= on the two requests: %q, want [\"\" \"1\"]", queries)
+	}
+}
+
+// What the idle pass retired in the same sweep, and what an earlier sweep
+// retired and the reaper has not removed yet, count before more is taken.
+func TestRetireForDiskCountsWhatIsAlreadyBeingFreed(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	ago := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339) }
+	created := now.Add(-10 * 24 * time.Hour)
+	for _, id := range []string{"ck-idle", "ck-lru"} {
+		fillCheckpoint(t, dir, id, created, 1<<20)
+	}
+	kc := fake.NewSimpleClientset(
+		diskTestRecord("idle", map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck-idle", "startedAt": ago(10 * 24 * time.Hour)}),
+		diskTestRecord("lru", map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck-lru", "startedAt": ago(5 * time.Hour)}),
+	)
+	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
+	h.install(t)
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
+	// Short by about one checkpoint, which the idle record's covers.
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+dirBytes(filepath.Join(dir, "ck-idle"))-1, now)
+	a.reapCheckpoints(context.Background(), nil, now)
+	if got := recordKeys(t, a); len(got) != 1 || got[0] != "lru" {
+		t.Fatalf("kept %v, want [lru]: the idle record's space covers the need", got)
+	}
+	if !exists(dir, "ck-lru") || exists(dir, "ck-idle") {
+		t.Fatalf("ck-lru kept=%v ck-idle kept=%v, want only ck-lru", exists(dir, "ck-lru"), exists(dir, "ck-idle"))
 	}
 }
 
@@ -262,14 +362,15 @@ func TestRetireForDiskNeverTakesARecentOrHeldCapture(t *testing.T) {
 	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
 	h.install(t)
 	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
-	a.noteDiskWanted(1<<40, now)
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+1<<40, now)
 	pods := []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "restoring", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck-held"}}}}
 	a.retireForDisk(context.Background(), listRecords(t, a), pods, now)
 	if got := recordKeys(t, a); len(got) != 2 || got[0] != "held" || got[1] != "recent" {
 		t.Fatalf("kept %v, want [held recent]", got)
 	}
 	if a.diskWanted(now) == 0 {
-		t.Error("the shortfall is not covered but its note was cleared")
+		t.Error("the need is not met but its note was cleared")
 	}
 }
 
@@ -337,7 +438,8 @@ func TestRetireForDiskKeepsAPoolInUse(t *testing.T) {
 	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
 	h.install(t)
 	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
-	a.noteDiskWanted(1<<40, now)
+	//nolint:gosec // test filesystem sizes fit int64
+	a.noteDiskWanted(int64(h.avail)+1<<40, now)
 	pods := []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "r", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck-1"}}}}
 	if a.retireForDisk(context.Background(), listRecords(t, a), pods, now) {
 		t.Fatal("retired a pool a pod here restores from")

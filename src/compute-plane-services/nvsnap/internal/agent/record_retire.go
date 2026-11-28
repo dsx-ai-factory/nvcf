@@ -18,12 +18,15 @@ package agent
 //     deleted. A configuration that comes back starts cold once and is
 //     captured again, with its attempts counted afresh.
 //   - Disk: when a capture's preflight finds this node's checkpoint
-//     filesystem too small for it (diskFindings notes the shortfall), the
-//     complete records with checkpoints on this node are retired least
-//     recently used first,
-//     until what their checkpoints hold here covers the shortfall. A
-//     record used within pressureRecordMinIdle, or one a pod on this node
-//     restores from, is kept. The capture the preflight refused is not
+//     filesystem too small for it, the node notes the free space the
+//     capture needs (noteCaptureShortfall: the kept-free reserve plus the
+//     capture's whole estimate). Each sweep wants that much free, less
+//     what is free now and what the reaper is about to remove (so records
+//     the idle pass or an earlier sweep retired count), and retires the
+//     complete records with checkpoints on this node least recently used
+//     first until their checkpoints here cover the rest. A record used
+//     within pressureRecordMinIdle, or one a pod on this node restores
+//     from, is kept. The capture the preflight refused is not
 //     tried again (its instance serves cold); the next one has the room.
 //     A low filesystem alone retires nothing: what fills it may not be
 //     checkpoints (images, say), and retiring captures for it would free
@@ -65,11 +68,11 @@ const (
 	// pressureRecordMinIdle is how recently used a record must not be to
 	// be retired for disk: a configuration scaling now keeps its capture.
 	pressureRecordMinIdle = time.Hour
-	// diskWantedFile, in the checkpoint directory, holds the shortfall the
-	// last capture preflight found on this node ("<bytes> <unix seconds>").
-	// A dot file, which the reaper's scan skips.
+	// diskWantedFile, in the checkpoint directory, holds the free space a
+	// capture refused on this node needed ("<bytes> <unix seconds>"). A dot
+	// file, which the reaper's scan skips.
 	diskWantedFile = ".disk-wanted"
-	// diskWantedTTL is how long a noted shortfall is acted on.
+	// diskWantedTTL is how long a noted need is acted on.
 	diskWantedTTL = time.Hour
 )
 
@@ -224,19 +227,45 @@ func (a *Agent) retireIdleRecords(ctx context.Context, records []corev1.ConfigMa
 	}
 }
 
-// noteDiskWanted keeps the shortfall a capture preflight found on this
-// node for the next sweep (retireForDisk).
-func (a *Agent) noteDiskWanted(bytes int64, now time.Time) {
-	if bytes <= 0 || a.config.CheckpointDir == "" {
+// noteCaptureShortfall notes, from a capture's own preflight findings on
+// this node, the free space its refused member needed: the kept-free
+// reserve plus the member's whole estimate. A larger need noted within
+// diskWantedTTL is kept.
+func (a *Agent) noteCaptureShortfall(findings []PreflightFinding, now time.Time) {
+	keep := a.config.CaptureDiskKeepPercent
+	if keep <= 0 || keep >= 100 {
+		return
+	}
+	var need int64
+	for _, f := range findings {
+		if f.Check == diskCheck && f.Severity == preflightBlock && f.Node == a.config.NodeName && f.DiskBytes > f.DiskRoom {
+			need = max(need, f.DiskBytes)
+		}
+	}
+	if need == 0 {
+		return
+	}
+	_, total, err := diskSpace(a.config.CheckpointDir)
+	if err != nil {
+		a.log.WithError(err).Warn("record retirement: cannot read the checkpoint filesystem; the capture's shortfall is not noted")
+		return
+	}
+	a.noteDiskWanted(int64(total/100*uint64(keep))+need, now) //nolint:gosec // keep checked to be 1..99
+}
+
+// noteDiskWanted keeps the free space want for the next sweeps
+// (retireForDisk), unless a larger want is still noted.
+func (a *Agent) noteDiskWanted(want int64, now time.Time) {
+	if want <= 0 || a.config.CheckpointDir == "" || a.diskWanted(now) >= want {
 		return
 	}
 	p := filepath.Join(a.config.CheckpointDir, diskWantedFile)
-	if err := os.WriteFile(p, []byte(fmt.Sprintf("%d %d\n", bytes, now.Unix())), 0o644); err != nil { //nolint:gosec // node-local note, no secret
-		a.log.WithError(err).Warn("record retirement: cannot note the checkpoint disk shortfall")
+	if err := os.WriteFile(p, []byte(fmt.Sprintf("%d %d\n", want, now.Unix())), 0o644); err != nil { //nolint:gosec // node-local note, no secret
+		a.log.WithError(err).Warn("record retirement: cannot note the free space a capture needs")
 	}
 }
 
-// diskWanted returns the shortfall noted within diskWantedTTL; 0 when none.
+// diskWanted returns the free space noted within diskWantedTTL; 0 when none.
 func (a *Agent) diskWanted(now time.Time) int64 {
 	b, err := os.ReadFile(filepath.Join(a.config.CheckpointDir, diskWantedFile))
 	if err != nil {
@@ -274,13 +303,34 @@ func dirBytes(dir string) int64 {
 }
 
 // retireForDisk retires the configurations with complete captures on this
-// node, least recently used first, until what their checkpoints hold here
-// covers the shortfall a capture preflight noted. It reports whether it
-// retired any, so the reaper reclaims at once.
+// node, least recently used first, until the free space a capture noted
+// (diskWanted) is covered by what is free, what the reaper is about to
+// remove, and what their checkpoints hold here. It reports whether
+// anything is to be freed, so the reaper reclaims at once.
 func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, pods []corev1.Pod, now time.Time) bool {
-	need := a.diskWanted(now)
-	if need <= 0 {
+	want := a.diskWanted(now)
+	if want <= 0 {
 		return false
+	}
+	avail, _, err := diskSpace(a.config.CheckpointDir)
+	if err != nil {
+		a.log.WithError(err).Warn("record retirement: cannot read the checkpoint filesystem; retiring nothing for disk")
+		return false
+	}
+	// What the reaper removes this sweep at the pressure age: records
+	// retired by the idle pass or an earlier sweep, not yet reclaimed.
+	var pending int64
+	if dead, err := a.retirableCheckpoints(ctx, pods, now, pressureRetireAge); err == nil {
+		for id := range dead {
+			pending += dirBytes(filepath.Join(a.config.CheckpointDir, id))
+		}
+	}
+	need := want - int64(avail) - pending //nolint:gosec // bounded by the filesystem size
+	if need <= 0 {
+		if int64(avail) >= want { //nolint:gosec // bounded by the filesystem size
+			_ = os.Remove(filepath.Join(a.config.CheckpointDir, diskWantedFile))
+		}
+		return pending > 0
 	}
 	inUse := map[string]bool{}
 	for i := range pods {
@@ -348,8 +398,8 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 	if freed < need {
 		a.log.WithField("needed", need).WithField("freed", freed).WithField("node", a.config.NodeName).
 			Warn("record retirement: the checkpoint disk is still short; no other capture on this node may be retired (in use, or used within the last hour)")
-		return retired
 	}
-	_ = os.Remove(filepath.Join(a.config.CheckpointDir, diskWantedFile))
-	return retired
+	// The note stays until the space is free: the next sweep counts what
+	// this one retired (pending) before it takes more.
+	return retired || pending > 0
 }
