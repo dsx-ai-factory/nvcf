@@ -27,7 +27,8 @@ func withNoProgress(t *testing.T, d time.Duration) {
 func TestRunToolStopsASilentRun(t *testing.T) {
 	withNoProgress(t, 400*time.Millisecond)
 	pidFile := filepath.Join(t.TempDir(), "child")
-	cmd := exec.CommandContext(context.Background(), "sh", "-c", "echo started; sleep 60 & echo $! > "+pidFile+"; wait") //nolint:gosec // test command, path from t.TempDir
+	// The pid file is the shell's $1, not part of the command text.
+	cmd := exec.CommandContext(context.Background(), "sh", "-c", `echo started; sleep 60 & echo $! > "$1"; wait`, "sh", pidFile) //nolint:gosec // test: the pid file path from t.TempDir is the shell's $1
 	start := time.Now()
 	out, err := runTool(cmd, []string{"resume", "1"})
 	took := time.Since(start)
@@ -45,10 +46,29 @@ func TestRunToolStopsASilentRun(t *testing.T) {
 		t.Fatal(rerr)
 	}
 	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	time.Sleep(100 * time.Millisecond)
-	if syscall.Kill(pid, 0) == nil {
+	if !stoppedWithin(pid, 2*time.Second) {
 		_ = syscall.Kill(pid, syscall.SIGKILL)
 		t.Fatalf("the run's child %d survived: the group was not killed", pid)
+	}
+}
+
+// stoppedWithin reports whether pid ends within d: gone, or a zombie its
+// new parent has not reaped yet (a container's pid 1 may never reap it).
+func stoppedWithin(pid int, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return true // gone
+		}
+		// The state follows the parenthesised command name.
+		if i := strings.LastIndexByte(string(b), ')'); i >= 0 && i+2 < len(b) && b[i+2] == 'Z' {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
