@@ -1514,6 +1514,7 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
     __typeof__(nvmlDeviceGetComputeRunningProcesses_v3) *procs = dlsym(h, "nvmlDeviceGetComputeRunningProcesses_v3");
     long long sum = -1;
     unsigned nd = 0;
+    int matched = 0;
     if (!init || !fini || !count || !dev || !procs) snprintf(why, wl, "libnvidia-ml.so.1 lacks an entry point");
     else if (init() != NVML_SUCCESS) snprintf(why, wl, "nvmlInit failed");
     else {
@@ -1533,12 +1534,16 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
                     if (info[k].usedGpuMemory == (unsigned long long)NVML_VALUE_NOT_AVAILABLE) {
                         snprintf(why, wl, "NVML does not report pid %d's GPU memory", pids[i]);
                         sum = -1;
-                    } else sum += info[k].usedGpuMemory;
+                    } else sum += info[k].usedGpuMemory, matched = 1;
                 }
         }
         fini();
     }
     dlclose(h);
+    /* A pid without a context has no record, but NVML listing none of them
+     * means it reports pids from another pid namespace: their memory is
+     * unknown, not 0. */
+    if (sum >= 0 && !matched) snprintf(why, wl, "NVML lists none of the pids (another pid namespace?)"), sum = -1;
     return sum;
 }
 
@@ -1546,9 +1551,10 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * still hold into their host memory. Refuse (-1) if that would not fit in
  * the container's memory limit, less GUARD_MARGIN: the copy would get the
  * container OOM-killed. The headroom counts the page cache the kernel
- * reclaims before it OOM-kills (memory.stat file less shmem: tmpfs pages
- * cannot be dropped), or a container near its limit with cache (the
- * store's writes, model files) is refused for nothing. Without NVML or a
+ * reclaims before it OOM-kills (memory.stat file less shmem and
+ * unevictable: tmpfs and mlocked pages cannot be dropped), or a container
+ * near its limit with cache (the store's writes, model files) is refused
+ * for nothing. Without NVML or a
  * cgroup v2 limit it cannot tell, says so and lets the suspend go on (0).
  *
  * With --fabric-map it reports and does not refuse: this node has
@@ -1560,12 +1566,17 @@ static int memory_guard(const int *pids, int n)
 {
     char why[128] = "";
     long long need = gpu_held(pids, n, why, sizeof(why));
-    long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
+    /* memory.stat before memory.current: cache that grows in between then
+     * shows only in current, and the headroom errs low. */
     long long file = cg_read(pids[0], "memory.stat", "file"), shmem = cg_read(pids[0], "memory.stat", "shmem");
+    long long unevict = cg_read(pids[0], "memory.stat", "unevictable");
+    long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
     if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    long long cache = file >= 0 && shmem >= 0 && file > shmem ? file - shmem : 0;
+    /* Mlocked pages are not reclaimed: unevictable comes off the cache. */
+    long long cache = file >= 0 && shmem >= 0 && file > shmem ? file - shmem - (unevict > 0 ? unevict : 0) : 0;
+    if (cache < 0) cache = 0;
     long long room = max - cur + cache;
     if (need + GUARD_MARGIN <= room) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",

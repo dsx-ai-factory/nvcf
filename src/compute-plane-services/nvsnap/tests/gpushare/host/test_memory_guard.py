@@ -18,8 +18,10 @@ read its cgroup files from a directory the test writes. The test checks that
   * one that fits goes on, and the tool says how much it copies;
   * when NVML does not report the memory, the guard says it did not check
     and the suspend goes on;
-  * page cache (memory.stat file less shmem) counts as headroom: the kernel
-    drops it before it OOM-kills; tmpfs pages (shmem) do not;
+  * page cache (memory.stat file less shmem and unevictable) counts as
+    headroom: the kernel drops it before it OOM-kills; tmpfs and mlocked
+    pages do not;
+  * NVML listing none of the pids (another pid namespace) is unknown, not 0;
   * with --fabric-map it reports and does not refuse: a rollback after the
     release would wait on peer handles that peers which suspended never send.
 
@@ -99,7 +101,7 @@ class MemoryGuard(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "ready")
         self.pid = p.pid
 
-    def limit(self, max_, current, file=0, shmem=0):
+    def limit(self, max_, current, file=0, shmem=0, unevictable=0):
         """The rank's cgroup, as the tool will find it."""
         with open("/proc/%d/cgroup" % self.pid) as f:
             path = [l.strip()[3:] for l in f if l.startswith("0::")][0]
@@ -109,10 +111,11 @@ class MemoryGuard(unittest.TestCase):
             with open(os.path.join(d, name), "w") as f:
                 f.write("%s\n" % v)
         with open(os.path.join(d, "memory.stat"), "w") as f:
-            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\n" % (current - file, file, shmem))
+            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\nunevictable %d\n"
+                    % (current - file, file, shmem, unevictable))
 
-    def tool_run(self, mib, *args):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(self.pid), NVML_STUB_MIB=str(mib))
+    def tool_run(self, mib, *args, nvml_pid=None):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib))
         return subprocess.run([self.tool, *args, str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
 
     def commands(self):
@@ -165,6 +168,19 @@ class MemoryGuard(unittest.TestCase):
         self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, shmem=6 * GIB)
         s = self.refused(2048)
         self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_mlocked_pages_are_not_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, unevictable=6 * GIB)
+        s = self.refused(2048)
+        self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_nvml_listing_none_of_the_pids_is_not_checked(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.tool_run(10240, "suspend", nvml_pid=1)  # NVML's pids are another namespace's
+        if s.returncode == 0:
+            self.tool_run(10240, "resume", nvml_pid=1)
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertIn("memory guard: NVML lists none of the pids (another pid namespace?); not checked", s.stdout)
 
     def test_a_multi_node_suspend_is_not_refused(self):
         self.limit(8 * GIB, 1 * GIB)
