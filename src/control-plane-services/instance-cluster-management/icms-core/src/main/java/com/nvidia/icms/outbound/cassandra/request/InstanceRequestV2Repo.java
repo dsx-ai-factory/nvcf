@@ -36,6 +36,18 @@ public interface InstanceRequestV2Repo extends
 
     Stream<InstanceRequestV2Entity> findAllByNcaId(String ncaId);
 
+    @Query("UPDATE requests SET status_code = :statusCode, status_message = :statusMessage, "
+            + "status_update_time = :statusUpdateTime, check_batchwise_info = true "
+            + "WHERE request_id = :requestId "
+            + "IF state = :expectedState AND status_code = :expectedStatusCode")
+    ResultSet updateStatusIfStateAndStatusCode(
+            @Param("requestId") String requestId,
+            @Param("statusCode") String statusCode,
+            @Param("statusMessage") String statusMessage,
+            @Param("statusUpdateTime") Instant statusUpdateTime,
+            @Param("expectedState") String expectedState,
+            @Param("expectedStatusCode") String expectedStatusCode);
+
     /**
      * Backed by the {@code idx_requests_by_creation_day} storage-attached index.
      * Used only when {@code icms.creation-bucket-reads-enabled} is on.

@@ -499,6 +499,15 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
     }
 
     @Test
+    void deduplicatePlatformDestinations_missingCapacityType_isNotPublished() {
+        var unsupported = platformDestination("zone-a", "region-1", "queue-a").toBuilder()
+                .capacityType(null).build();
+
+        assertTrue(createInstanceService.deduplicatePlatformDestinations(
+                Set.of(unsupported)).isEmpty());
+    }
+
+    @Test
     void deduplicatePlatformDestinations_distinctQueuesInSameRegion_retainsBoth() {
         var first = platformDestination("zone-a", "region-1", "queue-a");
         var second = platformDestination("zone-b", "region-1", "queue-b");

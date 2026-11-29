@@ -464,7 +464,8 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity1);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService)
                 .sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
@@ -485,7 +486,9 @@ class InternalInstanceServiceTest {
                                                     statusUpdateRequest, auditProps);
 
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
-        verify(instanceRequestV2Repository).update(instanceRequestEntity1);
+        verify(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(instanceRequestEntity1);
+        verify(instanceRequestV2Repository, Mockito.never()).update(Mockito.any());
         assertThat(instanceRequestEntity1.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
 
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric1));
@@ -550,7 +553,8 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity1);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService)
                 .sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
@@ -572,7 +576,9 @@ class InternalInstanceServiceTest {
                                                     statusUpdateRequest, auditProps);
 
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
-        verify(instanceRequestV2Repository).update(instanceRequestEntity1);
+        verify(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(instanceRequestEntity1);
+        verify(instanceRequestV2Repository, Mockito.never()).update(Mockito.any());
         assertThat(instanceRequestEntity1.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
 
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric1));
@@ -1328,7 +1334,8 @@ class InternalInstanceServiceTest {
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doReturn(getDummyInstancePlacementValidationResponse(getDummyInstancePlacement(), CloudProvider.OCI, ResourceProvider.OCI))
                 .when(internalInstanceServiceHelper).validateInstancePlacement(Mockito.any(), Mockito.any(), Mockito.any());
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService).sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
                 getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,

@@ -439,7 +439,7 @@ public class InternalInstanceService {
                 if (Objects.equals(sqsMessageEntity.getZone(),
                         instancePlacement.getAvailabilityZone())) {
                     repairRequestAfterMessageBatchClaim(updateRequest, instanceRequestEntity,
-                            clientId, auditProps, genericMetric);
+                            clientId, auditProps, genericMetric, cloudProvider, clusterName);
                     sendSqsBatchStatusUpdateTelemetryEvent(instanceRequestEntity,
                             CopyUtil.deepCopy(genericMetric),
                             Events.RECEIVED_MULTIPLE_SQS_BATCH_STATUS_UPDATE.toString(),
@@ -474,7 +474,7 @@ public class InternalInstanceService {
         insertMessageBatchId(updateRequest, instanceRequestEntity, clientId, cloudProvider);
 
         repairRequestAfterMessageBatchClaim(updateRequest, instanceRequestEntity,
-                clientId, auditProps, genericMetric);
+                clientId, auditProps, genericMetric, cloudProvider, clusterName);
         sendSqsBatchStatusUpdateTelemetryEvent(instanceRequestEntity,
                 CopyUtil.deepCopy(genericMetric),
                 Events.RECEIVED_SQS_BATCH_STATUS_UPDATE.toString(), updateRequest);
@@ -485,14 +485,44 @@ public class InternalInstanceService {
             InstanceRequestV2Entity instanceRequestEntity,
             String clientId,
             Map<String, Object> auditProps,
-            GenericMetric genericMetric) {
-        // A claim can survive a failed parent write. Repair only the initial status so a delayed
-        // acknowledgment cannot regress an active, fulfilled request to pending fulfillment.
+            GenericMetric genericMetric,
+            CloudProvider cloudProvider,
+            @Nullable String clusterName) {
+        // A claim can survive a failed parent write. Check the stored state atomically and
+        // update only the acknowledgment fields, so a stale snapshot cannot reopen a request.
         if (instanceRequestEntity.getState() == SpotInstanceRequestState.OPEN
                 && Objects.equals(instanceRequestEntity.getStatusCode(),
                         SpotRequestStatusCode.PENDING_EVALUATION.toString())) {
-            updateRequestStateUpdateInDb(updateRequest, instanceRequestEntity,
-                    clientId, auditProps, genericMetric);
+            var entityAfter = AuditUtils.deepCopyInstanceRequestEntity(instanceRequestEntity);
+            entityAfter.setStatusCode(updateRequest.getStatus().toString());
+            entityAfter.setStatusMessage(String.format("Instance request status set to %s",
+                    updateRequest.getStatus()));
+            entityAfter.setStatusUpdateTime(Instant.now());
+            entityAfter.setCheckBatchwiseInfo(true);
+            if (!instanceRequestV2Repository.updateStatusIfPendingEvaluation(entityAfter)) {
+                var current = instanceRequestV2Repository
+                        .findRequestById(instanceRequestEntity.getRequestId())
+                        .orElseThrow(() -> new IcmsNotFoundException("Cannot find request with id "
+                                + instanceRequestEntity.getRequestId()));
+                if (!InstanceServiceHelper.isRequestInOpenOrActiveState(
+                        current, icmsConfigurationProperties)) {
+                    String errMsg = String.format(
+                            "Request associated with given id is not in 'open' or 'active' state, "
+                                    + "existing request state is '%s'", current.getState());
+                    sendPreConditionFailedTelemetryEvent(current, clientId, updateRequest,
+                            errMsg, cloudProvider, clusterName);
+                    throw new PreConditionFailedException(errMsg);
+                }
+                return;
+            }
+
+            var entityBefore = AuditUtils.deepCopyInstanceRequestEntity(instanceRequestEntity);
+            instanceRequestEntity.setStatusCode(entityAfter.getStatusCode());
+            instanceRequestEntity.setStatusMessage(entityAfter.getStatusMessage());
+            instanceRequestEntity.setStatusUpdateTime(entityAfter.getStatusUpdateTime());
+            instanceRequestEntity.setCheckBatchwiseInfo(true);
+            sendRequestStateUpdateEvents(instanceRequestEntity, genericMetric,
+                    auditProps, entityBefore, updateRequest);
         }
     }
 
@@ -593,6 +623,16 @@ public class InternalInstanceService {
             throw e;
         }
 
+        sendRequestStateUpdateEvents(instanceRequestEntity, genericMetric,
+                auditProps, entityBefore, updateRequest);
+    }
+
+    private void sendRequestStateUpdateEvents(
+            InstanceRequestV2Entity instanceRequestEntity,
+            GenericMetric genericMetric,
+            Map<String, Object> auditProps,
+            @Nullable InstanceRequestV2Entity entityBefore,
+            SpotInstanceRequestStatusUpdateRequest updateRequest) {
         // Send audit logs
         populateAuditValuesForUpdateInstanceRequest(auditProps, instanceRequestEntity.getRequestId());
         auditService.sendAuditEventForInstanceRequest(auditProps, entityBefore,

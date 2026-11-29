@@ -18,7 +18,6 @@ package com.nvidia.icms.service.createInstances;
 
 import static com.nvidia.icms.inbound.rest.converters.ErrorDataConverter.toUnifiedErrorData;
 import static com.nvidia.icms.service.byoc.ClusterTargetingHelper.isClusterHealthyAndCapacityAvailable;
-import static com.nvidia.icms.service.createInstances.RequestInstanceDestination.getDestinationsForPublishing;
 import static com.nvidia.icms.service.createInstances.RequestInstanceDestination.isReservedOrReservedBackupDestinations;
 import static com.nvidia.icms.uec.IcmsUnifiedError.NVCF_CUSTOMER_NO_ACCESS_TO_GPU;
 import static com.nvidia.icms.uec.IcmsUnifiedError.NVCF_CUSTOMER_NO_ACCESS_TO_INSTANCE_TYPE;
@@ -240,11 +239,14 @@ public class CreateInstanceService {
             @NotNull Set<RequestInstanceDestination> destinations) {
 
         Set<RequestInstanceDestination> result = new HashSet<>();
-        Set<RequestInstanceDestination> platformDestinations = new HashSet<>();
+        Set<String> spotQueuesAlreadyCovered = new HashSet<>();
         Set<String> publicRegionsAlreadyCovered = new HashSet<>();
 
         for (RequestInstanceDestination destination : destinations) {
             if (computePlatformService.isPlatformCluster(destination.getClusterGroupName())) {
+                if (destination.getCapacityType() == null) {
+                    continue;
+                }
                 Set<String> authorizedNcaIds = destination.getAuthorizedNcaIds();
                 boolean publicDestination = isSetEmptyOrNull(authorizedNcaIds)
                         || authorizedNcaIds.contains("*");
@@ -256,14 +258,14 @@ public class CreateInstanceService {
                                 StringUtils.toRootLowerCase(destination.getRegion())))) {
                     continue;
                 }
-                platformDestinations.add(destination);
+                if (!destination.isSpot()
+                        || spotQueuesAlreadyCovered.add(destination.getCreationQueueUrl())) {
+                    result.add(destination);
+                }
             } else {
                 result.add(destination);
             }
         }
-        // With authorization filtering disabled, explicitly authorized zones still use
-        // shared regional/global queues and are collapsed by the effective queue here.
-        result.addAll(getDestinationsForPublishing(platformDestinations));
         return result;
     }
 

@@ -30,7 +30,6 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
-import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -59,6 +58,7 @@ import com.nvidia.icms.service.ByocService;
 import com.nvidia.icms.service.InstanceServiceHelper;
 import com.nvidia.icms.service.platform.ComputePlatformTestFixtures;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
+import com.nvidia.icms.service.telemetry.model.Events;
 import com.nvidia.icms.util.TimeUtils;
 import java.time.Instant;
 import java.util.HashMap;
@@ -74,6 +74,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class InternalInstanceServiceConcurrencyTest {
 
@@ -82,6 +83,8 @@ class InternalInstanceServiceConcurrencyTest {
     private final SqsMessageRepository messageRepository = mock(SqsMessageRepository.class);
     private final ReservationCapacityValidationHelper reservationValidation =
             mock(ReservationCapacityValidationHelper.class);
+    private final TelemetryEventClient telemetryEventClient = mock(TelemetryEventClient.class);
+    private final AppAuditService auditService = mock(AppAuditService.class);
     private final Map<String, SqsMessageEntity> claimedBatches = new ConcurrentHashMap<>();
     private InternalInstanceService firstService;
     private InternalInstanceService secondService;
@@ -102,6 +105,7 @@ class InternalInstanceServiceConcurrencyTest {
                         .getLaunchSpecification());
         when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
                 Optional.of(requestEntity(PENDING_FULFILLMENT, true)));
+        when(requestRepository.updateStatusIfPendingEvaluation(any())).thenReturn(true);
         when(messageRepository.findByRequestIdAndMessageBatchId(eq(DUMMY_REQUEST_ID), anyString()))
                 .thenAnswer(invocation -> Optional.ofNullable(
                         claimedBatches.get(invocation.getArgument(1))));
@@ -147,7 +151,8 @@ class InternalInstanceServiceConcurrencyTest {
 
         assertThat(claimConcurrently("batch-1", 2, "zone-a", "zone-b")).isEqualTo(1);
 
-        verify(requestRepository).update(any());
+        verify(requestRepository).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, never()).update(any());
         assertThat(claimedBatches).hasSize(1);
     }
 
@@ -157,16 +162,48 @@ class InternalInstanceServiceConcurrencyTest {
                 Optional.of(requestEntity(PENDING_EVALUATION, false)));
         when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
                 .thenAnswer(invocation -> List.copyOf(claimedBatches.values()));
-        doThrow(new IcmsInternalServerException("Request status write failed"))
-                .doNothing().when(requestRepository).update(any());
+        when(requestRepository.updateStatusIfPendingEvaluation(any()))
+                .thenThrow(new IcmsInternalServerException("Request status write failed"))
+                .thenReturn(true);
 
         assertThrows(IcmsInternalServerException.class, () ->
                 tryClaim(firstService, "batch-1", 2, "zone-a"));
         assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
 
-        verify(requestRepository, times(2)).update(any());
+        verify(requestRepository, times(2)).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, never()).update(any());
         assertThat(claimedBatches).hasSize(1);
         verify(messageRepository).insert(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acknowledgmentRacingWithTermination_doesNotReopenRequest(boolean duplicate) {
+        var snapshot = requestEntity(PENDING_EVALUATION, false);
+        var closed = requestEntity(SpotRequestStatusCode.FULFILLED, true);
+        closed.setState(SpotInstanceRequestState.CLOSED);
+        prepareRequestAdvancementDuringAcknowledgment(snapshot, closed, duplicate);
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isZero();
+
+        assertThat(closed.getState()).isEqualTo(SpotInstanceRequestState.CLOSED);
+        assertThat(closed.getStatusCode()).isEqualTo(SpotRequestStatusCode.FULFILLED.toString());
+        assertSkippedRequestRepair(snapshot);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void acknowledgmentRacingWithFulfillment_preservesAdvancedRequest(boolean duplicate) {
+        var snapshot = requestEntity(PENDING_EVALUATION, false);
+        var fulfilled = requestEntity(SpotRequestStatusCode.FULFILLED, true);
+        fulfilled.setState(SpotInstanceRequestState.ACTIVE);
+        prepareRequestAdvancementDuringAcknowledgment(snapshot, fulfilled, duplicate);
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
+
+        assertThat(fulfilled.getState()).isEqualTo(SpotInstanceRequestState.ACTIVE);
+        assertThat(fulfilled.getStatusCode()).isEqualTo(SpotRequestStatusCode.FULFILLED.toString());
+        assertSkippedRequestRepair(snapshot);
     }
 
     @ParameterizedTest
@@ -410,10 +447,40 @@ class InternalInstanceServiceConcurrencyTest {
         }
     }
 
+    private void prepareRequestAdvancementDuringAcknowledgment(
+            InstanceRequestV2Entity snapshot, InstanceRequestV2Entity advanced,
+            boolean duplicate) {
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID))
+                .thenReturn(Optional.of(snapshot), Optional.of(advanced));
+        // The request advanced after the initial read and before the conditional write.
+        when(requestRepository.updateStatusIfPendingEvaluation(any())).thenReturn(false);
+        var winner = terminalBatch(PENDING_FULFILLMENT);
+        if (duplicate) {
+            claimedBatches.put("batch-1", winner);
+        }
+        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
+                .thenReturn(duplicate ? List.of(winner) : List.of());
+    }
+
+    private void assertSkippedRequestRepair(InstanceRequestV2Entity snapshot) {
+        verify(requestRepository, times(2)).findRequestById(DUMMY_REQUEST_ID);
+        verify(requestRepository).updateStatusIfPendingEvaluation(argThat(desired ->
+                desired != snapshot
+                        && PENDING_FULFILLMENT.toString().equals(desired.getStatusCode())
+                        && Boolean.TRUE.equals(desired.getCheckBatchwiseInfo())));
+        verify(requestRepository, never()).update(any());
+        assertThat(snapshot.getStatusCode()).isEqualTo(PENDING_EVALUATION.toString());
+        assertThat(snapshot.getCheckBatchwiseInfo()).isFalse();
+        verify(auditService, never()).sendAuditEventForInstanceRequest(any(), any(), any());
+        verify(telemetryEventClient, never()).triggerEvent(argThat(metrics -> metrics.stream()
+                .anyMatch(metric -> Events.STARTED_PROCESSING_INSTANCE_REQUEST.toString()
+                        .equals(metric.getEventName()))));
+    }
+
     private InternalInstanceService newService(IcmsConfigurationProperties configuration,
             InternalInstanceServiceHelper placementHelper, InstanceServiceHelper instanceHelper) {
-        return new InternalInstanceService(requestRepository, mock(TelemetryEventClient.class),
-                mock(AppAuditService.class), configuration, mock(InstanceUpdateService.class),
+        return new InternalInstanceService(requestRepository, telemetryEventClient,
+                auditService, configuration, mock(InstanceUpdateService.class),
                 mock(ByocService.class), messageRepository, placementHelper, instanceHelper,
                 reservationValidation,
                 ComputePlatformTestFixtures.nonByocComputePlatformService());
