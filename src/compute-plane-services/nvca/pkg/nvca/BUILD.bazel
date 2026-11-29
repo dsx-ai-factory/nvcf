@@ -33,6 +33,7 @@ go_library(
         "nvsnap_hook.go",
         "queue_manager.go",
         "transport_tls.go",
+        "utils_provenance_heal.go",
         "utils_provenance_readiness.go",
         "validator_summary_reconciler.go",
         "workloadwatcher.go",

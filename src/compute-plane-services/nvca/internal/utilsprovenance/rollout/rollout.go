@@ -61,6 +61,24 @@ type State struct {
 	Windows []Window `json:"windows,omitempty"`
 	// ClearedAt is the time of the last scan that found no suspect object. Zero when none, or after a new gap.
 	ClearedAt time.Time `json:"clearedAt,omitempty"`
+	// LastHeartbeatAt is the latest time the agent was running while enforcement was verified and fresh (Heartbeat, and
+	// a clean shutdown). It is used only for the gap a restart opens: that gap starts at the heartbeat instead of at the
+	// last readiness check, so objects created between the last check and the shutdown are not suspect. Gaps found by
+	// a running agent still start at LastVerifiedAt.
+	LastHeartbeatAt time.Time `json:"lastHeartbeatAt,omitempty"`
+}
+
+// restartGapStart is where the gap opened by a restart begins: the last heartbeat when it follows the last verified
+// observation within maxGap (the agent was still running with enforcement verified), otherwise LastVerifiedAt.
+func (s State) restartGapStart(maxGap time.Duration) time.Time {
+	start := s.LastVerifiedAt
+	if start.IsZero() {
+		start = s.FirstVerifiedAt
+	}
+	if hb := s.LastHeartbeatAt; hb.After(start) && hb.Sub(s.LastVerifiedAt) <= maxGap {
+		return hb
+	}
+	return start
 }
 
 // Store persists the State.
@@ -197,6 +215,44 @@ type Tracker struct {
 	loaded  bool
 	version int // incremented on every change, so a scan that raced with a change does not clear
 	saved   time.Time
+	// observed is set by the first Observe of this process. The gap that observation finds is the restart gap.
+	observed bool
+}
+
+// heartbeatSaveEvery is how often a heartbeat is persisted. It bounds how far before a crash the restart gap can start.
+const heartbeatSaveEvery = 15 * time.Second
+
+// Heartbeat records that the agent is running while enforcement is verified. It changes nothing while a gap is open or
+// when the last verified observation is older than maxGap, so it never extends verification past what a check proved
+// recently.
+func (t *Tracker) Heartbeat(ctx context.Context, verified bool) error {
+	return t.heartbeat(ctx, verified, false)
+}
+
+// Shutdown records a final heartbeat on a clean stop, so the next process starts the restart gap at the shutdown.
+func (t *Tracker) Shutdown(ctx context.Context, verified bool) error {
+	return t.heartbeat(ctx, verified, true)
+}
+
+func (t *Tracker) heartbeat(ctx context.Context, verified, force bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := t.load(ctx); err != nil {
+		return err
+	}
+	now := t.now()
+	s := &t.state
+	if !verified || s.openWindow() || s.LastVerifiedAt.IsZero() || now.Sub(s.LastVerifiedAt) > t.maxGap() {
+		return nil
+	}
+	s.LastHeartbeatAt = now
+	if force || now.Sub(t.saved) >= heartbeatSaveEvery {
+		if err := t.Store.Save(ctx, *s); err != nil {
+			return fmt.Errorf("save rollout state: %w", err)
+		}
+		t.saved = now
+	}
+	return nil
 }
 
 // lastVerifiedSaveEvery is how often an unchanged state is persisted. The readiness check runs every two minutes, so every
@@ -254,6 +310,12 @@ func (t *Tracker) Observe(ctx context.Context, verified bool) error {
 	now := t.now()
 	changed := false
 	s := &t.state
+	gapStart := s.LastVerifiedAt
+	if !t.observed {
+		// The first observation of this process: a gap here is the restart gap.
+		gapStart = s.restartGapStart(t.maxGap())
+		t.observed = true
+	}
 	if verified {
 		if s.FirstVerifiedAt.IsZero() {
 			s.FirstVerifiedAt, changed = now, true
@@ -263,13 +325,13 @@ func (t *Tracker) Observe(ctx context.Context, verified bool) error {
 			s.ClearedAt, changed = time.Time{}, true
 		} else if !s.LastVerifiedAt.IsZero() && now.Sub(s.LastVerifiedAt) > t.maxGap() {
 			// A silence between two verified observations: nothing proved enforcement in between, so it is a gap.
-			s.Windows = append(s.Windows, Window{Start: s.LastVerifiedAt, End: now})
+			s.Windows = append(s.Windows, Window{Start: gapStart, End: now})
 			s.ClearedAt, changed = time.Time{}, true
 			t.mergeWindows()
 		}
 		s.LastVerifiedAt = now
 	} else if !s.FirstVerifiedAt.IsZero() && !s.openWindow() {
-		start := s.LastVerifiedAt
+		start := gapStart
 		if start.IsZero() {
 			start = s.FirstVerifiedAt
 		}

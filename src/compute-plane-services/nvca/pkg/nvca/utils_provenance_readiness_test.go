@@ -29,8 +29,11 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -93,4 +96,90 @@ func TestInventoryLogState(t *testing.T) {
 	assert.NotEqual(t, inventoryLogState(nil, false), inventoryLogState(nil, true))
 	assert.NotEqual(t, inventoryLogState([]string{"a"}, false), inventoryLogState(nil, true))
 	assert.Equal(t, inventoryLogState([]string{"a", "b"}, false), inventoryLogState([]string{"a", "b"}, false))
+}
+
+// healChain builds a MiniService-owned utils Deployment, its ReplicaSet with ready replicas, and the given pods.
+func healChain(ns string, ready int32, msOwned bool, pods ...*corev1.Pod) []runtime.Object {
+	ctrl := true
+	depOwner := []metav1.OwnerReference{{Kind: "MiniService", Name: ns + "-miniservice", UID: "ms-uid", Controller: &ctrl}}
+	if !msOwned {
+		depOwner = nil
+	}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: mscontroller.UtilsDeploymentName, Namespace: ns, UID: "dep-uid", OwnerReferences: depOwner}}
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "utils-abc", Namespace: ns, UID: "rs-uid",
+			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: mscontroller.UtilsDeploymentName, UID: "dep-uid", Controller: &ctrl}}},
+		Status: appsv1.ReplicaSetStatus{ReadyReplicas: ready},
+	}
+	objs := []runtime.Object{dep, rs}
+	for _, p := range pods {
+		objs = append(objs, p)
+	}
+	return objs
+}
+
+func healPod(ns, name string, ready bool, owner string) *corev1.Pod {
+	ctrl := true
+	st := corev1.ConditionFalse
+	if ready {
+		st = corev1.ConditionTrue
+	}
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: st}}}}
+	if owner != "" {
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: owner, UID: "rs-uid", Controller: &ctrl}}
+	}
+	return p
+}
+
+// Option 3 of the rollout tracker decision: a flagged utils replica with a trusted ReplicaSet and Deployment is deleted
+// so its ReplicaSet recreates it while enforcement is verified; everything else is left for an operator.
+func TestSuspectReplicaHealer(t *testing.T) {
+	ctx := context.Background()
+	suspect := func(kind, ns, name string) rollout.Object {
+		return rollout.Object{Kind: kind, Namespace: ns, Name: name}
+	}
+	exists := func(c *k8sfake.Clientset, ns, name string) bool {
+		_, err := c.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+		return err == nil
+	}
+	heal := func(objs []runtime.Object, s ...rollout.Object) (*k8sfake.Clientset, []string) {
+		c := k8sfake.NewSimpleClientset(objs...)
+		return c, suspectReplicaHealer{Client: c, Log: logrus.New()}.Heal(ctx, s)
+	}
+
+	t.Run("a flagged replica with a trusted chain and another ready replica is recreated", func(t *testing.T) {
+		c, deleted := heal(healChain("ns1", 2, true, healPod("ns1", "utils-abc-1", true, "utils-abc"), healPod("ns1", "utils-abc-2", true, "utils-abc")),
+			suspect("Pod", "ns1", "utils-abc-1"))
+		assert.Equal(t, []string{"ns1/utils-abc-1"}, deleted)
+		assert.False(t, exists(c, "ns1", "utils-abc-1"))
+	})
+	t.Run("a flagged replica that is not ready is recreated even as the only one", func(t *testing.T) {
+		_, deleted := heal(healChain("ns1", 0, true, healPod("ns1", "utils-abc-1", false, "utils-abc")), suspect("Pod", "ns1", "utils-abc-1"))
+		assert.Equal(t, []string{"ns1/utils-abc-1"}, deleted)
+	})
+	t.Run("the only ready replica is kept", func(t *testing.T) {
+		c, deleted := heal(healChain("ns1", 1, true, healPod("ns1", "utils-abc-1", true, "utils-abc")), suspect("Pod", "ns1", "utils-abc-1"))
+		assert.Empty(t, deleted)
+		assert.True(t, exists(c, "ns1", "utils-abc-1"))
+	})
+	t.Run("one replica per instance per scan", func(t *testing.T) {
+		_, deleted := heal(healChain("ns1", 2, true, healPod("ns1", "utils-abc-1", false, "utils-abc"), healPod("ns1", "utils-abc-2", false, "utils-abc")),
+			suspect("Pod", "ns1", "utils-abc-1"), suspect("Pod", "ns1", "utils-abc-2"))
+		assert.Len(t, deleted, 1)
+	})
+	t.Run("a flagged ReplicaSet or Deployment leaves its pods alone", func(t *testing.T) {
+		for _, owner := range []rollout.Object{suspect("ReplicaSet", "ns1", "utils-abc"), suspect("Deployment", "ns1", mscontroller.UtilsDeploymentName)} {
+			_, deleted := heal(healChain("ns1", 2, true, healPod("ns1", "utils-abc-1", true, "utils-abc"), healPod("ns1", "utils-abc-2", true, "utils-abc")),
+				suspect("Pod", "ns1", "utils-abc-1"), owner)
+			assert.Empty(t, deleted, "owner %s flagged", owner.Kind)
+		}
+	})
+	t.Run("a Deployment not owned by a MiniService, or a pod without a ReplicaSet, is left alone", func(t *testing.T) {
+		_, deleted := heal(healChain("ns1", 2, false, healPod("ns1", "utils-abc-1", true, "utils-abc"), healPod("ns1", "utils-abc-2", true, "utils-abc")),
+			suspect("Pod", "ns1", "utils-abc-1"))
+		assert.Empty(t, deleted)
+		_, deleted = heal(healChain("ns1", 2, true, healPod("ns1", "utils", true, "")), suspect("Pod", "ns1", "utils"))
+		assert.Empty(t, deleted)
+	})
 }

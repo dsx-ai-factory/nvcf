@@ -662,3 +662,90 @@ func TestAGapStartsAtTheLastVerifiedObservationNotAStaleSave(t *testing.T) {
 	assert.False(t, st.Suspect(Object{Kind: "Pod", Name: "before", Created: lastVerified.Add(-time.Minute), Modified: lastVerified.Add(-time.Minute), ContentVerified: true}))
 	assert.True(t, st.Suspect(Object{Kind: "Pod", Name: "after", Created: created, Modified: created, ContentVerified: true}))
 }
+
+// A clean restart: the agent heartbeats every 15 s between readiness checks and saves a last heartbeat on shutdown. The
+// gap the next process finds starts at that heartbeat, so an instance created between the last check and the shutdown
+// is trusted, while one created during the restart is still suspect.
+func TestARestartGapStartsAtTheLastHeartbeat(t *testing.T) {
+	ctx := context.Background()
+	store := &MemoryStore{}
+	c := &clock{t: time.Unix(200_000, 0)}
+	first := &Tracker{Store: store, Now: c.now}
+	require.NoError(t, first.Observe(ctx, true))
+	c.advance(2 * time.Minute)
+	require.NoError(t, first.Observe(ctx, true))
+	lastCheck := c.now()
+	for i := 0; i < 6; i++ { // 90 s of heartbeats after the last check
+		c.advance(15 * time.Second)
+		require.NoError(t, first.Heartbeat(ctx, true))
+	}
+	createdBeforeShutdown := c.now().Add(-10 * time.Second)
+	c.advance(5 * time.Second)
+	require.NoError(t, first.Shutdown(ctx, true))
+	shutdown := c.now()
+
+	c.advance(time.Minute) // the new process starts and cannot verify yet
+	createdDuringRestart := c.now().Add(-30 * time.Second)
+	second := &Tracker{Store: store, Now: c.now}
+	require.NoError(t, second.Observe(ctx, false))
+	st := second.State(ctx)
+	require.Len(t, st.Windows, 1)
+	assert.Equal(t, shutdown, st.Windows[0].Start, "the restart gap starts at the last heartbeat, not at the last check %s", lastCheck)
+	assert.False(t, st.Suspect(Object{Kind: "Pod", Name: "before", Created: createdBeforeShutdown, Modified: createdBeforeShutdown, ContentVerified: true}))
+	assert.True(t, st.Suspect(Object{Kind: "Pod", Name: "during", Created: createdDuringRestart, Modified: createdDuringRestart, ContentVerified: true}))
+}
+
+// A gap a running agent finds still starts at the last readiness check: heartbeats prove the agent was up, not that
+// enforcement held, so they do not narrow it.
+func TestHeartbeatsDoNotNarrowAGapFoundByARunningAgent(t *testing.T) {
+	tr, c, _ := newTracker(t)
+	ctx := context.Background()
+	require.NoError(t, tr.Observe(ctx, true))
+	lastCheck := c.now()
+	for i := 0; i < 6; i++ {
+		c.advance(15 * time.Second)
+		require.NoError(t, tr.Heartbeat(ctx, true))
+	}
+	c.advance(30 * time.Second)
+	require.NoError(t, tr.Observe(ctx, false))
+	st := tr.State(ctx)
+	require.Len(t, st.Windows, 1)
+	assert.Equal(t, lastCheck, st.Windows[0].Start)
+}
+
+// A heartbeat records nothing while verification is lost, while a gap is open, or when the last check is too old.
+func TestHeartbeatIsIgnoredWithoutRecentVerification(t *testing.T) {
+	tr, c, store := newTracker(t)
+	ctx := context.Background()
+	require.NoError(t, tr.Heartbeat(ctx, true))
+	assert.True(t, tr.State(ctx).LastHeartbeatAt.IsZero(), "never verified")
+
+	require.NoError(t, tr.Observe(ctx, true))
+	c.advance(10 * time.Second)
+	require.NoError(t, tr.Heartbeat(ctx, false))
+	assert.True(t, tr.State(ctx).LastHeartbeatAt.IsZero(), "not verified now")
+
+	c.advance(DefaultMaxGap + time.Second)
+	require.NoError(t, tr.Heartbeat(ctx, true))
+	assert.True(t, tr.State(ctx).LastHeartbeatAt.IsZero(), "the last check is older than maxGap")
+
+	require.NoError(t, tr.Observe(ctx, true)) // records the silence as a gap
+	c.advance(15 * time.Second)
+	require.NoError(t, tr.Observe(ctx, false)) // opens a gap
+	c.advance(15 * time.Second)
+	require.NoError(t, tr.Shutdown(ctx, true))
+	assert.True(t, store.S.LastHeartbeatAt.IsZero(), "a gap is open")
+}
+
+// Shutdown persists the heartbeat at once; an ordinary heartbeat is saved at most every heartbeatSaveEvery.
+func TestShutdownPersistsTheHeartbeat(t *testing.T) {
+	tr, c, store := newTracker(t)
+	ctx := context.Background()
+	require.NoError(t, tr.Observe(ctx, true))
+	c.advance(time.Second)
+	require.NoError(t, tr.Heartbeat(ctx, true))
+	assert.True(t, store.S.LastHeartbeatAt.IsZero(), "saved less than heartbeatSaveEvery after the observation")
+	c.advance(time.Second)
+	require.NoError(t, tr.Shutdown(ctx, true))
+	assert.Equal(t, c.now(), store.S.LastHeartbeatAt)
+}

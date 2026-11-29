@@ -97,7 +97,14 @@ func addUtilsProvenanceReadiness(ctx context.Context, mgr manager.Manager, kube 
 		return nil, err
 	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
-		runInventoryScans(ctx, log, tracker, checker, rollout.KubeLister{Client: kube, Trust: miniServiceTrust{reader: mgr.GetClient()}}, metrics)
+		runInventoryScans(ctx, log, tracker, checker, rollout.KubeLister{Client: kube, Trust: miniServiceTrust{reader: mgr.GetClient()}}, metrics,
+			suspectReplicaHealer{Client: kube, Log: log})
+		return nil
+	})); err != nil {
+		return nil, err
+	}
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		runRolloutHeartbeat(ctx, log, tracker, checker)
 		return nil
 	})); err != nil {
 		return nil, err
@@ -108,8 +115,38 @@ func addUtilsProvenanceReadiness(ctx context.Context, mgr manager.Manager, kube 
 
 // runInventoryScans scans for reserved-metadata objects created while enforcement was not known to hold, and records a
 // clearance after a clean scan. It only scans while enforcement is verified: a scan taken without it proves nothing.
+// rolloutHeartbeatInterval is how often the rollout tracker records that the agent runs with enforcement verified.
+const rolloutHeartbeatInterval = 15 * time.Second
+
+// runRolloutHeartbeat keeps the tracker's heartbeat current and records a last one on a clean stop, so the gap the next
+// agent finds after a restart starts at the shutdown, not at the last readiness check (up to two minutes earlier).
+func runRolloutHeartbeat(ctx context.Context, log logrus.FieldLogger, tracker *rollout.Tracker, checker *readiness.Checker) {
+	t := time.NewTicker(rolloutHeartbeatInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := tracker.Shutdown(sctx, checker.Status().EnforcementVerified); err != nil {
+				log.WithError(err).Warn("Failed to record the utils provenance shutdown heartbeat")
+			}
+			cancel()
+			return
+		case <-t.C:
+			if err := tracker.Heartbeat(ctx, checker.Status().EnforcementVerified); err != nil {
+				log.WithError(err).Warn("Failed to record the utils provenance heartbeat")
+			}
+		}
+	}
+}
+
+// replicaHealer recreates flagged utils replicas (suspectReplicaHealer).
+type replicaHealer interface {
+	Heal(ctx context.Context, suspects []rollout.Object) []string
+}
+
 func runInventoryScans(ctx context.Context, log logrus.FieldLogger, tracker *rollout.Tracker, checker *readiness.Checker,
-	lister rollout.Lister, metrics *nvcametrics.Metrics) {
+	lister rollout.Lister, metrics *nvcametrics.Metrics, healer replicaHealer) {
 	var lastState string
 	scan := func() {
 		if !checker.Status().EnforcementVerified {
@@ -122,6 +159,10 @@ func runInventoryScans(ctx context.Context, log logrus.FieldLogger, tracker *rol
 			metrics.SetUtilsProvenanceInventory(false, 0)
 			return
 		}
+		if len(suspects) > 0 && healer != nil {
+			// Replicas recreated now are trusted at the next scan; other suspects still need an operator.
+			healer.Heal(ctx, suspects)
+		}
 		cleared, _ := tracker.State(ctx).Cleared()
 		metrics.SetUtilsProvenanceInventory(cleared, len(suspects))
 		names := make([]string, 0, len(suspects))
@@ -132,7 +173,7 @@ func runInventoryScans(ctx context.Context, log logrus.FieldLogger, tracker *rol
 			lastState = key
 			if len(suspects) > 0 {
 				log.WithFields(logrus.Fields{"suspects": names}).Warn("Utils provenance inventory found objects with reserved metadata " +
-					"created while enforcement was not verified. Delete and recreate them, the rollout stays closed until none remain")
+					"created while enforcement was not verified. Utils replicas are recreated automatically; delete and recreate the others, the rollout stays closed until none remain")
 			} else if cleared {
 				log.Info("Utils provenance inventory cleared")
 			}
