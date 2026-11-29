@@ -16,7 +16,9 @@ No GPU: two stub libcudas tell which one answered. A workload process loads
   * the tool asks through the libcuda the pid has mapped (compat);
   * pids that use different libcudas are refused;
   * a pid without libcuda leaves the choice to the others, and with none
-    the tool loads libcuda.so.1 as before.
+    the tool loads libcuda.so.1 as before;
+  * a libcuda others can write, or in a directory others can write (not
+    sticky), is not loaded: the tool runs as root and the workload picks it.
 
 Run: python3 -I tests/gpushare/host/test_pid_libcuda.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -67,10 +69,14 @@ class PidLibcuda(unittest.TestCase):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
         with open(os.path.join(cls.tmp, "stub.c"), "w") as f:
             f.write(STUB)
-        for name, state in (("driver", 1), ("compat", 0)):
-            os.mkdir(os.path.join(cls.tmp, name))
+        for name, state in (("driver", 1), ("compat", 0), ("writable", 0), ("opendir", 0)):
+            os.mkdir(os.path.join(cls.tmp, name), 0o755)
+            os.chmod(os.path.join(cls.tmp, name), 0o755)  # whatever the umask: the tool loads only what others cannot write
             cc("-DSTATE=%d" % state, "-shared", "-fPIC", "-o", os.path.join(cls.tmp, name, "libcuda.so.1"),
                os.path.join(cls.tmp, "stub.c"))
+            os.chmod(os.path.join(cls.tmp, name, "libcuda.so.1"), 0o755)
+        os.chmod(os.path.join(cls.tmp, "writable", "libcuda.so.1"), 0o777)
+        os.chmod(os.path.join(cls.tmp, "opendir"), 0o777)
         cls.tool = os.path.join(cls.tmp, "nvsnap-gpu-suspend")
         cc("-o", cls.tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread")
 
@@ -103,6 +109,20 @@ class PidLibcuda(unittest.TestCase):
         p = self.state(a, b)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertIn("one checkpoint cannot serve both", p.stderr)
+        self.assertNotIn("state=", p.stdout)
+
+    def test_a_libcuda_others_can_write_is_not_loaded(self):
+        pid = self.workload("writable")
+        p = self.state(pid)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("can be written by others", p.stderr)
+        self.assertNotIn("state=", p.stdout)
+
+    def test_a_libcuda_in_a_directory_others_can_write_is_not_loaded(self):
+        pid = self.workload("opendir")
+        p = self.state(pid)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("opendir is not root's or can be written by others", p.stderr)
         self.assertNotIn("state=", p.stdout)
 
     def test_a_pid_without_libcuda_does_not_choose(self):

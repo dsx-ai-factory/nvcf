@@ -192,13 +192,52 @@ static int pid_libcuda(int pid, char *path, size_t len, struct stat *st)
     return 0;
 }
 
+/* Only root, or this tool's own user, can change st: it owns it and nobody
+ * else may write it (a sticky directory, as /tmp, only keeps their entries
+ * apart). The tool runs as root in the workload's mount namespace and loads
+ * what passes, so any other owner could have it run their code. */
+static int trusted(const struct stat *st)
+{
+    if (st->st_uid != 0 && st->st_uid != geteuid()) return 0;
+    return !(st->st_mode & (S_IWGRP | S_IWOTH)) || (S_ISDIR(st->st_mode) && (st->st_mode & S_ISVTX));
+}
+
+/* Open the libcuda at path for dlopen if it and every directory above it is
+ * trusted; -1 (with the reason) otherwise. Loaded through /proc/self/fd, so
+ * the file checked is the file loaded. */
+static int open_trusted(const char *path, const struct stat *want)
+{
+    char dir[4096];
+    struct stat st;
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (char *e = strrchr(dir, '/'); e; e = strrchr(dir, '/')) {
+        *e = 0;
+        const char *d = *dir ? dir : "/";
+        if (lstat(d, &st) != 0 || !S_ISDIR(st.st_mode) || !trusted(&st)) {
+            fprintf(stderr, "%s: directory %s is not root's or can be written by others: not loaded\n", path, d);
+            return -1;
+        }
+        if (!*dir) break;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); return -1; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !trusted(&st) ||
+        st.st_dev != want->st_dev || st.st_ino != want->st_ino) {
+        fprintf(stderr, "%s: not root's, can be written by others, or changed: not loaded\n", path);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 /* The checkpoint API must come from the libcuda the pids use. An image with
  * CUDA's forward-compatibility libcuda (compat/, newer than the driver) maps
  * that one, while libcuda.so.1 here is the driver's: asked through the
  * driver's, a checkpoint returns CUDA_SUCCESS but leaves the processes'
  * device mappings (CRIU cannot dump them), and their state reads wrong, so a
  * resume skips the restore and then waits for good. Pids with no libcuda
- * mapped do not choose; without any, libcuda.so.1. */
+ * mapped do not choose; without any, libcuda.so.1. The pids' libcuda is
+ * loaded only if trusted (open_trusted): the workload picks it. */
 static int load_api(const int *pids, int n)
 {
     char lib[4096] = "libcuda.so.1", path[4096];
@@ -216,7 +255,14 @@ static int load_api(const int *pids, int n)
             return -1;
         }
     }
-    void *h = dlopen(lib, RTLD_LAZY);
+    int fd = -1;
+    char fdpath[32];
+    if (from >= 0) {
+        if ((fd = open_trusted(lib, &first)) < 0) return -1;
+        snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd);
+    }
+    void *h = dlopen(fd >= 0 ? fdpath : lib, RTLD_LAZY);
+    if (fd >= 0) close(fd);
     if (!h) { fprintf(stderr, "Cannot load %s: %s\n", lib, dlerror()); return -1; }
 
     fn_init = dlsym(h, "cuInit");

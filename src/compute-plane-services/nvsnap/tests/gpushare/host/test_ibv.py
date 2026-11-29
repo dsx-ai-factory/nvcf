@@ -1709,6 +1709,7 @@ class Ibv(unittest.TestCase):
             f.write(CKPT_STUB)
         subprocess.run(["gcc", "-shared", "-fPIC", "-I", CUDA_INC, "-o", os.path.join(t, "libcuda.so.1"),
                         os.path.join(t, "cuda.c"), os.path.join(t, "ckpt.c")], check=True)
+        os.chmod(os.path.join(t, "libcuda.so.1"), 0o755)  # the tool loads it only if others cannot write it
         subprocess.run(["gcc", "-O2", "-Wall", "-Werror", *inc, "-o", os.path.join(t, "rollback"),
                         os.path.join(t, "rollback.c"), "-ldl"],
                        check=True)
@@ -2093,7 +2094,7 @@ class Ibv(unittest.TestCase):
         except FileNotFoundError:
             pass
         d = tempfile.mkdtemp(dir=self.tmp)
-        tenv = dict(os.environ)
+        tenv = dict(os.environ, LD_LIBRARY_PATH=self.tmp)  # a TOOL_SRC tool loads from its search path
 
         def cycle(edit):
             s = subprocess.run([self.tool, "suspend", str(w.pid)], capture_output=True, text=True, timeout=120, env=tenv)
