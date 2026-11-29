@@ -96,6 +96,9 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -850,12 +853,17 @@ class InternalInstanceServiceTest {
         assertThat(instanceRequestEntity1.getStatusUpdateTime()).isNotNull();
     }
 
-    @Test
-    void updateInstanceRequestStatus_withSecondPendingFulfillmentStateWithMessageIdAndBatchWiseCheckNotEnabled_returnsSuccess() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(booleans = {false})
+    void updateInstanceRequestStatus_withSecondPendingFulfillment_enablesBatchWiseCheck(
+            Boolean initialFlag) {
         // Prepare
         InstanceRequestV2Entity instanceRequestEntity1 =
                 getInstanceRequestEntity(
                         SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity1.setCheckBatchwiseInfo(initialFlag);
+        Instant originalStatusUpdateTime = instanceRequestEntity1.getStatusUpdateTime();
 
         SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
                 new SpotInstanceRequestStatusUpdateRequest(
@@ -870,6 +878,8 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
+        when(instanceRequestV2Repository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(true);
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
                 getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
@@ -881,11 +891,18 @@ class InternalInstanceServiceTest {
 
         // Assert
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        verify(instanceRequestV2Repository)
+                .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
         verifyNoMoreInteractions(instanceRequestV2Repository);
         verify(telemetryEventClient).triggerEvent(Mockito.anyList());
         verify(sqsMessageRepository).findByRequestId(DUMMY_REQUEST_ID);
         verify(sqsMessageRepository).insert(Mockito.any());
         verifyNoMoreInteractions(sqsMessageRepository);
+        var order = Mockito.inOrder(instanceRequestV2Repository, sqsMessageRepository);
+        order.verify(instanceRequestV2Repository)
+                .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+        order.verify(sqsMessageRepository).insert(Mockito.any());
+        verifyNoInteractions(auditService);
         verify(internalInstanceServiceHelper).validateInstancePlacement(
                 statusUpdateRequest.getPlacement(), DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
 
@@ -893,8 +910,8 @@ class InternalInstanceServiceTest {
         assertThat(instanceRequestEntity1.getStatusCode()).isEqualTo(
                 PENDING_FULFILLMENT.toString());
         assertThat(instanceRequestEntity1.getStatusMessage()).isEqualTo("dummy_message");
-        assertThat(instanceRequestEntity1.getCheckBatchwiseInfo()).isNull();
-        assertThat(instanceRequestEntity1.getStatusUpdateTime()).isNotNull();
+        assertThat(instanceRequestEntity1.getCheckBatchwiseInfo()).isTrue();
+        assertThat(instanceRequestEntity1.getStatusUpdateTime()).isEqualTo(originalStatusUpdateTime);
     }
 
     // cannot-fulfill

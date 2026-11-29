@@ -48,6 +48,13 @@ public interface InstanceRequestV2Repo extends
             @Param("expectedState") String expectedState,
             @Param("expectedStatusCode") String expectedStatusCode);
 
+    @Query("UPDATE requests SET check_batchwise_info = true WHERE request_id = :requestId "
+            + "IF state IN (:openState, :activeState)")
+    ResultSet enableBatchwiseInfoIfOpenOrActive(
+            @Param("requestId") String requestId,
+            @Param("openState") String openState,
+            @Param("activeState") String activeState);
+
     /**
      * Backed by the {@code idx_requests_by_creation_day} storage-attached index.
      * Used only when {@code icms.creation-bucket-reads-enabled} is on.

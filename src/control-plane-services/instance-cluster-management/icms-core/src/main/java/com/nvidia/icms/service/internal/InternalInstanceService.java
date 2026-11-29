@@ -470,7 +470,14 @@ public class InternalInstanceService {
         validateReservationIdForRequestStateUpdate(updateRequest, instancePlacement, instanceRequestEntity,
                 cloudProvider, clusterName);
 
-        // Claim first so a losing zone cannot update request state or emit acceptance events.
+        if (instanceRequestEntity.getState() != SpotInstanceRequestState.OPEN
+                || !Objects.equals(instanceRequestEntity.getStatusCode(),
+                        SpotRequestStatusCode.PENDING_EVALUATION.toString())) {
+            enableBatchwiseInfoForAcknowledgment(instanceRequestEntity, clientId,
+                    updateRequest, cloudProvider, clusterName);
+        }
+
+        // Claim before changing request status or emitting acceptance events.
         insertMessageBatchId(updateRequest, instanceRequestEntity, clientId, cloudProvider);
 
         repairRequestAfterMessageBatchClaim(updateRequest, instanceRequestEntity,
@@ -513,6 +520,8 @@ public class InternalInstanceService {
                             errMsg, cloudProvider, clusterName);
                     throw new PreConditionFailedException(errMsg);
                 }
+                enableBatchwiseInfoForAcknowledgment(current, clientId,
+                        updateRequest, cloudProvider, clusterName);
                 return;
             }
 
@@ -523,7 +532,33 @@ public class InternalInstanceService {
             instanceRequestEntity.setCheckBatchwiseInfo(true);
             sendRequestStateUpdateEvents(instanceRequestEntity, genericMetric,
                     auditProps, entityBefore, updateRequest);
+        } else {
+            enableBatchwiseInfoForAcknowledgment(instanceRequestEntity, clientId,
+                    updateRequest, cloudProvider, clusterName);
         }
+    }
+
+    private void enableBatchwiseInfoForAcknowledgment(
+            InstanceRequestV2Entity request,
+            String clientId,
+            SpotInstanceRequestStatusUpdateRequest updateRequest,
+            CloudProvider cloudProvider,
+            @Nullable String clusterName) {
+        if (Boolean.TRUE.equals(request.getCheckBatchwiseInfo())) {
+            return;
+        }
+        if (!instanceRequestV2Repository.enableBatchwiseInfoIfOpenOrActive(request.getRequestId())) {
+            var current = instanceRequestV2Repository.findRequestById(request.getRequestId())
+                    .orElseThrow(() -> new IcmsNotFoundException(
+                            "Cannot find request with id " + request.getRequestId()));
+            String errMsg = String.format(
+                    "Request associated with given id is not in 'open' or 'active' state, "
+                            + "existing request state is '%s'", current.getState());
+            sendPreConditionFailedTelemetryEvent(current, clientId, updateRequest,
+                    errMsg, cloudProvider, clusterName);
+            throw new PreConditionFailedException(errMsg);
+        }
+        request.setCheckBatchwiseInfo(true);
     }
 
     private void updateRequestStateUpdateInDb(

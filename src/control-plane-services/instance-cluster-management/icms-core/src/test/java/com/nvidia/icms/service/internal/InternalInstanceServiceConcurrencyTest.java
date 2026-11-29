@@ -30,6 +30,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -39,6 +40,7 @@ import static org.mockito.Mockito.when;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
+import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.errors.PreConditionFailedException;
 import com.nvidia.icms.inbound.rest.model.CloudProvider;
 import com.nvidia.icms.inbound.rest.model.ResourceProvider;
@@ -73,6 +75,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -174,6 +177,169 @@ class InternalInstanceServiceConcurrencyTest {
         verify(requestRepository, never()).update(any());
         assertThat(claimedBatches).hasSize(1);
         verify(messageRepository).insert(any());
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "NULL,false", "false,false", "true,false",
+            "NULL,true", "false,true", "true,true"
+    }, nullValues = "NULL")
+    void pendingFulfillmentAcknowledgment_preservesStatusWhileEnablingBatchTracking(
+            Boolean initialFlag, boolean duplicate) {
+        var request = requestEntity(PENDING_FULFILLMENT, false);
+        request.setCheckBatchwiseInfo(initialFlag);
+        request.setStatusMessage("Existing acknowledgment");
+        Instant originalStatusTime = Instant.parse("2026-11-01T00:00:00Z");
+        request.setStatusUpdateTime(originalStatusTime);
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenReturn(Optional.of(request));
+        when(requestRepository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(true);
+        var winner = terminalBatch(PENDING_FULFILLMENT);
+        if (duplicate) {
+            claimedBatches.put("batch-1", winner);
+        }
+        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
+                .thenReturn(duplicate ? List.of(winner) : List.of());
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
+
+        assertThat(request.getCheckBatchwiseInfo()).isTrue();
+        assertThat(request.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
+        assertThat(request.getStatusCode()).isEqualTo(PENDING_FULFILLMENT.toString());
+        assertThat(request.getStatusMessage()).isEqualTo("Existing acknowledgment");
+        assertThat(request.getStatusUpdateTime()).isEqualTo(originalStatusTime);
+        assertThat(claimedBatches).containsOnlyKeys("batch-1");
+        if (Boolean.TRUE.equals(initialFlag)) {
+            verify(requestRepository, never())
+                    .enableBatchwiseInfoIfOpenOrActive(anyString());
+        } else {
+            verify(requestRepository).enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+            if (!duplicate) {
+                var order = inOrder(requestRepository, messageRepository);
+                order.verify(requestRepository)
+                        .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+                order.verify(messageRepository).insert(any());
+            }
+        }
+        if (duplicate) {
+            verify(messageRepository, never()).insert(any());
+            assertThat(claimedBatches.get("batch-1")).isSameAs(winner);
+        }
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, never()).update(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "NULL,false", "false,false", "NULL,true", "false,true"
+    }, nullValues = "NULL")
+    void enablingBatchTrackingRacingWithTermination_doesNotPersistNewBatchOrReopenRequest(
+            Boolean initialFlag, boolean duplicate) {
+        var snapshot = requestEntity(PENDING_FULFILLMENT, false);
+        snapshot.setCheckBatchwiseInfo(initialFlag);
+        var closed = requestEntity(SpotRequestStatusCode.FULFILLED, false);
+        closed.setState(SpotInstanceRequestState.CLOSED);
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID))
+                .thenReturn(Optional.of(snapshot), Optional.of(closed));
+        when(requestRepository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(false);
+        var winner = terminalBatch(PENDING_FULFILLMENT);
+        if (duplicate) {
+            claimedBatches.put("batch-1", winner);
+        }
+        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
+                .thenReturn(duplicate ? List.of(winner) : List.of());
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isZero();
+
+        assertThat(closed.getState()).isEqualTo(SpotInstanceRequestState.CLOSED);
+        assertThat(closed.getStatusCode()).isEqualTo(SpotRequestStatusCode.FULFILLED.toString());
+        assertThat(closed.getCheckBatchwiseInfo()).isFalse();
+        assertThat(snapshot.getCheckBatchwiseInfo()).isEqualTo(initialFlag);
+        verify(requestRepository, times(2)).findRequestById(DUMMY_REQUEST_ID);
+        verify(requestRepository).enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, never()).update(any());
+        verify(messageRepository, never()).insert(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @Test
+    void enablingBatchTrackingAfterRequestRemoval_reportsNotFoundWithoutPersistingBatch() {
+        var snapshot = requestEntity(PENDING_FULFILLMENT, false);
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID))
+                .thenReturn(Optional.of(snapshot), Optional.empty());
+        when(requestRepository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(false);
+
+        assertThrows(IcmsNotFoundException.class,
+                () -> tryClaim(firstService, "batch-1", 2, "zone-a"));
+
+        assertThat(claimedBatches).isEmpty();
+        verify(messageRepository, never()).insert(any());
+        verify(requestRepository, never()).update(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void initialStatusRepairLosingToPendingFulfillment_enablesMissingBatchFlag(boolean duplicate) {
+        var snapshot = requestEntity(PENDING_EVALUATION, false);
+        var advanced = requestEntity(PENDING_FULFILLMENT, false);
+        advanced.setCheckBatchwiseInfo(null);
+        advanced.setStatusMessage("Concurrent acknowledgment");
+        Instant originalStatusTime = Instant.parse("2026-11-01T00:00:00Z");
+        advanced.setStatusUpdateTime(originalStatusTime);
+        prepareRequestAdvancementDuringAcknowledgment(snapshot, advanced, duplicate);
+        when(requestRepository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(true);
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
+
+        assertThat(advanced.getCheckBatchwiseInfo()).isTrue();
+        assertThat(advanced.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
+        assertThat(advanced.getStatusCode()).isEqualTo(PENDING_FULFILLMENT.toString());
+        assertThat(advanced.getStatusMessage()).isEqualTo("Concurrent acknowledgment");
+        assertThat(advanced.getStatusUpdateTime()).isEqualTo(originalStatusTime);
+        assertThat(snapshot.getStatusCode()).isEqualTo(PENDING_EVALUATION.toString());
+        assertThat(snapshot.getCheckBatchwiseInfo()).isFalse();
+        var order = inOrder(requestRepository);
+        order.verify(requestRepository).updateStatusIfPendingEvaluation(any());
+        order.verify(requestRepository).enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+        verify(requestRepository, never()).update(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void activeFulfilledAcknowledgment_enablesBatchFlagWithoutChangingStatus(boolean duplicate) {
+        var request = requestEntity(SpotRequestStatusCode.FULFILLED, false);
+        request.setState(SpotInstanceRequestState.ACTIVE);
+        request.setStatusMessage("Completed request");
+        Instant originalStatusTime = Instant.parse("2026-11-01T00:00:00Z");
+        request.setStatusUpdateTime(originalStatusTime);
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenReturn(Optional.of(request));
+        when(requestRepository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(true);
+        var winner = terminalBatch(PENDING_FULFILLMENT);
+        if (duplicate) {
+            claimedBatches.put("batch-1", winner);
+        }
+        when(messageRepository.findByRequestId(DUMMY_REQUEST_ID))
+                .thenReturn(duplicate ? List.of(winner) : List.of());
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
+
+        assertThat(request.getCheckBatchwiseInfo()).isTrue();
+        assertThat(request.getState()).isEqualTo(SpotInstanceRequestState.ACTIVE);
+        assertThat(request.getStatusCode()).isEqualTo(SpotRequestStatusCode.FULFILLED.toString());
+        assertThat(request.getStatusMessage()).isEqualTo("Completed request");
+        assertThat(request.getStatusUpdateTime()).isEqualTo(originalStatusTime);
+        verify(requestRepository).enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        verify(requestRepository, never()).update(any());
+        assertNoRequestLifecycleEvents();
     }
 
     @ParameterizedTest
@@ -471,6 +637,13 @@ class InternalInstanceServiceConcurrencyTest {
         verify(requestRepository, never()).update(any());
         assertThat(snapshot.getStatusCode()).isEqualTo(PENDING_EVALUATION.toString());
         assertThat(snapshot.getCheckBatchwiseInfo()).isFalse();
+        verify(auditService, never()).sendAuditEventForInstanceRequest(any(), any(), any());
+        verify(telemetryEventClient, never()).triggerEvent(argThat(metrics -> metrics.stream()
+                .anyMatch(metric -> Events.STARTED_PROCESSING_INSTANCE_REQUEST.toString()
+                        .equals(metric.getEventName()))));
+    }
+
+    private void assertNoRequestLifecycleEvents() {
         verify(auditService, never()).sendAuditEventForInstanceRequest(any(), any(), any());
         verify(telemetryEventClient, never()).triggerEvent(argThat(metrics -> metrics.stream()
                 .anyMatch(metric -> Events.STARTED_PROCESSING_INSTANCE_REQUEST.toString()

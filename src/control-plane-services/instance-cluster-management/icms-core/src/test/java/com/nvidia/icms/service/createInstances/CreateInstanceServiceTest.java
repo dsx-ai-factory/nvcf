@@ -86,6 +86,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -570,6 +571,24 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
         assertEquals(1, result.stream()
                 .filter(destination -> "region-1".equalsIgnoreCase(destination.getRegion()))
                 .count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deduplicatePlatformDestinations_rejectedPublicDestinationDoesNotCoverOtherKey(
+            boolean duplicateQueue) {
+        var first = platformDestination("zone-a", "region-1", "queue-a").toBuilder()
+                .authorizedNcaIds(Set.of("*")).build();
+        var rejected = first.toBuilder().clusterId("zone-b")
+                .region(duplicateQueue ? "region-2" : "REGION-1")
+                .creationQueueUrl(duplicateQueue ? "queue-a" : "queue-b").build();
+        var alternative = first.toBuilder().clusterId("zone-c").region("region-2")
+                .creationQueueUrl("queue-b").build();
+
+        var result = createInstanceService.deduplicatePlatformDestinations(
+                new LinkedHashSet<>(List.of(first, rejected, alternative)));
+
+        assertEquals(Set.of(first, alternative), result);
     }
 
     @Test

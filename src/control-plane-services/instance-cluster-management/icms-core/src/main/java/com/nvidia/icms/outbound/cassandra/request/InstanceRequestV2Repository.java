@@ -183,6 +183,20 @@ public class InstanceRequestV2Repository {
     }
 
     @Observed
+    public boolean enableBatchwiseInfoIfOpenOrActive(String requestId) {
+        try {
+            return instanceRequestV2Repo.enableBatchwiseInfoIfOpenOrActive(requestId,
+                    SpotInstanceRequestState.OPEN.name(),
+                    SpotInstanceRequestState.ACTIVE.name()).wasApplied();
+        } catch (Exception exception) {
+            log.error("Failed to enable batch-wise request accounting, requestId - {}",
+                    requestId, exception);
+            throw new IcmsInternalServerException(String.format("%s , error: %s",
+                    REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
+        }
+    }
+
+    @Observed
     public void updateRequests(List<InstanceRequestV2Entity> entities) {
         entities.forEach(this::update);
     }

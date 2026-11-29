@@ -252,11 +252,14 @@ public class CreateInstanceService {
                         || authorizedNcaIds.contains("*");
                 // Keep legacy regional selection for public SPOT capacity. Explicitly
                 // authorized zones retain their individual queues, even in the same region.
-                if (destination.isSpot() && publicDestination
-                        && (StringUtils.isBlank(destination.getRegion())
-                        || !publicRegionsAlreadyCovered.add(
-                                StringUtils.toRootLowerCase(destination.getRegion())))) {
-                    continue;
+                if (destination.isSpot() && publicDestination) {
+                    String region = StringUtils.toRootLowerCase(destination.getRegion());
+                    if (StringUtils.isBlank(region)
+                            || publicRegionsAlreadyCovered.contains(region)
+                            || spotQueuesAlreadyCovered.contains(destination.getCreationQueueUrl())) {
+                        continue;
+                    }
+                    publicRegionsAlreadyCovered.add(region);
                 }
                 if (!destination.isSpot()
                         || spotQueuesAlreadyCovered.add(destination.getCreationQueueUrl())) {
