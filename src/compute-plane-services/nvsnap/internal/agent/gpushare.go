@@ -280,10 +280,14 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 	for {
 		select {
 		case err := <-done:
-			select {
-			case <-stalled:
-				err = fmt.Errorf("printed nothing for %s: stalled, stopped: %w", gpushareNoProgress, err)
-			default:
+			// A run that exited on its own in the instant the limit fired
+			// keeps its success; only a failure is the stall's.
+			if err != nil {
+				select {
+				case <-stalled:
+					err = fmt.Errorf("printed nothing for %s: stalled, stopped: %w", gpushareNoProgress, err)
+				default:
+				}
 			}
 			if err != nil {
 				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
