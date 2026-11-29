@@ -447,11 +447,13 @@ struct mcbind {
 VEC(struct mcobj, mcs);
 VEC(struct mcbind, mcbinds);
 VEC(struct map, mcmaps);  /* .imp: index into mcs */
-/* An allocation the app created and shares (cuMemCreate + export): the
- * driver checkpoint saves it otherwise, and on driver 610 it fails with
- * OUT_OF_MEMORY on some (a 512 MiB FlashInfer MNNVL workspace in a
- * multi-node vLLM worker). "release" saves it like a valloc and frees it;
- * "load" creates it again at the same VA with the same access. Host
+/* An allocation the app created (cuMemCreate + cuMemMap), shared or not:
+ * the driver checkpoint saves it otherwise, into the process's host
+ * memory (TensorRT-LLM's KV cache manager v2 maps its whole KV cache this
+ * way: tens of GB per rank), and on driver 610 it fails with
+ * OUT_OF_MEMORY on some shared ones (a 512 MiB FlashInfer MNNVL workspace
+ * in a multi-node vLLM worker). "release" saves it like a valloc and frees
+ * it; "load" creates it again at the same VA with the same access. Host
  * memory shared this way (NCCL's SHM transport, between GPUs without P2P)
  * too: the driver checkpoints it but cannot restore it (UNKNOWN). */
 struct xdrop {
@@ -1668,11 +1670,11 @@ static void do_release(char *reply, size_t n, const char *args)
     int nx = 0;
     size_t nxb = 0;
     if (r == CUDA_SUCCESS) {
-        what = "save shared allocation";
+        what = "save app allocation";
         r = xdrop_save_all(&nx, &nxb);
         nb += nxb;
     }
-    if (nx) logf_("release: saved and freed %d shared allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
+    if (nx) logf_("release: saved and freed %d allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
     for (int i = 0; i < n_lmaps; i++) lmaps[i].fresh = 0;  /* pre-checkpoint from now on */
     if (r == CUDA_SUCCESS) what = "write chunk list";
     if (chunk_list) {  /* durable before the checkpoint is reported done */
@@ -3387,6 +3389,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         }
     }
     pthread_mutex_unlock(&mu);
+    if (r == CUDA_SUCCESS && i < 0 && m < 0) start_ctl();  /* "release" must save it (xdrop) */
     return r;
 }
 
@@ -3869,10 +3872,10 @@ static CUresult valloc_load(struct valloc *v)
     return CUDA_SUCCESS;
 }
 
-/* ── Shared allocations of the app (see struct xdrop) ─────────────── */
+/* ── The app's own allocations (see struct xdrop) ─────────────────── */
 
-/* lmaps[k] is an allocation the app created and shares, mapped once from
- * offset 0 (mu held). */
+/* lmaps[k] is an allocation the app created, shared or not, mapped once
+ * from offset 0 (mu held). */
 static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
@@ -3881,9 +3884,7 @@ static int xd_eligible(int k)
         if (j != k && lmaps[j].h == l->h) return 0;
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
-    for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return 1;
-    return 0;
+    return 1;
 }
 
 /* "release": save and free them (mu held). */
