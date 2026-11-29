@@ -85,11 +85,12 @@ Labels:
   a multi-node instance had no process on the GPU under the gpushare library
   to capture), and `modelexpress_version` (the workload loads its weights
   through a ModelExpress older than 0.7, which cannot release its state for
-  a capture; it is not captured until it updates ModelExpress), and
-  `host_memory` (the GPU tool refused the suspend: the driver checkpoint
-  would have copied more GPU memory into host memory than the container's
-  memory limit leaves room for, and been OOM-killed; the tool rolled back and
-  the workload runs on, uncaptured). A
+  a capture; it is not captured until it updates ModelExpress). One more
+  class is a refusal that the capture alert counts: `host_memory` (the GPU
+  tool refused the suspend, because the driver checkpoint would have copied
+  more GPU memory into host memory than the container's memory limit leaves
+  room for, and been OOM-killed; the tool rolled back and the workload runs
+  on, uncaptured). A
   `workload_exited` also covers a GPU tool that ended with the workload:
   it runs in the workload's pid namespace, so the workload's exit kills it
   (`workload_exited.go` `toolLostWorkload`). Two classes are of a capture
