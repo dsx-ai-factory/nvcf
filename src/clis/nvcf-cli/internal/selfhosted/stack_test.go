@@ -234,20 +234,27 @@ func TestResolveGit_ClonesShallowToCache(t *testing.T) {
 }
 
 // TestResolveStack_GitURI_DispatchesToGitResolver verifies that git@ URIs
-// dispatch to resolveGit (not resolveLocal or resolveOCI). The clone will
-// fail (nonexistent repo), but the error must come from the git path.
+// dispatch to resolveGit (not resolveLocal or resolveOCI). The clone fails,
+// but the error must come from the git path.
 func TestResolveStack_GitURI_DispatchesToGitResolver(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not on PATH")
 	}
+	// Keep git off the network. Without this, git runs ssh to the host in the
+	// URI, and on a machine without that host in known_hosts ssh asks the
+	// host-key question on the terminal and blocks go test until answered.
+	// "false" exits non-zero at once, so the clone fails without a
+	// connection. The system config is ignored so an insteadOf rewrite
+	// cannot move the clone to HTTPS, where git would prompt for credentials.
+	t.Setenv("GIT_SSH_COMMAND", "false")
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	_, err := ResolveStack(context.Background(), StackOptions{
-		Source: "git@github.com:nonexistent/nonexistent.git",
+		Source:   "git@github.com:nonexistent/nonexistent.git",
+		CacheDir: t.TempDir(),
 	})
-	// Test expects the resolver to be called and to fail at the git clone
-	// stage (since the URL doesn't exist). The point is to verify dispatch,
-	// not network reachability.
-	assert.Error(t, err)
-	// A sentinel substring from the resolveGit error format so we know it
-	// went through the git path, not local-path Stat or OCI.
-	assert.Contains(t, err.Error(), "git ")
+	require.Error(t, err)
+	// The resolveGit clone error names the git command, so the call went
+	// through the git path, not local-path Stat or OCI.
+	assert.Contains(t, err.Error(), "git [clone ")
 }
