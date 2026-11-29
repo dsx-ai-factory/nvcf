@@ -110,7 +110,7 @@ func addUtilsProvenanceReadiness(ctx context.Context, mgr manager.Manager, kube 
 // clearance after a clean scan. It only scans while enforcement is verified: a scan taken without it proves nothing.
 func runInventoryScans(ctx context.Context, log logrus.FieldLogger, tracker *rollout.Tracker, checker *readiness.Checker,
 	lister rollout.Lister, metrics *nvcametrics.Metrics) {
-	var lastSuspects string
+	var lastState string
 	scan := func() {
 		if !checker.Status().EnforcementVerified {
 			metrics.SetUtilsProvenanceInventory(false, 0)
@@ -128,8 +128,8 @@ func runInventoryScans(ctx context.Context, log logrus.FieldLogger, tracker *rol
 		for _, s := range suspects {
 			names = append(names, s.String())
 		}
-		if key := strings.Join(names, ";"); key != lastSuspects {
-			lastSuspects = key
+		if key := inventoryLogState(names, cleared); key != lastState {
+			lastState = key
 			if len(suspects) > 0 {
 				log.WithFields(logrus.Fields{"suspects": names}).Warn("Utils provenance inventory found objects with reserved metadata " +
 					"created while enforcement was not verified. Delete and recreate them, the rollout stays closed until none remain")
@@ -193,4 +193,10 @@ func (m miniServiceTrust) UtilsTrust(ctx context.Context, namespace string) (rol
 		}, ok, nil
 	}
 	return rollout.TrustedDigests{}, false, nil
+}
+
+// inventoryLogState identifies what the inventory scan last logged. It includes the clearance so the first clean scan,
+// which has the same empty suspect list as the initial state, still logs that the inventory is cleared.
+func inventoryLogState(suspects []string, cleared bool) string {
+	return strconv.FormatBool(cleared) + "|" + strings.Join(suspects, ";")
 }

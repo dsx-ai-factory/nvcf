@@ -84,3 +84,13 @@ func TestMiniServiceTrustReadsTheRecordedDigestsOfAnInstanceNamespace(t *testing
 		assert.False(t, ok, "%s has no recorded digests", ns)
 	}
 }
+
+// A clean first scan differs from the initial state, so "inventory cleared" is logged once; an unchanged result is not
+// logged again.
+func TestInventoryLogState(t *testing.T) {
+	var initial string
+	assert.NotEqual(t, initial, inventoryLogState(nil, true))
+	assert.NotEqual(t, inventoryLogState(nil, false), inventoryLogState(nil, true))
+	assert.NotEqual(t, inventoryLogState([]string{"a"}, false), inventoryLogState(nil, true))
+	assert.Equal(t, inventoryLogState([]string{"a", "b"}, false), inventoryLogState([]string{"a", "b"}, false))
+}
