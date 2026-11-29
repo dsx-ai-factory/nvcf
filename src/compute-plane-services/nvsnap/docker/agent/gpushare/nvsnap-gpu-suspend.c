@@ -1475,11 +1475,11 @@ static int open_synced(const int *pids, int n)
 #endif
 #define GUARD_MARGIN (2LL << 30)
 
-/* A cgroup v2 file of pid's cgroup as a number: -1 for "max", -2 if it
- * cannot be read. Run without a cgroup namespace of its own, the tool sees
- * the host's path for pid; the container's mount shows the container's
- * cgroup at its root. */
-static long long cg_read(int pid, const char *file)
+/* A cgroup v2 file of pid's cgroup as a number (key: that line of a flat
+ * keyed file, as memory.stat): -1 for "max", -2 if it cannot be read. Run
+ * without a cgroup namespace of its own, the tool sees the host's path for
+ * pid; the container's mount shows the container's cgroup at its root. */
+static long long cg_read(int pid, const char *file, const char *key)
 {
     char p[1100], line[512], cg[512] = "";
     snprintf(p, sizeof(p), "/proc/%d/cgroup", pid);
@@ -1493,7 +1493,11 @@ static long long cg_read(int pid, const char *file)
         if (!(f = fopen(p, "r"))) return -2;
     }
     long long v = -2;
-    if (fgets(line, sizeof(line), f)) v = !strncmp(line, "max", 3) ? -1 : strtoll(line, NULL, 10);
+    size_t kl = key ? strlen(key) : 0;
+    while (v == -2 && fgets(line, sizeof(line), f)) {
+        if (key && (strncmp(line, key, kl) || line[kl] != ' ')) continue;
+        v = !strncmp(line + (key ? kl + 1 : 0), "max", 3) ? -1 : strtoll(line + (key ? kl + 1 : 0), NULL, 10);
+    }
     fclose(f);
     return v;
 }
@@ -1541,19 +1545,37 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
 /* After "release": the driver checkpoint copies the GPU memory the pids
  * still hold into their host memory. Refuse (-1) if that would not fit in
  * the container's memory limit, less GUARD_MARGIN: the copy would get the
- * container OOM-killed. Without NVML or a cgroup v2 limit it cannot tell,
- * says so and lets the suspend go on (0). The pids are one container's. */
+ * container OOM-killed. The headroom counts the page cache the kernel
+ * reclaims before it OOM-kills (memory.stat file less shmem: tmpfs pages
+ * cannot be dropped), or a container near its limit with cache (the
+ * store's writes, model files) is refused for nothing. Without NVML or a
+ * cgroup v2 limit it cannot tell, says so and lets the suspend go on (0).
+ *
+ * With --fabric-map it reports and does not refuse: this node has
+ * released, its peers may have too, and rolling back would wait on peer
+ * handles that peers which suspended never send. Refusing a multi-node
+ * suspend needs a decision before any node releases. The pids are one
+ * container's. */
 static int memory_guard(const int *pids, int n)
 {
     char why[128] = "";
     long long need = gpu_held(pids, n, why, sizeof(why));
-    long long max = cg_read(pids[0], "memory.max"), cur = cg_read(pids[0], "memory.current");
+    long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
+    long long file = cg_read(pids[0], "memory.stat", "file"), shmem = cg_read(pids[0], "memory.stat", "shmem");
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
     if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    long long room = max - cur;
+    long long cache = file >= 0 && shmem >= 0 && file > shmem ? file - shmem : 0;
+    long long room = max - cur + cache;
     if (need + GUARD_MARGIN <= room) {
-        printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom\n", need >> 20, room >> 20);
+        printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
+               need >> 20, room >> 20, cache >> 20);
+        return 0;
+    }
+    if (fabric_dir) {
+        printf("memory guard: the checkpoint copies %lld MiB of GPU memory into host memory, over the container's "
+               "%lld MiB headroom (less a %lld MiB margin); not refused with --fabric-map\n",
+               need >> 20, room >> 20, GUARD_MARGIN >> 20);
         return 0;
     }
     printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "

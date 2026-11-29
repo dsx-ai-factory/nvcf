@@ -17,7 +17,11 @@ read its cgroup files from a directory the test writes. The test checks that
     lock, and the rank is loaded, remapped and resumed again;
   * one that fits goes on, and the tool says how much it copies;
   * when NVML does not report the memory, the guard says it did not check
-    and the suspend goes on.
+    and the suspend goes on;
+  * page cache (memory.stat file less shmem) counts as headroom: the kernel
+    drops it before it OOM-kills; tmpfs pages (shmem) do not;
+  * with --fabric-map it reports and does not refuse: a rollback after the
+    release would wait on peer handles that peers which suspended never send.
 
 Run: python3 -I tests/gpushare/host/test_memory_guard.py
 (CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
@@ -32,7 +36,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from test_sync_open import CUDA_INC, RANK, SRC, STUB  # noqa: E402
+from test_sync_open import CUDA_INC, RANK, SRC, STUB, Driver  # noqa: E402
 
 GIB = 1 << 30
 
@@ -95,7 +99,7 @@ class MemoryGuard(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "ready")
         self.pid = p.pid
 
-    def limit(self, max_, current):
+    def limit(self, max_, current, file=0, shmem=0):
         """The rank's cgroup, as the tool will find it."""
         with open("/proc/%d/cgroup" % self.pid) as f:
             path = [l.strip()[3:] for l in f if l.startswith("0::")][0]
@@ -104,6 +108,8 @@ class MemoryGuard(unittest.TestCase):
         for name, v in (("memory.max", max_), ("memory.current", current)):
             with open(os.path.join(d, name), "w") as f:
                 f.write("%s\n" % v)
+        with open(os.path.join(d, "memory.stat"), "w") as f:
+            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\n" % (current - file, file, shmem))
 
     def tool_run(self, mib, *args):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(self.pid), NVML_STUB_MIB=str(mib))
@@ -146,7 +152,33 @@ class MemoryGuard(unittest.TestCase):
     def test_a_checkpoint_that_fits_goes_on(self):
         self.limit(8 * GIB, 1 * GIB)
         s = self.suspend_and_resume(1024)
-        self.assertIn("memory guard: checkpoint copies 1024 MiB into host memory; 7168 MiB headroom", s.stdout)
+        self.assertIn("memory guard: checkpoint copies 1024 MiB into host memory; 7168 MiB headroom "
+                      "(0 MiB of it page cache)", s.stdout)
+
+    def test_page_cache_counts_as_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB)  # near the limit, mostly cache
+        s = self.suspend_and_resume(2048)
+        self.assertIn("memory guard: checkpoint copies 2048 MiB into host memory; 6400 MiB headroom "
+                      "(6144 MiB of it page cache)", s.stdout)
+
+    def test_tmpfs_pages_are_not_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, shmem=6 * GIB)
+        s = self.refused(2048)
+        self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_a_multi_node_suspend_is_not_refused(self):
+        self.limit(8 * GIB, 1 * GIB)
+        fabric = tempfile.mkdtemp(dir=self.tmp)
+        driver = Driver(fabric, None)
+        driver.start()
+        self.addCleanup(driver.stop.set)
+        s = self.tool_run(10240, "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertIn("memory guard: the checkpoint copies 10240 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin); not refused with --fabric-map", s.stdout)
+        self.assertNotIn("refused:", s.stdout)
         self.assertIn("checkpoint=", s.stdout)
 
     def test_no_limit_goes_on(self):
