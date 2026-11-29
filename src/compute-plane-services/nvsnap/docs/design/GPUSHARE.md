@@ -628,9 +628,9 @@ rollback.
   checkpoint (`INVALID_VALUE`). So the shim saves and frees at `release` every
   app allocation, shared or not, that is mapped once from offset 0, and
   re-creates it at `load` at the same address with the same properties and
-  access. An allocation mapped more than once is left to the driver; when a
-  peer's re-import of it fails, the shim copies its contents into a new
-  allocation at the same address.
+  access. An allocation mapped more than once is left to the driver and is not
+  replaced: when a peer's re-import of it fails, the shim returns the error
+  and copies nothing.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
   checkpoint is refused.

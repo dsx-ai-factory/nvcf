@@ -356,8 +356,9 @@ struct lmap {
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
  * holds for a driver handle (see "Handle values"); ret: one from
- * cuMemRetainAllocationHandle, so the app may hold the driver's value too. */
-struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; };
+ * cuMemRetainAllocationHandle, so the app may hold the driver's value too.
+ * loaded: cur_h is already a handle of this "load" (see xdrop_load_all). */
+struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
 
 /* An fd this process exported (dup kept until "release", to identify it).
  * id 0: the handle h was not mapped yet; w_map assigns the id (NCCL exports
@@ -443,6 +444,7 @@ struct mcbind {
     int memh_released;                   /* app released memh: retain from ucva */
     CUdeviceptr ucva;
     int unbound;
+    int loaded;                          /* memh is already a handle of this "load" (see xdrop_load_all) */
 };
 VEC(struct mcobj, mcs);
 VEC(struct mcbind, mcbinds);
@@ -1676,6 +1678,8 @@ static void do_release(char *reply, size_t n, const char *args)
     }
     if (nx) logf_("release: saved and freed %d allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
     for (int i = 0; i < n_lmaps; i++) lmaps[i].fresh = 0;  /* pre-checkpoint from now on */
+    for (int i = 0; i < n_swaps; i++) swaps[i].loaded = 0;
+    for (int i = 0; i < n_mcbinds; i++) mcbinds[i].loaded = 0;
     if (r == CUDA_SUCCESS) what = "write chunk list";
     if (chunk_list) {  /* durable before the checkpoint is reported done */
         if (fclose(chunk_list) != 0 && r == CUDA_SUCCESS) r = CUDA_ERROR_FILE_NOT_FOUND;
@@ -2217,7 +2221,7 @@ static CUresult replace_alloc(int k)
     int held = 0;
     for (int j = 0; j < n_swaps; j++)
         if (swaps[j].cur_h == old) { swaps[j].cur_h = nh; held |= !swaps[j].ret; }
-    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0 }));
+    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0, 1 }));  /* nh is new: not translated again */
 out:
     pop_ctx(dev);
     return r;
@@ -3494,7 +3498,7 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1 }));
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -4034,19 +4038,22 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
     int done = i;  /* xdrops[0..done) are loaded */
     /* The new allocations take the old ones' place (as in replace_alloc).
      * Old handle values are free again and a new handle may reuse one, so
-     * each reference is translated once, from its value before this load. */
+     * each reference is translated once, from its value before the load: a
+     * retry after a partial load skips what that load already moved (loaded),
+     * whose new value may equal a pending entry's old one. */
     for (int j = 0; j < n_mcbinds; j++)
-        for (int k = 0; k < done; k++)
-            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; break; }
+        for (int k = 0; !mcbinds[j].loaded && k < done; k++)
+            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; mcbinds[j].loaded = 1; break; }
     for (int j = 0; j < n_swaps; j++)
-        for (int k = 0; k < done; k++)
+        for (int k = 0; !swaps[j].loaded && k < done; k++)
             if (swaps[j].cur_h == xdrops[k].old) {
                 swaps[j].cur_h = xdrops[k].nh;
+                swaps[j].loaded = 1;
                 if (!swaps[j].ret && !xdrops[k].app_rel) xdrops[k].app_rel = -1;  /* the app's handle */
                 break;
             }
     for (int k = 0; k < done; k++)  /* none yet: the app's handle is the old one */
-        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0 }));
+        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0, 1 }));
     /* Keep what is not loaded yet, for a retry. */
     if (done > 0) {
         memmove(xdrops, xdrops + done, (n_xdrops - done) * sizeof(*xdrops));
@@ -4241,7 +4248,7 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0 }));
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
