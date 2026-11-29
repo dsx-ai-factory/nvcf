@@ -363,6 +363,35 @@ func hasClusterValidatorEnabledChangedCheck(ctx context.Context, enabled bool,
 	}
 }
 
+// hasUtilsProvenanceChangedCheck rolls the agent when the webhook server args differ from the operator's utils
+// provenance settings. The settings come from operator flags, not from the NVCFBackend, so no other check sees a
+// change such as audit to enforce. Defaults add no args, so agents written by older operators are not rolled.
+func hasUtilsProvenanceChangedCheck(ctx context.Context, wantArgs []string,
+	getDeployment func(ctx context.Context, name string, opts metav1.GetOptions) (*appsv1.Deployment, error),
+) func() bool {
+	return func() bool {
+		log := core.GetLogger(ctx)
+		dep, err := getDeployment(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		if err != nil {
+			if !k8serrors.IsNotFound(err) {
+				log.WithError(err).Warn("failed to read the agent Deployment to compare its utils provenance settings")
+			}
+			return false
+		}
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			if c.Name != NVCAWebhookContainerName {
+				continue
+			}
+			if cmp.Equal(c.Args, wantArgs, cmpopts.EquateEmpty()) {
+				return false
+			}
+			log.Infof("Webhook utils provenance args changed from %q to %q", c.Args, wantArgs)
+			return true
+		}
+		return false
+	}
+}
+
 func (bc *BackendK8sCache) newAgentConfigChangedCheck(
 	ctx context.Context,
 	nb *nvidiaiov1.NVCFBackend,
