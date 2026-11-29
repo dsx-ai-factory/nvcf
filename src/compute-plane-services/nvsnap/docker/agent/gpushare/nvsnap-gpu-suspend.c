@@ -242,6 +242,7 @@ static int load_api(const int *pids, int n)
 {
     char lib[4096] = "libcuda.so.1", path[4096];
     struct stat st, first;
+    memset(&first, 0, sizeof(first));  /* set with from: older gcc cannot tell */
     int from = -1;
     for (int i = 0; i < n; i++) {
         if (pid_libcuda(pids[i], path, sizeof(path), &st) < 0) return -1;
