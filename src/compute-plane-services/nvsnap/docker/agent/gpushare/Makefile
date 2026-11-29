@@ -6,7 +6,8 @@
 # nvsnap-gpu-suspend: drives it and the CUDA checkpoint API.
 # libnvsnap_ibv.so: NCCL's verbs (NCCL_IBVERBS_LIB), destroyed before a
 # checkpoint and created again after it (nvsnap_ibv.c).
-# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map) and
+# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map; nvml.h:
+# the memory guard) and
 # the rdma-core headers (infiniband/verbs.h).
 
 CC ?= gcc

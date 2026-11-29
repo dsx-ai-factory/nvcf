@@ -647,6 +647,16 @@ rollback.
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
   the pod's memory limit for it.
+- Memory guard: after `release`, the driver checkpoint copies the GPU memory
+  the processes still hold into their host memory. `suspend` reads that
+  from NVML and compares it with the container's cgroup v2 headroom
+  (`memory.max` less `memory.current`). If it does not fit with a 2 GiB
+  margin, `suspend` rolls back before the lock and exits non-zero with
+  `refused: the checkpoint would copy N MiB of GPU memory into host memory,
+  over the container's M MiB headroom (less a 2048 MiB margin)`. Otherwise
+  it prints `memory guard: checkpoint copies N MiB into host memory; ...`.
+  Without NVML's per-process figures or a readable limit it says
+  `memory guard: ...; not checked` and goes on.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
