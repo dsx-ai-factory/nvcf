@@ -184,6 +184,8 @@ spec:
             # specs with paths built off this root, and kubelet runs
             # in host namespace.
             - --overlay-root={{ .Values.agent.hostPaths.nvsnapOverlays | default "/var/lib/containerd/nvsnap-overlays" }}
+            {{- $keep := .Values.agent.captureDiskKeepPercent }}
+            - --capture-disk-keep-percent={{ if or (kindIs "invalid" $keep) (eq (toString $keep) "") }}20{{ else }}{{ int $keep }}{{ end }}
             {{- with .Values.agent.criuGhostLimit }}
             - --criu-ghost-limit={{ int64 . }}
             {{- end }}
@@ -210,9 +212,6 @@ spec:
             - {{ printf "--webhook-agent-placement=%s" (dict "nodeSelector" .Values.agent.nodeSelector "nodeAffinity" .Values.agent.nodeAffinity "tolerations" .Values.agent.tolerations | toJson) | quote }}
             {{- with .Values.webhook.dynamoNamespace }}
             - --webhook-dynamo-namespace={{ . }}
-            {{- end }}
-            {{- if .Values.webhook.skipUnusedInits }}
-            - --webhook-skip-unused-inits
             {{- end }}
             {{- with .Values.webhook.dynamoLeaseTTL }}
             - --webhook-dynamo-lease-ttl={{ . }}

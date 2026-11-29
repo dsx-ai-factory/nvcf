@@ -53,6 +53,7 @@ function or checkpoint label: those are in the summary lines.
 | `nvsnap_model_cache_operations_total` | counter | `op`, `result` |
 | `nvsnap_model_cache_bytes_total` | counter | `op` |
 | `nvsnap_identity_restore_decisions_total` | counter | `decision` |
+| `nvsnap_records_retired_total` | counter | `reason` |
 
 Labels:
 
@@ -67,6 +68,9 @@ Labels:
   `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`,
   `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`,
   `restore_aborted` and `keeper_agent_stopped`.
+- `nvsnap_records_retired_total{reason}`: group records the agents retired; the reaper then reclaims their
+  checkpoints. `idle`: unused for 7 days. `disk`: retired least recently used first for a node whose checkpoint
+  disk was short.
 - `method`: `criu` (restored from a CRIU capture), `cachedir` (seeded from a
   cachedir capture, the fallback), `cold`.
 - `gpu`: the node's GPU product (`nvidia.com/gpu.product`).

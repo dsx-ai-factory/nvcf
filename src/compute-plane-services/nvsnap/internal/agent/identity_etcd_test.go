@@ -749,7 +749,7 @@ func TestLoneRestore_RegrantsBeforeRestoring(t *testing.T) {
 		return &RestoreResult{}, nil
 	}
 	before := decisions(t, identityRegranted)
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if !grantedFirst {
 		t.Fatal("the process was restored before its lease was granted again")
 	}
@@ -841,7 +841,7 @@ func TestLoneRestore_AgentRestartAdoptsIdentity(t *testing.T) {
 	}
 	refused := decisions(t, identityRefusedLiveLease)
 	handoffs := decisions(t, identityHandoffSeen)
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if decisions(t, identityRefusedLiveLease) != refused {
 		t.Fatal("the pod's own live lease was refused")
 	}
@@ -877,7 +877,7 @@ func TestLoneRestore_FlagOffRefusesIdentityRecord(t *testing.T) {
 		return nil, nil
 	}
 	before := decisions(t, identityRefusedDisabled)
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if restored || opened.Load() != 0 || decisions(t, identityRefusedDisabled) != before+1 {
 		t.Fatalf("restored %v, registry opened %d", restored, opened.Load())
 	}
@@ -921,7 +921,7 @@ func TestLoneRestore_LiveLeaseRefused(t *testing.T) {
 		return nil, nil
 	}
 	before := decisions(t, identityRefusedLiveLease)
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if restored {
 		t.Fatal("restored while the identity is live")
 	}
@@ -966,7 +966,7 @@ func TestLoneRestore_FailedRestoreRevokes(t *testing.T) {
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
 		return nil, fmt.Errorf("%w: test", errCheckpointUnavailable)
 	}
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	deadline := time.Now().Add(3 * time.Second)
 	for f.live(idLease) && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
@@ -1384,7 +1384,7 @@ func TestLoneRestore_ClaimAloneIsNotAdopted(t *testing.T) {
 		restored = true
 		return &RestoreResult{}, nil
 	}
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if restored {
 		t.Fatal("a claim alone adopted a live lease it never had granted")
 	}
@@ -1497,7 +1497,7 @@ func TestLoneRestore_ReplacedPodLeftAlone(t *testing.T) {
 		restored = true
 		return nil, nil
 	}
-	c.restore(ctx, "shared", "w-new", "stale-uid", "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", "stale-uid", "ck", "main", idKey, false)
 	if restored || opened.Load() != 0 {
 		t.Fatalf("restored %v, registry opened %d", restored, opened.Load())
 	}
@@ -1876,7 +1876,7 @@ func TestLoneRestore_PlaceholderReplacedDuringIdentitySetup(t *testing.T) {
 		restored = true
 		return &RestoreResult{}, nil
 	}
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if !replaced {
 		t.Fatal("the pod was not replaced during the identity setup")
 	}
@@ -1921,7 +1921,7 @@ func TestLoneRestore_CheckpointChangedLeftAlone(t *testing.T) {
 		t.Error("restored a pod that names another checkpoint")
 		return &RestoreResult{}, nil
 	}
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil {
 		t.Fatalf("the pod was deleted: %v", err)
 	}
@@ -2170,7 +2170,7 @@ func TestLoneRestore_ReplacedAfterTheCheck(t *testing.T) {
 		return nil, fmt.Errorf("%w: test", errPlaceholderReplaced)
 	}
 	refusals := decisions(t, identityRefusedError)
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if asked != string(pod.UID) {
 		t.Fatalf("the restore was asked for pod %q; want it bound to %q", asked, pod.UID)
 	}
@@ -2342,7 +2342,7 @@ func TestLoneRestore_RecordNotOfTheCheckpointRefused(t *testing.T) {
 				return &RestoreResult{}, nil
 			}
 			before := decisions(t, identityRefusedError)
-			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 			if restored || decisions(t, identityRefusedError) != before+1 || f.live(idLease) {
 				t.Fatalf("restored %v, refusals %v, lease live %v", restored, decisions(t, identityRefusedError)-before, f.live(idLease))
 			}
@@ -2492,7 +2492,7 @@ func TestLoneRestore_LeaseKeptWhileTheGrantIsRecorded(t *testing.T) {
 		liveAtRestore = f.live(idLease)
 		return nil, errors.New("stop here")
 	}
-	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 	if !liveAtRestore {
 		t.Fatal("the lease expired while its grant was recorded")
 	}
@@ -3025,7 +3025,7 @@ func TestLoneRestore_OwnNamespaceIdentityOnlyThere(t *testing.T) {
 				restored = true
 				return nil, errors.New("stop here")
 			}
-			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 			if restored != tc.restored {
 				t.Fatalf("restored %v; want %v", restored, tc.restored)
 			}
@@ -3114,7 +3114,7 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 				return nil, errors.New("stop here")
 			}
 			held := decisions(t, identityRefusedHeld)
-			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey)
+			c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
 			if restored != gone {
 				t.Fatalf("restored %v; want %v", restored, gone)
 			}
