@@ -390,6 +390,11 @@ VEC(struct imp, imps);
 VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
+/* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
+ * across unmap and remap: references are not counted, so one stays marked
+ * until cuMemCreate hands out its value for a new allocation (see
+ * xd_eligible). */
+VEC(CUmemGenericAllocationHandle, retained);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -3497,6 +3502,9 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
+    int k = 0;
+    while (k < n_retained && retained[k] != *h) k++;
+    if (k == n_retained) PUSH(retained, *h);
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
@@ -3900,8 +3908,8 @@ static int xd_eligible(int k)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
         if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
-    for (int j = 0; j < n_rets; j++)
-        if (rets[j].va == l->va) return 0;
+    for (int j = 0; j < n_retained; j++)
+        if (retained[j] == l->h) return 0;
     return 1;
 }
 
@@ -4271,6 +4279,7 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
+    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
