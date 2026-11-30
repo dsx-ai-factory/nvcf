@@ -244,10 +244,13 @@ func TestResolveStack_GitURI_DispatchesToGitResolver(t *testing.T) {
 	// URI, and on a machine without that host in known_hosts ssh asks the
 	// host-key question on the terminal and blocks go test until answered.
 	// "false" exits non-zero at once, so the clone fails without a
-	// connection. The system config is ignored so an insteadOf rewrite
-	// cannot move the clone to HTTPS, where git would prompt for credentials.
+	// connection. The system and global configs are ignored so an insteadOf
+	// rewrite cannot move the clone to HTTPS, where GIT_SSH_COMMAND does not
+	// apply. TestMain's HOME swap does not cover an exported GIT_CONFIG_GLOBAL
+	// or XDG_CONFIG_HOME.
 	t.Setenv("GIT_SSH_COMMAND", "false")
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	_, err := ResolveStack(context.Background(), StackOptions{
 		Source:   "git@github.com:nonexistent/nonexistent.git",
