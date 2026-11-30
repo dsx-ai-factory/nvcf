@@ -3819,15 +3819,18 @@ static CUresult valloc_save(struct valloc *v)
         if (!(v->save = malloc(v->size))) return CUDA_ERROR_OUT_OF_MEMORY;
         r = CU(cuMemcpyDtoH_v2, v->save, v->va, v->size);
     }
-    if (r == CUDA_SUCCESS) r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size);
+    int unmapped = 0;
+    if (r == CUDA_SUCCESS && (r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size)) == CUDA_SUCCESS) unmapped = 1;
     if (r == CUDA_SUCCESS && v->h) r = REAL(r_release, "cuMemRelease")(v->h);
-    if (r != CUDA_SUCCESS) {
+    if (r != CUDA_SUCCESS && !unmapped) {
         free(v->save); v->save = NULL;
         free(v->chunks); v->chunks = NULL;
         return r;
     }
+    /* Unmapped: the saved contents are all there is, so keep them for
+     * "load", also when the release failed (its handle then leaks). */
     v->dropped = 1;
-    return CUDA_SUCCESS;
+    return r;
 }
 
 static CUresult valloc_load(struct valloc *v);
@@ -3957,10 +3960,11 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
-        if (r != CUDA_SUCCESS) break;
-        PUSH(xdrops, x);
+        if (r != CUDA_SUCCESS && !x.sv.dropped) break;
+        PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
         *nb += x.size;
+        if (r != CUDA_SUCCESS) break;
     }
     return r;
 }
@@ -4004,7 +4008,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
-            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
+            /* Copied in with write access; read-only mappings get theirs after. */
+            CUmemAccessDesc rw[MAX_DEV + 1];
+            int ro = 0;
+            for (int a = 0; a < x->na; a++) {
+                rw[a] = x->acc[a];
+                ro |= rw[a].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                rw[a].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            }
+            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, rw, x->na);
             if (r == CUDA_SUCCESS) step = "copy";
             const struct valloc *v = &x->sv;
             if (r == CUDA_SUCCESS && !v->chunks && v->save) r = CU(cuMemcpyHtoD_v2, v->va, v->save, v->size);
@@ -4015,6 +4027,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 if (chunk_get(c, len) != 0) { r = CUDA_ERROR_FILE_NOT_FOUND; break; }
                 r = CU(cuMemcpyHtoD_v2, v->va + o, stage, len);
             }
+            if (r == CUDA_SUCCESS && ro) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
         }
         pop_ctx(dev);
         if (r != CUDA_SUCCESS) {

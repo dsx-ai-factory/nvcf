@@ -13,7 +13,9 @@ SPDX-License-Identifier: Apache-2.0
  * A creates 4 GiB on its GPU, reserves and maps it itself, and fills it.
  * suspend (with a store) + resume. While suspended, A's resident memory
  * must not have grown by the allocation's size. Afterwards A must see its
- * data, and its own handle must unmap and release cleanly.
+ * data, and its own handle must unmap and release cleanly. A second, 64 MiB
+ * allocation is filled, then made read-only: after resume it must read
+ * back the same (load copies with write access, then restores read-only).
  *
  * Build: gcc -O2 -I/usr/local/cuda/include -o test_own_cumem test_own_cumem.c \
  *            -L/usr/local/cuda/lib64/stubs -lcuda
@@ -28,12 +30,14 @@ SPDX-License-Identifier: Apache-2.0
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define RO (64UL << 20)  /* the read-only allocation; buf holds it */
 #define SIZE (4UL << 30)  /* well above the CUDA context the driver checkpoint also copies (~0.7 GiB on GB300) */
 #define CK(x) do { CUresult r_ = (x); if (r_ != CUDA_SUCCESS) { const char *s_ = "?"; \
     cuGetErrorString(r_, &s_); fprintf(stderr, "[%d] %s: %s\n", getpid(), #x, s_); exit(2); } } while (0)
 
 /* The app: on 'w' fill with the word that follows, on 'r' check it, on
- * 'x' unmap and release with its own handle. Replies one byte: 0 ok. */
+ * 'R' check the read-only allocation, on 'x' unmap and release with its
+ * own handle. Replies one byte: 0 ok. */
 static void child(int dev, int cmd, int rep)
 {
     CUdevice d;
@@ -50,13 +54,23 @@ static void child(int dev, int cmd, int rep)
     CK(cuMemMap(va, SIZE, 0, h, 0));
     CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemSetAccess(va, SIZE, &a, 1));
+    CUmemGenericAllocationHandle h2;
+    CUdeviceptr va2;
+    CK(cuMemCreate(&h2, RO, &p, 0));
+    CK(cuMemAddressReserve(&va2, RO, 0, 0, 0));
+    CK(cuMemMap(va2, RO, 0, h2, 0));
+    CK(cuMemSetAccess(va2, RO, &a, 1));
+    CK(cuMemsetD32(va2, 0x3c3c3c3c, RO / 4));
+    CK(cuCtxSynchronize());
+    CUmemAccessDesc r = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READ };
+    CK(cuMemSetAccess(va2, RO, &r, 1));
     static uint32_t buf[(64UL << 20) / 4];
     char c = 1;
     if (write(rep, &c, 1) != 1) exit(2);  /* ready */
     unsigned w;
     while (read(cmd, &c, 1) == 1) {
         char ok = 0;
-        if (c != 'x' && read(cmd, &w, sizeof(w)) != sizeof(w)) exit(2);
+        if (c != 'x' && c != 'R' && read(cmd, &w, sizeof(w)) != sizeof(w)) exit(2);
         if (c == 'w') {
             ok = cuMemsetD32(va, w, SIZE / 4) != CUDA_SUCCESS || cuCtxSynchronize() != CUDA_SUCCESS;
         } else if (c == 'r') {
@@ -64,6 +78,9 @@ static void child(int dev, int cmd, int rep)
                 ok = cuMemcpyDtoH(buf, va + o, sizeof(buf)) != CUDA_SUCCESS;
                 for (size_t i = 0; !ok && i < sizeof(buf) / 4; i++) ok = buf[i] != w;
             }
+        } else if (c == 'R') {
+            ok = cuMemcpyDtoH(buf, va2, RO) != CUDA_SUCCESS;
+            for (size_t i = 0; !ok && i < RO / 4; i++) ok = buf[i] != 0x3c3c3c3c;
         } else if (c == 'x') {
             ok = cuMemUnmap(va, SIZE) != CUDA_SUCCESS || cuMemRelease(h) != CUDA_SUCCESS ||
                  cuMemAddressFree(va, SIZE) != CUDA_SUCCESS;
@@ -78,7 +95,7 @@ static int pid, cmd, rep;
 static int call(char c, unsigned w)
 {
     char ok = 1;
-    if (write(cmd, &c, 1) != 1 || (c != 'x' && write(cmd, &w, sizeof(w)) != sizeof(w))) return -1;
+    if (write(cmd, &c, 1) != 1 || (c != 'x' && c != 'R' && write(cmd, &w, sizeof(w)) != sizeof(w))) return -1;
     return read(rep, &ok, 1) == 1 ? ok : -1;
 }
 
@@ -138,6 +155,7 @@ int main(int argc, char **argv)
     }
     if (!fails) EXPECT(call('r', 0x5a5a5a5a) == 0, "the data is back");
     if (!fails) EXPECT(call('w', 0x66666666) == 0 && call('r', 0x66666666) == 0, "the allocation is usable");
+    if (!fails) EXPECT(call('R', 0) == 0, "a read-only allocation reads back the same");
     if (!fails) EXPECT(call('x', 0) == 0, "the app's handle unmaps and releases");
 
     close(cmd);
