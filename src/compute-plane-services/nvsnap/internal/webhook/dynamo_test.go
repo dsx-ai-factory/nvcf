@@ -177,7 +177,7 @@ func TestDynamoNamespaceKeptForIdentityRestore(t *testing.T) {
 		{"identity restore off", nil, "nvcf-nvsnap"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &Mutator{DynamoNamespace: "nvcf-nvsnap", DynamoLeaseTTL: 60, CaptureCandidate: criuCandidates, KeepsDynamoIdentity: tc.keeps}
+			m := &Mutator{DynamoNamespace: "nvcf-nvsnap", DynamoLeaseTTL: 60, CaptureCandidate: criuCandidates, KeepsDynamoNamespace: tc.keeps}
 			pod := dynamoPod(env...)
 			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
 			got := applyPatches(t, pod, m.dynamoNamespacePatches(ctx, pod))

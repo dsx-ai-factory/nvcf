@@ -107,3 +107,31 @@ func TestAwaitTargetPods_RefusesAReplacedPlaceholder(t *testing.T) {
 		t.Errorf("no UID given (an older driver): %v", err)
 	}
 }
+
+// With the identity restore on, a worker and its frontend keep the same
+// Dynamo namespace even when only the worker could be captured alone: a
+// frontend on the node's network, or without GPUs, is not an identity
+// candidate, but it must not be moved to the fixed namespace while its
+// worker keeps its own (it would never route to the worker).
+func TestKeepsDynamoNamespace_WorkerAndFrontendAgree(t *testing.T) {
+	a := &Agent{config: Config{IdentityRestore: true}}
+	worker := idWorker("worker-0", "10.0.0.10")
+	frontend := idWorker("frontend-0", "10.0.0.11")
+	frontend.Spec.HostNetwork = true
+	frontend.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	if a.keepsDynamoIdentity(frontend) {
+		t.Fatal("setup: the host-network frontend is an identity candidate")
+	}
+	if !a.keepsDynamoNamespace(worker) || !a.keepsDynamoNamespace(frontend) {
+		t.Errorf("worker %v, frontend %v: want both to keep their namespace",
+			a.keepsDynamoNamespace(worker), a.keepsDynamoNamespace(frontend))
+	}
+	if (&Agent{}).keepsDynamoNamespace(worker) {
+		t.Error("identity restore off: the namespace is kept")
+	}
+	kube := idWorker("kube-0", "10.0.0.12")
+	kube.Spec.Containers[0].Env = append(kube.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_DISCOVERY_BACKEND", Value: "kubernetes"})
+	if a.keepsDynamoNamespace(kube) {
+		t.Error("a Kubernetes-discovery component keeps its namespace here (it is left to the shared namespace)")
+	}
+}

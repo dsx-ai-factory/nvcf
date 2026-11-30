@@ -257,6 +257,24 @@ func (a *Agent) keepsDynamoIdentity(pod *corev1.Pod) bool {
 	return b != ""
 }
 
+// keepsDynamoNamespace reports a Dynamo component that keeps its own Dynamo
+// namespace at admission (webhook KeepsDynamoNamespace): the identity
+// restore on, and the component registers in an etcd it names (etcd
+// discovery, or none set, with a literal endpoint). Unlike
+// keepsDynamoIdentity it does not ask whether this pod could be captured
+// alone (its host network, say): a worker and its frontend must keep the
+// same namespace whichever of them the restore takes.
+func (a *Agent) keepsDynamoNamespace(pod *corev1.Pod) bool {
+	if !a.identityEnabled() || !webhook.DynamoComponent(pod) {
+		return false
+	}
+	switch webhook.DynamoDiscovery(pod) {
+	case "etcd", "":
+		return dynamoEtcdEndpoints(pod) != ""
+	}
+	return false
+}
+
 // identityRestoreCandidate decides whether rank pod may be captured alone
 // with its registry identity, its companions excluded, and with which
 // backend; why says why not. This is the one decision the backends share:
