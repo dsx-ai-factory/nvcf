@@ -60,6 +60,12 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   with the defaults when nothing else crosses the tunnel). Behind `stargate-k8s-router`, these settings cover the router to
   Stargate connection; the pylon to router connection keeps the router's
   `--relay-idle-timeout-ms` and `--relay-keep-alive-ms`.
+- These Stargate flags do not change the pylon to router connection. That
+  connection uses the router's relay settings, which default to a 300 s idle
+  timeout and a 10 s keep-alive. With pylon's QUIC default idle timeout of
+  30 s, the lower of the two applies, so the router notices a pylon that
+  disappears without closing its tunnel after about 30 s, plus up to one
+  router keep-alive interval.
 
 ## Kubernetes
 
