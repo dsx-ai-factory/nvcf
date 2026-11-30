@@ -1476,7 +1476,8 @@ static int open_synced(const int *pids, int n)
 #define GUARD_MARGIN (2LL << 30)
 
 /* A cgroup v2 file of pid's cgroup as a number (key: that line of a flat
- * keyed file, as memory.stat): -1 for "max", -2 if it cannot be read. Run
+ * keyed file, as memory.stat; "a+b": the sum of those lines, from one read
+ * so they describe one moment): -1 for "max", -2 if it cannot be read. Run
  * without a cgroup namespace of its own, the tool sees the host's path for
  * pid; the container's mount shows the container's cgroup at its root. */
 static long long cg_read(int pid, const char *file, const char *key)
@@ -1493,13 +1494,21 @@ static long long cg_read(int pid, const char *file, const char *key)
         if (!(f = fopen(p, "r"))) return -2;
     }
     long long v = -2;
-    size_t kl = key ? strlen(key) : 0;
-    while (v == -2 && fgets(line, sizeof(line), f)) {
-        if (key && (strncmp(line, key, kl) || line[kl] != ' ')) continue;
-        v = !strncmp(line + (key ? kl + 1 : 0), "max", 3) ? -1 : strtoll(line + (key ? kl + 1 : 0), NULL, 10);
+    if (!key) {
+        if (fgets(line, sizeof(line), f)) v = !strncmp(line, "max", 3) ? -1 : strtoll(line, NULL, 10);
+        fclose(f);
+        return v;
+    }
+    int want = 1, got = 0;
+    for (const char *k = key; (k = strchr(k, '+')); k++) want++;
+    v = 0;
+    while (got < want && fgets(line, sizeof(line), f)) {
+        size_t kl = strcspn(line, " ");
+        for (const char *k = key; *k; k += strcspn(k, "+"), k += *k == '+')
+            if (kl == strcspn(k, "+") && !strncmp(line, k, kl)) { v += strtoll(line + kl + 1, NULL, 10); got++; }
     }
     fclose(f);
-    return v;
+    return got == want ? v : -2;
 }
 
 /* Bytes of GPU memory the pids hold, from NVML; -1 (with why) if unknown. */
@@ -1568,15 +1577,17 @@ static int memory_guard(const int *pids, int n)
 {
     char why[128] = "";
     long long need = gpu_held(pids, n, why, sizeof(why));
-    /* memory.stat before memory.current: cache that grows in between then
-     * shows only in current, and the headroom errs low. */
-    long long active = cg_read(pids[0], "memory.stat", "active_file");
-    long long inactive = cg_read(pids[0], "memory.stat", "inactive_file");
+    /* The cache read before and after memory.current, and the smaller
+     * counted: cache that grows in between shows only in current, and cache
+     * reclaimed in between only in the first read, so the headroom errs
+     * low either way. */
+    long long lru = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
     long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
+    long long lru2 = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
     if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    long long cache = active >= 0 && inactive >= 0 ? active + inactive : 0;
+    long long cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
     long long room = max - cur + cache;
     if (need + GUARD_MARGIN <= room) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
