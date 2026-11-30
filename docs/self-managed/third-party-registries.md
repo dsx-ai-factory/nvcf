@@ -167,7 +167,7 @@ REPO_PREFIX="<repo-prefix>"
 
 - If your repositories are named `nvcf/echo-server`, `nvcf/triton-server`, etc., set `REPO_PREFIX="nvcf"`
 - If your repositories are named `my-cluster/nvcf-api`, `my-cluster/nvcf-sis`, etc., set `REPO_PREFIX="my-cluster"`
-- To allow access to all repositories in the account, set `REPO_PREFIX="*"` (less secure)
+- To allow access to all repositories in the account, set the policy resource to `arn:aws:ecr:<region>:<account>:repository/*` (less secure). `REPO_PREFIX="*"` matches only repositories that have a prefix.
 
 The resulting IAM resource ARN `arn:aws:ecr:<region>:<account>:repository/<prefix>/*` will match all repositories starting with that prefix.
 
