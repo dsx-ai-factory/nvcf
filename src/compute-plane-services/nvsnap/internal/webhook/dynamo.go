@@ -38,11 +38,106 @@ const (
 // discovery and request plane through.
 var dynamoEndpointEnv = []string{"ETCD_ENDPOINTS", "NATS_SERVER"}
 
-// dynamoComponent reports a pod with a container that names a Dynamo
-// namespace.
+const (
+	dynEndpointEnv = "DYN_ENDPOINT"
+	// implicitDynamoNamespace is what NamesOwnInstance reports for a
+	// Dynamo container that names no Dynamo namespace and so runs under
+	// its pod's namespace.
+	implicitDynamoNamespace = "DYN_NAMESPACE (unset: the pod's namespace)"
+)
+
+// DynamoNamespace returns the Dynamo namespace container c of pod
+// registers under: an endpoint (--endpoint or DYN_ENDPOINT,
+// dyn://<namespace>.<component>.<endpoint>), else --namespace, else a
+// literal DYN_NAMESPACE, else, for a container that runs a Dynamo module
+// (python -m dynamo.<x>, the frontend included), the pod's own Kubernetes
+// namespace: a Dynamo deployment that sets no DYN_NAMESPACE runs under the
+// namespace its chart is installed in. ok is false for a container that is
+// not Dynamo, or whose namespace comes from a reference or is empty:
+// nvsnap cannot know it.
+func DynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, ok bool) {
+	ns, _, ok = dynamoNamespace(pod, c)
+	return ns, ok
+}
+
+// dynamoNamespace is DynamoNamespace; implicit reports the pod's
+// namespace taken because nothing names one.
+func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit, ok bool) {
+	var words []string
+	for _, a := range containerArgv(c) {
+		words = append(words, strings.Fields(a)...)
+	}
+	flag := func(name string) (string, bool) {
+		for i, w := range words {
+			if v, found := strings.CutPrefix(w, name+"="); found {
+				return v, true
+			}
+			if w == name && i+1 < len(words) {
+				return words[i+1], true
+			}
+		}
+		return "", false
+	}
+	env := func(name string) (v string, present, literal bool) {
+		for _, e := range c.Env {
+			if e.Name == name {
+				return e.Value, true, e.ValueFrom == nil
+			}
+		}
+		return "", false, false
+	}
+	ep, set := flag("--endpoint")
+	if !set {
+		v, present, literal := env(dynEndpointEnv)
+		if present && !literal {
+			return "", false, false
+		}
+		ep, set = v, present && v != ""
+	}
+	if set {
+		rest, found := strings.CutPrefix(ep, "dyn://")
+		parts := strings.Split(rest, ".")
+		if !found || len(parts) != 3 || parts[0] == "" {
+			return "", false, false
+		}
+		return parts[0], false, true
+	}
+	if v, set := flag("--namespace"); set {
+		return v, false, v != ""
+	}
+	if v, present, literal := env(dynNamespaceEnv); present {
+		return v, false, literal && v != ""
+	}
+	for i := 0; i+1 < len(words); i++ {
+		if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) {
+			return pod.Namespace, true, pod.Namespace != ""
+		}
+	}
+	return "", false, false
+}
+
+// ImplicitDynamoNamespace reports a pod whose GPU container runs Dynamo
+// without naming a Dynamo namespace (no --endpoint, --namespace or
+// DYN_NAMESPACE), so it runs under its pod's namespace and keeps that name
+// in memory across a restore.
+func ImplicitDynamoNamespace(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if _, gpu := c.Resources.Limits["nvidia.com/gpu"]; !gpu {
+			continue
+		}
+		if _, implicit, ok := dynamoNamespace(pod, c); ok && implicit {
+			return true
+		}
+	}
+	return false
+}
+
+// dynamoComponent reports a pod with a container that registers under a
+// Dynamo namespace nvsnap can read (DynamoNamespace).
 func dynamoComponent(pod *corev1.Pod) bool {
-	for _, c := range pod.Spec.Containers {
-		if literalEnv(&c, dynNamespaceEnv) != "" {
+	for i := range pod.Spec.Containers {
+		if _, ok := DynamoNamespace(pod, &pod.Spec.Containers[i]); ok {
 			return true
 		}
 	}
@@ -55,7 +150,7 @@ func dynamoComponent(pod *corev1.Pod) bool {
 // qualified with another namespace may be shared with other instances.
 func instanceLocalEndpoints(pod *corev1.Pod) bool {
 	for _, c := range pod.Spec.Containers {
-		if literalEnv(&c, dynNamespaceEnv) == "" {
+		if _, ok := DynamoNamespace(pod, &c); !ok {
 			continue
 		}
 		for _, name := range dynamoEndpointEnv {
@@ -170,8 +265,8 @@ func DynamoRestorable(pod *corev1.Pod, fixed string) bool {
 	return fixed != "" && dynamoComponent(pod) && DynamoDiscovery(pod) == "etcd" && instanceLocalEndpoints(pod)
 }
 
-// DynamoComponent reports a pod with a container that names a Dynamo
-// namespace.
+// DynamoComponent reports a pod with a container that registers under a
+// Dynamo namespace nvsnap can read (DynamoNamespace).
 func DynamoComponent(pod *corev1.Pod) bool { return dynamoComponent(pod) }
 
 // DynamoNamespaceIs reports whether every container of the pod that names
