@@ -1063,6 +1063,9 @@ func writeIdentityKeys(ctx context.Context, e identityEtcd, id *capturedIdentity
 	if err := awaitRequestPlane(ctx, slices.Compact(slices.Sorted(slices.Values(addrs))), id.TTL); err != nil {
 		return fmt.Errorf("write the identity's keys: %w", err)
 	}
+	// Each key is decided again at the write (PutOwned): one absent at the
+	// read above may have been written meanwhile by the resumed worker,
+	// under its lease, and that newer value is kept.
 	for _, k := range writes {
 		owned, err := e.PutOwned(ctx, k.Key, k.Value, id.Lease)
 		if err != nil {

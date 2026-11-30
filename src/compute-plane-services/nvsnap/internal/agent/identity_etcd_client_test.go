@@ -143,8 +143,9 @@ func TestIdentityRoundTrip_RealEtcd(t *testing.T) {
 	_ = e.Revoke(ctx, id)
 }
 
-// PutOwned against a real etcd: absent and own keys are written, another
-// lease's key is left as it is.
+// PutOwned against a real etcd: an absent key is created, a key already
+// under the lease is kept as it is (the resumed worker's newer value), and
+// another lease's key is refused.
 func TestPutOwned_RealEtcd(t *testing.T) {
 	u := os.Getenv("NVSNAP_TEST_ETCD_URL")
 	if u == "" {
@@ -169,7 +170,35 @@ func TestPutOwned_RealEtcd(t *testing.T) {
 	if ok, err := e.PutOwned(ctx, k, []byte("c"), other); err != nil || ok {
 		t.Fatalf("another lease's key: %v %v", ok, err)
 	}
-	if kv, _ := e.Get(ctx, k); kv == nil || string(kv.Value) != "b" || kv.Lease != mine {
+	if kv, _ := e.Get(ctx, k); kv == nil || string(kv.Value) != "a" || kv.Lease != mine {
 		t.Fatalf("key now %+v", kv)
+	}
+}
+
+// A key absent when writeIdentityKeys read it, then written by the resumed
+// worker under the lease while the request plane was awaited, keeps the
+// worker's value: the write decides at write time, not from the read.
+func TestPutOwned_KeepsTheWorkersNewerValue(t *testing.T) {
+	f := newFakeEtcd(t)
+	f.grant(idLease, 30)
+	f.put("v1/instances/w", "worker-new", idLease)
+	e := f.client()
+	owned, err := e.PutOwned(context.Background(), []byte("v1/instances/w"), []byte("capture-old"), idLease)
+	if err != nil || !owned {
+		t.Fatalf("PutOwned = %v, %v; want owned", owned, err)
+	}
+	if v, _ := f.value("v1/instances/w"); v != "worker-new" {
+		t.Errorf("value = %q, want the worker's %q kept", v, "worker-new")
+	}
+	if owned, _ := e.PutOwned(context.Background(), []byte("v1/instances/absent"), []byte("x"), idLease); !owned {
+		t.Error("absent key not created")
+	}
+	if v, ok := f.value("v1/instances/absent"); !ok || v != "x" {
+		t.Errorf("absent key = %q %v, want created", v, ok)
+	}
+	f.grant(idLease+1, 30)
+	f.put("v1/instances/other", "theirs", idLease+1)
+	if owned, _ := e.PutOwned(context.Background(), []byte("v1/instances/other"), []byte("x"), idLease); owned {
+		t.Error("another lease's key reported owned")
 	}
 }
