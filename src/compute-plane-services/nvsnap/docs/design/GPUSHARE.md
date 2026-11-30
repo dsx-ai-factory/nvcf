@@ -651,8 +651,9 @@ rollback.
   the processes still hold into their host memory. `suspend` reads that
   from NVML and compares it with the container's cgroup v2 headroom:
   `memory.max` less `memory.current`, plus the page cache the kernel drops
-  before it OOM-kills (`memory.stat` `file` less `shmem` and `unevictable`:
-  tmpfs and mlocked pages stay).
+  before it OOM-kills: the file LRU pages, `memory.stat` `active_file` +
+  `inactive_file` (tmpfs pages are on the anon LRUs and mlocked ones on the
+  unevictable LRU, so neither counts).
   If it does not fit with a 2 GiB margin, `suspend` rolls back before the
   lock and exits non-zero with `refused: the checkpoint would copy N MiB of
   GPU memory into host memory, over the container's M MiB headroom (less a

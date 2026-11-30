@@ -18,9 +18,10 @@ read its cgroup files from a directory the test writes. The test checks that
   * one that fits goes on, and the tool says how much it copies;
   * when NVML does not report the memory, the guard says it did not check
     and the suspend goes on;
-  * page cache (memory.stat file less shmem and unevictable) counts as
-    headroom: the kernel drops it before it OOM-kills; tmpfs and mlocked
-    pages do not;
+  * page cache (the file LRUs: memory.stat active_file + inactive_file)
+    counts as headroom: the kernel drops it before it OOM-kills; tmpfs and
+    mlocked pages are not on them and do not count, also when locked tmpfs
+    pages show in both shmem and unevictable;
   * NVML listing none of the pids (another pid namespace) is unknown, not 0;
   * with --fabric-map it reports and does not refuse: a rollback after the
     release would wait on peer handles that peers which suspended never send.
@@ -101,7 +102,11 @@ class MemoryGuard(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "ready")
         self.pid = p.pid
 
-    def limit(self, max_, current, file=0, shmem=0, unevictable=0):
+    def limit(self, max_, current, file=0, shmem=0, unevictable=0, lru=None):
+        """lru: the file LRU pages (active_file + inactive_file); by default
+        what file holds besides shmem and mlocked pages."""
+        if lru is None:
+            lru = max(file - shmem - unevictable, 0)
         """The rank's cgroup, as the tool will find it."""
         with open("/proc/%d/cgroup" % self.pid) as f:
             path = [l.strip()[3:] for l in f if l.startswith("0::")][0]
@@ -111,8 +116,8 @@ class MemoryGuard(unittest.TestCase):
             with open(os.path.join(d, name), "w") as f:
                 f.write("%s\n" % v)
         with open(os.path.join(d, "memory.stat"), "w") as f:
-            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\nunevictable %d\n"
-                    % (current - file, file, shmem, unevictable))
+            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\nactive_file %d\ninactive_file %d\n"
+                    "unevictable %d\n" % (current - file, file, shmem, lru // 2, lru - lru // 2, unevictable))
 
     def tool_run(self, mib, *args, nvml_pid=None):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib))
@@ -173,6 +178,15 @@ class MemoryGuard(unittest.TestCase):
         self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, unevictable=6 * GIB)
         s = self.refused(2048)
         self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_locked_tmpfs_pages_are_not_taken_off_twice(self):
+        # Locked /dev/shm pages count in shmem and in unevictable (a vLLM
+        # worker with 600 GB of locked shared memory); the page cache next to
+        # them still counts.
+        self.limit(16 * GIB, 16 * GIB - (256 << 20), file=9 * GIB, shmem=6 * GIB, unevictable=6 * GIB, lru=3 * GIB)
+        s = self.suspend_and_resume(512)
+        self.assertIn("memory guard: checkpoint copies 512 MiB into host memory; 3328 MiB headroom "
+                      "(3072 MiB of it page cache)", s.stdout)
 
     def test_nvml_listing_none_of_the_pids_is_not_checked(self):
         self.limit(8 * GIB, 1 * GIB)

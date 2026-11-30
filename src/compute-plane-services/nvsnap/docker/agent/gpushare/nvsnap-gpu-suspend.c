@@ -1551,11 +1551,13 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * still hold into their host memory. Refuse (-1) if that would not fit in
  * the container's memory limit, less GUARD_MARGIN: the copy would get the
  * container OOM-killed. The headroom counts the page cache the kernel
- * reclaims before it OOM-kills (memory.stat file less shmem and
- * unevictable: tmpfs and mlocked pages cannot be dropped), or a container
- * near its limit with cache (the store's writes, model files) is refused
- * for nothing. Without NVML or a
- * cgroup v2 limit it cannot tell, says so and lets the suspend go on (0).
+ * reclaims before it OOM-kills, or a container near its limit with cache
+ * (the store's writes, model files) is refused for nothing: the file LRU
+ * pages, memory.stat active_file + inactive_file. tmpfs pages sit on the
+ * anon LRUs and mlocked ones on the unevictable LRU, so neither is in it
+ * (file less shmem less unevictable takes locked /dev/shm pages off twice).
+ * Without NVML or a cgroup v2 limit it cannot tell, says so and lets the
+ * suspend go on (0).
  *
  * With --fabric-map it reports and does not refuse: this node has
  * released, its peers may have too, and rolling back would wait on peer
@@ -1568,15 +1570,13 @@ static int memory_guard(const int *pids, int n)
     long long need = gpu_held(pids, n, why, sizeof(why));
     /* memory.stat before memory.current: cache that grows in between then
      * shows only in current, and the headroom errs low. */
-    long long file = cg_read(pids[0], "memory.stat", "file"), shmem = cg_read(pids[0], "memory.stat", "shmem");
-    long long unevict = cg_read(pids[0], "memory.stat", "unevictable");
+    long long active = cg_read(pids[0], "memory.stat", "active_file");
+    long long inactive = cg_read(pids[0], "memory.stat", "inactive_file");
     long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
     if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    /* Mlocked pages are not reclaimed: unevictable comes off the cache. */
-    long long cache = file >= 0 && shmem >= 0 && file > shmem ? file - shmem - (unevict > 0 ? unevict : 0) : 0;
-    if (cache < 0) cache = 0;
+    long long cache = active >= 0 && inactive >= 0 ? active + inactive : 0;
     long long room = max - cur + cache;
     if (need + GUARD_MARGIN <= room) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
