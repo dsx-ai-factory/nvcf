@@ -213,13 +213,13 @@ func (h *Handlers) normalizeChatRequest(
 }
 
 // clientMaxWaitMs returns the caller's X-Max-Wait-Ms when it is a whole number
-// of milliseconds, else 0.
-func clientMaxWaitMs(header http.Header) uint64 {
+// of milliseconds, else nil.
+func clientMaxWaitMs(header http.Header) *uint64 {
 	wait, err := strconv.ParseUint(header.Get("X-Max-Wait-Ms"), 10, 64)
 	if err != nil {
-		return 0
+		return nil
 	}
-	return wait
+	return &wait
 }
 
 func (h *Handlers) finalizeTokenConsumption(

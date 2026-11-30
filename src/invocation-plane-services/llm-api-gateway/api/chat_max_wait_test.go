@@ -45,6 +45,7 @@ func TestChatCompletionsForwardsCappedWaitBudgetAndOverloadReason(t *testing.T) 
 	}{
 		{"under the cap", 5 * time.Second, "2000", "2000"},
 		{"clamped to the cap", 5 * time.Second, "9000", "5000"},
+		{"zero means do not wait", 5 * time.Second, "0", "0"},
 		{"no client budget", 5 * time.Second, "", ""},
 		{"not a whole number", 5 * time.Second, "1.5", ""},
 		{"cap off", 0, "2000", ""},

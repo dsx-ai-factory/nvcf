@@ -357,6 +357,10 @@ filters:
         - x-stargate-max-wait-ms
 ```
 
+When the LLM API Gateway sets `STARGATE_MAX_CLIENT_WAIT`, it caps
+`x-max-wait-ms` on `/v1/chat/completions` before Stargate. To let callers set a
+wait budget there, do not remove `x-max-wait-ms` on that path.
+
 The gateway-routes chart does not expose a value for this filter. Use an
 equivalent policy at an external edge or maintain a route override. Preserve
 `x-multi-turn-session-id`; clients can use it for session affinity. Chat

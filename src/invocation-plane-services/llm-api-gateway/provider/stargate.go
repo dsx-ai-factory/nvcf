@@ -362,8 +362,8 @@ func (p *StargateProvider) newOutboundRequest(
 	inputTokens := routingTokenEstimate(request)
 	req.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
 	req.Header.Set(headerTokenEstimate, strconv.Itoa(inputTokens))
-	if p.maxClientWaitMs > 0 && request.MaxWaitMs > 0 {
-		req.Header.Set(headerMaxWaitMs, strconv.FormatUint(min(request.MaxWaitMs, p.maxClientWaitMs), 10))
+	if p.maxClientWaitMs > 0 && request.MaxWaitMs != nil {
+		req.Header.Set(headerMaxWaitMs, strconv.FormatUint(min(*request.MaxWaitMs, p.maxClientWaitMs), 10))
 	}
 
 	return req, nil
