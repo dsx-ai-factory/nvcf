@@ -3498,7 +3498,9 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, 0 }));
+    /* Retained between a partial load and its retry: *h is already this
+     * load's (see xdrop_load_all), not to be translated again. */
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -3879,7 +3881,12 @@ static CUresult valloc_load(struct valloc *v)
 /* ── The app's own allocations (see struct xdrop) ─────────────────── */
 
 /* lmaps[k] is an allocation the app created, shared or not, mapped once
- * from offset 0 (mu held). */
+ * from offset 0 (mu held); the driver maps an allocation only whole
+ * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
+ * nobody and has retained a handle of
+ * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
+ * still holds would keep the old memory past "release", and handle
+ * references are not counted here. */
 static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
@@ -3888,6 +3895,10 @@ static int xd_eligible(int k)
         if (j != k && lmaps[j].h == l->h) return 0;
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
+    for (int x = 0; x < n_xregs; x++)
+        if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
+    for (int j = 0; j < n_rets; j++)
+        if (rets[j].va == l->va) return 0;
     return 1;
 }
 
