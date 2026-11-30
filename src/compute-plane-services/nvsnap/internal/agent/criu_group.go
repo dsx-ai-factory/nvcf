@@ -776,10 +776,17 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return c.companionsUnknown(ctx, criuGroupKeyDriver(instanceConfigURI(ranks), scope, drv), leader, len(ranks), err, log)
 	}
 	c.companionFailures.Delete(leader.UID)
-	if why, err := a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0); err != nil || why != "" {
-		if err != nil {
-			why = err.Error()
-		}
+	why, err := a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0)
+	if err == nil && why == "" {
+		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
+	}
+	if err != nil {
+		// Not read (a controller, the namespace's pods): tried again on the
+		// pod's next event, as the check before the hold does.
+		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
+		return true
+	}
+	if why != "" {
 		log.WithField("reason", why).Info("CRIU group capture: skipped; the instance starts from the caches")
 		return false
 	}
@@ -925,7 +932,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	if again, skip := c.sharedRecheck(ctx, leader, alone, log); skip {
 		return again
 	}
-	if why, err := a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0); err != nil {
+	why, err = a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0)
+	if err == nil && why == "" {
+		why, err = a.replicasShareCompanions(ctx, leader, nil, lonePod(leader), len(companions) > 0, false)
+	}
+	if err != nil {
 		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
 		return true
 	} else if why != "" {
@@ -1773,14 +1784,21 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return false
 	}
-	if why == "" && kubeDiscoveryRank(leader) {
+	if why == "" {
 		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 		if gerr != nil {
 			log.WithError(gerr).Warn("CRIU group restore: cannot read the record; trying again on the leader's next event")
 			c.attempted.Delete("restore/" + string(leader.UID))
 			return false
 		}
-		why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
+		if kubeDiscoveryRank(leader) {
+			why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
+		}
+		if err == nil && why == "" {
+			// A placeholder carries the group's annotations, not the cache
+			// rank stamps: the record says how many GPU ranks it has.
+			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
+		}
 		if err != nil {
 			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
 			c.attempted.Delete("restore/" + string(leader.UID))

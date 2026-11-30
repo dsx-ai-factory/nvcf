@@ -2170,11 +2170,11 @@ static CUresult replace_alloc(int k)
     CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &p, old);
     if (r != CUDA_SUCCESS) return r;
     if (l->off || p.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
-    CUmemAccessDesc a[MAX_DEV], own = { { CU_MEM_LOCATION_TYPE_DEVICE, p.location.id }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a[MAX_DEV], own = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = p.location.id }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     int na = 0, ndev = 0;
     CU(cuDeviceGetCount, &ndev);
     for (int d = 0; d < ndev && d < MAX_DEV; d++) {
-        CUmemLocation loc = { CU_MEM_LOCATION_TYPE_DEVICE, d };
+        CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
         unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
         if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
             a[na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };
@@ -3536,7 +3536,7 @@ static __typeof__(&cuIpcCloseMemHandle) r_ipc_close;
 
 static CUmemAccessDesc rw_on(CUdevice dev)
 {
-    CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     return a;
 }
 
@@ -3558,7 +3558,7 @@ static int valloc_access(CUdevice dev, CUmemAccessDesc *a)
 static CUmemAllocationProp valloc_prop(CUdevice dev)
 {
     CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-        .location = { CU_MEM_LOCATION_TYPE_DEVICE, dev },
+        .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev },
         .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
     return p;
 }
@@ -3910,7 +3910,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         CU(cuDeviceGetCount, &ndev);
         x.sv.dev = host ? -1 : x.prop.location.id;
         for (int d = 0; d < ndev && d < MAX_DEV; d++) {
-            CUmemLocation loc = { CU_MEM_LOCATION_TYPE_DEVICE, d };
+            CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
             unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
             if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE) {
                 x.acc[x.na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };

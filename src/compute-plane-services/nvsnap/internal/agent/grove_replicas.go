@@ -223,6 +223,90 @@ func (a *Agent) kubeSharedCompanions(ctx context.Context, pod *corev1.Pod, pods 
 	return "", nil
 }
 
+// replicasShareCompanions says why the instance of pod, one GPU pod (lone:
+// rank 0 of 1) with companions, may not be captured or restored: other GPU
+// pods use, or will use, the namespace's companions (an etcd, a NATS, a
+// frontend), and holding or restoring them for one instance would stop or
+// replace what the others use. It does not depend on recognizing the
+// workload (a Dynamo worker that names no DYN_NAMESPACE is not seen by the
+// Dynamo guards):
+//   - its controller (a StatefulSet, a ReplicaSet) wants more than one
+//     replica: siblings run, or will be created during the capture;
+//   - another GPU pod of the namespace that has not ended runs (another
+//     revision of a Deployment, another workload). For a capture
+//     (restore false) a terminating one counts too: its engine may still
+//     run (preStop) and use the companions. A restore does not count it:
+//     replacements are admitted whatever order the old pods go in.
+//
+// "" for an instance of several ranks or without companions. A controller
+// that cannot be read is an error, so the caller does not go ahead. With no
+// pods given the namespace's pods are listed now.
+func (a *Agent) replicasShareCompanions(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod, lone, companions, restore bool) (string, error) {
+	if !lone || !companions {
+		return "", nil
+	}
+	if ctrl := metav1.GetControllerOf(pod); ctrl != nil {
+		var want *int32
+		switch ctrl.Kind {
+		case "StatefulSet":
+			sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, ctrl.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", fmt.Errorf("read StatefulSet %s: %w", ctrl.Name, err)
+			}
+			want = sts.Spec.Replicas
+		case "ReplicaSet":
+			rs, err := a.kubeClient.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ctrl.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", fmt.Errorf("read ReplicaSet %s: %w", ctrl.Name, err)
+			}
+			want = rs.Spec.Replicas
+		}
+		if want != nil && *want > 1 {
+			return fmt.Sprintf("its %s %s runs %d replicas, which use the same companions; a capture or restore of one with its companions would stop or replace what the others use", ctrl.Kind, ctrl.Name, *want), nil
+		}
+	}
+	if pods == nil {
+		list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return "", fmt.Errorf("list the namespace's pods: %w", err)
+		}
+		pods = list.Items
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.UID == pod.UID || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || !requestsGPU(p) {
+			continue
+		}
+		if restore && p.DeletionTimestamp != nil {
+			continue
+		}
+		return fmt.Sprintf("GPU pod %s of the namespace runs and may use the same companions; a capture or restore of this instance with its companions would stop or replace what it uses", p.Name), nil
+	}
+	return "", nil
+}
+
+// lonePod reports whether pod is an instance of one pod, as the webhook
+// stamped it (rank 0 of 1).
+func lonePod(pod *corev1.Pod) bool {
+	_, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+	return ranked && size == 1
+}
+
+// recordGPURanks returns how many GPU ranks group record d holds: its size
+// counts every member, companions included (companion.<i> "true").
+func recordGPURanks(d map[string]string) int {
+	n, err := strconv.Atoi(d["size"])
+	if err != nil {
+		return 0
+	}
+	for k, v := range d {
+		if strings.HasPrefix(k, "companion.") && v == "true" {
+			n--
+		}
+	}
+	return n
+}
+
 // recordHasCompanions reports a group record that captured companions.
 func recordHasCompanions(d map[string]string) bool {
 	for k, v := range d {
