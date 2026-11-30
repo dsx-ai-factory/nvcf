@@ -617,6 +617,20 @@ rollback.
     `DIR/out` and waits for `DIR/in` (all nodes' `out` files concatenated) to
     re-import from at `remap`. The driver must remove `DIR/out` and `DIR/in`
     before `resume`, or a stale list from the previous cycle is merged.
+  - Memory vote (`suspend --memory-vote MS`): after `release`, each node
+    writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
+    (`<attempt>` is the quiesce attempt that got `go`; headroom `-1`: no
+    limit, `-2` with `unknown`: NVML or the limit cannot be read), and waits
+    for `DIR/md`, `<attempt> go` or `<attempt> abort`. The driver answers
+    once every node has voted: `abort` if any voted `refuse` (how it counts
+    `unknown` is its choice), else `go`, the same verdict to every node. On
+    `abort` every node prints a `refused:` line and rolls back: `load`, the
+    handle exchange, `remap`, then its launches stay held until every node
+    has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
+    no node runs multicast work before another has bound it. The driver
+    must keep serving the exchange and sync-open after an `abort`. A node
+    with no verdict by `--timeout-ms` rewrites a `fit` as `refuse`, follows
+    a `go` that arrives within 20 s after that, and otherwise rolls back.
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.
 - The app's own cuMem allocations: the driver checkpoint copies any it is
@@ -663,14 +677,15 @@ rollback.
   MiB into host memory; ...`. Without NVML's per-process figures (also when
   NVML lists none of the pids: another pid namespace) or a readable limit it
   says `memory guard: ...; not checked` and goes on.
-  With `--fabric-map` it refuses only when the session has one GPU member,
+  With `--fabric-map` and `--memory-vote`, the nodes vote (see the memory
+  vote above) and one refusal rolls every node back. Without
+  `--memory-vote`, it refuses only when the session has one GPU member,
   which whoever drives the session writes to `DIR/members` (a group
   capture's only GPU pod): its rollback waits on no peer. With more members,
   or no `DIR/members`, it reports an overrun (`...; not refused in a
   --fabric-map session of ...`) and goes on: by then this node, and maybe its
   peers, have released, and a rollback would wait on handles that peers
-  which suspended never send. Refusing a multi-node suspend needs a decision
-  before any node releases.
+  which suspended never send.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
