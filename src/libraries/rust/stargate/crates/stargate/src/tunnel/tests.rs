@@ -563,6 +563,144 @@ async fn reverse_tunnel_liveness_keeps_quiet_tunnel_and_detects_vanished_peer() 
     client.close(0u32.into(), b"test complete");
 }
 
+/// Short liveness for listener tests. The client keeps quinn's 30 s idle
+/// timeout, so a close well inside that bound can only come from the idle
+/// timeout the listener advertised.
+const LISTENER_TEST_LIVENESS: super::ReverseTunnelLiveness = super::ReverseTunnelLiveness {
+    keep_alive_interval: Duration::from_millis(100),
+    max_idle_timeout: Duration::from_millis(500),
+};
+
+/// Connects a quinn-default client, like a Pylon without its own liveness
+/// settings, to a running reverse listener through a cuttable relay. A quiet
+/// tunnel must outlive several idle timeouts, and once the path is cut it must
+/// time out on the listener's short idle timeout.
+async fn assert_listener_applies_liveness(
+    listener_addr: SocketAddr,
+    client_config: ClientConfig,
+    server_name: &str,
+) {
+    let liveness = LISTENER_TEST_LIVENESS;
+    let cut = tokio_util::sync::CancellationToken::new();
+    let relay_addr = spawn_cuttable_udp_relay(listener_addr, cut.clone()).await;
+    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(client_config);
+    // The listener waits for a handshake stream that never comes, so the
+    // connection stays open until liveness closes it.
+    let connection = client
+        .connect(relay_addr, server_name)
+        .unwrap()
+        .await
+        .expect("client should connect to the reverse listener through the relay");
+
+    tokio::time::sleep(liveness.max_idle_timeout * 3).await;
+    assert!(
+        connection.close_reason().is_none(),
+        "listener keep-alive should hold a quiet tunnel open: {:?}",
+        connection.close_reason()
+    );
+
+    cut.cancel();
+    let reason = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("tunnel should time out on the listener's idle timeout, not the 30 s default");
+    assert!(
+        matches!(reason, quinn::ConnectionError::TimedOut),
+        "tunnel should close on idle timeout, got {reason:?}"
+    );
+    client.close(0u32.into(), b"test complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_listener_applies_liveness_to_accepted_tunnels() {
+    install_crypto_provider();
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.reverse_tunnel_liveness = LISTENER_TEST_LIVENESS;
+    });
+    let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
+    let addr = proxy
+        .start_reverse_listener(
+            Arc::new(StargateState::new()),
+            tasks.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+
+    assert_listener_applies_liveness(
+        addr,
+        build_client_config(None, true, TunnelTransportProtocol::RawQuic).expect("client config"),
+        "stargate",
+    )
+    .await;
+
+    tasks.begin_shutdown();
+}
+
+/// The TLS reload task rebuilds the listener's server config, so a rotated
+/// identity must keep serving the configured liveness settings.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_listener_keeps_liveness_after_tls_reload() {
+    install_crypto_provider();
+    let root = tempfile::TempDir::new().expect("create TLS test directory");
+    let (first_cert, first_key) =
+        stargate_tls::generate_self_signed_cert().expect("first identity should generate");
+    let (second_cert, second_key) =
+        stargate_tls::generate_self_signed_cert().expect("second identity should generate");
+    install_projected_identity(root.path(), "..2026_01", &first_cert, &first_key);
+
+    let reloader = stargate_tls::ServerIdentityReloader::load(
+        root.path().join("tls.crt"),
+        root.path().join("tls.key"),
+    )
+    .expect("initial identity should load");
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.server_tls_identity = reloader.current_identity().clone();
+        config.tls_cert_pem = Some(first_cert.clone());
+        config.server_identity_reloader = Some(reloader.clone());
+        config.tls_reload_interval = Duration::from_millis(20);
+        config.quic_insecure = false;
+        config.reverse_tunnel_liveness = LISTENER_TEST_LIVENESS;
+    });
+    let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
+    let addr = proxy
+        .start_reverse_listener(
+            Arc::new(StargateState::new()),
+            tasks.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+
+    install_projected_identity(root.path(), "..2026_02", &second_cert, &second_key);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reverse_handshake_trusting(addr, &second_cert)
+        .await
+        .is_err()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rotated identity was never served"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_listener_applies_liveness(
+        addr,
+        build_client_config(Some(&second_cert), false, TunnelTransportProtocol::RawQuic)
+            .expect("client config"),
+        "localhost",
+    )
+    .await;
+
+    tasks.begin_shutdown();
+}
+
 async fn negotiate_alpn(
     client_config: ClientConfig,
     server_config: quinn::ServerConfig,
