@@ -14,6 +14,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,13 +41,16 @@ type restoredRef struct {
 	container  string
 	checkpoint string // a lone restore
 	group      string // a rank of a group restore
+	// failed: a lone restore whose failure is recorded already, its
+	// placeholder not yet disposed of (restoreRecord.Failed).
+	failed bool
 }
 
 // restoredBy returns what the agent restored into pod, or false when it
 // restored nothing there, whatever the pod's annotations say.
 func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (restoredRef, bool, error) {
 	if rec, ok := c.restoredRecordOf(pod.UID); ok {
-		return restoredRef{container: rec.Container, checkpoint: rec.Checkpoint}, true, nil
+		return restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed}, true, nil
 	}
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
 	if key == "" || !isGroupPlaceholder(pod) {
@@ -61,7 +65,7 @@ func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (res
 
 // considerRestored checks a restored pod's engine.
 func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod) {
-	if pod.Annotations[webhook.CRIURestoredAnnotation] == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+	if pod.Annotations[webhook.CRIURestoredAnnotation] == "" || coldStarted(pod) || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
 		return
 	}
 	if _, busy := c.attempted.LoadOrStore("watch/"+string(pod.UID), struct{}{}); busy {
@@ -77,9 +81,16 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 		if !ok {
 			return // not a restore of this agent's: nothing to watch
 		}
+		if ref.group == "" && ref.failed {
+			// Its failure is recorded; only its disposal is left, whatever
+			// the engine probe would say now.
+			c.failRestored(ctx, pod, ref, errors.New("the restored engine died; disposing of its placeholder again"))
+			return
+		}
 		reason, sure := c.restoredEngineGone(ctx, pod, ref.container)
 		if reason == "" {
 			c.goneSince.Delete(pod.UID)
+			c.considerVerify(ctx, pod, ref)
 			return
 		}
 		if !sure {
@@ -157,22 +168,58 @@ func onlyPlaceholderLeft(procBase string, hostPID int) bool {
 // restore (ref), not from the pod.
 func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, ref restoredRef, cause error) {
 	ctx = context.WithoutCancel(ctx)
+	if ref.group == "" && ref.failed {
+		// Recorded already: only the disposal is left to do.
+		c.disposeFailedRestored(ctx, pod, ref, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": ref.checkpoint}))
+		return
+	}
+	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
 	if ref.group != "" {
 		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
 		return
 	}
 	id := ref.checkpoint
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": id})
-	log.WithError(cause).Error("CRIU restore failed after it ran; blocking the checkpoint and deleting the pod so its replacement starts fresh")
-	if err := c.markFailed(ctx, id, cause); err != nil {
-		log.WithError(err).Error("CRIU restore: could not block the checkpoint")
+	// Only a record of this checkpoint is touched (recordFailure).
+	if fault := onFaultyGPU(cause); fault != nil {
+		log.WithError(cause).Warn("CRIU restore failed after it ran, on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
+		if key := pod.Annotations[webhook.CRIUGroupAnnotation]; key != "" {
+			if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool { return recordGPUFault(d, id, fault) }); err != nil && !apierrors.IsNotFound(err) {
+				log.WithError(err).Warn("CRIU restore: cannot update the group record")
+			}
+		}
+	} else if c.failedRestoreBlocks(ctx, pod.Annotations[webhook.CRIUGroupAnnotation], id, cause, log) {
+		log.WithError(cause).Error("CRIU restore failed after it ran; blocking the checkpoint and deleting the pod so its replacement starts fresh")
+		if err := c.markFailed(ctx, id, cause); err != nil {
+			log.WithError(err).Error("CRIU restore: could not block the checkpoint")
+		}
+	} else {
+		log.WithError(cause).Error("CRIU restore failed after it ran; its capture was verified, so it is kept and the replacement restores from it again")
 	}
-	if key := pod.Annotations[webhook.CRIUGroupAnnotation]; key != "" {
-		// Only a record of this checkpoint is touched (recordFailure).
-		_ = c.updateGroupRecord(ctx, key, func(d map[string]string) bool { return recordFailure(d, id, true, cause) })
+	c.disposeFailedRestored(ctx, pod, ref, log)
+}
+
+// disposeFailedRestored disposes of the placeholder of a lone restore
+// whose engine died, its failure recorded, and then drops the restore's
+// record. A placeholder not settled (it could not be read or deleted)
+// keeps its record, marked failed, so a later event or the next agent
+// retries the disposal without recording the failure again.
+func (c *criuAutoRestorer) disposeFailedRestored(ctx context.Context, pod *corev1.Pod, ref restoredRef, log *logrus.Entry) {
+	container := ref.container
+	if container == "" {
+		container = pod.Annotations[webhook.CRIURestoreContainerAnnotation]
 	}
+	if !c.a.disposeFailedPlaceholder(ctx, pod.Namespace, pod.Name, pod.UID, container, log) {
+		if rec, ok := c.restoredRecordOf(pod.UID); ok && !rec.Failed {
+			rec.Failed = true
+			if err := c.recordRestore(pod.UID, rec); err != nil {
+				log.WithError(err).Error("CRIU restore: cannot mark the restore record failed; the failure may be recorded again")
+			}
+		}
+		log.Warn("CRIU restore: the failed placeholder is not disposed of yet; its record is kept, and the disposal is tried again on its next event")
+		return
+	}
+	// Dropped after: an agent that stops before the pod is marked or gone
+	// finds the record, and the dead engine, again.
 	c.dropRestoreRecord(pod.UID)
-	if err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		log.WithError(err).Error("CRIU restore: could not delete the pod")
-	}
 }

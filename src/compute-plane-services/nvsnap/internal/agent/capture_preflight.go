@@ -12,8 +12,8 @@ package agent
 //
 // Spec checks read the pod (probes, sidecars, the pid namespace); host
 // checks run on the member's node and read its container's processes
-// (deleted files the dump must save, the memory it dumps, the node bundle
-// its tools run from). A finding that
+// (deleted files the dump must save, RDMA devices and MPTCP sockets it
+// cannot, the memory it dumps, the node bundle its tools run from). A finding that
 // blocks skips the capture before it is claimed; the others are logged.
 // GET /v1/capture-preflight/{namespace}/{pod} reports on the instance whose
 // rank 0 is pod, on demand.
@@ -22,19 +22,24 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -61,6 +66,14 @@ type PreflightFinding struct {
 	Severity  string `json:"severity"`
 	Check     string `json:"check"`
 	Detail    string `json:"detail"`
+	// PID is the process an RDMA finding is about (host numbering).
+	PID int `json:"pid,omitempty"`
+	// Node, DiskBytes and DiskRoom are a disk finding's node, the bytes the
+	// member's capture writes there and the room the node has
+	// (capture_disk.go).
+	Node      string `json:"node,omitempty"`
+	DiskBytes int64  `json:"diskBytes,omitempty"`
+	DiskRoom  int64  `json:"diskRoom,omitempty"`
 }
 
 // PreflightReport is the preflight of one instance.
@@ -83,6 +96,26 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 	return out
 }
 
+// configurationRefusal is why the blocking findings fs refuse every
+// capture of the configuration, not only of this instance; "" when they
+// may not. A socket a checkpoint cannot save (MPTCP) is opened by the
+// program itself, so every pod of the configuration holds one. The other
+// blocks can clear: a pod restarted after an agent upgrade (bundle, a
+// read-only ghost file), RDMA devices released, an operator opting a
+// companion in (liveness).
+func configurationRefusal(fs []PreflightFinding) string {
+	var why []string
+	for _, f := range fs {
+		if f.Severity == preflightBlock && f.Check == "socket" {
+			why = append(why, f.Pod+": "+f.Detail)
+		}
+	}
+	if len(why) == 0 {
+		return ""
+	}
+	return "preflight: " + strings.Join(why, "; ")
+}
+
 // podPreflight is the spec checks of member pod, whose container is
 // dumped; rank marks a GPU rank.
 func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []PreflightFinding {
@@ -101,6 +134,14 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	}
 	if rank && !a.gpushareEnabledFor(pod) {
 		add(container, preflightBlock, "gpushare", "a GPU rank without the gpushare library: its GPU memory cannot be saved")
+	}
+	// An opted-in engine (nixlOptIn) that spans nodes is refused
+	// nixl-pause by its spec too: its processes may not show it (a fabric
+	// annotation "false", a renamed process).
+	if opted, _ := nixlOptInFromPod(a.nixlPauseOn(), pod, container); rank && opted {
+		if why := webhook.EngineSpansPods(pod); why != "" {
+			add(container, preflightBlock, "nixl-pause", "the pod opted in to nixl-pause, but its engine spans nodes ("+why+"); nixl-pause is not supported for an engine that spans nodes yet")
+		}
 	}
 	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
 		add("", preflightInfo, "shared-pid-namespace", "the containers share one pid namespace: the restore recreates the dumped container's pids beside the sidecars' own")
@@ -146,18 +187,248 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 	if err != nil {
 		return nil, err
 	}
-	ghosts, anon := map[string]ghostFile{}, int64(0)
-	for _, pid := range pids {
-		deletedFiles(procBase, pid, ghosts)
-		anon += anonymousBytes(procBase, pid)
-	}
-	fs := ghostFindings(pod, container, ghosts, anon, a.ghostLimit())
+	return a.containerFindings(ctx, procBase, int(info.PID), pids, ns, pod, container), nil
+}
+
+// containerFindings is the host checks of the container whose init is
+// initPID and whose processes are pids: what its processes hold, its node
+// bundle, and what the capture releases before its suspend
+// (releaseFindings).
+func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID int, pids []int, ns, pod, container string) []PreflightFinding {
+	fs := processFindings(procBase, pids, pod, container, a.ghostLimit())
+	fs = append(fs, a.diskFindings(procBase, initPID, pids, pod, container)...)
 	// The capture runs its tools from the node bundle mounted in the
-	// container, and only there (bundle_tools.go).
-	if _, err := bundleToolsOf(procBase, int(info.PID), a.bundleVersionsDir()); err != nil {
-		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "bundle", Detail: err.Error()})
+	// container, and only there (bundle_tools.go). A companion that started
+	// before its version was mounted here has it mounted into it, when the
+	// version is staged on this node (companion_tools.go).
+	if err := a.ensureCompanionToolsIn(procBase, initPID); err != nil {
+		a.log.WithError(err).WithField("pod", ns+"/"+pod).Warn("node bundle: cannot mount the tools into a pod without GPUs yet; its capture waits for them")
 	}
-	return fs, nil
+	tools, err := bundleToolsOf(procBase, initPID, a.bundleVersionsDir())
+	if err != nil {
+		return append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "bundle", Detail: err.Error()})
+	}
+	return a.releaseFindings(ctx, fs, tools.gpuToolText(), procBase, initPID, ns, pod, container)
+}
+
+// releaseFindings applies to a container's findings fs what the capture
+// releases before its suspend, with a GPU tool (its text, toolText) that
+// can: ModelExpress's RDMA (mx-pause) and, for a pod that opted in
+// (nixlOptIn), the NIXL KV connector's (nixl-pause). sessionHostPID is the
+// container's init. A pod that asked for nixl-pause but is not opted in
+// gets a finding saying why, when RDMA blocks its capture.
+func (a *Agent) releaseFindings(ctx context.Context, fs []PreflightFinding, toolText, procBase string, sessionHostPID int, ns, pod, container string) []PreflightFinding {
+	if gpushareMXSupported(toolText) {
+		fs = releasedByMXPause(fs, mxPausable(procBase, sessionHostPID))
+	}
+	if !gpushareNIXLSupported(toolText) {
+		return fs
+	}
+	optedIn, why := a.nixlOptIn(ctx, ns, pod, container)
+	if !optedIn {
+		if why != "" && slices.ContainsFunc(fs, func(f PreflightFinding) bool { return f.Check == "rdma" && f.Severity == preflightBlock }) {
+			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "nixl-pause",
+				Detail: "the pod's RDMA is not released for the capture: " + why})
+		}
+		return fs
+	}
+	return nixlPauseFindings(fs, nixlGPUProcesses(procBase, sessionHostPID),
+		nixlPauseLimit(procBase, sessionPIDs(procBase, sessionHostPID), "", 1), pod, container)
+}
+
+// processFindings is the host checks of a container's processes pids.
+func processFindings(procBase string, pids []int, pod, container string, ghostLimit int64) []PreflightFinding {
+	ghosts, anon, rdma := map[string]ghostFile{}, int64(0), map[int][]string{}
+	var sockets socketScan
+	for _, pid := range pids {
+		// The host check reports what it could see; the disk estimate
+		// (capture_disk.go) fails on a file it could not size.
+		_ = deletedFiles(procBase, pid, ghosts)
+		anon += anonymousBytes(procBase, pid)
+		if devs := rdmaDevices(procBase, pid); len(devs) > 0 {
+			rdma[pid] = devs
+		}
+		sockets.scan(procBase, pid)
+	}
+	fs := append(rdmaFindings(procBase, pod, container, rdma), sockets.findings(procBase, pod, container)...)
+	return append(fs, ghostFindings(pod, container, ghosts, anon, ghostLimit)...)
+}
+
+// ipprotoMPTCP is IPPROTO_MPTCP. CRIU cannot dump an MPTCP socket
+// ("inet: Unsupported proto 262"), so a capture of a process that holds
+// one fails in the dump, after the instance was frozen for it. Go 1.24
+// and later open MPTCP listeners by default, so a recent Go service (a
+// NATS server, seen 2026-10-26) holds them without asking for it.
+const ipprotoMPTCP = 262
+
+// socketProtocolOf returns the protocol (SO_PROTOCOL) of socket fd of
+// process pid. A variable for tests.
+var socketProtocolOf = pidfdSocketProtocol
+
+// pidfdSocketProtocol reads the protocol of another process's socket
+// through a duplicate of it (pidfd_getfd), which it closes; the process's
+// own fd is not touched. pid is a pid of this process's pid namespace, as
+// procBase's are (the agent runs with the host's).
+func pidfdSocketProtocol(pid, fd int) (int, error) {
+	pfd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return 0, fmt.Errorf("pidfd_open %d: %w", pid, err)
+	}
+	defer func() { _ = unix.Close(pfd) }()
+	dup, err := unix.PidfdGetfd(pfd, fd, 0)
+	if err != nil {
+		return 0, fmt.Errorf("pidfd_getfd %d/%d: %w", pid, fd, err)
+	}
+	defer func() { _ = unix.Close(dup) }()
+	return unix.GetsockoptInt(dup, unix.SOL_SOCKET, unix.SO_PROTOCOL)
+}
+
+// socketScan collects, over a container's processes, the sockets a dump
+// cannot save, and whether their protocols could be read at all.
+type socketScan struct {
+	mptcp   map[int][]string // pid -> "fd N"
+	checked int
+	err     error // the first failure to read a protocol
+}
+
+// scan reads the protocol of every socket process pid holds. A process
+// gone by the time it is read holds nothing.
+func (s *socketScan) scan(procBase string, pid int) {
+	dir := filepath.Join(procBase, strconv.Itoa(pid), "fd")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		if t, lerr := os.Readlink(filepath.Join(dir, e.Name())); lerr != nil || !strings.HasPrefix(t, "socket:[") {
+			continue
+		}
+		proto, err := socketProtocolOf(pid, fd)
+		if err != nil {
+			if s.err == nil {
+				s.err = err
+			}
+			continue
+		}
+		s.checked++
+		if proto == ipprotoMPTCP {
+			if s.mptcp == nil {
+				s.mptcp = map[int][]string{}
+			}
+			s.mptcp[pid] = append(s.mptcp[pid], "fd "+e.Name())
+		}
+	}
+}
+
+// findings blocks the capture of a container whose processes hold MPTCP
+// sockets, one finding per process; when no socket's protocol could be
+// read, it says the check did not run.
+func (s *socketScan) findings(procBase, pod, container string) []PreflightFinding {
+	pids := make([]int, 0, len(s.mptcp))
+	for pid := range s.mptcp {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	var fs []PreflightFinding
+	for _, pid := range pids {
+		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket",
+			Detail: fmt.Sprintf("process %d (%s) holds MPTCP sockets (%s): a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)",
+				pid, strings.TrimSpace(string(comm)), strings.Join(s.mptcp[pid], ", "))})
+	}
+	if s.checked == 0 && s.err != nil {
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "socket",
+			Detail: "socket protocols could not be read, so sockets a checkpoint cannot save were not looked for: " + s.err.Error()})
+	}
+	return fs
+}
+
+// rdmaDevicePrefix is where the RDMA devices are: uverbsN (verbs: memory
+// registrations, queue pairs, doorbell pages), rdma_cm, umadN.
+const rdmaDevicePrefix = "/dev/infiniband/"
+
+// rdmaDevices lists the RDMA device files process pid has open or mapped,
+// sorted. CRIU cannot dump them (checkpoint-restore/criu#267), and their
+// state could not be used after a restore anyway: the registrations belong
+// to a NIC context that does not survive, and the queue pairs are connected
+// to peers that keep this process's old keys. Only the process can release
+// them; a capture of one that holds them would fail in the dump.
+func rdmaDevices(procBase string, pid int) []string {
+	base := filepath.Join(procBase, strconv.Itoa(pid))
+	seen := map[string]bool{}
+	if ents, err := os.ReadDir(filepath.Join(base, "fd")); err == nil {
+		for _, e := range ents {
+			if t, err := os.Readlink(filepath.Join(base, "fd", e.Name())); err == nil && strings.HasPrefix(t, rdmaDevicePrefix) {
+				seen[t] = true
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(base, "maps")); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			// address perms offset dev inode path
+			if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(f[5], rdmaDevicePrefix) {
+				seen[f[5]] = true
+			}
+		}
+	}
+	devs := make([]string, 0, len(seen))
+	for d := range seen {
+		devs = append(devs, d)
+	}
+	sort.Strings(devs)
+	return devs
+}
+
+// ibvLibName is the verbs library a pod annotated nvsnap.io/gpushare-ibv
+// gives NCCL (webhook GPUShareIBVLibPath).
+const ibvLibName = "libnvsnap_ibv.so"
+
+// mapsIBVLib reports whether process pid has libnvsnap_ibv.so loaded.
+func mapsIBVLib(procBase string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && filepath.Base(f[5]) == ibvLibName {
+			return true
+		}
+	}
+	return false
+}
+
+// rdmaFindings blocks the capture of a container whose processes hold
+// RDMA devices, one finding per process, naming it and its devices. A
+// process whose NCCL takes its verbs from libnvsnap_ibv.so only warns:
+// the GPU suspend destroys NCCL's RDMA state and the restore creates it
+// again. Which of its device files are NCCL's cannot be told from here;
+// the process itself tells them apart (nvsnap_ibv_fds), and its "quiesce"
+// refuses RDMA left outside NCCL's (UCX, NIXL), before anything stops, so
+// the workload runs on (gpushare.c do_quiesce).
+func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []PreflightFinding {
+	pids := make([]int, 0, len(rdma))
+	for pid := range rdma {
+		pids = append(pids, pid)
+	}
+	sort.Ints(pids)
+	fs := make([]PreflightFinding, 0, len(pids))
+	for _, pid := range pids {
+		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
+		if mapsIBVLib(procBase, pid) {
+			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "rdma", PID: pid,
+				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured",
+					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName)})
+			continue
+		}
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
+			Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
+				pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))})
+	}
+	return fs
 }
 
 // ghostFile is a deleted file a container's processes hold.
@@ -212,16 +483,25 @@ func cgroupPIDs(dir string) ([]int, error) {
 
 // deletedFiles adds the deleted regular files process pid holds open or
 // mapped to ghosts, keyed by device and inode. memfd files are not ghost
-// files (criu dumps them as memfd) and are left out.
-func deletedFiles(procBase string, pid int, ghosts map[string]ghostFile) {
+// files (criu dumps them as memfd) and are left out. It returns the first
+// error statting such a file, other than one gone since it was listed:
+// the file was left out, which a size estimate must not ignore.
+func deletedFiles(procBase string, pid int, ghosts map[string]ghostFile) error {
 	base := filepath.Join(procBase, strconv.Itoa(pid))
 	mounts := readMountinfo(filepath.Join(base, "mountinfo"))
+	var firstErr error
 	see := func(link, target string) {
 		if !strings.HasSuffix(target, " (deleted)") || strings.HasPrefix(target, "/memfd:") || !strings.HasPrefix(target, "/") {
 			return
 		}
 		var st syscall.Stat_t
-		if err := syscall.Stat(link, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		if err := syscall.Stat(link, &st); err != nil {
+			if !errors.Is(err, syscall.ENOENT) && firstErr == nil {
+				firstErr = fmt.Errorf("cannot size the deleted file %s of pid %d: %w", strings.TrimSuffix(target, " (deleted)"), pid, err)
+			}
+			return
+		}
+		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return
 		}
 		key := fmt.Sprintf("%d:%d", st.Dev, st.Ino)
@@ -246,6 +526,7 @@ func deletedFiles(procBase string, pid int, ghosts map[string]ghostFile) {
 			}
 		}
 	}
+	return firstErr
 }
 
 // anonymousBytes is the anonymous memory of process pid.
@@ -287,6 +568,18 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 	for _, m := range members {
 		fs = append(fs, a.podPreflight(m.pod, m.container, m.rank)...)
 	}
+	// The capture's rule (nixlSpansNodes): an engine whose GPU ranks run on
+	// more than one node is not paused. One rank with its companions is.
+	// Only a rank opted in (nixlOptInFromPod) is paused: a rank annotated
+	// but admitted without the marker is captured as not opted in.
+	if n := rankNodes(ranks); n > 1 && a.nixlPauseOn() {
+		for _, r := range ranks {
+			if opted, _ := nixlOptInFromPod(a.nixlPauseOn(), r, gpuContainer(r)); opted {
+				fs = append(fs, PreflightFinding{Pod: r.Name, Container: gpuContainer(r), Severity: preflightBlock, Check: "nixl-pause",
+					Detail: fmt.Sprintf("the pod opted in to nixl-pause, but its engine spans nodes (its GPU ranks run on %d nodes); nixl-pause is not supported for an engine that spans nodes yet", n)})
+			}
+		}
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, m := range members {
@@ -300,13 +593,46 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 				log.WithError(err).WithField("pod", m.pod.Name).Warn("capture preflight: cannot run the host checks of a member")
 				fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightWarn, Check: "host",
 					Detail: "host checks did not run: " + err.Error()})
+				// The disk check is one of them, and does not fail open
+				// (capture_disk.go).
+				if a.config.CaptureDiskKeepPercent > 0 {
+					fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightBlock, Check: diskCheck,
+						Detail: "the checkpoint disk of the member's node was not checked: " + err.Error()})
+				}
 				return
 			}
 			fs = append(fs, host...)
+			// Every member's node must have checked its disk: one whose
+			// agent has the check off, or predates it, sends none.
+			if a.config.CaptureDiskKeepPercent > 0 && !hasDiskFinding(host, m.pod.Name, m.pod.Spec.NodeName) {
+				fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightBlock, Check: diskCheck,
+					Detail: "the member's node did not check its checkpoint disk (its agent has the check off or predates it)"})
+			}
 		}(m)
 	}
 	wg.Wait()
-	return fs
+	return append(fs, nodeDiskFindings(fs)...)
+}
+
+// hostPreflightOf is the node's host checks podPreflightHandler runs; a
+// variable for tests.
+var hostPreflightOf = (*Agent).hostPreflight
+
+// captureQuery marks the per-pod preflight a capture runs, as opposed to an
+// on-demand report: the member's node then notes the room the capture
+// lacks (noteCaptureShortfall).
+const captureQuery = "capture"
+
+type captureIntentKey struct{}
+
+// withCaptureIntent marks ctx as a capture's own preflight.
+func withCaptureIntent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, captureIntentKey{}, true)
+}
+
+func captureIntent(ctx context.Context) bool {
+	v, _ := ctx.Value(captureIntentKey{}).(bool)
+	return v
 }
 
 // fetchHostPreflight runs the host checks of a member on its node's agent.
@@ -316,6 +642,9 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 		return nil, err
 	}
 	u := fmt.Sprintf("%s/v1/capture-preflight/pod/%s/%s?container=%s", base, url.PathEscape(pod.Namespace), url.PathEscape(pod.Name), url.QueryEscape(container))
+	if captureIntent(ctx) {
+		u += "&" + captureQuery + "=1"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
 	if err != nil {
 		return nil, err
@@ -339,10 +668,15 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 // podPreflightHandler serves the host checks of a pod on this node.
 func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
-	fs, err := a.hostPreflight(r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
+	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
+	}
+	// Only a capture's own preflight asks this node to make room for it
+	// (record_retire.go); an on-demand report changes nothing.
+	if r.URL.Query().Get(captureQuery) == "1" {
+		a.noteCaptureShortfall(fs, time.Now())
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(fs)
@@ -398,6 +732,7 @@ func (a *Agent) instancePreflightHandler(w http.ResponseWriter, r *http.Request)
 type mountEntry struct {
 	point    string
 	readOnly bool
+	root     string // the mounted directory, within its filesystem
 }
 
 // readMountinfo reads the mount points of a mount namespace; nil when it
@@ -418,7 +753,7 @@ func readMountinfo(path string) []mountEntry {
 		for _, o := range strings.Split(f[5], ",") {
 			ro = ro || o == "ro"
 		}
-		out = append(out, mountEntry{point: unescapeMountinfo(f[4]), readOnly: ro})
+		out = append(out, mountEntry{point: unescapeMountinfo(f[4]), readOnly: ro, root: unescapeMountinfo(f[3])})
 	}
 	return out
 }

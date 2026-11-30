@@ -15,12 +15,16 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
 const (
@@ -37,6 +41,10 @@ const (
 	// companion of the instance: a pod without GPUs that its GPU ranks
 	// were connected to (an etcd, a NATS), captured and restored with them.
 	CRIUGroupCompanionAnnotation = "nvsnap.io/criu-group-companion"
+	// CRIUGroupLabel carries the group record key as a label too, so
+	// nvsnap-server can watch a restore's pods by selector and keep its
+	// history (docs/design/FUNCTION-CACHE-STATUS.md, History).
+	CRIUGroupLabel = "nvsnap.io/criu-group"
 )
 
 // CRIUGroup is a complete group capture: the checkpoint of each rank, in
@@ -55,6 +63,19 @@ type CRIUGroup struct {
 	// Bundles names the node bundle version each member's pod mounted (by
 	// slot); its placeholder mounts the same. Empty for none recorded.
 	Bundles []string
+	// ColdEntrypoints holds, by slot, what each GPU rank's runtime ran
+	// ahead of its pod's args, as JSON (ColdEntrypointMeta). Empty for
+	// none recorded.
+	ColdEntrypoints []string
+	// ProcessConfigs holds, by slot, each GPU rank's process
+	// configuration as its pod was admitted (ProcessConfig). Empty for
+	// none recorded: a capture from before it was.
+	ProcessConfigs []string
+	// UnusedVolumes are the emptyDir volumes no restored process of any
+	// member uses, whose setup every placeholder skips
+	// (GroupUnusedVolumes); empty for none, or a capture that did not
+	// decide it.
+	UnusedVolumes []string
 	// VerifyNamespace, when set, is the only namespace that may restore
 	// from the capture: the instance stopped for it, whose restore
 	// verifies it. Empty once a restore has succeeded.
@@ -64,6 +85,13 @@ type CRIUGroup struct {
 	// for identical companions (replicas of one template), any of which a
 	// pod of that configuration can restore. Empty otherwise.
 	Slots []int
+	// Leaving holds the UIDs of the captured pods the agent deletes so
+	// their replacements restore from the capture, written to the record
+	// at LeavingAt, before the first delete. A replacement may be admitted
+	// before the API server has accepted a sibling's delete; such a
+	// sibling is leaving, not running. Empty for none.
+	Leaving   []string
+	LeavingAt time.Time
 }
 
 // Ranks is the number of GPU ranks of the group.
@@ -93,6 +121,24 @@ func (g CRIUGroup) CompanionSlots() []int {
 	return out
 }
 
+// matchingSlots returns the slots whose recorded process configuration
+// matches pc (a slot with none recorded matches), and, when none does,
+// what differs from the first.
+func matchingSlots(slots []int, recorded []string, pc string) (match []int, changed []string) {
+	for _, s := range slots {
+		var c []string
+		if s < len(recorded) {
+			c = ProcessConfigChanges(recorded[s], pc)
+		}
+		if len(c) == 0 {
+			match = append(match, s)
+		} else if changed == nil {
+			changed = c
+		}
+	}
+	return match, changed
+}
+
 // criuGroupRestorePatches admits pod as its member's restore placeholder
 // when a group capture of its configuration exists, else returns nil: a
 // GPU rank by its ordinal in its instance, a companion by the slot its own
@@ -105,7 +151,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if !ok {
 		return nil
 	}
-	g, ok := m.CRIUGroups(ctx, pod.Namespace, uri)
+	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), ProcessConfig(pod))
 	if !ok {
 		return nil
 	}
@@ -117,17 +163,35 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		return nil
 	}
 	size := len(g.Checkpoints)
+	// What became of a rank of a captured instance, for history; a
+	// companion follows its ranks.
+	admit := func(decision, reason string) {
+		if !companion {
+			metrics.CountAdmission(decision, reason)
+		}
+	}
 	var ordinal int
 	if companion {
 		if m.CRIUCompanionAdmits != nil {
-			if ok, why := m.CRIUCompanionAdmits(ctx, pod); !ok {
+			if ok, why := m.CRIUCompanionAdmits(ctx, pod, g); !ok {
 				log.WithField("reason", why).Info("CRIU group restore: the companion cannot restore with its instance; cold start")
 				return nil
 			}
 		}
+		// Before a slot is claimed, and only slots whose checkpoint has the
+		// pod's configuration: companions that share a cache URI can
+		// differ in fields it leaves out.
+		var changed []string
+		slots, changed = matchingSlots(slots, g.ProcessConfigs, ProcessConfig(pod))
+		if len(slots) == 0 {
+			log.WithField("changed", strings.Join(changed, ", ")).
+				Info("CRIU group restore: the companion's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
+			return nil
+		}
 	} else {
-		if name := NamesOwnInstance(pod); name != "" && !m.dynamoRestorable(pod) {
+		if name := NamesOwnInstance(m.asAdmitted(ctx, pod)); name != "" && !m.dynamoRestorable(pod) {
 			log.WithField("env", name).Info("CRIU group restore: the pod names its own instance in its configuration; it starts from the caches")
+			admit(metrics.AdmitCold, "own-instance")
 			return nil
 		}
 		ranks := m.groupSize(ctx, pod)
@@ -135,13 +199,26 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		if ranks != g.Ranks() || ordinal >= ranks {
 			log.WithFields(logrus.Fields{"ordinal": ordinal, "size": ranks, "captured": g.Ranks()}).
 				Info("CRIU group restore: the capture is of a different instance size; cold start")
+			admit(metrics.AdmitCold, "size-mismatch")
 			return nil
 		}
+		// The restored process keeps the configuration it was captured
+		// with (process_config.go).
+		if ordinal < len(g.ProcessConfigs) {
+			if changed := ProcessConfigChanges(g.ProcessConfigs[ordinal], ProcessConfig(pod)); len(changed) > 0 {
+				log.WithFields(logrus.Fields{"ordinal": ordinal, "changed": strings.Join(changed, ", ")}).
+					Info("CRIU group restore: the pod's process configuration differs from its checkpoint's, which the restored process would keep; cold start")
+				admit(metrics.AdmitCold, "config-changed")
+				return nil
+			}
+		}
 		// Only an instance of several ranks waits for all of them; one
-		// pod restores alone whatever its controller.
-		if ranks > 1 && m.CRIUGroupAdmits != nil {
-			if ok, why := m.CRIUGroupAdmits(ctx, pod); !ok {
+		// pod restores alone whatever its controller, unless it restores
+		// companions too, which the namespace's other workers may share.
+		if (ranks > 1 || hasCompanion(g)) && m.CRIUGroupAdmits != nil {
+			if ok, why := m.CRIUGroupAdmits(ctx, pod, g); !ok {
 				log.WithField("reason", why).Info("CRIU group restore: the instance cannot restore as a group; cold start")
+				admit(metrics.AdmitCold, "not-restorable-as-group")
 				return nil
 			}
 		}
@@ -150,6 +227,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		for _, id := range g.Checkpoints {
 			if m.CRIURestoreBlocked(ctx, id) {
 				log.WithField("checkpoint", id).Warn("CRIU group restore: a checkpoint of this group failed to restore before; cold start")
+				admit(metrics.AdmitCold, "checkpoint-blocked")
 				return nil
 			}
 		}
@@ -175,10 +253,20 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if ordinal < len(g.Bundles) && g.Bundles[ordinal] != "" {
 		man.SourcePodMeta[BundleMeta] = g.Bundles[ordinal]
 	}
+	if ordinal < len(g.ColdEntrypoints) && g.ColdEntrypoints[ordinal] != "" {
+		man.SourcePodMeta[ColdEntrypointMeta] = g.ColdEntrypoints[ordinal]
+	}
+	if len(g.UnusedVolumes) > 0 {
+		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(g.UnusedVolumes, ",")
+	}
 	id := g.Checkpoints[ordinal]
-	cp, err := m.criuRestorePatches(pod, id, man)
+	// A capture of one pod with no companions restores alone: nothing it
+	// waits on is a placeholder, so it runs its init containers like a
+	// lone placeholder.
+	cp, err := m.criuPlaceholderPatches(pod, id, man, len(g.Checkpoints) > 1)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group restore: cannot prepare the pod; cold start")
+		admit(metrics.AdmitCold, "prepare-failed")
 		return nil
 	}
 	cp = append(cp,
@@ -186,6 +274,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupOrdinalAnnotation), Value: strconv.Itoa(ordinal)},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupSizeAnnotation), Value: strconv.Itoa(size)},
 	)
+	cp = append(cp, newMetaPatcher(pod).label(CRIUGroupLabel, key)...)
 	if companion {
 		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupCompanionAnnotation), Value: "true"})
 		log.WithFields(logrus.Fields{"checkpoint": id, "slot": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its instance's companion placeholder")
@@ -198,10 +287,14 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	vp, err := m.placeholderModelPatches(ctx, pod)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group restore: the captured pod's model landing is not available; cold start")
+		admit(metrics.AdmitCold, "model-unavailable")
 		return nil
 	}
 	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
+	cp = append(cp, m.processConfigPatches(pod)...)
+	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
+	admit(metrics.AdmitRestore, "")
 	return mergePatchPlan(withPIDReserve(pod, append(cp, vp...)))
 }
 
@@ -216,4 +309,27 @@ func (m *Mutator) companionSlot(ctx context.Context, pod *corev1.Pod, g CRIUGrou
 		return 0, fmt.Errorf("%d identical companions and no slot claims", len(slots))
 	}
 	return m.CRIUCompanionSlot(ctx, pod, g, slots)
+}
+
+// CRIUURI is the configuration a pod's CRIU records are keyed by: its cache
+// URI, and the role of a disaggregated worker (rootfsonly.PodRole). The
+// cache URI leaves the role out so that prefill and decode share one model
+// download, but a checkpoint is of a process: a decode worker restored from
+// a prefill worker's would serve as prefill. Unchanged for a pod of no role.
+func CRIUURI(uri string, pod *corev1.Pod) string {
+	if r := rootfsonly.PodRole(pod); uri != "" && r != "" {
+		return uri + "/role=" + r
+	}
+	return uri
+}
+
+// hasCompanion reports a group record that restores companions (members
+// without GPUs) with its ranks.
+func hasCompanion(g CRIUGroup) bool {
+	for _, c := range g.Companion {
+		if c {
+			return true
+		}
+	}
+	return false
 }

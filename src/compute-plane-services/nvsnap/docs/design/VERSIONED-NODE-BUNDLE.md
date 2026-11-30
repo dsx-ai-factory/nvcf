@@ -46,7 +46,36 @@ deleted:
 5. **A missing version is fetched.** A placeholder scheduled to a node without
    its version cannot start (the hostPath must exist). The node's agent sees
    it and fetches the version from a peer agent that has it (the capture's node
-   always does: its checkpoint keeps the version alive there).
+   does while it is in the cluster: its checkpoint keeps the version alive
+   there). The agent gives the restore up when it cannot get the version
+   (`internal/agent/bundle_versions.go`: `fetchBundle`, `peerDown`,
+   `agentMissingOn`, `restoreWithoutBundle`):
+   - **No node has it.** Every agent of the node's architecture is asked, a
+     down one too. Each either answers that it does not have the version, or
+     has been down for more than ten minutes (its node or its agent pod not
+     Ready) and does not serve it. This node's agent is listed, every Ready
+     node the agents run on has a listed agent, no agent is unplaced, and no
+     agent is being replaced. An agent that is terminating or on another
+     revision holds the answer back, except on a node down for more than ten
+     minutes, whose agent counts as absent when it does not serve the
+     version. When that still holds two minutes later, the agent blocks the
+     checkpoint, records the restore as not run (reason
+     `bundle_unavailable`) and deletes the placeholder, so its replacement
+     starts cold. For an instance, one rank's agent ends the group and
+     deletes all its placeholders.
+   - **No answer for 30 minutes.** Any other answer (a peer not answering for
+     now, an error, a node whose architecture cannot be read) may pass, and
+     the placeholder waits for the next try, each try bounded by the end of
+     the wait. A placeholder that has waited 30 minutes is given up the same
+     way.
+   - **When the checkpoint is blocked.** Only when the capture is at fault:
+     no peer served the version (one that served a copy this node could not
+     install shows it exists), and the capture record still names it.
+     Otherwise only the pod, or the instance's placeholders, is deleted, and
+     the replacement may restore again.
+
+   A companion, which starts without its version, is never given up this
+   way.
 6. **Unused versions are removed.** The checkpoint reaper deletes a version
    that is not current, not mounted by any pod on the node, not recorded by
    any checkpoint on the node, and older than an hour.
@@ -90,3 +119,58 @@ the volume, is left without it and is not captured or restored.
 - During an agent rollout, a pod admitted by an upgraded agent may be
   scheduled to a node whose agent has not staged the new version yet; it starts
   once that node's agent has (the kubelet retries the mount).
+- A companion (a pod without GPUs a capture may dump) may be scheduled to a
+  node no agent runs on, such as a CPU node NVCA sends a helm chart's CPU-only
+  pod to. How each step handles that:
+  - **Scheduling and mount** (`companionBundleTools`,
+    `internal/webhook/tools_mount.go`): the companion mounts not the version
+    itself but its companion directory, `<root>/companion/versions/<id>`,
+    which the kubelet creates empty where it is missing (`DirectoryOrCreate`).
+    Its scheduling is left as it is. The mount asks for no propagation: a
+    container runtime refuses to start a container whose `HostToContainer`
+    mount source is on a private mount, which a node no agent runs on may
+    have.
+  - **Agent node, companion starts after** (`attachReadOnly`,
+    `ensureCompanionTools`, `syncCompanionTools`,
+    `internal/agent/companion_tools.go`): the agent mounts each staged version
+    on its companion directory, read-only from the moment it is attached
+    (`open_tree`, `mount_setattr`, `move_mount`; Linux 5.12 or later), at
+    start, on each node sweep, and for a companion pending on the node before
+    it starts. The check and the mount, and the reaper's release and removal
+    of a version (`removeBundleVersion`), run under one lock, so mounts are
+    never stacked and none outlives its version.
+  - **Agent node, companion started first** (`injectReadOnly`,
+    `ensureCompanionToolsIn`): an agent rollout or a failed fetch can leave a
+    running companion with an empty directory. When a capture checks it, the
+    agent clones the version read-only, enters the companion's mount
+    namespace from a thread of its own, attaches it at `/criu-bundle`, and
+    returns that thread to its own namespace (`attachInNamespace`).
+    Only a companion in the initial user namespace, without `CAP_SYS_ADMIN`,
+    whose mount namespace the initial user namespace owns, gets it: any other
+    could make the mount writable, and is not captured or restored anyway.
+  - **Fetch** (`companionBundleWait`, `companionBundlesPending`): a version
+    not on the node yet is fetched by the node sweep, and a capture of its
+    instance waits up to 5 minutes for it before the instance is not
+    captured. Before, such a companion stayed Pending, and its instance
+    unready, until the fetch succeeded.
+  - **Capture** (`withoutAgent` in `internal/agent/criu_companion.go`;
+    `nodeInAgentPlacement`, `agentArrivalWait`): the capture's checks are unchanged:
+    the pod's `/criu-bundle` must be a staged version, read-only. A companion
+    on a node no agent runs on runs without the tools, and its instance is not
+    captured (reason `no_agent`). So is an instance where a pod on such a node
+    is connected to one of its companions, as the companion's agent sees it:
+    from the pod's address, or from its node's (a source-NATed connection, or
+    the node's network). A pod there that no companion is connected to does
+    not matter. A node the agent's placement covers (its node selector and
+    affinity, and its tolerations with those every DaemonSet pod gets) but
+    whose agent pod is not running (an agent rollout, a new node) is not such
+    a node: the capture is tried again for up to 5 minutes, after which the
+    instance is not captured (reason `no_agent`).
+  - **Restore** (`placeholderWithoutAgent`, `internal/agent/criu_group.go`):
+    a companion's restore placeholder mounts the version itself, as a GPU
+    rank's does, which every agent version restores from (an agent rollout
+    runs both). It is a pod that runs nothing until it is restored. One
+    scheduled to a node no agent runs on or will (by its placement) cannot
+    start or be restored there: the agent driving the restore ends it as not
+    run as soon as it sees that, rather than after the group's placeholder
+    wait, so the checkpoints stay usable and the instance is started cold.

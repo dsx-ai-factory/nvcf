@@ -20,12 +20,16 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 
@@ -240,6 +244,17 @@ func TestCUDAVisibleEnv(t *testing.T) {
 	}
 }
 
+func TestResumeDiagEnv(t *testing.T) {
+	t.Setenv(gpushareResumeDiagVar, "")
+	if got := resumeDiagEnv(); got != nil {
+		t.Errorf("unset: got %q, want nil", got)
+	}
+	t.Setenv(gpushareResumeDiagVar, "delay:20")
+	if got := resumeDiagEnv(); len(got) != 1 || got[0] != "NVSNAP_GPUSHARE_RESUME_DIAG=delay:20" {
+		t.Errorf("set: got %q", got)
+	}
+}
+
 // Collecting the store moves the pod's chunks and chunk lists into the
 // checkpoint and writes the GPU map there. The pod's own directory stays
 // (the workload's mount points at it) but is left empty, so a later capture
@@ -297,5 +312,144 @@ func TestGPUShareTargets_ShimWithoutGPU(t *testing.T) {
 	fakeGPUProc(t, base, 5000, 51, 5000, []string{testShim}, nil)
 	if pids, _, ok, err := gpushareTargets(base, 5000); err != nil || ok || pids != nil {
 		t.Fatalf("pids=%v ok=%v err=%v", pids, ok, err)
+	}
+}
+
+// A group restore needs the tool's GPU gate; a tool from before it, or one
+// whose text cannot be read, has none.
+func TestGpushareHoldGateSupported(t *testing.T) {
+	tool := "--hold-gate: (resume after CRIU restore) ...\n" +
+		"         open         (after resume --hold-gate: let the pids' GPU launches through)\n"
+	if !gpushareHoldGateSupported(tool) {
+		t.Error("a tool with the gate and open")
+	}
+	for name, text := range map[string]string{
+		"before the gate": "--timeout-ms MS --gpu-map FILE --fabric-map DIR suspend resume",
+		"gate, no open":   "--hold-gate: (resume after CRIU restore) ...",
+		"unreadable":      "",
+	} {
+		if gpushareHoldGateSupported(text) {
+			t.Errorf("%s: reported as supported", name)
+		}
+	}
+}
+
+// A group rank's held GPU launches go through only on "unlock": on an abort
+// or an error another rank may not have rebound its memory.
+func TestOpenHeldGPUOnUnlock(t *testing.T) {
+	waitErr := errors.New("context canceled")
+	openErr := errors.New("open failed")
+	for _, tc := range []struct {
+		name     string
+		verdict  string
+		err      error
+		openErr  error
+		wantOpen bool
+		wantErr  string
+	}{
+		{name: "unlock", verdict: fabricVerdictUnlock, wantOpen: true},
+		{name: "abort", verdict: fabricVerdictAbort, wantErr: "group restore s1 aborted"},
+		{name: "wait error", err: waitErr, wantErr: "context canceled"},
+		{name: "unlock, open fails", verdict: fabricVerdictUnlock, openErr: openErr, wantOpen: true, wantErr: "gpushare open: open failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opened := false
+			err := openHeldGPUOnUnlock("s1", tc.verdict, tc.err, func() error {
+				opened = true
+				return tc.openErr
+			})
+			if opened != tc.wantOpen {
+				t.Errorf("opened = %v, want %v", opened, tc.wantOpen)
+			}
+			if tc.wantErr == "" && err != nil {
+				t.Errorf("err = %v, want nil", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A leave-running group capture asks the tool to hold the GPU launches at
+// its resume until every node has resumed (resume --sync-open); only a tool
+// that has the option gets it.
+func TestGpushareSyncOpen_ArgsAndSupport(t *testing.T) {
+	got := gpushareResumeArgs("", "/s/.fabric-x", false, gpushareSyncOpenWait, 0, []int{7, 8})
+	want := []string{"--fabric-map", "/s/.fabric-x", "--sync-open", "180000", "resume", "7", "8"}
+	if !slices.Equal(got, want) {
+		t.Errorf("resume args = %v, want %v", got, want)
+	}
+	if got := gpushareResumeArgs("", "", false, gpushareSyncOpenWait, 0, []int{7}); slices.Contains(got, "--sync-open") {
+		t.Errorf("--sync-open without a fabric session: %v", got)
+	}
+	if got := gpushareResumeArgs("", "/f", false, 0, 0, []int{7}); slices.Contains(got, "--sync-open") {
+		t.Errorf("--sync-open when not asked: %v", got)
+	}
+	if slices.Contains(gpushareSuspendArgs("/s", "/f", []int{7}), "--sync-open") {
+		t.Error("the suspend carries --sync-open")
+	}
+	if toolVerb(want) != "resume" {
+		t.Errorf("toolVerb = %q", toolVerb(want))
+	}
+	if gpushareSyncOpenWait <= fabricOpenDeadline {
+		t.Errorf("the tool's own wait (%s) must outlast the driver's deadline (%s)", gpushareSyncOpenWait, fabricOpenDeadline)
+	}
+	if !gpushareSyncOpenSupported("--sync-open MS: (suspend, with --fabric-map) ...") {
+		t.Error("a tool with --sync-open")
+	}
+	for _, text := range []string{"--hold-gate --fabric-map DIR", ""} {
+		if gpushareSyncOpenSupported(text) {
+			t.Errorf("%q: reported as supported", text)
+		}
+	}
+}
+
+// The tool says when it let the launches through before every node
+// resumed; the resume then fails as stalled (the workload runs).
+func TestResumeOutputErr(t *testing.T) {
+	if err := resumeOutputErr("pid=7 open: ok opened\nsync-open: every node resumed: launches let through\n"); err != nil {
+		t.Errorf("synced open: %v", err)
+	}
+	if err := resumeOutputErr("thawed all pids\n"); err != nil {
+		t.Errorf("plain resume: %v", err)
+	}
+	line := "sync-open: the driver answered abort (a node did not resume); " + openUnsyncedText
+	err := resumeOutputErr("pid=7 open: ok opened\n" + line + "\nthawed all pids\n")
+	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), line) {
+		t.Errorf("unsynced open: %v; want stalled with the tool's line", err)
+	}
+}
+
+// The source's in-place resume (resumeSource, the call the dump's
+// settlement makes) fails as stalled, not as left suspended, when its tool
+// let the launches through before every node resumed.
+func TestResumeSource_UnsyncedOpenIsStalled(t *testing.T) {
+	prev := gpushareToolRun
+	t.Cleanup(func() { gpushareToolRun = prev })
+	out := "thawed all pids\npid=7 open: ok opened\n"
+	var args []string
+	gpushareToolRun = func(_ context.Context, _ int, _ []string, _ time.Duration, a ...string) (string, error) {
+		args = a
+		return out, nil
+	}
+	log := logrus.NewEntry(logrus.New())
+	if err := resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log); err != nil {
+		t.Fatalf("synced resume: %v", err)
+	}
+	if want := []string{"--fabric-map", "/f", "--sync-open", "180000", "resume", "7"}; !slices.Equal(args, want) {
+		t.Errorf("resume args = %v, want %v", args, want)
+	}
+	out += "sync-open: no verdict in /f/o after 180000 ms; " + openUnsyncedText + "\n"
+	err := settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "no verdict") {
+		t.Fatalf("unsynced resume: %v; want stalled with the tool's line, not left suspended", err)
+	}
+	// The stop failed after the suspend: the resume goes through the
+	// holder, which opens at once and says so.
+	out = "sync-open: only after stop; " + openUnsyncedText + "\nresume requested (signal 10)\nthawed all pids\n"
+	err = settleSource(true, true, false, func() error { return resumeSource(t.Context(), 1, []int{7}, "/f", gpushareSyncOpenWait, log) })
+	if !errors.Is(err, errResumeStalled) || errors.Is(err, errSourceLeftSuspended) || !strings.Contains(err.Error(), "only after stop") {
+		t.Fatalf("resume through the holder: %v; want stalled, not left suspended", err)
 	}
 }

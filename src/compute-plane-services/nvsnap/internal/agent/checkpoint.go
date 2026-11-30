@@ -20,11 +20,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -60,26 +63,9 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 	// Output format: "pid, gpu_bus_id" per line (csv, no header).
 	// gpu_bus_id is unique per physical GPU (e.g., "00000000:04:00.0").
 	// nvidia-smi lives on the host — try common paths.
-	nvidiaSmi := "nvidia-smi"
-	for _, p := range []string{
-		"/host/run/nvidia/driver/usr/bin/nvidia-smi",
-		"/host/usr/bin/nvidia-smi",
-		"/host/usr/local/nvidia/bin/nvidia-smi",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			nvidiaSmi = p
-			break
-		}
-	}
-	cmd := exec.Command(nvidiaSmi,
-		"--query-compute-apps=pid,gpu_bus_id",
-		"--format=csv,noheader")
-	// nvidia-smi needs the driver's shared libraries
-	cmd.Env = append(os.Environ(),
-		"LD_LIBRARY_PATH="+hostlibs.DriverDir("/host/run/nvidia/driver")+":/usr/local/nvidia/lib64")
-	out, err := cmd.Output()
+	out, err := hostNvidiaSMI("--query-compute-apps=pid,gpu_bus_id", "--format=csv,noheader")
 	if err != nil {
-		log.WithError(err).WithField("path", nvidiaSmi).Warn("nvidia-smi query failed, assuming single GPU")
+		log.WithError(err).Warn("nvidia-smi query failed, assuming single GPU")
 		return 1
 	}
 
@@ -113,6 +99,139 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 
 	log.Debug("No matching compute processes in nvidia-smi, assuming single GPU")
 	return 1
+}
+
+// errNoNvidiaSMI: the node has no nvidia-smi, so no GPU to query.
+var errNoNvidiaSMI = errors.New("no nvidia-smi on this node")
+
+// nvidiaSMIRoots are the filesystem roots, seen from the agent, that may
+// hold the node's nvidia-smi, with its path in each: the driver
+// container's root, then the host's.
+var nvidiaSMIRoots = []struct{ root, bin string }{
+	{"/host/run/nvidia/driver", "usr/bin/nvidia-smi"},
+	{"/host", "usr/bin/nvidia-smi"},
+	{"/host", "usr/local/nvidia/bin/nvidia-smi"},
+}
+
+// hostNvidiaSMI runs the host's nvidia-smi with args; errNoNvidiaSMI when
+// the node has none.
+//
+// It runs under the dynamic loader of the root it is found in, with that
+// root's libraries: run by the agent image's loader, it would load the
+// root's libc against the image's loader, and a glibc of another version
+// fails every run (exit 127, "symbol lookup error ... GLIBC_PRIVATE",
+// seen on GB300 nodes whose driver runs in a container).
+func hostNvidiaSMI(args ...string) ([]byte, error) {
+	name, argv, err := nvidiaSMICommand(nvidiaSMIRoots, args)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(name, argv...) //nolint:gosec // a fixed binary path, fixed query arguments
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", name, strings.Join(argv, " "), err)
+	}
+	return out, nil
+}
+
+// nvidiaSMICommand is the command that runs the first nvidia-smi found in
+// roots with args, under its root's loader; else the agent image's own
+// nvidia-smi, run directly.
+func nvidiaSMICommand(roots []struct{ root, bin string }, args []string) (string, []string, error) {
+	for _, r := range roots {
+		bin := resolveInRoot(r.root, r.bin)
+		if fi, err := os.Stat(bin); bin == "" || err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		loader := rootLoader(r.root)
+		if loader == "" {
+			return "", nil, fmt.Errorf("%s: no dynamic loader in %s to run it with", bin, r.root)
+		}
+		var dirs []string
+		for _, rel := range []string{
+			"usr/lib/" + hostlibs.Triplet(),
+			"lib/" + hostlibs.Triplet(),
+			"lib64",
+			"usr/lib64",
+			"usr/local/nvidia/lib64",
+		} {
+			d := resolveInRoot(r.root, rel)
+			if fi, err := os.Stat(d); d != "" && err == nil && fi.IsDir() && !slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
+			}
+		}
+		return loader, append([]string{"--library-path", strings.Join(dirs, ":"), bin}, args...), nil
+	}
+	if p, err := exec.LookPath("nvidia-smi"); err == nil {
+		return p, args, nil
+	}
+	return "", nil, errNoNvidiaSMI
+}
+
+// rootLoader returns the dynamic loader of the filesystem at root for the
+// agent's own architecture (the node's), or "": a root may also hold
+// another architecture's loader, which cannot run here.
+func rootLoader(root string) string {
+	name := "ld-linux-x86-64.so.2"
+	if runtime.GOARCH == "arm64" {
+		name = "ld-linux-aarch64.so.1"
+	}
+	for _, dir := range []string{"lib", "lib64", "usr/lib/" + hostlibs.Triplet(), "lib/" + hostlibs.Triplet()} {
+		if p := resolveInRoot(root, dir+"/"+name); p != "" {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// resolveInRoot follows the symlinks of rel (relative to root), every
+// path component of it, as root's own processes would see them: an
+// absolute target is root's, not the agent's. It returns the path reached
+// (a regular file or a directory, seen from the agent), or "".
+func resolveInRoot(root, rel string) string {
+	root = filepath.Clean(root)
+	todo := strings.Split(filepath.Clean("/"+rel), "/")[1:]
+	cur := "" // resolved so far, relative to root, "/"-rooted
+	for hops := 0; len(todo) > 0; {
+		c := todo[0]
+		todo = todo[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir("/" + cur)
+			if cur == "/" {
+				cur = ""
+			}
+			continue
+		}
+		next := cur + "/" + c
+		fi, err := os.Lstat(root + next)
+		if err != nil {
+			return ""
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > 40 {
+			return ""
+		}
+		t, err := os.Readlink(root + next)
+		if err != nil {
+			return ""
+		}
+		if filepath.IsAbs(t) {
+			cur = ""
+		}
+		todo = append(strings.Split(t, "/"), todo...)
+	}
+	if fi, err := os.Lstat(root + cur); err == nil && (fi.Mode().IsRegular() || fi.IsDir()) && cur != "" {
+		return filepath.Join(root, cur)
+	}
+	return ""
 }
 
 // MappedFileEntry describes a memory-mapped file discovered during checkpoint.
@@ -213,11 +332,21 @@ type CheckpointRequest struct {
 	// session driven by another agent (see gpushare_fabric.go): the
 	// suspend and resume coordinate with the workload's other pods.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
+	// GPUShareSyncOpen is set by a session's driver that runs the open
+	// phase (fabricOpener): only then does a member's in-place resume hold
+	// its GPU launches until every node has resumed (syncOpenFor). A
+	// driver from before it never answers the hold, and omits the field.
+	GPUShareSyncOpen bool `json:"gpushareSyncOpen,omitempty"`
 	// GPUShareGroupIndex and GPUShareGroupSize place this pod in its
 	// session's group; a group restore maps each checkpoint back to a pod
 	// by them.
 	GPUShareGroupIndex int `json:"gpushareGroupIndex,omitempty"`
 	GPUShareGroupSize  int `json:"gpushareGroupSize,omitempty"`
+	// GPUShareRankNodes is how many nodes the instance's GPU ranks run on,
+	// as the session's driver saw them (rankNodes): nixl-pause is refused
+	// for an engine on more than one, and when a driver from before the
+	// field leaves it 0 in a session.
+	GPUShareRankNodes int `json:"gpushareRankNodes,omitempty"`
 	// Companion captures a member of a group checkpoint that has no GPUs
 	// (criu_companion.go): it takes the group's place (GroupSession and
 	// the index and size above) without the fabric session.
@@ -231,6 +360,11 @@ type CheckpointRequest struct {
 	// gets an identity of its own instead of the content hash, which
 	// several captures of one configuration share.
 	CaptureID string `json:"captureId,omitempty"`
+
+	// VolumeUse asks for the mounts the dumped processes use
+	// (CheckpointResult.UsedMounts), for a group capture's decision on the
+	// setup its placeholders skip (webhook/unused_volumes.go).
+	VolumeUse bool `json:"volumeUse,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -271,6 +405,15 @@ type CheckpointResult struct {
 	// these (the dedup-relevant subset per
 	// checkpointstore.HashInput).
 	CatalogInfo *CatalogInfo `json:"catalogInfo,omitempty"`
+
+	// UsedMounts are the mountpoints of the mounts the dumped processes
+	// use (volume_uses.go), when the request asked (VolumeUse): nil when
+	// not known, empty for none.
+	UsedMounts *[]string `json:"usedMounts,omitempty"`
+	// LargeEmptyDirs are the mountpoints of the emptyDirs too large to
+	// copy into the checkpoint (captureReplayMounts), whose contents a
+	// restore does not bring back.
+	LargeEmptyDirs []string `json:"largeEmptyDirs,omitempty"`
 }
 
 // SkippedResources tracks resources that were intentionally skipped during dump.
@@ -656,7 +799,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// A failed capture leaves nothing a restore could use; its logs are
 		// kept to say why.
 		if retErr != nil {
-			keepFailureLogs(a.config.CheckpointDir, checkpointDir, log)
+			retErr = keepFailedCapture(a.config.CheckpointDir, checkpointDir, retErr, log)
 			if err := os.RemoveAll(checkpointDir); err != nil {
 				log.WithError(err).WithField("dir", checkpointDir).Warn("cannot remove the failed capture's directory")
 			}
@@ -670,7 +813,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	_, gpuSpan := tracing.Tracer().Start(ctx, "checkpoint.gpu_state")
 	// criu-v2: no pre-dump lock/checkpoint. The bundled cuda_plugin drives
 	// cuda-checkpoint for every GPU process during the in-namespace dump.
-	log.WithField("gpuPIDs", gpuPIDs).Info("criu-v2: GPU state handled by cuda_plugin during in-ns dump")
+	log.WithField("gpuPIDs", gpuPIDs).Info("criu-v2: GPU state is saved during the dump: by gpushare under the library, else by the CUDA plugin")
 	gpuSpan.End()
 
 	// Step 4.5: Copy all runtime-generated mapped files BEFORE CRIU dump
@@ -700,10 +843,29 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// Timing: the dump takes them from criu's post-dump hook, the tree
 	// stopped, so they match the dumped memory (dump_snapshot.go). Per-mount
 	// failures are logged and skipped (warn-and-continue, Q6 in design).
+	//
+	// The same hook archives the container's overlay upperdir, its
+	// writable diff layer: everything the source wrote at runtime
+	// (init-injected libraries, runtime caches, IPC dirs, log files,
+	// framework JIT artefacts). CRIU records file-backed VMAs and open
+	// regular fds by path; at restore those paths must exist in the
+	// placeholder pod with matching sizes, but the placeholder is a clean
+	// container that hasn't run the workload. Replaying the diff onto the
+	// placeholder is the generic, workload-agnostic way to satisfy CRIU's
+	// path-based checks; lower-layer files come from the shared image.
+	// Archived with the tree stopped, the diff matches the dumped state,
+	// and the upperdir still belongs to a live container: once CRIU kills
+	// the tree, the runtime replaces the container and may remove its
+	// upperdir mid-archive (a restart of the replacement, the pod's
+	// deletion). A checkpoint without its diff cannot restore, so a failed
+	// archive fails the dump, which CRIU then rolls back.
 	var replayMounts []ReplayMount
+	var largeEmptyDirs []string
+	times := &rankTimes{}
+	takeSnapshot := a.dumpSnapshot(ctx, containerInfo, checkpointDir, sourceUpperdir, sourceMountPoints, &replayMounts, &largeEmptyDirs, log)
 	snapshot := func(criuSaves map[string]bool) error {
-		replayMounts = a.captureReplayMounts(ctx, containerInfo, checkpointDir, criuSaves, log)
-		return nil
+		defer func(t0 time.Time) { times.add("snapshot", time.Since(t0)) }(time.Now())
+		return takeSnapshot(criuSaves)
 	}
 
 	// Step 4.9: drop external TCP_ESTABLISHED sockets before CRIU dump.
@@ -739,7 +901,8 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, Snapshot: snapshot}
+	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes,
+		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot}
 	var (
 		frozenAt, dumpAt clocks
 		held             bool
@@ -774,7 +937,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		}
 		dopts.PostDumpDir = a.postDumpDir(session, req.Namespace, req.PodName)
 	}
+	dumpStart := time.Now()
 	gpushareInfo, err := a.dumpV2(ctx, containerInfo, checkpointDir, dopts, log)
+	times.add("dump", time.Since(dumpStart))
 	if err != nil {
 		criuSpan.RecordError(err)
 		criuSpan.SetStatus(codes.Error, "CRIU dump failed (criu-v2)")
@@ -801,25 +966,6 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 			log.WithField("held", by.monotonic.Round(time.Millisecond).String()).Info("held container: its dumped clocks continue from when the hold froze it")
 		}
 	}
-
-	// Snapshot the source container's overlay upperdir into the checkpoint
-	// directory. The upperdir is the container's writable diff layer —
-	// everything the source wrote at runtime (init-injected libraries,
-	// runtime caches, IPC dirs, log files, framework JIT artefacts).
-	// CRIU records file-backed VMAs and open regular fds by path; at
-	// restore those paths must exist in the placeholder pod with matching
-	// sizes, but the placeholder is a clean container that hasn't run the
-	// workload. Mirroring the upperdir into the checkpoint and replaying
-	// it onto the placeholder's upperdir at restore time is the generic,
-	// workload-agnostic way to satisfy CRIU's path-based stat checks.
-	// Lower-layer files come from the shared container image and exist on
-	// the placeholder by construction.
-	//
-	// Use the upperdir we resolved BEFORE the dump — by this point the
-	// source PID is gone and /proc/<pid>/mountinfo no longer exists, but
-	// the directory itself persists on the host until the runtime cleans
-	// up the container. The on-disk path is what we need.
-	a.mirrorRootfsDiff(ctx, checkpointDir, sourceUpperdir, sourceMountPoints, log)
 
 	// Step 6: Unlock GPU (if leave-running, restore first)
 	// Step 7: Parse dump.log to extract skipped resources.
@@ -958,6 +1104,11 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 
 	duration := time.Since(startTime).Seconds()
 	log.WithField("duration", fmt.Sprintf("%.2fs", duration)).Info("Checkpoint completed")
+	if !req.Companion {
+		// A rank's capture, for history; a companion is not a GPU workload.
+		times.add("rank", time.Since(startTime))
+		observeRankCapture(catalog.GPUType, max(req.GPUShareGroupSize, 1), times, checkpointDir, checkpointSize)
+	}
 
 	result := &CheckpointResult{
 		CheckpointID:   checkpointID,
@@ -971,6 +1122,15 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		Timestamp:      time.Now(),
 		Hash:           catalog.Hash,
 		CatalogInfo:    &catalog,
+		LargeEmptyDirs: largeEmptyDirs,
+	}
+	if req.VolumeUse {
+		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {
+			log.WithError(uerr).Warn("Cannot tell which mounts the dumped processes use; the group's restores run all their setup")
+		} else {
+			result.UsedMounts = &used
+			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": largeEmptyDirs}).Info("Mounts the dumped processes use")
+		}
 	}
 
 	// Phase 5d: removed the legacy promoteCheckpointToBackend call. The
@@ -1369,7 +1529,10 @@ type CompressedFile struct {
 // them itself, and the restored process never sees a replayed copy (a
 // 64 GiB /dev/shm KV offload pool cost 42 s at capture and 52 s at
 // restore, dev2 2026-10-20).
-func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, criuSaves map[string]bool, log *logrus.Entry) []ReplayMount {
+//
+// The mountpoints of the emptyDirs too large to copy go into *tooLarge,
+// when not nil.
+func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, criuSaves map[string]bool, tooLarge *[]string, log *logrus.Entry) []ReplayMount {
 	var replayMounts []ReplayMount
 	_, replaySpan := tracing.Tracer().Start(ctx, "checkpoint.capture_replay_mounts")
 	allowlist := ReplayMountAllowlist()
@@ -1397,6 +1560,9 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 			if err != nil || over {
 				log.WithError(err).WithFields(logrus.Fields{"mp": mi.MountPoint, "bytes": n, "limit": emptyDirMax}).
 					Warn("emptyDir not copied into the checkpoint: too large or unreadable; a restore that needs its files fails and starts cold")
+				if err == nil && tooLarge != nil {
+					*tooLarge = append(*tooLarge, mi.MountPoint)
+				}
 				continue
 			}
 		}
@@ -1435,23 +1601,37 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 	return replayMounts
 }
 
-// mirrorRootfsDiff archives the source container's overlay upperdir into
-// checkpointDir/rootfs-diff.tar (see rootfsDiffArchive).
-func (a *Agent) mirrorRootfsDiff(ctx context.Context, checkpointDir, sourceUpperdir string, sourceMountPoints []string, log *logrus.Entry) {
-	if sourceUpperdir != "" {
-		_, mirrorSpan := tracing.Tracer().Start(ctx, "checkpoint.mirror_rootfs_diff")
-		diffDst := filepath.Join(checkpointDir, rootfsDiffArchive)
-		// nvsnap's own staging in the container (the criu bundle, the
-		// images directory) is not the workload's state: leave it out, or
-		// a restore replays it over what the agent stages for itself.
-		diffExcludes := append(append([]string{}, sourceMountPoints...), v2BinDirInContainer, v2ImagesDirInContainer)
-		if mErr := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, rootfsDiffExcludeGlobs(), log); mErr != nil {
-			mirrorSpan.RecordError(mErr)
-			log.WithError(mErr).Warn("Failed to archive overlay upperdir; restore may fail on missing files")
-		}
-		if fi, _ := os.Stat(diffDst); fi != nil {
-			mirrorSpan.SetAttributes(attribute.Int64("nvsnap.rootfs_diff_bytes", fi.Size()))
-		}
-		mirrorSpan.End()
+// dumpSnapshot returns the snapshot a dump takes from criu's post-dump
+// hook (dump_snapshot.go): the replay mounts, into *replayMounts, then the
+// archive of the upperdir, whose failure fails the snapshot.
+func (a *Agent) dumpSnapshot(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir, sourceUpperdir string,
+	sourceMountPoints []string, replayMounts *[]ReplayMount, tooLarge *[]string, log *logrus.Entry) func(criuSaves map[string]bool) error {
+	return func(criuSaves map[string]bool) error {
+		*replayMounts = a.captureReplayMounts(ctx, containerInfo, checkpointDir, criuSaves, tooLarge, log)
+		return a.mirrorRootfsDiff(ctx, checkpointDir, sourceUpperdir, sourceMountPoints, log)
 	}
+}
+
+// mirrorRootfsDiff archives the source container's overlay upperdir
+// (resolved before the dump) into checkpointDir/rootfs-diff.tar (see
+// rootfsDiffArchive). A container without one has nothing to archive.
+func (a *Agent) mirrorRootfsDiff(ctx context.Context, checkpointDir, sourceUpperdir string, sourceMountPoints []string, log *logrus.Entry) error {
+	if sourceUpperdir == "" {
+		return nil
+	}
+	_, mirrorSpan := tracing.Tracer().Start(ctx, "checkpoint.mirror_rootfs_diff")
+	defer mirrorSpan.End()
+	diffDst := filepath.Join(checkpointDir, rootfsDiffArchive)
+	// nvsnap's own staging in the container (the criu bundle, the
+	// images directory) is not the workload's state: leave it out, or
+	// a restore replays it over what the agent stages for itself.
+	diffExcludes := append(append([]string{}, sourceMountPoints...), v2BinDirInContainer, v2ImagesDirInContainer)
+	if err := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, rootfsDiffExcludeGlobs(), log); err != nil {
+		mirrorSpan.RecordError(err)
+		return fmt.Errorf("archive the container's overlay upperdir: %w", err)
+	}
+	if fi, _ := os.Stat(diffDst); fi != nil {
+		mirrorSpan.SetAttributes(attribute.Int64("nvsnap.rootfs_diff_bytes", fi.Size()))
+	}
+	return nil
 }

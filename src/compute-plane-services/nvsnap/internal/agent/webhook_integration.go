@@ -65,6 +65,15 @@ type WebhookConfig struct {
 	DynamoLeaseTTL int
 	// CaptureLivenessBudget is webhook.Mutator.CaptureLivenessBudget.
 	CaptureLivenessBudget int
+	// CaptureHold is webhook.Mutator.CaptureHold: a pod a capture may
+	// freeze is held out of service until its capture is settled
+	// (capture_hold.go).
+	CaptureHold bool
+	// GPUShareIBV is webhook.Mutator.GPUShareIBVByDefault.
+	GPUShareIBV bool
+	// NIXLPause is webhook.Mutator.NIXLPause: the cluster honors the
+	// nvsnap.io/nixl-pause annotation (gpushare_nixl.go).
+	NIXLPause bool
 
 	// CacheSalt is folded into every cache identity the webhook composes
 	// (rootfsonly.HashInputComposer.Salt). Bump it to start fresh captures
@@ -177,10 +186,12 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// reads its prewarm policy (on/off, reader count). nil = defaults.
 		StorageProfile: a.l2Profile,
 		// One-downloader election for chart pods; nil when off or L2 is
-		// off (docs/design/helm-chart-cache-election.md).
+		// off (docs/ARCHITECTURE.md, section 7).
 		Elector: a.elector,
 		// Write-once model volume for Helm functions; nil when off.
-		ModelVolume:       a.modelVolume,
+		ModelVolume: a.modelVolume,
+		// Node-local model cache; nil when off (node_model_cache.go).
+		NodeModelCache:    a.webhookNodeModelCache(),
 		CacheVolume:       a.cacheVolume,
 		ModelWaitDeadline: a.config.ModelVolume.WaitDeadline,
 		ModelHostRoot:     a.modelHostRoot(),
@@ -220,6 +231,12 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// On a CRIU cluster every GPU pod runs under the gpushare library,
 		// which keeps GPU memory out of the CRIU image.
 		GPUShareByDefault: criuIsDefault(),
+		// NCCL in pods under the library takes its verbs from the bundled
+		// library, which releases its RDMA state around a capture.
+		GPUShareIBVByDefault: cfg.GPUShareIBV,
+		// Pods annotated nvsnap.io/nixl-pause get the env nixl-pause
+		// needs, where the cluster enables it.
+		NIXLPause: cfg.NIXLPause,
 		// nvsnap#202: restore-prep strategy. When "init-container",
 		// the webhook emits a nvsnap-mount-prep init container instead
 		// of doing the OverlayFS mount syscalls during admission.
@@ -239,6 +256,12 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// their liveness probes widened.
 		mut.CaptureCandidate = a.captureCandidate
 		mut.CRIUCapture = true
+		// The node agents release held pods (startCRIUAutoRestore runs
+		// whenever CRIU is the default).
+		mut.CaptureHold = cfg.CaptureHold
+		if a.kubeClient != nil {
+			mut.CaptureHoldAdmits = a.captureHoldAdmits
+		}
 	}
 	if a.kubeClient != nil {
 		mut.Kube = a.kubeClient
@@ -251,6 +274,8 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		if criuIsDefault() {
 			// Helm instances restore from their group captures.
 			mut.CRIUGroups = a.lookupCRIUGroupFor
+			// A configuration CRIU cannot serve falls back to the caches.
+			mut.CRIUFallback = a.criuFallbackFor
 			mut.CRIUGroupAdmits = a.criuGroupAdmits
 			mut.CRIUCompanionAdmits = a.criuCompanionAdmits
 			mut.CRIUCompanionSlot = a.claimCompanionSlot

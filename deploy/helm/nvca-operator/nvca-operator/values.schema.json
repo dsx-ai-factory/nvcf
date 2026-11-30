@@ -595,6 +595,12 @@
                             ]
                         }
                     }
+                },
+                "llmInferenceStopPause": {
+                    "type": "string",
+                    "$ref": "#/definitions/optionalDuration",
+                    "default": "",
+                    "description": "How long an LLM container function's inference container keeps serving after pod deletion while Pylon drains, as a Go duration between 10s and 1h (NVCA rejects other values). Empty keeps the agent's default (60s)."
                 }
             }
         },
@@ -737,6 +743,19 @@
                 "workerDegradationPeriod": {
                     "type": "string",
                     "description": "Duration for determining if a worker is degraded (e.g., \"90m\", \"1h30m\")",
+                    "default": ""
+                },
+                "workerContainerRestartCountToFailInstance": {
+                    "type": "integer",
+                    "description": "NVCA worker (utils) container restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 2147483647
+                },
+                "workerContainerRestartScoreDecayPeriod": {
+                    "type": "string",
+                    "description": "How long it takes the NVCA worker (utils) container restart score to drop by 1. Each worker restart adds 1, and NVCA replaces the instance when the score reaches workerContainerRestartCountToFailInstance (e.g., \"30m\", \"2h\"). Empty uses the NVCA default of 1h. To count every worker restart instead, add the CountAllWorkerRestarts feature flag to worker.featureFlags",
+                    "pattern": "^$|^0$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
                     "default": ""
                 },
                 "secretMirrorNamespace": {
@@ -1092,7 +1111,7 @@
                         "imageTag": {
                             "type": "string",
                             "description": "(REQUIRED) Image tag of \"nvcf-image-credential-helper\". Only override this if you know what you are doing.",
-                            "default": "0.11.1"
+                            "default": "0.11.4"
                         }
                     }
                 },
@@ -1162,7 +1181,7 @@
                         "imageTag": {
                             "type": "string",
                             "description": "(REQUIRED) Image tag of \"nvcf-image-credential-helper\". Only override this if you know what you are doing.",
-                            "default": "0.11.1"
+                            "default": "0.11.4"
                         }
                     }
                 },
