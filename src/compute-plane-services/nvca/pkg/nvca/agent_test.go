@@ -3269,6 +3269,16 @@ func TestRegisterWithICMSExplainsOverheadConflict(t *testing.T) {
 				"provide those instance types",
 		},
 		{
+			name:        "ICMS names instance types that the overhead removed and one that it did not",
+			registerErr: icmsConflict("NCP.GPU.H100_1x", "NCP.GPU.A100_1x"),
+			overheadCPU: "7910m",
+			wantStatus:  http.StatusConflict,
+			wantHint: "the registration leaves out instance types NCP.GPU.H100_1x, NCP.GPU.A100_1x while ICMS " +
+				"still has active instances on them (i-1, i-2): the infrastructure resource overhead of cpu 7910m " +
+				"leaves no room in NCP.GPU.A100_1x, so " + remedy + "; restore the nodes that provide " +
+				"NCP.GPU.H100_1x; or remove those instances",
+		},
+		{
 			name:        "other registration errors",
 			registerErr: nvcaerrors.HTTPStatusError(http.StatusInternalServerError, fmt.Errorf("error response from ICMS")),
 			overheadCPU: "7910m",

@@ -2036,15 +2036,25 @@ func registrationConflictHint(
 	if icmsErr != nil && icmsErr.Reason == types.ICMSReasonActiveInstancesOnRemovedInstanceTypes &&
 		len(icmsErr.InstanceTypes) > 0 {
 		instances := formatInstanceIDs(icmsErr.ActiveInstanceIDs)
-		if byOverhead := intersectStrings(icmsErr.InstanceTypes, removedByOverhead); len(byOverhead) > 0 {
+		byOverhead, otherTypes := partitionStrings(icmsErr.InstanceTypes, removedByOverhead)
+		switch {
+		case len(byOverhead) == 0:
+			return fmt.Sprintf("the registration leaves out instance types %s while ICMS still has active instances "+
+				"on them (%s): remove those instances, or restore the nodes that provide those instance types",
+				strings.Join(icmsErr.InstanceTypes, ", "), instances)
+		case len(otherTypes) == 0:
 			return fmt.Sprintf("the infrastructure resource overhead of %s leaves no room in instance types %s, "+
 				"so NVCA leaves them out of the registration while ICMS still has active instances on them (%s): "+
 				"%s, or remove those instances",
 				k8sutil.FormatResourceList(overhead), strings.Join(byOverhead, ", "), instances, overheadRemedy)
+		default:
+			// Lowering the overhead alone does not bring back the other instance types.
+			return fmt.Sprintf("the registration leaves out instance types %s while ICMS still has active instances "+
+				"on them (%s): the infrastructure resource overhead of %s leaves no room in %s, so %s; "+
+				"restore the nodes that provide %s; or remove those instances",
+				strings.Join(icmsErr.InstanceTypes, ", "), instances, k8sutil.FormatResourceList(overhead),
+				strings.Join(byOverhead, ", "), overheadRemedy, strings.Join(otherTypes, ", "))
 		}
-		return fmt.Sprintf("the registration leaves out instance types %s while ICMS still has active instances "+
-			"on them (%s): remove those instances, or restore the nodes that provide those instance types",
-			strings.Join(icmsErr.InstanceTypes, ", "), instances)
 	}
 	if len(removedByOverhead) == 0 {
 		return ""
@@ -2065,19 +2075,21 @@ func formatInstanceIDs(ids []string) string {
 	return fmt.Sprintf("%s and %d more", strings.Join(ids[:maxHintInstanceIDs], ", "), len(ids)-maxHintInstanceIDs)
 }
 
-// intersectStrings returns the items of a that are also in b, in the order of a.
-func intersectStrings(a, b []string) []string {
-	inB := make(map[string]bool, len(b))
+// partitionStrings splits a into the items that are also in b and the rest, both in
+// the order of a.
+func partitionStrings(a, b []string) (inB, notInB []string) {
+	set := make(map[string]bool, len(b))
 	for _, s := range b {
-		inB[s] = true
+		set[s] = true
 	}
-	var out []string
 	for _, s := range a {
-		if inB[s] {
-			out = append(out, s)
+		if set[s] {
+			inB = append(inB, s)
+		} else {
+			notInB = append(notInB, s)
 		}
 	}
-	return out
+	return inB, notInB
 }
 
 func (c *BackendK8sCache) UpdateInstanceTypeMetrics(
