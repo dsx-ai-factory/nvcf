@@ -43,6 +43,7 @@ default namespace, `nvsnap-system`.
 **Means:** no agent scraped for 15 min; no other NvSnap alert can fire.
 
 **Check:**
+
 1. Agents running: `kubectl -n nvsnap-system get ds nvsnap-agent`
 2. ServiceMonitor present and selected: `kubectl get servicemonitor -A | grep nvsnap-agent`, against the Prometheus's
    `serviceMonitorSelector` and `serviceMonitorNamespaceSelector` ([METRICS.md](METRICS.md#install)).
@@ -112,6 +113,7 @@ until its record is retired, 7 days after its last use. Failures of the workload
 `no_gpu_process`, `modelexpress_version`) do not fire it.
 
 **Check:**
+
 1. `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`, then the record's `reason`: every member's
    error, each led by what failed. `quiesce: err busy (N times)` means GPU work never drained: requests kept reaching
    the engine during the capture.
