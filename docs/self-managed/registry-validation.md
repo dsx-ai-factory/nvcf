@@ -53,7 +53,7 @@ Read these effects before you change a setting:
                      enabled: false
    ```
 
-   In a Helmfile deployment, add the override inline to the `api` release, as shown in [Worker Image Version Overrides](./helmfile-installation.md#worker-image-version-overrides). Keep `api.remoteConfig.enabled` set to `true`, which is the chart default.
+   In a Helmfile deployment, add the override to your environment file, `environments/<environment-name>.yaml`. With `helm upgrade`, pass it in a values file with `-f`.
 
 2. Apply the values with the `helmfile` or `helm upgrade` command that you use for the control plane.
 
@@ -74,7 +74,7 @@ This example shows one way to pull from ECR without long-lived IAM user keys. Th
 
 1. On the GPU nodes that run function pods, give the node IAM role read access to your ECR repositories. The AWS managed policy `AmazonEC2ContainerRegistryReadOnly` grants this access. For least privilege, attach the private ECR policy from [Step 2: Create and Attach ECR Policy](./third-party-registries.md#step-2-create-and-attach-ecr-policy) instead. If the repositories are in another AWS account, also add a repository policy in that account that allows the node IAM role to pull images.
 
-2. Delete any ECR credential that NVCF stores. If one exists, NVCF sends it to the cluster, and the pull uses its keys. Find it with `./nvcf-cli registry-credential list`, then delete it as described in [Deleting Registry Credentials](./third-party-registries.md#deleting-registry-credentials).
+2. Delete any ECR credential that NVCF stores. If one exists, NVCF sends it to the cluster. Valid keys are then used for the pull, and expired or invalid keys make the deployment fail. Find it with `./nvcf-cli registry-credential list`, then delete it as described in [Deleting Registry Credentials](./third-party-registries.md#deleting-registry-credentials).
 
 3. Leave ECR out of `api.accountBootstrap.registryCredentials`. NVCF marks bootstrap credentials as `SYSTEM`, and you cannot delete them later.
 
