@@ -472,7 +472,7 @@ nvcf-cli function invoke --request-body '{"message": "hello world"}'
 nvcf-cli status
 
 # 7. Clean up when done
-nvcf-cli function deploy remove --function-id func-abc123 --version-id ver-def456  # Remove the deployment (IDs required)
+nvcf-cli function deploy remove --function-id func-abc123 --version-id ver-def456  # Remove the deployment (IDs required; `nvcf-cli status` shows them)
 nvcf-cli function delete         # Delete the function (uses saved context)
 ```
 
@@ -579,7 +579,7 @@ nvcf-cli function deploy remove --function-id func-123 --version-id ver-456
 
 Key Features:
 
-- Requires --function-id and --version-id
+- Requires --function-id and --version-id (`nvcf-cli status` shows the saved IDs)
 - Supports both cluster and direct modes
 - Function definition remains (can be redeployed)
 
