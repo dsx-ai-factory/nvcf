@@ -488,6 +488,9 @@
         "tooManyRequestsMessage": {
           "type": "string"
         },
+        "overloadAs429": {
+          "type": "boolean"
+        },
         "shadowModelName": {
           "type": "string"
         },
@@ -854,7 +857,7 @@
       }
     },
     "openAIDecisionRoutes": {
-      "description": "Decision routes return backend 429 bodies unchanged, so tooManyRequestsMessage must be empty.",
+      "description": "Decision routes return backend 429 bodies unchanged, so tooManyRequestsMessage must be empty and overloadAs429 false.",
       "type": "object",
       "additionalProperties": {
         "allOf": [
@@ -865,6 +868,9 @@
             "patternProperties": {
               "^(?i)toomanyrequestsmessage$": {
                 "maxLength": 0
+              },
+              "^(?i)overloadas429$": {
+                "const": false
               }
             }
           }

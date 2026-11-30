@@ -308,6 +308,16 @@ assert_renders "an empty tooManyRequestsMessage renders in decisions"
 write_values embeddings '            tooManyRequestsMessage: "Try again later."'
 assert_renders "tooManyRequestsMessage renders in embeddings"
 
+# The same holds for overloadAs429, which turns an overload into a 429.
+write_values decisions '            OverloadAs429: true'
+assert_rejected "OverloadAs429" "overloadAs429 is rejected in decisions in any letter case"
+
+write_toplevel_values typesafeSystemOne '            overloadAs429: true'
+assert_rejected "overloadAs429" "overloadAs429 is rejected in typesafeSystemOne"
+
+write_values chatCompletions '            overloadAs429: true'
+assert_renders "overloadAs429 renders in chatCompletions"
+
 write_anthropic_values "            promptCacheKeyHeaders:
               - x-session-id
             shadows:

@@ -135,6 +135,7 @@ func requestProxy(base *httputil.ReverseProxy, request *http.Request, proxyErr *
 	rp.ModifyResponse = func(resp *http.Response) error {
 		middleware.DropUpstreamRequestIDHeaders(request.Context(), resp.Header)
 		markUpstreamResponse(request, resp)
+		rewriteOverloadAs429(request, resp)
 		return modifyTooManyRequestsResponse(resp)
 	}
 	rp.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
@@ -421,6 +422,35 @@ func setPollingHeaderIfNotPresent(request *http.Request, sessionTimeout config.S
 		}
 		request.Header.Set(NVCFPollSeconds, strconv.Itoa(int(sessionTimeout)))
 	}
+}
+
+const overloadAs429Key contextKey = nativeProtocolKey + 1
+
+// overloadAs429Reasons are the X-Stargate-Overload-Reason values that mean
+// every backend was busy. Any other or missing reason may be an outage, so it
+// stays a 5xx.
+var overloadAs429Reasons = map[string]bool{
+	"routing_capacity_unavailable": true,
+	"input_work_limit_exceeded":    true,
+	"backend_capacity_unavailable": true,
+}
+
+// rewriteOverloadAs429 turns a capacity overload into 429 with Retry-After on
+// routes with overloadAs429, so the caller retries elsewhere instead of
+// counting a failure. The body is kept.
+func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
+	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on ||
+		resp.StatusCode != statusOverloaded ||
+		!overloadAs429Reasons[resp.Header.Get("X-Stargate-Overload-Reason")] {
+		return
+	}
+	resp.StatusCode = http.StatusTooManyRequests
+	resp.Status = "429 Too Many Requests"
+	if resp.Header.Get("Retry-After") == "" {
+		resp.Header.Set("Retry-After", "1")
+	}
+	addGatewayProxyOutcome(request, middleware.GatewayProxyOutcomeUpstreamOverloaded)
+	resp.Header.Set(middleware.ErrorSourceHeader, string(middleware.GatewayProxyOutcomeUpstreamOverloaded))
 }
 
 func modifyTooManyRequestsResponse(resp *http.Response) error {

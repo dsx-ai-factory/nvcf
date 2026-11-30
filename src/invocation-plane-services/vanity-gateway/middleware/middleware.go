@@ -49,6 +49,9 @@ const (
 	// GatewayProxyOutcomeUpstreamStatus marks a non-2xx response passed through
 	// from the upstream service.
 	GatewayProxyOutcomeUpstreamStatus GatewayProxyOutcome = "upstream_status"
+	// GatewayProxyOutcomeUpstreamOverloaded marks an upstream capacity overload
+	// that the gateway returned as 429 for an overloadAs429 route.
+	GatewayProxyOutcomeUpstreamOverloaded GatewayProxyOutcome = "upstream_overloaded"
 )
 
 // ErrorSourceHeader is added to non-2xx responses so clients and support can
@@ -133,7 +136,8 @@ func AddFunctionIDMetricAttribute(ctx context.Context, functionID string) {
 func AddGatewayProxyOutcomeMetricAttribute(ctx context.Context, outcome GatewayProxyOutcome) {
 	switch outcome {
 	case GatewayProxyOutcomeClientCanceled, GatewayProxyOutcomeProxyError,
-		GatewayProxyOutcomeRejected, GatewayProxyOutcomeUpstreamStatus:
+		GatewayProxyOutcomeRejected, GatewayProxyOutcomeUpstreamStatus,
+		GatewayProxyOutcomeUpstreamOverloaded:
 		if state := processingFromContext(ctx); state != nil {
 			state.outcome = string(outcome)
 		}

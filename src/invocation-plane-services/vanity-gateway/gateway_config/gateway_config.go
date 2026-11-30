@@ -160,6 +160,7 @@ type ModelFunctionDetails struct {
 	EOL                            time.Time             `json:"eol,omitempty"`            // RFC3339 timestamp (full ISO 8601)
 	OfflineMessage                 string                `json:"offlineMessage,omitempty"` // non-empty = endpoint is offline
 	TooManyRequestsMessage         string                `json:"tooManyRequestsMessage"`
+	OverloadAs429                  bool                  `json:"overloadAs429,omitempty"` // LLM chat completions: capacity overload becomes 429 with Retry-After
 	Shadows                        []ShadowConfig        `json:"shadows,omitempty" yaml:"shadows,omitempty"`
 	ShadowModelName                string                `json:"shadowModelName,omitempty" yaml:"shadowModelName,omitempty"`
 	ShadowModelNames               []string              `json:"shadowModelNames,omitempty" yaml:"shadowModelNames,omitempty"`
@@ -701,8 +702,8 @@ func isDecisionSection(sectionName string) bool {
 
 // validateDecisionSection rejects a modelName listed twice, because only one
 // entry would win and the winner would depend on map order, and
-// tooManyRequestsMessage, because decision routes return backend 429 bodies
-// unchanged.
+// tooManyRequestsMessage and overloadAs429, because decision routes return
+// backend 429 bodies unchanged.
 func validateDecisionSection(sectionName string, entries map[string]ModelFunctionDetails) error {
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
@@ -718,6 +719,9 @@ func validateDecisionSection(sectionName string, entries map[string]ModelFunctio
 		firstKey[entry.ModelName] = key
 		if entry.TooManyRequestsMessage != "" {
 			return fmt.Errorf("%s.%s: tooManyRequestsMessage is unsupported on decision routes", sectionName, key)
+		}
+		if entry.OverloadAs429 {
+			return fmt.Errorf("%s.%s: overloadAs429 is unsupported on decision routes", sectionName, key)
 		}
 	}
 	return nil

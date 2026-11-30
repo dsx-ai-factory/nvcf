@@ -140,6 +140,7 @@ type FunctionInfo struct {
 	eol                    time.Time
 	offlineMessage         string
 	tooManyRequestsMessage string
+	overloadAs429          bool
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
@@ -201,6 +202,7 @@ type ModelNameToFunctionIdVersionId struct {
 	EOL                    time.Time
 	OfflineMessage         string
 	TooManyRequestsMessage string
+	OverloadAs429          bool
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
@@ -324,6 +326,7 @@ func buildModelMapping(
 			eol:                    entry.EOL,
 			offlineMessage:         entry.OfflineMessage,
 			tooManyRequestsMessage: entry.TooManyRequestsMessage,
+			overloadAs429:          entry.OverloadAs429,
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
@@ -569,6 +572,7 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			EOL:                    entry.EOL,
 			OfflineMessage:         entry.OfflineMessage,
 			TooManyRequestsMessage: entry.TooManyRequestsMessage,
+			OverloadAs429:          entry.OverloadAs429,
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
@@ -892,6 +896,9 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 	if nvcfUrl.tooManyRequestsMessage != "" && !isDecisionRoute(request) {
 		ctx := context.WithValue(request.Context(), tooManyRequestsKey, nvcfUrl.tooManyRequestsMessage)
 		request = request.WithContext(ctx)
+	}
+	if nvcfUrl.overloadAs429 {
+		request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, true))
 	}
 
 	// setPollingHeaderIfNotPresent checks the Accept header, so we have to override it first.

@@ -2058,3 +2058,13 @@ func TestDecisionSectionsRejectTooManyRequestsMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestDecisionSectionsRejectOverloadAs429(t *testing.T) {
+	for _, section := range []string{"decisions", "typesafeSystemOne"} {
+		t.Run(section, func(t *testing.T) {
+			entry := llmModel()
+			entry.OverloadAs429 = true
+			require.ErrorContains(t, llmModelConfig(section, entry).Validate(), "overloadAs429 is unsupported")
+		})
+	}
+}

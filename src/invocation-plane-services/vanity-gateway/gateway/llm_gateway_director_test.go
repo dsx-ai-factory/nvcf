@@ -19,6 +19,7 @@ package gateway
 
 import (
 	config "ai-api-gateway-service/gateway_config"
+	"ai-api-gateway-service/middleware"
 	"bufio"
 	"bytes"
 	"context"
@@ -696,6 +697,59 @@ func TestOpenAIDirector_LLMModelSurfacesTooManyRequestsMessage(t *testing.T) {
 		"the configured message must reach the caller on the LLM Gateway path")
 	assert.Contains(t, rec.Body.String(), "rate limit exceeded",
 		"the upstream message must be preserved")
+}
+
+func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		flag       bool
+		status     int
+		reason     string
+		retryAfter string
+		wantStatus int
+		wantRetry  string
+	}{
+		{"routing capacity", true, 529, "routing_capacity_unavailable", "", 429, "1"},
+		{"input work limit", true, 529, "input_work_limit_exceeded", "", 429, "1"},
+		{"every backend full", true, 529, "backend_capacity_unavailable", "", 429, "1"},
+		{"upstream Retry-After kept", true, 529, "routing_capacity_unavailable", "3", 429, "3"},
+		{"no valid input rate stays 5xx", true, 529, "input_work_capacity_unavailable", "", 529, ""},
+		{"missing reason stays 5xx", true, 529, "", "", 529, ""},
+		{"plain 503 unchanged", true, 503, "routing_capacity_unavailable", "", 503, ""},
+		{"500 unchanged", true, 500, "routing_capacity_unavailable", "", 500, ""},
+		{"flag off", false, 529, "routing_capacity_unavailable", "", 529, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.reason != "" {
+					w.Header().Set("X-Stargate-Overload-Reason", tc.reason)
+				}
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"error":{"message":"Inference capacity is temporarily unavailable.","type":"overloaded_error","code":"overloaded_error"}}`))
+			}))
+			t.Cleanup(backend.Close)
+
+			entry := llmModelEntry()
+			entry.OverloadAs429 = tc.flag
+			entry.TooManyRequestsMessage = "Try another provider."
+			mux := openAIMux(t, llmMappings(entry), "http://nvcf.invalid", backend.URL)
+
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, openAIRequest(t, "/v1/chat/completions", `{"model":"`+publicModel+`"}`))
+
+			require.Equal(t, tc.wantStatus, rec.Code)
+			require.Equal(t, tc.wantRetry, rec.Header().Get("Retry-After"))
+			assert.Contains(t, rec.Body.String(), "Inference capacity is temporarily unavailable.")
+			if tc.wantStatus == http.StatusTooManyRequests {
+				require.Equal(t, string(middleware.GatewayProxyOutcomeUpstreamOverloaded), rec.Header().Get(middleware.ErrorSourceHeader))
+				assert.Contains(t, rec.Body.String(), "Try another provider.", "tooManyRequestsMessage applies to the rewritten 429")
+			}
+		})
+	}
 }
 
 func TestMessagesRoutingAndNativeToolLoop(t *testing.T) {

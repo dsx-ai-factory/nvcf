@@ -261,6 +261,7 @@ v2config:
 | `eol` | No | RFC3339 timestamp. Future dates add a `Deprecation` header; past dates return `410 Gone` and hide the model from `/v1/models`. |
 | `offlineMessage` | No | Non-empty value returns `503 Service Unavailable` with this message. |
 | `tooManyRequestsMessage` | No | Message appended to upstream `429 Too Many Requests` responses for this model. Recognizes an OpenAI error object, an RFC 7807 problem document, and a bare `{"message": "..."}`. Any other body is returned unchanged. Rejected on the decision routes. |
+| `overloadAs429` | No | `functionType: LLM` chat completions only. When the LLM Gateway returns `529` with `X-Stargate-Overload-Reason` `routing_capacity_unavailable`, `input_work_limit_exceeded` or `backend_capacity_unavailable`, return `429` with `Retry-After` (the upstream value, else `1`) and the same body, so callers retry elsewhere. Any other or missing reason stays `529`, so an outage still shows as a server error. The reason is sent only for requests that carry `X-Max-Wait-Ms`, so set it in `customHeaders` too. `tooManyRequestsMessage` applies to the rewritten `429`. Rejected on the decision routes. |
 | `shadows` | No | List of per-target shadow configs. It must be a list; `null` is rejected, and so is `null` for any field inside an entry. It cannot be combined with any legacy top-level shadow field. Not supported for multipart image edit or variation endpoints. |
 | `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. |
 | `shadows[].percentage` | No | Percentage of primary requests sent to this target, from `1` to `100`. Defaults to `100`. |
@@ -897,8 +898,8 @@ through on the shared API host set by `openai.host`:
   `v2config.typesafeSystemOne`, a top-level sibling of `anthropicMessages`.
 
 Entries use the same fields as `openai.chatCompletions`, except that
-`tooManyRequestsMessage` is rejected because backend `429` bodies pass
-through unchanged, and shadow sampling is limited to `random` and
+`tooManyRequestsMessage` and `overloadAs429` are rejected because backend
+`429` bodies pass through unchanged, and shadow sampling is limited to `random` and
 `perBearerKey`. Each `modelName` may appear once per section. A model
 is enabled for a route only when it is listed in that route's section. A
 function that serves both formats is listed in both sections. A request for a
@@ -1155,6 +1156,8 @@ Gateway server metric (`http_server_request_duration_seconds`) and as the
 - `gateway_proxy_error`: another ReverseProxy ErrorHandler failure (`502`).
 - `upstream_status`: a non-2xx status passed through from the upstream,
   including `429` responses whose body the gateway rewrites.
+- `upstream_overloaded`: an upstream capacity overload returned as `429` on an
+  `overloadAs429` route.
 
 Responses with a labeled outcome also carry an `NVCF-Error-Source` header with
 the same value. Some non-2xx responses are not labeled and have no header (router

@@ -236,6 +236,16 @@ func TestUpstreamRewrittenTooManyRequestsOutcome(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "Upgrade your plan.")
 }
 
+func TestUpstreamOverloadAs429Outcome(t *testing.T) {
+	director := upstreamReturning(t, statusOverloaded, `{}`, http.Header{"X-Stargate-Overload-Reason": {"routing_capacity_unavailable"}})
+	req := httptest.NewRequest(http.MethodPost, "/test", nil)
+	req = req.WithContext(context.WithValue(req.Context(), overloadAs429Key, true))
+	rec, reader, spans := serveThroughTelemetry(t, func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, director.ServeExec(VanityExecRequest{FunctionID: "f"}, w, r))
+	}, req)
+	requireOrigin(t, rec, reader, spans, http.StatusTooManyRequests, middleware.GatewayProxyOutcomeUpstreamOverloaded)
+}
+
 func TestUpstreamPollingPassthroughOutcome(t *testing.T) {
 	director := upstreamReturning(t, http.StatusNotFound, `{}`, nil)
 	req := httptest.NewRequest(http.MethodGet, "/v1/status/abc", nil)
