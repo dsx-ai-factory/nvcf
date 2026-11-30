@@ -44,7 +44,10 @@ max by (state, bundle) (nvsnap_capture_records)
 nvsnap_build_info
 ```
 
-The dashboard `deploy/helm/nvsnap/files/grafana-dashboard-nvsnap-history.json` has these per cluster.
+The dashboard `deploy/helm/nvsnap/files/grafana-dashboard-nvsnap-history.json` has these per cluster, over its own
+windows instead of the fixed ones above: its stat panels use the selected time range (`$__range`), its graphs
+`$__rate_interval` or `$__interval` (`scripts/grafana-dashboard-history.py`). The same cluster can give different
+percentiles there.
 
 ## Series
 
@@ -102,9 +105,10 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 `config-changed`, `prepare-failed`, `model-unavailable`.
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet
-node is most of them. So the agent creates each series at zero and holds its first observations until Prometheus has
-scraped the zero, about one scrape interval (`internal/metrics/first_sight.go`). This is why the scrape interval may
-be at most 40 s.
+node is most of them. So the agent creates each series at zero and holds its first observations until every regular scraper has scraped
+the zero, about one scrape interval. An agent no scraper has been seen to scrape yet holds them up to 2 min
+(`FirstSightHold`, `internal/metrics/first_sight.go`). The scrape interval may be at most 40 s so that those 2 min
+cover at least three scrapes; the chart refuses a longer one (`templates/agent-servicemonitor.yaml`).
 
 ## Summary lines
 
