@@ -62,7 +62,8 @@ are not torn down in order.
 
 ## NvsnapWebhookErrors
 
-**Means:** the admission webhook answers with errors. It fails open: those pods start cold.
+**Means:** the admission webhook answers with errors. Under the chart default `webhook.failurePolicy: Ignore` the API
+server admits those pods unchanged and they start cold; under `Fail` it rejects them.
 
 **Check:** `sum by (code) (rate(nvsnap_webhook_requests_total[10m]))`, and
 `kubectl -n nvsnap-system logs <agent> | grep subsys=webhook | grep -i error`.
@@ -145,7 +146,8 @@ panels are affected.
 ## NvsnapCaptureStuckVerifying
 
 **Means:** a capture has been verifying for over 3 h while its namespace exists. A capture is verified when a restore
-of it has served for 6 min; until then only its own namespace restores from it.
+of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`); until then
+only its own namespace restores from it.
 
 **Check:**
 `kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying" and (.data.abandonedAt|not)) | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
@@ -180,8 +182,9 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
 
 ## Checkpoint disk (`agent.captureDiskKeepPercent`)
 
-A capture writes its pods' memory to the node's checkpoint directory, about 570 GB per rank of a large model. On the
-kubelet's image filesystem, filling it past the eviction threshold evicts every pod on the node.
+A capture writes each rank's host memory, tmpfs and the GPU memory its processes use to the node's checkpoint directory
+(`internal/agent/capture_disk.go`). On the kubelet's image filesystem, filling it past the eviction threshold evicts
+every pod on the node.
 
 - **Before a capture:** each member's node estimates what the capture writes (memory, tmpfs, GPU memory, archives). It
   is refused (finding `disk`) when that would leave less than `agent.captureDiskKeepPercent` (20) free, or when the
