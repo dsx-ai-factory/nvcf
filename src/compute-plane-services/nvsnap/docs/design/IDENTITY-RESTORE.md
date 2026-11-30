@@ -175,18 +175,16 @@ listening socket's backlog after the inventory (the container is frozen, so
 nothing accepts it) is not listed and not reset.
 
 Both of Dynamo's request planes are supported: TCP, its default, and NATS
-(`DYN_REQUEST_PLANE=nats`). A restore rewrites the worker's address in these
-forms, and only these (`identity_etcd.go` `hostForms`, `rewriteHost`), as
-Dynamo writes them under the lease (`lib/runtime/src` of Dynamo):
+(`DYN_REQUEST_PLANE=nats`). A restore rewrites the worker's address in
+these forms of Dynamo's values under the lease, and only these
+(`identity_etcd.go` `hostForms`, `rewriteHost`):
 
 - an endpoint registration on the TCP request plane (`v1/instances/`):
   `{"transport":{"tcp":"<ip>:<port>/<path>"}}`, the address the
-  request-plane server advertises (`component/endpoint.rs`
-  `tcp_transport_type`; `[<ip>]` for IPv6). On the NATS plane the
-  registration names a subject and no address;
+  request-plane server advertises (`[<ip>]` for IPv6). On the NATS plane
+  the registration names a subject and no address;
 - a ZMQ event channel (`v1/event_channels/`):
-  `{"kind":"Zmq","config":{"endpoint":"tcp://<ip>:<port>"}}`
-  (`transports/event_plane/mod.rs` `direct_zmq_public_endpoint`);
+  `{"kind":"Zmq","config":{"endpoint":"tcp://<ip>:<port>"}}`;
 - any URL host, `//<ip>:` or `//<ip>/` (a model card's URL under
   `v1/mdc/`).
 
@@ -196,30 +194,35 @@ worker's `"bootstrap_host":"<ip>"` in its model card's runtime config, or
 an engine's own `runtime_data`; and a form with spaces, which serde_json
 does not write.
 
-The frontend reaches a worker on the TCP plane at the address its
+On the TCP plane the frontend reaches a worker at the address its
 registration names. The captured lease expires before it is granted again
-(section 5), which deletes the dead source's keys: the frontend's watch
-removes the instance, then adds it from the rewritten keys
-(`discovery/kv_store.rs` `discovery_events_from_watch_event`), and its
-client resolves an instance's address per request (`component/client.rs`
-`instance_by_id`, `pipeline/network/egress/push_router.rs`
-`resolve_transport`). So the rewritten keys lead it to the new address. The worker's server is
-restored as it was dumped, so the new address reaches it only when the
-restore moved its socket there or leads the new address to the captured
-one (RESTORE-POD-ADDRESS.md): Dynamo binds the server to the pod address
-it advertises, unless `DYN_TCP_RPC_HOST` names the wildcard
-(`pipeline/network/manager.rs` `create_tcp_server`), and a lone restore
-without `agent.restoreCapturedAddress` only aliases the captured address
-on the loopback. So, before the keys are written, the agent connects to
-each request-plane address the keys name, at the new address, from its own
-network (the node's) and closes the connection (`writeIdentityKeys`,
-`awaitRequestPlane`, within the smaller of 5 s and a quarter of the
-lease's TTL). One that does not accept a connection fails the key write:
-the lease is revoked and the pod ended (`keys_write_failed`, section 5).
-A ZMQ publisher binds the wildcard and needs no such check. The
-frontend's and other peers' connections to the dead source are reset
-above, accepted and opened ones alike: nothing more is needed for the TCP
-plane.
+(section 5), which deletes the dead source's keys. The frontend's watch
+then removes the instance and adds it again from the rewritten keys, and
+its client looks up an instance's address per request. So the rewritten
+keys lead it to the new address. These are Dynamo's behaviours, not
+nvsnap's; nvsnap relies on them.
+
+The worker's server is restored as it was dumped. The new address reaches
+it only when the restore moved its socket there, or leads the new address
+to the captured one (RESTORE-POD-ADDRESS.md). Dynamo binds the server to
+the pod address it advertises, unless `DYN_TCP_RPC_HOST` names the
+wildcard. A lone restore without `agent.restoreCapturedAddress` only
+aliases the captured address on the loopback.
+
+So, before the keys are written, the agent checks that each request-plane
+address the keys name accepts a connection at the new address
+(`writeIdentityKeys`, `requestPlaneAddrs`, `awaitRequestPlane`). It
+connects from its own network (the node's) and closes the connection. All
+the dials share one deadline: the smaller of 5 s and a quarter of the
+lease's TTL. An address that does not accept a connection by then, or a
+registration whose port is not a number, fails the key write: the lease is
+revoked and the pod ended (`keys_write_failed`, section 5). The check does
+not show that the frontend can connect: the frontend's pod may be under a
+network policy the node is not. That reachability belongs to the cluster's
+network validation. A ZMQ publisher binds the wildcard and needs no such
+check. The frontend's and other peers' connections to the dead source are
+reset above, accepted and opened ones alike: nothing more is needed for the
+TCP plane.
 
 ## 5. Restore
 
@@ -245,7 +248,9 @@ restored:
    is recorded) through the restore, renewing it once at most half its TTL
    can be left. Once the process resumed, write every saved
    key with the captured pod address replaced by the new pod's (a key that
-   another lease holds now is left as it is and fails the write), then
+   another lease holds now is left as it is and fails the write). The agent
+   renews the lease every third of its TTL while it writes the keys
+   (`leaseKeeper.registering`), so a slow write does not expire it. Then
    watch the lease's TTL against what the agent's own last renewal explains:
    held above it for a whole TTL, the lease is renewed by the process and
    the agent stops, once it has renewed the lease one last time (a late
@@ -317,9 +322,11 @@ cannot be read, its stall cannot be counted, or its delete fails) is kept,
 and its refusal is tried again. When no pod was started cold or deleted,
 the restore's next event decides it anew (the lone pod's, or the group
 leader's). Otherwise the restore cannot run again, and the agent that
-refused it finishes the unfinished pods itself (`finishRefused`, backing
-off up to 30 s, for at most a day): reading and deleting a pod works for
-pods on any node. A refusal is also recorded on the group record before any
+refused it tries the unfinished pods again itself (`finishRefused`, backing
+off up to 30 s, for at most a day). A retry that reads a pod on its own
+node finishes it. A retry that reads a pod on another node does not act on
+it: it leaves the refusal recorded for the pod's own agent, which finishes
+it (`considerRefusing`). A refusal is also recorded on the group record before any
 pod is acted on (`refusingPods`, by pod UID and refusal; when it cannot be
 recorded, nothing is done and the restore's next event decides again), so
 that a pod it left unfinished is finished by the pod's own agent on its
@@ -345,9 +352,11 @@ Two guards:
   holder being deleted is waited for first (`awaitHolderGone`): an
   ordinary replacement is admitted while the pod it replaces terminates,
   so its restore waits, idle, for that pod's remaining grace period, the
-  lease TTL and a few seconds (at most two minutes), then claims the
-  identity, which then names it; an
-  unreadable holder refuses it (fail closed). A refused or failed restore
+  lease TTL and a few seconds (at most two minutes). When the holder is
+  gone within the wait, the restore claims the identity, which then names
+  it. When the holder still lives at the deadline, the restore is refused
+  as held (`refused_held`) and the pod starts cold. An unreadable holder
+  refuses the claim (fail closed). A refused or failed restore
   releases its claim;
 - etcd refuses a grant of a live lease ID, whatever the record says.
 
