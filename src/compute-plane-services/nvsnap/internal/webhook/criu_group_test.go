@@ -36,7 +36,7 @@ func groupMutator(t *testing.T, g CRIUGroup, blocked string) (*Mutator, *string)
 	var asked string
 	m := &Mutator{Backend: newBackend(t), Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610},
 		CheckpointHostRoot: "/var/lib/containerd/nvsnap-checkpoints",
-		CRIUGroups: func(_ context.Context, ns, uri string) (CRIUGroup, bool) {
+		CRIUGroups: func(_ context.Context, ns, uri, _ string) (CRIUGroup, bool) {
 			asked = "key-of/" + ns + "/" + uri
 			g.Key = asked
 			return g, uri != ""
@@ -171,7 +171,7 @@ func TestCRIUGroupRestore_PlaceholderGetsOnlyTheLanding(t *testing.T) {
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	m.CRIUCapture = true
 	m.CheckpointHostRoot = "/var/lib/containerd/nvsnap-checkpoints"
-	m.CRIUGroups = func(_ context.Context, ns, uri string) (CRIUGroup, bool) {
+	m.CRIUGroups = func(_ context.Context, ns, uri, _ string) (CRIUGroup, bool) {
 		return CRIUGroup{Key: "key-of/" + ns + "/" + uri, Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
@@ -221,7 +221,7 @@ func TestCRIUGroupRestore_PlaceholderWithoutTheModelStartsCold(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	m.CRIUCapture = true
-	m.CRIUGroups = func(_ context.Context, ns, uri string) (CRIUGroup, bool) {
+	m.CRIUGroups = func(_ context.Context, ns, uri, _ string) (CRIUGroup, bool) {
 		return CRIUGroup{Key: "k", Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	pod := ngcFunctionPod()
@@ -289,7 +289,7 @@ func TestCRIUGroupRestore_PlaceholderGetsTheLandingsEnvironment(t *testing.T) {
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	m.CRIUCapture = true
 	m.CheckpointHostRoot = "/var/lib/containerd/nvsnap-checkpoints"
-	m.CRIUGroups = func(_ context.Context, ns, uri string) (CRIUGroup, bool) {
+	m.CRIUGroups = func(_ context.Context, ns, uri, _ string) (CRIUGroup, bool) {
 		return CRIUGroup{Key: "key-of/" + ns + "/" + uri, Checkpoints: []string{"r0__1"}, GPUShare: true}, true
 	}
 	completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
@@ -311,5 +311,39 @@ func TestCRIUGroupRestore_PlaceholderGetsTheLandingsEnvironment(t *testing.T) {
 	}
 	if modules != criuHFModulesCache {
 		t.Errorf("HF_MODULES_CACHE = %q, want %q off the read-only landing", modules, criuHFModulesCache)
+	}
+}
+
+// A CRIU record is of a process: prefill and decode, which share a cache
+// URI, never share a record; a pod of no role keeps its key.
+func TestCRIUURIRole(t *testing.T) {
+	pod := func(mode string) *corev1.Pod {
+		args := []string{"--model", "m"}
+		if mode != "" {
+			args = append(args, "--disaggregation-mode", mode)
+		}
+		return &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main",
+			Command: []string{"python3", "-m", "dynamo.vllm"}, Args: args}}}}
+	}
+	p, d := CRIUURI("cache://abc", pod("prefill")), CRIUURI("cache://abc", pod("decode"))
+	if p == d || p != "cache://abc/role=prefill" || d != "cache://abc/role=decode" {
+		t.Fatalf("prefill %q decode %q", p, d)
+	}
+	if got := CRIUURI("cache://abc", pod("")); got != "cache://abc" {
+		t.Fatalf("no role: %q, want the cache URI unchanged", got)
+	}
+	if got := CRIUURI("", pod("decode")); got != "" {
+		t.Fatalf("no configuration: %q, want \"\"", got)
+	}
+}
+
+// A single-rank record that restores companions is checked by the group
+// admission guard too; one without companions restores alone.
+func TestHasCompanion(t *testing.T) {
+	if hasCompanion(CRIUGroup{Companion: []bool{false}}) || hasCompanion(CRIUGroup{}) {
+		t.Error("a record of ranks only has companions")
+	}
+	if !hasCompanion(CRIUGroup{Companion: []bool{false, true}}) {
+		t.Error("a record with a companion slot has none")
 	}
 }
