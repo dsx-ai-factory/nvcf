@@ -19,12 +19,15 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	echo "github.com/labstack/echo/v4"
@@ -50,32 +53,51 @@ func newPassthroughAPIWithOptions(t *testing.T, upstreamURL string, opts ...Hand
 	return e
 }
 
+func postJSONWithDeadline(t *testing.T, client *http.Client, url string, body string, timeout time.Duration) *http.Response {
+	t.Helper()
+
+	reqCtx, cancel := context.WithTimeout(t.Context(), timeout)
+	t.Cleanup(cancel)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
 func TestChatCompletionsStreamFlushesHeadersBeforeFirstChunk(t *testing.T) {
 	t.Parallel()
 
 	upstreamOpened := make(chan struct{})
-	releaseUpstream := make(chan struct{})
+	releaseUpstreamCh := make(chan struct{})
+	var releaseUpstreamOnce sync.Once
+	releaseUpstream := func() {
+		releaseUpstreamOnce.Do(func() {
+			close(releaseUpstreamCh)
+		})
+	}
+
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set(echo.HeaderContentType, "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		close(upstreamOpened)
-		<-releaseUpstream
+		<-releaseUpstreamCh
 		_, _ = io.WriteString(w, chatStreamPartialChunk+"data: [DONE]\n\n")
 		w.(http.Flusher).Flush()
 	}))
-	t.Cleanup(func() {
-		select {
-		case <-releaseUpstream:
-		default:
-			close(releaseUpstream)
-		}
-		upstream.Close()
-	})
+	t.Cleanup(upstream.Close)
 
 	gateway := httptest.NewServer(newPassthroughAPI(t, upstream.URL))
 	t.Cleanup(gateway.Close)
+	t.Cleanup(releaseUpstream)
+
+	reqCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
 
 	type doResult struct {
 		resp *http.Response
@@ -84,7 +106,13 @@ func TestChatCompletionsStreamFlushesHeadersBeforeFirstChunk(t *testing.T) {
 	resCh := make(chan doResult, 1)
 	go func() {
 		clientBody := `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`
-		resp, err := gateway.Client().Post(gateway.URL+"/v1/chat/completions", echo.MIMEApplicationJSON, strings.NewReader(clientBody))
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, gateway.URL+"/v1/chat/completions", strings.NewReader(clientBody))
+		if err != nil {
+			resCh <- doResult{err: err}
+			return
+		}
+		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		resp, err := gateway.Client().Do(req)
 		resCh <- doResult{resp: resp, err: err}
 	}()
 
@@ -97,13 +125,13 @@ func TestChatCompletionsStreamFlushesHeadersBeforeFirstChunk(t *testing.T) {
 		require.Equal(t, "text/event-stream", res.resp.Header.Get(echo.HeaderContentType))
 		require.Equal(t, "no-cache", res.resp.Header.Get(echo.HeaderCacheControl))
 		require.Equal(t, "keep-alive", res.resp.Header.Get(echo.HeaderConnection))
-		close(releaseUpstream)
+		releaseUpstream()
 		body, err := io.ReadAll(res.resp.Body)
 		require.NoError(t, err)
 		require.Contains(t, string(body), `"content":"partial"`)
 		require.Contains(t, string(body), "data: [DONE]")
 	case <-time.After(2 * time.Second):
-		close(releaseUpstream)
+		releaseUpstream()
 		t.Fatal("gateway did not flush 200 OK and SSE headers while waiting for first upstream chunk")
 	}
 }
@@ -113,6 +141,17 @@ func TestChatCompletionsStreamSendsKeepAliveBeforeAndBetweenChunks(t *testing.T)
 
 	sendFirstChunk := make(chan struct{})
 	sendSecondChunk := make(chan struct{})
+	var releaseFirstChunkOnce, releaseSecondChunkOnce sync.Once
+	releaseFirstChunk := func() {
+		releaseFirstChunkOnce.Do(func() {
+			close(sendFirstChunk)
+		})
+	}
+	releaseSecondChunk := func() {
+		releaseSecondChunkOnce.Do(func() {
+			close(sendSecondChunk)
+		})
+	}
 	const secondChunk = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"company-name/model-name","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}` + "\n\n"
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,10 +173,11 @@ func TestChatCompletionsStreamSendsKeepAliveBeforeAndBetweenChunks(t *testing.T)
 	e := newPassthroughAPIWithOptions(t, upstream.URL, WithChatStreamHeartbeatInterval(20*time.Millisecond))
 	gateway := httptest.NewServer(e)
 	t.Cleanup(gateway.Close)
+	t.Cleanup(releaseFirstChunk)
+	t.Cleanup(releaseSecondChunk)
 
 	clientBody := `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`
-	resp, err := gateway.Client().Post(gateway.URL+"/v1/chat/completions", echo.MIMEApplicationJSON, strings.NewReader(clientBody))
-	require.NoError(t, err)
+	resp := postJSONWithDeadline(t, gateway.Client(), gateway.URL+"/v1/chat/completions", clientBody, 5*time.Second)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -158,7 +198,7 @@ func TestChatCompletionsStreamSendsKeepAliveBeforeAndBetweenChunks(t *testing.T)
 	// 1. Before first chunk: receive at least one SSE keep-alive comment.
 	firstFrame := readFrame()
 	require.Equal(t, ": ping\n\n", firstFrame)
-	close(sendFirstChunk)
+	releaseFirstChunk()
 
 	// Drain any extra ping already queued before reading chunk 1.
 	var chunk1Frame string
@@ -175,7 +215,7 @@ func TestChatCompletionsStreamSendsKeepAliveBeforeAndBetweenChunks(t *testing.T)
 	// 2. Between chunks: wait for at least one SSE keep-alive comment while silent.
 	betweenFrame := readFrame()
 	require.Equal(t, ": ping\n\n", betweenFrame)
-	close(sendSecondChunk)
+	releaseSecondChunk()
 
 	rest, err := io.ReadAll(reader)
 	require.NoError(t, err)
@@ -186,28 +226,43 @@ func TestChatCompletionsStreamSendsKeepAliveBeforeAndBetweenChunks(t *testing.T)
 func TestChatCompletionsStreamResetsKeepAliveTimerOnChunkWrite(t *testing.T) {
 	t.Parallel()
 
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		w.Header().Set(echo.HeaderContentType, "text/event-stream")
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		for range 4 {
-			time.Sleep(20 * time.Millisecond)
-			_, _ = io.WriteString(w, chatStreamPartialChunk)
-			w.(http.Flusher).Flush()
-		}
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		w.(http.Flusher).Flush()
-	}))
-	t.Cleanup(upstream.Close)
+	synctest.Test(t, func(t *testing.T) {
+		events := make(chan provider.StreamEvent)
+		handlers := NewHandlers(
+			nil,
+			&feedStreamProvider{stubStreamProvider: &stubStreamProvider{}, events: events},
+			nil,
+			WithChatStreamHeartbeatInterval(60*time.Millisecond),
+		)
+		gc, rec := newRateLimitGatewayContext()
+		request := &provider.NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+			Model:    "fn-chat/company-name/model-name",
+			Messages: &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")}},
+		}}
 
-	// Total stream time (~80ms) exceeds the 60ms heartbeat interval, while each
-	// gap (20ms) stays below 60ms, so resetting on chunk writes emits no ping.
-	e := newPassthroughAPIWithOptions(t, upstream.URL, WithChatStreamHeartbeatInterval(60*time.Millisecond))
-	rec := servePassthroughRequest(t, e, "/v1/chat/completions", `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`)
-	require.Equal(t, http.StatusOK, rec.Code)
-	require.NotContains(t, rec.Body.String(), ": ping")
-	require.True(t, strings.HasSuffix(rec.Body.String(), "data: [DONE]\n\n"))
+		done := make(chan error, 1)
+		go func() {
+			done <- handlers.AsOpenAIChatHandlers().streamChatCompletion(gc, request)
+		}()
+		synctest.Wait()
+
+		chunk := provider.StreamEvent{Chunk: &models.ChatCompletionChunk{
+			Choices: []models.ChatCompletionChunkChoice{{Delta: models.ChatCompletionChunkDelta{Content: ptr.To("tok")}}},
+		}}
+		// Total synthetic elapsed time (4 * 40ms = 160ms) exceeds the 60ms heartbeat
+		// interval, while each gap stays at 40ms < 60ms under synctest's fake clock.
+		for range 4 {
+			time.Sleep(40 * time.Millisecond)
+			events <- chunk
+			synctest.Wait()
+		}
+		close(events)
+
+		require.NoError(t, <-done)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NotContains(t, rec.Body.String(), ": ping")
+		require.True(t, strings.HasSuffix(rec.Body.String(), "data: [DONE]\n\n"))
+	})
 }
 
 func TestChatCompletionsStreamReportsPreChunkFailureInStreamAfterHeaderFlush(t *testing.T) {
@@ -217,6 +272,13 @@ func TestChatCompletionsStreamReportsPreChunkFailureInStreamAfterHeaderFlush(t *
 		t.Parallel()
 
 		abortUpstream := make(chan struct{})
+		var releaseAbortOnce sync.Once
+		releaseAbort := func() {
+			releaseAbortOnce.Do(func() {
+				close(abortUpstream)
+			})
+		}
+
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.Header().Set(echo.HeaderContentType, "text/event-stream")
@@ -231,10 +293,10 @@ func TestChatCompletionsStreamReportsPreChunkFailureInStreamAfterHeaderFlush(t *
 		handlerErr := captureHandlerError(e)
 		gateway := httptest.NewServer(e)
 		t.Cleanup(gateway.Close)
+		t.Cleanup(releaseAbort)
 
 		clientBody := `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`
-		resp, err := gateway.Client().Post(gateway.URL+"/v1/chat/completions", echo.MIMEApplicationJSON, strings.NewReader(clientBody))
-		require.NoError(t, err)
+		resp := postJSONWithDeadline(t, gateway.Client(), gateway.URL+"/v1/chat/completions", clientBody, 5*time.Second)
 		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 
@@ -242,7 +304,7 @@ func TestChatCompletionsStreamReportsPreChunkFailureInStreamAfterHeaderFlush(t *
 		line, err := reader.ReadString('\n')
 		require.NoError(t, err)
 		require.Equal(t, ": ping\n", line)
-		close(abortUpstream)
+		releaseAbort()
 
 		rest, err := io.ReadAll(reader)
 		require.NoError(t, err)
