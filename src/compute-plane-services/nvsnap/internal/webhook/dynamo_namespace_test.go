@@ -148,3 +148,28 @@ func TestCRIUGroupRestore_ImplicitDynamoNamespaceIdentityOnlyThere(t *testing.T)
 		})
 	}
 }
+
+// A Dynamo worker that names no Dynamo namespace gets the lease that
+// outlasts a capture too: a 10 s lease expiring while the capture freezes
+// the worker deregisters it. A pod that does not run Dynamo gets none.
+func TestDynamoLeaseTTL_ImplicitDynamoNamespace(t *testing.T) {
+	ctx := context.Background()
+	m := &Mutator{DynamoNamespace: "nvcf-nvsnap", DynamoLeaseTTL: 60, CaptureCandidate: criuCandidates}
+	ttl := func(p *corev1.Pod) string {
+		got := applyPatches(t, p, m.dynamoNamespacePatches(ctx, p))
+		for _, e := range got.Spec.Containers[0].Env {
+			if e.Name == "ETCD_LEASE_TTL" {
+				return e.Value
+			}
+		}
+		return ""
+	}
+	if got := ttl(miniMaxWorker("sr-1")); got != "60" {
+		t.Errorf("worker running only -m dynamo.trtllm: ETCD_LEASE_TTL = %q, want 60", got)
+	}
+	plain := miniMaxWorker("sr-1")
+	plain.Spec.Containers[0].Args = []string{"exec vllm serve m"}
+	if got := ttl(plain); got != "" {
+		t.Errorf("a pod that does not run Dynamo got ETCD_LEASE_TTL = %q", got)
+	}
+}

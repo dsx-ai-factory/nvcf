@@ -235,8 +235,10 @@ func (m *Mutator) dynamoNamespacePatches(ctx context.Context, pod *corev1.Pod) [
 		// and an etcd that sees a 10 s lease go unrenewed deregisters the
 		// worker of the instance that keeps serving. A longer TTL costs
 		// nothing but a slower drop of a crashed component from routing.
-		// A value the workload sets itself is kept.
-		if _, names := envValue(c, dynNamespaceEnv); names && m.DynamoLeaseTTL > 0 {
+		// A value the workload sets itself is kept. Every Dynamo container
+		// gets it, one that names no Dynamo namespace too
+		// (DynamoNamespace).
+		if _, dynamo := DynamoNamespace(pod, c); dynamo && m.DynamoLeaseTTL > 0 {
 			if _, set := envValue(c, dynLeaseTTLEnv); !set {
 				vars = append(vars, corev1.EnvVar{Name: dynLeaseTTLEnv, Value: strconv.Itoa(m.DynamoLeaseTTL)})
 			}
