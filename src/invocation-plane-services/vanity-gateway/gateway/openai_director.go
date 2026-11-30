@@ -897,9 +897,8 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		ctx := context.WithValue(request.Context(), tooManyRequestsKey, nvcfUrl.tooManyRequestsMessage)
 		request = request.WithContext(ctx)
 	}
-	if nvcfUrl.overloadAs429 {
-		request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, true))
-	}
+	// Set either way: a shadow replay keeps its primary's context values.
+	request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, nvcfUrl.overloadAs429))
 
 	// setPollingHeaderIfNotPresent checks the Accept header, so we have to override it first.
 	// Decision routes never read stream, so body.Stream is false there.

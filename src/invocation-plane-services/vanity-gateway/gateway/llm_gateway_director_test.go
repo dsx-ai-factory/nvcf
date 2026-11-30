@@ -717,7 +717,7 @@ func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
 		{"missing reason stays 5xx", true, 529, "", "", 529, ""},
 		{"plain 503 unchanged", true, 503, "routing_capacity_unavailable", "", 503, ""},
 		{"500 unchanged", true, 500, "routing_capacity_unavailable", "", 500, ""},
-		{"flag off", false, 529, "routing_capacity_unavailable", "", 529, ""},
+		{"flag off, even when a shadow primary set it", false, 529, "routing_capacity_unavailable", "", 529, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -738,8 +738,13 @@ func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
 			entry.TooManyRequestsMessage = "Try another provider."
 			mux := openAIMux(t, llmMappings(entry), "http://nvcf.invalid", backend.URL)
 
+			req := openAIRequest(t, "/v1/chat/completions", `{"model":"`+publicModel+`"}`)
+			if !tc.flag {
+				// A shadow replay keeps its primary's context values.
+				req = req.WithContext(context.WithValue(req.Context(), overloadAs429Key, true))
+			}
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, openAIRequest(t, "/v1/chat/completions", `{"model":"`+publicModel+`"}`))
+			mux.ServeHTTP(rec, req)
 
 			require.Equal(t, tc.wantStatus, rec.Code)
 			require.Equal(t, tc.wantRetry, rec.Header().Get("Retry-After"))
