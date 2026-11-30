@@ -200,7 +200,8 @@ Rate, errors and duration of the export path:
   The gauge starts at zero and refreshes with the spool gauges, including
   the independent 10-second spool check. Failed metadata scans preserve
   the last value and log a warning. The existing `oldest_pending_age`
-  continues to cover closed segments only.
+  continues to cover closed segments only, measuring age from each file's
+  last modification time recorded at discovery, not its oldest record.
 
   This is an estimate: on restart, an existing file's last-write time can
   understate the age of its oldest record. Nonzero size can include gzip
@@ -211,8 +212,13 @@ Rate, errors and duration of the export path:
   pending age. With conventional Prometheus translation, use
   `max by (backend, pod) (dynamo_request_trace_open_file_age_seconds)`
   with the dashboard's workload filters. Use max across pods, never sum.
-  An example alert threshold is greater than 900 seconds for 5 minutes;
-  tune it to the delivery objective. OTLP names the gauge
+  An example alert for a segment that stays open too long is greater than
+  900 seconds for 5 minutes; tune it to the expected rollover interval.
+  On rollover, `open_file_age` moves to the new active file, while
+  `oldest_pending_age` measures the closed file from its last modification
+  time. A final append before rollover can make both gauges fall while old
+  records still wait, so this alert does not bound record delivery time.
+  OTLP names the gauge
   `dynamo.request_trace.open_file_age` with unit `s`; collector naming can
   vary. Missing telemetry needs a separate alert. This signal observes
   waiting data and does not upload the active file.

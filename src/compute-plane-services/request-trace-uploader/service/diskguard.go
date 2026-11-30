@@ -113,13 +113,13 @@ type openFileObservation struct {
 func (u *Uploader) updateOpenFileAge() error {
 	u.openFilesMu.Lock()
 	defer u.openFilesMu.Unlock()
-	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	paths, err := segment.ActivePaths(u.cfg.SourceDir, u.cfg.Prefixes())
 	if err != nil {
 		return err
 	}
-	next := make(map[string]openFileObservation, len(scan.Active))
-	for _, item := range scan.Active {
-		info, err := os.Lstat(item.Path)
+	next := make(map[string]openFileObservation, len(paths))
+	for _, path := range paths {
+		info, err := os.Lstat(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -130,10 +130,10 @@ func (u *Uploader) updateOpenFileAge() error {
 			continue
 		}
 		since := info.ModTime()
-		if previous, ok := u.openFiles[item.Path]; ok && os.SameFile(previous.info, info) && info.Size() >= previous.info.Size() && !info.ModTime().Before(previous.info.ModTime()) {
+		if previous, ok := u.openFiles[path]; ok && os.SameFile(previous.info, info) && info.Size() >= previous.info.Size() && !info.ModTime().Before(previous.info.ModTime()) {
 			since = previous.since
 		}
-		next[item.Path] = openFileObservation{info: info, since: since}
+		next[path] = openFileObservation{info: info, since: since}
 	}
 	now := u.now()
 	age := 0.0
