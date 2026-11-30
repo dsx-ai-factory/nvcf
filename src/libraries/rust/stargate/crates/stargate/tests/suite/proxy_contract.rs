@@ -1773,13 +1773,11 @@ async fn terminal_queue_mismatch_is_sanitized_across_tunnel_protocols_and_endpoi
                     response.headers()["x-stargate-error-code"],
                     "overloaded_error"
                 );
-                assert!(
-                    response
-                        .headers()
-                        .keys()
-                        .all(|name| name == "x-stargate-error-code"
-                            || !name.as_str().starts_with("x-stargate-"))
-                );
+                assert!(response.headers().keys().all(|name| matches!(
+                    name.as_str(),
+                    "x-stargate-error-code" | "x-stargate-overload-reason"
+                )
+                    || !name.as_str().starts_with("x-stargate-")));
                 let body: serde_json::Value = response.json().await.expect("read overload body");
                 assert_eq!(
                     body,
@@ -2840,7 +2838,7 @@ async fn queue_estimate_mismatch_retries_alternate_backend_before_upstream() {
                 }}),
             );
             for name in headers.keys() {
-                assert!(name == "x-stargate-error-code" || !name.as_str().starts_with("x-stargate-"));
+                assert!(matches!(name.as_str(), "x-stargate-error-code" | "x-stargate-overload-reason") || !name.as_str().starts_with("x-stargate-"));
             }
             assert_eq!(
                 reject_backend.hits(),
@@ -3451,11 +3449,14 @@ async fn queue_mismatch_single_backend_returns_overload() {
         response.headers()["x-stargate-error-code"],
         "overloaded_error"
     );
-    assert!(
-        response.headers().keys().all(
-            |name| name == "x-stargate-error-code" || !name.as_str().starts_with("x-stargate-")
-        )
+    assert_eq!(
+        response.headers()["x-stargate-overload-reason"],
+        "backend_capacity_unavailable"
     );
+    assert!(response.headers().keys().all(|name| matches!(
+        name.as_str(),
+        "x-stargate-error-code" | "x-stargate-overload-reason"
+    ) || !name.as_str().starts_with("x-stargate-")));
     let body: serde_json::Value = response.json().await.unwrap();
     assert_eq!(body["error"]["code"], "overloaded_error");
     assert_eq!(backend.hits(), 0);

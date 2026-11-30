@@ -26,10 +26,17 @@ use crate::load_balancer::{
     LoadBalancerAlgorithmConfig, LoadBalancerRequest, input_work_seconds_for_request,
 };
 use crate::metrics::StargateMetrics;
+use crate::queue_estimate::queue_time_estimate_ms_for_priority;
 use crate::routing_state::{RoutedClusterSnapshot, RoutingTargetKey};
 
 use super::HEADER_STARGATE_ERROR_CODE;
 
+/// Why an `overloaded_error` was returned, so callers can tell a capacity
+/// shortage from backends that stopped reporting usable stats.
+const HEADER_STARGATE_OVERLOAD_REASON: &str = "x-stargate-overload-reason";
+/// Every backend tried answered that it was full.
+pub(super) const OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE: &str =
+    "backend_capacity_unavailable";
 const ERROR_OVERLOADED: &str = "overloaded_error";
 const ERROR_NO_ELIGIBLE_CANDIDATES: &str = "no_eligible_candidates";
 const ERROR_NO_ELIGIBLE_CANDIDATES_BODY: &str =
@@ -45,10 +52,13 @@ const ROUTING_RETRY_SLEEP_MIN_MS: u64 = 1;
 const ROUTING_RETRY_SLEEP_MAX_MS: u64 = 10;
 const ROUTING_RETRY_MAX_WAIT_MS: u64 = 60_000;
 
-pub(super) fn overloaded_response() -> Response<Body> {
+pub(super) fn overloaded_response(reason: &'static str) -> Response<Body> {
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        [(HEADER_STARGATE_ERROR_CODE, ERROR_OVERLOADED)],
+        [
+            (HEADER_STARGATE_ERROR_CODE, ERROR_OVERLOADED),
+            (HEADER_STARGATE_OVERLOAD_REASON, reason),
+        ],
         axum::Json(serde_json::json!({
             "error": {
                 "code": ERROR_OVERLOADED,
@@ -105,7 +115,31 @@ pub(super) fn input_work_admission_rejection_response(
         "rejecting request before routing due to input-work admission"
     );
 
-    overloaded_response()
+    overloaded_response(reason)
+}
+
+/// Under an `x-max-wait-ms` budget, clusters whose queue estimate is longer
+/// than the budget left are excluded along with the failed ones. Returns
+/// `None` when nothing is over budget. A cluster with no estimate (no free
+/// slot and no valid input rate, which is what a hung backend looks like) is
+/// kept, so a broken pool is not reported as a capacity shortage.
+pub(super) fn over_budget_cluster_ids(
+    candidates: &[RoutedClusterSnapshot],
+    failed_cluster_ids: &HashSet<String>,
+    remaining_ms: u64,
+    priority: u32,
+) -> Option<HashSet<String>> {
+    let mut excluded = failed_cluster_ids.clone();
+    excluded.extend(
+        candidates
+            .iter()
+            .filter(|candidate| {
+                queue_time_estimate_ms_for_priority(&candidate.stats, priority)
+                    .is_some_and(|queue_ms| queue_ms > remaining_ms)
+            })
+            .map(|candidate| candidate.cluster_id.clone()),
+    );
+    (excluded.len() > failed_cluster_ids.len()).then_some(excluded)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,8 +239,14 @@ pub(super) fn finalize_no_routing_choice(
                     .admission_rejections_total(rk_ref, model_id, reason)
                     .inc();
             }
-            if context.capacity_rejected || context.routing_capacity_rejected {
-                Ok(overloaded_response())
+            if context.routing_capacity_rejected {
+                Ok(overloaded_response(
+                    ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE,
+                ))
+            } else if context.capacity_rejected {
+                Ok(overloaded_response(
+                    OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE,
+                ))
             } else if context.finalization == NoRoutingFinalization::NoReadyBackends {
                 Ok(no_ready_backends_response())
             } else {
@@ -648,5 +688,79 @@ mod tests {
         let deadline = routing_retry_deadline(request_start, Some(u64::MAX))
             .expect("capped deadline should be computed");
         assert!(deadline <= request_start + Duration::from_millis(ROUTING_RETRY_MAX_WAIT_MS));
+    }
+
+    #[test]
+    fn over_budget_excludes_only_clusters_with_a_known_long_queue() {
+        let mut free = cluster_candidate("free");
+        free.stats.max_engine_concurrency = 4;
+        free.stats.num_running_queries = 3;
+        free.stats.queued_input_size = 1_000;
+        free.stats.last_mean_input_tps = 100.0;
+        let mut busy = cluster_candidate("busy");
+        busy.stats.max_engine_concurrency = 4;
+        busy.stats.num_running_queries = 4;
+        busy.stats.queued_input_size = 1_000;
+        busy.stats.last_mean_input_tps = 100.0;
+        // No free slot and no valid input rate: no estimate, so not capacity.
+        let mut unknown = busy.clone();
+        unknown.cluster_id = "unknown".to_string();
+        unknown.stats.last_mean_input_tps = 0.0;
+        let candidates = vec![free, busy, unknown];
+        let failed = HashSet::from(["failed".to_string()]);
+
+        assert_eq!(
+            over_budget_cluster_ids(&candidates, &failed, 2_000, 0),
+            Some(HashSet::from(["failed".to_string(), "busy".to_string()]))
+        );
+        assert_eq!(
+            over_budget_cluster_ids(&candidates, &failed, 10_000, 0),
+            None
+        );
+    }
+
+    fn overload_reason(response: &Response<Body>) -> &str {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()[HEADER_STARGATE_ERROR_CODE],
+            ERROR_OVERLOADED
+        );
+        response.headers()[HEADER_STARGATE_OVERLOAD_REASON]
+            .to_str()
+            .unwrap()
+    }
+
+    #[test]
+    fn overloaded_responses_name_their_reason() {
+        let metrics = StargateMetrics::new().unwrap();
+        let target = routing_target();
+        let context = |capacity_rejected, routing_capacity_rejected| NoRoutingFinalizationContext {
+            metrics: &metrics,
+            target: &target,
+            finalization: NoRoutingFinalization::ServiceUnavailable,
+            failed_backend_count: 0,
+            failed_cluster_count: 0,
+            routing_retry_attempts: 1,
+            capacity_rejected,
+            routing_capacity_rejected,
+        };
+
+        let routing = finalize_no_routing_choice(context(true, true)).unwrap();
+        assert_eq!(
+            overload_reason(&routing),
+            ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE
+        );
+        let backend = finalize_no_routing_choice(context(true, false)).unwrap();
+        assert_eq!(
+            overload_reason(&backend),
+            OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE
+        );
+        for reason in [
+            ADMISSION_REASON_INPUT_WORK_LIMIT_EXCEEDED,
+            ADMISSION_REASON_INPUT_WORK_CAPACITY_UNAVAILABLE,
+        ] {
+            let response = input_work_admission_rejection_response(&metrics, &target, reason);
+            assert_eq!(overload_reason(&response), reason);
+        }
     }
 }

@@ -39,8 +39,8 @@ use super::routing::{
     NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalizationContext,
     classify_no_routing_choice, eligible_cluster_candidate_count, finalize_no_routing_choice,
     input_work_admission_rejection_reason, input_work_admission_rejection_response,
-    routing_retry_deadline, routing_wait_deadline, routing_wait_delay, should_retry_routing,
-    sleep_before_routing_retry,
+    over_budget_cluster_ids, routing_retry_deadline, routing_wait_deadline, routing_wait_delay,
+    should_retry_routing, sleep_before_routing_retry,
 };
 use super::trace::{RoutingTraceFields, record_routing_to_span};
 
@@ -148,8 +148,19 @@ impl<'a> ProxyRequestRun<'a> {
         if eligible_candidate_count == 0 {
             return self.resolve_no_routing_choice(num_candidates, 0).await;
         }
+        // Under a wait budget, skip clusters that cannot start the request in time.
+        let over_budget = self.routing_retry_deadline.and_then(|deadline| {
+            over_budget_cluster_ids(
+                candidates,
+                &self.failed_cluster_ids,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+                self.request.request_inputs.priority,
+            )
+        });
         let decision = {
-            let lb_request = self.load_balancer_request();
+            let mut lb_request = self.load_balancer_request();
             let lb_config = self.request.lb_resolution.config();
             if let Some(limit_seconds) = lb_config.max_input_work_seconds
                 && let Some(reason) = input_work_admission_rejection_reason(
@@ -165,16 +176,25 @@ impl<'a> ProxyRequestRun<'a> {
                     reason,
                 )));
             }
-            target_snapshot
-                .as_ref()
-                .map_or(LoadBalancerDecision::Unavailable, |snapshot| {
-                    self.app.lb_router.decide_with_algorithm_resolution(
-                        snapshot.load_balancers(),
-                        &lb_request,
-                        candidates,
-                        &self.request.lb_resolution,
-                    )
-                })
+            if let Some(excluded) = over_budget.as_ref() {
+                lb_request.excluded_cluster_ids = Some(excluded);
+            }
+            if lb_request.excluded_cluster_ids.is_some_and(|excluded| {
+                eligible_cluster_candidate_count(candidates, Some(excluded)) == 0
+            }) {
+                LoadBalancerDecision::Unavailable
+            } else {
+                target_snapshot
+                    .as_ref()
+                    .map_or(LoadBalancerDecision::Unavailable, |snapshot| {
+                        self.app.lb_router.decide_with_algorithm_resolution(
+                            snapshot.load_balancers(),
+                            &lb_request,
+                            candidates,
+                            &self.request.lb_resolution,
+                        )
+                    })
+            }
         };
         // Before any wait or rejection, so a request that times out or is
         // rejected still carries its session state.

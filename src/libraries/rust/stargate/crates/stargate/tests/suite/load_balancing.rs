@@ -616,6 +616,72 @@ async fn input_work_admission_rejects_overloaded_pool_and_registered_unavailable
 }
 
 #[tokio::test]
+async fn max_wait_budget_skips_full_backend_and_names_the_overload_reason() {
+    let model = "wait-budget-model";
+    let stargate = RunningStargate::start("test-sg-wait-budget", None).await;
+    let mut backend =
+        RegisteredBackend::active_with_fast_updates(stargate.grpc_addr, model, "wait-budget-inst")
+            .await;
+    wait_for_routing(stargate.http_addr, model, Duration::from_secs(5)).await;
+    // No free slot and about 5 s of queued input ahead of a new request.
+    backend.set_stats(CurrentModelStats {
+        last_mean_input_tps: 100.0,
+        queued_input_size: 500,
+        num_running_queries: 1,
+        max_engine_concurrency: Some(1),
+        ..CurrentModelStats::default()
+    });
+
+    let chat = ChatRequests::new(stargate.http_addr, model);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (rejected, elapsed) = loop {
+        let started_at = std::time::Instant::now();
+        let response = chat
+            .request("req-wait-budget")
+            .header("x-max-wait-ms", "200")
+            .send()
+            .await
+            .expect("budget request failed");
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            break (response, started_at.elapsed());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "full backend was not skipped under a wait budget"
+        );
+        let _ = response.bytes().await;
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+        "budget rejection took {elapsed:?}"
+    );
+    let header = |name| {
+        rejected
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    assert_eq!(header("x-stargate-error-code"), Some("overloaded_error"));
+    assert_eq!(
+        header("x-stargate-overload-reason"),
+        Some("routing_capacity_unavailable")
+    );
+
+    // Without a budget, routing is unchanged: the full backend still takes it.
+    let response = chat
+        .request("req-no-budget")
+        .send()
+        .await
+        .expect("no-budget request failed");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let _ = response.bytes().await;
+
+    backend.stop();
+    stargate.shutdown().await;
+}
+
+#[tokio::test]
 async fn random_load_balancing_uses_all_instances() {
     let stargate = RunningStargate::start(
         "test-sg-random",

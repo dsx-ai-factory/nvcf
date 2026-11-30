@@ -35,7 +35,7 @@ use super::retry::{
     is_model_server_error_reason, retry_budget_has_remaining,
     should_release_queue_mismatch_reservation,
 };
-use super::routing::overloaded_response;
+use super::routing::{OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE, overloaded_response};
 use super::run::{ProxyRequestRun, SelectedClusterRun};
 use super::upstream::{
     UpstreamStreamingResponse, copy_forwardable_headers, headers_for_upstream_attempt,
@@ -453,7 +453,9 @@ fn finish_attempt(
         failure.log(run, chosen, status);
     }
     if capacity_rejected {
-        return ProxyAttemptOutcome::ReturnFinal(overloaded_response());
+        return ProxyAttemptOutcome::ReturnFinal(overloaded_response(
+            OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE,
+        ));
     }
     match upstream.and_then(|upstream| build_proxy_response(upstream, chosen)) {
         Ok(response) => ProxyAttemptOutcome::ReturnFinal(response),
@@ -958,10 +960,14 @@ mod tests {
                 panic!("expected an overload response")
             };
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(response.headers().len(), 2);
+            assert_eq!(response.headers().len(), 3);
             assert_eq!(
                 response.headers()[HEADER_STARGATE_ERROR_CODE],
                 "overloaded_error"
+            );
+            assert_eq!(
+                response.headers()["x-stargate-overload-reason"],
+                "backend_capacity_unavailable"
             );
             assert_eq!(
                 response.headers()[axum::http::header::CONTENT_TYPE],
