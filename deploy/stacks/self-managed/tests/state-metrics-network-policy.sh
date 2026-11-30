@@ -100,10 +100,18 @@ for profile in control all compute disabled; do
   done
 done
 
-render all --state-values-set observability.namespace=custom-metrics \
-  --state-values-set collector.collectorName=custom-collector
-yq -e '.spec.ingress[0].from[1].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "custom-metrics"' "$work_dir/policy.yaml" >/dev/null
-yq -e '.spec.ingress[0].from[1].podSelector.matchLabels."app.kubernetes.io/instance" == "custom-metrics.custom-collector"' "$work_dir/policy.yaml" >/dev/null
+for profile in control all; do
+  render "$profile" --state-values-set observability.namespace=custom-metrics \
+    --state-values-set collector.collectorName=custom-collector
+  yq -e '.spec.ingress[0].from[1].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "custom-metrics"' "$work_dir/policy.yaml" >/dev/null
+  yq -e '.spec.ingress[0].from[1].podSelector.matchLabels."app.kubernetes.io/instance" == "custom-metrics.custom-collector"' "$work_dir/policy.yaml" >/dev/null
+
+  render "$profile" --state-values-set observability.namespace=custom-metrics \
+    --state-values-set collector.namespace=collector-metrics \
+    --state-values-set collector.collectorName=custom-collector
+  yq -e '.spec.ingress[0].from[1].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "collector-metrics"' "$work_dir/policy.yaml" >/dev/null
+  yq -e '.spec.ingress[0].from[1].podSelector.matchLabels."app.kubernetes.io/instance" == "collector-metrics.custom-collector"' "$work_dir/policy.yaml" >/dev/null
+done
 cat >"$test_stack_dir/environments/custom.yaml" <<'YAML'
 stateMetrics:
   networkPolicy:

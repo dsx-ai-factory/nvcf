@@ -1897,7 +1897,7 @@ stateMetrics:
   {{- $stateMetricsNetworkPolicy := deepCopy (dig "stateMetrics" "networkPolicy" dict .Values) }}
   {{- $stateMetricsProfile := dig "observability" "profile" "disabled" .Values }}
   {{- if and (has $stateMetricsProfile (list "control" "all")) (dig "enabled" true $stateMetricsNetworkPolicy) }}
-  {{- $namespace := dig "observability" "namespace" "monitoring" .Values }}
+  {{- $namespace := dig "collector" "namespace" (dig "observability" "namespace" "monitoring" .Values) .Values }}
   {{- $collector := dig "collector" "collectorName" "nvcf-observability" .Values }}
   {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/component" "opentelemetry-collector" "app.kubernetes.io/instance" (printf "%s.%s" $namespace $collector))) }}
   {{- $_ := set $stateMetricsNetworkPolicy "additionalIngressPeers" (concat (dig "additionalIngressPeers" list $stateMetricsNetworkPolicy) (list $peer)) }}

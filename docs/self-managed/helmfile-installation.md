@@ -362,8 +362,9 @@ VictoriaMetrics storage class for the target cluster.
 
 The `control` and `all` profiles append a collector peer through the
 state-metrics chart's `stateMetrics.networkPolicy.additionalIngressPeers` value. The peer
-combines `observability.namespace` with the collector Pod identity from
-`collector.collectorName`. Existing peers, metrics ports, and egress rules
+combines the collector namespace with the Pod identity from `collector.collectorName`.
+`collector.namespace` overrides `observability.namespace`. Without either value,
+the namespace defaults to `monitoring`. Existing peers, metrics ports, and egress rules
 remain unchanged. Entries in `stateMetrics.networkPolicy.additionalIngressPeers`
 are preserved. Set `stateMetrics.networkPolicy.enabled: false` to omit the policy.
 

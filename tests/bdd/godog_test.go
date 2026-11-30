@@ -1282,7 +1282,7 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand     = "kubectl get servicemonitor/nvcf-default-monitors-state-metrics --namespace monitoring --context k3d-ncp-local -o name"
 		podMonitorCommand         = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
 		collectorValuesCommand    = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
-		collectorYAMLCommand      = "kubectl get opentelemetrycollector/nvcf-observability --namespace monitoring --context k3d-ncp-local -o yaml"
+		collectorYAMLCommand      = "kubectl get opentelemetrycollector/nvcf-observability --namespace collector-system --context k3d-ncp-local -o yaml"
 		serviceKeyCommand         = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
 			` kubectl --context k3d-ncp-local create secret generic ngc-service-api-key` +
 			` --namespace nvca-system --from-file=ngc-service-api-key=/dev/stdin --dry-run=client -o yaml |` +
@@ -1315,11 +1315,11 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
         - podSelector: {}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: monitoring
+              kubernetes.io/metadata.name: collector-system
           podSelector:
             matchLabels:
               app.kubernetes.io/component: opentelemetry-collector
-              app.kubernetes.io/instance: monitoring.nvcf-observability
+              app.kubernetes.io/instance: collector-system.nvcf-observability
 `},
 		serviceKeyCommand:  {ExitCode: 0},
 		restartNVCACommand: {ExitCode: 0},
@@ -1447,6 +1447,9 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		want  string
 	}{
 		{stack: "nvcf-compute-plane", key: "global.nvcaOperator.selfManaged.otelCollector.enabled", want: "true"},
+		{stack: "self-managed", key: "collector.namespace", want: "collector-system"},
+		{stack: "observability", key: "collector.namespace", want: "collector-system"},
+		{stack: "nvcf-compute-plane", key: "collector.namespace", want: "collector-system"},
 	}
 	for _, assertion := range assertions {
 		environmentPath := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", assertion.stack, "environments", "local-bdd-observability-all.yaml")
@@ -1465,7 +1468,7 @@ func observabilityAllHelmListJSON() string {
 {"name":"prometheus-operator-crds","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"opentelemetry-operator","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"victoria-metrics","namespace":"monitoring","revision":"1","status":"deployed"},
-{"name":"otel-collector","namespace":"monitoring","revision":"1","status":"deployed"},
+{"name":"otel-collector","namespace":"collector-system","revision":"1","status":"deployed"},
 {"name":"default-monitors","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"function-autoscaler","namespace":"nvcf","revision":"1","status":"deployed"},
 {"name":"nvca-operator","namespace":"nvca-operator","revision":"1","status":"deployed"}

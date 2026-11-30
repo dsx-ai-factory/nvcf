@@ -16,18 +16,20 @@ Feature: Install local Helmfile observability for both planes
     # Helmfile pulls OCI charts during installation. Authenticate before sync
     # without exposing the current API key in command arguments or logs.
     And Helm is authenticated to OCI registry "nvcr.io" using the current NGC API key
-    # Configure the control-plane stack and its shared observability child.
+    # Keep the collector outside the shared observability namespace.
     And I prepare Helmfile environment "local-bdd-observability-all" for stack "self-managed" from fixture "tests/bdd/fixtures/self-managed-local-bdd.yaml" with values:
       | global.imagePullSecrets[0].name | nvcr-pull-secret                     |
       | global.helm.sources.repository  | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       | global.image.repository         | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       | observability.profile           | all                                  |
+      | collector.namespace                                   | collector-system                     |
     # Give the shared observability Helmfile the same named environment.
     And I prepare Helmfile environment "local-bdd-observability-all" for stack "observability" from fixture "tests/bdd/fixtures/self-managed-local-bdd.yaml" with values:
       | global.imagePullSecrets[0].name | nvcr-pull-secret                     |
       | global.helm.sources.repository  | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       | global.image.repository         | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       | observability.profile           | all                                  |
+      | collector.namespace                                   | collector-system                     |
     # Configure NVCA to join the same cluster and enable its collector.
     And I prepare Helmfile environment "local-bdd-observability-all" for stack "nvcf-compute-plane" from fixture "tests/bdd/fixtures/nvcf-compute-plane-local-bdd.yaml" with values:
       | global.imagePullSecrets[0].name                       | nvcr-pull-secret                     |
@@ -35,6 +37,7 @@ Feature: Install local Helmfile observability for both planes
       | global.image.repository                               | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       | global.nvcaOperator.selfManaged.otelCollector.enabled | true                                 |
       | observability.profile                                 | all                                  |
+      | collector.namespace                                   | collector-system                     |
     And I prepare self-managed secrets file "deploy/stacks/self-managed/secrets/local-bdd-observability-all-secrets.yaml" from template "deploy/stacks/self-managed/secrets/secrets.yaml.template" using the current NGC registry credential
     # Conflict precheck: the split topology claims host ports used by the
     # single-cluster topology. From the repository root, run
@@ -59,8 +62,9 @@ Feature: Install local Helmfile observability for both planes
       | nvca-operator    |
       | cert-manager     |
       | monitoring       |
+      | collector-system |
 
-  Scenario: All profile installs one shared stack with both monitor families
+  Scenario: All profile installs one shared stack with a separate collector namespace
     When I successfully run command:
       """
       make -C deploy/stacks/self-managed install HELMFILE_ENV=local-bdd-observability-all KUBECONFIG_FILE=${REPO_ROOT}/tests/bdd/out/ncp-local-observability-all-kubeconfig.yaml
@@ -111,7 +115,7 @@ Feature: Install local Helmfile observability for both planes
       | prometheus-operator-crds | monitoring    | 1        |
       | opentelemetry-operator   | monitoring    | 1        |
       | victoria-metrics         | monitoring    | 1        |
-      | otel-collector           | monitoring    | 1        |
+      | otel-collector           | collector-system | 1        |
       | default-monitors         | monitoring    | 1        |
       | function-autoscaler      | nvcf          | 1        |
       | nvca-operator            | nvca-operator | 1        |
@@ -127,14 +131,14 @@ Feature: Install local Helmfile observability for both planes
               - podSelector: {}
               - namespaceSelector:
                   matchLabels:
-                    kubernetes.io/metadata.name: monitoring
+                    kubernetes.io/metadata.name: collector-system
                 podSelector:
                   matchLabels:
                     app.kubernetes.io/component: opentelemetry-collector
-                    app.kubernetes.io/instance: monitoring.nvcf-observability
+                    app.kubernetes.io/instance: collector-system.nvcf-observability
       """
 
-    Then Kubernetes resource "OpenTelemetryCollector/nvcf-observability" in namespace "monitoring" using context "k3d-ncp-local" should contain:
+    Then Kubernetes resource "OpenTelemetryCollector/nvcf-observability" in namespace "collector-system" using context "k3d-ncp-local" should contain:
       """
       spec:
         targetAllocator:
