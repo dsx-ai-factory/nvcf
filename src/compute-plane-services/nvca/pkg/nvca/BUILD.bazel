@@ -86,6 +86,7 @@ go_library(
         "//src/compute-plane-services/nvca/pkg/queue",
         "//src/compute-plane-services/nvca/pkg/queue/nats",
         "//src/compute-plane-services/nvca/pkg/queue/sqs",
+        "//src/compute-plane-services/nvca/pkg/registrationpreflight",
         "//src/compute-plane-services/nvca/pkg/storage",
         "//src/compute-plane-services/nvca/pkg/types",
         "//src/compute-plane-services/nvca/vendor/github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/auth",

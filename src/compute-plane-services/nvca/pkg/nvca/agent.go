@@ -1034,6 +1034,13 @@ func (a *Agent) registerWithICMS(ctx context.Context, regBackendGPUs []types.Reg
 	return res, nil
 }
 
+// hasRegistrableGPUs reports whether GPU discovery found GPUs to register. With
+// GracefulNoGPU the agent defers its registration until it does, and
+// `nvca preflight-registration` reports that as Deferred.
+func hasRegistrableGPUs(gpus []types.BackendGPU, err error) bool {
+	return err == nil && len(gpus) > 0
+}
+
 // icmsRegistrationError returns the ICMS error body that err carries, or nil.
 func icmsRegistrationError(err error) *types.ICMSRegistrationError {
 	var resp *ICMSErrorResponse
@@ -1270,7 +1277,7 @@ func (a *Agent) Start(ctx context.Context) error {
 			gpuMonitor := NewGPUMonitor(nfClient, gpuMonitorOpts...)
 			// Check initial GPU availability
 			gpus, gpuErr := nfClient.GetAllBackendGPUs(ctx)
-			hasGPUs := gpuErr == nil && len(gpus) > 0
+			hasGPUs := hasRegistrableGPUs(gpus, gpuErr)
 			gpuMonitor.SetHasGPUs(hasGPUs)
 			a.gpuRegistration.configureGracefulNoGPU(
 				gpuMonitor,

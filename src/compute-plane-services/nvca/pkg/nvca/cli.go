@@ -43,6 +43,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/registrationpreflight"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -340,26 +341,27 @@ func newRegistrationPreflightCommand(
 		Use:   "preflight-registration",
 		Short: "Ask ICMS whether it would accept the cluster registration for a config, without registering",
 		Long: "Builds the ICMS registration that the agent sends with --config and asks ICMS to validate it " +
-			"without applying it. Writes the result as JSON to stdout and to the Kubernetes termination " +
-			"message. Exits with 0 when ICMS would accept the registration, 2 when ICMS would reject it, " +
-			"3 when ICMS cannot validate a registration, and 1 when the preflight reaches no verdict, " +
-			"including when it does not finish within --timeout.",
+			"without applying it. Writes one JSON result, schema version " + registrationpreflight.SchemaVersion + ", " +
+			"to stdout and as the Kubernetes termination message. Exits with 0 when ICMS would accept the " +
+			"registration, 3 when ICMS would reject it, 4 when ICMS cannot validate a registration, 5 when the " +
+			"agent would defer its registration because the cluster has no GPUs, and 1 when the preflight " +
+			"reaches no verdict, including when it does not finish within --timeout.",
 		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, opts, err := loadAgentOptions(cmd.Context(), *configFile, setFlag, initLogger)
-			var result types.RegistrationPreflightResult
+			var result registrationpreflight.Result
 			if err != nil {
 				result = preflightError(fmt.Errorf("load the agent config: %w", err))
 			} else {
-				run := func(ctx context.Context) types.RegistrationPreflightResult {
+				run := func(ctx context.Context) registrationpreflight.Result {
 					return runRegistrationPreflightFunc(ctx, opts)
 				}
 				result = runRegistrationPreflightWithin(ctx, timeout, run)
 			}
 
-			msg := registrationPreflightTerminationMessage(result)
+			msg := registrationpreflight.Encode(result, registrationpreflight.MaxEncodedBytes)
 			fmt.Fprintln(cmd.OutOrStdout(), string(msg))
 			if err := nvcaerrors.WriteTerminationMessage(msg); err != nil &&
 				!errors.Is(err, nvcaerrors.ErrNotInKubernetesEnv) {

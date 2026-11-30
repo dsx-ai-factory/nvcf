@@ -19,13 +19,11 @@ package nvca
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/sirupsen/logrus"
@@ -42,8 +40,13 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
 	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/registrationpreflight"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
+
+// errRegistrationDeferred means that the agent would not register yet: GracefulNoGPU
+// is on and the cluster has no GPUs.
+var errRegistrationDeferred = errors.New("the agent defers registration until GPUs appear")
 
 // registrationValidator asks ICMS whether it would accept a registration.
 type registrationValidator interface {
@@ -61,7 +64,7 @@ type registrationPreflight struct {
 }
 
 // runRegistrationPreflight runs `nvca preflight-registration` with opts.
-func runRegistrationPreflight(ctx context.Context, opts *AgentOptions) types.RegistrationPreflightResult {
+func runRegistrationPreflight(ctx context.Context, opts *AgentOptions) registrationpreflight.Result {
 	tokenFetcher, _, err := newTokenFetcher(ctx, "icms", opts.TokenFetcherOptions)
 	if err != nil {
 		return preflightError(fmt.Errorf("initialize the ICMS token fetcher: %w", err))
@@ -89,11 +92,11 @@ const defaultRegistrationPreflightTimeout = 2 * time.Minute
 func runRegistrationPreflightWithin(
 	ctx context.Context,
 	timeout time.Duration,
-	run func(context.Context) types.RegistrationPreflightResult,
-) types.RegistrationPreflightResult {
+	run func(context.Context) registrationpreflight.Result,
+) registrationpreflight.Result {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	done := make(chan types.RegistrationPreflightResult, 1)
+	done := make(chan registrationpreflight.Result, 1)
 	go func() { done <- run(ctx) }()
 	select {
 	case result := <-done:
@@ -103,13 +106,21 @@ func runRegistrationPreflightWithin(
 	}
 }
 
-func (p *registrationPreflight) run(ctx context.Context) types.RegistrationPreflightResult {
+func (p *registrationPreflight) run(ctx context.Context) registrationpreflight.Result {
 	log := core.GetLogger(ctx).WithFields(logrus.Fields{
 		"clusterID": p.opts.ClusterID,
 		"ncaID":     p.opts.NCAId,
 	})
 
 	rreq, conflictHint, err := p.registrationRequest(ctx)
+	if errors.Is(err, errRegistrationDeferred) {
+		result := registrationpreflight.Result{
+			Outcome: registrationpreflight.Deferred,
+			Message: "No GPUs found. With GracefulNoGPU the agent waits for GPUs before it registers.",
+		}
+		log.WithField("outcome", result.Outcome).Info(result.Message)
+		return result
+	}
 	if err != nil {
 		result := preflightError(fmt.Errorf("build the ICMS registration request: %w", err))
 		log.WithError(err).Error("Registration preflight could not build the registration")
@@ -123,9 +134,9 @@ func (p *registrationPreflight) run(ctx context.Context) types.RegistrationPrefl
 		"reason":      result.Reason,
 	})
 	switch result.Outcome {
-	case types.RegistrationPreflightAccepted, types.RegistrationPreflightUnsupported:
+	case registrationpreflight.Accepted, registrationpreflight.Unsupported:
 		log.Info(result.Message)
-	case types.RegistrationPreflightRejected:
+	case registrationpreflight.Rejected:
 		log.Warn(result.Message)
 	default:
 		log.Error(result.Message)
@@ -168,6 +179,10 @@ func (p *registrationPreflight) registrationRequest(
 	}
 
 	backendGPUs, err := nfClient.GetAllBackendGPUs(ctx)
+	// The agent takes the same path at startup.
+	if fetcher.IsFeatureFlagEnabled(featureflag.GracefulNoGPU) && !hasRegistrableGPUs(backendGPUs, err) {
+		return types.ICMSRegistrationRequest{}, nil, errRegistrationDeferred
+	}
 	if err != nil {
 		return types.ICMSRegistrationRequest{}, nil, fmt.Errorf("discover GPUs: %w", err)
 	}
@@ -234,17 +249,17 @@ func gpuNodes(
 func preflightResult(
 	err error,
 	conflictHint func(*types.ICMSRegistrationError) string,
-) types.RegistrationPreflightResult {
+) registrationpreflight.Result {
 	if err == nil {
-		return types.RegistrationPreflightResult{
-			Outcome: types.RegistrationPreflightAccepted,
+		return registrationpreflight.Result{
+			Outcome: registrationpreflight.Accepted,
 			Message: "ICMS accepts the registration",
 		}
 	}
 	status := nvcaerrors.GetHTTPStatusCode(err)
 	if errors.Is(err, ErrRegistrationValidationUnsupported) {
-		return types.RegistrationPreflightResult{
-			Outcome:    types.RegistrationPreflightUnsupported,
+		return registrationpreflight.Result{
+			Outcome:    registrationpreflight.Unsupported,
 			HTTPStatus: status,
 			Message:    err.Error(),
 		}
@@ -257,8 +272,8 @@ func preflightResult(
 				message += "; " + hint
 			}
 		}
-		return types.RegistrationPreflightResult{
-			Outcome:           types.RegistrationPreflightRejected,
+		return registrationpreflight.Result{
+			Outcome:           registrationpreflight.Rejected,
 			HTTPStatus:        status,
 			Reason:            icmsErr.Body.Reason,
 			InstanceTypes:     icmsErr.Body.InstanceTypes,
@@ -266,8 +281,8 @@ func preflightResult(
 			Message:           message,
 		}
 	}
-	return types.RegistrationPreflightResult{
-		Outcome:    types.RegistrationPreflightError,
+	return registrationpreflight.Result{
+		Outcome:    registrationpreflight.Error,
 		HTTPStatus: status,
 		Message:    err.Error(),
 	}
@@ -281,48 +296,10 @@ func isRegistrationRejection(status int) bool {
 	return status == http.StatusBadRequest || status == http.StatusNotFound || status == http.StatusConflict
 }
 
-func preflightError(err error) types.RegistrationPreflightResult {
-	return types.RegistrationPreflightResult{
-		Outcome:    types.RegistrationPreflightError,
+func preflightError(err error) registrationpreflight.Result {
+	return registrationpreflight.Result{
+		Outcome:    registrationpreflight.Error,
 		HTTPStatus: nvcaerrors.GetHTTPStatusCode(err),
 		Message:    err.Error(),
 	}
-}
-
-// Kubernetes keeps at most 4096 bytes of a termination message. These bounds keep the
-// JSON well below that.
-const (
-	maxTerminationMessageListItems = 20
-	maxTerminationMessageTextBytes = 1024
-)
-
-// registrationPreflightTerminationMessage returns result as JSON for the termination
-// message. Long lists and messages are shortened so the JSON stays complete.
-func registrationPreflightTerminationMessage(result types.RegistrationPreflightResult) []byte {
-	if len(result.InstanceTypes) > maxTerminationMessageListItems {
-		result.InstanceTypes = result.InstanceTypes[:maxTerminationMessageListItems]
-	}
-	if len(result.ActiveInstanceIDs) > maxTerminationMessageListItems {
-		result.ActiveInstanceIDs = result.ActiveInstanceIDs[:maxTerminationMessageListItems]
-	}
-	result.Message = truncateUTF8(result.Message, maxTerminationMessageTextBytes)
-	b, err := json.Marshal(result)
-	if err != nil {
-		// Marshaling a struct of strings, a slice of strings, and an int does not fail.
-		return []byte(fmt.Sprintf(`{"outcome":%q}`, result.Outcome))
-	}
-	return b
-}
-
-// truncateUTF8 shortens s to at most n bytes without splitting a character, and marks
-// the cut with "...".
-func truncateUTF8(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	n -= len("...")
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n] + "..."
 }

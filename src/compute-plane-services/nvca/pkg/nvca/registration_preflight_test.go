@@ -20,13 +20,11 @@ package nvca
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +42,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/registrationpreflight"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
@@ -120,15 +119,20 @@ func runTestRegistrationPreflight(
 	t *testing.T,
 	nodes []*corev1.Node,
 	validator *fakeRegistrationValidator,
-) types.RegistrationPreflightResult {
+	modify ...func(*AgentOptions),
+) registrationpreflight.Result {
 	t.Helper()
 	k8s := k8sfake.NewSimpleClientset()
 	for _, n := range nodes {
 		_, err := k8s.CoreV1().Nodes().Create(t.Context(), n, metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
+	opts := preflightTestOptions()
+	for _, m := range modify {
+		m(opts)
+	}
 	p := &registrationPreflight{
-		opts:      preflightTestOptions(),
+		opts:      opts,
 		clients:   &kubeclients.KubeClients{K8s: k8s},
 		validator: validator,
 	}
@@ -139,7 +143,7 @@ func TestRegistrationPreflightValidatesTheAgentRegistration(t *testing.T) {
 	validator := &fakeRegistrationValidator{}
 	result := runTestRegistrationPreflight(t, preflightTestNodes(), validator)
 
-	assert.Equal(t, types.RegistrationPreflightAccepted, result.Outcome)
+	assert.Equal(t, registrationpreflight.Accepted, result.Outcome)
 	require.NotNil(t, validator.got)
 	assert.Equal(t, "CORDON", validator.got.ClusterStatus)
 	assert.Equal(t, "1.30.0", validator.got.K8sVersion)
@@ -163,7 +167,7 @@ func TestRegistrationPreflightAppliesSharedClusterMode(t *testing.T) {
 
 	result := runTestRegistrationPreflight(t, nodes, validator)
 
-	assert.Equal(t, types.RegistrationPreflightAccepted, result.Outcome)
+	assert.Equal(t, registrationpreflight.Accepted, result.Outcome)
 	require.NotNil(t, validator.got)
 	require.Len(t, validator.got.BackendGPUs, 1)
 	require.NotEmpty(t, validator.got.BackendGPUs[0].InstanceTypes)
@@ -176,9 +180,28 @@ func TestRegistrationPreflightWithoutGPUs(t *testing.T) {
 	validator := &fakeRegistrationValidator{}
 	result := runTestRegistrationPreflight(t, nil, validator)
 
-	assert.Equal(t, types.RegistrationPreflightError, result.Outcome)
+	assert.Equal(t, registrationpreflight.Error, result.Outcome)
 	assert.Contains(t, result.Message, "discover GPUs")
 	assert.Nil(t, validator.got, "nothing is sent to ICMS")
+}
+
+func TestRegistrationPreflightDefersWithoutGPUs(t *testing.T) {
+	gracefulNoGPU := func(opts *AgentOptions) {
+		fetcher, err := featureflag.NewListFetcher([]string{"GracefulNoGPU"}, nil)
+		require.NoError(t, err)
+		opts.FeatureFlagFetcher = fetcher
+	}
+	validator := &fakeRegistrationValidator{}
+
+	result := runTestRegistrationPreflight(t, nil, validator, gracefulNoGPU)
+
+	assert.Equal(t, registrationpreflight.Deferred, result.Outcome)
+	assert.Equal(t, 5, result.Outcome.ExitCode())
+	assert.Nil(t, validator.got, "nothing is sent to ICMS")
+
+	// With GPUs, GracefulNoGPU changes nothing.
+	result = runTestRegistrationPreflight(t, preflightTestNodes(), validator, gracefulNoGPU)
+	assert.Equal(t, registrationpreflight.Accepted, result.Outcome)
 }
 
 func TestRegistrationPreflightFallsBackWithoutValidationRoute(t *testing.T) {
@@ -188,9 +211,9 @@ func TestRegistrationPreflightFallsBackWithoutValidationRoute(t *testing.T) {
 	}
 	result := runTestRegistrationPreflight(t, preflightTestNodes(), validator)
 
-	assert.Equal(t, types.RegistrationPreflightUnsupported, result.Outcome)
+	assert.Equal(t, registrationpreflight.Unsupported, result.Outcome)
 	assert.Equal(t, http.StatusNotFound, result.HTTPStatus)
-	assert.Equal(t, 3, result.Outcome.ExitCode())
+	assert.Equal(t, 4, result.Outcome.ExitCode())
 }
 
 func TestRegistrationPreflightResult(t *testing.T) {
@@ -212,63 +235,63 @@ func TestRegistrationPreflightResult(t *testing.T) {
 	tests := []struct {
 		name     string
 		err      error
-		want     types.RegistrationPreflightResult
+		want     registrationpreflight.Result
 		wantExit int
 	}{
 		{
 			name:     "accepted",
-			want:     types.RegistrationPreflightResult{Outcome: types.RegistrationPreflightAccepted, Message: "ICMS accepts the registration"},
+			want:     registrationpreflight.Result{Outcome: registrationpreflight.Accepted, Message: "ICMS accepts the registration"},
 			wantExit: 0,
 		},
 		{
 			name: "active instances on removed instance types",
 			err:  icmsErr(http.StatusConflict, conflictBody),
-			want: types.RegistrationPreflightResult{
-				Outcome:           types.RegistrationPreflightRejected,
+			want: registrationpreflight.Result{
+				Outcome:           registrationpreflight.Rejected,
 				HTTPStatus:        http.StatusConflict,
 				Reason:            types.ICMSReasonActiveInstancesOnRemovedInstanceTypes,
 				InstanceTypes:     []string{"NCP.GPU.A100_1x"},
 				ActiveInstanceIDs: []string{"i-1"},
 				Message:           "ICMS rejects the registration: cluster registration failed; the overhead leaves no room",
 			},
-			wantExit: 2,
+			wantExit: 3,
 		},
 		{
 			name: "unknown cluster",
 			err:  icmsErr(http.StatusNotFound, types.ICMSRegistrationError{Message: "Cluster with clusterId c1 doesn't exists"}),
-			want: types.RegistrationPreflightResult{
-				Outcome:    types.RegistrationPreflightRejected,
+			want: registrationpreflight.Result{
+				Outcome:    registrationpreflight.Rejected,
 				HTTPStatus: http.StatusNotFound,
 				Message:    "ICMS rejects the registration: Cluster with clusterId c1 doesn't exists",
 			},
-			wantExit: 2,
+			wantExit: 3,
 		},
 		{
 			name: "invalid request",
 			err:  icmsErr(http.StatusBadRequest, types.ICMSRegistrationError{Message: "k8sVersion must be provided"}),
-			want: types.RegistrationPreflightResult{
-				Outcome:    types.RegistrationPreflightRejected,
+			want: registrationpreflight.Result{
+				Outcome:    registrationpreflight.Rejected,
 				HTTPStatus: http.StatusBadRequest,
 				Message:    "ICMS rejects the registration: k8sVersion must be provided",
 			},
-			wantExit: 2,
+			wantExit: 3,
 		},
 		{
 			name: "no validation route",
 			err: nvcaerrors.HTTPStatusError(http.StatusNotFound,
 				fmt.Errorf("%w: 404 Not Found", ErrRegistrationValidationUnsupported)),
-			want: types.RegistrationPreflightResult{
-				Outcome:    types.RegistrationPreflightUnsupported,
+			want: registrationpreflight.Result{
+				Outcome:    registrationpreflight.Unsupported,
 				HTTPStatus: http.StatusNotFound,
 				Message:    "HTTP 404: ICMS does not support registration validation: 404 Not Found",
 			},
-			wantExit: 3,
+			wantExit: 4,
 		},
 		{
 			name: "ICMS failure",
 			err:  icmsErr(http.StatusInternalServerError, types.ICMSRegistrationError{Message: "internal error"}),
-			want: types.RegistrationPreflightResult{
-				Outcome:    types.RegistrationPreflightError,
+			want: registrationpreflight.Result{
+				Outcome:    registrationpreflight.Error,
 				HTTPStatus: http.StatusInternalServerError,
 				Message:    "HTTP 500: error response from ICMS: 500 Internal Server Error: internal error",
 			},
@@ -277,8 +300,8 @@ func TestRegistrationPreflightResult(t *testing.T) {
 		{
 			name: "unauthorized",
 			err:  nvcaerrors.HTTPStatusError(http.StatusUnauthorized, errors.New("error response from ICMS: 401 Unauthorized")),
-			want: types.RegistrationPreflightResult{
-				Outcome:    types.RegistrationPreflightError,
+			want: registrationpreflight.Result{
+				Outcome:    registrationpreflight.Error,
 				HTTPStatus: http.StatusUnauthorized,
 				Message:    "HTTP 401: error response from ICMS: 401 Unauthorized",
 			},
@@ -287,8 +310,8 @@ func TestRegistrationPreflightResult(t *testing.T) {
 		{
 			name: "ICMS unreachable",
 			err:  errors.New("dial tcp: connection refused"),
-			want: types.RegistrationPreflightResult{
-				Outcome: types.RegistrationPreflightError,
+			want: registrationpreflight.Result{
+				Outcome: registrationpreflight.Error,
 				Message: "dial tcp: connection refused",
 			},
 			wantExit: 1,
@@ -303,31 +326,6 @@ func TestRegistrationPreflightResult(t *testing.T) {
 	}
 }
 
-func TestRegistrationPreflightTerminationMessage(t *testing.T) {
-	ids := make([]string, 100)
-	for i := range ids {
-		ids[i] = fmt.Sprintf("0-sr-%036d", i)
-	}
-	result := types.RegistrationPreflightResult{
-		Outcome:           types.RegistrationPreflightRejected,
-		HTTPStatus:        http.StatusConflict,
-		Reason:            types.ICMSReasonActiveInstancesOnRemovedInstanceTypes,
-		InstanceTypes:     []string{"NCP.GPU.A100_1x"},
-		ActiveInstanceIDs: ids,
-		Message:           strings.Repeat("é", 3000),
-	}
-
-	msg := registrationPreflightTerminationMessage(result)
-
-	assert.LessOrEqual(t, len(msg), 4096, "Kubernetes keeps at most 4096 bytes")
-	var got types.RegistrationPreflightResult
-	require.NoError(t, json.Unmarshal(msg, &got))
-	assert.Equal(t, types.RegistrationPreflightRejected, got.Outcome)
-	assert.Equal(t, ids[:20], got.ActiveInstanceIDs)
-	assert.True(t, strings.HasSuffix(got.Message, "..."))
-	assert.LessOrEqual(t, len(got.Message), 1024)
-}
-
 func TestRegistrationPreflightCommand(t *testing.T) {
 	cfgFilePath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(cfgFilePath, []byte(`
@@ -335,19 +333,20 @@ agent:
   icmsURL: https://test.example.com
 `), 0600))
 
-	for _, outcome := range []types.RegistrationPreflightOutcome{
-		types.RegistrationPreflightAccepted,
-		types.RegistrationPreflightRejected,
-		types.RegistrationPreflightUnsupported,
-		types.RegistrationPreflightError,
+	for _, outcome := range []registrationpreflight.Outcome{
+		registrationpreflight.Accepted,
+		registrationpreflight.Rejected,
+		registrationpreflight.Unsupported,
+		registrationpreflight.Deferred,
+		registrationpreflight.Error,
 	} {
 		t.Run(string(outcome), func(t *testing.T) {
 			var gotOpts *AgentOptions
 			orig := runRegistrationPreflightFunc
 			t.Cleanup(func() { runRegistrationPreflightFunc = orig })
-			runRegistrationPreflightFunc = func(_ context.Context, opts *AgentOptions) types.RegistrationPreflightResult {
+			runRegistrationPreflightFunc = func(_ context.Context, opts *AgentOptions) registrationpreflight.Result {
 				gotOpts = opts
-				return types.RegistrationPreflightResult{Outcome: outcome, Message: "result " + string(outcome)}
+				return registrationpreflight.Result{Outcome: outcome, Message: "result " + string(outcome)}
 			}
 			cmd := newCobraCommand(
 				func(context.Context, *AgentOptions) (cliAgent, error) {
@@ -365,17 +364,18 @@ agent:
 
 			require.NotNil(t, gotOpts)
 			assert.Equal(t, "https://test.example.com", gotOpts.ICMSURL)
-			var printed types.RegistrationPreflightResult
-			require.NoError(t, json.Unmarshal(out.Bytes(), &printed))
-			assert.Equal(t, outcome, printed.Outcome)
-			if outcome == types.RegistrationPreflightAccepted {
-				require.NoError(t, err)
-				return
-			}
+			exitCode := 0
 			var exitErr *nvcaerrors.ExitCodeError
-			require.ErrorAs(t, err, &exitErr)
-			assert.Equal(t, outcome.ExitCode(), exitErr.Code)
-			assert.EqualError(t, err, "result "+string(outcome))
+			if outcome != registrationpreflight.Accepted {
+				require.ErrorAs(t, err, &exitErr)
+				exitCode = exitErr.Code
+				assert.EqualError(t, err, "result "+string(outcome))
+			} else {
+				require.NoError(t, err)
+			}
+			printed, decodeErr := registrationpreflight.Decode(out.String(), exitCode)
+			require.NoError(t, decodeErr, "stdout holds one valid result that matches the exit code")
+			assert.Equal(t, outcome, printed.Outcome)
 		})
 	}
 }
@@ -383,10 +383,10 @@ agent:
 func TestRegistrationPreflightWithin(t *testing.T) {
 	t.Run("returns the result of a run that finishes in time", func(t *testing.T) {
 		result := runRegistrationPreflightWithin(t.Context(), time.Minute,
-			func(context.Context) types.RegistrationPreflightResult {
-				return types.RegistrationPreflightResult{Outcome: types.RegistrationPreflightAccepted}
+			func(context.Context) registrationpreflight.Result {
+				return registrationpreflight.Result{Outcome: registrationpreflight.Accepted}
 			})
-		assert.Equal(t, types.RegistrationPreflightAccepted, result.Outcome)
+		assert.Equal(t, registrationpreflight.Accepted, result.Outcome)
 	})
 
 	t.Run("reports Error at the deadline when the run ignores its context", func(t *testing.T) {
@@ -395,13 +395,13 @@ func TestRegistrationPreflightWithin(t *testing.T) {
 		runCtxCh := make(chan context.Context, 1)
 
 		result := runRegistrationPreflightWithin(t.Context(), 50*time.Millisecond,
-			func(ctx context.Context) types.RegistrationPreflightResult {
+			func(ctx context.Context) registrationpreflight.Result {
 				runCtxCh <- ctx
 				<-release
-				return types.RegistrationPreflightResult{Outcome: types.RegistrationPreflightAccepted}
+				return registrationpreflight.Result{Outcome: registrationpreflight.Accepted}
 			})
 
-		assert.Equal(t, types.RegistrationPreflightError, result.Outcome)
+		assert.Equal(t, registrationpreflight.Error, result.Outcome)
 		assert.Equal(t, "the preflight did not finish within 50ms: context deadline exceeded", result.Message)
 		assert.Equal(t, 1, result.Outcome.ExitCode())
 		assert.ErrorIs(t, (<-runCtxCh).Err(), context.DeadlineExceeded, "the run's context ends at the deadline")
