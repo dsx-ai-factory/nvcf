@@ -201,22 +201,16 @@ impl<'a> ProxyRequestRun<'a> {
             if let Some(excluded) = over_budget.as_ref() {
                 lb_request.excluded_cluster_ids = Some(excluded);
             }
-            if lb_request.excluded_cluster_ids.is_some_and(|excluded| {
-                eligible_cluster_candidate_count(candidates, Some(excluded)) == 0
-            }) {
-                LoadBalancerDecision::Unavailable
-            } else {
-                target_snapshot
-                    .as_ref()
-                    .map_or(LoadBalancerDecision::Unavailable, |snapshot| {
-                        self.app.lb_router.decide_with_algorithm_resolution(
-                            snapshot.load_balancers(),
-                            &lb_request,
-                            candidates,
-                            &self.request.lb_resolution,
-                        )
-                    })
-            }
+            target_snapshot
+                .as_ref()
+                .map_or(LoadBalancerDecision::Unavailable, |snapshot| {
+                    self.app.lb_router.decide_with_algorithm_resolution(
+                        snapshot.load_balancers(),
+                        &lb_request,
+                        candidates,
+                        &self.request.lb_resolution,
+                    )
+                })
         };
         // Before any wait or rejection, so a request that times out or is
         // rejected still carries its session state.

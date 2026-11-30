@@ -237,11 +237,7 @@ pub(super) fn finalize_no_routing_choice(
                     .metrics
                     .admission_rejections_total(rk_ref, model_id, reason)
                     .inc();
-            }
-            if context.routing_capacity_rejected {
-                Ok(overloaded_response(
-                    ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE,
-                ))
+                Ok(overloaded_response(reason))
             } else if context.capacity_rejected {
                 Ok(overloaded_response(
                     OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE,
