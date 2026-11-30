@@ -31,9 +31,9 @@ use crate::routing_state::{RoutedClusterSnapshot, RoutingTargetKey};
 
 use super::HEADER_STARGATE_ERROR_CODE;
 
-/// Why an `overloaded_error` was returned, so callers can tell a capacity
-/// shortage from backends that stopped reporting usable stats.
-const HEADER_STARGATE_OVERLOAD_REASON: &str = "x-stargate-overload-reason";
+/// Why an `overloaded_error` was returned. Absent when Stargate cannot tell
+/// that the cause is capacity.
+pub(super) const HEADER_STARGATE_OVERLOAD_REASON: &str = "x-stargate-overload-reason";
 /// Every backend tried answered that it was full.
 pub(super) const OVERLOAD_REASON_BACKEND_CAPACITY_UNAVAILABLE: &str =
     "backend_capacity_unavailable";
@@ -121,8 +121,7 @@ pub(super) fn input_work_admission_rejection_response(
 /// Under an opted-in `x-max-wait-ms` budget, clusters whose queue estimate is
 /// longer than the budget left are excluded along with the failed ones.
 /// Returns `None` when nothing is over budget. A cluster with no estimate (no
-/// free slot and no valid input rate) is kept, so a pool that has not reported
-/// a rate is not reported as a capacity shortage.
+/// free slot and no valid input rate) is kept.
 pub(super) fn over_budget_cluster_ids(
     candidates: &[RoutedClusterSnapshot],
     failed_cluster_ids: &HashSet<String>,

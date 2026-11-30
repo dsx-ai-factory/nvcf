@@ -1659,6 +1659,40 @@ async fn wait_and_widen_capacity_rejection_returns_overloaded_error() {
         "missing routing capacity rejection metric:\n{metrics}"
     );
 
+    // Free slots but no input rate: the cluster cannot be ranked, so the
+    // rejection does not show that the pool is full.
+    backends[0].set_stats(CurrentModelStats {
+        max_engine_concurrency: Some(4),
+        ..CurrentModelStats::default()
+    });
+    wait_for_candidate_stats(
+        &state,
+        model,
+        &[ExpectedCandidateStats {
+            inference_server_id: "full-inst",
+            last_mean_input_tps: 0.0,
+        }],
+        Duration::from_secs(5),
+    )
+    .await;
+    let response = ChatRequests::new(stargate.http_addr, model)
+        .request("req-wait-and-widen-unranked")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response_header(&response, "x-stargate-error-code"),
+        "overloaded_error"
+    );
+    assert!(
+        !response
+            .headers()
+            .contains_key("x-stargate-overload-reason"),
+        "{:?}",
+        response.headers()
+    );
+
     stop_backends(&mut backends);
     stargate.shutdown().await;
 }

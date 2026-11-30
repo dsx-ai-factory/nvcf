@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use stargate_protocol::common::valid_last_mean_input_tps;
 use tracing::Span;
 
 use crate::load_balancer::{
@@ -37,11 +38,11 @@ use super::attempt::{ProxyAttemptCounters, ProxyAttemptOutcome};
 use super::request::ProxyRequestInputs;
 use super::retry::ReplayableRequestBody;
 use super::routing::{
-    NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalizationContext,
-    classify_no_routing_choice, eligible_cluster_candidate_count, finalize_no_routing_choice,
-    input_work_admission_rejection_reason, input_work_admission_rejection_response,
-    over_budget_cluster_ids, routing_retry_deadline, routing_wait_deadline, routing_wait_delay,
-    should_retry_routing, sleep_before_routing_retry,
+    HEADER_STARGATE_OVERLOAD_REASON, NoRoutingChoiceAction, NoRoutingChoiceInputs,
+    NoRoutingFinalizationContext, classify_no_routing_choice, eligible_cluster_candidate_count,
+    finalize_no_routing_choice, input_work_admission_rejection_reason,
+    input_work_admission_rejection_response, over_budget_cluster_ids, routing_retry_deadline,
+    routing_wait_deadline, routing_wait_delay, should_retry_routing, sleep_before_routing_retry,
 };
 use super::trace::{RoutingTraceFields, record_routing_to_span};
 
@@ -69,6 +70,7 @@ pub(super) struct ProxyRequestRun<'a> {
     pub(super) attempt_counters: ProxyAttemptCounters,
     pub(super) last_attempt_capacity_rejected: bool,
     routing_capacity_rejected: bool,
+    pub(super) capacity_unproven: bool,
 }
 
 impl<'a> ProxyRequestRun<'a> {
@@ -89,12 +91,20 @@ impl<'a> ProxyRequestRun<'a> {
             attempt_counters: ProxyAttemptCounters::default(),
             last_attempt_capacity_rejected: false,
             routing_capacity_rejected: false,
+            capacity_unproven: false,
         }
     }
 
     pub(super) async fn execute(mut self) -> Result<Response<Body>, StatusCode> {
         loop {
-            if let Some(response) = self.run_routing_attempt().await {
+            if let Some(mut response) = self.run_routing_attempt().await {
+                if self.capacity_unproven
+                    && let Ok(response) = &mut response
+                {
+                    response
+                        .headers_mut()
+                        .remove(HEADER_STARGATE_OVERLOAD_REASON);
+                }
                 return response;
             }
         }
@@ -227,6 +237,11 @@ impl<'a> ProxyRequestRun<'a> {
         }
         let Some(choice) = decision.selected() else {
             self.routing_capacity_rejected = true;
+            // A cluster without a valid input rate cannot be ranked, so the pool may not be full.
+            // Any one drops the reason. Missing KV stats and input-work admission are not covered.
+            self.capacity_unproven |= candidates
+                .iter()
+                .any(|candidate| !valid_last_mean_input_tps(candidate.stats.last_mean_input_tps));
             return self
                 .resolve_no_routing_choice(num_candidates, eligible_candidate_count)
                 .await;
