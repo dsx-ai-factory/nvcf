@@ -18,7 +18,6 @@ limitations under the License.
 package api
 
 import (
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,14 +54,13 @@ func TestChatCompletionsForwardsCappedWaitBudgetAndOverloadReason(t *testing.T) 
 				t.Parallel()
 
 				var gotWait []string
+				var gotAdmission string
 				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					_, _ = io.Copy(io.Discard, r.Body)
 					gotWait = r.Header.Values("X-Max-Wait-Ms")
+					gotAdmission = r.Header.Get("X-Stargate-Max-Wait-Admission")
 					w.Header().Set("X-Stargate-Error-Code", "overloaded_error")
 					w.Header().Set("X-Stargate-Overload-Reason", "routing_capacity_unavailable")
-					w.Header().Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = io.WriteString(w, `{"error":{"code":"overloaded_error","message":"Inference capacity is temporarily unavailable.","param":"","type":"overloaded_error"}}`)
 				}))
 				t.Cleanup(upstream.Close)
 
@@ -84,10 +82,12 @@ func TestChatCompletionsForwardsCappedWaitBudgetAndOverloadReason(t *testing.T) 
 				require.Equal(t, 529, rec.Code, rec.Body.String())
 				if tc.wantWait == "" {
 					require.Empty(t, gotWait)
+					require.Empty(t, gotAdmission)
 					require.Empty(t, rec.Header().Get("X-Stargate-Overload-Reason"))
 					return
 				}
 				require.Equal(t, []string{tc.wantWait}, gotWait)
+				require.Equal(t, "true", gotAdmission)
 				require.Equal(t, "routing_capacity_unavailable", rec.Header().Get("X-Stargate-Overload-Reason"))
 			})
 		}

@@ -358,8 +358,9 @@ filters:
 ```
 
 When the LLM API Gateway sets `STARGATE_MAX_CLIENT_WAIT`, it caps
-`x-max-wait-ms` on `/v1/chat/completions` before Stargate. To let callers set a
-wait budget there, do not remove `x-max-wait-ms` on that path.
+`x-max-wait-ms` on `/v1/chat/completions` before Stargate and asks Stargate to
+skip clusters that cannot start the request in time. To let callers set a wait
+budget there, do not remove `x-max-wait-ms` on that path.
 
 The gateway-routes chart does not expose a value for this filter. Use an
 equivalent policy at an external edge or maintain a route override. Preserve

@@ -1358,8 +1358,12 @@ func TestStargateProviderProxyStripsClientSuppliedPriorityWhenUnset(t *testing.T
 		Path:   "/v1/embeddings",
 		Body:   io.NopCloser(strings.NewReader(`{"model":"proxy-model","input":"hello"}`)),
 		// A client-supplied X-Priority survives the header clone; with no
-		// resolved priority it must be stripped, not forwarded.
-		Header: http.Header{headerPriority: []string{"9"}},
+		// resolved priority it must be stripped, not forwarded. The wait
+		// admission opt-in is gateway-owned too.
+		Header: http.Header{
+			headerPriority:                 []string{"9"},
+			headerStargateMaxWaitAdmission: []string{"true"},
+		},
 	}
 
 	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://stargate.example"})
@@ -1368,6 +1372,7 @@ func TestStargateProviderProxyStripsClientSuppliedPriorityWhenUnset(t *testing.T
 		t.Helper()
 
 		require.Empty(t, r.Header.Values(headerPriority))
+		require.Empty(t, r.Header.Values(headerStargateMaxWaitAdmission))
 
 		return &http.Response{
 			StatusCode: http.StatusOK,

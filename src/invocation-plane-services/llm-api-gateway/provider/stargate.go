@@ -64,10 +64,8 @@ const (
 	headerTokenEstimate      = "X-Token-Estimate"
 	headerStargateErrorCode  = "X-Stargate-Error-Code"
 	headerMaxWaitMs          = "X-Max-Wait-Ms"
-	// headerStargateOverloadReason says why Stargate returned overloaded_error.
-	headerStargateOverloadReason = "X-Stargate-Overload-Reason"
-	overloadErrorCode            = "overloaded_error"
-	statusOverloaded             = 529
+	overloadErrorCode        = "overloaded_error"
+	statusOverloaded         = 529
 
 	contentTypeJSON = "application/json"
 	contentTypeSSE  = "text/event-stream"
@@ -83,6 +81,11 @@ const (
 	// headerStargateLastClusterID is gateway-owned: it carries the cluster
 	// that served the session's last successful request.
 	headerStargateLastClusterID = "X-Stargate-Last-Cluster-Id"
+	// headerStargateOverloadReason says why Stargate returned overloaded_error.
+	headerStargateOverloadReason = "X-Stargate-Overload-Reason"
+	// headerStargateMaxWaitAdmission is gateway-owned: it asks Stargate to
+	// skip clusters that cannot start the request within X-Max-Wait-Ms.
+	headerStargateMaxWaitAdmission = "X-Stargate-Max-Wait-Admission"
 )
 
 type StargateProvider struct {
@@ -362,8 +365,9 @@ func (p *StargateProvider) newOutboundRequest(
 	inputTokens := routingTokenEstimate(request)
 	req.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
 	req.Header.Set(headerTokenEstimate, strconv.Itoa(inputTokens))
-	if p.maxClientWaitMs > 0 && request.MaxWaitMs != nil {
-		req.Header.Set(headerMaxWaitMs, strconv.FormatUint(min(*request.MaxWaitMs, p.maxClientWaitMs), 10))
+	if wait, err := strconv.ParseUint(request.MaxWaitMs, 10, 64); err == nil && p.maxClientWaitMs > 0 {
+		req.Header.Set(headerMaxWaitMs, strconv.FormatUint(min(wait, p.maxClientWaitMs), 10))
+		req.Header.Set(headerStargateMaxWaitAdmission, "true")
 	}
 
 	return req, nil
@@ -434,6 +438,9 @@ func (p *StargateProvider) Proxy(
 	outbound.Header.Del(headerPriority)
 	// An inbound X-Routing-Method request header must never reach the router.
 	outbound.Header.Del(headerRoutingMethod)
+	// X-Stargate-Max-Wait-Admission is gateway-owned: only a capped chat
+	// budget may opt into cluster skipping.
+	outbound.Header.Del(headerStargateMaxWaitAdmission)
 	// X-Stargate-Last-Cluster-Id is gateway-owned: only the gateway store may
 	// set it.
 	setLastClusterHeader(outbound.Header, lastClusterID)
