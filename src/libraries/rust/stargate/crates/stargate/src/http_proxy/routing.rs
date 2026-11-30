@@ -118,11 +118,11 @@ pub(super) fn input_work_admission_rejection_response(
     overloaded_response(reason)
 }
 
-/// Under an `x-max-wait-ms` budget, clusters whose queue estimate is longer
-/// than the budget left are excluded along with the failed ones. Returns
-/// `None` when nothing is over budget. A cluster with no estimate (no free
-/// slot and no valid input rate) is kept, so a pool that has not reported a
-/// rate is not reported as a capacity shortage.
+/// Under an opted-in `x-max-wait-ms` budget, clusters whose queue estimate is
+/// longer than the budget left are excluded along with the failed ones.
+/// Returns `None` when nothing is over budget. A cluster with no estimate (no
+/// free slot and no valid input rate) is kept, so a pool that has not reported
+/// a rate is not reported as a capacity shortage.
 pub(super) fn over_budget_cluster_ids(
     candidates: &[RoutedClusterSnapshot],
     failed_cluster_ids: &HashSet<String>,

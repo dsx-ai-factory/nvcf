@@ -146,6 +146,7 @@ Optional trusted headers:
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |
 | `x-request-slo-ms` | Per-request LB latency hint. |
 | `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. |
+| `x-stargate-max-wait-admission` | Gateway-owned. Set to `true` only next to a forwarded `x-max-wait-ms`, when clusters that cannot start the request in time should be skipped. Delete inbound copies. Stargate consumes it and never forwards it to pylon. |
 | `x-stargate-max-wait-ms` | Stargate internal retry budget. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
 
@@ -317,3 +318,5 @@ Gateway rules:
 8. Keep backend response headers internal unless intentionally exposed.
 9. Strip inbound `x-stargate-last-cluster-id`; set it only from the gateway
    store.
+10. Strip inbound `x-stargate-max-wait-admission`; set it only next to a
+    forwarded `x-max-wait-ms`.

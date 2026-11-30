@@ -3360,18 +3360,8 @@ async fn backend_error_is_returned_when_the_other_cluster_is_over_the_wait_budge
         )
         .await;
     // No free slot and about 5 s of queued input: over a 200 ms budget.
-    let busy_runtime = PylonRuntimeState::new(InferenceServerStatus::Active, &[model.to_string()]);
-    busy_runtime.set_model_stats(
-        model,
-        CurrentModelStats {
-            last_mean_input_tps: 1000.0,
-            max_input_tps: Some(1000.0),
-            queued_input_size: 5000,
-            num_running_queries: 1,
-            max_engine_concurrency: Some(1),
-            ..CurrentModelStats::default()
-        },
-    );
+    let busy_runtime = active_runtime(model);
+    set_model_queue(&busy_runtime, model, 5000);
     fixture
         .add_dummy_backend("inst-b", "inst-b", model, busy_runtime)
         .await;
@@ -3383,6 +3373,7 @@ async fn backend_error_is_returned_when_the_other_cluster_is_over_the_wait_budge
         let response = fixture
             .chat_request(model, "req-backend-error-over-budget")
             .header("x-max-wait-ms", "200")
+            .header("x-stargate-max-wait-admission", "true")
             .send()
             .await
             .expect("request failed");

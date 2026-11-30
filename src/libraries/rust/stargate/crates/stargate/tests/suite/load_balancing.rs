@@ -639,6 +639,7 @@ async fn max_wait_budget_skips_full_backend_and_names_the_overload_reason() {
         let response = chat
             .request("req-wait-budget")
             .header("x-max-wait-ms", "200")
+            .header("x-stargate-max-wait-admission", "true")
             .send()
             .await
             .expect("budget request failed");
@@ -668,12 +669,13 @@ async fn max_wait_budget_skips_full_backend_and_names_the_overload_reason() {
         Some("routing_capacity_unavailable")
     );
 
-    // Without a budget, routing is unchanged: the full backend still takes it.
+    // Without the opt-in, x-max-wait-ms keeps its old meaning: the full backend still takes it.
     let response = chat
-        .request("req-no-budget")
+        .request("req-no-opt-in")
+        .header("x-max-wait-ms", "200")
         .send()
         .await
-        .expect("no-budget request failed");
+        .expect("no-opt-in request failed");
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let _ = response.bytes().await;
 

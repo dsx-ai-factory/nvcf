@@ -104,22 +104,23 @@ impl<'a> ProxyRequestRun<'a> {
         (!self.failed_cluster_ids.is_empty()).then_some(&self.failed_cluster_ids)
     }
 
-    /// Under a wait budget, the failed clusters plus those that cannot start
-    /// the request in the time left. `None` when nothing is over budget.
+    /// Applies only when the request opted in with `x-stargate-max-wait-admission`.
     fn budget_excluded_cluster_ids(
         &self,
         candidates: &[RoutedClusterSnapshot],
     ) -> Option<HashSet<String>> {
-        self.routing_retry_deadline.and_then(|deadline| {
-            over_budget_cluster_ids(
-                candidates,
-                &self.failed_cluster_ids,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64,
-                self.request.request_inputs.priority,
-            )
-        })
+        self.routing_retry_deadline
+            .filter(|_| self.request.request_inputs.max_wait_admission)
+            .and_then(|deadline| {
+                over_budget_cluster_ids(
+                    candidates,
+                    &self.failed_cluster_ids,
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as u64,
+                    self.request.request_inputs.priority,
+                )
+            })
     }
 
     // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
@@ -169,7 +170,6 @@ impl<'a> ProxyRequestRun<'a> {
         if eligible_candidate_count == 0 {
             return self.resolve_no_routing_choice(num_candidates, 0).await;
         }
-        // Under a wait budget, skip clusters that cannot start the request in time.
         let over_budget = self.budget_excluded_cluster_ids(candidates);
         let decision = {
             let mut lb_request = self.load_balancer_request();
@@ -456,6 +456,7 @@ mod tests {
             input_tokens: 128,
             priority: 0,
             max_wait_ms: None,
+            max_wait_admission: false,
             request_slo_ms: None,
             cache_affinity_key: None,
             routing_algorithm_override: None,

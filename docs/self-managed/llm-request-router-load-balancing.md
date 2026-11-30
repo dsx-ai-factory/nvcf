@@ -324,7 +324,7 @@ their values from authenticated function metadata and the request.
 | `x-cache-affinity-key` | Gateway session-affinity derivation. |
 | `x-priority` | Gateway-owned priority when one is resolved. |
 | `x-request-slo-ms` | Optional request SLO in milliseconds. Stargate uses it to interpolate queue-admission limits; it does not shorten the affinity wait. |
-| `x-max-wait-ms` | Optional routing wait limit in milliseconds from request arrival, capped at 60000. It can expire before global buckets open. Stargate skips a cluster whose queue estimate is longer than the wait left. |
+| `x-max-wait-ms` | Optional routing wait limit in milliseconds from request arrival, capped at 60000. It can expire before global buckets open. |
 | `x-stargate-max-wait-ms` | Optional proxy retry budget in milliseconds. |
 
 An explicit `x-max-wait-ms` shorter than the configured affinity wait can end

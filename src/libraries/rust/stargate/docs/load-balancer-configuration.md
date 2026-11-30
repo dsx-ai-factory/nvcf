@@ -719,7 +719,8 @@ These proxy headers affect load-balancer behavior:
 | `x-input-tokens` | required `u64` | Input-token estimate used by TTFT, admission, and optional KV feasibility. |
 | `x-priority` | optional `u32`, default `0` | Chooses the nearest published queue estimate at or below this priority. |
 | `x-request-slo-ms` | optional `u64` | Interpolates queue bounds. Does not set or shorten the affinity wait. |
-| `x-max-wait-ms` | optional `u64` | Routing wait limit from request arrival, capped at 60 seconds. Can expire before global buckets open. With every algorithm, a cluster whose queue estimate is longer than the wait left is skipped; a cluster without an estimate is not. The estimate counts queued input only, so a cluster whose slots are all busy generating output, with nothing queued, reads `0` and can still hold the request past the budget. |
+| `x-max-wait-ms` | optional `u64` | Routing wait limit from request arrival, capped at 60 seconds. Can expire before global buckets open. |
+| `x-stargate-max-wait-admission` | optional `true` | With `x-max-wait-ms`, a cluster whose queue estimate is longer than the wait left is skipped with every algorithm; a cluster without an estimate is not. The estimate counts queued input only, so a cluster whose slots are all busy generating output, with nothing queued, reads `0` and can still hold the request past the budget. |
 | `x-stargate-last-cluster-id` | optional | Cluster that served the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Blank or invalid UTF-8 means absent. |
 
 Invalid required or numeric values return HTTP `400`. `x-routing-method` and

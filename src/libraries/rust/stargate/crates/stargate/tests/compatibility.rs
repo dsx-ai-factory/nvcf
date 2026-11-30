@@ -122,7 +122,7 @@ async fn released_stats_route_alone_mixed_and_after_backend_replacement() {
             wait_for_backend_count(&handle, registrations.len()).await;
             if registrations.len() == 1 {
                 assert_eq!(
-                    assert_stream(&client, http_addr, "old-only").await,
+                    assert_stream(&client, http_addr, "old-only", false).await,
                     "legacy"
                 );
             }
@@ -130,12 +130,14 @@ async fn released_stats_route_alone_mixed_and_after_backend_replacement() {
 
         let mut served = HashSet::new();
         for index in 0..128 {
-            served.insert(assert_stream(&client, http_addr, &format!("mixed-{index}")).await);
+            served
+                .insert(assert_stream(&client, http_addr, &format!("mixed-{index}"), false).await);
             if served.len() == 2 {
                 break;
             }
         }
         assert_eq!(served, HashSet::from(["legacy".into(), "modern".into()]));
+        assert_stream(&client, http_addr, "wait-budget", true).await;
 
         // Replace backends on the current Stargate; this is not consumer rollback.
         let (registration, tx, _) = &mut registrations[0];
@@ -144,7 +146,7 @@ async fn released_stats_route_alone_mixed_and_after_backend_replacement() {
         tx.send_async(registration.clone()).await.unwrap();
         wait_for_backend_count(&handle, 1).await;
         assert_eq!(
-            assert_stream(&client, http_addr, "new-only").await,
+            assert_stream(&client, http_addr, "new-only", false).await,
             "modern"
         );
         registration.models.get_mut("compatibility").unwrap().status =
@@ -154,7 +156,7 @@ async fn released_stats_route_alone_mixed_and_after_backend_replacement() {
         drop(registrations.pop());
         wait_for_backend_count(&handle, 1).await;
         assert_eq!(
-            assert_stream(&client, http_addr, "restored-old").await,
+            assert_stream(&client, http_addr, "restored-old", false).await,
             "legacy"
         );
 
@@ -177,20 +179,31 @@ async fn wait_for_backend_count(handle: &stargate::runtime::StargateHandle, coun
     .await;
 }
 
-async fn assert_stream(client: &reqwest::Client, addr: std::net::SocketAddr, key: &str) -> String {
-    let response = with_proxy_headers_cache_affinity(
+async fn assert_stream(
+    client: &reqwest::Client,
+    addr: std::net::SocketAddr,
+    key: &str,
+    max_wait_admission: bool,
+) -> String {
+    let mut request = with_proxy_headers_cache_affinity(
         client.post(format!("http://{addr}/v1/chat/completions")),
         "compatibility",
         "compatibility-request",
         key,
-    )
-    .json(&serde_json::json!({
-        "model": "compatibility", "messages": [{"role": "user", "content": "hello"}],
-        "stream": true,
-    }))
-    .send()
-    .await
-    .expect("proxy request must complete");
+    );
+    if max_wait_admission {
+        request = request
+            .header("x-max-wait-ms", "2000")
+            .header("x-stargate-max-wait-admission", "true");
+    }
+    let response = request
+        .json(&serde_json::json!({
+            "model": "compatibility", "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .expect("proxy request must complete");
     assert_eq!(response.status(), 200);
     let backend = response
         .headers()

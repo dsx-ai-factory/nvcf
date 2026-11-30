@@ -60,6 +60,7 @@ use upstream::prepare_forwarded_headers;
 
 const HEADER_ROUTING_METHOD: &str = "x-routing-method";
 const HEADER_MAX_WAIT_MS: &str = "x-max-wait-ms";
+const HEADER_STARGATE_MAX_WAIT_ADMISSION: &str = "x-stargate-max-wait-admission";
 const HEADER_REQUEST_SLO_MS: &str = "x-request-slo-ms";
 const HEADER_CACHE_AFFINITY_KEY: &str = "x-cache-affinity-key";
 use stargate_protocol::tunnel_contract::HEADER_STARGATE_ERROR_CODE;

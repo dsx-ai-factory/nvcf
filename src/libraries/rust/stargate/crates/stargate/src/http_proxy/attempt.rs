@@ -874,6 +874,7 @@ mod tests {
                 input_tokens: 1,
                 priority: 0,
                 max_wait_ms: None,
+                max_wait_admission: false,
                 request_slo_ms: None,
                 cache_affinity_key: None,
                 routing_algorithm_override: None,

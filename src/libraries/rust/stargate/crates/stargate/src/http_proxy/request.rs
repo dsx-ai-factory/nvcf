@@ -29,6 +29,7 @@ use crate::routing_state::RoutingTargetKey;
 
 use super::{
     HEADER_CACHE_AFFINITY_KEY, HEADER_MAX_WAIT_MS, HEADER_REQUEST_SLO_MS, HEADER_ROUTING_METHOD,
+    HEADER_STARGATE_MAX_WAIT_ADMISSION,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub(super) struct ProxyRequestInputs {
     pub(super) input_tokens: u64,
     pub(super) priority: u32,
     pub(super) max_wait_ms: Option<u64>,
+    pub(super) max_wait_admission: bool,
     pub(super) request_slo_ms: Option<u64>,
     pub(super) cache_affinity_key: Option<String>,
     pub(super) routing_algorithm_override: Option<LoadBalancerAlgorithmOverride>,
@@ -70,6 +72,8 @@ pub(super) fn parse_proxy_request_inputs(
         input_tokens,
         priority: parse_optional_numeric_header(headers, HEADER_PRIORITY)?.unwrap_or(0),
         max_wait_ms: parse_optional_numeric_header(headers, HEADER_MAX_WAIT_MS)?,
+        max_wait_admission: get_optional_header(headers, HEADER_STARGATE_MAX_WAIT_ADMISSION)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         request_slo_ms: parse_optional_numeric_header(headers, HEADER_REQUEST_SLO_MS)?,
         cache_affinity_key: get_optional_header(headers, HEADER_CACHE_AFFINITY_KEY),
         routing_algorithm_override,
