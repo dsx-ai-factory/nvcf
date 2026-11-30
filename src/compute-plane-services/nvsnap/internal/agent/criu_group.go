@@ -1893,6 +1893,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			CheckpointID:             p.Annotations[webhook.CRIURestoreAnnotation],
 			PlaceholderNamespace:     p.Namespace,
 			PlaceholderPodName:       p.Name,
+			PlaceholderUID:           string(p.UID),
 			PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation],
 			ReservePIDs:              true,
 		}

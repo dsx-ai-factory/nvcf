@@ -5,7 +5,9 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -83,5 +85,25 @@ func TestSameRestore(t *testing.T) {
 	other.Annotations[webhook.CRIUGroupAnnotation] = "cfg-s1"
 	if sameRestore(leaderA, other) {
 		t.Error("a pod of another record was adopted")
+	}
+}
+
+// A placeholder recreated under the same name while the restore set up its
+// identity (for the old pod's UID and address) is not restored into: the
+// lease keeper would register the old pod's address.
+func TestAwaitTargetPods_RefusesAReplacedPlaceholder(t *testing.T) {
+	p := idWorker("worker-0", "10.0.0.10")
+	a := &Agent{kubeClient: fake.NewSimpleClientset(p)}
+	m := GroupRestoreMember{PlaceholderNamespace: p.Namespace, PlaceholderPodName: p.Name, PlaceholderUID: string(p.UID)}
+	if ips, _, err := a.awaitTargetPods(context.Background(), []GroupRestoreMember{m}, time.Second); err != nil || ips[0] != "10.0.0.10" {
+		t.Fatalf("same pod: %v %v", ips, err)
+	}
+	m.PlaceholderUID = "an-older-uid"
+	if _, _, err := a.awaitTargetPods(context.Background(), []GroupRestoreMember{m}, time.Second); err == nil || !strings.Contains(err.Error(), "replaced") {
+		t.Errorf("replaced pod: %v, want a refusal", err)
+	}
+	m.PlaceholderUID = ""
+	if _, _, err := a.awaitTargetPods(context.Background(), []GroupRestoreMember{m}, time.Second); err != nil {
+		t.Errorf("no UID given (an older driver): %v", err)
 	}
 }
