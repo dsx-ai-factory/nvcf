@@ -84,6 +84,22 @@ dedicated bundle so serving-certificate rotation does not also change outbound
 trust. WebTransport requires the dedicated upstream trust bundle when
 verification is enabled.
 
+The router applies one QUIC liveness setting to both legs of a relayed tunnel,
+pylon to router and router to Stargate, in Raw QUIC and WebTransport modes.
+It sends a keep-alive after `--relay-keep-alive-ms` (default `5000`) without
+other traffic and closes a leg that stays silent for `--relay-idle-timeout-ms`
+(default `15000`). When one leg closes, the router closes the other, so
+Stargate stops sending requests to a pylon that disappeared or stopped without
+closing its tunnel. A pylon that still answers QUIC but stalls requests keeps
+its tunnel. QUIC uses the lower idle timeout of the two peers, so the bound
+holds for pylon and Stargate releases that keep the 30 s QUIC library default.
+It is not a strict deadline: the first packet the router sends after the last
+one it received restarts the timer, and QUIC never times out sooner than three
+probe timeouts. On a normal path, detection takes about 15 to 20 s with the
+defaults. `--relay-keep-alive-ms` must stay below `--relay-idle-timeout-ms`.
+When overriding either flag, set both so the pair stays valid across router
+upgrades and rollbacks.
+
 On GKE internal LoadBalancer Services, expose backend-facing gRPC/TCP and
 Raw QUIC/UDP with separate single-protocol Services. The active-development
 GKE overlay uses the Terraform-managed shared internal VIP
