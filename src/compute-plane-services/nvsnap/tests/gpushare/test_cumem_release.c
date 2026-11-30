@@ -84,7 +84,7 @@ static CUmemAllocationProp prop_for(int dev)
 
 static void map_rw(CUdeviceptr va, CUmemGenericAllocationHandle h, int dev)
 {
-    CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemMap(va, SIZE, 0, h, 0));
     CK(cuMemSetAccess(va, SIZE, &a, 1));
 }

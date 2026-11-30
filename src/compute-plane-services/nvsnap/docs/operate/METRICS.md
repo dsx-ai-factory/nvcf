@@ -52,6 +52,7 @@ function or checkpoint label: those are in the summary lines.
 | `nvsnap_model_cache_inits_total` | counter | `result` |
 | `nvsnap_model_cache_operations_total` | counter | `op`, `result` |
 | `nvsnap_model_cache_bytes_total` | counter | `op` |
+| `nvsnap_records_retired_total` | counter | `reason` |
 
 Labels:
 
@@ -61,6 +62,9 @@ Labels:
   - `nvsnap_model_cache_operations_total{op,result}`: `op` is `harvest`, `fetch` or `evict`; `result` is `ok`,
     `error` or `skipped` (no room).
   - `nvsnap_model_cache_bytes_total{op}`: bytes written by `harvest` and `fetch`.
+- `nvsnap_records_retired_total{reason}`: group records the agents retired; the reaper then reclaims their
+  checkpoints. `idle`: unused for 7 days. `disk`: retired least recently used first for a node whose checkpoint
+  disk was short.
 - `method`: `criu` (restored from a CRIU capture), `cachedir` (seeded from a
   cachedir capture, the fallback), `cold`.
 - `gpu`: the node's GPU product (`nvidia.com/gpu.product`).
@@ -81,7 +85,12 @@ Labels:
   a multi-node instance had no process on the GPU under the gpushare library
   to capture), and `modelexpress_version` (the workload loads its weights
   through a ModelExpress older than 0.7, which cannot release its state for
-  a capture; it is not captured until it updates ModelExpress). A
+  a capture; it is not captured until it updates ModelExpress). One more
+  class is a refusal that the capture alert counts: `host_memory` (the GPU
+  tool refused the suspend, because the driver checkpoint would have copied
+  more GPU memory into host memory than the container's memory limit leaves
+  room for, and been OOM-killed; the tool rolled back and the workload runs
+  on, uncaptured). A
   `workload_exited` also covers a GPU tool that ended with the workload:
   it runs in the workload's pid namespace, so the workload's exit kills it
   (`workload_exited.go` `toolLostWorkload`). Two classes are of a capture

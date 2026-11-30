@@ -52,9 +52,10 @@ capture on the cluster:
   Instances are captured only under gpushare
   (`internal/agent/criu_group.go`). Multi-pod instances (a StatefulSet,
   LeaderWorkerSet or Grove group, possibly spanning nodes) are captured and
-  restored as one group, but only on request: pods annotated
-  `nvsnap.io/criu-capture: "true"`, or matched by the chart value
-  `agent.criuCaptureOptIn`.
+  restored as one group; a StatefulSet of Dynamo workers with no multi-node
+  flag is not one instance, each replica is its own. Multi-pod capture
+  happens only on request: pods annotated `nvsnap.io/criu-capture: "true"`,
+  or matched by the chart value `agent.criuCaptureOptIn`.
 - **cachedir (`cachedir`), any GPU count.** NvSnap captures the warm pod's
   model and JIT/compile caches into one cache directory and mounts it on
   restore. The engine starts again, but skips the weight download and reuses

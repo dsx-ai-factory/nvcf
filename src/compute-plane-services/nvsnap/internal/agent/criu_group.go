@@ -476,7 +476,7 @@ func gpuContainer(pod *corev1.Pod) string {
 // criuGroupCaptureLeader reports whether pod is rank 0 of a Ready instance
 // that has not been captured from, and returns its cache URI.
 func criuGroupCaptureLeader(pod *corev1.Pod) (uri string, size int, ok bool) {
-	uri = pod.Annotations[cacheURIAnnotation]
+	uri = criuURI(pod)
 	if uri == "" || pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoreAnnotation] != "" {
 		return "", 0, false
 	}
@@ -624,7 +624,21 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		// Not when the record is an alias (a rank with companions: the
 		// instance's own record decides) or of another process
 		// configuration that may be replaced (captureGroup decides).
-		if prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(criuGroupKeyDriver(uri, scope, c.a.keyDriver(ctx))), metav1.GetOptions{}); err == nil && !c.groupRecaptures(ctx, prev.Data) &&
+		base := criuGroupKeyDriver(uri, scope, c.a.keyDriver(ctx))
+		if kubeDiscoveryRank(pod) {
+			// An identity pool (identity_pool.go): a replica that started
+			// cold because every slot was in use is captured into the next
+			// one. One that started cold for another reason, while a slot
+			// was free, is not: it would only fill the pool.
+			if c.a.poolHasFreeSlot(ctx, pod.Namespace, base, pod) {
+				return false
+			}
+			if _, ok := c.poolSlotForCapture(ctx, base, func(d map[string]string) bool {
+				return replaceableRecord(d, time.Now()) && len(processConfigChanged(d, []*corev1.Pod{pod}, 1, nil)) > 0
+			}); !ok {
+				return false
+			}
+		} else if prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(base), metav1.GetOptions{}); err == nil && !c.groupRecaptures(ctx, prev.Data) &&
 			prev.Data["state"] != criuGroupStateAlias &&
 			!(replaceableRecord(prev.Data, time.Now()) && len(processConfigChanged(prev.Data, []*corev1.Pod{pod}, 1, nil)) > 0) {
 			return false
@@ -749,15 +763,31 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return c.companionsUnknown(ctx, criuGroupKeyDriver(instanceConfigURI(ranks), scope, drv), leader, len(ranks), err, log)
 	}
 	c.companionFailures.Delete(leader.UID)
+	why, err := a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0)
+	if err == nil && why == "" {
+		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
+	}
+	if err != nil {
+		// Not read (a controller, the namespace's pods): tried again on the
+		// pod's next event, as the check before the hold does.
+		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
+		return true
+	}
+	if why != "" {
+		log.WithField("reason", why).Info("CRIU group capture: skipped; the instance starts from the caches")
+		return false
+	}
 	for _, r := range ranks {
-		if webhook.DynamoComponent(r) && len(companions) == 0 {
+		// A rank that registers through Kubernetes has no etcd: its
+		// registration is kept with the capture (kube_discovery.go).
+		if webhook.DynamoComponent(r) && !kubeDiscoveryRank(r) && len(companions) == 0 {
 			log.WithField("rank", r.Name).Warn("CRIU group capture: skipped; a Dynamo rank is connected to no etcd or NATS of its namespace to capture with it")
 			return false
 		}
 	}
 	uris := make([]string, 0, len(ranks)+len(companions))
 	for _, r := range ranks {
-		uris = append(uris, r.Annotations[cacheURIAnnotation])
+		uris = append(uris, criuURI(r))
 	}
 	for _, p := range companions {
 		// The identity its replacement is admitted by: the stamp admission
@@ -773,7 +803,6 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		uris = append(uris, u)
 	}
 	key := criuGroupKeyDriver(instanceConfigURIOf(uris), scope, drv)
-	log = log.WithField("criuGroup", key)
 	// A record of another process configuration (a redeploy gave the
 	// workers a new DYN_NAMESPACE_WORKER_SUFFIX, which the key leaves out)
 	// is one admission never restores this instance from: it is replaced,
@@ -782,6 +811,19 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	reconfigured := func(data map[string]string) bool {
 		return len(processConfigChanged(data, members0, len(ranks), companionContainers)) > 0
 	}
+	pooled := len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
+	if pooled {
+		// Into the identity pool's next slot (identity_pool.go).
+		slot, ok := c.poolSlotForCapture(ctx, key, func(d map[string]string) bool {
+			return replaceableRecord(d, time.Now()) && reconfigured(d)
+		})
+		if !ok {
+			log.WithField("criuGroup", key).Info("CRIU group capture: skipped; the configuration's identity pool is full")
+			return false
+		}
+		key = slot
+	}
+	log = log.WithField("criuGroup", key)
 	if prev, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); gerr == nil && !c.groupRecaptures(ctx, prev.Data) {
 		if changed := processConfigChanged(prev.Data, members0, len(ranks), companionContainers); len(changed) > 0 && replaceableRecord(prev.Data, time.Now()) {
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "changed": changed[0]}).
@@ -822,7 +864,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Everything that would fail the capture, found before it is claimed:
 	// a capture that fails stops the instance and uses an attempt.
-	findings := a.capturePreflight(ctx, ranks, companions, companionContainers, log)
+	findings := a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, log)
 	for _, f := range findings {
 		fl := log.WithFields(logrus.Fields{"member": f.Pod, "container": f.Container, "check": f.Check, "severity": f.Severity})
 		if f.Severity == preflightInfo {
@@ -842,10 +884,28 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		return false
 	}
+	// Read while the ranks serve: their restore writes them again
+	// (kube_discovery.go).
+	registrations, rerr := a.recordRegistrations(ctx, ranks)
+	if rerr != nil {
+		log.WithError(rerr).Warn("CRIU group capture: skipped; cannot keep a rank's Kubernetes registration for its restore")
+		return false
+	}
 	// Again just before the instance is held: the namespace's scaling
 	// groups may have grown while the instance warmed up.
 	if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
 		return again
+	}
+	why, err = a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0)
+	if err == nil && why == "" {
+		why, err = a.replicasShareCompanions(ctx, leader, nil, lonePod(leader), len(companions) > 0, false)
+	}
+	if err != nil {
+		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
+		return true
+	} else if why != "" {
+		log.WithField("reason", why).Info("CRIU group capture: skipped; the instance starts from the caches")
+		return false
 	}
 	// Held for the capture before it is claimed: a member already
 	// released into service (its hold expired) is not stopped for it.
@@ -869,6 +929,16 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return true
 	}
 	if record == nil {
+		if pooled {
+			// Another replica took this slot at the same moment (replicas
+			// that start together pick the same free slot): this one tries
+			// again on its next event, which picks the next slot.
+			log.Info("CRIU group capture: another replica took this identity-pool slot; trying the next")
+			// As for a claim that failed: this attempt did not start its
+			// capture, so the members are held as before, not as captured.
+			c.unholdForCapture(ctx, members, log)
+			return true
+		}
 		return false // another agent captures it
 	}
 	// The members' process configurations, now: a capture that then fails
@@ -934,11 +1004,12 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		if c.a.gpushareEnabledFor(ranks[0]) {
 			data["gpushare"] = "true"
 		}
-		if c.a.config.Webhook.SkipUnusedInits {
-			recordUnusedVolumes(data, members, len(ranks), companionContainers, results, log)
-		}
+		recordUnusedVolumes(data, members, len(ranks), companionContainers, results, log)
 		if aliases != "" {
 			data["serviceAddrs"] = aliases
+		}
+		for k, v := range registrations {
+			data[k] = v
 		}
 		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
 	}
@@ -1104,10 +1175,16 @@ func (c *criuAutoRestorer) listLeaving(ctx context.Context, key, started string,
 // instanceConfigURI is the configuration of an instance: its ranks' shared
 // configuration, or, when they differ, one derived from all of them in rank
 // order.
+// criuURI is the configuration pod's CRIU records are keyed by: its cache
+// URI qualified by its role (webhook.CRIUURI).
+func criuURI(pod *corev1.Pod) string {
+	return webhook.CRIUURI(pod.Annotations[cacheURIAnnotation], pod)
+}
+
 func instanceConfigURI(ranks []*corev1.Pod) string {
 	uris := make([]string, len(ranks))
 	for i, r := range ranks {
-		uris[i] = r.Annotations[cacheURIAnnotation]
+		uris[i] = criuURI(r)
 	}
 	return instanceConfigURIOf(uris)
 }
@@ -1486,7 +1563,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 	reqs := make([]CheckpointRequest, 0, len(ranks)+len(companions))
 	// Only an instance of several members restores as a group, whose
 	// placeholders may skip setup.
-	use := c.a.config.Webhook.SkipUnusedInits && len(ranks)+len(companions) > 1
+	use := len(ranks)+len(companions) > 1
 	for _, p := range ranks {
 		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: gpuContainer(p), CaptureID: capture, VolumeUse: use})
 	}
@@ -1597,6 +1674,27 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return false
 	}
+	if why == "" {
+		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		if gerr != nil {
+			log.WithError(gerr).Warn("CRIU group restore: cannot read the record; trying again on the leader's next event")
+			c.attempted.Delete("restore/" + string(leader.UID))
+			return false
+		}
+		if kubeDiscoveryRank(leader) {
+			why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
+		}
+		if err == nil && why == "" {
+			// A placeholder carries the group's annotations, not the cache
+			// rank stamps: the record says how many GPU ranks it has.
+			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
+		}
+		if err != nil {
+			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
+			c.attempted.Delete("restore/" + string(leader.UID))
+			return false
+		}
+	}
 	if why != "" {
 		c.failGroup(ctx, leader, key, false, errors.New(why), log)
 		return false
@@ -1704,6 +1802,13 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		log.WithError(err).Warn("CRIU group restore: cannot claim the companions yet; trying again on the leader's next event")
 		c.attempted.Delete("restore/" + string(leader.UID))
+		return
+	}
+	// Before the restore: a rank that registers through Kubernetes is
+	// routed to only once its registration names its placeholder. Not
+	// written, the instance starts cold rather than restore unreachable.
+	if err := c.writeGroupRegistrations(ctx, key, ranks); err != nil {
+		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")

@@ -232,12 +232,16 @@ func main() {
 	flag.StringVar(&config.Webhook.AgentPlacement, "webhook-agent-placement", "",
 		"The agent DaemonSet's nodeSelector and nodeAffinity as JSON; pods nvsnap creates without a GPU request run within it.")
 
-	flag.BoolVar(&config.Webhook.SkipUnusedInits, "webhook-skip-unused-inits", false,
-		"Let a group restore's placeholders skip the init containers that fill only emptyDirs too large to copy into the checkpoint that no restored process uses (a model download), as the group's capture recorded them.")
+	// Accepted and ignored for one release, so a chart that still passes it
+	// does not stop the agent: group placeholders always skip the setup of
+	// volumes no restored process uses (internal/webhook/unused_volumes.go).
+	flag.Bool("webhook-skip-unused-inits", true, "Deprecated and ignored: always on.")
 
 	flag.StringVar(&config.Webhook.DynamoNamespace, "webhook-dynamo-namespace", "",
 		"Fixed Dynamo namespace (DYN_NAMESPACE, DYN_NAMESPACE_PREFIX) for Dynamo components whose etcd and NATS are their instance's own; empty keeps the operator's.")
 
+	flag.IntVar(&config.CaptureDiskKeepPercent, "capture-disk-keep-percent", 20,
+		"Share of the checkpoint filesystem, in percent, a capture must leave free (the kubelet evicts every pod on the node below its own threshold, 15% by default); 0 turns the check off.")
 	flag.Int64Var(&config.CRIUGhostLimit, "criu-ghost-limit", 0,
 		"Largest deleted file, in bytes, a CRIU dump saves (criu --ghost-limit), such as an engine's CPU KV-cache tier in /dev/shm; 0 is 1 TiB.")
 
