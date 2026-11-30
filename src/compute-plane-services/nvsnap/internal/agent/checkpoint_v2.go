@@ -224,6 +224,9 @@ type dumpV2Opts struct {
 	// RankNodes: on how many nodes the instance's GPU ranks run
 	// (CheckpointRequest.GPUShareRankNodes).
 	RankNodes int
+	// FabricMembers: how many GPU members the session has
+	// (CheckpointRequest.GPUShareFabricMembers); written as DIR/members.
+	FabricMembers int
 	// SyncOpen: the session's driver runs the open phase
 	// (CheckpointRequest.GPUShareSyncOpen).
 	SyncOpen bool
@@ -362,6 +365,11 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 		fabric, fabricDir, closeFabric = s, s.container, func() { once.Do(closeFn) }
 		defer closeFabric()
 		log = log.WithField("fabricSession", fabricSession)
+		if werr := writeFabricMembers(s, o.FabricMembers); werr != nil {
+			// Without it the tool's memory guard reports an overrun and does
+			// not refuse it, as before: the capture goes on.
+			log.WithError(werr).Warn("gpushare: cannot write the session's member count; the memory guard only reports")
+		}
 	}
 	if gsOn {
 		if !fileExists(filepath.Join(root, strings.TrimPrefix(GPUShareStoreInContainer, "/"))) {

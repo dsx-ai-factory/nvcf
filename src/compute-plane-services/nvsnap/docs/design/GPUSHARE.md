@@ -573,7 +573,7 @@ rollback.
   FlashInfer's all-reduce fusion use multicast). On x86 with 580.126.16 (RTX
   PRO 6000), the driver's own restore of processes sharing GPU memory (vLLM
   TP=2) was seen to fail with `CUDA_ERROR_UNKNOWN`; that run is not recorded
-  (no entry in [RESULTS.md](../RESULTS.md); date and nvsnap build unknown), so
+  (no entry in [BENCHMARKS.md](../BENCHMARKS.md); date and nvsnap build unknown), so
   treat it as unverified. The agents enforce the minimum: on a cluster with
   an older driver, or more than one, GPU pods fall back to the cachedir
   (`agent.criuMinDriverMajor`,
@@ -619,16 +619,18 @@ rollback.
     before `resume`, or a stale list from the previous cycle is merged.
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.
-- Shared allocations of the app: on 610.57.04 the driver checkpoint fails
-  with `CUDA_ERROR_OUT_OF_MEMORY` on some app-created cuMem allocations
+- The app's own cuMem allocations: the driver checkpoint copies any it is
+  left into the process's host memory (TensorRT-LLM's KV cache manager v2
+  maps its whole KV cache this way, tens of GB per rank). On 610.57.04 it
+  also fails with `CUDA_ERROR_OUT_OF_MEMORY` on some
   (FlashInfer's 512 MiB multi-node all-reduce workspace), and will not export
   an allocation of 512 MiB or more that a restored process created before its
   checkpoint (`INVALID_VALUE`). So the shim saves and frees at `release` every
-  app allocation that is shared (POSIX fd or fabric handle) and mapped once
-  from offset 0, and re-creates it at `load` at the same address with the
-  same properties and access. An allocation mapped more than once is left to
-  the driver; when a peer's re-import of it fails, the shim copies its
-  contents into a new allocation at the same address.
+  app allocation, shared or not, that is mapped once from offset 0, and
+  re-creates it at `load` at the same address with the same properties and
+  access. An allocation mapped more than once is left to the driver and is not
+  replaced: when a peer's re-import of it fails, the shim returns the error
+  and copies nothing.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
   checkpoint is refused.

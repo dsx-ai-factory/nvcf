@@ -301,3 +301,50 @@ func TestScanRechecksTheTypeAfterTheStat(t *testing.T) {
 		t.Errorf("non-regular = %d, want the swapped file counted", scan.Skipped.NonRegular)
 	}
 }
+
+func TestActivePathsUsesSegmentRules(t *testing.T) {
+	directory := t.TempDir()
+	writeFiles(t, directory,
+		"request-trace.999999.jsonl.gz",
+		"request-trace.1000000.jsonl.gz",
+		"request-trace.01000000.jsonl.gz",
+		"request-audit.000000.jsonl.gz",
+		"request-audit.000001.jsonl.gz",
+		"request-trace.9999999.jsonl.gz.tmp",
+		"request-trace.99999999999999999999.jsonl.gz",
+		"request-audit.99999.jsonl.gz",
+		"unrelated.9999999.jsonl.gz",
+	)
+	if err := os.Mkdir(filepath.Join(directory, "request-trace.2000000.jsonl.gz"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(directory, "request-audit.000001.jsonl.gz"), filepath.Join(directory, "request-audit.000002.jsonl.gz")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ActivePaths(directory, []string{"request-trace", "request-audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(directory, "request-trace.01000000.jsonl.gz"),
+		filepath.Join(directory, "request-trace.1000000.jsonl.gz"),
+		filepath.Join(directory, "request-audit.000001.jsonl.gz"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ActivePaths() = %v, want %v", got, want)
+	}
+}
+
+func TestActivePathsEmptyAndErrors(t *testing.T) {
+	directory := t.TempDir()
+	got, err := ActivePaths(directory, []string{"request-trace"})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ActivePaths(empty) = %v, %v, want no paths or error", got, err)
+	}
+	if _, err := ActivePaths(directory, []string{"request-trace", "request-trace.x"}); err == nil {
+		t.Fatal("ActivePaths() accepted overlapping prefixes")
+	}
+	if _, err := ActivePaths(filepath.Join(directory, "missing"), []string{"request-trace"}); err == nil {
+		t.Fatal("ActivePaths() accepted a missing directory")
+	}
+}

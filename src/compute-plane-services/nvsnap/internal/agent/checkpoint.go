@@ -347,6 +347,13 @@ type CheckpointRequest struct {
 	// for an engine on more than one, and when a driver from before the
 	// field leaves it 0 in a session.
 	GPUShareRankNodes int `json:"gpushareRankNodes,omitempty"`
+	// GPUShareFabricMembers is how many GPU members the session has, as its
+	// driver saw them (companions take no part in the fabric). The member
+	// writes it to the session directory as DIR/members: the tool's memory
+	// guard refuses a session of one GPU member as on a single node, where
+	// a rollback waits on no peer. A driver from before the field leaves it
+	// 0: no file, and the guard only reports, as before.
+	GPUShareFabricMembers int `json:"gpushareFabricMembers,omitempty"`
 	// Companion captures a member of a group checkpoint that has no GPUs
 	// (criu_companion.go): it takes the group's place (GroupSession and
 	// the index and size above) without the fabric session.
@@ -923,7 +930,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes,
+	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
 		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot, ResetPeersOutside: req.ResetPeersOutside}
 	identityChecked := false
 	dopts.IdentityCheck = a.frozenIdentityCheck(ctx, req, &identityChecked)
