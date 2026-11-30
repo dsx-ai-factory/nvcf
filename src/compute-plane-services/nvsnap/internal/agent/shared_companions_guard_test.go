@@ -271,7 +271,9 @@ func TestMayRestoreSharedLoneReplica(t *testing.T) {
 	one := int32(1)
 	key := "0123456789abcdef"
 	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"},
-		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "companion.1": "true"}}
+		// As the capture writes it: size counts every member, the worker
+		// and its three companions (etcd, NATS, frontend).
+		Data: map[string]string{"state": criuGroupStateComplete, "size": "4", "companion.1": "true", "companion.2": "true", "companion.3": "true"}}
 	stsW := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "w", Namespace: "fn"}, Spec: appsv1.StatefulSetSpec{Replicas: &one}}
 	placeholder := dynamoWorker("worker-0", "w")
 	placeholder.OwnerReferences[0].Name = "w"
@@ -291,9 +293,34 @@ func TestMayRestoreSharedLoneReplica(t *testing.T) {
 		t.Error("alone: the restore was refused")
 	}
 	noComp := record.DeepCopy()
-	delete(noComp.Data, "companion.1")
+	noComp.Data = map[string]string{"state": criuGroupStateComplete, "size": "1"}
 	c = (&Agent{kubeClient: fake.NewSimpleClientset(noComp, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
 	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
 		t.Error("no companions in the record: the restore was refused")
+	}
+	// Two GPU ranks and their companions: a multi-pod instance, not this
+	// guard's.
+	ranks2 := record.DeepCopy()
+	ranks2.Data["size"] = "5"
+	c = (&Agent{kubeClient: fake.NewSimpleClientset(ranks2, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
+	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+		t.Error("two GPU ranks with companions: refused as a one-pod instance")
+	}
+}
+
+func TestRecordGPURanks(t *testing.T) {
+	for _, tc := range []struct {
+		d    map[string]string
+		want int
+	}{
+		{map[string]string{"size": "4", "companion.1": "true", "companion.2": "true", "companion.3": "true"}, 1},
+		{map[string]string{"size": "1"}, 1},
+		{map[string]string{"size": "5", "companion.2": "true", "companion.3": "true", "companion.4": "true"}, 2},
+		{map[string]string{"size": "3", "companion.1": "false"}, 3},
+		{map[string]string{}, 0},
+	} {
+		if got := recordGPURanks(tc.d); got != tc.want {
+			t.Errorf("%v: %d, want %d", tc.d, got, tc.want)
+		}
 	}
 }

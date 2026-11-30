@@ -767,10 +767,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	if err == nil && why == "" {
 		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
 	}
-	if err != nil || why != "" {
-		if err != nil {
-			why = err.Error()
-		}
+	if err != nil {
+		// Not read (a controller, the namespace's pods): tried again on the
+		// pod's next event, as the check before the hold does.
+		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
+		return true
+	}
+	if why != "" {
 		log.WithField("reason", why).Info("CRIU group capture: skipped; the instance starts from the caches")
 		return false
 	}
@@ -1684,7 +1687,7 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 		if err == nil && why == "" {
 			// A placeholder carries the group's annotations, not the cache
 			// rank stamps: the record says how many GPU ranks it has.
-			why, err = c.a.replicasShareCompanions(ctx, leader, nil, cm.Data["size"] == "1", recordHasCompanions(cm.Data), true)
+			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
 		}
 		if err != nil {
 			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")

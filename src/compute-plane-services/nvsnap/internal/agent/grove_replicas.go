@@ -230,6 +230,7 @@ func (a *Agent) kubeSharedCompanions(ctx context.Context, pod *corev1.Pod, pods 
 //     (restore false) a terminating one counts too: its engine may still
 //     run (preStop) and use the companions. A restore does not count it:
 //     replacements are admitted whatever order the old pods go in.
+//
 // "" for an instance of several ranks or without companions. A controller
 // that cannot be read is an error, so the caller does not go ahead. With no
 // pods given the namespace's pods are listed now.
@@ -282,6 +283,21 @@ func (a *Agent) replicasShareCompanions(ctx context.Context, pod *corev1.Pod, po
 func lonePod(pod *corev1.Pod) bool {
 	_, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
 	return ranked && size == 1
+}
+
+// recordGPURanks returns how many GPU ranks group record d holds: its size
+// counts every member, companions included (companion.<i> "true").
+func recordGPURanks(d map[string]string) int {
+	n, err := strconv.Atoi(d["size"])
+	if err != nil {
+		return 0
+	}
+	for k, v := range d {
+		if strings.HasPrefix(k, "companion.") && v == "true" {
+			n--
+		}
+	}
+	return n
 }
 
 // recordHasCompanions reports a group record that captured companions.
