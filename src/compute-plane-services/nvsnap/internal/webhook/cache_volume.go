@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -62,16 +63,49 @@ const (
 
 var ordinalSuffix = regexp.MustCompile(`-(\d+)$`)
 
-// statefulSetRanks reports whether pod is a rank of a StatefulSet whose
-// pods are one engine: owned by a StatefulSet, and its engine spans pods
-// by its spec (EngineSpansPods). A StatefulSet's replicas alone are not
-// ranks: one of independent replicas (each a whole engine, sharing only
-// what the pods connect to) gives each pod an instance of its own, as a
-// Deployment's replicas are. Every pod of a StatefulSet has the same
+// statefulSetRanks reports whether pod, a StatefulSet's, is a rank of one
+// engine its StatefulSet's pods run together: the default, since a chart
+// can make its pods one engine in a script the webhook cannot read (the
+// kimi-k3 chart starts two pods of one TP 8 engine from start.sh). Not when
+// every pod is a whole engine of its own: a Dynamo worker (independentEngine),
+// which registers as its own instance, with no flag of an engine spanning
+// pods (EngineSpansPods). Such a StatefulSet's replicas are independent:
+// each pod is an instance of its own, as a Deployment's replicas are, not
+// one instance of as many ranks as replicas (48 workers sharing an etcd
+// were one 48-rank instance). Every pod of a StatefulSet has the same
 // template, so they all answer the same.
 func statefulSetRanks(pod *corev1.Pod) bool {
-	c := metav1.GetControllerOf(pod)
-	return c != nil && c.Kind == "StatefulSet" && EngineSpansPods(pod) != ""
+	for _, o := range pod.OwnerReferences { // as groupSize finds its StatefulSet
+		if o.Kind == "StatefulSet" {
+			return EngineSpansPods(pod) != "" || !independentEngine(pod)
+		}
+	}
+	return false
+}
+
+// dynamoWorkerModule matches a Dynamo engine worker started as a Python
+// module (python -m dynamo.vllm, dynamo.trtllm, dynamo.sglang, ...).
+var dynamoWorkerModule = regexp.MustCompile(`^dynamo\.[a-z_]+$`)
+
+// independentEngine reports whether a GPU container of pod starts a Dynamo
+// engine worker (-m dynamo.<engine>, not the frontend): a whole engine
+// that registers as an instance of its own unless it spans pods.
+func independentEngine(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.Containers {
+		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
+			continue
+		}
+		var words []string
+		for _, a := range append(append([]string{}, c.Command...), c.Args...) {
+			words = append(words, strings.Fields(a)...)
+		}
+		for i := 0; i+1 < len(words); i++ {
+			if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) && words[i+1] != "dynamo.frontend" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // podOrdinal is the pod's index in its group: the Grove scaling group pod

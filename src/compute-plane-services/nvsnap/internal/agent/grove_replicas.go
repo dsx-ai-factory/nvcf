@@ -216,6 +216,46 @@ func (a *Agent) kubeSharedCompanions(ctx context.Context, pod *corev1.Pod, pods 
 	return "", nil
 }
 
+// replicasShareCompanions says why the instance of pod, one pod (rank 0 of
+// 1) with companions, may not be captured or restored: another live GPU
+// replica of its controller runs in the namespace. Replicas of one template
+// connect to the same companions (an etcd, a NATS, a frontend), so holding
+// or restoring them for one replica stops or replaces what the others use.
+// This holds whatever the workload is (a Dynamo worker or not); a
+// StatefulSet of independent engines and a Deployment's replicas are such
+// instances. "" without companions, for a multi-pod instance (its ranks
+// are its own), or when no other replica runs. With no pods given the
+// namespace's pods are listed now.
+func (a *Agent) replicasShareCompanions(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod, companions bool) (string, error) {
+	if !companions {
+		return "", nil
+	}
+	if _, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); !ranked || size != 1 {
+		return "", nil
+	}
+	ctrl := metav1.GetControllerOf(pod)
+	if ctrl == nil {
+		return "", nil
+	}
+	if pods == nil {
+		list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return "", fmt.Errorf("list the namespace's pods: %w", err)
+		}
+		pods = list.Items
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.UID == pod.UID || p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || !requestsGPU(p) {
+			continue
+		}
+		if c := metav1.GetControllerOf(p); c != nil && c.UID == ctrl.UID {
+			return fmt.Sprintf("replica %s of the same %s %s runs and uses the same companions; a capture or restore of this replica with its companions would stop or replace what the other uses", p.Name, ctrl.Kind, ctrl.Name), nil
+		}
+	}
+	return "", nil
+}
+
 // recordHasCompanions reports a group record that captured companions.
 func recordHasCompanions(d map[string]string) bool {
 	for k, v := range d {

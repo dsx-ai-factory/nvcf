@@ -30,6 +30,15 @@ func gpuRank(name string, owner metav1.OwnerReference) *corev1.Pod {
 
 func ptrTrue() *bool { t := true; return &t }
 
+// dynamoReplica is gpuRank for a Dynamo worker with no multi-node flag: a
+// whole engine, so its StatefulSet's replicas are independent.
+func dynamoReplica(name string, owner metav1.OwnerReference) *corev1.Pod {
+	p := gpuRank(name, owner)
+	p.Spec.Containers[0].Command = []string{"sh", "-c"}
+	p.Spec.Containers[0].Args = []string{"exec python3 -m dynamo.vllm --model Qwen/Qwen3-8B"}
+	return p
+}
+
 // engineRank is gpuRank for an engine that spans its StatefulSet's pods:
 // every pod of the template carries the multi-node flag (ranks other than 0
 // run with --headless, chosen in the shell from the pod's ordinal).
@@ -60,14 +69,23 @@ func TestCRIUIdentityPatches(t *testing.T) {
 		}
 	}
 
-	// The same StatefulSet of independent replicas (each a whole engine):
-	// every pod is an instance of its own, rank 0 of 1.
-	replica := gpuRank("engine-2", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()})
+	// The same StatefulSet of Dynamo workers with no multi-node flag (each a
+	// whole engine): every pod is an instance of its own, rank 0 of 1. A
+	// StatefulSet whose pods declare nothing stays ranks (the next block).
+	replica := dynamoReplica("engine-2", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()})
 	got = applyPatches(t, replica, mergePatchPlan(m.criuIdentityPatches(context.Background(), replica)))
 	for k, v := range map[string]string{modelvolume.CacheOrdinalAnnotation: "0", modelvolume.CacheGroupSizeAnnotation: "1"} {
 		if got.Annotations[k] != v {
 			t.Errorf("independent replica: %s = %q, want %q", k, got.Annotations[k], v)
 		}
+	}
+
+	// Pods that declare nothing (a chart's start script) stay ranks: the
+	// script may run one engine across them.
+	plain := gpuRank("engine-2", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()})
+	got = applyPatches(t, plain, mergePatchPlan(m.criuIdentityPatches(context.Background(), plain)))
+	if o, sz := got.Annotations[modelvolume.CacheOrdinalAnnotation], got.Annotations[modelvolume.CacheGroupSizeAnnotation]; o != "2" || sz != "4" {
+		t.Errorf("undeclared StatefulSet: ordinal %q size %q, want 2 of 4", o, sz)
 	}
 
 	if p := (&Mutator{Composer: m.Composer, Kube: kc}).criuIdentityPatches(context.Background(), pod); p != nil {
@@ -96,7 +114,7 @@ func TestGroupSizeWithoutCacheVolume(t *testing.T) {
 	}
 	// Independent replicas: the replica count is not a group size. Before,
 	// 48 independent workers of one StatefulSet were one instance of 48.
-	replica := gpuRank("engine-1", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()})
+	replica := dynamoReplica("engine-1", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine", Controller: ptrTrue()})
 	if n := (&Mutator{Kube: kc}).groupSize(context.Background(), replica); n != 1 {
 		t.Errorf("independent replicas: group size %d, want 1", n)
 	}

@@ -163,3 +163,61 @@ func TestRecordHasCompanions(t *testing.T) {
 		t.Fatal("companion.1: none")
 	}
 }
+
+// A replica that is an instance of its own (rank 0 of 1: a StatefulSet of
+// independent engines, a Deployment's replica) with companions is not
+// captured or restored while another GPU replica of its controller runs:
+// replicas of one template use the same companions, and holding them for
+// one would stop the others. This holds for a workload nvsnap does not
+// recognize as Dynamo (no DYN_NAMESPACE, as MiniMax's production workers),
+// which the Dynamo guards do not see.
+func TestReplicasShareCompanions(t *testing.T) {
+	ctx := context.Background()
+	replica := func(name string, ctrl types.UID) corev1.Pod {
+		p := dynamoWorker(name, ctrl)
+		p.Spec.Containers[0].Env = nil // not recognized as a Dynamo component
+		p.Annotations = map[string]string{modelvolume.CacheOrdinalAnnotation: "0", modelvolume.CacheGroupSizeAnnotation: "1"}
+		p.Status.Phase = corev1.PodRunning
+		return p
+	}
+	a := &Agent{kubeClient: fake.NewSimpleClientset()}
+	self := replica("worker-0", "sts")
+	sibling := replica("worker-1", "sts")
+
+	why, err := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, sibling}, true)
+	if err != nil || !strings.Contains(why, "worker-1") {
+		t.Fatalf("a running sibling replica with companions: %q %v, want a refusal naming worker-1", why, err)
+	}
+	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, sibling}, false); why != "" {
+		t.Errorf("no companions: refused %q", why)
+	}
+	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self}, true); why != "" {
+		t.Errorf("one replica: refused %q", why)
+	}
+
+	gone := sibling.DeepCopy()
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	failed := sibling.DeepCopy()
+	failed.Status.Phase = corev1.PodFailed
+	other := replica("other-0", "another-controller")
+	cpu := sibling.DeepCopy()
+	cpu.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	for name, p := range map[string]corev1.Pod{"terminating": *gone, "failed": *failed, "another controller": other, "no GPU (a companion)": *cpu} {
+		if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, p}, true); why != "" {
+			t.Errorf("%s sibling: refused %q", name, why)
+		}
+	}
+
+	ranked := self.DeepCopy()
+	ranked.Annotations[modelvolume.CacheGroupSizeAnnotation] = "2"
+	if why, _ := a.replicasShareCompanions(ctx, ranked, []corev1.Pod{*ranked, sibling}, true); why != "" {
+		t.Errorf("a rank of a 2-pod instance (its sibling is its own rank): refused %q", why)
+	}
+
+	// With no pods given, the namespace is listed.
+	a = &Agent{kubeClient: fake.NewSimpleClientset(&self, &sibling)}
+	if why, err := a.replicasShareCompanions(ctx, &self, nil, true); err != nil || why == "" {
+		t.Errorf("listed: %q %v, want a refusal", why, err)
+	}
+}

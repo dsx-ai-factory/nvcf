@@ -42,7 +42,7 @@ are listed in the generated [reference](REFERENCE.md).
 
 | Word | Meaning |
 |---|---|
-| instance | One serving unit, possibly spanning several pods on several nodes: a LeaderWorkerSet or Grove group, or a StatefulSet whose pods declare one engine across pods (a multi-node flag such as `--headless` or `--nnodes`). Captured and restored as one group. Each replica of a StatefulSet of independent engines is an instance of its own, as a Deployment's replicas are. |
+| instance | One serving unit, possibly spanning several pods on several nodes: a StatefulSet, LeaderWorkerSet or Grove group. Captured and restored as one group. Each replica of a StatefulSet of Dynamo workers (`-m dynamo.<engine>`) with no multi-node flag is an instance of its own, as a Deployment's replicas are. |
 | member | One pod of an instance. |
 | rank | A member that holds GPUs; its ordinal is its place in the instance. |
 | companion | A member without GPUs that the ranks talk to (an etcd, a NATS, a frontend), captured and restored with them. |

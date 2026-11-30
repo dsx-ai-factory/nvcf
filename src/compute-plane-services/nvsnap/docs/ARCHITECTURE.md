@@ -253,12 +253,20 @@ The full description, limits and validation are in
 
 ## 5. Instances: group capture and restore
 
-An instance (a LeaderWorkerSet or Grove group, or a StatefulSet whose pods
-declare one engine across pods) is captured and restored as one group,
-because its pods hold connections to each other and must stop and start
-together. A StatefulSet's replicas are ranks only then (the webhook's
-`statefulSetRanks`, from `EngineSpansPods`): a StatefulSet of independent
-engines gives each pod an instance of its own, rank 0 of 1.
+An instance (a StatefulSet, LeaderWorkerSet or Grove group) is captured and
+restored as one group, because its pods hold connections to each other and
+must stop and start together. A StatefulSet's replicas are its ranks unless
+each pod is a whole engine of its own: a Dynamo worker (`-m
+dynamo.<engine>`) with no multi-node flag (the webhook's
+`statefulSetRanks`). Such a StatefulSet gives each pod an instance of its
+own, rank 0 of 1. A chart may start one engine across its pods from a
+script the webhook cannot read, so replicas stay ranks by default.
+
+A replica that is an instance of its own is not captured or restored with
+companions while another GPU replica of its controller runs
+(`replicasShareCompanions`): replicas of one template use the same
+companions (an etcd, a NATS, a frontend), and holding them for one would
+stop the others.
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
 

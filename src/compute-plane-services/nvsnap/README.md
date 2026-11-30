@@ -48,10 +48,10 @@ capture on the cluster:
   [gpushare](docs/design/GPUSHARE.md), an `LD_PRELOAD` shim that releases the GPU
   memory processes share before the checkpoint and re-creates it after
   restore; without it a multi-GPU CRIU capture is refused. Multi-pod
-  instances (a LeaderWorkerSet or Grove group, or a StatefulSet whose
-  pods run one engine, possibly spanning nodes) are captured
-  and restored as one group; a StatefulSet of independent replicas is not
-  one instance, each replica is its own. Multi-pod capture happens only on
+  instances (a StatefulSet, LeaderWorkerSet or Grove group, possibly
+  spanning nodes) are captured and restored as one group; a StatefulSet
+  of Dynamo workers with no multi-node flag is not one instance, each
+  replica is its own. Multi-pod capture happens only on
   request: pods annotated `nvsnap.io/criu-capture: "true"`, or matched by
   the chart value `agent.criuCaptureOptIn`.
 
