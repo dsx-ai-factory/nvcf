@@ -308,15 +308,22 @@ assert_renders "an empty tooManyRequestsMessage renders in decisions"
 write_values embeddings '            tooManyRequestsMessage: "Try again later."'
 assert_renders "tooManyRequestsMessage renders in embeddings"
 
-# The same holds for overloadAs429, which turns an overload into a 429.
-write_values decisions '            OverloadAs429: true'
-assert_rejected "OverloadAs429" "overloadAs429 is rejected in decisions in any letter case"
-
-write_toplevel_values typesafeSystemOne '            overloadAs429: true'
-assert_rejected "overloadAs429" "overloadAs429 is rejected in typesafeSystemOne"
+# The gateway takes overloadAs429 only on functionType LLM entries in
+# chatCompletions.
+write_values chatCompletions '            functionType: LLM
+            overloadAs429: true'
+assert_renders "overloadAs429 renders on an LLM model in chatCompletions"
 
 write_values chatCompletions '            overloadAs429: true'
-assert_renders "overloadAs429 renders in chatCompletions"
+assert_rejected "overloadAs429" "overloadAs429 is rejected in chatCompletions without functionType LLM"
+
+write_values responses '            functionType: LLM
+            OverloadAs429: true'
+assert_rejected "OverloadAs429" "overloadAs429 is rejected in responses in any letter case"
+
+write_anthropic_values '            functionType: LLM
+            overloadAs429: true'
+assert_rejected "overloadAs429" "overloadAs429 is rejected in anthropicMessages"
 
 write_anthropic_values "            promptCacheKeyHeaders:
               - x-session-id

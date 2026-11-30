@@ -898,8 +898,8 @@ through on the shared API host set by `openai.host`:
   `v2config.typesafeSystemOne`, a top-level sibling of `anthropicMessages`.
 
 Entries use the same fields as `openai.chatCompletions`, except that
-`tooManyRequestsMessage` and `overloadAs429` are rejected because backend
-`429` bodies pass through unchanged, and shadow sampling is limited to `random` and
+`tooManyRequestsMessage` is rejected because backend `429` bodies pass
+through unchanged, and shadow sampling is limited to `random` and
 `perBearerKey`. Each `modelName` may appear once per section. A model
 is enabled for a route only when it is listed in that route's section. A
 function that serves both formats is listed in both sections. A request for a

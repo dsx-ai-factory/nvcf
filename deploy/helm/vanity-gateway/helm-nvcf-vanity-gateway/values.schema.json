@@ -169,6 +169,11 @@
                   "$ref": "#/definitions/vanityRoutes"
                 }
               },
+              "patternProperties": {
+                "^(anthropicMessages|typesafeSystemOne)$": {
+                  "$ref": "#/definitions/noOverloadAs429Routes"
+                }
+              },
               "additionalProperties": true
             }
           },
@@ -437,6 +442,11 @@
         },
         "imageVariations": {
           "$ref": "#/definitions/openAIMultipartEndpointRoutes"
+        }
+      },
+      "patternProperties": {
+        "^(responses|completions|embeddings|decisions|imageGenerations|imageEdits|imageVariations)$": {
+          "$ref": "#/definitions/noOverloadAs429Routes"
         }
       },
       "additionalProperties": {
@@ -846,6 +856,9 @@
                 }
               }
             }
+          },
+          "else": {
+            "$ref": "#/definitions/noOverloadAs429"
           }
         }
       ]
@@ -857,7 +870,7 @@
       }
     },
     "openAIDecisionRoutes": {
-      "description": "Decision routes return backend 429 bodies unchanged, so tooManyRequestsMessage must be empty and overloadAs429 false.",
+      "description": "Decision routes return backend 429 bodies unchanged, so tooManyRequestsMessage must be empty.",
       "type": "object",
       "additionalProperties": {
         "allOf": [
@@ -868,13 +881,23 @@
             "patternProperties": {
               "^(?i)toomanyrequestsmessage$": {
                 "maxLength": 0
-              },
-              "^(?i)overloadas429$": {
-                "const": false
               }
             }
           }
         ]
+      }
+    },
+    "noOverloadAs429Routes": {
+      "$comment": "The gateway takes overloadAs429 only on functionType LLM entries in openai.chatCompletions.",
+      "additionalProperties": {
+        "$ref": "#/definitions/noOverloadAs429"
+      }
+    },
+    "noOverloadAs429": {
+      "patternProperties": {
+        "^(?i)overloadas429$": {
+          "const": false
+        }
       }
     },
     "openAINonStickyLLMModelRoute": {
