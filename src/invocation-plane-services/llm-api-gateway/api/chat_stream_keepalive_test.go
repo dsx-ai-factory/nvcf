@@ -116,7 +116,11 @@ func TestChatCompletionsStreamFlushesHeadersBeforeFirstChunk(t *testing.T) {
 		resCh <- doResult{resp: resp, err: err}
 	}()
 
-	<-upstreamOpened
+	select {
+	case <-upstreamOpened:
+	case <-reqCtx.Done():
+		t.Fatalf("gateway did not open upstream before request deadline: %v", reqCtx.Err())
+	}
 	select {
 	case res := <-resCh:
 		require.NoError(t, res.err)
