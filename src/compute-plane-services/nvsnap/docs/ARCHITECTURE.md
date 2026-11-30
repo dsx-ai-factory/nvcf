@@ -253,9 +253,12 @@ The full description, limits and validation are in
 
 ## 5. Instances: group capture and restore
 
-An instance (a StatefulSet, LeaderWorkerSet or Grove group) is captured and
-restored as one group, because its pods hold connections to each other and
-must stop and start together.
+An instance (a LeaderWorkerSet or Grove group, or a StatefulSet whose pods
+declare one engine across pods) is captured and restored as one group,
+because its pods hold connections to each other and must stop and start
+together. A StatefulSet's replicas are ranks only then (the webhook's
+`statefulSetRanks`, from `EngineSpansPods`): a StatefulSet of independent
+engines gives each pod an instance of its own, rank 0 of 1.
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
 

@@ -62,9 +62,21 @@ const (
 
 var ordinalSuffix = regexp.MustCompile(`-(\d+)$`)
 
+// statefulSetRanks reports whether pod is a rank of a StatefulSet whose
+// pods are one engine: owned by a StatefulSet, and its engine spans pods
+// by its spec (EngineSpansPods). A StatefulSet's replicas alone are not
+// ranks: one of independent replicas (each a whole engine, sharing only
+// what the pods connect to) gives each pod an instance of its own, as a
+// Deployment's replicas are. Every pod of a StatefulSet has the same
+// template, so they all answer the same.
+func statefulSetRanks(pod *corev1.Pod) bool {
+	c := metav1.GetControllerOf(pod)
+	return c != nil && c.Kind == "StatefulSet" && EngineSpansPods(pod) != ""
+}
+
 // podOrdinal is the pod's index in its group: the Grove scaling group pod
-// index, else the LeaderWorkerSet worker index, else a StatefulSet-style
-// numeric name suffix, else 0.
+// index, else the LeaderWorkerSet worker index, else, for a rank of a
+// StatefulSet engine (statefulSetRanks), its numeric name suffix, else 0.
 func podOrdinal(pod *corev1.Pod) int {
 	if v, ok := pod.Labels[GroveScalingGroupPodLabel]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -75,6 +87,9 @@ func podOrdinal(pod *corev1.Pod) int {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	if !statefulSetRanks(pod) {
+		return 0
 	}
 	if m := ordinalSuffix.FindStringSubmatch(pod.Name); m != nil {
 		if n, err := strconv.Atoi(m[1]); err == nil {
@@ -105,9 +120,10 @@ func (m *Mutator) SpecCacheURI(pod *corev1.Pod) (string, bool) {
 }
 
 // groupSize is how many ranks the pod's group has: the Grove scaling
-// group's pod count, else the LeaderWorkerSet size annotation, else the
-// owning StatefulSet's replicas, else 1. A set is only collected once every
-// rank is ready, so this must not guess low.
+// group's pod count, else the LeaderWorkerSet size annotation, else, for a
+// rank of a StatefulSet engine (statefulSetRanks), the StatefulSet's
+// replicas, else 1. A set is only collected once every rank is ready, so
+// this must not guess low.
 func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 	if _, ok := pod.Labels[GroveScalingGroupLabel]; ok {
 		for _, c := range pod.Spec.Containers {
@@ -126,7 +142,7 @@ func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 		}
 	}
 	for _, o := range pod.OwnerReferences {
-		if o.Kind != "StatefulSet" || m.Kube == nil {
+		if o.Kind != "StatefulSet" || m.Kube == nil || !statefulSetRanks(pod) {
 			continue
 		}
 		sts, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, o.Name, metav1.GetOptions{})

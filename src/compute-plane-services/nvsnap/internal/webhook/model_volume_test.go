@@ -931,9 +931,9 @@ func TestCacheVolume_FirstPodMarkedForCapture(t *testing.T) {
 	if _, err := kc.AppsV1().StatefulSets("sr-fn").Create(context.Background(), &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "mini-service-kimi-k3", Namespace: "sr-fn"}, Spec: appsv1.StatefulSetSpec{Replicas: &two}}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	pod := ngcFunctionPod()
+	pod := spanPods(ngcFunctionPod())
 	pod.Name = "mini-service-kimi-k3-1"
-	pod.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "mini-service-kimi-k3"}}
+	pod.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: "mini-service-kimi-k3", Controller: ptrTrue()}}
 	patches, err := m.Mutate(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -951,7 +951,7 @@ func TestCacheVolume_FirstPodMarkedForCapture(t *testing.T) {
 		}
 	}
 	// Ordinal 0 of the same configuration shares the set identity.
-	pod0 := ngcFunctionPod()
+	pod0 := spanPods(ngcFunctionPod())
 	pod0.Name = "mini-service-kimi-k3-0"
 	pod0.OwnerReferences = pod.OwnerReferences
 	p0, _ := m.Mutate(context.Background(), pod0)
@@ -1079,18 +1079,46 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	}
 }
 
+// spanPods makes p's engine span its StatefulSet's pods (a multi-node
+// flag on every GPU container, as a multi-node chart's template has).
+func spanPods(p *corev1.Pod) *corev1.Pod {
+	for i := range p.Spec.Containers {
+		if _, ok := p.Spec.Containers[i].Resources.Limits["nvidia.com/gpu"]; ok {
+			p.Spec.Containers[i].Args = append(p.Spec.Containers[i].Args, "--nnodes", "2")
+		}
+	}
+	return p
+}
+
+// The name suffix is an ordinal only for a rank of a StatefulSet engine
+// (one whose pods declare an engine spanning pods); a replica of
+// independent engines, or a pod of another controller, is rank 0.
 func TestPodOrdinal(t *testing.T) {
+	sts := []metav1.OwnerReference{{Kind: "StatefulSet", Name: "mini-service-kimi-k3", Controller: ptrTrue()}}
+	rs := []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "vllm-7c9f8b5d4", Controller: ptrTrue()}}
+	gpu := corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
 	for _, tc := range []struct {
-		name string
-		lbl  string
-		want int
-	}{{"mini-service-kimi-k3-7", "", 7}, {"vllm-7c9f8b5d4-x2k9q", "", 0}, {"lws-0-3", "", 3}, {"lws-0-3", "5", 5}, {"", "", 0}} {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name}}
+		name   string
+		owners []metav1.OwnerReference
+		args   []string
+		lbl    string
+		want   int
+	}{
+		{"mini-service-kimi-k3-7", sts, []string{"--headless"}, "", 7},
+		{"mini-service-kimi-k3-7", sts, nil, "", 0},
+		{"vllm-7c9f8b5d4-x2k9q", rs, nil, "", 0},
+		{"worker-3", rs, []string{"--headless"}, "", 0},
+		{"lws-0-3", nil, nil, "", 0},
+		{"lws-0-3", nil, nil, "5", 5},
+		{"", nil, nil, "", 0},
+	} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name, OwnerReferences: tc.owners},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Args: tc.args, Resources: gpu}}}}
 		if tc.lbl != "" {
 			p.Labels = map[string]string{lwsWorkerIndexLabel: tc.lbl}
 		}
 		if got := podOrdinal(p); got != tc.want {
-			t.Errorf("%q/%q: %d want %d", tc.name, tc.lbl, got, tc.want)
+			t.Errorf("%q args=%v lbl=%q: %d want %d", tc.name, tc.args, tc.lbl, got, tc.want)
 		}
 	}
 }
