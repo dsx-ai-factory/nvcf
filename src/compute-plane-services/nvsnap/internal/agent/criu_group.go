@@ -631,8 +631,9 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		// instance's own record decides) or of another process
 		// configuration that may be replaced (captureGroup decides).
 		base := criuGroupKeyDriver(uri, scope, c.a.keyDriver(ctx))
-		if kubeDiscoveryRank(pod) {
-			// An identity pool (identity_pool.go): a replica that started
+		if kubeDiscoveryRank(pod) || c.a.keepsDynamoIdentity(pod) {
+			// An identity pool (identity_pool.go), of Kubernetes instance IDs
+			// or of etcd leases (identity_etcd.go): a replica that started
 			// cold because every slot was in use is captured into the next
 			// one. One that started cold for another reason, while a slot
 			// was free, is not: it would only fill the pool.
@@ -847,7 +848,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	reconfigured := func(data map[string]string) bool {
 		return len(processConfigChanged(data, members0, len(ranks), companionContainers)) > 0
 	}
-	pooled := len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
+	// One worker that keeps its identity: registered through Kubernetes, or
+	// captured alone with its etcd lease (alone).
+	pooled := len(ranks) == 1 && len(companions) == 0 && (kubeDiscoveryRank(ranks[0]) || alone)
 	if pooled {
 		// Into the identity pool's next slot (identity_pool.go).
 		slot, ok := c.poolSlotForCapture(ctx, key, func(d map[string]string) bool {

@@ -245,6 +245,7 @@ go_test(
         "grove_replicas_test.go",
         "identity_etcd_client_test.go",
         "identity_etcd_fake_test.go",
+        "identity_etcd_pool_test.go",
         "identity_etcd_test.go",
         "identity_freeze_check_test.go",
         "identity_peer_reset_test.go",
