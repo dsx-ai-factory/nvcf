@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,6 +92,15 @@ func TestProbeServerShutdownIsNotBlockedByStalledBody(t *testing.T) {
 		return
 	}
 	server := newProbeServer(listener.Addr().String(), fakeNatsState{connected: true})
+	// StateActive is set once the server has read the request's first bytes.
+	// From then on Shutdown waits for the connection, so it cannot return early.
+	active := make(chan struct{})
+	var activeOnce sync.Once
+	server.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateActive {
+			activeOnce.Do(func() { close(active) })
+		}
+	}
 	go func() { _ = server.Serve(listener) }()
 
 	conn, err := net.Dial("tcp", listener.Addr().String())
@@ -100,7 +110,11 @@ func TestProbeServerShutdownIsNotBlockedByStalledBody(t *testing.T) {
 	defer conn.Close()
 	_, err = conn.Write([]byte("POST /livez HTTP/1.1\r\nHost: probe\r\nContent-Length: 1\r\n\r\n"))
 	assert.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-active:
+	case <-time.After(5 * time.Second):
+		t.Fatal("probe server did not start reading the request")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), probeReadTimeout+2*time.Second)
 	defer cancel()
