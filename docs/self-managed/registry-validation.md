@@ -13,41 +13,30 @@ Each supported registry has two checks in the NVCF API. Both checks are on by de
 | `credential-validation.enabled` | When you add or update a registry credential | Calls the registry to confirm that the credential works. |
 | `artifact-validation.enabled` | When you create or deploy a function | Requires a stored credential for the image hostname, then calls the registry to confirm that the image exists. |
 
-## Decide which check to turn off
-
-Turn off a check only in one of these cases:
-
-- If the cluster has its own access to the registry, turn off `artifact-validation` and store no credential for the registry. You choose how the cluster gets that access. For example, EKS nodes can pull from ECR with the node IAM role.
-- If the GPU cluster can reach the registry but the NVCF API cannot, turn off `artifact-validation`. Keep the stored credential, because NVCF still sends it to the cluster for the image pull. To add or update the credential, also turn off `credential-validation`.
-- If the NVCF API cannot check a credential that you want to store, turn off `credential-validation`. NVCF then stores the credential without a call to the registry.
+Turn off `artifact-validation` when the cluster pulls images with its own identity. Turn off `credential-validation` only if the NVCF API cannot check a credential that you store.
 
 Read these effects before you change a setting:
 
-- Each setting applies to every account on the control plane and to every hostname that maps to the registry entry.
+- Each setting applies to every account on the control plane and to every image hostname that maps to the same key.
 - With artifact validation off, function create and deploy no longer check that the image exists. A wrong image path or tag fails at deployment, with `ErrImagePull` on the function pod.
-- If NVCF stores no credential for a registry, NVCF sends no image pull secret for it. The cluster must pull the image on its own, through a kubelet credential provider or an image pull secret that the cluster adds to function pods.
 - The settings apply to container functions and container tasks. Helm functions and Helm tasks do not support this setup.
-
-## Find the registry entry
-
-Each setting belongs to one registry entry under `nvcf.registries.recognized.container.<key>`. The NVCF API maps the image hostname to an entry:
-
-| Key | Image hostname |
-|---|---|
-| `ngc` | `nvcr.io` |
-| `docker` | `docker.io` |
-| `ecr` | `<account-id>.dkr.ecr.<region>.amazonaws.com`, for every AWS account and region |
-| `ecr-public` | `public.ecr.aws` |
-| `acr` | Any hostname that contains `azurecr.io`, such as `<registry>.azurecr.io` |
-| `volcengine` | `<registry>-<region>.cr.volces.com` |
-| `harbor` | The `hostname` that you set on the entry |
-| `artifactory` | The `hostname` that you set on the entry |
-
-The `harbor` and `artifactory` entries have no default. The NVCF API requires `name` and `hostname` on every entry, so set the checks only on an entry that has both.
 
 ## Turn off the checks
 
-1. Add this override to the values of the `api` release. Replace `<key>` with the key from the table. Keep only the check that you want to turn off:
+1. Add this override to the values of the `api` release. Replace `<key>` with the key for your image hostname:
+
+   | Key | Image hostname |
+   |---|---|
+   | `ngc` | `nvcr.io` |
+   | `docker` | `docker.io` |
+   | `ecr` | `<account-id>.dkr.ecr.<region>.amazonaws.com`, for every AWS account and region |
+   | `ecr-public` | `public.ecr.aws` |
+   | `acr` | Any hostname that contains `azurecr.io`, such as `<registry>.azurecr.io` |
+   | `volcengine` | `<registry>-<region>.cr.volces.com` |
+   | `harbor` | The `hostname` that you set on the entry |
+   | `artifactory` | The `hostname` that you set on the entry |
+
+   Keep only the check that you want to turn off:
 
    ```yaml
    api:
@@ -81,7 +70,7 @@ For container tasks, set `artifact-validation` for the NVCT API under `nvctApi.r
 
 ## ECR example with the EKS node IAM role
 
-This example shows one way to pull from ECR without long-lived IAM user keys. The kubelet on each EKS GPU node pulls the image with the node IAM role, and NVCF stores no ECR credential. If you give the cluster access to ECR in another way, replace step 1 with your own setup. Steps 2 to 6 stay the same.
+This example shows one way to pull from ECR without long-lived IAM user keys. The kubelet on each EKS GPU node pulls the image with the node IAM role. NVCF stores no ECR credential, so it sends no image pull secret for ECR. If you give the cluster access to ECR in another way, replace step 1 with your own setup. Steps 2 to 6 stay the same.
 
 1. On the GPU nodes that run function pods, give the node IAM role read access to your ECR repositories. The AWS managed policy `AmazonEC2ContainerRegistryReadOnly` grants this access. For least privilege, attach the private ECR policy from [Step 2: Create and Attach ECR Policy](./third-party-registries.md#step-2-create-and-attach-ecr-policy) instead. If the repositories are in another AWS account, also add a repository policy in that account that allows the node IAM role to pull images.
 
