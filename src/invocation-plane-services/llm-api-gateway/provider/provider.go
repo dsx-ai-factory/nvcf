@@ -80,6 +80,9 @@ type NormalizedRequest struct {
 	InputTokens     int
 	MaxOutputTokens int
 	AdmissionPlan   AdmissionPlan
+	// MaxWaitMs is the client's X-Max-Wait-Ms, or 0 when absent or not a
+	// whole number. The Stargate provider forwards it only under its cap.
+	MaxWaitMs uint64
 }
 
 type StreamEvent struct {

@@ -82,7 +82,10 @@ type StargateConfig struct {
 	URL            string
 	ConnectTimeout time.Duration
 	RequestTimeout time.Duration
-	LastCluster    LastClusterConfig
+	// MaxClientWait caps a client X-Max-Wait-Ms on chat completions before it
+	// is sent to Stargate. Zero ignores the client header.
+	MaxClientWait time.Duration
+	LastCluster   LastClusterConfig
 }
 
 // LastClusterConfig controls the per-session last-cluster hint sent to
@@ -376,6 +379,14 @@ func applyStargateNVCFEnv(cfg *Config, errs *envErrs) {
 
 	if timeout, ok := errs.duration("STARGATE_REQUEST_TIMEOUT"); ok {
 		cfg.Stargate.RequestTimeout = timeout
+	}
+
+	if wait, ok := errs.duration("STARGATE_MAX_CLIENT_WAIT"); ok {
+		if wait < 0 {
+			errs.add("STARGATE_MAX_CLIENT_WAIT", wait.String(), errors.New("must be >= 0"))
+		} else {
+			cfg.Stargate.MaxClientWait = wait
+		}
 	}
 
 	if grpcAddr := os.Getenv("NVCF_GRPC_ADDR"); grpcAddr != "" {

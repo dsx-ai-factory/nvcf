@@ -48,6 +48,7 @@ data:
   STARGATE_URL: {{ required "llmApiGateway.config.requestRouterUrl is required" $cfg.requestRouterUrl | quote }}
   STARGATE_CONNECT_TIMEOUT: {{ $cfg.requestRouterConnectTimeout | quote }}
   STARGATE_REQUEST_TIMEOUT: {{ $cfg.requestRouterRequestTimeout | quote }}
+  STARGATE_MAX_CLIENT_WAIT: {{ $cfg.requestRouterMaxClientWait | default "0s" | quote }}
   STARGATE_LAST_CLUSTER_ENABLED: {{ $cfg.lastCluster.enabled | toString | quote }}
   STARGATE_LAST_CLUSTER_TTL: {{ $cfg.lastCluster.ttl | quote }}
   STARGATE_LAST_CLUSTER_LOOKUP_TIMEOUT: {{ $cfg.lastCluster.lookupTimeout | quote }}

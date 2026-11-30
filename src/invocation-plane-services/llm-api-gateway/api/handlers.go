@@ -20,6 +20,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strconv"
 
 	echo "github.com/labstack/echo/v4"
 	otelmetric "go.opentelemetry.io/otel/metric"
@@ -207,7 +208,18 @@ func (h *Handlers) normalizeChatRequest(
 		InputTokens:     inputTokens,
 		MaxOutputTokens: maxOutputTokens,
 		AdmissionPlan:   admissionPlan,
+		MaxWaitMs:       clientMaxWaitMs(c.Request().Header),
 	}, nil
+}
+
+// clientMaxWaitMs returns the caller's X-Max-Wait-Ms when it is a whole number
+// of milliseconds, else 0.
+func clientMaxWaitMs(header http.Header) uint64 {
+	wait, err := strconv.ParseUint(header.Get("X-Max-Wait-Ms"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return wait
 }
 
 func (h *Handlers) finalizeTokenConsumption(

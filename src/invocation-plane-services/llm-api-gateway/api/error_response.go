@@ -131,6 +131,9 @@ func newHTTPErrorHandler(exposeRouterErrorCodes bool) echo.HTTPErrorHandler {
 		if errors.As(err, &upstream) && upstream.RetryAfter != "" {
 			c.Response().Header().Set("Retry-After", upstream.RetryAfter)
 		}
+		if upstream != nil && upstream.OverloadReason != "" {
+			c.Response().Header().Set("X-Stargate-Overload-Reason", upstream.OverloadReason)
+		}
 		if upstream != nil && upstream.RouterCode == "" && shape != shapeSystemOne {
 			native := isOpenAIErrorBody
 			if anthropic {

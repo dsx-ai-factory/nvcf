@@ -91,6 +91,22 @@ func TestLoadFromEnvRejectsInvalidLastCluster(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvReadsStargateMaxClientWait(t *testing.T) {
+	t.Setenv("STARGATE_MAX_CLIENT_WAIT", "5s")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.Stargate.MaxClientWait != 5*time.Second {
+		t.Fatalf("max client wait = %v, want 5s", cfg.Stargate.MaxClientWait)
+	}
+
+	t.Setenv("STARGATE_MAX_CLIENT_WAIT", "-1s")
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "STARGATE_MAX_CLIENT_WAIT") {
+		t.Fatalf("LoadFromEnv() error = %v, want one naming STARGATE_MAX_CLIENT_WAIT", err)
+	}
+}
+
 func TestLoadFromEnvReadsInferenceWriteTimeout(t *testing.T) {
 	t.Setenv("NVCF_GATEWAY_INFERENCE_WRITE_TIMEOUT", "0s")
 

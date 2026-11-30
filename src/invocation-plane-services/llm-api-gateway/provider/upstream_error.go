@@ -96,7 +96,10 @@ type UpstreamError struct {
 	RouterCode string
 	// RetryAfter is the upstream Retry-After header value, if any.
 	RetryAfter string
-	Body       []byte
+	// OverloadReason is the X-Stargate-Overload-Reason value, set only for a
+	// chat completion whose wait budget was forwarded.
+	OverloadReason string
+	Body           []byte
 }
 
 // NewUpstreamHTTPError wraps an upstream error response for the gateway error

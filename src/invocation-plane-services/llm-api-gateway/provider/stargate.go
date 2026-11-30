@@ -63,8 +63,11 @@ const (
 	headerInputTokens        = "X-Input-Tokens"
 	headerTokenEstimate      = "X-Token-Estimate"
 	headerStargateErrorCode  = "X-Stargate-Error-Code"
-	overloadErrorCode        = "overloaded_error"
-	statusOverloaded         = 529
+	headerMaxWaitMs          = "X-Max-Wait-Ms"
+	// headerStargateOverloadReason says why Stargate returned overloaded_error.
+	headerStargateOverloadReason = "X-Stargate-Overload-Reason"
+	overloadErrorCode            = "overloaded_error"
+	statusOverloaded             = 529
 
 	contentTypeJSON = "application/json"
 	contentTypeSSE  = "text/event-stream"
@@ -86,6 +89,7 @@ type StargateProvider struct {
 	baseURL                 *url.URL
 	client                  *http.Client
 	requestTimeout          time.Duration
+	maxClientWaitMs         uint64
 	upstreamRequestsTotal   otelmetric.Int64Counter
 	upstreamRequestDuration otelmetric.Float64Histogram
 	// lastCluster is nil when last-cluster hints are disabled.
@@ -125,6 +129,7 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 			}),
 		)},
 		requestTimeout:          cfg.RequestTimeout,
+		maxClientWaitMs:         uint64(cfg.MaxClientWait.Milliseconds()),
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 	}, nil
@@ -357,6 +362,9 @@ func (p *StargateProvider) newOutboundRequest(
 	inputTokens := routingTokenEstimate(request)
 	req.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
 	req.Header.Set(headerTokenEstimate, strconv.Itoa(inputTokens))
+	if p.maxClientWaitMs > 0 && request.MaxWaitMs > 0 {
+		req.Header.Set(headerMaxWaitMs, strconv.FormatUint(min(request.MaxWaitMs, p.maxClientWaitMs), 10))
+	}
 
 	return req, nil
 }
@@ -496,7 +504,7 @@ var callerCredentialHeaders = []string{headerAuthorization, "X-Api-Key", "Proxy-
 // stargateControlHeaders are request headers Stargate reads to admit and
 // route a request.
 var stargateControlHeaders = []string{
-	"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
+	headerMaxWaitMs, "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards
@@ -662,7 +670,14 @@ func checkHTTPError(resp *http.Response) error {
 	}
 
 	body := ReadUpstreamErrorBody(resp.Body, resp.Header.Get(headerContentEncoding))
-	return NewUpstreamHTTPError(clientStatusCode(resp), resp.Header, body)
+	err := NewUpstreamHTTPError(clientStatusCode(resp), resp.Header, body)
+	// Only a caller whose wait budget was forwarded gets the overload reason,
+	// so every other caller sees no change.
+	var upstream *UpstreamError
+	if resp.Request != nil && resp.Request.Header.Get(headerMaxWaitMs) != "" && errors.As(err, &upstream) {
+		upstream.OverloadReason = resp.Header.Get(headerStargateOverloadReason)
+	}
+	return err
 }
 
 type chatCompletionChoiceAccumulator struct {

@@ -296,6 +296,10 @@ Useful overrides:
   chart sets it with `llmApiGateway.config.decisionImageTokens`.
 - `STARGATE_CONNECT_TIMEOUT` to control Stargate dial timeout
 - `STARGATE_REQUEST_TIMEOUT` to cap end-to-end Stargate request time
+- `STARGATE_MAX_CLIENT_WAIT` to forward a client `X-Max-Wait-Ms` on
+  `/v1/chat/completions` to Stargate, capped at this value (default `0`, which
+  ignores the client header). Only a request whose budget was forwarded gets
+  Stargate's `X-Stargate-Overload-Reason` on an overload error.
 - `STARGATE_LAST_CLUSTER_ENABLED=true` to send session last-cluster hints to
   Stargate (default `false`)
 - `STARGATE_LAST_CLUSTER_TTL` for the last-cluster entry lifetime, reset on
