@@ -661,11 +661,14 @@ rollback.
   MiB into host memory; ...`. Without NVML's per-process figures (also when
   NVML lists none of the pids: another pid namespace) or a readable limit it
   says `memory guard: ...; not checked` and goes on.
-  With `--fabric-map` it reports an overrun (`...; not refused with
-  --fabric-map`) and goes on: by then this node, and maybe its peers, have
-  released, and a rollback would wait on handles that peers which suspended
-  never send. Refusing a multi-node suspend needs a decision before any node
-  releases.
+  With `--fabric-map` it refuses only when the session has one GPU member,
+  which whoever drives the session writes to `DIR/members` (a group
+  capture's only GPU pod): its rollback waits on no peer. With more members,
+  or no `DIR/members`, it reports an overrun (`...; not refused in a
+  --fabric-map session of ...`) and goes on: by then this node, and maybe its
+  peers, have released, and a rollback would wait on handles that peers
+  which suspended never send. Refusing a multi-node suspend needs a decision
+  before any node releases.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.

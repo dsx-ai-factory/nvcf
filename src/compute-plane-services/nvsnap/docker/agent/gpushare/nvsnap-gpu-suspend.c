@@ -1511,6 +1511,25 @@ static long long cg_read(int pid, const char *file, const char *key)
     return got == want ? v : -2;
 }
 
+/* How many GPU members the --fabric-map session has, from DIR/members
+ * (written by whoever drives it); -1 if it does not say. The directory is
+ * the workload's: read without following a link. */
+static int fabric_members(void)
+{
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), fd, n = -1;
+    char b[16] = "";
+    if (dfd < 0) return -1;
+    if ((fd = openat(dfd, "members", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
+        ssize_t got = read(fd, b, sizeof(b) - 1);
+        char *e;
+        long v = got > 0 ? strtol(b, &e, 10) : -1;
+        if (got > 0 && e != b && v > 0 && v < 100000) n = (int)v;
+        close(fd);
+    }
+    close(dfd);
+    return n;
+}
+
 /* Bytes of GPU memory the pids hold, from NVML; -1 (with why) if unknown. */
 static long long gpu_held(const int *pids, int n, char *why, size_t wl)
 {
@@ -1568,11 +1587,13 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * Without NVML or a cgroup v2 limit it cannot tell, says so and lets the
  * suspend go on (0).
  *
- * With --fabric-map it reports and does not refuse: this node has
- * released, its peers may have too, and rolling back would wait on peer
- * handles that peers which suspended never send. Refusing a multi-node
- * suspend needs a decision before any node releases. The pids are one
- * container's. */
+ * With --fabric-map and more than one member, or a session that does not
+ * say how many (DIR/members), it reports and does not refuse: this node
+ * has released, its peers may have too, and rolling back would wait on
+ * peer handles that peers which suspended never send. Refusing a
+ * multi-node suspend needs a decision before any node releases. A session
+ * of one member (a group capture's only GPU pod) refuses as on one node:
+ * its rollback waits on no peer. The pids are one container's. */
 static int memory_guard(const int *pids, int n)
 {
     char why[128] = "";
@@ -1594,10 +1615,14 @@ static int memory_guard(const int *pids, int n)
                need >> 20, room >> 20, cache >> 20);
         return 0;
     }
-    if (fabric_dir) {
+    int members = fabric_dir ? fabric_members() : 1;
+    if (members != 1) {
+        char who[48];
+        if (members > 1) snprintf(who, sizeof(who), "%d members", members);
+        else snprintf(who, sizeof(who), "no member count (members)");
         printf("memory guard: the checkpoint copies %lld MiB of GPU memory into host memory, over the container's "
-               "%lld MiB headroom (less a %lld MiB margin); not refused with --fabric-map\n",
-               need >> 20, room >> 20, GUARD_MARGIN >> 20);
+               "%lld MiB headroom (less a %lld MiB margin); not refused in a --fabric-map session of %s\n",
+               need >> 20, room >> 20, GUARD_MARGIN >> 20, who);
         return 0;
     }
     printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "

@@ -23,8 +23,10 @@ read its cgroup files from a directory the test writes. The test checks that
     mlocked pages are not on them and do not count, also when locked tmpfs
     pages show in both shmem and unevictable;
   * NVML listing none of the pids (another pid namespace) is unknown, not 0;
-  * with --fabric-map it reports and does not refuse: a rollback after the
-    release would wait on peer handles that peers which suspended never send.
+  * with --fabric-map it reports and does not refuse when the session has
+    more members, or does not say (DIR/members): a rollback after the
+    release would wait on peer handles that peers which suspended never
+    send; a session of one member refuses as on one node.
 
 Run: python3 -I tests/gpushare/host/test_memory_guard.py
 (CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
@@ -196,20 +198,38 @@ class MemoryGuard(unittest.TestCase):
         self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
         self.assertIn("memory guard: NVML lists none of the pids (another pid namespace?); not checked", s.stdout)
 
-    def test_a_multi_node_suspend_is_not_refused(self):
+    def fabric_suspend(self, members):
+        """Suspend over the headroom with --fabric-map; members: DIR/members (None: absent)."""
         self.limit(8 * GIB, 1 * GIB)
         fabric = tempfile.mkdtemp(dir=self.tmp)
+        if members is not None:
+            with open(os.path.join(fabric, "members"), "w") as f:
+                f.write("%d\n" % members)
         driver = Driver(fabric, None)
         driver.start()
         self.addCleanup(driver.stop.set)
         s = self.tool_run(10240, "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
         if s.returncode == 0:
             self.tool_run(10240, "resume")
-        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
-        self.assertIn("memory guard: the checkpoint copies 10240 MiB of GPU memory into host memory, over the "
-                      "container's 7168 MiB headroom (less a 2048 MiB margin); not refused with --fabric-map", s.stdout)
-        self.assertNotIn("refused:", s.stdout)
-        self.assertIn("checkpoint=", s.stdout)
+        return s
+
+    def test_a_multi_node_suspend_is_not_refused(self):
+        for members, who in ((2, "2 members"), (None, "no member count (members)")):
+            s = self.fabric_suspend(members)
+            self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+            self.assertIn("memory guard: the checkpoint copies 10240 MiB of GPU memory into host memory, over the "
+                          "container's 7168 MiB headroom (less a 2048 MiB margin); not refused in a --fabric-map "
+                          "session of %s" % who, s.stdout)
+            self.assertNotIn("refused:", s.stdout)
+            self.assertIn("checkpoint=", s.stdout)
+
+    def test_a_one_member_fabric_session_is_refused(self):
+        # A group capture's only GPU pod: its rollback waits on no peer.
+        s = self.fabric_suspend(1)
+        if s.returncode == 0:
+            self.fail("not refused:\n" + s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertNotIn("lock=", s.stdout)
 
     def test_no_limit_goes_on(self):
         self.limit("max", 1 * GIB)
