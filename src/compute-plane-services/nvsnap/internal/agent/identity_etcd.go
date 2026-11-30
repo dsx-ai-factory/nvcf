@@ -917,6 +917,16 @@ func (c *criuAutoRestorer) awaitHolderGone(ctx context.Context, key string, pod 
 // The update is conditional on the record's version, so of two agents
 // claiming at once one wins.
 func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *corev1.Pod) error {
+	return c.claimIdentityOf(ctx, key, pod, nil)
+}
+
+// claimIdentityOf is claimIdentity bound to the capture its caller read:
+// expect, when set, runs on the record inside the conditional update, on
+// every retry, and its error refuses the claim before anything touches
+// etcd. A record recaptured at the same key while the caller waited for
+// the previous holder (awaitHolderGone) holds another capture's identity,
+// which the caller's lease and keys are not.
+func (c *criuAutoRestorer) claimIdentityOf(ctx context.Context, key string, pod *corev1.Pod, expect func(map[string]string) error) error {
 	me := holderOf(pod)
 	var refused error
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -927,6 +937,12 @@ func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *c
 		if !hasIdentity(d) {
 			refused = refuseIdentity(identityRefusedError, errors.New("the record no longer holds an identity"))
 			return false
+		}
+		if expect != nil {
+			if xerr := expect(d); xerr != nil {
+				refused = refuseIdentity(identityRefusedError, xerr)
+				return false
+			}
 		}
 		switch h := d[identityHolderKey]; h {
 		case me:
@@ -955,6 +971,23 @@ func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *c
 		return refuseIdentity(identityRefusedError, fmt.Errorf("claim the identity: %w", err))
 	}
 	return nil
+}
+
+// sameIdentityCapture checks that a group record still holds the capture
+// whose identity id was read from: the same lease, and every placeholder's
+// checkpoint still named.
+func sameIdentityCapture(id *capturedIdentity, slots []*corev1.Pod) func(map[string]string) error {
+	return func(d map[string]string) error {
+		if d[identityLeaseKey] != strconv.FormatInt(id.Lease, 10) {
+			return errors.New("the group record was recaptured during the wait: it holds another lease")
+		}
+		for _, s := range slots {
+			if s != nil && !recordOf(d, s.Annotations[webhook.CRIURestoreAnnotation]) {
+				return errors.New("the group record was recaptured during the wait: it no longer names the placeholder's checkpoint")
+			}
+		}
+		return nil
+	}
 }
 
 // identityClaimReadHook, when set, runs in a claim between its read of the
@@ -1355,7 +1388,9 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	adopt := d[identityHolderKey] == holderOf(holder) && d[identityGrantedKey] == holderOf(holder)
 	if !adopt {
 		c.awaitHolderGone(ctx, key, holder, id.TTL, log)
-		if cerr := c.claimIdentity(ctx, key, holder); cerr != nil {
+		// The claim is on the capture read above: a recapture at this key
+		// during the wait is refused, not restored with this lease.
+		if cerr := c.claimIdentityOf(ctx, key, holder, sameIdentityCapture(id, slots)); cerr != nil {
 			return nil, cerr
 		}
 	}
