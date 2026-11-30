@@ -16,10 +16,17 @@ and app images; tags come from [`scripts/versions.sh`](../scripts/versions.sh).
 
 | Dockerfile | Image | Built by |
 |---|---|---|
-| [`agent/Dockerfile.base`](agent/) | `nvsnap-agent-base`: CRIU, gpushare, `cuda-checkpoint` | `build-image.sh base`, `build-agent.sh` |
-| [`agent/Dockerfile.app`](agent/) | `nvsnap-agent`: the Go and C binaries on the base | `build-image.sh agent`, `build-agent.sh`, `make docker-build` |
+| [`agent/Dockerfile`](agent/Dockerfile), `--target base` | `nvsnap-agent-base`: CRIU (the fork and commit `scripts/versions.sh` pins), the gpushare libraries, the `cuda-checkpoint` CLI | `build-image.sh base`, `build-agent.sh base` |
+| [`agent/Dockerfile`](agent/Dockerfile), final stage | `nvsnap-agent`: the Go binaries on that base | `build-image.sh agent`, `build-agent.sh app`, `make docker-build` |
 | [`Dockerfile.server`](Dockerfile.server) | `nvsnap-server` with the web UI and demo workloads | `build-image.sh server`, `scripts/build-nvsnap-images.sh` |
 | [`nvsnap-l2-wait/Dockerfile`](nvsnap-l2-wait/Dockerfile) | `nvsnap-l2-wait` ([`cmd/nvsnap-l2-wait`](../cmd/nvsnap-l2-wait/)) | `build-image.sh l2-wait` |
+
+`agent/Dockerfile` is the only agent Dockerfile. A default build builds the
+base and the app from one commit, as the release pipeline does;
+`--build-arg BASE_IMAGE=<base>` reuses a base for local iteration, and the
+base must carry `/criu-bundle/BASE_BUILD_INFO`.
+`scripts/check-agent-dockerfile.sh` keeps it the only one, with its CRIU pin
+equal to `versions.sh`.
 
 Separately, [`BUILD.bazel`](../BUILD.bazel) defines two Bazel images with no
 Dockerfile, `nvsnap_agent_image` and `nvsnap_server_image`: the Go binary
@@ -32,12 +39,11 @@ their `_index` targets and pushes them to the dev registry.
 
 - `Dockerfile.agent`: copies `docker/phase2/criu-src/` and builds
   `cmd/restore-entrypoint`, neither of which exists; nothing builds it.
-- `agent/Dockerfile.app.criuv2`: no script, workflow or Makefile names it.
 - `phase2/`: built by `scripts/build-container.sh`, which nothing calls and
   which copies a `bin/restore-entrypoint` whose source no longer exists.
-  `scripts/build-agent-base.sh`, which nothing calls either, copies
-  `phase2/criu-src/`, which does not exist.
 - `criu-builder/`: nothing references its two Dockerfiles.
+- `ci/build-image.sh blobstore` builds `docker/nvsnap-blobstore/Dockerfile`,
+  which does not exist.
 
 ## Rules
 

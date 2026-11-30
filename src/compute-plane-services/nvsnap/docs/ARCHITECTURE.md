@@ -128,9 +128,9 @@ restored the same way, through an overlay.
 
 | Path | When | What the pod gets | Enforcing code |
 |---|---|---|---|
-| L2 cachedir | The capture's `rox-<hash>` volume is bound | The volume mounted read-only at the cachedir root, the same cache environment as at capture, and `nvsnap-rootfs-restore` as the entrypoint: it reads the tree into the page cache, then runs the recorded entrypoint | `internal/webhook/cachedir.go` `tryL2CacheDir`; `cmd/nvsnap-rootfs-restore` |
+| L2 cachedir | The capture's `rox-<hash>` volume is bound | The volume mounted read-only at the cachedir root, the same cache environment as at capture, a writable copy of the cache subtree made by the `nvsnap-seed-cache` init container, and, when prewarm is on (the storage profile's default, or the pod's `NVSNAP_PREWARM`), an `nvsnap-prewarm` init container that reads the tree into the page cache; the pod's own command is left unchanged | `internal/webhook/cachedir.go` `tryL2CacheDir`, `cacheDirRestorePatches` |
 | L2 overlay (`rootfs` captures) | The `rox-<hash>` volume is bound | One OverlayFS per pod, the volume as the read-only lower and a scratch upper, built by `nvsnap-rootfs-restore`, which then switches the workload's root into it; the Pod object carries one mount however many paths the capture holds | `internal/webhook/rootfs_l2_overlay.go` `tryL2RootfsOverlay`; `cmd/nvsnap-rootfs-restore` |
-| L1 host overlay | No bound `rox-<hash>` volume | The pod is pinned to a node that holds the capture; the agent there builds the overlay mounts in the background while the `nvsnap-mount-prep` init container waits for them, because mount work inside the admission webhook timed out on captures with hundreds of paths | `internal/webhook/mutate.go` `buildPatches`, `nodeAffinityPatches`; `internal/webhook/mount_prep_init.go`; `internal/agent/restore_prep.go` |
+| L1 host overlay | No bound `rox-<hash>` volume | The pod is pinned to a node that holds the capture, and the agent there builds the overlay mounts. By default (`webhook.restorePrepStrategy: inline`) the webhook builds them during admission; with `init-container` the agent builds them in the background while the `nvsnap-mount-prep` init container waits, because mount work inside admission timed out on captures with hundreds of paths | `internal/webhook/mutate.go` `buildPatches`, `nodeAffinityPatches`; `internal/webhook/mount_prep_init.go`; `internal/agent/restore_prep.go` |
 
 Election followers that restore from a capture still being promoted wait in
 the `nvsnap-l2-wait` init container until the server reports the volume
@@ -255,7 +255,23 @@ The full description, limits and validation are in
 
 An instance (a StatefulSet, LeaderWorkerSet or Grove group) is captured and
 restored as one group, because its pods hold connections to each other and
-must stop and start together.
+must stop and start together. A StatefulSet's replicas are its ranks unless
+each pod is a whole engine of its own: a Dynamo worker (`-m
+dynamo.<engine>`) with no multi-node flag (the webhook's
+`statefulSetRanks`). Such a StatefulSet gives each pod an instance of its
+own, rank 0 of 1. A chart may start one engine across its pods from a
+script the webhook cannot read, so replicas stay ranks by default.
+
+A one-pod instance with companions is not captured or restored while other
+GPU pods use, or will use, them (`replicasShareCompanions`): its
+StatefulSet or ReplicaSet wants more than one replica (siblings run, or
+are created during the capture), or another GPU pod of the namespace has
+not ended (another workload, or a Deployment's other revision during a
+rollout). A capture counts a terminating pod too, since its engine may
+still run; a restore does not, so replacements are admitted in any order.
+Holding or restoring the companions (an etcd, a NATS, a frontend) for one
+instance would stop or replace what the others use. A controller that
+cannot be read stops the capture or restore.
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
 

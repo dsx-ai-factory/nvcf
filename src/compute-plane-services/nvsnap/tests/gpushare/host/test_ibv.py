@@ -46,7 +46,14 @@ IBV_INC = os.environ.get("IBV_INC", "/usr/include")
 CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 sys.path.insert(0, HERE)
 from test_rdma_nccl import STUB as CUDA_STUB  # noqa: E402  (libcuda for gpushare's quiesce)
-from test_sync_open import STUB as TOOL_CUDA_STUB  # noqa: E402  (libcuda for the tool: checkpoint states)
+from test_sync_open import STUB as CKPT_STUB  # noqa: E402  (checkpoint states)
+
+# The tool checkpoints through the libcuda the worker maps, so the worker's
+# stub carries CKPT_STUB's checkpoint API in place of its own no-ops (cuInit
+# and cuGetErrorName stay CUDA_STUB's).
+CUDA_STUB = "\n".join(l for l in CUDA_STUB.splitlines() if not l.startswith("STUB_FN(cuCheckpointProcess"))
+CKPT_STUB = "\n".join(l for l in CKPT_STUB.splitlines()
+                      if not l.startswith(("CUresult cuInit", "CUresult cuGetErrorName")))
 
 FAKE = r"""
 #include <errno.h>
@@ -1698,14 +1705,11 @@ class Ibv(unittest.TestCase):
             f.write(CUDA_STUB)
         with open(os.path.join(t, "rollback.c"), "w") as f:
             f.write(ROLLBACK)
+        with open(os.path.join(t, "ckpt.c"), "w") as f:
+            f.write(CKPT_STUB)
         subprocess.run(["gcc", "-shared", "-fPIC", "-I", CUDA_INC, "-o", os.path.join(t, "libcuda.so.1"),
-                        os.path.join(t, "cuda.c")], check=True)
-        cls.tool_lib = os.path.join(t, "toolcuda")
-        os.mkdir(cls.tool_lib)
-        with open(os.path.join(t, "toolcuda.c"), "w") as f:
-            f.write(TOOL_CUDA_STUB)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(cls.tool_lib, "libcuda.so.1"),
-                        os.path.join(t, "toolcuda.c")], check=True)
+                        os.path.join(t, "cuda.c"), os.path.join(t, "ckpt.c")], check=True)
+        os.chmod(os.path.join(t, "libcuda.so.1"), 0o755)  # the tool loads it only if others cannot write it
         subprocess.run(["gcc", "-O2", "-Wall", "-Werror", *inc, "-o", os.path.join(t, "rollback"),
                         os.path.join(t, "rollback.c"), "-ldl"],
                        check=True)
@@ -2090,7 +2094,7 @@ class Ibv(unittest.TestCase):
         except FileNotFoundError:
             pass
         d = tempfile.mkdtemp(dir=self.tmp)
-        tenv = dict(os.environ, LD_LIBRARY_PATH=self.tool_lib)
+        tenv = dict(os.environ, LD_LIBRARY_PATH=self.tmp)  # a TOOL_SRC tool loads from its search path
 
         def cycle(edit):
             s = subprocess.run([self.tool, "suspend", str(w.pid)], capture_output=True, text=True, timeout=120, env=tenv)

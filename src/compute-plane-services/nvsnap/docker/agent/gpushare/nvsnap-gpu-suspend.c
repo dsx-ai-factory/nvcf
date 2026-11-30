@@ -53,7 +53,7 @@ SPDX-License-Identifier: Apache-2.0
  *                 flight, and drops its NIXL agent and RDMA state. Fails, as
  *                 mx-pause does, while any RDMA device file is left other
  *                 than NCCL's through libnvsnap_ibv (which suspend
- *                 releases), or when the process's UCX is not 1.22
+ *                 releases), or when the process's UCX is not 1.21 or 1.22
  *                 (restored into another pod, it would keep the old pod's
  *                 routes); then every pid is resumed. The reply names the
  *                 UCX ("..., UCX 1.22.0").
@@ -148,6 +148,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -167,10 +168,122 @@ static __typeof__(cuCheckpointProcessUnlock) *fn_unlock;
 static __typeof__(cuCheckpointProcessGetState) *fn_state;
 static __typeof__(cuCheckpointProcessGetRestoreThreadId) *fn_restore_tid;
 
-static int load_api(void)
+/* The libcuda pid has mapped, in path (empty: none). Every libcuda mapping
+ * is checked: a pid that maps two different ones is refused, and so is a
+ * path that no longer names the file mapped there (device and inode from
+ * the maps line; overlayfs reports the same ones as stat). */
+static int pid_libcuda(int pid, char *path, size_t len, struct stat *st)
 {
-    void *h = dlopen("libcuda.so.1", RTLD_LAZY);
-    if (!h) { fprintf(stderr, "Cannot load libcuda.so.1\n"); return -1; }
+    char maps[64], line[4352];
+    snprintf(maps, sizeof(maps), "/proc/%d/maps", pid);
+    FILE *f = fopen(maps, "r");
+    if (!f) { fprintf(stderr, "%s: %s\n", maps, strerror(errno)); return -1; }
+    path[0] = 0;
+    int r = 0;
+    while (r == 0 && fgets(line, sizeof(line), f)) {
+        char *p = strchr(line, '/'), *b;
+        struct stat o, *t = path[0] ? &o : st;
+        unsigned maj, min;
+        unsigned long long ino;
+        if (!p) continue;
+        p[strcspn(p, "\n")] = 0;
+        b = strrchr(p, '/') + 1;
+        if (strncmp(b, "libcuda.so", 10) || (path[0] && !strcmp(p, path))) continue;
+        if (stat(p, t) != 0) {
+            fprintf(stderr, "pid=%d: %s: %s\n", pid, p, strerror(errno));
+            r = -1;
+        } else if (sscanf(line, "%*s %*s %*s %x:%x %llu", &maj, &min, &ino) != 3 ||
+                   t->st_dev != makedev(maj, min) || t->st_ino != ino) {
+            fprintf(stderr, "pid=%d: %s is not the file it maps there (replaced?): not loaded\n", pid, p);
+            r = -1;
+        } else if (!path[0]) {
+            snprintf(path, len, "%s", p);
+        } else if (o.st_dev != st->st_dev || o.st_ino != st->st_ino) {
+            fprintf(stderr, "pid=%d maps two libcudas, %s and %s: one checkpoint cannot serve both\n", pid, path, p);
+            r = -1;
+        }
+    }
+    if (r == 0 && ferror(f)) {  /* not "no libcuda": that would load libcuda.so.1 */
+        fprintf(stderr, "%s: read error\n", maps);
+        r = -1;
+    }
+    fclose(f);
+    return r;
+}
+
+/* Only root, or this tool's own user, can change st: it owns it and nobody
+ * else may write it (a sticky directory, as /tmp, only keeps their entries
+ * apart). The tool runs as root in the workload's mount namespace and loads
+ * what passes, so any other owner could have it run their code. */
+static int trusted(const struct stat *st)
+{
+    if (st->st_uid != 0 && st->st_uid != geteuid()) return 0;
+    return !(st->st_mode & (S_IWGRP | S_IWOTH)) || (S_ISDIR(st->st_mode) && (st->st_mode & S_ISVTX));
+}
+
+/* Open the libcuda at path for dlopen if it and every directory above it is
+ * trusted; -1 (with the reason) otherwise. Loaded through /proc/self/fd, so
+ * the file checked is the file loaded. */
+static int open_trusted(const char *path, const struct stat *want)
+{
+    char dir[4096];
+    struct stat st;
+    snprintf(dir, sizeof(dir), "%s", path);
+    for (char *e = strrchr(dir, '/'); e; e = strrchr(dir, '/')) {
+        *e = 0;
+        const char *d = *dir ? dir : "/";
+        if (lstat(d, &st) != 0 || !S_ISDIR(st.st_mode) || !trusted(&st)) {
+            fprintf(stderr, "%s: directory %s is not root's or can be written by others: not loaded\n", path, d);
+            return -1;
+        }
+        if (!*dir) break;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { fprintf(stderr, "%s: %s\n", path, strerror(errno)); return -1; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !trusted(&st) ||
+        st.st_dev != want->st_dev || st.st_ino != want->st_ino) {
+        fprintf(stderr, "%s: not root's, can be written by others, or changed: not loaded\n", path);
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* The checkpoint API must come from the libcuda the pids use. An image with
+ * CUDA's forward-compatibility libcuda (compat/, newer than the driver) maps
+ * that one, while libcuda.so.1 here is the driver's: asked through the
+ * driver's, a checkpoint returns CUDA_SUCCESS but leaves the processes'
+ * device mappings (CRIU cannot dump them), and their state reads wrong, so a
+ * resume skips the restore and then waits for good. Pids with no libcuda
+ * mapped do not choose; without any, libcuda.so.1. The pids' libcuda is
+ * loaded only if trusted (open_trusted): the workload picks it. */
+static int load_api(const int *pids, int n)
+{
+    char lib[4096] = "libcuda.so.1", path[4096];
+    struct stat st, first;
+    memset(&first, 0, sizeof(first));  /* set with from: older gcc cannot tell */
+    int from = -1;
+    for (int i = 0; i < n; i++) {
+        if (pid_libcuda(pids[i], path, sizeof(path), &st) < 0) return -1;
+        if (!path[0]) continue;
+        if (from < 0) {
+            snprintf(lib, sizeof(lib), "%s", path);
+            first = st, from = pids[i];
+        } else if (st.st_dev != first.st_dev || st.st_ino != first.st_ino) {
+            fprintf(stderr, "pid=%d uses %s, pid=%d %s: one checkpoint cannot serve both\n",
+                    from, lib, pids[i], path);
+            return -1;
+        }
+    }
+    int fd = -1;
+    char fdpath[32];
+    if (from >= 0) {
+        if ((fd = open_trusted(lib, &first)) < 0) return -1;
+        snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd);
+    }
+    void *h = dlopen(fd >= 0 ? fdpath : lib, RTLD_LAZY);
+    if (fd >= 0) close(fd);
+    if (!h) { fprintf(stderr, "Cannot load %s: %s\n", lib, dlerror()); return -1; }
 
     fn_init = dlsym(h, "cuInit");
     fn_errname = dlsym(h, "cuGetErrorName");
@@ -1192,7 +1305,7 @@ static int open_synced(const int *pids, int n);
 
 static int resume_unheld(const int *pids, int n)
 {
-    if (load_api() < 0) return -1;
+    if (load_api(pids, n) < 0) return -1;
     sync_gate = fabric_dir && sync_open_ms;
     long long d;
     if (clock_at >= 0 && clock_behind(pids[0], &d) < 0) return -1;
@@ -1473,7 +1586,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     char path[256], buf[32];
     int ok = 0;
 
-    if (load_api() < 0) goto out;
+    if (load_api(pids, n) < 0) goto out;
 
     /* Processes that share GPU memory drop their shared mappings first:
      * CUDA calls block once locked. "hold" holds the app's launches in
@@ -2055,7 +2168,7 @@ int main(int argc, char **argv)
         char str[41];
         FILE *out = argc - argi > 1 ? fopen(argv[argi + 1], "w") : stdout;
         if (!out) { fprintf(stderr, "%s: %s\n", argv[argi + 1], strerror(errno)); return 1; }
-        if (load_api() < 0) return 1;
+        if (load_api(NULL, 0) < 0) return 1;
         int n = visible_gpus(u, MAX_GPUS);
         if (n < 0) { fprintf(stderr, "cannot query GPUs\n"); return 1; }
         for (int i = 0; i < n; i++) { uuid_str(&u[i], str); fprintf(out, "%s\n", str); }
@@ -2121,7 +2234,7 @@ int main(int argc, char **argv)
         return failures;
     }
 
-    if (load_api() < 0) { free(pids); return 1; }
+    if (load_api(pids, n) < 0) { free(pids); return 1; }
 
     if (strcmp(action, "full-save") == 0) {
         failures = full_save(pids, n, timeout_ms) < 0;

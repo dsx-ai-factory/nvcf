@@ -16,7 +16,7 @@ node bundle:
 
 ## Used by
 
-- [`../Dockerfile.base`](../) (`gpushare-builder` stage: `make`).
+- [`../Dockerfile`](../Dockerfile) (`gpushare-builder` stage: `make`).
 - [`scripts/check-gpushare-build.sh`](../../../scripts/check-gpushare-build.sh),
   run by the `nvsnap gpushare` GitHub workflow, compiles it with warnings as
   errors; the workflow then runs the host tests in

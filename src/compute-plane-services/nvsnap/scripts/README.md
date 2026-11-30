@@ -70,8 +70,8 @@ Earlier experiments and tools: `validate-milestone-{1,2,3}.sh`†,
 which it names), `test-vanilla-criu.sh`†, `test-lazy-pages.sh`†,
 `test-inference-containers.sh`†, `demo-checkpoint.sh`†,
 `checkpoint-helper.sh`†, `deploy-and-test.sh`†, `deploy-k8s.sh`†,
-`cluster-up.sh`† (a kind cluster), `uninstall.sh`†, `build-agent-base.sh`†
-and `build-container.sh` (both use `docker/phase2/`; see
+`cluster-up.sh`† (a kind cluster), `uninstall.sh`†, `build-container.sh`
+(uses `docker/phase2/`; see
 [`docker/README.md`](../docker/README.md)), `build-criu-bundle.sh`†,
 `build-criu-portable.sh`† (with `_deps.sh`, which it and
 `build-container.sh` source), `spike-rootfs-only.sh`†,

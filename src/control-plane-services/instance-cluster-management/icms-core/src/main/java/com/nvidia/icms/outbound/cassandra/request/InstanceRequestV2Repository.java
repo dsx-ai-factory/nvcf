@@ -20,6 +20,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
+import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
 import com.nvidia.icms.outbound.cassandra.SliceResult;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
@@ -162,6 +164,35 @@ public class InstanceRequestV2Repository {
                     "class:InstanceRequestV2Repository function: update, failed to update information, requestId - {}, error - {}",
                     entity.getRequestId(), exception.getMessage(), exception);
             throw new IcmsInternalServerException(String.format("%s , error: %s", REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
+        }
+    }
+
+    @Observed
+    public boolean updateStatusIfPendingEvaluation(InstanceRequestV2Entity entity) {
+        try {
+            return instanceRequestV2Repo.updateStatusIfStateAndStatusCode(
+                    entity.getRequestId(), entity.getStatusCode(), entity.getStatusMessage(),
+                    entity.getStatusUpdateTime(), SpotInstanceRequestState.OPEN.name(),
+                    SpotRequestStatusCode.PENDING_EVALUATION.toString()).wasApplied();
+        } catch (Exception exception) {
+            log.error("Failed to conditionally update request status, requestId - {}",
+                    entity.getRequestId(), exception);
+            throw new IcmsInternalServerException(String.format("%s , error: %s",
+                    REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
+        }
+    }
+
+    @Observed
+    public boolean enableBatchwiseInfoIfOpenOrActive(String requestId) {
+        try {
+            return instanceRequestV2Repo.enableBatchwiseInfoIfOpenOrActive(requestId,
+                    SpotInstanceRequestState.OPEN.name(),
+                    SpotInstanceRequestState.ACTIVE.name()).wasApplied();
+        } catch (Exception exception) {
+            log.error("Failed to enable batch-wise request accounting, requestId - {}",
+                    requestId, exception);
+            throw new IcmsInternalServerException(String.format("%s , error: %s",
+                    REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
         }
     }
 

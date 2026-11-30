@@ -218,7 +218,7 @@ func (c *criuAutoRestorer) checkpointHash(ctx context.Context, id string) (strin
 // own configuration's record names (an instance whose ranks differ in
 // configuration).
 func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod, key string) (string, error) {
-	uri := pod.Annotations[cacheURIAnnotation]
+	uri := criuURI(pod)
 	if uri == "" {
 		return "the pod carries no configuration", nil
 	}
@@ -241,8 +241,8 @@ func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod,
 	}
 	for _, drv := range drivers {
 		own := criuGroupKeyDriver(uri, scope, drv)
-		if own == key {
-			return "", nil
+		if _, ok := poolSlotOf(own, key); ok {
+			return "", nil // its configuration's record, or a slot of its identity pool
 		}
 		alias, err := cms.Get(ctx, criuGroupConfigMapName(own), metav1.GetOptions{})
 		if err != nil {
