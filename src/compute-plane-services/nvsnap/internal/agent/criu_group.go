@@ -765,7 +765,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	c.companionFailures.Delete(leader.UID)
 	why, err := a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0)
 	if err == nil && why == "" {
-		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, len(companions) > 0)
+		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
 	}
 	if err != nil || why != "" {
 		if err != nil {
@@ -895,7 +895,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	why, err = a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0)
 	if err == nil && why == "" {
-		why, err = a.replicasShareCompanions(ctx, leader, nil, len(companions) > 0)
+		why, err = a.replicasShareCompanions(ctx, leader, nil, lonePod(leader), len(companions) > 0, false)
 	}
 	if err != nil {
 		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
@@ -1682,7 +1682,9 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 			why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
 		}
 		if err == nil && why == "" {
-			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
+			// A placeholder carries the group's annotations, not the cache
+			// rank stamps: the record says how many GPU ranks it has.
+			why, err = c.a.replicasShareCompanions(ctx, leader, nil, cm.Data["size"] == "1", recordHasCompanions(cm.Data), true)
 		}
 		if err != nil {
 			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")

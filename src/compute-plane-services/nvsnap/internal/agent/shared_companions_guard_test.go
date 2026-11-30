@@ -5,6 +5,9 @@ package agent
 
 import (
 	"context"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+	"github.com/sirupsen/logrus"
+	appsv1 "k8s.io/api/apps/v1"
 	"strings"
 	"testing"
 
@@ -164,60 +167,133 @@ func TestRecordHasCompanions(t *testing.T) {
 	}
 }
 
-// A replica that is an instance of its own (rank 0 of 1: a StatefulSet of
-// independent engines, a Deployment's replica) with companions is not
-// captured or restored while another GPU replica of its controller runs:
-// replicas of one template use the same companions, and holding them for
-// one would stop the others. This holds for a workload nvsnap does not
-// recognize as Dynamo (no DYN_NAMESPACE, as MiniMax's production workers),
-// which the Dynamo guards do not see.
+// A one-pod instance (rank 0 of 1) with companions is not captured or
+// restored while other GPU pods use, or will use, the namespace's
+// companions. It does not depend on recognizing Dynamo (no DYN_NAMESPACE,
+// as MiniMax's production workers). Review cases:
+//   - siblings not created yet: the controller's desired replicas count;
+//   - a terminating sibling: counted for a capture (its engine may still
+//     run), not for a restore (replacements are admitted in any order);
+//   - a Deployment rollout: a pod of another ReplicaSet counts;
+//   - a controller that cannot be read: an error, nothing goes ahead.
 func TestReplicasShareCompanions(t *testing.T) {
 	ctx := context.Background()
-	replica := func(name string, ctrl types.UID) corev1.Pod {
-		p := dynamoWorker(name, ctrl)
+	one, two := int32(1), int32(2)
+	sts := func(name string, n *int32) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn"}, Spec: appsv1.StatefulSetSpec{Replicas: n}}
+	}
+	rs := func(name string, n *int32) *appsv1.ReplicaSet {
+		return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn"}, Spec: appsv1.ReplicaSetSpec{Replicas: n}}
+	}
+	worker := func(name, kind, ctrl string) corev1.Pod {
+		p := dynamoWorker(name, types.UID(ctrl))
+		p.OwnerReferences[0].Kind, p.OwnerReferences[0].Name = kind, ctrl
 		p.Spec.Containers[0].Env = nil // not recognized as a Dynamo component
-		p.Annotations = map[string]string{modelvolume.CacheOrdinalAnnotation: "0", modelvolume.CacheGroupSizeAnnotation: "1"}
 		p.Status.Phase = corev1.PodRunning
 		return p
 	}
-	a := &Agent{kubeClient: fake.NewSimpleClientset()}
-	self := replica("worker-0", "sts")
-	sibling := replica("worker-1", "sts")
-
-	why, err := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, sibling}, true)
-	if err != nil || !strings.Contains(why, "worker-1") {
-		t.Fatalf("a running sibling replica with companions: %q %v, want a refusal naming worker-1", why, err)
+	self := worker("worker-0", "StatefulSet", "w")
+	capture := func(a *Agent, pods ...corev1.Pod) (string, error) {
+		return a.replicasShareCompanions(ctx, &self, append([]corev1.Pod{self}, pods...), true, true, false)
 	}
-	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, sibling}, false); why != "" {
+
+	a := &Agent{kubeClient: fake.NewSimpleClientset(sts("w", &one))}
+	if why, err := capture(a); why != "" || err != nil {
+		t.Fatalf("one replica, nothing else: %q %v", why, err)
+	}
+	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self}, true, false, false); why != "" {
 		t.Errorf("no companions: refused %q", why)
 	}
-	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self}, true); why != "" {
-		t.Errorf("one replica: refused %q", why)
+	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, worker("x", "StatefulSet", "x")}, false, true, false); why != "" {
+		t.Errorf("a rank of a multi-pod instance: refused %q", why)
 	}
 
-	gone := sibling.DeepCopy()
+	// Siblings not created yet: the StatefulSet wants two.
+	a = &Agent{kubeClient: fake.NewSimpleClientset(sts("w", &two))}
+	if why, err := capture(a); err != nil || !strings.Contains(why, "runs 2 replicas") {
+		t.Errorf("StatefulSet of 2, sibling not created yet: %q %v, want a refusal", why, err)
+	}
+	// A controller that cannot be read: an error, not a go-ahead.
+	a = &Agent{kubeClient: fake.NewSimpleClientset()}
+	if why, err := capture(a); err == nil {
+		t.Errorf("unreadable StatefulSet: %q, want an error", why)
+	}
+
+	// Another GPU pod of the namespace, whatever its controller: a
+	// Deployment's pod of another ReplicaSet (a rollout), another workload.
+	a = &Agent{kubeClient: fake.NewSimpleClientset(sts("w", &one), rs("web-new", &one))}
+	newRev, oldRev := worker("web-new-a", "ReplicaSet", "web-new"), worker("web-old-b", "ReplicaSet", "web-old")
+	if why, err := a.replicasShareCompanions(ctx, &newRev, []corev1.Pod{newRev, oldRev}, true, true, false); err != nil || !strings.Contains(why, "web-old-b") {
+		t.Errorf("rollout: the old revision's pod runs: %q %v, want a refusal", why, err)
+	}
+	if why, _ := capture(a, worker("other-0", "StatefulSet", "other")); !strings.Contains(why, "other-0") {
+		t.Errorf("another workload's GPU pod: %q, want a refusal", why)
+	}
+
+	// A terminating GPU pod: a capture counts it, a restore does not.
+	gone := worker("worker-1", "StatefulSet", "w")
 	now := metav1.Now()
 	gone.DeletionTimestamp = &now
-	failed := sibling.DeepCopy()
+	if why, _ := capture(a, gone); !strings.Contains(why, "worker-1") {
+		t.Errorf("capture beside a terminating sibling: %q, want a refusal", why)
+	}
+	if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, gone}, true, true, true); why != "" {
+		t.Errorf("restore beside a terminating pod: refused %q", why)
+	}
+
+	// Ended pods and pods without GPUs (companions) do not count.
+	failed := worker("worker-1", "StatefulSet", "w")
 	failed.Status.Phase = corev1.PodFailed
-	other := replica("other-0", "another-controller")
-	cpu := sibling.DeepCopy()
+	cpu := worker("etcd-0", "StatefulSet", "etcd")
 	cpu.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
-	for name, p := range map[string]corev1.Pod{"terminating": *gone, "failed": *failed, "another controller": other, "no GPU (a companion)": *cpu} {
-		if why, _ := a.replicasShareCompanions(ctx, &self, []corev1.Pod{self, p}, true); why != "" {
-			t.Errorf("%s sibling: refused %q", name, why)
+	for name, p := range map[string]corev1.Pod{"failed": failed, "no GPU (a companion)": cpu} {
+		if why, _ := capture(a, p); why != "" {
+			t.Errorf("%s: refused %q", name, why)
 		}
 	}
 
-	ranked := self.DeepCopy()
-	ranked.Annotations[modelvolume.CacheGroupSizeAnnotation] = "2"
-	if why, _ := a.replicasShareCompanions(ctx, ranked, []corev1.Pod{*ranked, sibling}, true); why != "" {
-		t.Errorf("a rank of a 2-pod instance (its sibling is its own rank): refused %q", why)
-	}
-
 	// With no pods given, the namespace is listed.
-	a = &Agent{kubeClient: fake.NewSimpleClientset(&self, &sibling)}
-	if why, err := a.replicasShareCompanions(ctx, &self, nil, true); err != nil || why == "" {
+	other := worker("other-0", "StatefulSet", "other")
+	a = &Agent{kubeClient: fake.NewSimpleClientset(sts("w", &one), &self, &other)}
+	if why, err := a.replicasShareCompanions(ctx, &self, nil, true, true, true); err != nil || why == "" {
 		t.Errorf("listed: %q %v, want a refusal", why, err)
+	}
+}
+
+// The restore gate on a real placeholder: it carries the CRIU group
+// annotations the webhook gives a group placeholder (group, ordinal, and a
+// size that counts the companions), not the cache rank stamps, so the
+// record's GPU rank count says it is a one-pod instance. With companions
+// in the record and another GPU pod running, the restore is refused; alone
+// it goes on.
+func TestMayRestoreSharedLoneReplica(t *testing.T) {
+	ctx := context.Background()
+	one := int32(1)
+	key := "0123456789abcdef"
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "companion.1": "true"}}
+	stsW := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "w", Namespace: "fn"}, Spec: appsv1.StatefulSetSpec{Replicas: &one}}
+	placeholder := dynamoWorker("worker-0", "w")
+	placeholder.OwnerReferences[0].Name = "w"
+	placeholder.Spec.Containers[0].Env = nil
+	placeholder.Annotations = map[string]string{webhook.CRIUGroupAnnotation: key, webhook.CRIUGroupOrdinalAnnotation: "0", webhook.CRIUGroupSizeAnnotation: "4"}
+	other := dynamoWorker("other-0", "other")
+	other.Spec.Containers[0].Env = nil
+	other.Status.Phase = corev1.PodRunning
+	log := logrus.NewEntry(logrus.New())
+
+	c := (&Agent{kubeClient: fake.NewSimpleClientset(record, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
+	if c.mayRestoreShared(ctx, &placeholder, key, log) {
+		t.Error("another GPU pod runs beside a one-pod instance with companions: the restore went on")
+	}
+	c = (&Agent{kubeClient: fake.NewSimpleClientset(record, stsW, &placeholder), log: log.Logger}).criuRestorer()
+	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+		t.Error("alone: the restore was refused")
+	}
+	noComp := record.DeepCopy()
+	delete(noComp.Data, "companion.1")
+	c = (&Agent{kubeClient: fake.NewSimpleClientset(noComp, stsW, &placeholder, &other), log: log.Logger}).criuRestorer()
+	if !c.mayRestoreShared(ctx, &placeholder, key, log) {
+		t.Error("no companions in the record: the restore was refused")
 	}
 }

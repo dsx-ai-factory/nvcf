@@ -262,11 +262,16 @@ dynamo.<engine>`) with no multi-node flag (the webhook's
 own, rank 0 of 1. A chart may start one engine across its pods from a
 script the webhook cannot read, so replicas stay ranks by default.
 
-A replica that is an instance of its own is not captured or restored with
-companions while another GPU replica of its controller runs
-(`replicasShareCompanions`): replicas of one template use the same
-companions (an etcd, a NATS, a frontend), and holding them for one would
-stop the others.
+A one-pod instance with companions is not captured or restored while other
+GPU pods use, or will use, them (`replicasShareCompanions`): its
+StatefulSet or ReplicaSet wants more than one replica (siblings run, or
+are created during the capture), or another GPU pod of the namespace has
+not ended (another workload, or a Deployment's other revision during a
+rollout). A capture counts a terminating pod too, since its engine may
+still run; a restore does not, so replacements are admitted in any order.
+Holding or restoring the companions (an etcd, a NATS, a frontend) for one
+instance would stop or replace what the others use. A controller that
+cannot be read stops the capture or restore.
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
 
