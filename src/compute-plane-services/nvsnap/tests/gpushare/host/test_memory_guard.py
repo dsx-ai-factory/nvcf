@@ -22,6 +22,8 @@ read its cgroup files from a directory the test writes. The test checks that
     counts as headroom: the kernel drops it before it OOM-kills; tmpfs and
     mlocked pages are not on them and do not count, also when locked tmpfs
     pages show in both shmem and unevictable;
+  * cache and usage read at different moments make the headroom err low:
+    cache reclaimed and refilled between the reads is not counted as room;
   * NVML listing none of the pids (another pid namespace) is unknown, not 0;
   * with --fabric-map it reports and does not refuse when the session has
     more members, or does not say (DIR/members): a rollback after the
@@ -37,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -114,6 +117,9 @@ class MemoryGuard(unittest.TestCase):
             path = [l.strip()[3:] for l in f if l.startswith("0::")][0]
         d = self.cg + path
         os.makedirs(d, exist_ok=True)
+        for name in ("memory.max", "memory.current", "memory.stat"):  # a FIFO left by serve() too
+            if os.path.lexists(os.path.join(d, name)):
+                os.unlink(os.path.join(d, name))
         for name, v in (("memory.max", max_), ("memory.current", current)):
             with open(os.path.join(d, name), "w") as f:
                 f.write("%s\n" % v)
@@ -189,6 +195,31 @@ class MemoryGuard(unittest.TestCase):
         s = self.suspend_and_resume(512)
         self.assertIn("memory guard: checkpoint copies 512 MiB into host memory; 3328 MiB headroom "
                       "(3072 MiB of it page cache)", s.stdout)
+
+    def serve(self, name, values):
+        """Make the rank's cgroup file name a FIFO that answers each read
+        with the next of values, as a file the kernel changes between reads."""
+        with open("/proc/%d/cgroup" % self.pid) as f:
+            path = os.path.join(self.cg + [l.strip()[3:] for l in f if l.startswith("0::")][0], name)
+        os.unlink(path)
+        os.mkfifo(path)
+
+        def feed():
+            for v in values:
+                with open(path, "w") as f:
+                    f.write(v)
+        threading.Thread(target=feed, daemon=True).start()
+
+    def test_cache_reclaimed_and_refilled_between_reads_is_not_room(self):
+        # 8 GiB limit, 4 GiB anon: the cache (4 GiB) is reclaimed before the
+        # first usage read and refilled before the second cache read.
+        self.limit(8 * GIB, 8 * GIB, file=4 * GIB)
+        stat = "anon %d\nfile %d\nactive_file %d\ninactive_file %d\n" % (4 * GIB, 4 * GIB, 2 * GIB, 2 * GIB)
+        self.serve("memory.stat", [stat, stat])
+        self.serve("memory.current", ["%d\n" % (4 * GIB), "%d\n" % (8 * GIB)])
+        s = self.refused(3072)
+        self.assertIn("refused: the checkpoint would copy 3072 MiB of GPU memory into host memory, over the "
+                      "container's 4096 MiB headroom", s.stdout)
 
     def test_nvml_listing_none_of_the_pids_is_not_checked(self):
         self.limit(8 * GIB, 1 * GIB)

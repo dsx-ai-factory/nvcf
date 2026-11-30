@@ -1598,13 +1598,16 @@ static int memory_guard(const int *pids, int n)
 {
     char why[128] = "";
     long long need = gpu_held(pids, n, why, sizeof(why));
-    /* The cache read before and after memory.current, and the smaller
-     * counted: cache that grows in between shows only in current, and cache
-     * reclaimed in between only in the first read, so the headroom errs
-     * low either way. */
+    /* No read sees cache and usage at one moment: cache, usage, cache,
+     * usage, and the smaller cache with the larger usage counted. Cache that
+     * grows, is reclaimed, or is reclaimed and refilled between the reads
+     * then makes the headroom err low, never high. */
+    long long max = cg_read(pids[0], "memory.max", NULL);
     long long lru = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
-    long long max = cg_read(pids[0], "memory.max", NULL), cur = cg_read(pids[0], "memory.current", NULL);
+    long long cur = cg_read(pids[0], "memory.current", NULL);
     long long lru2 = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
+    long long cur2 = cg_read(pids[0], "memory.current", NULL);
+    if (cur2 > cur) cur = cur2;
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
     if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
