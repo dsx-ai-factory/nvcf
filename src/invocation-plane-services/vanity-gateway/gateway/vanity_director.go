@@ -135,8 +135,10 @@ func requestProxy(base *httputil.ReverseProxy, request *http.Request, proxyErr *
 	rp.ModifyResponse = func(resp *http.Response) error {
 		middleware.DropUpstreamRequestIDHeaders(request.Context(), resp.Header)
 		markUpstreamResponse(request, resp)
+		err := modifyTooManyRequestsResponse(resp)
+		// After the message hook, so tooManyRequestsMessage stays on real rate limits.
 		rewriteOverloadAs429(request, resp)
-		return modifyTooManyRequestsResponse(resp)
+		return err
 	}
 	rp.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
 		if proxyErr != nil {
@@ -426,6 +428,9 @@ func setPollingHeaderIfNotPresent(request *http.Request, sessionTimeout config.S
 
 const overloadAs429Key contextKey = nativeProtocolKey + 1
 
+// overloadReasonHeader is internal to NVCF and never returned to callers.
+const overloadReasonHeader = "X-Stargate-Overload-Reason"
+
 // overloadAs429Reasons are the X-Stargate-Overload-Reason values that mean
 // every backend was busy. Any other or missing reason may be an outage, so it
 // stays a 5xx.
@@ -437,11 +442,13 @@ var overloadAs429Reasons = map[string]bool{
 
 // rewriteOverloadAs429 turns a capacity overload into 429 with Retry-After on
 // routes with overloadAs429, so the caller retries elsewhere instead of
-// counting a failure. The body is kept.
+// counting a failure. The body is kept. The reason header is always removed.
 func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
+	reason := resp.Header.Get(overloadReasonHeader)
+	resp.Header.Del(overloadReasonHeader)
 	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on ||
 		resp.StatusCode != statusOverloaded ||
-		!overloadAs429Reasons[resp.Header.Get("X-Stargate-Overload-Reason")] {
+		!overloadAs429Reasons[reason] {
 		return
 	}
 	resp.StatusCode = http.StatusTooManyRequests

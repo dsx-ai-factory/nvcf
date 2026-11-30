@@ -749,9 +749,10 @@ func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
 			require.Equal(t, tc.wantStatus, rec.Code)
 			require.Equal(t, tc.wantRetry, rec.Header().Get("Retry-After"))
 			assert.Contains(t, rec.Body.String(), "Inference capacity is temporarily unavailable.")
+			assert.NotContains(t, rec.Body.String(), "Try another provider.", "tooManyRequestsMessage is for real rate limits only")
+			assert.Empty(t, rec.Header().Get("X-Stargate-Overload-Reason"), "the reason is internal")
 			if tc.wantStatus == http.StatusTooManyRequests {
 				require.Equal(t, string(middleware.GatewayProxyOutcomeUpstreamOverloaded), rec.Header().Get(middleware.ErrorSourceHeader))
-				assert.Contains(t, rec.Body.String(), "Try another provider.", "tooManyRequestsMessage applies to the rewritten 429")
 			}
 		})
 	}

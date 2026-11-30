@@ -662,6 +662,9 @@ func validateModelSection(sectionName string, entries map[string]ModelFunctionDe
 
 	for modelKey, entry := range entries {
 		location := sectionName + "." + modelKey
+		if entry.OverloadAs429 && (sectionName != "openai.chatCompletions" || !entry.TargetsLLMGateway()) {
+			return fmt.Errorf("%s: overloadAs429 is only supported for functionType %q in openai.chatCompletions", location, FunctionTypeLLM)
+		}
 		if entry.SessionTimeout < 0 {
 			return fmt.Errorf("%s: sessionTimeout must be greater than or equal to 0", location)
 		}
@@ -702,8 +705,8 @@ func isDecisionSection(sectionName string) bool {
 
 // validateDecisionSection rejects a modelName listed twice, because only one
 // entry would win and the winner would depend on map order, and
-// tooManyRequestsMessage and overloadAs429, because decision routes return
-// backend 429 bodies unchanged.
+// tooManyRequestsMessage, because decision routes return backend 429 bodies
+// unchanged.
 func validateDecisionSection(sectionName string, entries map[string]ModelFunctionDetails) error {
 	keys := make([]string, 0, len(entries))
 	for key := range entries {
@@ -719,9 +722,6 @@ func validateDecisionSection(sectionName string, entries map[string]ModelFunctio
 		firstKey[entry.ModelName] = key
 		if entry.TooManyRequestsMessage != "" {
 			return fmt.Errorf("%s.%s: tooManyRequestsMessage is unsupported on decision routes", sectionName, key)
-		}
-		if entry.OverloadAs429 {
-			return fmt.Errorf("%s.%s: overloadAs429 is unsupported on decision routes", sectionName, key)
 		}
 	}
 	return nil
