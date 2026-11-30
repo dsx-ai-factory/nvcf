@@ -40,9 +40,13 @@ caches are captured, and the engine starts again with them.
 | SGLang | Not tested | |
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
 | NCCL over InfiniBand or RoCE | On request | `webhook.gpushareIBV`, or `nvsnap.io/gpushare-ibv: "true"` per pod |
-| Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir | nothing |
+| Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.
+
+A pod that does not start under gpushare moves its configuration to cachedir only when the agent can name the
+configuration and knows its node bundle version, and the pod did not fail on a faulty GPU. Otherwise the pod is left
+as it is and keeps failing (`considerGPUShareFailure`, `internal/agent/criu_fallback.go`).
 
 ## Refusals
 
@@ -73,7 +77,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | Item | Status | Notes |
 |---|---|---|
 | containerd | Works | the chart default |
-| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O, and move the `/var/lib/containerd/...` paths to a directory that exists. 4 of 13 conformance scenarios failed on CRI-O, causes not recorded |
+| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O, and move the `/var/lib/containerd/...` paths to a directory that exists. 4 of 13 conformance scenarios failed on CRI-O, causes not recorded (GB300, agent `v0.2.89-mv216`, 2026-11-02, [record](results/CONFORMANCE-GB300-2026-11-02.md)) |
 | GB300 | Works | |
 | H100 | cachedir works; checkpoint/restore not tested | |
 | NVIDIA driver 610, the same major on every GPU node | Works | `agent.criuMinDriverMajor` (610) |

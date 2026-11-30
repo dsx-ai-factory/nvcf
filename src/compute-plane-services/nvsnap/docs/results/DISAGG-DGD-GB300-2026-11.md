@@ -13,6 +13,10 @@ every KV transfer from prefill to decode succeeded.
 | 2026-11-28 | v0.2.92-rc5 (main at cda32c392) | 3 of 3 | 3 of 3 | 3 | 12/12 | 12 ok, 0 failed |
 | 2026-11-30 | v0.2.92-trt8 (a test build: main and open pull requests) | 3 of 3 | 3 of 3 | 3 | 12/12 | 12 ok, 0 failed |
 
+"Captures" counts the workers whose capture record reached `complete` in the run log. Not recorded: the worker pods'
+labels and the companions each capture recorded. `cda32c392` predates `7b009d5a0` (the guard for lone replicas'
+shared companions); whether the `trt8` build includes it is not recorded.
+
 Instance B's workers were restored 37 s to 45 s after it was applied (2026-11-30).
 
 ## Shape
@@ -27,8 +31,8 @@ Instance B's workers were restored 37 s to 45 s after it was applied (2026-11-30
 
 ## Gate
 
-1. Instance A is applied and serves; each worker is captured (the second prefill replica into its own slot of the
-   identity pool).
+1. Instance A is applied and serves; each worker's capture record is `complete` (the second prefill replica in its own
+   slot of the identity pool).
 2. A is deleted; its captures are kept.
 3. Instance B is applied in another namespace. Pass: each worker restored from one of A's captures, worker IDs distinct,
    answers correct through B's frontend, and the decode worker's NIXL transfers all succeed.
@@ -36,5 +40,7 @@ Instance B's workers were restored 37 s to 45 s after it was applied (2026-11-30
 ## Not covered
 
 - A decode engine that spans several pods or nodes: refused (`nixl-pause is not supported for an engine that spans
-  nodes yet`).
-- Workers on `hostNetwork: true`: refused at the dump.
+  nodes yet`; `capturePreflight`, `internal/agent/capture_preflight.go`).
+- Workers on `hostNetwork: true`: refused at the dump (`dumpPIDNamespace`, `internal/agent/pidns_capture.go`).
+- Workers in a Grove scaling group with more than one replica: neither captured nor restored as a group
+  (`internal/agent/grove_replicas.go`).
