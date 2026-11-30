@@ -203,6 +203,10 @@ static int pid_libcuda(int pid, char *path, size_t len, struct stat *st)
             r = -1;
         }
     }
+    if (r == 0 && ferror(f)) {  /* not "no libcuda": that would load libcuda.so.1 */
+        fprintf(stderr, "%s: read error\n", maps);
+        r = -1;
+    }
     fclose(f);
     return r;
 }
