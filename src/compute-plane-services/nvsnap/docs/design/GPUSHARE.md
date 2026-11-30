@@ -628,9 +628,19 @@ rollback.
     handle exchange, `remap`, then its launches stay held until every node
     has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
     no node runs multicast work before another has bound it. The driver
-    must keep serving the exchange and sync-open after an `abort`. A node
-    with no verdict by `--timeout-ms` rewrites a `fit` as `refuse`, follows
-    a `go` that arrives within 20 s after that, and otherwise rolls back.
+    must keep serving the exchange and sync-open after an `abort`. Every
+    node comes out the same only if the driver sends one verdict per attempt
+    to every node and never changes it, and sends `abort` whenever it sees a
+    `refuse`, including one written after a `fit`. A node that voted `fit` or
+    `unknown` does not roll back on its own: with no verdict by
+    `--timeout-ms` it takes its vote back (rewrites it as `refuse`, or
+    removes it if that fails) and keeps waiting. It goes on if the driver had
+    already sent `go`, and rolls back on `abort`, like every other node. Only
+    a driver silent for another `MS` ends the wait (`refused: no memory vote
+    verdict (the driver is gone)`); a node can then split from one told
+    `go` before. A node that voted `refuse` may give up at `--timeout-ms`:
+    no driver sends `go` over a `refuse`. A usage over the limit (cgroup v2
+    allows it for a while) is headroom 0, not "no limit".
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.
 - The app's own cuMem allocations: the driver checkpoint copies any it is

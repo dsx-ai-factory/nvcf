@@ -1709,9 +1709,10 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * of one member (a group capture's only GPU pod) refuses as on one node:
  * its rollback waits on no peer. The pids are one container's. */
 /* What the guard measured: need is the bytes the driver checkpoint would
- * copy, room the container's headroom (-1: no limit); known 0 (with why)
- * when either cannot be told. */
-struct guard { long long need, room, cache; int known; char why[128]; };
+ * copy, room the container's headroom (0 when usage is at or over the
+ * limit, which cgroup v2 allows for a while), unlimited set when there is
+ * no limit; known 0 (with why) when either cannot be told. */
+struct guard { long long need, room, cache; int known, unlimited; char why[128]; };
 
 static void memory_measure(const int *pids, int n, struct guard *g)
 {
@@ -1730,17 +1731,18 @@ static void memory_measure(const int *pids, int n, struct guard *g)
     if (cur2 > cur) cur = cur2;
     g->need = need;
     if (need < 0) return;
-    if (max == -1) { g->room = -1, g->known = 1; return; }
+    if (max == -1) { g->unlimited = g->known = 1; return; }
     if (max < 0 || cur < 0) { snprintf(why, sizeof(g->why), "no cgroup v2 memory limit readable for pid %d", pids[0]); return; }
     g->cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
     g->room = max - cur + g->cache;
+    if (g->room < 0) g->room = 0;
     g->known = 1;
 }
 
 /* 1 if the measured copy does not fit, with the margin. */
 static int guard_over(const struct guard *g)
 {
-    return g->known && g->room >= 0 && g->need + GUARD_MARGIN > g->room;
+    return g->known && !g->unlimited && g->need + GUARD_MARGIN > g->room;
 }
 
 static void refused_line(const struct guard *g)
@@ -1755,7 +1757,7 @@ static int memory_guard(const int *pids, int n)
     memory_measure(pids, n, &g);
     long long need = g.need, room = g.room, cache = g.cache;
     if (!g.known) { printf("memory guard: %s; not checked\n", g.why); return 0; }
-    if (room < 0) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (g.unlimited) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (!guard_over(&g)) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
                need >> 20, room >> 20, cache >> 20);
@@ -1781,10 +1783,17 @@ static int memory_guard(const int *pids, int n)
  * <need MiB> <headroom MiB>" (headroom -1: no limit; unknown: NVML or the
  * limit cannot be read), and waits for DIR/md, written by whoever drives
  * the nodes once every node has: "<attempt> go" if none refused, else
- * "<attempt> abort". attempt is the quiesce attempt that got "go". Returns
- * 1 for go, 0 for abort, -1 when no verdict came by deadline (this node
- * then takes a "fit" back, as node_vote does, and still follows a "go"
- * sent before that). */
+ * "<attempt> abort". attempt is the quiesce attempt that got "go". Every
+ * node must come out the same: the driver sends one verdict per attempt,
+ * "abort" if any vote is "refuse", and never changes it. A node that voted
+ * "fit" or "unknown" (which the driver may count as fit) does not roll back
+ * on its own: by deadline it takes the vote back ("refuse", or no vote if
+ * that cannot be written) and keeps waiting, so it goes on if the driver
+ * had already sent "go" and rolls back on "abort", like every other node.
+ * Only a driver silent for another memory_vote_ms ends the wait (-1: the
+ * driver is gone; a node can then split from one told "go" before). A node
+ * that voted "refuse" may give up at deadline: no driver sends "go" over a
+ * "refuse". Returns 1 for go, 0 for abort, -1 with no verdict. */
 static int write_mvote(int dfd, const char *line)
 {
     unlinkat(dfd, "m.tmp", 0);
@@ -1799,19 +1808,21 @@ static int write_mvote(int dfd, const char *line)
     return 0;
 }
 
+static int mvote_withdrawn;  /* memory_vote took this node's vote back */
+
 static int memory_vote(const int *pids, int n, int attempt, double deadline, struct guard *g)
 {
     char line[160], v[16];
     memory_measure(pids, n, g);
     const char *mine = !g->known ? "unknown" : guard_over(g) ? "refuse" : "fit";
     if (!g->known) printf("memory guard: %s; voting unknown\n", g->why);
-    else if (g->room < 0) printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit; voting fit\n", g->need >> 20);
+    else if (g->unlimited) printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit; voting fit\n", g->need >> 20);
     else printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache); "
                 "voting %s\n", g->need >> 20, g->room >> 20, g->cache >> 20, mine);
     int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) { fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno)); return -1; }
     snprintf(line, sizeof(line), "%d %s %lld %lld\n", attempt, mine, g->need < 0 ? -1 : g->need >> 20,
-             !g->known ? -2 : g->room < 0 ? -1 : g->room >> 20);
+             !g->known ? -2 : g->unlimited ? -1 : g->room >> 20);
     int r = -2, withdrawn = 0;
     if (write_mvote(dfd, line) < 0) r = -1;
     while (r == -2) {
@@ -1827,24 +1838,29 @@ static int memory_vote(const int *pids, int n, int attempt, double deadline, str
             if (sscanf(line, "%d %15s", &a, v) == 2 && a == attempt && (!strcmp(v, "go") || !strcmp(v, "abort"))) {
                 r = !strcmp(v, "go");
                 if (r && withdrawn)
-                    printf("memory vote: \"go\" for attempt %d came after the deadline, before the vote was taken back: "
-                           "going on\n", attempt);
+                    printf("memory vote: \"go\" for attempt %d came after the vote was taken back: the driver had "
+                           "decided before it; going on\n", attempt);
                 break;
             }
         }
         if (now_ms() >= deadline) {
-            if (withdrawn || (strcmp(mine, "fit") && strcmp(mine, "unknown"))) {
-                fprintf(stderr, "no verdict in %s/md for attempt %d by the deadline\n", fabric_dir, attempt);
+            if (withdrawn || !strcmp(mine, "refuse")) {
+                fprintf(stderr, "no verdict in %s/md for attempt %d %s\n", fabric_dir, attempt,
+                        withdrawn ? "after the vote was taken back: the driver is gone" : "by the deadline");
                 r = -1;
                 break;
             }
-            /* Take a "fit" back: a late driver must not count it and tell
-             * the other nodes to go on while this one rolls back. */
+            /* Take the vote back, so that a driver that has not decided yet
+             * aborts every node; then wait for the verdict either way. */
             snprintf(line, sizeof(line), "%d refuse %lld %lld\n", attempt, g->need < 0 ? -1 : g->need >> 20,
-                     !g->known ? -2 : g->room < 0 ? -1 : g->room >> 20);
-            if (write_mvote(dfd, line) < 0) { r = -1; break; }
-            withdrawn = 1;
-            deadline = now_ms() + VOTE_WITHDRAW_MS;
+                     !g->known ? -2 : g->unlimited ? -1 : g->room >> 20);
+            if (write_mvote(dfd, line) < 0 && unlinkat(dfd, "m", 0) != 0 && errno != ENOENT)
+                fprintf(stderr, "%s/m: cannot take the vote back (%s); still waiting for the verdict\n",
+                        fabric_dir, strerror(errno));
+            printf("memory vote: no verdict for attempt %d by the deadline: vote taken back; waiting up to %u ms "
+                   "for the driver's verdict\n", attempt, memory_vote_ms);
+            withdrawn = mvote_withdrawn = 1;
+            deadline = now_ms() + memory_vote_ms;
         }
         usleep(100000);
     }
@@ -1953,8 +1969,10 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         int v = memory_vote(pids, n, vote_attempt, now_ms() + timeout_ms, &g);
         if (v != 1) {
             if (guard_over(&g)) refused_line(&g);
+            else if (v == 0 && mvote_withdrawn)
+                printf("refused: the memory vote was aborted after this node took its vote back (no verdict by the deadline)\n");
             else if (v == 0) printf("refused: another node's checkpoint would not fit in its host memory (memory vote aborted)\n");
-            else printf("refused: no memory vote verdict by the deadline\n");
+            else printf("refused: no memory vote verdict (the driver is gone)\n");
             memory_rollback(pids, n, shared);
             goto out;
         }

@@ -21,8 +21,12 @@ The test checks that
   * when one node refuses, both roll back: no lock, every rank held at its
     resume and opened only once both nodes resumed, and each node says
     "refused:", the one over the limit with its figures;
-  * a node that gets no verdict takes its "fit" back (DIR/m reads
-    "refuse") and rolls back;
+  * a node that gets no verdict by its deadline takes its "fit" back
+    (DIR/m reads "refuse") but does not roll back on its own: it goes on on
+    a "go" the driver had decided before, rolls back on "abort", and gives
+    up only when the driver stays silent (gone);
+  * usage over the limit (cgroup v2 allows it for a while) is no headroom,
+    not "no limit";
   * --memory-vote goes only with --fabric-map and suspend.
 
 Run: python3 -I tests/gpushare/host/test_memory_vote.py
@@ -51,9 +55,12 @@ class Driver(threading.Thread):
     answer the memory vote (False: never answer it). A verdict, once
     written for an attempt, is final."""
 
-    def __init__(self, dirs, memory=True):
+    def __init__(self, dirs, memory=True, late=None):
+        """late: decide the memory vote only once a node has taken its vote
+        back: "go" (a driver that had decided before), "abort" (one that
+        decides now and sees the "refuse")."""
         super().__init__(daemon=True)
-        self.dirs, self.memory = dirs, memory
+        self.dirs, self.memory, self.late = dirs, memory, late
         self.stop = threading.Event()
         self.done = {}  # (file, attempt) -> verdict
         self.opened_at = None
@@ -82,8 +89,10 @@ class Driver(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             self.vote("q", "d", lambda v: "go" if all(x == "ok" for x in v) else "retry")
-            if self.memory:
+            if self.memory and not self.late:
                 self.vote("m", "md", lambda v: "abort" if "refuse" in v else "go")
+            if self.late and any((self.read(d, "m") or "").split()[1:2] == ["refuse"] for d in self.dirs):
+                self.vote("m", "md", lambda v: self.late)
             outs = [self.read(d, "out") for d in self.dirs]
             if all(o is not None for o in outs) and any(self.read(d, "in") is None for d in self.dirs):
                 for d in self.dirs:
@@ -124,7 +133,7 @@ class MemoryVote(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def node(self):
+    def node(self, current=1 * GIB):
         """A fake rank and its session directory: (pid, rank log, dir)."""
         d = tempfile.mkdtemp(dir=self.tmp)
         log, fabric = os.path.join(d, "rank.log"), os.path.join(d, "fabric")
@@ -137,18 +146,18 @@ class MemoryVote(unittest.TestCase):
         with open("/proc/%d/cgroup" % p.pid) as f:
             cg = self.cg + [l.strip()[3:] for l in f if l.startswith("0::")][0]
         os.makedirs(cg, exist_ok=True)
-        for name, v in (("memory.max", 8 * GIB), ("memory.current", 1 * GIB)):  # 7 GiB headroom
+        for name, v in (("memory.max", 8 * GIB), ("memory.current", current)):  # 7 GiB headroom by default
             with open(os.path.join(cg, name), "w") as f:
                 f.write("%d\n" % v)
         with open(os.path.join(cg, "memory.stat"), "w") as f:
             f.write("anon %d\nfile 0\nactive_file 0\ninactive_file 0\n" % GIB)
         return p.pid, log, fabric
 
-    def suspend(self, node, mib, timeout_ms=10000):
+    def suspend(self, node, mib, timeout_ms=10000, vote_ms=30000):
         pid, _, fabric = node
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(pid), NVML_STUB_MIB=str(mib))
         return subprocess.Popen([self.tool, "--timeout-ms", str(timeout_ms), "--fabric-map", fabric,
-                                 "--memory-vote", "30000", "suspend", str(pid)],
+                                 "--memory-vote", str(vote_ms), "suspend", str(pid)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def finish(self, procs, timeout=90):
@@ -170,8 +179,8 @@ class MemoryVote(unittest.TestCase):
         with open(log) as f:
             return [l.rstrip("\n").split(" ", 1) for l in f]
 
-    def drive(self, nodes, memory=True):
-        driver = Driver([n[2] for n in nodes], memory)
+    def drive(self, nodes, memory=True, late=None):
+        driver = Driver([n[2] for n in nodes], memory, late)
         driver.start()
         self.addCleanup(driver.stop.set)
         return driver
@@ -224,12 +233,41 @@ class MemoryVote(unittest.TestCase):
         self.assertLess(max(held), min(opened))
         self.assertLess(took, 60, "a refusal must not wait out a timeout")
 
-    def test_no_verdict_takes_a_fit_back_and_rolls_back(self):
+    def test_go_decided_before_a_late_withdrawal_goes_on(self):
         a = self.node()
-        self.drive([a], memory=False)
+        self.drive([a], late="go")
+        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000)])
+        self.assertEqual(r, 0, out + err)
+        self.assertIn("vote taken back", out)
+        self.assertIn('"go" for attempt', out)
+        self.assertIn("checkpoint=", out)
+        self.resume(a)
+
+    def test_abort_after_a_late_withdrawal_rolls_back(self):
+        a = self.node()
+        self.drive([a], late="abort")
         (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000)])
         self.assertNotEqual(r, 0, out)
-        self.assertIn("refused: no memory vote verdict by the deadline", out)
+        self.assertIn("refused: the memory vote was aborted after this node took its vote back", out)
+        self.assertNotIn("lock=", out)
+
+    def test_usage_over_the_limit_is_no_headroom(self):
+        a = self.node(current=9 * GIB)
+        self.drive([a])
+        (r, out, err), = self.finish([self.suspend(a, 1024)])
+        self.assertNotEqual(r, 0, out)
+        with open(os.path.join(a[2], "m")) as f:
+            self.assertEqual(f.read().split()[1:], ["refuse", "1024", "0"])
+        self.assertIn("over the container's 0 MiB headroom", out)
+
+    def test_no_verdict_takes_a_fit_back_and_gives_up_only_when_the_driver_is_gone(self):
+        a = self.node()
+        self.drive([a], memory=False)
+        t0 = time.monotonic()
+        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000, vote_ms=3000)])
+        self.assertGreater(time.monotonic() - t0, 4.5, "waited past its deadline for the verdict")
+        self.assertNotEqual(r, 0, out)
+        self.assertIn("refused: no memory vote verdict (the driver is gone)", out)
         with open(os.path.join(a[2], "m")) as f:
             self.assertEqual(f.read().split()[1:], ["refuse", "1024", "7168"])  # taken back
         self.assertNotIn("lock=", out)
