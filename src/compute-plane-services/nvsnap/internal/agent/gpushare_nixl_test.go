@@ -257,8 +257,8 @@ func TestNIXLRestorePrecheck(t *testing.T) {
 }
 
 // Only the RDMA findings of opted-in processes stop blocking, and only
-// when nixl-pause handles the pod: with ModelExpress too, or an engine that
-// spans nodes, the pod is refused with the limit named.
+// when nixl-pause handles the pod: with ModelExpress too, the pod is
+// refused with the limit named. An engine that spans nodes is paused.
 func TestNIXLPauseFindings(t *testing.T) {
 	in := []PreflightFinding{
 		{Pod: "w", Check: "rdma", Severity: preflightBlock, PID: 7, Detail: "process 7 holds RDMA devices /dev/infiniband/uverbs0"},
@@ -268,7 +268,7 @@ func TestNIXLPauseFindings(t *testing.T) {
 	base := t.TempDir()
 	fakeMXProc(t, base, 7, []string{"NVSNAP_NIXL_PAUSE=1"}, []string{"python3"})
 
-	out := nixlPauseFindings(in, map[int]bool{7: true}, nixlPauseLimit(base, []int{7}, "", 1), "w", "engine")
+	out := nixlPauseFindings(in, map[int]bool{7: true}, nixlPauseLimit(base, []int{7}), "w", "engine")
 	if out[0].Severity != preflightInfo || !strings.Contains(out[0].Detail, "nixl-pause") {
 		t.Errorf("rdma finding of a pausable process = %+v, want info naming nixl-pause", out[0])
 	}
@@ -284,11 +284,10 @@ func TestNIXLPauseFindings(t *testing.T) {
 
 	for name, env := range map[string][]string{
 		"ModelExpress": {"NVSNAP_NIXL_PAUSE=1", "MODEL_EXPRESS_URL=http://mx:8001"},
-		"spans nodes":  {"NVSNAP_NIXL_PAUSE=1", "NVSNAP_GPUSHARE_FABRIC=1"},
 	} {
 		base := t.TempDir()
 		fakeMXProc(t, base, 7, env, []string{"python3"})
-		out := nixlPauseFindings(in, map[int]bool{7: true}, nixlPauseLimit(base, []int{7}, "", 1), "w", "engine")
+		out := nixlPauseFindings(in, map[int]bool{7: true}, nixlPauseLimit(base, []int{7}), "w", "engine")
 		if out[0].Severity != preflightBlock {
 			t.Errorf("%s: the rdma finding was downgraded: %+v", name, out[0])
 		}
@@ -319,54 +318,38 @@ func TestGPUShareInfo_NIXLRoundTrip(t *testing.T) {
 	}
 }
 
-// Any process of the container says the engine spans nodes: the fabric
-// marker, a group size above one, a multi-node engine flag, or a capture
-// that joins a multi-node session. A single-pod group, or an engine
-// started without such a flag, does not.
-func TestNIXLSpansNodes(t *testing.T) {
+// An engine that spans nodes is paused like one on a single node: the
+// pause in its engine-core process releases every worker's connector
+// through the engine's collective RPC, remote workers included. Before,
+// each of these was refused, so no disaggregated engine whose decode spans
+// pods (expert or data parallel across nodes) could be captured.
+func TestNIXLPauseLimit_EngineSpanningNodesIsPaused(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		env     []string
 		cmdline []string
-		session string
-		nodes   int
-		spans   bool
 	}{
-		{"single node", []string{"PATH=/bin"}, []string{"vllm", "serve", "m"}, "", 0, false},
-		{"fabric marker", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, nil, "", 0, true},
-		{"leader-worker group", []string{"LWS_GROUP_SIZE=2"}, nil, "", 0, true},
-		{"group of one", []string{"LWS_GROUP_SIZE=1", "GROVE_PCSG_TEMPLATE_NUM_PODS=1"}, nil, "", 0, false},
-		{"scaling group", []string{"GROVE_PCSG_TEMPLATE_NUM_PODS=3"}, nil, "", 0, true},
-		{"headless engine", nil, []string{"vllm", "serve", "m", "--headless"}, "", 0, true},
-		{"flag in a shell line", nil, []string{"/bin/sh", "-c", "vllm serve m --nnodes=2"}, "", 0, true},
-		{"single node with a data-parallel address", nil, []string{"vllm", "serve", "m", "--data-parallel-address", "127.0.0.1"}, "", 0, false},
-		{"--num-nodes 2", nil, []string{"vllm", "serve", "m", "--num-nodes", "2"}, "", 0, true},
-		{"data-parallel leader of an engine spanning nodes", nil, []string{"vllm", "serve", "m", "--data-parallel-size=4", "--data-parallel-size-local", "2"}, "", 0, true},
-		{"single node data-parallel engine", nil, []string{"vllm", "serve", "m", "--data-parallel-size", "2"}, "", 0, false},
-		{"session, ranks on two nodes", nil, nil, "s1", 2, true},
-		{"session, ranks on one node (with companions)", nil, nil, "s1", 1, false},
-		{"session, driver does not say", nil, nil, "s1", 0, true},
+		{"fabric marker", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, nil},
+		{"leader-worker group", []string{"LWS_GROUP_SIZE=2"}, nil},
+		{"scaling group", []string{"GROVE_PCSG_TEMPLATE_NUM_PODS=4"}, nil},
+		{"headless engine", nil, []string{"vllm", "serve", "m", "--headless"}},
+		{"data parallel over nodes", nil, []string{"python3", "-m", "dynamo.vllm", "--data-parallel-size=16", "--data-parallel-size-local", "4", "--enable-expert-parallel"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := t.TempDir()
 			fakeGPUProc(t, base, 5000, 1, 5000, []string{testShim}, nil)
-			fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim, "/dev/nvidia0"}, nil)
-			fakeMXProc(t, base, 5000, tc.env, tc.cmdline)
-			fakeMXProc(t, base, 5100, nil, nil)
-			fakeRetitledProc(t, base, 5100, "VLLM::EngineCore")
-			why := nixlSpansNodes(base, sessionPIDs(base, 5000), tc.session, tc.nodes)
-			if (why != "") != tc.spans {
-				t.Errorf("nixlSpansNodes = %q, want spans %v", why, tc.spans)
+			fakeMXProc(t, base, 5000, append([]string{"NVSNAP_NIXL_PAUSE=1"}, tc.env...), tc.cmdline)
+			if why := nixlPauseLimit(base, sessionPIDs(base, 5000)); why != "" {
+				t.Errorf("nixlPauseLimit = %q, want the engine paused", why)
 			}
 		})
 	}
 }
 
-// A rank opted in to nixl-pause whose engine spans nodes by its spec is
-// refused by the preflight even when its processes do not show it: a
-// LeaderWorkerSet pod whose gpushare fabric is annotated "false" has no
-// fabric marker in any process.
-func TestPodPreflight_NIXLPauseRefusesAnEngineSpanningNodes(t *testing.T) {
+// A rank opted in to nixl-pause whose engine spans nodes by its spec (a
+// LeaderWorkerSet pod of a group of two) is not blocked by the preflight:
+// its engine is paused across nodes.
+func TestPodPreflight_NIXLPauseAllowsAnEngineSpanningNodes(t *testing.T) {
 	pod := func(ann map[string]string) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w", Namespace: "ns", Annotations: ann},
 			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Env: []corev1.EnvVar{{Name: nixlPauseEnv, Value: "1"}}}}}}
@@ -379,7 +362,7 @@ func TestPodPreflight_NIXLPauseRefusesAnEngineSpanningNodes(t *testing.T) {
 		ann  map[string]string
 		want bool
 	}{
-		{"opted in, spans nodes", true, spans, true},
+		{"opted in, spans nodes", true, spans, false},
 		{"switch off", false, spans, false},
 		{"opted in, one node", true, map[string]string{webhook.NIXLPauseAnnotation: "true"}, false},
 	} {
@@ -701,7 +684,7 @@ func TestNIXLOptInFromPod(t *testing.T) {
 func TestPauseNIXLFor_NotOptedInPausesNothing(t *testing.T) {
 	base, _ := retitledSession(t, []string{"NVSNAP_NIXL_PAUSE=1"})
 	calls := fakeNIXL(t, nil, nil)
-	paused, err := (&Agent{}).pauseNIXLFor(context.Background(), false, "", base, 5000, "", 1, nixlToolText, 42, []int{2}, testLog())
+	paused, err := (&Agent{}).pauseNIXLFor(context.Background(), false, "", base, 5000, nixlToolText, 42, []int{2}, testLog())
 	if err != nil || len(paused) > 0 || len(*calls) != 0 {
 		t.Errorf("pauseNIXLFor = %v, %v, calls %v; want nothing paused", paused, err, *calls)
 	}
@@ -768,7 +751,8 @@ func TestReleaseFindings_OptInFromThePod(t *testing.T) {
 		{"image ENV only", true, nixlPod(false, false), []string{"NVSNAP_NIXL_PAUSE=1"}, preflightBlock, ""},
 		{"admitted without the env", true, nixlPod(true, false), nil, preflightBlock, "admitted without"},
 		{"switch off", false, nixlPod(true, true), nil, preflightBlock, "does not enable"},
-		{"spans nodes", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1"}, preflightBlock, "spans nodes"},
+		// An engine that spans nodes is paused: its RDMA finding is information.
+		{"spans nodes", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1"}, preflightInfo, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, rdma := retitledSession(t, tc.env)
@@ -864,9 +848,9 @@ func TestContainerFindings_ReleasesAnOptedInEngine(t *testing.T) {
 	}
 }
 
-// The instance's preflight applies the capture's rule: opted-in ranks on
-// two nodes are refused nixl-pause; one rank with its companions is not.
-func TestCapturePreflight_NIXLRankNodes(t *testing.T) {
+// The instance's preflight does not block nixl-pause for opted-in ranks on
+// two nodes, nor for one rank with its companions.
+func TestCapturePreflight_NIXLRankNodesNotBlocked(t *testing.T) {
 	rank := func(name, node string) *corev1.Pod {
 		p := nixlPod(true, true)
 		p.Name, p.Spec.NodeName = name, node
@@ -881,9 +865,11 @@ func TestCapturePreflight_NIXLRankNodes(t *testing.T) {
 	if preflightBlocked(one, "nixl-pause") {
 		t.Errorf("one rank with a companion: %+v, want no nixl-pause block", one)
 	}
+	// Ranks on two nodes are paused too (the engine-core releases every
+	// worker's connector); before, they were blocked.
 	two := a.capturePreflight(context.Background(), []*corev1.Pod{rank("w0", "n1"), rank("w1", "n2")}, nil, nil, testLog())
-	if !preflightBlocked(two, "nixl-pause") {
-		t.Errorf("ranks on two nodes: %+v, want a nixl-pause block", two)
+	if preflightBlocked(two, "nixl-pause") {
+		t.Errorf("ranks on two nodes: %+v, want no nixl-pause block", two)
 	}
 	// Annotated but admitted without the marker (before the switch was
 	// on): not opted in, so the capture does not pause them, and the

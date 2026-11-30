@@ -221,9 +221,6 @@ func runDump(ctx context.Context, deadline time.Duration, env []string, name str
 type dumpV2Opts struct {
 	LeaveRunning  bool
 	FabricSession string
-	// RankNodes: on how many nodes the instance's GPU ranks run
-	// (CheckpointRequest.GPUShareRankNodes).
-	RankNodes int
 	// FabricMembers: how many GPU members the session has
 	// (CheckpointRequest.GPUShareFabricMembers); written as DIR/members.
 	FabricMembers int
@@ -399,16 +396,15 @@ func fencedDumpSteps(o dumpV2Opts, dump func(dumpV2Opts) (ran, done bool, cleanu
 
 // sourceDumpFor completes d, the dump of containerInfo's container, with
 // the capture's choices (o) and the production steps: the nixl-pause
-// opt-in, read from the pod as admitted (nixlOptIn), the session and the
-// nodes its GPU ranks run on, and the suspend, resume, fault watch and
+// opt-in, read from the pod as admitted (nixlOptIn), the session, and the suspend, resume, fault watch and
 // harvest. d carries the container's state and its dump.
 func (a *Agent) sourceDumpFor(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, o dumpV2Opts, d sourceDump, log *logrus.Entry) sourceDump {
 	d.leaveRunning, d.syncOpenAsked, d.postDumpDir = o.LeaveRunning, o.SyncOpen, o.PostDumpDir
-	d.fabricSession, d.rankNodes, d.checkpointDir = o.FabricSession, o.RankNodes, checkpointDir
+	d.fabricSession, d.checkpointDir = o.FabricSession, checkpointDir
 	if d.on {
-		opted, why, pod, err := a.nixlOptInPod(ctx, containerInfo.Labels["io.kubernetes.pod.namespace"],
+		opted, why, _, err := a.nixlOptInPod(ctx, containerInfo.Labels["io.kubernetes.pod.namespace"],
 			containerInfo.Labels["io.kubernetes.pod.name"], containerInfo.Labels["io.kubernetes.container.name"])
-		d.nixlOptIn, d.nixlRefusal = opted, nixlCaptureRefusal(a.nixlPauseOn(), opted, pod, err)
+		d.nixlOptIn, d.nixlRefusal = opted, nixlCaptureRefusal(a.nixlPauseOn(), err)
 		if why != "" && d.nixlRefusal == "" {
 			log.Warn("gpushare: not pausing the NIXL KV connector: " + why)
 		}
@@ -449,9 +445,6 @@ type sourceDump struct {
 	fabric        *fabricSessionDir
 	fabricDir     string
 	fabricSession string
-	// rankNodes: on how many nodes the instance's GPU ranks run (0: not
-	// said).
-	rankNodes     int
 	checkpointDir string
 
 	suspend     func(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (string, bool, error)
@@ -511,7 +504,7 @@ func (a *Agent) dumpAroundSuspend(ctx context.Context, d sourceDump, log *logrus
 		// resume is checked: a paused engine takes no requests, so a
 		// source that runs on and does not resume is replaced.
 		var nixlErr error
-		nixlPaused, nixlErr = a.pauseNIXLFor(ctx, d.nixlOptIn, d.nixlRefusal, d.procBase, d.targetHostPID, d.fabricSession, d.rankNodes, d.toolText, d.hostPID, d.pids, log)
+		nixlPaused, nixlErr = a.pauseNIXLFor(ctx, d.nixlOptIn, d.nixlRefusal, d.procBase, d.targetHostPID, d.toolText, d.hostPID, d.pids, log)
 		if nixlErr != nil {
 			return nil, fmt.Errorf("gpushare: %w", nixlErr)
 		}
