@@ -298,11 +298,11 @@ Useful overrides:
 - `STARGATE_REQUEST_TIMEOUT` to cap end-to-end Stargate request time
 - `STARGATE_MAX_CLIENT_WAIT` to forward a client `X-Max-Wait-Ms` on
   `/v1/chat/completions` to Stargate, capped at this value (default `0`, which
-  ignores the client header). With the cap above `0`, the gateway also sends
-  `X-Stargate-Max-Wait-Admission: true` next to the forwarded budget, so
-  Stargate skips clusters that cannot start the request in time. Only a request
-  whose budget was forwarded gets Stargate's `X-Stargate-Overload-Reason` on an
-  overload error.
+  ignores the client header; must be `0` or at least `1ms`). With the cap above
+  `0`, the gateway also sends `X-Stargate-Max-Wait-Admission: true` next to the
+  forwarded budget, so Stargate skips clusters that cannot start the request in
+  time. Only a request whose budget was forwarded gets Stargate's
+  `X-Stargate-Overload-Reason` on an overload error.
 - `STARGATE_LAST_CLUSTER_ENABLED=true` to send session last-cluster hints to
   Stargate (default `false`)
 - `STARGATE_LAST_CLUSTER_TTL` for the last-cluster entry lifetime, reset on

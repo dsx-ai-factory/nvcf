@@ -382,8 +382,8 @@ func applyStargateNVCFEnv(cfg *Config, errs *envErrs) {
 	}
 
 	if wait, ok := errs.duration("STARGATE_MAX_CLIENT_WAIT"); ok {
-		if wait < 0 {
-			errs.add("STARGATE_MAX_CLIENT_WAIT", wait.String(), errors.New("must be >= 0"))
+		if wait != 0 && wait < time.Millisecond {
+			errs.add("STARGATE_MAX_CLIENT_WAIT", wait.String(), errors.New("must be 0 or at least 1ms"))
 		} else {
 			cfg.Stargate.MaxClientWait = wait
 		}

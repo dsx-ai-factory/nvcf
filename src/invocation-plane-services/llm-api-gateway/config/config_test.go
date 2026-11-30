@@ -101,9 +101,11 @@ func TestLoadFromEnvReadsStargateMaxClientWait(t *testing.T) {
 		t.Fatalf("max client wait = %v, want 5s", cfg.Stargate.MaxClientWait)
 	}
 
-	t.Setenv("STARGATE_MAX_CLIENT_WAIT", "-1s")
-	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "STARGATE_MAX_CLIENT_WAIT") {
-		t.Fatalf("LoadFromEnv() error = %v, want one naming STARGATE_MAX_CLIENT_WAIT", err)
+	for _, value := range []string{"-1s", "500us"} {
+		t.Setenv("STARGATE_MAX_CLIENT_WAIT", value)
+		if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "STARGATE_MAX_CLIENT_WAIT") {
+			t.Fatalf("%s: LoadFromEnv() error = %v, want one naming STARGATE_MAX_CLIENT_WAIT", value, err)
+		}
 	}
 }
 
