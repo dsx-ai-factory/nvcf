@@ -1,8 +1,42 @@
 # Public developer entry point for the self-managed stack.
 include Makefile.dist
 
+# --- Pinned test toolchain ---
+# Keep in sync with the helm charts job in .github/workflows/build-test.yml.
+HELM_VERSION := 3.21.4
+HELMFILE_VERSION := 1.1.9
+TOOLCHAIN_OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
+TOOLCHAIN_ARCH := $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+# Keep binaries outside the stack directory: most tests copy the whole stack.
+TOOLCHAIN_DIR ?= $(HOME)/.cache/nvcf/self-managed-toolchain
+HELM_DIR := $(TOOLCHAIN_DIR)/helm-v$(HELM_VERSION)
+HELMFILE_DIR := $(TOOLCHAIN_DIR)/helmfile-v$(HELMFILE_VERSION)
+
+# Extract to a temp file so an interrupted download never leaves a binary
+# that make would treat as up to date.
+$(HELM_DIR)/helm:
+	@echo ">>> Downloading helm v$(HELM_VERSION) to $(HELM_DIR)"
+	@mkdir -p "$(HELM_DIR)"
+	@cd "$(HELM_DIR)" && \
+		curl -fsSL --retry 3 -o helm.tar.gz "https://get.helm.sh/helm-v$(HELM_VERSION)-$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH).tar.gz" && \
+		tar -xzOf helm.tar.gz "$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH)/helm" >helm.tmp && \
+		chmod +x helm.tmp && mv helm.tmp helm && rm helm.tar.gz
+
+$(HELMFILE_DIR)/helmfile:
+	@echo ">>> Downloading helmfile v$(HELMFILE_VERSION) to $(HELMFILE_DIR)"
+	@mkdir -p "$(HELMFILE_DIR)"
+	@cd "$(HELMFILE_DIR)" && \
+		curl -fsSL --retry 3 -o helmfile.tar.gz "https://github.com/helmfile/helmfile/releases/download/v$(HELMFILE_VERSION)/helmfile_$(HELMFILE_VERSION)_$(TOOLCHAIN_OS)_$(TOOLCHAIN_ARCH).tar.gz" && \
+		tar -xzOf helmfile.tar.gz helmfile >helmfile.tmp && \
+		chmod +x helmfile.tmp && mv helmfile.tmp helmfile && rm helmfile.tar.gz
+
 .PHONY: test test-published-charts
-test:
+
+# Target-specific PATH is inherited by prerequisites and every test script.
+test: export PATH := $(HELM_DIR):$(HELMFILE_DIR):$(PATH)
+test: $(HELM_DIR)/helm $(HELMFILE_DIR)/helmfile
+	@tests/require-toolchain.sh
+	@tests/toolchain-gate.sh
 	@tests/vanity-request-size.sh
 	@tests/custom-observability-environment.sh
 	@tests/llm-gateway-auth-transport.sh
