@@ -3345,6 +3345,66 @@ async fn backend_error_before_output_is_retried_on_an_untried_instance() {
     }
 }
 
+#[tokio::test]
+async fn backend_error_is_returned_when_the_other_cluster_is_over_the_wait_budget() {
+    let model = "backend-error-model";
+    let mut fixture = ProxyFixture::start("test-sg-backend-error-over-budget").await;
+    let failing = fixture
+        .add_status_backend(
+            "inst-a",
+            model,
+            0,
+            UpstreamBackend::Dynamo,
+            StatusCode::NOT_FOUND,
+            "",
+        )
+        .await;
+    // No free slot and about 5 s of queued input: over a 200 ms budget.
+    let busy_runtime = PylonRuntimeState::new(InferenceServerStatus::Active, &[model.to_string()]);
+    busy_runtime.set_model_stats(
+        model,
+        CurrentModelStats {
+            last_mean_input_tps: 1000.0,
+            max_input_tps: Some(1000.0),
+            queued_input_size: 5000,
+            num_running_queries: 1,
+            max_engine_concurrency: Some(1),
+            ..CurrentModelStats::default()
+        },
+    );
+    fixture
+        .add_dummy_backend("inst-b", "inst-b", model, busy_runtime)
+        .await;
+    fixture.wait_for_clusters(model, 2).await;
+
+    // The busy cluster can take requests until its stats arrive.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let response = loop {
+        let response = fixture
+            .chat_request(model, "req-backend-error-over-budget")
+            .header("x-max-wait-ms", "200")
+            .send()
+            .await
+            .expect("request failed");
+        if response.status() != StatusCode::OK {
+            break response;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "busy cluster was never over budget"
+        );
+        let _ = response.bytes().await;
+    };
+    assert!(failing.hits() > 0, "failing instance got no traffic");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        response.headers().get("x-stargate-error-code").is_none(),
+        "model server response was replaced: {:?}",
+        response.headers()
+    );
+    fixture.shutdown().await;
+}
+
 fn dynamo_error_body(status: u16) -> &'static str {
     match status {
         529 => DYNAMO_OVERLOADED_BODY,

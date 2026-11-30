@@ -28,7 +28,8 @@ use crate::load_balancer::{
 };
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
-    RoutedInferenceServerSnapshot, RoutingTargetKey, RoutingTargetSnapshot, SelectedRoutedCluster,
+    RoutedClusterSnapshot, RoutedInferenceServerSnapshot, RoutingTargetKey, RoutingTargetSnapshot,
+    SelectedRoutedCluster,
 };
 
 use super::ProxyAppState;
@@ -103,6 +104,24 @@ impl<'a> ProxyRequestRun<'a> {
         (!self.failed_cluster_ids.is_empty()).then_some(&self.failed_cluster_ids)
     }
 
+    /// Under a wait budget, the failed clusters plus those that cannot start
+    /// the request in the time left. `None` when nothing is over budget.
+    fn budget_excluded_cluster_ids(
+        &self,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> Option<HashSet<String>> {
+        self.routing_retry_deadline.and_then(|deadline| {
+            over_budget_cluster_ids(
+                candidates,
+                &self.failed_cluster_ids,
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+                self.request.request_inputs.priority,
+            )
+        })
+    }
+
     // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
     pub(super) async fn has_untried_cluster(&mut self, current_cluster_id: &str) -> bool {
         self.app
@@ -110,9 +129,11 @@ impl<'a> ProxyRequestRun<'a> {
             .routing_target_snapshot(&self.request.request_inputs.target)
             .await
             .is_some_and(|snapshot| {
+                let over_budget = self.budget_excluded_cluster_ids(snapshot.clusters());
+                let excluded = over_budget.as_ref().unwrap_or(&self.failed_cluster_ids);
                 snapshot.clusters().iter().any(|candidate| {
                     candidate.cluster_id != current_cluster_id
-                        && !self.failed_cluster_ids.contains(&candidate.cluster_id)
+                        && !excluded.contains(&candidate.cluster_id)
                 })
             })
     }
@@ -149,16 +170,7 @@ impl<'a> ProxyRequestRun<'a> {
             return self.resolve_no_routing_choice(num_candidates, 0).await;
         }
         // Under a wait budget, skip clusters that cannot start the request in time.
-        let over_budget = self.routing_retry_deadline.and_then(|deadline| {
-            over_budget_cluster_ids(
-                candidates,
-                &self.failed_cluster_ids,
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64,
-                self.request.request_inputs.priority,
-            )
-        });
+        let over_budget = self.budget_excluded_cluster_ids(candidates);
         let decision = {
             let mut lb_request = self.load_balancer_request();
             let lb_config = self.request.lb_resolution.config();
