@@ -54,3 +54,28 @@ func TestLivenessFailsOnlyWhenNatsIsClosed(t *testing.T) {
 		})
 	}
 }
+
+// The probe port serves /livez and nothing else, so metrics, profiling and
+// client routes stay off it.
+func TestProbeServerServesOnlyLivez(t *testing.T) {
+	server := httptest.NewServer(newProbeServer(probeAddr, fakeNatsState{connected: true}).Handler)
+	defer server.Close()
+
+	for path, want := range map[string]int{
+		"/livez":        http.StatusOK,
+		"/livez/":       http.StatusNotFound,
+		"/":             http.StatusNotFound,
+		"/health":       http.StatusNotFound,
+		"/metrics":      http.StatusNotFound,
+		"/debug/pprof/": http.StatusNotFound,
+	} {
+		t.Run(path, func(t *testing.T) {
+			response, err := http.Get(server.URL + path)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer response.Body.Close()
+			assert.Equal(t, want, response.StatusCode)
+		})
+	}
+}
