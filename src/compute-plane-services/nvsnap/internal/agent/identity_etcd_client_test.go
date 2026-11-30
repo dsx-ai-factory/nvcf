@@ -127,13 +127,13 @@ func TestIdentityRoundTrip_RealEtcd(t *testing.T) {
 	if err != nil || got.Lease != id || got.TTL != 2 || len(got.Keys) != 2 {
 		t.Fatalf("read: %+v %v", got, err)
 	}
-	if err = regrant(ctx, e, got, idNewIP); identityDecision(err) != identityRefusedLiveLease {
+	if err = regrant(ctx, e, got, idNewIP, idLog()); identityDecision(err) != identityRefusedLiveLease {
 		t.Fatalf("grant while live: %v", err)
 	}
 	if err = awaitLeaseFree(ctx, e, id, 2); err != nil { // the source is gone: expires
 		t.Fatal(err)
 	}
-	if err = regrant(ctx, e, got, idNewIP); err != nil {
+	if err = regrant(ctx, e, got, idNewIP, idLog()); err != nil {
 		t.Fatal(err)
 	}
 	kv, err := e.Get(ctx, []byte(mdc))

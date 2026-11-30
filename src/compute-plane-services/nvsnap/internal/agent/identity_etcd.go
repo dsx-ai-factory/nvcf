@@ -407,7 +407,10 @@ func mentions(v []byte, ip string) bool {
 }
 
 // requestPlaneAddrs returns the TCP request-plane addresses ("ip:port")
-// at which v registers an endpoint at ip.
+// at which v registers an endpoint at ip. The port is what follows the
+// host up to the path ("/") or the end of the string, as written: one that
+// is not a port (empty, not a number) is returned as it is, for
+// awaitRequestPlane to refuse.
 func requestPlaneAddrs(v []byte, ip string) []string {
 	f := requestPlaneForm(ip)
 	var out []string
@@ -417,22 +420,34 @@ func requestPlaneAddrs(v []byte, ip string) []string {
 			return out
 		}
 		s = s[i+len(f):]
-		n := 0
-		for n < len(s) && s[n] >= '0' && s[n] <= '9' {
-			n++
+		n := strings.IndexAny(s, `/"`)
+		if n < 0 {
+			n = len(s)
 		}
-		if n > 0 {
-			out = append(out, net.JoinHostPort(ip, s[:n]))
+		out = append(out, net.JoinHostPort(ip, s[:n]))
+	}
+}
+
+// requestPlanePort checks that addr ("ip:port") names a port.
+func requestPlanePort(addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err == nil {
+		if p, perr := strconv.ParseUint(port, 10, 16); perr != nil || p == 0 {
+			err = errors.New("not a port")
 		}
 	}
+	if err != nil {
+		return errors.New("the restored worker's TCP request-plane registration names no port")
+	}
+	return nil
 }
 
 // Reaching a restored worker's TCP request plane; tests replace them.
 var (
 	// requestPlaneWait bounds the wait for a restored worker's request
 	// plane to accept a connection at its new address; a quarter of the
-	// lease's TTL bounds it too, since the keeper does not renew the
-	// lease meanwhile.
+	// lease's TTL bounds it too, so that the registration is not long
+	// delayed past the resume.
 	requestPlaneWait = 5 * time.Second
 	// dialRequestPlane connects to addr from the agent's network (the
 	// node's by default: a pod on the host network reaches every pod)
@@ -447,33 +462,44 @@ var (
 )
 
 // awaitRequestPlane waits for every address of addrs to accept a
-// connection, at most min(requestPlaneWait, ttl/4) in all. A restored
-// worker registered at an address that does not reach it takes requests
-// it never answers: a listener restored on the captured address with
-// nothing that leads the new one to it (restore_address.go
+// connection, at most min(requestPlaneWait, ttl/4) in all: one deadline
+// bounds every dial and every wait between dials, and a dial that answers
+// past it does not count. An address with no port is refused before any
+// dial. A restored worker registered at an address that does not reach it
+// takes requests it never answers: a listener restored on the captured
+// address with nothing that leads the new one to it (restore_address.go
 // restoreSourceAddress: the loopback alias alone).
 func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
-	deadline := time.Now().Add(min(requestPlaneWait, time.Duration(ttl)*time.Second/4))
+	for _, addr := range addrs {
+		if err := requestPlanePort(addr); err != nil {
+			return err
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, min(requestPlaneWait, time.Duration(ttl)*time.Second/4))
+	defer cancel()
+	var last error
 	for _, addr := range addrs {
 		for {
-			err := dialRequestPlane(ctx, addr)
-			if err == nil {
-				break
-			}
+			err := dialRequestPlane(dctx, addr)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if time.Now().After(deadline) {
+			if err == nil && dctx.Err() == nil {
+				break
+			}
+			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+				last = err
+			}
+			if dctx.Err() != nil {
 				// The dial's error names the address: not logged.
 				why := "no answer"
-				if errors.Is(err, syscall.ECONNREFUSED) {
+				if errors.Is(last, syscall.ECONNREFUSED) {
 					why = "refused"
 				}
 				return fmt.Errorf("the restored worker's TCP request plane does not accept connections at its new address (%s)", why)
 			}
 			select {
-			case <-ctx.Done():
-				return ctx.Err()
+			case <-dctx.Done():
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
@@ -1076,13 +1102,17 @@ func writeIdentityKeys(ctx context.Context, e identityEtcd, id *capturedIdentity
 }
 
 // regrant grants the lease and writes the keys at once. Any failure after
-// the grant revokes it, so no half-written identity stays.
-func regrant(ctx context.Context, e identityEtcd, id *capturedIdentity, newIP string) error { //nolint:unparam // tests restore to one address
+// the grant revokes the lease, which deletes the keys written under it. A
+// revoke that fails is logged, and the keys already written stay until
+// the lease's TTL runs out.
+func regrant(ctx context.Context, e identityEtcd, id *capturedIdentity, newIP string, log *logrus.Entry) error { //nolint:unparam // tests restore to one address
 	if err := grantLease(ctx, e, id); err != nil {
 		return err
 	}
 	if err := writeIdentityKeys(ctx, e, id, newIP); err != nil {
-		_ = e.Revoke(context.WithoutCancel(ctx), id.Lease)
+		if rerr := e.Revoke(context.WithoutCancel(ctx), id.Lease); rerr != nil {
+			log.WithError(rerr).Warn("identity restore: cannot revoke the lease after a failed key write; its keys expire with it")
+		}
 		return refuseIdentity(identityRefusedError, err)
 	}
 	return nil
@@ -1133,6 +1163,7 @@ func (k *leaseKeeper) restored(err error) {
 // run keeps the lease alive. Before the process resumes it renews the
 // lease whenever half its TTL is left: a gateway call may take seconds. Once it resumed, the keeper
 // writes the identity's keys (the frontend routes to the worker only then),
+// renewing the lease while it does (registering),
 // and watches the lease's TTL against what its own last renewal explains.
 // Held above that for a whole TTL, the lease is renewed by someone else
 // all along: the process's keep-alive has taken over, and it stops. One
@@ -1184,7 +1215,10 @@ func (k *leaseKeeper) run(ctx context.Context) {
 		case <-resumed:
 			resumed = nil
 			if k.writeKeys != nil {
-				if err := k.writeKeys(ctx); err != nil {
+				err := k.registering(ctx, func(at time.Time, got int64) {
+					own, ownTTL = at, time.Duration(got)*time.Second
+				})
+				if err != nil {
 					if ctx.Err() != nil {
 						// The agent stops: the claim stays, and the next
 						// agent adopts the identity and registers it.
@@ -1268,6 +1302,34 @@ func (k *leaseKeeper) run(ctx context.Context) {
 			default:
 				own, ownTTL, above = time.Now(), time.Duration(got)*time.Second, time.Time{}
 			}
+		}
+	}
+}
+
+// registering runs writeKeys and keeps the lease alive while it runs: its
+// reads, its wait for the request plane and its writes may together take
+// longer than the TTL left. A renewal every third of the TTL keeps it;
+// renewed tells the caller of each. A renewal that fails is logged and
+// tried again; one that finds the lease gone fails the writes that follow.
+func (k *leaseKeeper) registering(ctx context.Context, renewed func(at time.Time, ttl int64)) error {
+	done := make(chan error, 1)
+	go func() { done <- k.writeKeys(ctx) }()
+	every := max(time.Duration(k.ttl)*time.Second/3, identityPoll)
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(every):
+		}
+		at := time.Now()
+		got, err := k.e.KeepAlive(ctx, k.id)
+		switch {
+		case err != nil:
+			k.log.WithError(err).Warn("identity restore: keep-alive failed while registering the restored worker; trying again")
+		case got <= 0:
+			k.log.Warn("identity restore: etcd no longer holds the lease while registering the restored worker")
+		default:
+			renewed(at, got)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -421,7 +422,7 @@ func TestRegrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The lease is still live: etcd refuses the grant.
-	if err := regrant(ctx, f.client(), id, idNewIP); identityDecision(err) != identityRefusedLiveLease {
+	if err := regrant(ctx, f.client(), id, idNewIP, idLog()); identityDecision(err) != identityRefusedLiveLease {
 		t.Fatalf("grant of a live lease: %v", err)
 	}
 	if err := f.client().Revoke(ctx, idLease); err != nil {
@@ -430,7 +431,7 @@ func TestRegrant(t *testing.T) {
 	if _, ok := f.value(keys[len(keys)-1]); ok {
 		t.Fatal("revoke left the keys")
 	}
-	if err := regrant(ctx, f.client(), id, idNewIP); err != nil {
+	if err := regrant(ctx, f.client(), id, idNewIP, idLog()); err != nil {
 		t.Fatal(err)
 	}
 	if !f.live(idLease) {
@@ -441,13 +442,43 @@ func TestRegrant(t *testing.T) {
 	// A failed write revokes the grant: nothing half-written stays.
 	g := newFakeEtcd(t)
 	g.setFail("/v3/kv/txn", true)
-	if err := regrant(ctx, g.client(), id, idNewIP); identityDecision(err) != identityRefusedError {
+	if err := regrant(ctx, g.client(), id, idNewIP, idLog()); identityDecision(err) != identityRefusedError {
 		t.Fatalf("failed put: %v", err)
 	}
 	if g.live(idLease) {
 		t.Error("the lease of a failed write was not revoked")
 	}
+
+	// A write that fails part-way, whose revoke fails too: the key written
+	// stays under the lease until it expires, and the failed revoke is
+	// logged.
+	h := newFakeEtcd(t)
+	var out bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&out)
+	e := &partialEtcd{identityEtcd: h.client()}
+	if err := regrant(ctx, e, id, idNewIP, logrus.NewEntry(l)); identityDecision(err) != identityRefusedError {
+		t.Fatalf("partial write: %v", err)
+	}
+	if !h.live(idLease) || !strings.Contains(out.String(), "cannot revoke the lease after a failed key write") {
+		t.Errorf("lease live %v, log %q; want the failed revoke logged", h.live(idLease), out.String())
+	}
 }
+
+// partialEtcd writes one key, then fails every write and every revoke.
+type partialEtcd struct {
+	identityEtcd
+	puts int
+}
+
+func (e *partialEtcd) PutOwned(ctx context.Context, key, value []byte, lease int64) (bool, error) {
+	if e.puts++; e.puts > 1 {
+		return false, errors.New("etcd down")
+	}
+	return e.identityEtcd.PutOwned(ctx, key, value, lease)
+}
+
+func (e *partialEtcd) Revoke(context.Context, int64) error { return errors.New("etcd down") }
 
 func TestClaimIdentity(t *testing.T) {
 	ctx := context.Background()
@@ -584,7 +615,7 @@ func TestLeaseKeeper(t *testing.T) {
 		k.onAborted = func() { calls.mu.Lock(); calls.aborted++; calls.mu.Unlock() }
 		k.onZombie = func() { calls.mu.Lock(); calls.zombie++; calls.mu.Unlock() }
 		k.writeKeys = func(context.Context) error { calls.mu.Lock(); calls.written++; calls.mu.Unlock(); return nil }
-		go k.run(ctx)
+		runKeeper(t, k)
 		return k, calls
 	}
 	wait := func(t *testing.T, k *leaseKeeper, within time.Duration) {
@@ -1162,9 +1193,10 @@ func TestCaptureGroup_IdentityRecorded(t *testing.T) {
 	if len(reqs) != 1 || reqs[0].PodName != "w-a" || strings.Join(reqs[0].ResetPeersOutside, ",") != idOldIP+",fd00::8" {
 		t.Fatalf("checkpoint requests %+v; want the worker alone, its outside connections reset", reqs)
 	}
-	if c := reqs[0].IdentityCheck; c == nil || c.Lease != idLease || len(c.Keys) != len(keys) {
+	if c := reqs[0].IdentityCheck; c == nil || c.Lease != idLease || c.PodIP != idOldIP {
 		t.Fatalf("identity check %+v; want the identity read before the freeze", c)
 	}
+	identityKeysAre(t, f, reqs[0].IdentityCheck.Keys, keys)
 	cms, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
 	var rec map[string]string
 	for _, cm := range cms.Items {
@@ -1179,11 +1211,42 @@ func TestCaptureGroup_IdentityRecorded(t *testing.T) {
 		t.Fatalf("record %v; want the worker alone, being verified", rec)
 	}
 	id, err := identityFromRecord(rec)
-	if err != nil || id == nil || id.Lease != idLease || id.TTL != 30 || id.PodIP != idOldIP || len(id.Keys) != len(keys) || id.Endpoints != idEtcdEP {
+	if err != nil || id == nil || id.Lease != idLease || id.TTL != 30 || id.PodIP != idOldIP || id.Endpoints != idEtcdEP {
 		t.Fatalf("recorded identity %+v (%v)", id, err)
 	}
+	identityKeysAre(t, f, id.Keys, keys)
 	if decisions(t, identityCaptured) != before+1 {
 		t.Error("capture with identity not counted")
+	}
+}
+
+// identityKeysAre checks that got is exactly the keys of keys, each with
+// the value the fake etcd holds for it.
+func identityKeysAre(t *testing.T, f *fakeEtcd, got []identityKey, keys []string) {
+	t.Helper()
+	want := map[string]string{}
+	for _, k := range keys {
+		v, ok := f.value(k)
+		if !ok {
+			t.Fatalf("fixture key %s missing", k)
+		}
+		want[k] = v
+	}
+	seen := map[string]bool{}
+	for _, k := range got {
+		w, ok := want[string(k.Key)]
+		switch {
+		case !ok:
+			t.Errorf("key %s is not the worker's", k.Key)
+		case seen[string(k.Key)]:
+			t.Errorf("key %s twice", k.Key)
+		case string(k.Value) != w:
+			t.Errorf("key %s value %s; want %s", k.Key, k.Value, w)
+		}
+		seen[string(k.Key)] = true
+	}
+	if len(seen) != len(want) {
+		t.Errorf("%d keys; want the worker's %d", len(seen), len(want))
 	}
 }
 
@@ -1466,7 +1529,7 @@ func TestLeaseKeeper_FlatSamples(t *testing.T) {
 			}
 		}
 	}()
-	go k.run(context.Background())
+	runKeeper(t, k)
 	k.restored(nil)
 	select {
 	case <-k.done:
@@ -1656,6 +1719,19 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 	})
 }
 
+// runKeeper runs k until the test ends: its cleanup, registered after
+// fastIdentity's and the fake etcd's, cancels the keeper and waits for it
+// to end before they restore the timings or close the server.
+func runKeeper(t *testing.T, k *leaseKeeper) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	go k.run(ctx)
+	t.Cleanup(func() {
+		cancel()
+		<-k.done
+	})
+}
+
 // setFinishRetry shortens finishRefused's pacing for a test.
 func setFinishRetry(t *testing.T) {
 	t.Helper()
@@ -1686,10 +1762,12 @@ func idPodGone(t *testing.T, kc *fake.Clientset, name string, within time.Durati
 }
 
 // Through the group path: when the leader is dealt with (deleted here,
-// started cold alike) and a rank on another node cannot be read, the
+// started cold alike) and a rank on the leader's node cannot be read, the
 // leader's next event can never restore again, so the leader's agent
-// finishes the rank's refusal itself, with no event of the rank (its own
-// agent knows nothing of the refusal), counting no second stall.
+// finishes the rank's refusal itself, with no event of the rank, counting
+// no second stall. A rank on another node is finished by its own agent
+// instead (TestConsider_UnfinishedRefusalSurvivesARestart,
+// TestIdentityRefused_RemoteRankNotDeletedOnRetry).
 func TestGroupRestore_RefusalRetriedOnTheRank(t *testing.T) {
 	fastIdentity(t)
 	setFinishRetry(t)
@@ -1714,9 +1792,12 @@ func TestGroupRestore_RefusalRetriedOnTheRank(t *testing.T) {
 	}()
 	useFakeEtcd(t, f)
 	r0, r1, other := idGroupPlaceholders()
-	r1.Spec.NodeName = "n1"
 	kc := fake.NewSimpleClientset(rec, r0, r1, other)
 	c := idAgent(kc, true).criuRestorer()
+	c.a.config.NodeName = "n0"
+	if r1.Spec.NodeName != r0.Spec.NodeName || r0.Spec.NodeName != c.a.config.NodeName {
+		t.Fatal("the rank is not on the leader's node, the agent's")
+	}
 	for _, p := range []*corev1.Pod{r0, r1} {
 		c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
 	}
@@ -1822,7 +1903,7 @@ func TestLeaseKeeper_LateSampleIsNotAHandoff(t *testing.T) {
 	k := newLeaseKeeper(f.client(), idLease, 4, idLog())
 	var zombie atomic.Bool
 	k.onZombie = func() { zombie.Store(true) }
-	go k.run(context.Background())
+	runKeeper(t, k)
 	k.restored(nil)
 	time.Sleep(time.Until(t0.Add(2 * time.Second)))
 	f.refresh(idLease) // one renewal not the agent's: the lease now expires at 6 s
@@ -2078,12 +2159,46 @@ func TestLeaseKeeper_EarlyRequestReadLateIsNotAHandoff(t *testing.T) {
 	}
 	k := newLeaseKeeper(f.client(), idLease, 8, idLog())
 	k.onZombie = func() {}
-	go k.run(context.Background())
+	runKeeper(t, k)
 	k.restored(nil)
 	select {
 	case <-k.done:
 		t.Fatalf("ended %s; no process keeps the lease, so no handoff", k.outcome)
 	case <-time.After(time.Until(t0.Add(14 * time.Second))):
+	}
+	// The schedule ran: both delayed answers were seen by the keeper.
+	f.mu.Lock()
+	read, reply := first, last
+	f.mu.Unlock()
+	if !read || !reply {
+		t.Fatalf("delayed read seen %v, delayed reply seen %v; the keeper did not reach the schedule", read, reply)
+	}
+}
+
+// A registration that takes longer than the lease's TTL (slow reads, a
+// slow request plane) does not lose the lease: the keeper renews it while
+// the keys are written.
+func TestLeaseKeeper_RegistrationKeepsTheLease(t *testing.T) {
+	fastIdentity(t)
+	f := newFakeEtcd(t)
+	f.grant(idLease, 1)
+	k := newLeaseKeeper(f.client(), idLease, 1, idLog())
+	k.onZombie = func() {}
+	live := make(chan bool, 1)
+	k.writeKeys = func(context.Context) error {
+		time.Sleep(2500 * time.Millisecond) // two and a half TTLs
+		live <- f.live(idLease)
+		return nil
+	}
+	runKeeper(t, k)
+	k.restored(nil)
+	select {
+	case ok := <-live:
+		if !ok {
+			t.Fatal("the lease expired while the restored worker was registered")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the keys were never written")
 	}
 }
 
@@ -2108,7 +2223,7 @@ func TestLeaseKeeper_LateReplyAfterExpiryIsNotAHandoff(t *testing.T) {
 	k := newLeaseKeeper(f.client(), idLease, 8, idLog())
 	var zombie atomic.Bool
 	k.onZombie = func() { zombie.Store(true) }
-	go k.run(context.Background())
+	runKeeper(t, k)
 	k.restored(nil)
 	time.Sleep(time.Until(t0.Add(3500 * time.Millisecond)))
 	f.refresh(idLease)
@@ -2346,6 +2461,11 @@ func TestLoneRestore_RecordNotOfTheCheckpointRefused(t *testing.T) {
 			if restored || decisions(t, identityRefusedError) != before+1 || f.live(idLease) {
 				t.Fatalf("restored %v, refusals %v, lease live %v", restored, decisions(t, identityRefusedError)-before, f.live(idLease))
 			}
+			// Not left an idle placeholder: with no runtime to start it
+			// cold in place, it is deleted for its controller to replace.
+			if !idPodGone(t, kc, "w-new", 5*time.Second) {
+				t.Fatal("the refused placeholder was left idle")
+			}
 		})
 	}
 }
@@ -2571,24 +2691,36 @@ func TestIdentityRefused_RemoteRankNotDeletedOnRetry(t *testing.T) {
 	a.runtime = podPIDRuntime{name: r0.Name, pid: procPID(cmd)}
 	saved := podRunsWorkload
 	t.Cleanup(func() { podRunsWorkload = saved })
+	// read is set once a retry read the rank: it then decides what to do
+	// with it, and is done once it no longer settles it.
+	var read atomic.Bool
 	podRunsWorkload = func(_ context.Context, _ *Agent, p *corev1.Pod, _ string) (bool, bool, error) {
+		if p.Name == r1.Name {
+			read.Store(true)
+		}
 		return false, p.Name == r0.Name, nil
 	}
 	refusal := refuseIdentity(identityRefusedLiveLease, errors.New("live"))
-	a.criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
+	c := a.criuRestorer()
+	c.identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
 	if got, _ := kc.CoreV1().Pods("shared").Get(ctx, r0.Name, metav1.GetOptions{}); got == nil || !coldStarted(got) {
 		t.Fatal("the leader did not start cold")
 	}
+	if read.Load() {
+		t.Fatal("the rank was read while the API failed")
+	}
 	fail.Store(false)
-	before := retries.Load()
-	deadline := time.Now().Add(3 * time.Second)
-	for retries.Load() < before+1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, settling := c.attempted.Load("settling/" + string(r1.UID))
+		if read.Load() && !settling {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the rank's refusal was not tried again to a decision (read %v, %d reads)", read.Load(), retries.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if retries.Load() < before+1 {
-		t.Fatal("the rank's refusal was not tried again")
-	}
-	time.Sleep(300 * time.Millisecond)
 	if _, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), "shared", r1.Name); err != nil {
 		t.Fatalf("a rank that could not be inspected was deleted on a retry: %v", err)
 	}
@@ -2740,7 +2872,7 @@ func TestLeaseKeeper_LateRenewalReplyIsNotAHandoff(t *testing.T) {
 	k.onZombie = func() { zombie.Store(true) }
 	handedOff := false
 	k.onHandoff = func() { handedOff = true }
-	go k.run(context.Background())
+	runKeeper(t, k)
 	k.restored(nil)
 	select {
 	case <-k.done:
@@ -2935,7 +3067,7 @@ func TestCaptureGroup_WorkerNamingItsNamespace(t *testing.T) {
 			ctx := context.Background()
 			f := newFakeEtcd(t)
 			f.grant(idLease, 30)
-			f.dynamoWorkerKeys(idLease, idOldIP)
+			keys := f.dynamoWorkerKeys(idLease, idOldIP)
 			f.grant(idLease+1, 30)
 			f.dynamoWorkerKeys(idLease+1, "10.0.0.9")
 			useFakeEtcd(t, f)
@@ -2981,11 +3113,19 @@ func TestCaptureGroup_WorkerNamingItsNamespace(t *testing.T) {
 					rec = cm.Data
 				}
 			}
-			if rec == nil || rec[identityNamespaceKey] != "shared" || !hasIdentity(rec) {
+			if rec == nil || rec[identityNamespaceKey] != "shared" {
 				t.Fatalf("record %v; want the identity and its namespace", rec)
 			}
-			if g, _ := parseCRIUGroup("k", map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck-a", identityNamespaceKey: "shared"}); g.IdentityNamespace != "shared" {
-				t.Fatalf("admission's view %+v; want the identity's namespace", g)
+			id, err := identityFromRecord(rec)
+			if err != nil || id == nil || id.Lease != idLease || id.PodIP != idOldIP || len(id.Keys) == 0 {
+				t.Fatalf("recorded identity %v (%v); want the worker's lease %x at %s, with keys", id != nil, err, idLease, idOldIP)
+			}
+			identityKeysAre(t, f, id.Keys, keys)
+			// Admission's view of this record, once its capture completes.
+			done := maps.Clone(rec)
+			done["state"] = criuGroupStateComplete
+			if g, ok := parseCRIUGroup("k", done); !ok || g.IdentityNamespace != "shared" {
+				t.Fatalf("admission's view %+v (usable %v); want the identity's namespace", g, ok)
 			}
 		})
 	}
@@ -3109,8 +3249,13 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 			savedR := restoreForRequest
 			t.Cleanup(func() { restoreForRequest = savedR })
 			restored := false
+			var holderAtRestore string
 			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
 				restored = true
+				cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
+				if err == nil {
+					holderAtRestore = cm.Data[identityHolderKey]
+				}
 				return nil, errors.New("stop here")
 			}
 			held := decisions(t, identityRefusedHeld)
@@ -3124,11 +3269,22 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 				}
 				return
 			}
-			// The failed restore released its claim; before that, the claim
-			// named the replacement, not the old holder.
-			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
-			if h := cm.Data[identityHolderKey]; h == holderOf(old) || cm.Data[identityHandoffKey] == holderOf(old) {
-				t.Fatalf("holder %q handoff %q; the old holder's record was kept", h, cm.Data[identityHandoffKey])
+			// When the restore began, the claim named the replacement.
+			if holderAtRestore != holderOf(pod) {
+				t.Fatalf("holder %q when the restore began; want the replacement %q", holderAtRestore, holderOf(pod))
+			}
+			// The failed restore then releases its claim (its keeper,
+			// once it revoked the lease).
+			for deadline := time.Now().Add(5 * time.Second); ; {
+				cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
+				h := cm.Data[identityHolderKey]
+				if h == "" && cm.Data[identityGrantedKey] == "" && cm.Data[identityHandoffKey] == "" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("holder %q granted %q handoff %q; want the claim released", h, cm.Data[identityGrantedKey], cm.Data[identityHandoffKey])
+				}
+				time.Sleep(20 * time.Millisecond)
 			}
 		})
 	}

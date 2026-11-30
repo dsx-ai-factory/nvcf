@@ -92,7 +92,6 @@ func TestHostForms_TCPRequestPlane(t *testing.T) {
 		stray bool
 	}{
 		{`{"transport":{"tcp":"10.0.0.1:41234/7b2e/a/b/c"}}`, false},
-		{`{"transport":{"tcp":"[fd00::1]:1/x"}}`, false},
 		// Another rank's address, or a bare one: not rewritten.
 		{`{"transport":{"tcp":"10.0.0.9:41234/7b2e/a/b/c"}}`, true},
 		{`{"a":"10.0.0.1:5600"}`, true},
@@ -103,6 +102,23 @@ func TestHostForms_TCPRequestPlane(t *testing.T) {
 			t.Errorf("%s: stray %v, want %v", tc.v, s, tc.stray)
 		}
 	}
+	// An IPv6 rank: its request-plane form is rewritten, a bare form of
+	// it is not.
+	ips6 := []string{"fd00::1", "fd00::9"}
+	for _, tc := range []struct {
+		v     string
+		stray bool
+	}{
+		{`{"transport":{"tcp":"[fd00::1]:1/x"}}`, false},
+		{`{"x":"tcp://[fd00::1]:9"}`, false},
+		{`{"transport":{"tcp":"[fd00::9]:1/x"}}`, true},
+		{`{"bootstrap_host":"fd00::1"}`, true},
+		{`{"a":"[fd00::1]:5600"}`, true},
+	} {
+		if s := strayAddress([]byte(tc.v), "fd00::1", ips6); s != tc.stray {
+			t.Errorf("IPv6 %s: stray %v, want %v", tc.v, s, tc.stray)
+		}
+	}
 	if !mentions([]byte(`{"transport":{"tcp":"10.0.0.1:41234/x"}}`), "10.0.0.1") {
 		t.Error("a TCP request-plane registration does not name its address")
 	}
@@ -111,6 +127,94 @@ func TestHostForms_TCPRequestPlane(t *testing.T) {
 	}
 	if got := requestPlaneAddrs([]byte(`{"tcp":"[fd00::2]:4/x"}`), "fd00::2"); !slices.Equal(got, []string{"[fd00::2]:4"}) {
 		t.Errorf("IPv6 request-plane addresses: %v", got)
+	}
+}
+
+// One deadline, a quarter of the TTL, bounds every dial: a connection
+// that answers past it does not count, one within it does.
+func TestAwaitRequestPlane_Deadline(t *testing.T) {
+	ctx := context.Background()
+	savedDial, savedWait := dialRequestPlane, requestPlaneWait
+	t.Cleanup(func() { dialRequestPlane, requestPlaneWait = savedDial, savedWait })
+	requestPlaneWait = 5 * time.Second
+	for _, tc := range []struct {
+		name  string
+		after time.Duration
+		ok    bool
+	}{
+		{"answers within the budget", 100 * time.Millisecond, true},
+		{"answers past the budget", 750 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dials int
+			dialRequestPlane = func(context.Context, string) error {
+				dials++
+				time.Sleep(tc.after) // a dial that does not heed its context
+				return nil
+			}
+			start := time.Now()
+			err := awaitRequestPlane(ctx, []string{"10.0.0.2:1", "10.0.0.2:2"}, 2) // a 500 ms budget
+			if (err == nil) != tc.ok {
+				t.Fatalf("%v after %s; want ok %v", err, time.Since(start).Round(time.Millisecond), tc.ok)
+			}
+			if !tc.ok && dials != 1 {
+				t.Errorf("dialed %d times; want no dial past the deadline", dials)
+			}
+		})
+	}
+	// A dial that heeds its context is cut at the deadline.
+	dialRequestPlane = func(ctx context.Context, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	start := time.Now()
+	if err := awaitRequestPlane(ctx, []string{"10.0.0.2:1"}, 2); err == nil || time.Since(start) > 2*time.Second {
+		t.Fatalf("%v after %s; want a failure at the 500 ms deadline", err, time.Since(start))
+	}
+}
+
+// A request-plane registration whose port is not a number is refused
+// before any dial and before any key is written.
+func TestWriteIdentityKeys_RequestPlaneNoPort(t *testing.T) {
+	ctx := context.Background()
+	for _, v := range []string{`{"tcp":"10.0.0.1:/x"}`, `{"tcp":"10.0.0.1:12ab/x"}`, `{"tcp":"10.0.0.1:"}`, `{"tcp":"10.0.0.1:70000/x"}`} {
+		addrs := requestPlaneAddrs([]byte(v), "10.0.0.1")
+		if len(addrs) != 1 {
+			t.Fatalf("%s: addresses %v; want the malformed one kept", v, addrs)
+		}
+		if err := awaitRequestPlane(ctx, addrs, 30); err == nil || !strings.Contains(err.Error(), "names no port") {
+			t.Errorf("%s: %v; want it refused", v, err)
+		}
+	}
+	f := newFakeEtcd(t)
+	f.grant(idLease, 30)
+	keys := f.dynamoTCPWorkerKeys(idLease, idOldIP, 41234)
+	id, err := readIdentity(ctx, f.client(), []string{idOldIP}, idEtcdEP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regranted(f)
+	broken := 0
+	for i := range id.Keys {
+		if v := string(id.Keys[i].Value); strings.Contains(v, `"tcp":"`) && broken == 0 {
+			id.Keys[i].Value = []byte(strings.Replace(v, ":41234/", ":/", 1))
+			broken++
+		}
+	}
+	if broken != 1 {
+		t.Fatal("no request-plane registration to break")
+	}
+	dialed := useRequestPlane(t, nil)
+	if err := writeIdentityKeys(ctx, f.client(), id, idNewIP); err == nil {
+		t.Fatal("a registration with no port was written")
+	}
+	if got := dialed(); len(got) != 0 {
+		t.Errorf("dialed %v", got)
+	}
+	for _, k := range keys {
+		if _, ok := f.value(k); ok {
+			t.Errorf("%s written for a registration with no port", k)
+		}
 	}
 }
 
@@ -195,7 +299,7 @@ func TestWriteIdentityKeys_RequestPlaneUnreachable(t *testing.T) {
 	k.writeKeys = func(ctx context.Context) error { return writeIdentityKeys(ctx, f.client(), id, idNewIP) }
 	k.onZombie = func() { close(zombie) }
 	before := decisions(t, identityKeysFailed)
-	go k.run(ctx)
+	runKeeper(t, k)
 	k.restored(nil)
 	select {
 	case <-k.done:
@@ -309,6 +413,9 @@ func TestIdentity_Dynamo151Registrations(t *testing.T) {
 				if !ok {
 					t.Errorf("%s not written", k)
 					continue
+				}
+				if l, _ := f.leaseOf(k); l != lease {
+					t.Errorf("%s written under lease %x; want the captured lease %x", k, l, lease)
 				}
 				if strings.Contains(v, oldIP) {
 					t.Errorf("%s still names the captured address: %s", k, v)

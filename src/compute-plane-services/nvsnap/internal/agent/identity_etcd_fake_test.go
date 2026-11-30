@@ -118,6 +118,15 @@ func (f *fakeEtcd) value(key string) (string, bool) {
 	return string(kv.Value), ok
 }
 
+// leaseOf returns the lease key is stored under.
+func (f *fakeEtcd) leaseOf(key string) (int64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expire()
+	kv, ok := f.kvs[key]
+	return kv.Lease, ok
+}
+
 func (f *fakeEtcd) setFail(path string, fail bool) { //nolint:unparam // tests turn failures on
 	f.mu.Lock()
 	defer f.mu.Unlock()
