@@ -1,0 +1,184 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// Names follow the new pod, as addresses do (instance_nat.go). The pods of a
+// multi-pod engine reach each other by DNS name: a Grove gang's workers join
+// their leader at <leader>.<headless service>.<namespace>.svc.<domain>
+// (vLLM's --data-parallel-address, torch's init address), and keep that name
+// in memory. Restored into another instance, the name still names the
+// captured instance: a reconnect would reach nothing, or the captured
+// instance while it runs. So the capture records each pod's own names, which
+// kubelet writes into the pod's /etc/hosts beside its address, and the group
+// restore writes them into every restored pod's /etc/hosts with the new
+// pod's address, before the processes resume. glibc reads /etc/hosts before
+// DNS, so a lookup of a captured name reaches the pod that now holds it.
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strings"
+)
+
+const (
+	hostsBlockBegin = "# nvsnap restore: names of the captured instance (begin)"
+	hostsBlockEnd   = "# nvsnap restore: names of the captured instance (end)"
+)
+
+// podHostNames returns the names kubelet's /etc/hosts gives ip (the pod's
+// own line: "<ip> <hostname>.<subdomain>.<namespace>.svc.<domain>
+// <hostname>"), in file order, without duplicates. A pod with no line for
+// its address has none.
+func podHostNames(hosts []byte, ip string) []string {
+	want := net.ParseIP(ip)
+	if want == nil {
+		return nil
+	}
+	var names []string
+	seen := map[string]bool{}
+	sc := bufio.NewScanner(strings.NewReader(string(hosts)))
+	for sc.Scan() {
+		line := sc.Text()
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) < 2 || !net.ParseIP(f[0]).Equal(want) {
+			continue
+		}
+		for _, n := range f[1:] {
+			if !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
+		}
+	}
+	return names
+}
+
+// capturedHostNames reads the container's /etc/hosts for the pod's names.
+func capturedHostNames(procBase string, pid int, podIP string) []string {
+	if podIP == "" {
+		return nil
+	}
+	b, err := os.ReadFile(fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid))
+	if err != nil {
+		return nil
+	}
+	return podHostNames(b, podIP)
+}
+
+// hostAlias is one /etc/hosts line a restore writes.
+type hostAlias struct {
+	IP    string   `json:"ip"`
+	Names []string `json:"names"`
+}
+
+// groupHostAliases returns, for a group restore, each member's captured
+// names with its new address. A name two members claim for different new
+// addresses is ambiguous and fails the plan: the restore must not guess
+// which pod a remembered name meant.
+func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
+	if len(names) != len(newIPs) {
+		return nil, fmt.Errorf("host names for %d members, addresses for %d", len(names), len(newIPs))
+	}
+	owner := map[string]string{}
+	var out []hostAlias
+	for i, ns := range names {
+		if len(ns) == 0 {
+			continue
+		}
+		if net.ParseIP(newIPs[i]) == nil {
+			return nil, fmt.Errorf("member %d: new address %q", i, newIPs[i])
+		}
+		var keep []string
+		for _, n := range ns {
+			if o, ok := owner[n]; ok {
+				if o != newIPs[i] {
+					return nil, fmt.Errorf("name %s belongs to two captured pods (%s, %s)", n, o, newIPs[i])
+				}
+				continue
+			}
+			owner[n] = newIPs[i]
+			keep = append(keep, n)
+		}
+		if len(keep) > 0 {
+			out = append(out, hostAlias{IP: newIPs[i], Names: keep})
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].IP < out[b].IP })
+	return out, nil
+}
+
+// withHostAliases returns hosts with the restore's block replaced by
+// aliases (removed when there are none). Lines outside the block, kubelet's
+// own among them, are kept as they are.
+func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
+	var b strings.Builder
+	in := false
+	sc := bufio.NewScanner(strings.NewReader(string(hosts)))
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case line == hostsBlockBegin:
+			in = true
+			continue
+		case line == hostsBlockEnd:
+			in = false
+			continue
+		case in:
+			continue
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	if in {
+		return nil, errors.New("/etc/hosts has an unterminated nvsnap block")
+	}
+	if len(aliases) == 0 {
+		return []byte(b.String()), nil
+	}
+	b.WriteString(hostsBlockBegin + "\n")
+	for _, a := range aliases {
+		for _, n := range a.Names {
+			if strings.ContainsAny(n, " \t\n#") {
+				return nil, fmt.Errorf("host name %q", n)
+			}
+		}
+		b.WriteString(a.IP + "\t" + strings.Join(a.Names, " ") + "\n")
+	}
+	b.WriteString(hostsBlockEnd + "\n")
+	return []byte(b.String()), nil
+}
+
+// writeRestoredHostNames writes aliases into the placeholder container's
+// /etc/hosts (kubelet's file, bind-mounted into the container), in place:
+// the bind mount keeps the file's inode, so it is rewritten, not replaced.
+func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error {
+	if len(aliases) == 0 {
+		return nil
+	}
+	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
+	old, err := os.ReadFile(p)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", p, err)
+	}
+	b, err := withHostAliases(old, aliases)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", p, err)
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return fmt.Errorf("write %s: %w", p, err)
+	}
+	return f.Close()
+}
