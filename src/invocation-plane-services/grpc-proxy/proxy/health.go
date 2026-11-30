@@ -85,6 +85,10 @@ func healthManager(nvcfApiHost string, natsState natsConnState) (*health.Health,
 // /livez, so the probe shares a port with neither client traffic nor metrics.
 const probeAddr = "0.0.0.0:10082"
 
+// probeReadTimeout bounds reading a probe request, including any body, so a
+// stalled client cannot hold the listener open.
+const probeReadTimeout = 5 * time.Second
+
 // newProbeServer returns the probe listener's server. Every path except /livez
 // returns 404.
 func newProbeServer(addr string, natsState natsConnState) *http.Server {
@@ -93,7 +97,8 @@ func newProbeServer(addr string, natsState natsConnState) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: probeReadTimeout,
+		ReadTimeout:       probeReadTimeout,
 	}
 }
 

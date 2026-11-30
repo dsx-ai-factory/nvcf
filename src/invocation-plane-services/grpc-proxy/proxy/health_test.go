@@ -18,9 +18,12 @@ limitations under the License.
 package proxy
 
 import (
+	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -78,4 +81,28 @@ func TestProbeServerServesOnlyLivez(t *testing.T) {
 			assert.Equal(t, want, response.StatusCode)
 		})
 	}
+}
+
+// A client that sends a request body length and then withholds the body must
+// not hold the probe listener open, or Shutdown would never return.
+func TestProbeServerShutdownIsNotBlockedByStalledBody(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if !assert.NoError(t, err) {
+		return
+	}
+	server := newProbeServer(listener.Addr().String(), fakeNatsState{connected: true})
+	go func() { _ = server.Serve(listener) }()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer conn.Close()
+	_, err = conn.Write([]byte("POST /livez HTTP/1.1\r\nHost: probe\r\nContent-Length: 1\r\n\r\n"))
+	assert.NoError(t, err)
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), probeReadTimeout+2*time.Second)
+	defer cancel()
+	assert.NoError(t, server.Shutdown(ctx))
 }
