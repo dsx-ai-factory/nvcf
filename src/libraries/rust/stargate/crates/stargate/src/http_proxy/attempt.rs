@@ -272,6 +272,7 @@ impl ProxyRequestRun<'_> {
         self.attempt_counters.request_retries += 1;
         if retry_reason != RETRY_REASON_UPSTREAM_OVERLOADED {
             self.attempt_counters.has_non_overload_retry = true;
+            self.capacity_unproven |= !self.last_attempt_capacity_rejected;
         }
         self.record_retry(&retry_reason);
         warn!(

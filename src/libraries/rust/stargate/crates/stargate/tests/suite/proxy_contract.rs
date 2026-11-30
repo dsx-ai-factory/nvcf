@@ -3484,7 +3484,7 @@ async fn queue_mismatch_single_backend_returns_overload() {
             "queue-reject",
             "",
             TunnelTransportProtocol::RawQuic,
-            runtime,
+            runtime.clone(),
             false,
         )
         .await;
@@ -3516,6 +3516,48 @@ async fn queue_mismatch_single_backend_returns_overload() {
         r#"stargate_proxy_retry_exhausted_total{model="queue-exhaust-model",reason="no_eligible_backend",routing_key=""} 1"#,
         true,
         "queue rejection should exhaust the only destination",
+    );
+
+    // A model 503 before the full backend is not a capacity failure, so no
+    // reason is named. The small queue ranks the 503 cluster first.
+    set_model_queue(&runtime, model, 10);
+    fixture
+        .add_status_backend(
+            "inst-a",
+            model,
+            0,
+            UpstreamBackend::Dynamo,
+            StatusCode::SERVICE_UNAVAILABLE,
+            DYNAMO_NOT_READY_BODY,
+        )
+        .await;
+    fixture.wait_for_clusters(model, 2).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let response = loop {
+        let response = fixture
+            .chat_request(model, "queue-exhaust-after-model-error")
+            .send()
+            .await
+            .unwrap();
+        if response.headers().contains_key("x-stargate-error-code") {
+            break response;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the 503 cluster was never tried first"
+        );
+        let _ = response.bytes().await;
+    };
+    assert_eq!(
+        response.headers()["x-stargate-error-code"],
+        "overloaded_error"
+    );
+    assert!(
+        !response
+            .headers()
+            .contains_key("x-stargate-overload-reason"),
+        "{:?}",
+        response.headers()
     );
     fixture.shutdown().await;
 }

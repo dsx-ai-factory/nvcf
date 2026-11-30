@@ -296,6 +296,8 @@ impl<'a> ProxyRequestRun<'a> {
                 ProxyAttemptOutcome::ProxyError(status) => return Some(Err(status)),
                 ProxyAttemptOutcome::RetrySameBackend(retry_backend) => chosen = retry_backend,
                 ProxyAttemptOutcome::RetryAlternateBackend(inference_server_id) => {
+                    // A connect failover returns before the attempt sets its capacity flag.
+                    self.capacity_unproven |= !self.last_attempt_capacity_rejected;
                     self.failed_backend_ids.insert(inference_server_id);
                     chosen = self.select_unfailed_backend(selected_cluster)?;
                 }
