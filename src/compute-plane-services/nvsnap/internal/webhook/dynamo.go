@@ -116,13 +116,14 @@ func (m *Mutator) dynamoNamespacePatches(ctx context.Context, pod *corev1.Pod) [
 	if gpuRequest(pod) == 0 && !m.CaptureCandidate(ctx, pod) {
 		return nil
 	}
-	// A worker the identity restore takes is restored as itself, under
-	// its own Dynamo namespace: one shared with other instances (its
-	// frontend and peers) that the fixed one would move it out of, so the
-	// frontend would never route to it. Its lease TTL is its own too: a
-	// longer one only lengthens the wait for its dead source's lease
-	// before its restore.
-	if m.KeepsDynamoIdentity != nil && m.KeepsDynamoIdentity(pod) {
+	// With the identity restore on, a worker is restored as itself, under
+	// its own Dynamo namespace, which it shares with its frontend and
+	// peers: every component of that etcd keeps it, by one rule that does
+	// not depend on the pod's GPUs, host network or capture, so a worker
+	// and its frontend never resolve to different namespaces. Its lease
+	// TTL is its own too: a longer one only lengthens the wait for its
+	// dead source's lease before its restore.
+	if m.KeepsDynamoNamespace != nil && m.KeepsDynamoNamespace(pod) {
 		return nil
 	}
 	var patches []PatchOp

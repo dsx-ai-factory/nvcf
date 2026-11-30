@@ -257,6 +257,24 @@ func (a *Agent) keepsDynamoIdentity(pod *corev1.Pod) bool {
 	return b != ""
 }
 
+// keepsDynamoNamespace reports a Dynamo component that keeps its own Dynamo
+// namespace at admission (webhook KeepsDynamoNamespace): the identity
+// restore on, and the component registers in an etcd it names (etcd
+// discovery, or none set, with a literal endpoint). Unlike
+// keepsDynamoIdentity it does not ask whether this pod could be captured
+// alone (its host network, say): a worker and its frontend must keep the
+// same namespace whichever of them the restore takes.
+func (a *Agent) keepsDynamoNamespace(pod *corev1.Pod) bool {
+	if !a.identityEnabled() || !webhook.DynamoComponent(pod) {
+		return false
+	}
+	switch webhook.DynamoDiscovery(pod) {
+	case "etcd", "":
+		return dynamoEtcdEndpoints(pod) != ""
+	}
+	return false
+}
+
 // identityRestoreCandidate decides whether rank pod may be captured alone
 // with its registry identity, its companions excluded, and with which
 // backend; why says why not. This is the one decision the backends share:
@@ -943,6 +961,16 @@ func (c *criuAutoRestorer) awaitHolderGone(ctx context.Context, key string, pod 
 // The update is conditional on the record's version, so of two agents
 // claiming at once one wins.
 func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *corev1.Pod) error {
+	return c.claimIdentityOf(ctx, key, pod, nil)
+}
+
+// claimIdentityOf is claimIdentity bound to the capture its caller read:
+// expect, when set, runs on the record inside the conditional update, on
+// every retry, and its error refuses the claim before anything touches
+// etcd. A record recaptured at the same key while the caller waited for
+// the previous holder (awaitHolderGone) holds another capture's identity,
+// which the caller's lease and keys are not.
+func (c *criuAutoRestorer) claimIdentityOf(ctx context.Context, key string, pod *corev1.Pod, expect func(map[string]string) error) error {
 	me := holderOf(pod)
 	var refused error
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -953,6 +981,12 @@ func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *c
 		if !hasIdentity(d) {
 			refused = refuseIdentity(identityRefusedError, errors.New("the record no longer holds an identity"))
 			return false
+		}
+		if expect != nil {
+			if xerr := expect(d); xerr != nil {
+				refused = refuseIdentity(identityRefusedError, xerr)
+				return false
+			}
 		}
 		switch h := d[identityHolderKey]; h {
 		case me:
@@ -981,6 +1015,23 @@ func (c *criuAutoRestorer) claimIdentity(ctx context.Context, key string, pod *c
 		return refuseIdentity(identityRefusedError, fmt.Errorf("claim the identity: %w", err))
 	}
 	return nil
+}
+
+// sameIdentityCapture checks that a group record still holds the capture
+// whose identity id was read from: the same lease, and every placeholder's
+// checkpoint still named.
+func sameIdentityCapture(id *capturedIdentity, slots []*corev1.Pod) func(map[string]string) error {
+	return func(d map[string]string) error {
+		if d[identityLeaseKey] != strconv.FormatInt(id.Lease, 10) {
+			return errors.New("the group record was recaptured during the wait: it holds another lease")
+		}
+		for _, s := range slots {
+			if s != nil && !recordOf(d, s.Annotations[webhook.CRIURestoreAnnotation]) {
+				return errors.New("the group record was recaptured during the wait: it no longer names the placeholder's checkpoint")
+			}
+		}
+		return nil
+	}
 }
 
 // identityClaimReadHook, when set, runs in a claim between its read of the
@@ -1089,6 +1140,9 @@ func writeIdentityKeys(ctx context.Context, e identityEtcd, id *capturedIdentity
 	if err := awaitRequestPlane(ctx, slices.Compact(slices.Sorted(slices.Values(addrs))), id.TTL); err != nil {
 		return fmt.Errorf("write the identity's keys: %w", err)
 	}
+	// Each key is decided again at the write (PutOwned): one absent at the
+	// read above may have been written meanwhile by the resumed worker,
+	// under its lease, and that newer value is kept.
 	for _, k := range writes {
 		owned, err := e.PutOwned(ctx, k.Key, k.Value, id.Lease)
 		if err != nil {
@@ -1414,7 +1468,9 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	adopt := d[identityHolderKey] == holderOf(holder) && d[identityGrantedKey] == holderOf(holder)
 	if !adopt {
 		c.awaitHolderGone(ctx, key, holder, id.TTL, log)
-		if cerr := c.claimIdentity(ctx, key, holder); cerr != nil {
+		// The claim is on the capture read above: a recapture at this key
+		// during the wait is refused, not restored with this lease.
+		if cerr := c.claimIdentityOf(ctx, key, holder, sameIdentityCapture(id, slots)); cerr != nil {
 			return nil, cerr
 		}
 	}
@@ -1575,7 +1631,7 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 		}
 		holder, err := c.a.kubeClient.CoreV1().Pods(parts[0]).Get(ctx, parts[1], metav1.GetOptions{})
 		if err != nil || string(holder.UID) != parts[2] || holder.Annotations[webhook.CRIURestoredAnnotation] == "" ||
-			(holder.UID != pod.UID && holder.Annotations[webhook.CRIUGroupAnnotation] != pod.Annotations[webhook.CRIUGroupAnnotation]) {
+			!sameRestore(pod, holder) {
 			return // not this restore's pod, or not restored: its restore adopts it
 		}
 		if net.ParseIP(holder.Status.PodIP) == nil {
@@ -1595,6 +1651,21 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 		go k.run(ctx)
 		k.restored(nil) // the process runs: register it and wait for its keep-alive
 	}()
+}
+
+// sameRestore reports whether holder is pod or a rank of pod's own restore:
+// the same group key and the same instance (sameInstance: a Grove scaling
+// group replica, a LeaderWorkerSet group, a controller). Two instances
+// restored from one capture share its group key; a leader of one must not
+// adopt, and keep through its own network namespace, the lease of a rank
+// of the other, which that rank's own restore keeps.
+func sameRestore(pod, holder *corev1.Pod) bool {
+	if holder.UID == pod.UID {
+		return true
+	}
+	return holder.Namespace == pod.Namespace &&
+		holder.Annotations[webhook.CRIUGroupAnnotation] == pod.Annotations[webhook.CRIUGroupAnnotation] &&
+		sameInstance(pod, holder)
 }
 
 // identityRefused handles the pods (by slot) of a restore the identity
