@@ -1551,7 +1551,7 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 		}
 		holder, err := c.a.kubeClient.CoreV1().Pods(parts[0]).Get(ctx, parts[1], metav1.GetOptions{})
 		if err != nil || string(holder.UID) != parts[2] || holder.Annotations[webhook.CRIURestoredAnnotation] == "" ||
-			(holder.UID != pod.UID && holder.Annotations[webhook.CRIUGroupAnnotation] != pod.Annotations[webhook.CRIUGroupAnnotation]) {
+			!sameRestore(pod, holder) {
 			return // not this restore's pod, or not restored: its restore adopts it
 		}
 		if net.ParseIP(holder.Status.PodIP) == nil {
@@ -1571,6 +1571,21 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 		go k.run(ctx)
 		k.restored(nil) // the process runs: register it and wait for its keep-alive
 	}()
+}
+
+// sameRestore reports whether holder is pod or a rank of pod's own restore:
+// the same group key and the same instance (sameInstance: a Grove scaling
+// group replica, a LeaderWorkerSet group, a controller). Two instances
+// restored from one capture share its group key; a leader of one must not
+// adopt, and keep through its own network namespace, the lease of a rank
+// of the other, which that rank's own restore keeps.
+func sameRestore(pod, holder *corev1.Pod) bool {
+	if holder.UID == pod.UID {
+		return true
+	}
+	return holder.Namespace == pod.Namespace &&
+		holder.Annotations[webhook.CRIUGroupAnnotation] == pod.Annotations[webhook.CRIUGroupAnnotation] &&
+		sameInstance(pod, holder)
 }
 
 // identityRefused handles the pods (by slot) of a restore the identity

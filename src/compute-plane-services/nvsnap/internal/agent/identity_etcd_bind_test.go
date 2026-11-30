@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -52,5 +53,35 @@ func TestClaimIdentityOf_BoundToTheCaptureRead(t *testing.T) {
 				t.Errorf("recaptured record claimed: holder %q", holder)
 			}
 		})
+	}
+}
+
+// A restored leader adopts the lease of a holder only when the holder is
+// itself or a rank of its own restore: two instances restored from one
+// capture share its group key, and the leader of one must not keep the
+// lease of the other's rank.
+func TestSameRestore(t *testing.T) {
+	ctrl := true
+	rank := func(name, uid, owner string) *corev1.Pod {
+		p := idWorker(name, "10.0.0.10")
+		p.UID = types.UID(uid)
+		p.OwnerReferences = []metav1.OwnerReference{{Kind: "StatefulSet", Name: owner, UID: types.UID(owner), Controller: &ctrl}}
+		p.Annotations[webhook.CRIUGroupAnnotation] = "cfg"
+		return p
+	}
+	leaderA := rank("a-0", "ua0", "inst-a")
+	if !sameRestore(leaderA, leaderA) {
+		t.Error("the pod itself")
+	}
+	if !sameRestore(leaderA, rank("a-1", "ua1", "inst-a")) {
+		t.Error("a rank of its own instance")
+	}
+	if sameRestore(leaderA, rank("b-1", "ub1", "inst-b")) {
+		t.Error("a rank of another instance restored from the same capture was adopted")
+	}
+	other := rank("a-1", "ua1", "inst-a")
+	other.Annotations[webhook.CRIUGroupAnnotation] = "cfg-s1"
+	if sameRestore(leaderA, other) {
+		t.Error("a pod of another record was adopted")
 	}
 }
