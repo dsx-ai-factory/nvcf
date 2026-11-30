@@ -26,6 +26,7 @@ and `checkpoint_v2.go` (`dumpV2`, `dumpHooksFor`).
 - [7. Flag off, and rollback](#7-flag-off-and-rollback)
 - [8. Observability](#8-observability)
 - [9. Invariants](#9-invariants)
+- [9a. Several replicas: the identity pool](#9a-several-replicas-the-identity-pool)
 - [10. Not built, and not verified](#10-not-built-and-not-verified)
 <!-- /toc -->
 
@@ -390,13 +391,26 @@ Against the invariants in `AGENTS.md`:
   keep-alive ends on handoff, timeout, failure or agent stop, and the lease
   then lives only as long as the process keeps it.
 
+## 9a. Several replicas: the identity pool
+
+Replicas of one configuration that share an etcd keep one identity each, in
+the slots of an identity pool (`identity_pool.go`, as for Kubernetes
+discovery): records `key`, `key-s1`, and so on, each with its own lease.
+
+- **Capture:** a replica that started cold because every slot's identity
+  was held is captured alone into the next free slot. One that started cold
+  while a slot was free is not: it would only fill the pool.
+- **Admission:** a pod is restored from the first slot whose holder is gone
+  (`slotIdentity`: the record names its holder, `holderAlive`) and that no
+  other admitted restore is about to take. With every slot held, it starts
+  cold, and is captured into a new slot.
+- **Restore:** unchanged per slot. The claim and the lease grant still
+  decide: a live holder or a live lease refuses, and the pod starts cold.
+
 ## 10. Not built, and not verified
 
 - Kubernetes discovery (DynamoWorkerMetadata), host-network workers and TLS
   etcd endpoints are refused.
-- One identity per configuration: a second replica restored while the first
-  holds the identity starts cold. A pool of identities per configuration is
-  later work.
 - A refused placeholder still fetches its checkpoint before it is refused;
   a holder check at admission would save that.
 - The dead source stays registered until its lease expires (its TTL) after
