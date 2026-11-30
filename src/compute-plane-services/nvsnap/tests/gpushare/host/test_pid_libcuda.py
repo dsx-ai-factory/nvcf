@@ -14,7 +14,8 @@ No GPU: two stub libcudas tell which one answered. A workload process loads
 "compat"; the tool's own search path finds "driver". The test checks that
 
   * the tool asks through the libcuda the pid has mapped (compat);
-  * pids that use different libcudas are refused;
+  * pids that use different libcudas are refused, and so is one pid that
+    maps two, or a path that no longer names the file the pid maps;
   * a pid without libcuda leaves the choice to the others, and with none
     the tool loads libcuda.so.1 as before;
   * a libcuda others can write, or in a directory others can write (not
@@ -51,8 +52,9 @@ STUB_FN(cuCheckpointProcessUnlock)
 
 WORKLOAD = r"""
 import ctypes, sys, time
-if sys.argv[1] != "none":
-    ctypes.CDLL(sys.argv[1] + "/libcuda.so.1")
+for d in sys.argv[1:]:
+    if d != "none":
+        ctypes.CDLL(d + "/libcuda.so.1")
 print("ready", flush=True)
 time.sleep(60)
 """
@@ -69,7 +71,7 @@ class PidLibcuda(unittest.TestCase):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
         with open(os.path.join(cls.tmp, "stub.c"), "w") as f:
             f.write(STUB)
-        for name, state in (("driver", 1), ("compat", 0), ("writable", 0), ("opendir", 0)):
+        for name, state in (("driver", 1), ("compat", 0), ("writable", 0), ("opendir", 0), ("replaced", 0)):
             os.mkdir(os.path.join(cls.tmp, name), 0o755)
             os.chmod(os.path.join(cls.tmp, name), 0o755)  # whatever the umask: the tool loads only what others cannot write
             cc("-DSTATE=%d" % state, "-shared", "-fPIC", "-o", os.path.join(cls.tmp, name, "libcuda.so.1"),
@@ -84,8 +86,9 @@ class PidLibcuda(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def workload(self, lib):
-        p = subprocess.Popen([sys.executable, "-I", "-c", WORKLOAD, os.path.join(self.tmp, lib) if lib != "none" else lib],
+    def workload(self, *libs):
+        p = subprocess.Popen([sys.executable, "-I", "-c", WORKLOAD,
+                              *(os.path.join(self.tmp, lib) if lib != "none" else lib for lib in libs)],
                              stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait)
@@ -109,6 +112,25 @@ class PidLibcuda(unittest.TestCase):
         p = self.state(a, b)
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertIn("one checkpoint cannot serve both", p.stderr)
+        self.assertNotIn("state=", p.stdout)
+
+    def test_a_pid_that_maps_two_libcudas_is_refused(self):
+        pid = self.workload("compat", "driver")
+        p = self.state(pid)
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("pid=%d maps two libcudas" % pid, p.stderr)
+        self.assertNotIn("state=", p.stdout)
+
+    def test_a_libcuda_replaced_after_it_was_mapped_is_not_loaded(self):
+        pid = self.workload("replaced")
+        lib = os.path.join(self.tmp, "replaced", "libcuda.so.1")
+        shutil.copy(os.path.join(self.tmp, "driver", "libcuda.so.1"), lib + ".new")
+        os.rename(lib + ".new", lib)  # the path now names another file
+        p = self.state(pid)
+        # Renamed over, the mapping reads "(deleted)"; replaced between the
+        # maps read and the stat, its device and inode differ. Refused either way.
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertRegex(p.stderr, r"\(deleted\)|is not the file it maps there")
         self.assertNotIn("state=", p.stdout)
 
     def test_a_libcuda_others_can_write_is_not_loaded(self):

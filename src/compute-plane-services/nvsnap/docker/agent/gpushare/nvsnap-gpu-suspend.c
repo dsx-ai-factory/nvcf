@@ -148,6 +148,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -167,7 +168,10 @@ static __typeof__(cuCheckpointProcessUnlock) *fn_unlock;
 static __typeof__(cuCheckpointProcessGetState) *fn_state;
 static __typeof__(cuCheckpointProcessGetRestoreThreadId) *fn_restore_tid;
 
-/* The libcuda pid has mapped, in path (empty: none). */
+/* The libcuda pid has mapped, in path (empty: none). Every libcuda mapping
+ * is checked: a pid that maps two different ones is refused, and so is a
+ * path that no longer names the file mapped there (device and inode from
+ * the maps line; overlayfs reports the same ones as stat). */
 static int pid_libcuda(int pid, char *path, size_t len, struct stat *st)
 {
     char maps[64], line[4352];
@@ -175,21 +179,32 @@ static int pid_libcuda(int pid, char *path, size_t len, struct stat *st)
     FILE *f = fopen(maps, "r");
     if (!f) { fprintf(stderr, "%s: %s\n", maps, strerror(errno)); return -1; }
     path[0] = 0;
-    while (fgets(line, sizeof(line), f)) {
+    int r = 0;
+    while (r == 0 && fgets(line, sizeof(line), f)) {
         char *p = strchr(line, '/'), *b;
+        struct stat o, *t = path[0] ? &o : st;
+        unsigned maj, min;
+        unsigned long long ino;
         if (!p) continue;
         p[strcspn(p, "\n")] = 0;
         b = strrchr(p, '/') + 1;
-        if (strncmp(b, "libcuda.so", 10)) continue;
-        snprintf(path, len, "%s", p);
-        break;
+        if (strncmp(b, "libcuda.so", 10) || (path[0] && !strcmp(p, path))) continue;
+        if (stat(p, t) != 0) {
+            fprintf(stderr, "pid=%d: %s: %s\n", pid, p, strerror(errno));
+            r = -1;
+        } else if (sscanf(line, "%*s %*s %*s %x:%x %llu", &maj, &min, &ino) != 3 ||
+                   t->st_dev != makedev(maj, min) || t->st_ino != ino) {
+            fprintf(stderr, "pid=%d: %s is not the file it maps there (replaced?): not loaded\n", pid, p);
+            r = -1;
+        } else if (!path[0]) {
+            snprintf(path, len, "%s", p);
+        } else if (o.st_dev != st->st_dev || o.st_ino != st->st_ino) {
+            fprintf(stderr, "pid=%d maps two libcudas, %s and %s: one checkpoint cannot serve both\n", pid, path, p);
+            r = -1;
+        }
     }
     fclose(f);
-    if (path[0] && stat(path, st) != 0) {
-        fprintf(stderr, "pid=%d: %s: %s\n", pid, path, strerror(errno));
-        return -1;
-    }
-    return 0;
+    return r;
 }
 
 /* Only root, or this tool's own user, can change st: it owns it and nobody
