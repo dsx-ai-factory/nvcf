@@ -42,13 +42,13 @@ static void child(int dev, int cmd, int rep)
     CK(cuDeviceGet(&d, dev));
     CK(cuDevicePrimaryCtxRetain(&ctx, d));
     CK(cuCtxSetCurrent(ctx));
-    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { CU_MEM_LOCATION_TYPE_DEVICE, dev } };
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev } };
     CUmemGenericAllocationHandle h;
     CUdeviceptr va;
     CK(cuMemCreate(&h, SIZE, &p, 0));
     CK(cuMemAddressReserve(&va, SIZE, 0, 0, 0));
     CK(cuMemMap(va, SIZE, 0, h, 0));
-    CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemSetAccess(va, SIZE, &a, 1));
     static uint32_t buf[(64UL << 20) / 4];
     char c = 1;
