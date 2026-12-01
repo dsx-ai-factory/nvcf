@@ -364,7 +364,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://tailwindcss.com
 
 @tanstack/react-devtools
-  Version:  latest
+  Version:  ^0.10.15
   License:  MIT
   Homepage: https://tanstack.com
 
@@ -497,13 +497,13 @@ orval
   Homepage: https://orval.dev
 
 react
-  Version:  ^19.2.0
+  Version:  ^19.3.1
   License:  MIT
   Homepage: https://react.dev
   Notice:   Copyright (c) Meta Platforms, Inc. and affiliates.
 
 react-dom
-  Version:  ^19.2.0
+  Version:  ^19.3.1
   License:  MIT
   Homepage: https://react.dev
   Notice:   Copyright (c) Meta Platforms, Inc. and affiliates.
