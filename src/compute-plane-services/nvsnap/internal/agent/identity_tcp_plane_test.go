@@ -13,6 +13,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace/noop"
 )
 
 // dynamoTCPWorkerKeys registers a Dynamo worker at ip under lease on the
@@ -442,4 +447,43 @@ func TestIdentity_Dynamo151Registrations(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The request-plane check is traced in its own span, a child of the
+// caller's: how many addresses and how it ended, never an address or
+// port.
+func TestAwaitRequestPlane_Traced(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	defer otel.SetTracerProvider(noop.NewTracerProvider())
+	savedDial, savedWait := dialRequestPlane, requestPlaneWait
+	t.Cleanup(func() { dialRequestPlane, requestPlaneWait = savedDial, savedWait })
+	requestPlaneWait = 200 * time.Millisecond
+	ctx, parent := otel.Tracer("test").Start(context.Background(), "parent")
+	for _, tc := range []struct {
+		dial func(context.Context, string) error
+		want string
+	}{
+		{func(context.Context, string) error { return nil }, requestPlaneReached},
+		{func(context.Context, string) error { return syscall.ECONNREFUSED }, requestPlaneRefused},
+	} {
+		dialRequestPlane = tc.dial
+		_ = awaitRequestPlane(ctx, []string{"10.0.0.2:41234"}, 30)
+		spans := rec.Ended()
+		s := spans[len(spans)-1]
+		if s.Name() != "identity.await_request_plane" || s.Parent().SpanID() != parent.SpanContext().SpanID() {
+			t.Fatalf("span %q, parent %v; want the check's span under the caller's", s.Name(), s.Parent().SpanID())
+		}
+		got := map[string]string{}
+		for _, kv := range s.Attributes() {
+			got[string(kv.Key)] = kv.Value.Emit()
+			if strings.Contains(kv.Value.Emit(), "10.0.0.2") || strings.Contains(kv.Value.Emit(), "41234") {
+				t.Errorf("attribute %s names the address: %s", kv.Key, kv.Value.Emit())
+			}
+		}
+		if got["nvsnap.identity.request_plane_outcome"] != tc.want || got["nvsnap.identity.request_plane_addrs"] != "1" {
+			t.Errorf("attributes %v; want outcome %q over 1 address", got, tc.want)
+		}
+	}
+	parent.End()
 }

@@ -51,6 +51,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,6 +60,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -502,9 +505,33 @@ var (
 // address with nothing that leads the new one to it (restore_address.go
 // restoreSourceAddress: the loopback alias alone).
 func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
+	// Its own span: how much of a registration the check takes, and how
+	// it ended. No address or port is recorded.
+	ctx, span := tracing.Tracer().Start(ctx, "identity.await_request_plane")
+	defer span.End()
+	span.SetAttributes(attribute.Int("nvsnap.identity.request_plane_addrs", len(addrs)))
+	outcome, err := dialRequestPlanes(ctx, addrs, ttl)
+	span.SetAttributes(attribute.String("nvsnap.identity.request_plane_outcome", outcome))
+	if err != nil {
+		span.SetStatus(codes.Error, outcome)
+	}
+	return err
+}
+
+// Outcomes of awaitRequestPlane, its span's outcome attribute.
+const (
+	requestPlaneReached   = "reached"
+	requestPlaneNoPort    = "no_port"
+	requestPlaneRefused   = "refused"
+	requestPlaneNoAnswer  = "no_answer"
+	requestPlaneCancelled = "cancelled"
+)
+
+// dialRequestPlanes is awaitRequestPlane's check, with its outcome.
+func dialRequestPlanes(ctx context.Context, addrs []string, ttl int64) (string, error) {
 	for _, addr := range addrs {
 		if err := requestPlanePort(addr); err != nil {
-			return err
+			return requestPlaneNoPort, err
 		}
 	}
 	dctx, cancel := context.WithTimeout(ctx, min(requestPlaneWait, time.Duration(ttl)*time.Second/4))
@@ -514,7 +541,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 		for {
 			err := dialRequestPlane(dctx, addr)
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return requestPlaneCancelled, ctx.Err()
 			}
 			if err == nil && dctx.Err() == nil {
 				break
@@ -524,11 +551,11 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 			}
 			if dctx.Err() != nil {
 				// The dial's error names the address: not logged.
-				why := "no answer"
+				why, outcome := "no answer", requestPlaneNoAnswer
 				if errors.Is(last, syscall.ECONNREFUSED) {
-					why = "refused"
+					why, outcome = "refused", requestPlaneRefused
 				}
-				return fmt.Errorf("the restored worker's TCP request plane does not accept connections at its new address (%s)", why)
+				return outcome, fmt.Errorf("the restored worker's TCP request plane does not accept connections at its new address (%s)", why)
 			}
 			select {
 			case <-dctx.Done():
@@ -536,7 +563,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 			}
 		}
 	}
-	return nil
+	return requestPlaneReached, nil
 }
 
 // identityLeaseOf finds, among the Dynamo keys kvs, the one lease that a
