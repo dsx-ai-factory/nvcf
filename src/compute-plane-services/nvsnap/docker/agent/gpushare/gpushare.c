@@ -48,6 +48,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <unistd.h>
 
 #include "gpushare.h"
+#include "nvsnap_ucx.h"
 
 #define MAX_ACC 8
 
@@ -1518,6 +1519,12 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* UCX's RDMA (NIXL's KV transfers): released here, once the GPU work
+     * has drained, so that the check below sees none of it; made again by
+     * "load", or below and by "resume" when the process runs on without a
+     * checkpoint. */
+    char uq[200] = "";
+    if (!reply[0] && nvsnap_ucx_release(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1532,6 +1539,8 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
+    if (reply[0] && nvsnap_ucx_released() && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0)
+        logf_("quiesce: refused (%s), and %s", reply, uq);
     if (reply[0]) gate_open();
     else {
         verify_log("quiesce");
@@ -1900,6 +1909,11 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         snprintf(reply, n, "%s", rq);  /* GPU memory is back: NCCL's registrations of it now */
         r = CUDA_ERROR_UNKNOWN;
     }
+    char uq[200];
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0) {
+        snprintf(reply, n, "%s", uq);  /* and UCX's */
+        r = CUDA_ERROR_UNKNOWN;
+    }
     if (r == CUDA_SUCCESS)
         snprintf(reply, n, "ok loaded %d allocation(s) (%zu MiB) in %.1fs: %zu MiB from cache, %zu MiB from store%s%s",
                  nl, nb >> 20, secs() - t0, st_hit >> 20, st_miss >> 20, rq[0] ? "; NCCL verbs: " : "", rq + (rq[0] ? 3 : 0));
@@ -2148,6 +2162,11 @@ static void do_resume(char *reply, size_t n, int hold)
             snprintf(reply, n, "err map multicast %#llx+%zu: %s", (unsigned long long)m->va, m->size, errstr(r));
         else m->down = 0;
         nm++;
+    }
+    char uq[200];
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0) {  /* no "load" since a release */
+        snprintf(reply, n, "%s", uq);
+        r = CUDA_ERROR_UNKNOWN;
     }
     if (r == CUDA_SUCCESS) {
         verify_log("resume");
@@ -3365,6 +3384,7 @@ static void ucx_dev_enter(void)
         int8_t (*real)(const void *, void *) =                                                    \
             (int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
         if (!real) return -12;                                                                    \
+        if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */\
         start_ctl(); /* "quiesce" must reach it to refuse */                                      \
         ucx_dev_enter();                                                                          \
         int8_t r = real(params, mem_list_h);                                                      \
@@ -4956,3 +4976,6 @@ void *dlsym(void *handle, const char *name)
 #endif
     return real_dlsym(handle, name);
 }
+
+/* UCX release and rebuild (one translation unit with this file). */
+#include "nvsnap_ucx.c"

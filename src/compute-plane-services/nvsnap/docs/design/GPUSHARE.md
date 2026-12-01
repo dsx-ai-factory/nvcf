@@ -549,9 +549,10 @@ where NCCL reads it. For each GID a queue pair uses (only those), `load`
 uses the entry at the index NCCL used if it still matches, otherwise the
 first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process (UCX, NIXL) are not
-covered: their devices still fail the dump, which rolls the workload back,
-unless they release them first. ModelExpress (`mx-pause`) and vLLM's NIXL
+would not connect). Other users of verbs in the process are not covered by
+this library: UCX (NIXL) is released by gpushare itself (see "UCX"), and
+any other user's devices still fail the dump, which rolls the workload
+back, unless it releases them first. ModelExpress (`mx-pause`) and vLLM's NIXL
 KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
@@ -563,6 +564,46 @@ would fail on it and roll the workload back. The check stays at the pause,
 before any rank releases: a refusal at `release`, with other ranks already
 released, would leave shared GPU memory and other nodes to a harder
 rollback.
+
+### UCX
+
+NIXL (vLLM's and TRT-LLM's KV transfers) holds RDMA devices through UCX,
+loaded `RTLD_LOCAL` with NIXL's own UCX copy. `libnvsnap_gpushare.so`
+exports the `ucp_*` calls NIXL's UCX plugin makes (`nvsnap_ucx.c`); being
+preloaded, they are the ones the plugin binds to. Each records what it made
+and passes the call on to the caller's UCX copy. No engine code is involved.
+
+- **`quiesce`**, once the GPU work has drained and before the RDMA check:
+  new UCX work waits, outstanding work drains (up to 2 s), and every rkey,
+  endpoint, memory registration and worker, then the context, is
+  destroyed. The RDMA check then finds none of UCX's devices. A refusal
+  later in `quiesce` makes UCX again at once.
+- **`load`**, once GPU memory is back at its addresses, or **`resume`**
+  when the process runs on without a checkpoint: the context, workers and
+  their active-message handlers, and memory registrations are made again,
+  on the NICs the process now has. A worker's event fd keeps its number;
+  an app waiting on it is woken.
+- **Clone semantics:** endpoints and rkeys from before are not made again.
+  Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
+  destroying one succeeds), so no stale path can reach the memory of a
+  process this one was cloned from. The engine connects again through its
+  error path. The identity it shows its peers (engine id, NIXL agent name)
+  is the engine's to refresh.
+- **Handle values:** the app keeps the values it holds. After a rebuild an
+  old value maps to the new object; a new object at an address the app
+  still holds for an old one is given a stand-in value.
+- **Fails closed**, with nothing destroyed and the work going on:
+  - any loaded object imports a `ucp_*` call outside the handled set
+    (`err UCX cannot be released: <object> calls <call> ...`);
+  - memory was mapped with `UCP_MEM_MAP_ALLOCATE` or from an exported
+    handle, which cannot be mapped again at its address;
+  - a call passed a parameter field the library does not know, or a worker
+    reports to the app's own event fd;
+  - outstanding work did not drain in time (`err busy (UCX: ...)`): a
+    request the app was given and has not freed counts. The tool retries.
+- **GPU-device API:** a device memory list made after a rebuild fails with
+  `UCS_ERR_UNSUPPORTED`; its parameters would carry handles the library
+  does not map.
 
 ## Requirements and limits
 

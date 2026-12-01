@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""UCX's RDMA state is released at "quiesce" and made again after it, under
+any engine (nvsnap_ucx.c).
+
+No GPU and no UCX. A stub libucp, built against UCX's own headers:
+  * opens an "RDMA device" file per context (in a directory the library is
+    told is /dev/infiniband) and closes it at cleanup;
+  * hands out objects from a free list, so a new object reuses the address
+    of a destroyed one, as UCX's allocator does;
+  * counts a call on a destroyed object as a use after free.
+A plugin linked against it is dlopen'ed RTLD_LOCAL by a worker with the
+library preloaded, as NIXL loads its UCX plugin, and the test talks to the
+worker's control socket. It checks that
+
+  * "quiesce" destroys every UCX object, closing the RDMA file, and passes
+    the RDMA check;
+  * "resume" makes the context, worker, active-message handler and memory
+    registration again; the event fd number the app polls stays valid and
+    is the new worker's;
+  * endpoints and rkeys from before are dead: a put on one fails with
+    UCS_ERR_CONNECTION_RESET, closing it succeeds, and no call reaches a
+    destroyed object;
+  * a new endpoint whose address UCX reuses gets a stand-in value, and
+    works;
+  * a request the app has not freed refuses "quiesce" as busy, with nothing
+    destroyed;
+  * memory mapped with ALLOCATE, or a ucp_* import the library does not
+    handle, refuses "quiesce" with the reason, with nothing destroyed.
+
+Run: python3 -I tests/gpushare/host/test_ucx_release.py
+(CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
+UCX's headers come from the compiler's path: CPATH, or /usr/include.)
+"""
+
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
+
+UCP = r"""
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <ucp/api/ucp.h>
+
+enum { LIVE = 0x11ce, DEAD = 0xdead };
+struct o { int magic, kind, fd; ucp_am_recv_callback_t am; void *am_arg; struct o *next; };
+static struct o *freelist;
+int stub_live[8];   /* by kind: 1 ctx 2 worker 3 ep 4 memh 5 rkey 6 request */
+int stub_uaf;       /* calls on a destroyed object */
+int stub_efd = -1;  /* the live worker's event fd */
+
+static struct o *mk(int kind)
+{
+    struct o *o = freelist;
+    if (o) freelist = o->next;
+    else o = malloc(sizeof(*o));
+    memset(o, 0, sizeof(*o));
+    o->magic = LIVE;
+    o->kind = kind;
+    o->fd = -1;
+    stub_live[kind]++;
+    return o;
+}
+static int ok(void *p, int kind)
+{
+    struct o *o = p;
+    if (!o || o->magic != LIVE || o->kind != kind) { stub_uaf++; return 0; }
+    return 1;
+}
+static void rm(void *p)
+{
+    struct o *o = p;
+    stub_live[o->kind]--;
+    o->magic = DEAD;
+    o->next = freelist;
+    freelist = o;
+}
+
+ucs_status_t ucp_config_read(const char *e, const char *f, ucp_config_t **c) { (void)e; (void)f; *c = malloc(1); return UCS_OK; }
+ucs_status_t ucp_config_modify(ucp_config_t *c, const char *n, const char *v) { (void)c; (void)n; (void)v; return UCS_OK; }
+void ucp_config_release(ucp_config_t *c) { free(c); }
+ucs_status_t ucp_init_version(unsigned a, unsigned b, const ucp_params_t *p, const ucp_config_t *c, ucp_context_h *x)
+{
+    (void)a; (void)b; (void)p; (void)c;
+    struct o *o = mk(1);
+    o->fd = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC);
+    *x = (ucp_context_h)o;
+    return o->fd < 0 ? UCS_ERR_IO_ERROR : UCS_OK;
+}
+void ucp_cleanup(ucp_context_h x) { if (ok(x, 1)) { close(((struct o *)x)->fd); rm(x); } }
+ucs_status_t ucp_context_query(ucp_context_h x, ucp_context_attr_t *a) { (void)a; return ok(x, 1) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_worker_create(ucp_context_h x, const ucp_worker_params_t *p, ucp_worker_h *w)
+{
+    (void)p;
+    if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM;
+    struct o *o = mk(2);
+    o->fd = stub_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    *w = (ucp_worker_h)o;
+    return UCS_OK;
+}
+void ucp_worker_destroy(ucp_worker_h w) { if (ok(w, 2)) { close(((struct o *)w)->fd); stub_efd = -1; rm(w); } }
+ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a) { (void)a; return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+unsigned ucp_worker_progress(ucp_worker_h w) { ok(w, 2); return 0; }
+ucs_status_t ucp_worker_get_efd(ucp_worker_h w, int *fd) { if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM; *fd = ((struct o *)w)->fd; return UCS_OK; }
+ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_worker_signal(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+void ucp_worker_release_address(ucp_worker_h w, ucp_address_t *a) { (void)w; free(a); }
+ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h w, const ucp_am_handler_param_t *p)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    ((struct o *)w)->am = p->cb;
+    ((struct o *)w)->am_arg = p->arg;
+    return UCS_OK;
+}
+ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h w, const ucp_request_param_t *p) { (void)p; ok(w, 2); return NULL; }
+ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e)
+{
+    (void)p;
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    *e = (ucp_ep_h)mk(3);
+    return UCS_OK;
+}
+ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; if (ok(e, 3)) rm(e); return NULL; }
+ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; ok(e, 3); return NULL; }
+ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h e, const ucp_ep_evaluate_perf_param_t *p, ucp_ep_evaluate_perf_attr_t *a) { (void)p; (void)a; return ok(e, 3) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem_h *m) { (void)p; if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM; *m = (ucp_mem_h)mk(4); return UCS_OK; }
+ucs_status_t ucp_mem_unmap(ucp_context_h x, ucp_mem_h m) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; rm(m); return UCS_OK; }
+ucs_status_t ucp_mem_query(const ucp_mem_h m, ucp_mem_attr_t *a) { (void)a; return ok(m, 4) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; *b = malloc(8); *n = 8; return UCS_OK; }
+void ucp_rkey_buffer_release(void *b) { free(b); }
+ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h e, const void *b, ucp_rkey_h *k) { (void)b; if (!ok(e, 3)) return UCS_ERR_INVALID_PARAM; *k = (ucp_rkey_h)mk(5); return UCS_OK; }
+void ucp_rkey_destroy(ucp_rkey_h k) { if (ok(k, 5)) rm(k); }
+/* A put with param->user_data set leaves a request for the app to free. */
+static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *p)
+{
+    if (!ok(e, 3) || (k && !ok(k, 5))) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) && !ok(p->memh, 4)) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA)) return mk(6);
+    return NULL;
+}
+ucs_status_ptr_t ucp_put_nbx(ucp_ep_h e, const void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
+ucs_status_ptr_t ucp_get_nbx(ucp_ep_h e, void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
+ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h e, unsigned id, const void *h, size_t hl, const void *b, size_t n, const ucp_request_param_t *p) { (void)id; (void)h; (void)hl; (void)b; (void)n; return op(e, NULL, p); }
+ucs_status_t ucp_request_check_status(void *r) { return ok(r, 6) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+void ucp_request_free(void *r) { if (ok(r, 6)) rm(r); }
+void ucp_request_cancel(ucp_worker_h w, void *r) { (void)r; ok(w, 2); }
+/* Not handled by the library: a plugin importing it refuses the release. */
+ucs_status_ptr_t ucp_tag_send_nbx(ucp_ep_h e, const void *b, size_t n, ucp_tag_t t, const ucp_request_param_t *p) { (void)b; (void)n; (void)t; return op(e, NULL, p); }
+"""
+
+# The plugin: what NIXL's UCX plugin does with UCX, by command.
+PLUGIN = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <linux/kcmp.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <ucp/api/ucp.h>
+static ucp_context_h ctx;
+static ucp_worker_h w;
+static ucp_mem_h memh;
+static ucp_ep_h ep, ep2;
+static ucp_rkey_h rkey, rkey2;
+static void *held_req;
+static int efd = -1;
+static char buf[4096];
+static ucs_status_t am(void *a, const void *h, size_t hl, void *d, size_t l, const ucp_am_recv_param_t *p)
+{ (void)a; (void)h; (void)hl; (void)d; (void)l; (void)p; return UCS_OK; }
+
+static int put(ucp_ep_h e, ucp_rkey_h k, int keep)
+{
+    ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+    if (keep) p.op_attr_mask |= UCP_OP_ATTR_FIELD_USER_DATA;
+    ucs_status_ptr_t r = ucp_put_nbx(e, buf, 8, 0, k, &p);
+    if (UCS_PTR_IS_ERR(r)) return UCS_PTR_STATUS(r);
+    if (r && keep) held_req = r;
+    else if (r) ucp_request_free(r);
+    return 0;
+}
+
+static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
+{
+    ucp_ep_params_t ep_p = { .field_mask = 0 };
+    void *rb; size_t rs;
+    int s = ucp_ep_create(w, &ep_p, e);
+    if (!s) s = ucp_rkey_pack(ctx, memh, &rb, &rs);
+    if (!s) s = ucp_ep_rkey_unpack(*e, rb, k), ucp_rkey_buffer_release(rb);
+    return s;
+}
+
+int plugin(char c, char *out, size_t n)
+{
+    int s = 0;
+    if (c == 'i' || c == 'A') {
+        ucp_config_t *cfg;
+        ucp_params_t p = { .field_mask = UCP_PARAM_FIELD_FEATURES, .features = UCP_FEATURE_RMA | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP };
+        ucp_worker_params_t wp = { .field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE, .thread_mode = UCS_THREAD_MODE_MULTI };
+        ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_MAP_PARAM_FIELD_LENGTH,
+                                    .address = buf, .length = sizeof(buf) };
+        if (c == 'A') mp.field_mask |= UCP_MEM_MAP_PARAM_FIELD_FLAGS, mp.flags = UCP_MEM_MAP_ALLOCATE;
+        ucp_am_handler_param_t ap = { .field_mask = UCP_AM_HANDLER_PARAM_FIELD_ID | UCP_AM_HANDLER_PARAM_FIELD_CB,
+                                      .id = 7, .cb = am };
+        s = ucp_config_read(NULL, NULL, &cfg);
+        if (!s) s = ucp_config_modify(cfg, "TLS", "rc"), s = s ? s : ucp_init(&p, cfg, &ctx), ucp_config_release(cfg);
+        if (!s) s = ucp_worker_create(ctx, &wp, &w);
+        if (!s) s = ucp_worker_get_efd(w, &efd);
+        if (!s) s = ucp_worker_set_am_recv_handler(w, &ap);
+        if (!s) s = ucp_mem_map(ctx, &mp, &memh);
+        if (!s) s = link_up(&ep, &rkey);
+        if (!s) s = put(ep, rkey, 0);
+    } else if (c == 'p') s = put(ep, rkey, 0);                      /* on the first endpoint */
+    else if (c == 'n') { s = link_up(&ep2, &rkey2); if (!s) s = put(ep2, rkey2, 0); }
+    else if (c == 'h') s = put(ep, rkey, 1);                        /* keep the request */
+    else if (c == 'f') { ucp_request_free(held_req); held_req = NULL; }
+    else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
+    else if (c == 'e') {                                            /* is efd the live worker's event fd? */
+        int fd = -1;
+        s = ucp_worker_get_efd(w, &fd);  /* the same open file (eventfds all share one inode) */
+        if (!s) s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, efd, fd) != 0;
+    } else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
+    snprintf(out, n, "%d", s);
+    return s;
+}
+"""
+
+# Calls the plugin with each command and prints "<status> live=<ctx>,<worker>,<ep>,<memh>,<rkey>,<req> uaf=<n>".
+WORKER = r"""
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+    void *pl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!pl) { printf("no plugin: %s\n", dlerror()); return 1; }
+    int (*plugin)(char, char *, size_t) = (int (*)(char, char *, size_t))dlsym(pl, "plugin");
+    void *u = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
+    int *live = (int *)dlsym(u, "stub_live"), *uaf = (int *)dlsym(u, "stub_uaf");
+    printf("ready\n");
+    fflush(stdout);
+    char c, out[64];
+    (void)argc;
+    while (scanf(" %c", &c) == 1) {
+        plugin(c, out, sizeof(out));
+        printf("%s live=%d,%d,%d,%d,%d,%d uaf=%d\n", out, live[1], live[2], live[3], live[4], live[5], live[6], *uaf);
+        fflush(stdout);
+    }
+    return 0;
+}
+"""
+
+# A plugin that also sends tagged messages: a call the library does not handle.
+PLUGIN_TAG = PLUGIN + r"""
+int tag_send(ucp_ep_h e) { return (int)(intptr_t)ucp_tag_send_nbx(e, buf, 1, 0, NULL); }
+"""
+
+
+class UcxRelease(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.tmp = t = tempfile.mkdtemp()
+        os.chmod(t, 0o755)
+        ib = os.path.join(t, "ib")
+        os.mkdir(ib)
+        cls.dev = os.path.join(ib, "uverbs0")
+        open(cls.dev, "w").close()
+
+        def cc(*args):
+            subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
+        for name, text in (("stub.c", STUB), ("ucp.c", UCP), ("plugin.c", PLUGIN), ("plugin-tag.c", PLUGIN_TAG),
+                           ("worker.c", WORKER)):
+            with open(os.path.join(t, name), "w") as f:
+                f.write(text)
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libucp-x.so", "-o", os.path.join(t, "libucp-x.so"), os.path.join(t, "ucp.c"))
+        for p in ("plugin", "plugin-tag"):
+            cc("-shared", "-fPIC", "-o", os.path.join(t, p + ".so"), os.path.join(t, p + ".c"), "-L" + t,
+               "-l:libucp-x.so", "-Wl,-rpath," + t)
+        cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
+        cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
+           "-o", os.path.join(t, "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
+        for f in os.listdir(t):
+            os.chmod(os.path.join(t, f), 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def start(self, plugin="plugin.so"):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
+                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
+        self.w = subprocess.Popen([os.path.join(self.tmp, "worker"), os.path.join(self.tmp, plugin),
+                                   os.path.join(self.tmp, "libucp-x.so")], env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.w.wait)
+        self.addCleanup(self.w.kill)
+        self.addCleanup(self.w.stdin.close)
+        self.addCleanup(self.w.stdout.close)
+        self.assertEqual(self.w.stdout.readline().strip(), "ready")
+
+    def do(self, c):
+        self.w.stdin.write(c + "\n")
+        self.w.stdin.flush()
+        return self.w.stdout.readline().strip()
+
+    def ctl(self, cmd):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(30)
+        s.connect("\0nvsnap-gpushare.%d" % self.w.pid)
+        s.send(cmd.encode() + b"\0")
+        rep = s.recv(4096).rstrip(b"\0").decode()
+        s.close()
+        return rep
+
+    def rdma_open(self):
+        n = 0
+        for fd in os.listdir("/proc/%d/fd" % self.w.pid):
+            try:
+                n += os.readlink("/proc/%d/fd/%s" % (self.w.pid, fd)) == self.dev
+            except OSError:
+                pass
+        return n
+
+    def test_release_then_rebuild(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.rdma_open(), 0)  # what CRIU could not dump is gone
+        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        # Context, worker, memory map back; endpoint and rkey not.
+        self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # the app's event fd is the new worker's
+        self.assertEqual(self.do("p"), "-25 live=1,1,0,1,0,0 uaf=0")  # dead: UCS_ERR_CONNECTION_RESET
+        # A new endpoint (UCX reuses the old one's address) works, under a value of its own.
+        self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("d"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # the old one is still dead
+        self.assertEqual(self.do("c"), "0 live=1,1,1,1,1,0 uaf=0")    # and closes without reaching UCX
+        # A second round.
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_request_not_freed_is_busy(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("h"), "0 live=1,1,1,1,1,1 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertTrue(rep.startswith("err busy (UCX: 0 call(s) in progress, 1 request(s) not freed"), rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,1 uaf=0")  # nothing destroyed; work goes on
+        self.assertEqual(self.do("f"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_allocated_memory_refuses(self):
+        self.start()
+        self.assertEqual(self.do("A"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertTrue(rep.startswith("err UCX cannot be released: UCX memory was mapped with ALLOCATE"), rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_unhandled_call_refuses(self):
+        self.start("plugin-tag.so")
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertIn("plugin-tag.so calls ucp_tag_send_nbx, which this library does not handle", rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+
+if __name__ == "__main__":
+    unittest.main()
