@@ -39,6 +39,7 @@ import (
 
 	"github.com/cucumber/godog"
 	"github.com/google/shlex"
+	"gopkg.in/yaml.v3"
 
 	"nvcf-bdd/dsl"
 	"nvcf-bdd/harness"
@@ -471,16 +472,144 @@ func TestMultiClusterUpFeatureFileWiresToSteps(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("godog suite status = %d", status)
 	}
-	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "compute-plane install") {
+	runs := suite.Runner.(*fakeRunner).runs
+	if !commandRanThatContains(runs, "compute-plane install") {
 		t.Fatal("compute-plane install CLI command was never invoked")
+	}
+	expected := map[string][]string{
+		"k3d-ncp-local-cp":        {"cassandra-system", "nats-system", "nvcf", "api-keys", "ess", "sis", "vault-system", "nvca-operator", "cert-manager"},
+		"k3d-ncp-local-compute-1": {"nvca-operator"},
+	}
+	if err := validatePullSecretContexts(runs, expected); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestSingleClusterHelmfileFeatureFileWiresToSteps runs
-// single-cluster-helmfile.feature against a fake runner. The fixture
-// the feature copies from is seeded into the wiring suite's RepoRoot
-// so the I copy / I update yaml chain has a real source file. The
-// fake runner is pre-loaded with canned JSON for the Helm release assertion.
+func validatePullSecretContexts(commands []string, expected map[string][]string) error {
+	writes := map[string]map[string]bool{}
+	for _, command := range commands {
+		if !strings.Contains(command, "manifest-pull-secret-") {
+			continue
+		}
+		args, err := shlex.Split(command)
+		if err != nil || len(args) == 0 {
+			return fmt.Errorf("cannot parse pull-secret apply command")
+		}
+		body, err := os.ReadFile(args[len(args)-1])
+		if err != nil {
+			return fmt.Errorf("read recorded pull-secret manifest: %w", err)
+		}
+		var manifest struct {
+			Kind     string `yaml:"kind"`
+			Type     string `yaml:"type"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+		}
+		if err := yaml.Unmarshal(body, &manifest); err != nil {
+			return fmt.Errorf("cannot decode recorded pull-secret manifest")
+		}
+		if manifest.Kind == "Namespace" {
+			continue
+		}
+		if manifest.Kind != "Secret" || manifest.Type != "kubernetes.io/dockerconfigjson" || manifest.Metadata.Name != "nvcr-pull-secret" {
+			return fmt.Errorf("recorded pull-secret apply is not the expected registry Secret")
+		}
+		if len(args) != 6 || args[0] != "kubectl" || args[1] != "--context" || args[3] != "apply" || args[4] != "-f" {
+			return fmt.Errorf("registry Secret apply must use an explicit Kubernetes context")
+		}
+		kubeContext, namespace := args[2], manifest.Metadata.Namespace
+		if !slices.Contains(expected[kubeContext], namespace) {
+			return fmt.Errorf("registry Secret applied to unexpected context %q or namespace %q", kubeContext, namespace)
+		}
+		if writes[kubeContext] == nil {
+			writes[kubeContext] = map[string]bool{}
+		}
+		writes[kubeContext][namespace] = true
+	}
+	for kubeContext, namespaces := range expected {
+		for _, namespace := range namespaces {
+			if !writes[kubeContext][namespace] {
+				return fmt.Errorf("registry Secret was not applied to context %q namespace %q", kubeContext, namespace)
+			}
+		}
+	}
+	return nil
+}
+
+func TestValidatePullSecretContexts(t *testing.T) {
+	dir := t.TempDir()
+	expected := map[string][]string{"control": {"nvcf"}, "compute": {"nvca-operator"}}
+	secret := func(namespace string) string {
+		path := filepath.Join(dir, "manifest-pull-secret-"+namespace+".yaml")
+		body := "kind: Secret\nmetadata:\n  name: nvcr-pull-secret\n  namespace: " + namespace + "\ntype: kubernetes.io/dockerconfigjson\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	namespace := filepath.Join(dir, "manifest-pull-secret-namespace.yaml")
+	if err := os.WriteFile(namespace, []byte("kind: Namespace\nmetadata:\n  name: nvcf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(context, path string) string { return "kubectl --context " + context + " apply -f " + path }
+	controlSecret := apply("control", secret("nvcf"))
+	computeSecret := apply("compute", secret("nvca-operator"))
+	for _, tc := range []struct {
+		name     string
+		commands []string
+		wantErr  bool
+	}{
+		{name: "both secrets", commands: []string{apply("control", namespace), controlSecret, computeSecret}},
+		{name: "namespace only", commands: []string{apply("control", namespace), apply("compute", namespace)}, wantErr: true},
+		{name: "missing control secret", commands: []string{apply("control", namespace), computeSecret}, wantErr: true},
+		{name: "missing compute secret", commands: []string{controlSecret, apply("compute", namespace)}, wantErr: true},
+		{name: "ambient context", commands: []string{"kubectl apply -f " + secret("nvcf"), computeSecret}, wantErr: true},
+		{name: "wrong context", commands: []string{apply("other", secret("nvcf")), computeSecret}, wantErr: true},
+		{name: "wrong namespace", commands: []string{apply("control", secret("other")), computeSecret}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePullSecretContexts(tc.commands, expected)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// icmsKeyHTTPFake models the API Keys and ICMS calls added to the Helmfile scenario.
+type icmsKeyHTTPFake struct {
+	next harness.HTTPClient
+}
+
+func (f *icmsKeyHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if strings.HasPrefix(rawURL, "http://api-keys.localhost:8080/v1/keys") &&
+		headers["Key-Issuer-Id"] == "icms-api" {
+		if method == "POST" {
+			return harness.HTTPResponse{Status: 200, Body: `{"id":"icms-key-1","value":"nvapi-icms-test"}`}, nil
+		}
+		return harness.HTTPResponse{Status: 204}, nil
+	}
+	if strings.HasPrefix(rawURL, "http://sis.localhost:8080/") {
+		if headers["Authorization"] == "Bearer nvapi-not-a-real-key" {
+			return harness.HTTPResponse{Status: 401}, nil
+		}
+		if headers["Authorization"] == "Bearer nvapi-icms-test" {
+			if method == "POST" {
+				if headers["Content-Type"] != "application/json" {
+					return harness.HTTPResponse{Status: 415}, nil
+				}
+				return harness.HTTPResponse{Status: 403}, nil
+			}
+			return harness.HTTPResponse{Status: 200, Body: `{}`}, nil
+		}
+	}
+	return f.next.Do(ctx, method, rawURL, headers, body)
+}
+
+// TestSingleClusterHelmfileFeatureFileWiresToSteps runs the Helmfile feature
+// against a fake runner with fixture files and Helm release responses.
 func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	const templateCommand = "make -C deploy/stacks/self-managed template HELMFILE_ENV=local-bdd"
 	const selectedFunctionStatusCommand = `/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml status --json`
@@ -521,7 +650,8 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		gatewayTransportCommand:  {ExitCode: 0, Stdout: "true"},
 		llmWorkerShutdownCommand: {ExitCode: 0, Stdout: "grace=120 prestop=sleep 60 drain=55000\n"},
 		"kubectl --context k3d-ncp-local get configmap/vanity-gateway-env -n nvcf -o jsonpath={.data.MAX_REQUEST_SIZE_BYTES}": {ExitCode: 0, Stdout: "67108864"},
-		gatewayServiceMonitorCommand: {ExitCode: 0, Stdout: "kind: ConfigMap\nmetadata:\n  name: llm-api-gateway\n"},
+		gatewayServiceMonitorCommand:                                 {ExitCode: 0, Stdout: "kind: ConfigMap\nmetadata:\n  name: llm-api-gateway\n"},
+		`/bin/bash -c 'date -u -d "+1 day" +%Y-%m-%dT%H:%M:%S.000Z'`: {ExitCode: 0, Stdout: "2030-01-01T00:00:00.000Z\n"},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke --request-body '{\"message\":\"bdd-echo\",\"repeats\":1}' --timeout 120 --poll-duration 5": {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"rawResponse\":\"bdd-echo\"}\n",
@@ -587,6 +717,10 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	writeProfileHandoffArtifact(t, suite.Config.RepoRoot)
 	writeHelmfileRegisterValues(t, suite.Config.RepoRoot)
 	seedFunctionAPIKey(t, home)
+	if err := os.WriteFile(filepath.Join(home, ".nvcf-cli.nvcf-cli-local.state"),
+		[]byte(`{"token":"admin-jwt","apiKey":"wiring-function-api-key"}`), 0o600); err != nil {
+		t.Fatalf("write NVCF CLI state: %v", err)
+	}
 
 	decisionRoutes := newDecisionRoutesFake("", &llmRoutingHTTPFake{seen: map[string]bool{}})
 	vanityShadow := newVanityShadowFake("", decisionRoutes)
@@ -594,7 +728,8 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	decisionRoutes.attach(runner, suite.Config.RepoRoot)
 	requestBody := newVanityRequestBodyFake("", vanityShadow)
 	requestBody.attach(runner)
-	suite.HTTP = requestBody
+	clusterGroups := &clusterGroupsHTTPFake{next: &icmsKeyHTTPFake{next: requestBody}, runner: runner}
+	suite.HTTP = clusterGroups
 	sc := steps.NewScenarioContext(suite)
 	featurePath := mustResolveFeaturePath(t, "single-cluster-helmfile.feature")
 	var out strings.Builder
@@ -648,6 +783,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		"--health-protocol GRPC --health-uri / --health-port 8001") {
 		t.Fatal("gRPC sample function was not configured with a gRPC health endpoint")
 	}
+	assertAPIKeyScenariosWiring(t, suite.Runner.(*fakeRunner).runs, clusterGroups)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"api-key generate --for function",
 		"--description bdd-load-tester-supreme") {
@@ -1472,6 +1608,7 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("godog suite status = %d\n%s", status, out.String())
 	}
+	assertFunctionDeploymentsWaitForICMSCapacity(t, suite.Runner.(*fakeRunner).runs)
 	environmentPath := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd.yaml")
 	for _, assertion := range []struct {
 		key  string
@@ -4673,6 +4810,87 @@ func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 			}
 		})
 	}
+}
+
+// assertAPIKeyScenariosWiring checks the cluster-groups and init key retention
+// scenarios: their keys are generated, the second init runs before the list
+// request, and no command that prints a secret keeps its stdout.
+func assertAPIKeyScenariosWiring(t *testing.T, runs []string, clusterGroups *clusterGroupsHTTPFake) {
+	t.Helper()
+	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-init-keeps-api-keys") {
+		t.Fatal("init key retention scenario did not generate its function API key")
+	}
+	if !clusterGroups.called {
+		t.Fatal("init key retention scenario did not list cluster groups with the saved function API key")
+	}
+	if !initRanAfter(clusterGroups.runsBeforeCall, "--description bdd-init-keeps-api-keys", "/usr/bin/nvcf-cli") {
+		t.Fatal("init key retention scenario must run init after generating its key and before listing cluster groups")
+	}
+	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-cluster-groups", "--scopes list_cluster_groups") {
+		t.Fatal("cluster groups scenario did not generate its scoped function API key")
+	}
+	// init prints the admin token and api-key generate prints the key, so
+	// every such command must drop stdout to keep secrets out of the logs.
+	for _, run := range runs {
+		prints := strings.HasSuffix(run, " init") || strings.Contains(run, " api-key generate ")
+		if strings.Contains(run, "/usr/bin/nvcf-cli --config ") && prints && !strings.Contains(run, `exec "$@" >/dev/null`) {
+			t.Fatalf("command prints a secret without dropping stdout: %s", run)
+		}
+	}
+}
+
+// clusterGroupsHTTPFake answers the cluster group list for the seeded
+// function API key and passes every other request to next. It records the
+// commands that ran before the list request so the test can check ordering.
+type clusterGroupsHTTPFake struct {
+	next           harness.HTTPClient
+	runner         *fakeRunner
+	called         bool
+	runsBeforeCall []string
+}
+
+func (f *clusterGroupsHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if method != http.MethodGet || rawURL != "http://api.localhost:8080/v2/nvcf/clusterGroups" {
+		return f.next.Do(ctx, method, rawURL, headers, body)
+	}
+	if headers["Authorization"] != "Bearer wiring-function-api-key" {
+		return harness.HTTPResponse{Status: http.StatusUnauthorized}, nil
+	}
+	f.called = true
+	f.runsBeforeCall = append([]string(nil), f.runner.runs...)
+	return harness.HTTPResponse{Status: http.StatusOK, Body: `{"clusterGroups":[]}`}, nil
+}
+
+// initRanAfter reports whether cli ran init, with the same --config, after the
+// first command containing marker.
+func initRanAfter(runs []string, marker, cli string) bool {
+	for i, run := range runs {
+		if !strings.Contains(run, marker) {
+			continue
+		}
+		config := cliConfigArg(run, cli)
+		if config == "" {
+			return false
+		}
+		want := cli + " --config " + config + " init"
+		for _, later := range runs[i+1:] {
+			if strings.HasSuffix(later, want) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// cliConfigArg returns the --config value that follows cli in command.
+func cliConfigArg(command, cli string) string {
+	_, rest, ok := strings.Cut(command, cli+" --config ")
+	if !ok {
+		return ""
+	}
+	config, _, _ := strings.Cut(rest, " ")
+	return config
 }
 
 func seedFunctionAPIKey(t *testing.T, home string) {

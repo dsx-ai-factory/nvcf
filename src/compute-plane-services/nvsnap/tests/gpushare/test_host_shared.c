@@ -75,8 +75,8 @@ static int dev, numa;
 /* Map h at a new VA with access for our GPU and for the CPU, as NCCL does. */
 static void map(CUmemGenericAllocationHandle h)
 {
-    CUmemAccessDesc d[2] = { { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE },
-                             { { CU_MEM_LOCATION_TYPE_HOST_NUMA, numa }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE } };
+    CUmemAccessDesc d[2] = { { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE },
+                             { { .type = CU_MEM_LOCATION_TYPE_HOST_NUMA, .id = numa }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE } };
     CK(cuMemAddressReserve(&va, SIZE, 0, 0, 0));
     CK(cuMemMap(va, SIZE, 0, h, 0));
     CK(cuMemSetAccess(va, SIZE, d, 2));

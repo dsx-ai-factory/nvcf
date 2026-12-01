@@ -46,6 +46,10 @@ const (
 	// BackendLabel is added by the recorder to every series. Callers never
 	// set it.
 	BackendLabel = "backend"
+	// PodLabel is added by the OTLP exporter to every series when the pod
+	// the process runs in is known, so series from pods of one function stay
+	// apart. Callers never set it.
+	PodLabel = "pod"
 	// MaxSeriesPerInstrument bounds label cardinality. Observations that would
 	// add a series past it are dropped.
 	MaxSeriesPerInstrument = 64
@@ -67,6 +71,8 @@ const (
 	LastSuccessTimestamp = "last_success_timestamp"
 	Uptime               = "uptime"
 
+	// RecordsUploaded counts rows once per segment after all destinations confirm.
+	RecordsUploaded   = "records_uploaded"
 	RecordsReceived   = "records_received"
 	RecordsUnreadable = "records_unreadable"
 	SubmitsAmbiguous  = "submits_ambiguous"
@@ -74,13 +80,19 @@ const (
 	JobsStranded      = "jobs_stranded"
 	SegmentsEvicted   = "segments_evicted"
 	QuarantineTripped = "quarantine_tripped"
+	// QuarantineResumed counts quarantine breaker trips that ended on their
+	// own after the resume time, so intake read new segments again.
+	QuarantineResumed = "quarantine_resumed"
 	SpoolUsedBytes    = "spool_used_bytes"
 	SpoolFreeBytes    = "spool_free_bytes"
 	PendingBytes      = "pending_bytes"
 	OldestPendingAge  = "oldest_pending_age"
-	BatchSegments     = "batch_segments"
-	BatchBytes        = "batch_bytes"
-	BatchSplits       = "batch_splits"
+	// OpenFileAge estimates the oldest wait in nonempty active files from
+	// their first observed modification time, retained across appends.
+	OpenFileAge   = "open_file_age"
+	BatchSegments = "batch_segments"
+	BatchBytes    = "batch_bytes"
+	BatchSplits   = "batch_splits"
 	// RecordsEvaluated counts records checked against suppression rules,
 	// RecordsSuppressed the records a rule acted on, and
 	// SuppressionHeaderPresent the evaluated records that carried a rule's
@@ -93,8 +105,31 @@ const (
 	// payload_complete is false.
 	RecordsIncomplete = "records_incomplete"
 	// JobStatusUnknown counts job status reads that returned a job status
-	// the core does not know. The job is not treated as finished.
+	// the core does not know. The job is treated as still running.
 	JobStatusUnknown = "job_status_unknown"
+	// SegmentsQuarantined counts segments moved to quarantine, by reason. A
+	// reason outside QuarantineReasons is counted as "unknown".
+	SegmentsQuarantined = "segments_quarantined"
+	// PrepareDuration times preparing one segment: reading it, suppression,
+	// redaction, and writing the transport. ExportLatency runs from when a
+	// segment was discovered to when its export was confirmed, once per
+	// segment. With Uploads and UploadDuration they give the rate, errors
+	// and duration of the export path.
+	PrepareDuration = "prepare_duration"
+	ExportLatency   = "export_latency"
+	// BackendCalls and BackendCallDuration count and time each HTTP call a
+	// backend makes through a transport from TransportReceiver, by
+	// operation and status class (2xx to 5xx, or error when no response
+	// came back): the rate, errors and duration of the calls behind one
+	// submit or status read.
+	BackendCalls        = "backend_calls"
+	BackendCallDuration = "backend_call.duration"
+	// PrepareMemoryWaits counts prepares that waited for room in the memory
+	// that concurrent prepares share for long lines.
+	PrepareMemoryWaits = "prepare_memory_waits"
+	// StartupFailures counts startup attempts that failed, by reason. The
+	// process stays up and retries, so this is how a stuck uploader shows.
+	StartupFailures = "startup_failures"
 )
 
 // Labels are the attributes of one observation, without BackendLabel.
@@ -111,7 +146,23 @@ type Instrument struct {
 	// Values enumerates the allowed values of a label key. A counter whose
 	// keys are all enumerated is preset to zero for every combination.
 	Values map[string][]string
+	// Buckets are a histogram's explicit upper bounds, chosen for its unit.
+	// Other kinds have none.
+	Buckets []float64
 }
+
+// Histogram boundaries by unit.
+var (
+	// secondsBuckets span a sub-second call to a confirmation a day later.
+	secondsBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200, 21600, 86400}
+	// stepBuckets span a few milliseconds for a small segment to an hour for
+	// one at the size limit on a slow volume.
+	stepBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600, 1800, 3600}
+	// bytesBuckets span 1 KiB to the 8 GiB a single job may carry.
+	bytesBuckets = []float64{1 << 10, 16 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30, 4 << 30, 8 << 30}
+	// countBuckets span one segment to the 500 files a single job may carry.
+	countBuckets = []float64{1, 2, 4, 8, 16, 32, 64, 128, 256, 512}
+)
 
 var allowedLabelKeys = map[string]bool{
 	BackendLabel:  true,
@@ -119,6 +170,7 @@ var allowedLabelKeys = map[string]bool{
 	"status":      true,
 	"reason":      true,
 	"record_type": true,
+	"operation":   true,
 	"scope":       true,
 	"stage":       true,
 	"kind":        true,
@@ -130,21 +182,46 @@ var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
 var outcome = map[string][]string{"status": {"success", "failure"}}
 
-// payloadRecords is the one record type that carries headers in Dynamo
-// v1.4.0, so the only one suppression evaluates.
+// HTTPStatusClasses are the status label values of BackendCalls.
+var HTTPStatusClasses = []string{"1xx", "2xx", "3xx", "4xx", "5xx", "error"}
+
+// RecordTypes are the record_type label values of RecordsReceived: the
+// event types Dynamo v1.4.0 writes, and "unknown" for any other line.
+var RecordTypes = []string{"request_end", "request_payload", "tool_start", "tool_end", "tool_error", "unknown"}
+
+// payloadRecords is the one record type that carries a request payload in
+// Dynamo v1.4.0.
 var payloadRecords = map[string][]string{"record_type": {"request_payload"}}
 
-// SuppressionActions are the action label values of RecordsSuppressed.
-var SuppressionActions = []string{"strip_payload", "drop_record"}
+// SuppressionActions are the action label values of RecordsSuppressed:
+// what a matching rule did, or "strip_unresolved" for a record strict
+// suppression stripped because the rule's header had no value.
+var SuppressionActions = []string{"strip_payload", "drop_record", "strip_unresolved"}
+
+// StartupFailureReasons are the reason label values of StartupFailures:
+// a setting the uploader refuses, the backend that could not be built, the
+// spool (directories, lock, journal), or anything else. A missing secrets
+// file is not one: the uploader starts and the backend waits for the file.
+var StartupFailureReasons = []string{"config", "backend", "spool", "other"}
+
+// QuarantineReasons are the reason label values of SegmentsQuarantined: the
+// reasons prepare, batching and the fault policy record, and the backend
+// fault reasons. "unknown" also counts any reason not listed here.
+var QuarantineReasons = []string{
+	"bad_records", "unreadable", "damaged", "unsupported_version", "too_large", "rejected", "retained",
+	"source_missing", "auth", "rate_limit", "timeout", "interrupted", "unavailable", "unknown",
+	"job_canceled", "not_found", "processing_failed", "upload_unconfirmed", "bad_response",
+}
 
 // The catalog keeps its own copies, so an exported value list changed later
 // cannot change it either.
 var catalog = cloneAll([]Instrument{
 	{Name: Uploads, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
-	{Name: UploadDuration, Kind: Histogram, Unit: "s"},
+	{Name: UploadDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"}, Values: outcome, Buckets: secondsBuckets},
 	{Name: SourceBytes, Kind: Counter, Unit: "By"},
 	{Name: TransportBytes, Kind: Counter, Unit: "By"},
-	{Name: ConfirmLatency, Kind: Histogram, Unit: "s"},
+	{Name: RecordsUploaded, Kind: Counter, Unit: "1"},
+	{Name: ConfirmLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: RecordsDropped, Kind: Counter, Unit: "1", Labels: []string{"record_type", "reason"}},
 	{Name: Deletions, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
 	{Name: PendingSegments, Kind: Gauge, Unit: "1"},
@@ -153,26 +230,41 @@ var catalog = cloneAll([]Instrument{
 	{Name: LastSuccessTimestamp, Kind: Gauge, Unit: "s"},
 	{Name: Uptime, Kind: Gauge, Unit: "s"},
 
-	{Name: RecordsReceived, Kind: Counter, Unit: "1", Labels: []string{"record_type"}},
+	{Name: RecordsReceived, Kind: Counter, Unit: "1", Labels: []string{"record_type"},
+		Values: map[string][]string{"record_type": RecordTypes}},
 	{Name: RecordsUnreadable, Kind: Counter, Unit: "1", Labels: []string{"reason"}},
 	{Name: SubmitsAmbiguous, Kind: Counter, Unit: "1"},
 	{Name: AuthFailures, Kind: Counter, Unit: "1", Labels: []string{"stage"}, Values: map[string][]string{"stage": {"token", "api"}}},
 	{Name: JobsStranded, Kind: Counter, Unit: "1"},
 	{Name: SegmentsEvicted, Kind: Counter, Unit: "1"},
 	{Name: QuarantineTripped, Kind: Counter, Unit: "1"},
+	{Name: QuarantineResumed, Kind: Counter, Unit: "1"},
 	{Name: SpoolUsedBytes, Kind: Gauge, Unit: "By"},
 	{Name: SpoolFreeBytes, Kind: Gauge, Unit: "By"},
 	{Name: PendingBytes, Kind: Gauge, Unit: "By"},
 	{Name: OldestPendingAge, Kind: Gauge, Unit: "s"},
-	{Name: BatchSegments, Kind: Histogram, Unit: "1"},
-	{Name: BatchBytes, Kind: Histogram, Unit: "By"},
+	{Name: OpenFileAge, Kind: Gauge, Unit: "s"},
+	{Name: BatchSegments, Kind: Histogram, Unit: "1", Buckets: countBuckets},
+	{Name: BatchBytes, Kind: Histogram, Unit: "By", Buckets: bytesBuckets},
 	{Name: BatchSplits, Kind: Counter, Unit: "1"},
-	{Name: RecordsEvaluated, Kind: Counter, Unit: "1", Labels: []string{"record_type"}, Values: payloadRecords},
+	{Name: RecordsEvaluated, Kind: Counter, Unit: "1", Labels: []string{"record_type"},
+		Values: map[string][]string{"record_type": RecordTypes}},
 	{Name: RecordsSuppressed, Kind: Counter, Unit: "1", Labels: []string{"rule", "action"},
 		Values: map[string][]string{"action": SuppressionActions}},
 	{Name: SuppressionHeaderPresent, Kind: Counter, Unit: "1", Labels: []string{"rule"}},
 	{Name: RecordsIncomplete, Kind: Counter, Unit: "1", Labels: []string{"record_type"}, Values: payloadRecords},
 	{Name: JobStatusUnknown, Kind: Counter, Unit: "1"},
+	{Name: BackendCalls, Kind: Counter, Unit: "1", Labels: []string{"operation", "status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}},
+	{Name: BackendCallDuration, Kind: Histogram, Unit: "s", Labels: []string{"operation", "status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}, Buckets: stepBuckets},
+	{Name: SegmentsQuarantined, Kind: Counter, Unit: "1", Labels: []string{"reason"},
+		Values: map[string][]string{"reason": QuarantineReasons}},
+	{Name: PrepareDuration, Kind: Histogram, Unit: "s", Buckets: stepBuckets},
+	{Name: ExportLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
+	{Name: PrepareMemoryWaits, Kind: Counter, Unit: "1"},
+	{Name: StartupFailures, Kind: Counter, Unit: "1", Labels: []string{"reason"},
+		Values: map[string][]string{"reason": StartupFailureReasons}},
 })
 
 var byName = func() map[string]Instrument {
@@ -197,6 +289,7 @@ func Lookup(name string) (Instrument, bool) {
 // clone returns a copy of i that shares no slice or map with it.
 func (i Instrument) clone() Instrument {
 	i.Labels = slices.Clone(i.Labels)
+	i.Buckets = slices.Clone(i.Buckets)
 	if i.Values != nil {
 		values := make(map[string][]string, len(i.Values))
 		for key, list := range i.Values {
@@ -228,7 +321,7 @@ type Metrics interface {
 
 // ValidLabelValue reports whether value is a short lowercase token, the only
 // shape a label value may take. Packages that define label values at startup,
-// such as the backend name or a leftover kind, check them with it.
+// such as the backend name, check them with it.
 func ValidLabelValue(value string) error {
 	if !labelValuePattern.MatchString(value) {
 		return fmt.Errorf("telemetry label value %q must match %s", value, labelValuePattern)
@@ -297,8 +390,10 @@ func presetLabels(instrument Instrument) []Labels {
 }
 
 // Preset records zero for every counter series known before any traffic, so
-// the first export already shows them.
+// the first export already shows them. OpenFileAge starts at zero until
+// the first successful metadata scan.
 func Preset(m Metrics) {
+	m.Set(OpenFileAge, 0, nil)
 	for _, instrument := range catalog {
 		if instrument.Kind != Counter {
 			continue

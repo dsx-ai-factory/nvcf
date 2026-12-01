@@ -171,7 +171,9 @@ global:
 
 # One profile installs and configures the shared observability stack for the
 # selected planes. Self-managed control-plane installs need no other
-# observability flags.
+# observability flags. The image defaults of the observability releases live in
+# deploy/stacks/observability/environments/base.yaml; override them here under
+# the forwarded keys (collector, opentelemetryOperator, victoriaMetrics).
 observability:
   profile: control
 
@@ -231,6 +233,13 @@ nvctApi:
 #       registry: <your-registry>
 #       repository: <your-repository>/alpine-k8s
 #       tag: "1.37.0"
+#
+# The account-bootstrap hook Job runs on install and upgrade and creates the
+# NVCF account if it does not exist. When the account is provisioned another
+# way, set api.accountBootstrap.enabled: false. Unset, the API chart default
+# (true) applies:
+#   accountBootstrap:
+#     enabled: false
 
 # The bundled upgrade receipt uses its chart's public upstream helper image.
 # Global NVCF image settings do not select this third-party image. To use a
@@ -583,6 +592,10 @@ addons:
       llmGatewayEndpoint: http://llm-api-gateway.nvcf.svc.cluster.local:8080
       # Model API request body limit in bytes (25 MiB). Must be positive.
       maxRequestSizeBytes: 26214400
+      # Optional larger limit for model API requests forwarded as they arrive.
+      # Unset means equal to maxRequestSizeBytes. Set it only with a chart
+      # that has vanityGateway.config.maxStreamedRequestSizeBytes.
+      # maxStreamedRequestSizeBytes: 67108864
       # Empty by default because the Vanity Gateway chart does not create Vault
       # Agent injection. Set this only when another component mounts the secrets
       # file into the pod.
@@ -751,6 +764,10 @@ ingress:
         routeAnnotations: {}
       invocation:
         routeAnnotations: {}
+      # The LLM routes, llm.<domain> (llmApiGateway) and llm.invocation.<domain>
+      # (llmInvocation), follow addons.llm.enabled. Set enabled: false on either
+      # to keep it off while the add-on is on, for example when callers reach
+      # the gateway in-cluster.
       llmInvocation:
         routeAnnotations: {}
       vanityGateway:

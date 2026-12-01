@@ -188,6 +188,9 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	// (groupSpanBudget).
 	spans := make([]int64, len(req.Members))
 	spanKnown := make([]bool, len(req.Members))
+	// metas[i] is rank i's checkpoint metadata, for the learned span when
+	// a rank has no span of its own (learnedGroupSpan).
+	metas := make([]*CheckpointMetadata, len(req.Members))
 	bases := make([]string, len(req.Members))
 	// Every node fetches its rank's checkpoint at once: each is the size of
 	// its rank's GPU memory.
@@ -219,6 +222,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			}
 			if md.GPUShareGroup != nil && !md.GPUShareGroup.Companion {
 				spans[i], spanKnown[i] = fetchRestoreSpan(ctx, fabricHTTPClient, base, m.CheckpointID)
+				metas[i] = md
 			}
 			entries[i] = groupRestoreEntry{Name: name, OldIP: md.SourcePodIP, NewIP: newIPs[i], Group: md.GPUShareGroup}
 			res.Members[i] = GroupRestoreMemberResult{CheckpointID: m.CheckpointID, Pod: name, OldIP: md.SourcePodIP, NewIP: newIPs[i]}
@@ -238,12 +242,31 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
 	var rankSpans []int64
 	var rankKnown []bool
+	var rankMetas []*CheckpointMetadata
 	for i := range req.Members {
 		if !entries[i].Group.Companion {
 			rankSpans, rankKnown = append(rankSpans, spans[i]), append(rankKnown, spanKnown[i])
+			rankMetas = append(rankMetas, metas[i])
 		}
 	}
 	groupSpan := groupRestoreSpan(rankSpans, rankKnown)
+	// spanLearned: the ranks' span is the cluster's learned one, which each
+	// rank's estimate bounds.
+	spanLearned := false
+	if groupSpan == groupSpanUnknown && len(rankMetas) > 0 {
+		// A rank new to its node: the cluster's learned span, but never
+		// less than a rank's own last span (which is then the span, not
+		// bounded by an estimate).
+		if ms := a.learnedGroupSpan(ctx, rankMetas, log); ms != groupSpanUnknown {
+			spanLearned = true
+			for i, known := range rankKnown {
+				if known && rankSpans[i] >= ms {
+					ms, spanLearned = rankSpans[i], false
+				}
+			}
+			groupSpan = ms
+		}
+	}
 	log.WithField("rankSpanMs", groupSpan).Info("group restore: starting every member's restore")
 
 	// c-e. Restore every pod and unlock them together. The GPU ranks go
@@ -279,6 +302,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				GPUShareFabricSession:    res.Session,
 				InetAddrMap:              addrMap,
 				GroupRestoreSpanMS:       rankSpan(entries[i].Group, groupSpan),
+				GroupRestoreSpanLearned:  spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})
 			mu.Lock()
 			defer mu.Unlock()
@@ -308,7 +332,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		if !awaitRestored(ctx, members, ranks, done) {
 			mu.Lock()
 			for _, i := range companions {
-				res.Members[i].Error = "not restored: a GPU rank of the instance did not restore"
+				res.Members[i].Error = companionNotRestored
 				finished[i] = true
 			}
 			mu.Unlock()
@@ -360,6 +384,14 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
 	}
+	if nixlResumeUnavailable(res.Members) {
+		// A member's node cannot bring its paused NIXL KV connector back:
+		// it refused before CRIU ran, and the others failed with it. The
+		// checkpoint is not at fault. The members' errors are strings, so
+		// the sentinel is wrapped here, for recordFailure to count a node
+		// refusal rather than a stall.
+		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed("group restore", res.Session, len(res.Members), failed))
+	}
 	failure := &groupRestoreFailure{err: membersFailed("group restore", res.Session, len(res.Members), failed)}
 	var faults []gpuFault
 	for _, m := range res.Members {
@@ -402,6 +434,39 @@ func (e *groupRestoreFailure) Unwrap() []error {
 		return []error{e.err, e.fault}
 	}
 	return []error{e.err}
+}
+
+// nixlResumeUnavailable reports whether the group's restore did not run,
+// as far as its capture goes: a member refused it before CRIU because its
+// node cannot resume the NIXL KV connector (errNIXLResumeUnavailable, as
+// text from its agent), and every other member that failed was aborted
+// for it (openHeldGPUOnUnlock, or no unlock in time). Another member that
+// failed on its own makes the failure that member's.
+func nixlResumeUnavailable(members []GroupRestoreMemberResult) bool {
+	refused := false
+	for _, m := range members {
+		switch {
+		case m.Error == "":
+		case strings.Contains(m.Error, errNIXLResumeUnavailable.Error()):
+			refused = true
+		case !abortedByAPeer(m.Error):
+			return false
+		}
+	}
+	return refused
+}
+
+// companionNotRestored is the error of a companion (a member without GPU
+// state) not restored because a GPU rank of its instance did not.
+const companionNotRestored = "not restored: a GPU rank of the instance did not restore"
+
+// abortedByAPeer reports whether a member's restore error (text from its
+// agent) says it failed because another member did; a companion that was
+// never launched for a rank's failure counts.
+func abortedByAPeer(e string) bool {
+	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
+		strings.Contains(e, "the other pods did not finish restoring") ||
+		e == companionNotRestored
 }
 
 // allRefusedAsRestored reports whether every member refused the restore

@@ -30,8 +30,8 @@ func TestCatalogNamesAreUniqueAndLabelsBounded(t *testing.T) {
 			if !allowedLabelKeys[key] {
 				t.Fatalf("instrument %q uses label %q outside the bounded set", instrument.Name, key)
 			}
-			if key == BackendLabel {
-				t.Fatalf("instrument %q lists %q; every series carries it already", instrument.Name, BackendLabel)
+			if key == BackendLabel || key == PodLabel {
+				t.Fatalf("instrument %q lists %q; every series carries it already", instrument.Name, key)
 			}
 		}
 		for key := range instrument.Values {
@@ -44,8 +44,8 @@ func TestCatalogNamesAreUniqueAndLabelsBounded(t *testing.T) {
 
 func TestCatalogNamesAreBackendNeutral(t *testing.T) {
 	for _, instrument := range Instruments() {
-		backends := []string{"s3"}
-		for _, backend := range []config.Backend{config.BackendKratos, config.BackendObjectStore, config.BackendDebug} {
+		backends := []string{"s3", "example"}
+		for _, backend := range []config.Backend{config.BackendObjectStore, config.BackendDebug} {
 			backends = append(backends, string(backend))
 		}
 		for _, backend := range backends {
@@ -65,6 +65,7 @@ func TestCatalogCoversRequiredInstruments(t *testing.T) {
 		JobsStranded, SegmentsEvicted, QuarantineTripped,
 		SpoolUsedBytes, SpoolFreeBytes, PendingBytes, OldestPendingAge,
 		BatchSegments, BatchBytes, BatchSplits,
+		PrepareDuration, ExportLatency, PrepareMemoryWaits,
 	}
 	for _, name := range required {
 		if _, ok := Lookup(name); !ok {
@@ -111,8 +112,8 @@ func TestMemoryRecordsEachKind(t *testing.T) {
 	m.Add(Uploads, 1, Labels{"status": "success"})
 	m.Set(PendingSegments, 7, nil)
 	m.Set(PendingSegments, 4, nil)
-	m.Observe(UploadDuration, 1.5, nil)
-	m.Observe(UploadDuration, 0.5, nil)
+	m.Observe(UploadDuration, 1.5, Labels{"status": "success"})
+	m.Observe(UploadDuration, 0.5, Labels{"status": "success"})
 
 	if got, _ := m.Value(Uploads, Labels{"status": "success"}); got != 3 {
 		t.Errorf("uploads{success} = %v, want 3", got)
@@ -120,7 +121,7 @@ func TestMemoryRecordsEachKind(t *testing.T) {
 	if got, _ := m.Value(PendingSegments, nil); got != 4 {
 		t.Errorf("pending_segments = %v, want 4", got)
 	}
-	count, sum, ok := m.Histogram(UploadDuration, nil)
+	count, sum, ok := m.Histogram(UploadDuration, Labels{"status": "success"})
 	if !ok || count != 2 || sum != 2 {
 		t.Errorf("upload.duration = count %d sum %v ok %v, want 2, 2, true", count, sum, ok)
 	}
@@ -263,4 +264,32 @@ func TestChangingAReturnedInstrumentDoesNotChangeValidation(t *testing.T) {
 	if err := Validate(Counter, Uploads, 1, Labels{"request_id": "a"}); err == nil {
 		t.Fatal("Validate accepted a request_id label after a returned copy was changed")
 	}
+}
+
+func TestOpenFileAgeIsPresetWithoutExtraLabels(t *testing.T) {
+	m := newMemory(t)
+	instrument, ok := Lookup("open_file_age")
+	if !ok || instrument.Kind != Gauge || instrument.Unit != "s" || len(instrument.Labels) != 0 {
+		t.Fatalf("open_file_age = %+v, %v; want a gauge in seconds without labels", instrument, ok)
+	}
+	if value, ok := m.Value("open_file_age", nil); !ok || value != 0 {
+		t.Fatalf("initial open_file_age = %v, %v; want 0, true", value, ok)
+	}
+}
+
+func TestRecordsUploadedCatalogAndPreset(t *testing.T) {
+	t.Run("catalog", func(t *testing.T) {
+		instrument, ok := Lookup("records_uploaded")
+		if !ok {
+			t.Fatal("records_uploaded is missing from the catalog")
+		}
+		if instrument.Name != "records_uploaded" || instrument.Kind != Counter || instrument.Unit != "1" || len(instrument.Labels) != 0 {
+			t.Errorf("instrument = %+v, want records_uploaded counter with unit 1 and no labels", instrument)
+		}
+	})
+	t.Run("preset", func(t *testing.T) {
+		if got, ok := newMemory(t).Value("records_uploaded", nil); !ok || got != 0 {
+			t.Errorf("records_uploaded = %v, present %v; want 0, true", got, ok)
+		}
+	})
 }

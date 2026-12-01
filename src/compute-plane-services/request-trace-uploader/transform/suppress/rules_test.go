@@ -5,15 +5,16 @@ package suppress
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform/compat"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform/jsonvalue"
 )
 
 func namedRules() Config {
 	return Config{Rules: []Rule{
 		{Name: "tenants", Headers: []string{"x-tenant"}, Values: []string{"t1"}, Action: DropRecord},
-		{Name: "nca_id", Headers: DefaultHeaders, Values: []string{"acme"}, Action: StripPayload, NCAID: true},
+		{Name: "nca_id", Headers: ncaHeaders, Values: []string{"acme"}, Action: StripPayload, NCAID: true},
 	}}
 }
 
@@ -106,7 +107,7 @@ func TestConfigValidateRejectsBadNamesAndPolicies(t *testing.T) {
 		cfg  Config
 	}{
 		{name: "duplicate rule name", cfg: Config{Rules: []Rule{
-			{Name: "a", Headers: DefaultHeaders, Values: []string{"x"}, Action: StripPayload},
+			{Name: "a", Headers: ncaHeaders, Values: []string{"x"}, Action: StripPayload},
 			{Name: "a", Headers: []string{"x-tenant"}, Values: []string{"y"}, Action: DropRecord},
 		}}},
 		{name: "unknown headerless policy", cfg: Config{Headerless: "reject"}},
@@ -158,7 +159,7 @@ func TestStubFromAnotherRuleCarriesNoIdentifier(t *testing.T) {
 			if outcome.Action != StripPayload || outcome.Rule != "users" {
 				t.Fatalf("outcome = %+v, want stripPayload by rule users", outcome)
 			}
-			if encoded := string(compat.Encode(got)); encoded != tt.want {
+			if encoded := string(jsonvalue.Encode(got)); encoded != tt.want {
 				t.Fatalf("stub = %s\nwant   %s", encoded, tt.want)
 			}
 		})
@@ -168,12 +169,12 @@ func TestStubFromAnotherRuleCarriesNoIdentifier(t *testing.T) {
 // The NCA id rule keeps the earlier uploader's stub byte for byte, whatever
 // the rule is named.
 func TestNCAIDRuleStubRecordsTheID(t *testing.T) {
-	cfg := FromIDs([]string{"acme"})
+	cfg := FromIDs([]string{"acme"}, ncaHeaders...)
 	cfg.Rules[0].Name = "nca_id"
 	engine := mustEngine(t, cfg)
 	got, _ := engine.Apply(mustDecode(t, `{"event_type":"request_payload","payload":{"request_id":"r1","http_request_headers":{"nvcf-ncaid":"acme"}}}`))
 	want := `{"event_type":"request_payload","payload":{"request_id":"r1","payload_complete":false,"payload_drop_reason":"nca_id","payload_suppressed":true,"suppression_reason":"nca_id","nca_id":"acme","http_request_headers":{"nvcf-ncaid":"acme"}}}`
-	if encoded := string(compat.Encode(got)); encoded != want {
+	if encoded := string(jsonvalue.Encode(got)); encoded != want {
 		t.Fatalf("stub = %s\nwant   %s", encoded, want)
 	}
 }
@@ -183,11 +184,43 @@ func TestNCAIDRuleStubRecordsTheID(t *testing.T) {
 // a stub.
 func TestDropBeatsStripWhenBothMatch(t *testing.T) {
 	engine := mustEngine(t, Config{Rules: []Rule{
-		{Name: "nca_id", Headers: DefaultHeaders, Values: []string{"acme"}, Action: StripPayload, NCAID: true},
+		{Name: "nca_id", Headers: ncaHeaders, Values: []string{"acme"}, Action: StripPayload, NCAID: true},
 		{Name: "tenants", Headers: []string{"x-tenant"}, Values: []string{"t1"}, Action: DropRecord},
 	}})
 	got, outcome := engine.Apply(mustDecode(t, `{"event_type":"request_payload","payload":{"http_request_headers":{"nvcf-ncaid":"acme","x-tenant":"t1"}}}`))
 	if got != nil || outcome.Action != DropRecord || outcome.Rule != "tenants" || outcome.ID != "t1" {
 		t.Fatalf("got = %v outcome = %+v, want the record dropped by tenants", got, outcome)
+	}
+}
+
+// Validate errors give positions, never configured text, which can hold
+// customer identifiers.
+func TestConfigValidateErrorsQuoteNoConfiguredText(t *testing.T) {
+	rule := func(name, header string, action Action) Rule {
+		return Rule{Name: name, Headers: []string{header}, Values: []string{"t1"}, Action: action}
+	}
+	tests := []struct {
+		name   string
+		cfg    Config
+		quoted string
+	}{
+		{name: "repeated rule name", quoted: "acme-rule", cfg: Config{Rules: []Rule{
+			rule("acme-rule", "x-tenant", DropRecord), rule("acme-rule", "x-org", DropRecord),
+		}}},
+		{name: "unknown action", quoted: "acme-action", cfg: Config{Rules: []Rule{rule("a", "x-tenant", "acme-action")}}},
+		{name: "upper case header", quoted: "X-Acme", cfg: Config{Rules: []Rule{rule("a", "X-Acme", DropRecord)}}},
+		{name: "header that is not a header name", quoted: "acme header", cfg: Config{Rules: []Rule{rule("a", "acme header", DropRecord)}}},
+		{name: "unknown headerless policy", quoted: "acme-policy", cfg: Config{Headerless: "acme-policy"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.cfg.Validate()
+			if err == nil {
+				t.Fatal("Validate() error = nil, want an error")
+			}
+			if strings.Contains(err.Error(), tt.quoted) {
+				t.Fatalf("Validate() error = %q, quotes %q", err, tt.quoted)
+			}
+		})
 	}
 }

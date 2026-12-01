@@ -43,6 +43,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1930,12 +1932,44 @@ func TestHijackHandlerCountsShutdownRejection(t *testing.T) {
 	if _, err := http.ReadResponse(reader, nil); err != nil {
 		t.Fatalf("failed to read CONNECT response %s", err)
 	}
-	// The tunnel is closed once registration fails, and the handler has
-	// returned, so the deferred counter update has run.
+	// The tunnel is closed once registration fails.
 	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected the worker's connection to be closed, got %v", err)
 	}
+	// The handler closes the tunnel before its deferred counter update runs, so
+	// the worker can see EOF before the count is recorded. Wait for it.
+	deadline := time.Now().Add(5 * time.Second)
+	for testutil.ToFloat64(counter)-before < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
 	if got := testutil.ToFloat64(counter) - before; got != 1 {
 		t.Fatalf("expected one %s CONNECT, got %v", metrics.ConnectRegisterFailed, got)
+	}
+}
+
+// A new session has no incoming request ID, so a dispatch failure logs the
+// minted request ID and the caller's NCA ID.
+func TestDispatchFailureLogsTheMintedRequest(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+	minted := invocation.WorkerAuth{Token: "token", RequestId: uuid.New(), FunctionId: testFunctionId, FunctionVersionId: testFunctionVersionId, CallerNcaId: "caller-nca"}
+	director := NewStreamDirector(FunctionInvokerFunc(func(_ context.Context, _ net.Conn, _, _, _ string, _ *uuid.UUID, onWorkerAuth func(invocation.WorkerAuth)) (invocation.Result, context.CancelFunc, error) {
+		onWorkerAuth(minted)
+		return invocation.Result{}, nil, errors.New("publish failed")
+	}))
+	defer director.Close()
+
+	_, err := director.getAndInitWorkerConnection(context.Background(), worker.NewConnectionTrackingConn(&net.TCPConn{}), "Bearer test-auth", testFunctionId, testFunctionVersionId, nil)
+
+	if err == nil {
+		t.Fatal("expected the dispatch failure to be returned")
+	}
+	entries := logs.FilterMessage("failed to open stateful work request").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected one failure log, got %d", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["dispatched request id"] != minted.RequestId.String() || fields["caller_nca_id"] != "caller-nca" {
+		t.Errorf("failure log fields = %v", fields)
 	}
 }

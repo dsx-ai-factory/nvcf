@@ -249,7 +249,11 @@ Pylon may return retryable `429` with
 By default it does so only when its local queue estimate exceeds Stargate's by
 at least 10 s and at least 4 times (`--pylon-queue-mismatch-min-delta-ms`,
 `--pylon-queue-mismatch-tolerance-factor`). Stargate's estimate lags behind
-Pylon's under load, so smaller differences are expected.
+Pylon's under load, so smaller differences are expected. Pylon skips the check
+while a model's input rate is still the configured `--initial-input-tps` (also
+after a calibration fallback), because that rate is not measured. The first
+measured rate ends this window. Pylon counts these admissions as
+`unmeasured_rate` in `pylon_queue_admission_decisions_total`.
 
 Pylon marks a model server error retryable from the response head, before any
 output reaches Stargate. By default it marks `529` and `503`
@@ -275,6 +279,19 @@ up to `--pylon-first-output-timeout-ms` (default 300000) for the first streamed
 output and `--pylon-output-chunk-timeout-ms` (default 30000) between outputs.
 The two waits run one after the other, so a single attempt can wait for their
 sum before its first output, and each retry can wait that long again.
+
+When a reverse-tunnel Pylon gets SIGTERM, it closes its registrations, accepts
+new tunnel streams for up to 2 s more, waits for in-flight requests, and keeps a raw
+QUIC tunnel open up to 1 s after its last request.
+`--pylon-shutdown-drain-timeout-ms` (default 90000) bounds all of these,
+counted from the signal. Pylon then needs up to 5 s more to stop, so set the
+timeout at least 5 s below the pod's termination grace period. With the
+default, the grace period must be at least 95 s, which is longer than the
+Kubernetes default of 30 s. For LLM container functions, NVCA sets the
+timeout from its inference stop pause. To check the timeout, read the
+`pylon drain finished` line that Pylon logs when the drain ends. An `outcome`
+of `timed_out` with `requests_cut_off` above 0 means requests were still
+running when the timeout expired, so the timeout is too short.
 
 Gateway rules:
 

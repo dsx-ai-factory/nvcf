@@ -752,6 +752,15 @@ api.accountBootstrap.registryCredentials): ACR (Azure), ECR (AWS), NVCR
 
 </Note>
 
+The API chart's account-bootstrap hook Job runs on install and upgrade and
+creates the default NVCF account with these registry credentials if it does not
+exist. If the account is provisioned another way, set
+`api.accountBootstrap.enabled: false` in `environments/<environment>.yaml` to
+skip the Job. The value must be a YAML boolean. This also removes the
+`nvcf-api-account-bootstrap` ServiceAccount, which the token steps in
+[Update NVCF Account Quota Limits](./runbooks/update-nvcf-account-quota-limits.md)
+use.
+
 #### Generating Base64-encoded Registry Credentials
 
 Registry credentials must be base64-encoded in the format `username:password`. For detailed instructions on setting up credentials for specific registries (including IAM user creation for ECR), see [third-party-registries-self-hosted](./third-party-registries.md).
@@ -768,10 +777,15 @@ printf '%s' '$oauthtoken:YOUR_NGC_API_KEY' | base64 | tr -d '\n'
 
 <Tab title="Amazon ECR">
 
-For AWS ECR, NVCF requires permanent IAM credentials. You must first create a
-dedicated IAM user with ECR permissions. See
+For AWS ECR, an NVCF registry credential requires permanent IAM credentials.
+You must first create a dedicated IAM user with ECR permissions. See
 [ecr-registry-setup](./third-party-registries.md) for complete setup
 instructions.
+
+If your organization does not allow long-lived IAM user keys, leave ECR out of
+the bootstrap list. Instead, give the cluster its own access to ECR and turn off
+ECR validation in NVCF. See
+[Turn off validation for a supported registry](./registry-validation.md).
 
 Once you have created the IAM user and obtained the access keys:
 
@@ -1166,6 +1180,28 @@ The stack passes this value to the chart's
 variable `MAX_REQUEST_SIZE_BYTES`. Invalid or non-positive values are rejected.
 The limit covers model API POST routes, including image endpoints. Generic
 vanity pass-through routes and private-model lookup response limits are unchanged.
+
+Requests the gateway forwards as they arrive can have a larger limit, because
+the gateway holds only their first 64 KiB. Set
+`addons.vanityGateway.config.maxStreamedRequestSizeBytes` to allow them more,
+for example 64 MiB while other requests keep 25 MiB:
+
+```yaml
+addons:
+  vanityGateway:
+    enabled: true
+    config:
+      maxStreamedRequestSizeBytes: 67108864
+```
+
+Unset, it equals `maxRequestSizeBytes`. It must be at least
+`maxRequestSizeBytes`, and above it only when `maxRequestSizeBytes` is at least
+65536; the gateway stops at startup otherwise. Multipart, LLM Gateway, shadowed
+and other requests the gateway reads in full keep `maxRequestSizeBytes`. The
+stack passes it to the chart's `vanityGateway.config.maxStreamedRequestSizeBytes`,
+which sets `MAX_STREAMED_REQUEST_SIZE_BYTES`. Set it only with a Vanity Gateway
+chart that has this key, and remove it before rolling the chart back to an
+older version.
 
 `helmfile apply` updates the gateway ConfigMap, but running pods keep the old
 environment until they restart. A change to pod resources, such as the memory

@@ -87,6 +87,14 @@ type criuAutoRestorer struct {
 	// agentWaitSince: leader pod UID -> when its capture first found a
 	// node of the instance whose agent is not running yet.
 	agentWaitSince sync.Map
+	// bundleMissSince: placeholder pod UID/version -> when a fetch first
+	// found that version on no peer, unbroken since; bundleFailingSince:
+	// -> when its fetch first failed, for any reason (bundle_versions.go).
+	bundleMissSince    sync.Map
+	bundleFailingSince sync.Map
+	// bundleServed: placeholder pod UID/version -> struct{}: a peer served
+	// the version while its fetch was failing, so it exists.
+	bundleServed sync.Map
 	// fetchBundle fetches a bundle version from a peer; nil: the agent's
 	// own (tests stub it).
 	fetchBundle func(ctx context.Context, id string) error
@@ -193,7 +201,7 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	if _, done := c.attempted.LoadOrStore(pod.UID, struct{}{}); done {
 		return
 	}
-	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation])
+	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation], kubeDiscoveryRank(pod))
 }
 
 // admitted reports whether the restorer may act on pod's restore
@@ -253,7 +261,8 @@ func (c *criuAutoRestorer) prefetch(ctx context.Context, pod *corev1.Pod) {
 	}()
 }
 
-func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid types.UID, id, container, groupKey string) {
+func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid types.UID, id, container, groupKey string, kube bool) {
+	defer metrics.Active("restore")()
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "checkpoint": id, "container": container})
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
@@ -261,7 +270,30 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
 	err := func() error {
-		_, err := a.restoreProbed(rctx, RestoreRequest{
+		if why := c.driverMismatch(rctx, groupKey); why != "" {
+			// Not run, and not held against the capture: the replacement is
+			// admitted under the cluster's drivers as they are now.
+			return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+		}
+		// Before the restore, as a group's (kube_discovery.go): a worker
+		// that registers through Kubernetes is routed to only once its
+		// registration names this pod.
+		if kube {
+			if groupKey == "" {
+				return fmt.Errorf("%w: a worker that registers through Kubernetes restores only from a group record, which keeps its registration", errCheckpointUnavailable)
+			}
+			p, gerr := a.kubeClient.CoreV1().Pods(ns).Get(rctx, pod, metav1.GetOptions{})
+			if gerr == nil && p.UID != uid {
+				gerr = fmt.Errorf("pod %s/%s was replaced", ns, pod)
+			}
+			if gerr != nil {
+				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
+			}
+			if werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p}); werr != nil {
+				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
+			}
+		}
+		_, err := restoreForRequest(a, rctx, RestoreRequest{
 			CheckpointID:             id,
 			PlaceholderNamespace:     ns,
 			PlaceholderPodName:       pod,
@@ -285,7 +317,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		took, now := time.Since(t0), time.Now()
 		record(func(d map[string]string) bool {
 			changed := recordRestored(d, id, string(uid)+"/"+container)
-			return recordRestoreHistory(d, id, now, took) || changed
+			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
 		return
 	}
@@ -308,7 +340,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		outcome = metrics.RestoreGPUFault
 	}
 	c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, outcome, err, 0, log)
+	inPlace := false
 	switch {
+	case errors.Is(err, errNIXLResumeUnavailable):
+		// The node's, not the checkpoint's nor the configuration's: not a
+		// stall (recordFailure). The pod starts cold in place, where a
+		// replacement could land on this node again.
+		log.WithError(err).Warn("CRIU auto-restore refused: this node cannot resume the pod's NIXL KV connector; the pod starts cold in place")
+		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case fault != nil:
 		log.WithError(err).Warn("CRIU auto-restore failed on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
 		record(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
@@ -323,7 +363,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	default:
 		log.WithError(err).Error("CRIU auto-restore failed; its capture was verified, so it is kept and the replacement restores from it again")
 	}
-	a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, log) {
+		releaseNotServing(err)
+	}
 }
 
 func (a *Agent) criuFailedNamespace() string {
@@ -443,6 +485,22 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		// recreate, starts the workload in place with it.
 		if b, err := json.Marshal(entry); err == nil {
 			m.SourcePodMeta[webhook.ColdEntrypointMeta] = string(b)
+		}
+	}
+	pc, err := a.podProcessConfig(ctx, req.Namespace, req.PodName)
+	if err != nil {
+		log.WithError(err).Warn("CRIU capture not recorded: cannot read the pod's process configuration; pods restoring from it will start fresh")
+		return
+	}
+	if pc != "" {
+		// A pod restores from it only with the same process configuration
+		// of the checkpointed container (of every container when the
+		// request names none).
+		if req.ContainerName != "" {
+			pc = webhook.ProcessConfigOf(pc, req.ContainerName)
+		}
+		if pc != "" {
+			m.SourcePodMeta[webhook.ProcessConfigMeta] = pc
 		}
 	}
 	if req.CaptureID != "" {

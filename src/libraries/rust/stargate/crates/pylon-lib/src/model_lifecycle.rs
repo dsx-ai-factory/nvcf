@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::bringup::{
-    BringupConfig, BringupError, BringupTaskConfig, CalibrationConfig, check_upstream_health,
-    run_bringup_task, run_calibration,
+    BringupConfig, BringupError, BringupTaskConfig, CalibrationConfig, check_readiness_gate,
+    check_upstream_health, run_bringup_task, run_calibration,
 };
 use crate::model_discovery::{ModelDiscoveryConfig, ModelDiscoveryError, discover_model_ids};
 use crate::runtime_state::{ModelGeneration, PylonRuntimeState};
@@ -33,7 +33,7 @@ use crate::stats::{
     CalibrationOutcome, ModelStatsInitialization, PylonMetrics, StatsCollectorControl,
     StatsCollectorHandle,
 };
-use crate::upstream_health::UpstreamHealthPaths;
+use crate::upstream_health::{ReadinessGate, UpstreamHealthPaths};
 
 const STATIC_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const STARTUP_HEALTH_RETRY_INTERVAL: Duration = Duration::from_millis(500);
@@ -58,6 +58,10 @@ pub struct ModelLifecycleConfig {
     pub initialization: ModelInitialization,
     pub bringup: BringupConfig,
     pub health_paths: UpstreamHealthPaths,
+    /// When set, every upstream probe at startup and in model initialization uses
+    /// this strict check instead of `health_paths`; startup waits for it even
+    /// with bringup off.
+    pub readiness_gate: Option<ReadinessGate>,
     /// How long startup retries the upstream health probe before failing. Zero
     /// probes once and leaves recovery to the container restart.
     pub startup_health_wait: Duration,
@@ -175,8 +179,17 @@ pub async fn start_model_lifecycle(
             }
             InitializationAttemptOutcome::Retired => {}
             InitializationAttemptOutcome::Failed(error) => {
-                supervisor.shutdown().await;
-                return Err(error);
+                let Some(input_tps) = supervisor.fallback_input_tps(&error) else {
+                    supervisor.shutdown().await;
+                    return Err(error);
+                };
+                if let Err(error) = supervisor
+                    .admit_at_input_tps(&generation, &error, input_tps)
+                    .await
+                {
+                    supervisor.shutdown().await;
+                    return Err(error);
+                }
             }
             InitializationAttemptOutcome::Cancelled => {
                 unreachable!("startup initialization has no cancellation token")
@@ -185,8 +198,22 @@ pub async fn start_model_lifecycle(
     }
 
     let task = OwnedTask::spawn("model lifecycle supervisor", move |stop| async move {
-        if let Err(error) = supervisor.run(stop).await {
-            tracing::error!(error = %error, "model lifecycle supervisor failed");
+        let result = supervisor.run(stop.clone()).await;
+        let stats_stopped = matches!(&result, Err(ModelLifecycleError::StatsCollectorStopped));
+        let ended_by_shutdown = stats_stopped && supervisor.stats.ended_by_shutdown().await;
+        match &result {
+            Err(_) if ended_by_shutdown => {
+                tracing::debug!(
+                    "model lifecycle supervisor stopped after stats collector shutdown"
+                );
+            }
+            Err(error) => tracing::error!(error = %error, "model lifecycle supervisor failed"),
+            Ok(()) => {}
+        }
+        if stats_stopped {
+            // Pylon stops the supervisor after its registration drain. Keep
+            // admitted generations routable until that stop arrives.
+            stop.cancelled().await;
         }
         supervisor.shutdown().await;
     });
@@ -248,6 +275,24 @@ impl ModelLifecycleSupervisor {
                 self.start_canary(&generation, stop)?;
             }
             InitializationAttemptOutcome::Failed(error) => {
+                if matches!(
+                    &error,
+                    ModelLifecycleError::Bringup(BringupError::StatsCollectorStopped)
+                ) {
+                    tracing::warn!(
+                        model_id = generation.model_id(),
+                        error = %error,
+                        "model calibration failed; stats collector stopped"
+                    );
+                    return Err(ModelLifecycleError::StatsCollectorStopped);
+                }
+                if let Some(input_tps) = self.fallback_input_tps(&error) {
+                    let generation = self
+                        .admit_at_input_tps(&generation, &error, input_tps)
+                        .await?;
+                    self.start_canary(&generation, stop)?;
+                    return Ok(());
+                }
                 tracing::warn!(
                     model_id = generation.model_id(),
                     error = %error,
@@ -334,48 +379,93 @@ impl ModelLifecycleSupervisor {
             .filter(|model_id| !self.live.contains_key(*model_id))
             .cloned()
             .collect::<Vec<_>>();
+        let initialization = match &self.config.initialization {
+            ModelInitialization::Calibration(_) | ModelInitialization::Uncalibrated => {
+                ModelStatsInitialization::Empty
+            }
+            ModelInitialization::ConfiguredInputTps { input_tps } => {
+                ModelStatsInitialization::ConfiguredInputTps {
+                    input_tps: *input_tps,
+                }
+            }
+        };
         for model_id in added {
-            let sequence = self.next_generation;
-            self.next_generation = self
-                .next_generation
-                .checked_add(1)
-                .ok_or(ModelLifecycleError::GenerationCounterExhausted)?;
-            let generation = ModelGeneration::new(model_id.clone(), sequence);
-            if !self.runtime_state.begin_generation(generation.clone()) {
-                return Err(ModelLifecycleError::StaleGeneration);
-            }
-            let initialization = match &self.config.initialization {
-                ModelInitialization::Calibration(_) | ModelInitialization::Uncalibrated => {
-                    ModelStatsInitialization::Empty
-                }
-                ModelInitialization::ConfiguredInputTps { input_tps } => {
-                    ModelStatsInitialization::ConfiguredInputTps {
-                        input_tps: *input_tps,
-                    }
-                }
-            };
-            if !self
-                .stats
-                .begin_generation(generation.clone(), initialization)
-                .await
-                .map_err(|_| ModelLifecycleError::StatsCollectorStopped)?
-            {
-                let _ = self.runtime_state.retire_generation(&generation);
-                return Err(ModelLifecycleError::StaleGeneration);
-            }
-            self.live.insert(
-                model_id.clone(),
-                LiveModelGeneration {
-                    generation: generation.clone(),
-                    canary: None,
-                },
-            );
+            let generation = self.begin_generation(model_id, initialization).await?;
             self.pending.push(PendingInitialization {
                 generation,
                 retry_at: Instant::now(),
             });
         }
         Ok(())
+    }
+
+    async fn begin_generation(
+        &mut self,
+        model_id: String,
+        initialization: ModelStatsInitialization,
+    ) -> Result<ModelGeneration, ModelLifecycleError> {
+        let sequence = self.next_generation;
+        self.next_generation = self
+            .next_generation
+            .checked_add(1)
+            .ok_or(ModelLifecycleError::GenerationCounterExhausted)?;
+        let generation = ModelGeneration::new(model_id.clone(), sequence);
+        if !self.runtime_state.begin_generation(generation.clone()) {
+            return Err(ModelLifecycleError::StaleGeneration);
+        }
+        if !self
+            .stats
+            .begin_generation(generation.clone(), initialization)
+            .await
+            .map_err(|_| ModelLifecycleError::StatsCollectorStopped)?
+        {
+            let _ = self.runtime_state.retire_generation(&generation);
+            return Err(ModelLifecycleError::StaleGeneration);
+        }
+        self.live.insert(
+            model_id,
+            LiveModelGeneration {
+                generation: generation.clone(),
+                canary: None,
+            },
+        );
+        Ok(generation)
+    }
+
+    /// Returns the fallback input TPS for a failed calibration. An unhealthy
+    /// upstream keeps its usual handling.
+    fn fallback_input_tps(&self, error: &ModelLifecycleError) -> Option<f64> {
+        match (&self.config.initialization, error) {
+            (_, ModelLifecycleError::Bringup(BringupError::UnhealthyUpstream)) => None,
+            (ModelInitialization::Calibration(calibration), _) => calibration.fallback_input_tps,
+            _ => None,
+        }
+    }
+
+    /// Replaces a generation whose calibration failed with one that starts at
+    /// `input_tps`, as `--initial-input-tps` does, and admits it. A new generation
+    /// also drops late observations from the failed ramp.
+    async fn admit_at_input_tps(
+        &mut self,
+        failed: &ModelGeneration,
+        error: &ModelLifecycleError,
+        input_tps: f64,
+    ) -> Result<ModelGeneration, ModelLifecycleError> {
+        tracing::warn!(
+            model_id = failed.model_id(),
+            error = %error,
+            fallback_input_tps = input_tps,
+            "model calibration failed; starting the model at the fallback input TPS"
+        );
+        self.retire(failed).await;
+        let generation = self
+            .begin_generation(
+                failed.model_id().to_string(),
+                ModelStatsInitialization::ConfiguredInputTps { input_tps },
+            )
+            .await?;
+        self.admit(&generation).await?;
+        Ok(generation)
     }
 
     async fn drive_initialization(
@@ -419,6 +509,21 @@ impl ModelLifecycleSupervisor {
                 result = &mut attempt => {
                     let outcome = match result {
                         Ok(()) => InitializationAttemptOutcome::Ready,
+                        Err(
+                            error @ ModelLifecycleError::Bringup(
+                                BringupError::StatsCollectorStopped,
+                            ),
+                        ) => {
+                            // A stopped collector cannot begin generations, so
+                            // replaying deferred discovery would fail and hide
+                            // this outcome.
+                            let ended_by_shutdown = self.stats.ended_by_shutdown().await;
+                            return Ok(if ended_by_shutdown && stop.is_some() {
+                                InitializationAttemptOutcome::Cancelled
+                            } else {
+                                InitializationAttemptOutcome::Failed(error)
+                            });
+                        }
                         Err(error) => InitializationAttemptOutcome::Failed(error),
                     };
                     for desired in deferred_desired {
@@ -606,13 +711,7 @@ async fn initialization_attempt(
     metrics: Option<Arc<PylonMetrics>>,
 ) -> Result<(), ModelLifecycleError> {
     if let Some(health_timeout) = health_probe_timeout(&config)
-        && !check_upstream_health(
-            &http_client,
-            &config.upstream_http_base_url,
-            health_timeout,
-            &config.health_paths,
-        )
-        .await
+        && !is_upstream_ready(&http_client, &config, health_timeout).await
     {
         return Err(BringupError::UnhealthyUpstream.into());
     }
@@ -627,7 +726,13 @@ async fn initialization_attempt(
             &runtime_state,
         )
         .await;
-        timer.finish(&result);
+        let ended_by_shutdown = matches!(&result, Err(BringupError::StatsCollectorStopped))
+            && stats.ended_by_shutdown().await;
+        if ended_by_shutdown {
+            timer.record(CalibrationOutcome::Cancelled);
+        } else {
+            timer.finish(&result);
+        }
         result?;
     }
     Ok(())
@@ -649,23 +754,31 @@ async fn wait_for_upstream_health(
     http_client: &reqwest::Client,
     config: &ModelLifecycleConfig,
 ) -> Result<(), ModelLifecycleError> {
-    let Some(health_timeout) = health_probe_timeout(config) else {
+    // The gate holds startup even where no per-model probe runs, so a model is
+    // never admitted on a check the gate has not passed.
+    let Some(health_timeout) = health_probe_timeout(config).or_else(|| {
+        config
+            .readiness_gate
+            .as_ref()
+            .map(|_| config.bringup.canary_timeout)
+    }) else {
         return Ok(());
     };
     let deadline = Instant::now() + config.startup_health_wait;
     let mut reported = false;
     loop {
-        if check_upstream_health(
-            http_client,
-            &config.upstream_http_base_url,
-            health_timeout,
-            &config.health_paths,
-        )
-        .await
-        {
+        if is_upstream_ready(http_client, config, health_timeout).await {
             return Ok(());
         }
         if Instant::now() >= deadline {
+            if let Some(gate) = &config.readiness_gate {
+                tracing::warn!(
+                    readiness_gate = %gate.url(),
+                    last_failure = ?gate.last_failure(),
+                    wait = ?config.startup_health_wait,
+                    "the readiness gate did not pass before the startup wait ended"
+                );
+            }
             return Err(BringupError::UnhealthyUpstream.into());
         }
         if reported {
@@ -678,11 +791,40 @@ async fn wait_for_upstream_health(
             tracing::warn!(
                 upstream = %config.upstream_http_base_url,
                 paths = ?config.health_paths.probe_order(),
+                readiness_gate = ?config.readiness_gate.as_ref().map(ReadinessGate::url),
                 wait = ?config.startup_health_wait,
                 "waiting for the upstream to answer a health probe"
             );
         }
         tokio::time::sleep(STARTUP_HEALTH_RETRY_INTERVAL).await;
+    }
+}
+
+async fn is_upstream_ready(
+    http_client: &reqwest::Client,
+    config: &ModelLifecycleConfig,
+    timeout: Duration,
+) -> bool {
+    match &config.readiness_gate {
+        Some(gate) => {
+            check_readiness_gate(
+                http_client,
+                &config.upstream_http_base_url,
+                timeout,
+                gate,
+                &config.health_paths,
+            )
+            .await
+        }
+        None => {
+            check_upstream_health(
+                http_client,
+                &config.upstream_http_base_url,
+                timeout,
+                &config.health_paths,
+            )
+            .await
+        }
     }
 }
 
@@ -710,7 +852,7 @@ fn earliest_pending_index(pending: &[PendingInitialization]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -734,8 +876,11 @@ mod tests {
     };
     use crate::generated_request_id::generated_request_generation;
     use crate::runtime_state::ModelGeneration;
-    use crate::test_support::TestHttpServer;
-    use crate::upstream_health::UpstreamHealthPaths;
+    use crate::test_support::{
+        RecordedTracingEvent, RecordingTracingSubscriber, TestHttpServer,
+        assert_tracing_event_field,
+    };
+    use crate::upstream_health::{ReadinessGate, UpstreamHealthPaths};
     use crate::{
         BringupConfig, BringupError, CalibrationConfig, ModelDiscoveryConfig,
         ModelDiscoveryProvider, PylonMetrics, PylonRuntimeState, StatsCollectorConfig,
@@ -762,6 +907,9 @@ mod tests {
         discovery_polled: Arc<Notify>,
         discovery_failing: Arc<AtomicBool>,
         discovery_blocked: Arc<AtomicBool>,
+        health_blocked: Arc<AtomicBool>,
+        health_blocked_polls: Arc<AtomicUsize>,
+        health_released: Arc<Notify>,
         calibrations: mpsc::UnboundedSender<ModelGeneration>,
         completed_requests: Arc<StdMutex<HashMap<ModelGeneration, usize>>>,
         completion_behavior: CompletionBehavior,
@@ -774,6 +922,9 @@ mod tests {
         discovery_polled: Arc<Notify>,
         discovery_failing: Arc<AtomicBool>,
         discovery_blocked: Arc<AtomicBool>,
+        health_blocked: Arc<AtomicBool>,
+        health_blocked_polls: Arc<AtomicUsize>,
+        health_released: Arc<Notify>,
         calibrations: mpsc::UnboundedReceiver<ModelGeneration>,
         server: TestHttpServer,
     }
@@ -790,6 +941,9 @@ mod tests {
             let discovery_polled = Arc::new(Notify::new());
             let discovery_failing = Arc::new(AtomicBool::new(false));
             let discovery_blocked = Arc::new(AtomicBool::new(false));
+            let health_blocked = Arc::new(AtomicBool::new(false));
+            let health_blocked_polls = Arc::new(AtomicUsize::new(0));
+            let health_released = Arc::new(Notify::new());
             let (calibrations, calibration_rx) = mpsc::unbounded_channel();
             let state = TestUpstreamState {
                 models: models.clone(),
@@ -797,6 +951,9 @@ mod tests {
                 discovery_polled: discovery_polled.clone(),
                 discovery_failing: discovery_failing.clone(),
                 discovery_blocked: discovery_blocked.clone(),
+                health_blocked: health_blocked.clone(),
+                health_blocked_polls: health_blocked_polls.clone(),
+                health_released: health_released.clone(),
                 calibrations,
                 completed_requests: Arc::new(StdMutex::new(HashMap::new())),
                 completion_behavior,
@@ -804,7 +961,7 @@ mod tests {
             let server = TestHttpServer::spawn(
                 Router::new()
                     .route("/v1/models", get(test_models))
-                    .route("/health", get(|| async { "ok" }))
+                    .route("/health", get(test_health))
                     .route("/v1/chat/completions", post(test_completion))
                     .with_state(state),
             )
@@ -816,6 +973,9 @@ mod tests {
                 discovery_polled,
                 discovery_failing,
                 discovery_blocked,
+                health_blocked,
+                health_blocked_polls,
+                health_released,
                 calibrations: calibration_rx,
                 server,
             }
@@ -834,6 +994,24 @@ mod tests {
 
         fn set_discovery_blocked(&self, blocked: bool) {
             self.discovery_blocked.store(blocked, Ordering::SeqCst);
+        }
+
+        fn hold_health(&self) -> usize {
+            let polls = self.health_blocked_polls.load(Ordering::SeqCst);
+            self.health_blocked.store(true, Ordering::SeqCst);
+            polls
+        }
+
+        async fn wait_for_held_health_probe_after(&self, count: usize) {
+            wait_for("upstream health probe should block", || {
+                self.health_blocked_polls.load(Ordering::SeqCst) > count
+            })
+            .await;
+        }
+
+        fn release_health(&self) {
+            self.health_blocked.store(false, Ordering::SeqCst);
+            self.health_released.notify_waiters();
         }
 
         async fn next_calibration(&mut self) -> ModelGeneration {
@@ -913,6 +1091,20 @@ mod tests {
         async fn shutdown(self) {
             self.server.shutdown().await;
         }
+    }
+
+    async fn test_health(State(state): State<TestUpstreamState>) -> Response {
+        if state.health_blocked.load(Ordering::SeqCst) {
+            state.health_blocked_polls.fetch_add(1, Ordering::SeqCst);
+            loop {
+                let released = state.health_released.notified();
+                if !state.health_blocked.load(Ordering::SeqCst) {
+                    break;
+                }
+                released.await;
+            }
+        }
+        StatusCode::OK.into_response()
     }
 
     async fn test_models(State(state): State<TestUpstreamState>) -> Response {
@@ -1020,6 +1212,7 @@ mod tests {
                 ..BringupConfig::default()
             },
             health_paths: UpstreamHealthPaths::default(),
+            readiness_gate: None,
             startup_health_wait: Duration::ZERO,
         }
     }
@@ -1035,6 +1228,7 @@ mod tests {
                 calibration_prompt_units: 256,
                 calibration_max_concurrency: 1,
                 calibration_timeout,
+                fallback_input_tps: None,
             }),
             ..discovery_config(base_url)
         }
@@ -1138,6 +1332,7 @@ mod tests {
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             runtime_state.clone(),
@@ -1201,6 +1396,7 @@ mod tests {
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::from_secs(10),
             },
             runtime_state.clone(),
@@ -1239,6 +1435,7 @@ mod tests {
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             runtime_state.clone(),
@@ -1311,6 +1508,7 @@ mod tests {
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             runtime_state: runtime_state.clone(),
@@ -1393,12 +1591,14 @@ mod tests {
                         calibration_prompt_units: 1024,
                         calibration_max_concurrency: 1,
                         calibration_timeout: Duration::from_secs(30),
+                        fallback_input_tps: None,
                     }),
                     bringup: BringupConfig {
                         enabled: false,
                         ..BringupConfig::default()
                     },
                     health_paths: UpstreamHealthPaths::default(),
+                    readiness_gate: None,
                     startup_health_wait: Duration::ZERO,
                 },
                 runtime_state.clone(),
@@ -1482,6 +1682,408 @@ mod tests {
         upstream.shutdown().await;
     }
 
+    const FALLBACK_INPUT_TPS: f64 = 100.0;
+
+    fn fallback_calibration_config(
+        base_url: &str,
+        model_ids: &[&str],
+        calibration_timeout: Duration,
+    ) -> ModelLifecycleConfig {
+        ModelLifecycleConfig {
+            source: ModelSource::Static(
+                model_ids
+                    .iter()
+                    .map(|model_id| (*model_id).to_string())
+                    .collect(),
+            ),
+            initialization: ModelInitialization::Calibration(CalibrationConfig {
+                health_timeout: Duration::from_secs(1),
+                calibration_requests: 1,
+                calibration_prompt_units: 256,
+                calibration_max_concurrency: 1,
+                calibration_timeout,
+                fallback_input_tps: Some(FALLBACK_INPUT_TPS),
+            }),
+            ..discovery_config(base_url)
+        }
+    }
+
+    fn start_test_stats() -> (PylonRuntimeState, crate::StatsCollectorHandle) {
+        let stats_config = StatsCollectorConfig::default();
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &[],
+            stats_config.observation_channel_capacity,
+            None,
+        );
+        let stats = start_stats_collector(stats_config, observations, runtime_state.clone());
+        (runtime_state, stats)
+    }
+
+    async fn wait_for_stats_collector_stop(
+        control: &crate::stats::StatsCollectorControl,
+        generation: &ModelGeneration,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if control.flush_and_snapshot(generation).await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("stats collector should stop");
+    }
+
+    fn published_input_tps(runtime_state: &PylonRuntimeState) -> BTreeMap<String, f64> {
+        runtime_state
+            .advertised_models()
+            .into_iter()
+            .map(|(model_id, model)| {
+                let stats = model.stats.expect("advertised model should carry stats");
+                (model_id, stats.last_mean_input_tps)
+            })
+            .collect()
+    }
+
+    const FALLBACK_WARNING: &str =
+        "model calibration failed; starting the model at the fallback input TPS";
+    const PENDING_WARNING: &str = "model initialization failed; keeping generation pending";
+    const COLLECTOR_STOPPED_WARNING: &str = "model calibration failed; stats collector stopped";
+    const SUPERVISOR_FAILED: &str = "model lifecycle supervisor failed";
+    const SUPERVISOR_STOPPED: &str =
+        "model lifecycle supervisor stopped after stats collector shutdown";
+
+    /// Asserts each seeded model publishes the fallback rate with one warning and
+    /// every other model publishes a measured rate.
+    fn assert_seeded_models(
+        label: &str,
+        runtime_state: &PylonRuntimeState,
+        events: &[RecordedTracingEvent],
+        seeded: &[&str],
+    ) {
+        for (model_id, input_tps) in published_input_tps(runtime_state) {
+            let stats = runtime_state
+                .model_stats(&model_id)
+                .expect("advertised model should carry stats");
+            assert_eq!(
+                stats.input_tps_from_seed,
+                seeded.contains(&model_id.as_str()),
+                "{label}: {model_id} input_tps_from_seed"
+            );
+            if seeded.contains(&model_id.as_str()) {
+                assert_eq!(input_tps, FALLBACK_INPUT_TPS, "{label}: {model_id}");
+            } else {
+                assert!(
+                    input_tps > 0.0 && input_tps != FALLBACK_INPUT_TPS,
+                    "{label}: {model_id} should publish a measured rate, got {input_tps}"
+                );
+            }
+        }
+        let warnings = events
+            .iter()
+            .filter(|event| {
+                event.fields.get("message").map(String::as_str) == Some(FALLBACK_WARNING)
+            })
+            .collect::<Vec<_>>();
+        let mut warned_models = Vec::new();
+        for warning in warnings {
+            assert_eq!(warning.level, tracing::Level::WARN, "{label}");
+            assert_tracing_event_field(warning, "fallback_input_tps", "100.0");
+            assert!(warning.fields.contains_key("error"), "{label}: {warning:?}");
+            warned_models.push(warning.fields["model_id"].clone());
+        }
+        assert_eq!(warned_models, seeded, "{label}");
+    }
+
+    #[tokio::test]
+    async fn fallback_calibration_measures_each_model_and_seeds_a_failed_one() {
+        for (label, completion_behavior, model_ids, seeded) in [
+            (
+                "calibration request error",
+                CompletionBehavior::FailModel {
+                    model_id: "model-b",
+                    failing: Arc::new(AtomicBool::new(true)),
+                    completed_requests_per_generation: 4,
+                },
+                &["model-a", "model-b", "model-c"][..],
+                &["model-b"][..],
+            ),
+            (
+                "no completed request",
+                CompletionBehavior::Pending,
+                &["model-a", "model-b"][..],
+                &["model-a", "model-b"][..],
+            ),
+        ] {
+            let mut upstream = TestUpstream::spawn(&[], completion_behavior).await;
+            let (runtime_state, stats) = start_test_stats();
+            let subscriber = RecordingTracingSubscriber::default();
+            let dispatch = tracing::Dispatch::new(subscriber.clone());
+            let default_guard = tracing::dispatcher::set_default(&dispatch);
+
+            let lifecycle = start_model_lifecycle(
+                fallback_calibration_config(
+                    &upstream.base_url,
+                    model_ids,
+                    Duration::from_millis(100),
+                ),
+                runtime_state.clone(),
+                &stats,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: startup should fall back: {error}"));
+            drop(default_guard);
+
+            let mut calibrated_models = BTreeSet::new();
+            while let Ok(generation) = upstream.calibrations.try_recv() {
+                calibrated_models.insert(generation.model_id().to_string());
+            }
+            assert_eq!(
+                calibrated_models,
+                model_ids
+                    .iter()
+                    .map(|model_id| (*model_id).to_string())
+                    .collect(),
+                "{label}: every model should calibrate"
+            );
+            assert_eq!(runtime_state.advertised_model_ids(), model_ids, "{label}");
+            assert_seeded_models(label, &runtime_state, &subscriber.events(), seeded);
+
+            lifecycle.shutdown().await;
+            stats.shutdown().await;
+            upstream.shutdown().await;
+        }
+    }
+
+    /// Declared health check on its own port, like a worker-readiness sidecar.
+    /// It answers 503 `not_ready_probes` times, then clears `upstream_failing`
+    /// and answers 200.
+    async fn spawn_readiness_sidecar(
+        not_ready_probes: usize,
+        upstream_failing: Arc<AtomicBool>,
+    ) -> (TestHttpServer, ReadinessGateProbes) {
+        let remaining = Arc::new(AtomicUsize::new(not_ready_probes));
+        let total = Arc::new(AtomicUsize::new(0));
+        let server_remaining = remaining.clone();
+        let server_total = total.clone();
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/ready",
+            get(move || {
+                let remaining = server_remaining.clone();
+                let upstream_failing = upstream_failing.clone();
+                server_total.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if remaining.load(Ordering::SeqCst) > 0 {
+                        remaining.fetch_sub(1, Ordering::SeqCst);
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    upstream_failing.store(false, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        ))
+        .await;
+        (server, ReadinessGateProbes { remaining, total })
+    }
+
+    struct ReadinessGateProbes {
+        remaining: Arc<AtomicUsize>,
+        total: Arc<AtomicUsize>,
+    }
+
+    impl ReadinessGateProbes {
+        fn not_ready_left(&self) -> usize {
+            self.remaining.load(Ordering::SeqCst)
+        }
+
+        fn total(&self) -> usize {
+            self.total.load(Ordering::SeqCst)
+        }
+    }
+
+    fn sidecar_gate(upstream_base_url: &str, sidecar: &TestHttpServer) -> ReadinessGate {
+        let port = url::Url::parse(sidecar.as_str())
+            .expect("sidecar URL should parse")
+            .port()
+            .expect("sidecar URL should carry a port");
+        ReadinessGate::new(upstream_base_url, "/ready", Some(port), 200)
+            .expect("readiness gate should build")
+    }
+
+    #[tokio::test]
+    async fn readiness_gate_holds_startup_while_the_upstream_health_passes() {
+        // Bringup off and no calibration: without the gate, startup does not
+        // probe the upstream at all.
+        let upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let (sidecar, probes) = spawn_readiness_sidecar(3, Arc::new(AtomicBool::new(false))).await;
+        let (runtime_state, stats) = start_test_stats();
+
+        let lifecycle = start_model_lifecycle(
+            ModelLifecycleConfig {
+                source: ModelSource::Static(BTreeSet::from(["model-a".to_string()])),
+                readiness_gate: Some(sidecar_gate(&upstream.base_url, &sidecar)),
+                startup_health_wait: Duration::from_secs(10),
+                ..discovery_config(&upstream.base_url)
+            },
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await
+        .expect("startup should wait for the declared health check");
+
+        assert_eq!(probes.not_ready_left(), 0);
+        // One passing probe ends the startup wait; with bringup off no model
+        // probes again.
+        assert_eq!(probes.total(), 3 + 1);
+        assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
+
+        lifecycle.shutdown().await;
+        stats.shutdown().await;
+        sidecar.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn readiness_gate_holds_calibration_until_the_declared_check_passes() {
+        // The chat endpoint fails until the declared check passes, like a
+        // frontend whose workers are still loading.
+        let failing = Arc::new(AtomicBool::new(true));
+        let upstream = TestUpstream::spawn(
+            &[],
+            CompletionBehavior::FailModel {
+                model_id: "model-a",
+                failing: failing.clone(),
+                completed_requests_per_generation: 4,
+            },
+        )
+        .await;
+        let (sidecar, probes) = spawn_readiness_sidecar(3, failing).await;
+        let (runtime_state, stats) = start_test_stats();
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+
+        let lifecycle = start_model_lifecycle(
+            ModelLifecycleConfig {
+                readiness_gate: Some(sidecar_gate(&upstream.base_url, &sidecar)),
+                startup_health_wait: Duration::from_secs(10),
+                ..fallback_calibration_config(
+                    &upstream.base_url,
+                    &["model-a"],
+                    Duration::from_millis(100),
+                )
+            },
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await
+        .expect("startup should calibrate after the declared health check passes");
+        drop(default_guard);
+
+        assert_eq!(probes.not_ready_left(), 0);
+        assert_seeded_models("readiness gate", &runtime_state, &subscriber.events(), &[]);
+
+        lifecycle.shutdown().await;
+        stats.shutdown().await;
+        sidecar.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fallback_calibration_seeds_a_discovered_model_whose_calibration_fails() {
+        let upstream = TestUpstream::spawn(
+            &["model-a"],
+            CompletionBehavior::FailModel {
+                model_id: "model-b",
+                failing: Arc::new(AtomicBool::new(true)),
+                completed_requests_per_generation: 4,
+            },
+        )
+        .await;
+        let (runtime_state, stats) = start_test_stats();
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+
+        let lifecycle = start_model_lifecycle(
+            ModelLifecycleConfig {
+                source: discovery_config(&upstream.base_url).source,
+                ..fallback_calibration_config(&upstream.base_url, &[], Duration::from_millis(100))
+            },
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await
+        .expect("calibrated startup should succeed");
+
+        upstream.set_models(&["model-a", "model-b"]).await;
+        wait_for_model_ids(&runtime_state, &["model-a", "model-b"]).await;
+        drop(default_guard);
+        assert_seeded_models(
+            "discovered model",
+            &runtime_state,
+            &subscriber.events(),
+            &["model-b"],
+        );
+
+        lifecycle.shutdown().await;
+        stats.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fallback_calibration_keeps_an_unhealthy_upstream_fatal() {
+        let health_probes = Arc::new(AtomicUsize::new(0));
+        let server_health_probes = health_probes.clone();
+        // The startup health wait passes; the probe before calibration fails.
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/health",
+            get(move || {
+                let probes = server_health_probes.clone();
+                async move {
+                    if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        ))
+        .await;
+        let (runtime_state, stats) = start_test_stats();
+
+        let result = start_model_lifecycle(
+            fallback_calibration_config(
+                server.as_str(),
+                &["model-a", "model-b"],
+                Duration::from_secs(30),
+            ),
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            Err(ModelLifecycleError::Bringup(
+                BringupError::UnhealthyUpstream
+            ))
+        ));
+        assert!(health_probes.load(Ordering::SeqCst) >= 2);
+        assert!(runtime_state.advertised_model_ids().is_empty());
+        assert!(runtime_state.current_generation("model-a").is_none());
+        assert!(runtime_state.current_generation("model-b").is_none());
+
+        stats.shutdown().await;
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn static_models_never_poll_the_discovery_endpoint() {
         let upstream = TestUpstream::spawn(&["ignored-model"], CompletionBehavior::Pending).await;
@@ -1503,6 +2105,7 @@ mod tests {
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             runtime_state.clone(),
@@ -2313,6 +2916,342 @@ mod tests {
 
         lifecycle.shutdown().await;
         stats.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_keeps_admitted_models_until_supervisor_stops() {
+        #[derive(Clone, Copy)]
+        enum CollectorEnding {
+            Shutdown,
+            Abort,
+        }
+
+        for ending in [CollectorEnding::Shutdown, CollectorEnding::Abort] {
+            let upstream = TestUpstream::spawn(&["model-a"], CompletionBehavior::Pending).await;
+            let (runtime_state, stats) = start_test_stats();
+            let mut lifecycle = start_model_lifecycle(
+                discovery_config(&upstream.base_url),
+                runtime_state.clone(),
+                &stats,
+                None,
+            )
+            .await
+            .expect("model-a should initialize");
+            let subscriber = RecordingTracingSubscriber::default();
+            let dispatch = tracing::Dispatch::new(subscriber.clone());
+            let default_guard = tracing::dispatcher::set_default(&dispatch);
+            let control = stats.control();
+
+            match ending {
+                CollectorEnding::Shutdown => stats.shutdown().await,
+                CollectorEnding::Abort => {
+                    drop(stats);
+                    wait_for_stats_collector_stop(
+                        &control,
+                        &ModelGeneration::new("collector-probe", 0),
+                    )
+                    .await;
+                }
+            }
+            upstream.set_models(&["model-a", "model-b"]).await;
+            wait_for("supervisor should observe the collector stop", || {
+                subscriber.event_count(SUPERVISOR_FAILED)
+                    + subscriber.event_count(SUPERVISOR_STOPPED)
+                    > 0
+            })
+            .await;
+
+            let exited_early =
+                tokio::time::timeout(Duration::from_millis(100), lifecycle.wait_for_exit())
+                    .await
+                    .is_ok();
+            assert!(
+                !exited_early,
+                "the supervisor must wait for its own stop before retiring admitted models"
+            );
+            assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
+            let events = subscriber.events();
+            match ending {
+                CollectorEnding::Shutdown => {
+                    assert!(
+                        events
+                            .iter()
+                            .all(|event| event.level != tracing::Level::ERROR)
+                    );
+                    let stopped = events
+                        .iter()
+                        .filter(|event| {
+                            event.fields.get("message").map(String::as_str)
+                                == Some(SUPERVISOR_STOPPED)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(stopped.len(), 1);
+                    assert_eq!(stopped[0].level, tracing::Level::DEBUG);
+                }
+                CollectorEnding::Abort => {
+                    let failed = events
+                        .iter()
+                        .filter(|event| {
+                            event.fields.get("message").map(String::as_str)
+                                == Some(SUPERVISOR_FAILED)
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(failed.len(), 1);
+                    assert_eq!(failed[0].level, tracing::Level::ERROR);
+                }
+            }
+
+            lifecycle.shutdown().await;
+            assert!(runtime_state.advertised_model_ids().is_empty());
+            drop(default_guard);
+            upstream.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_shutdown_cancels_calibration_without_warning() {
+        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let metrics = PylonMetrics::new().expect("metrics should initialize");
+        let (runtime_state, stats) = start_test_stats();
+        let lifecycle = start_model_lifecycle(
+            calibration_discovery_config(&upstream.base_url, Duration::from_millis(10)),
+            runtime_state,
+            &stats,
+            Some(metrics.clone()),
+        )
+        .await
+        .expect("empty initial discovery should start");
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+        let health_polls = upstream.hold_health();
+        upstream.set_models(&["model-a"]).await;
+        upstream
+            .wait_for_held_health_probe_after(health_polls)
+            .await;
+
+        stats.shutdown().await;
+        upstream.release_health();
+        upstream.next_calibration().await;
+        wait_for_calibration_count(&metrics, "model-a", "cancelled", 1).await;
+
+        lifecycle.shutdown().await;
+        drop(default_guard);
+        let events = subscriber.events();
+        assert!(events.iter().all(|event| {
+            !matches!(
+                event.fields.get("message").map(String::as_str),
+                Some(
+                    PENDING_WARNING
+                        | FALLBACK_WARNING
+                        | COLLECTOR_STOPPED_WARNING
+                        | SUPERVISOR_FAILED
+                )
+            )
+        }));
+        let body = metrics.gather_text().expect("metrics should encode");
+        assert!(!body.contains(
+            r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="error"}"#
+        ));
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_outside_shutdown_is_terminal_for_calibration() {
+        for fallback_input_tps in [None, Some(FALLBACK_INPUT_TPS)] {
+            let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+            let metrics = PylonMetrics::new().expect("metrics should initialize");
+            let (runtime_state, stats) = start_test_stats();
+            let mut config =
+                calibration_discovery_config(&upstream.base_url, Duration::from_millis(10));
+            let ModelInitialization::Calibration(calibration) = &mut config.initialization else {
+                unreachable!("the test config calibrates")
+            };
+            calibration.fallback_input_tps = fallback_input_tps;
+            let lifecycle =
+                start_model_lifecycle(config, runtime_state, &stats, Some(metrics.clone()))
+                    .await
+                    .expect("empty initial discovery should start");
+            let subscriber = RecordingTracingSubscriber::default();
+            let dispatch = tracing::Dispatch::new(subscriber.clone());
+            let default_guard = tracing::dispatcher::set_default(&dispatch);
+            let health_polls = upstream.hold_health();
+            upstream.set_models(&["model-a"]).await;
+            upstream
+                .wait_for_held_health_probe_after(health_polls)
+                .await;
+            let control = stats.control();
+
+            drop(stats);
+            wait_for_stats_collector_stop(&control, &ModelGeneration::new("collector-probe", 0))
+                .await;
+            upstream.release_health();
+            upstream.next_calibration().await;
+            wait_for("calibration should stop the supervisor", || {
+                subscriber.event_count(SUPERVISOR_FAILED) > 0
+            })
+            .await;
+
+            lifecycle.shutdown().await;
+            drop(default_guard);
+            let events = subscriber.events();
+            let warnings = events
+                .iter()
+                .filter(|event| {
+                    event.fields.get("message").map(String::as_str)
+                        == Some(COLLECTOR_STOPPED_WARNING)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(warnings.len(), 1, "fallback: {fallback_input_tps:?}");
+            assert_eq!(warnings[0].level, tracing::Level::WARN);
+            assert!(events.iter().all(|event| {
+                !matches!(
+                    event.fields.get("message").map(String::as_str),
+                    Some(PENDING_WARNING | FALLBACK_WARNING)
+                )
+            }));
+            let body = metrics.gather_text().expect("metrics should encode");
+            assert!(body.contains(
+                r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="error"} 1"#
+            ));
+            assert!(!body.contains(
+                r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="cancelled"}"#
+            ));
+            upstream.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_reports_calibration_failure_before_deferred_discovery() {
+        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let (runtime_state, stats) = start_test_stats();
+        let lifecycle = start_model_lifecycle(
+            calibration_discovery_config(&upstream.base_url, Duration::from_millis(10)),
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await
+        .expect("empty initial discovery should start");
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+        let health_polls = upstream.hold_health();
+        upstream.set_models(&["model-a"]).await;
+        upstream
+            .wait_for_held_health_probe_after(health_polls)
+            .await;
+        upstream.set_models(&["model-a", "model-b"]).await;
+        let polls = upstream.discovery_polls.load(Ordering::SeqCst);
+        wait_for_discovery_polls(&upstream.discovery_polls, polls + 2).await;
+        let control = stats.control();
+
+        drop(stats);
+        wait_for_stats_collector_stop(&control, &ModelGeneration::new("collector-probe", 0)).await;
+        upstream.release_health();
+        upstream.next_calibration().await;
+        wait_for("calibration should stop the supervisor", || {
+            subscriber.event_count(SUPERVISOR_FAILED) > 0
+        })
+        .await;
+
+        lifecycle.shutdown().await;
+        drop(default_guard);
+        assert_eq!(
+            subscriber.event_count(COLLECTOR_STOPPED_WARNING),
+            1,
+            "deferred discovery must not hide the calibration failure"
+        );
+        assert!(runtime_state.current_generation("model-b").is_none());
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_collector_stop_abnormal_panic_after_shutdown_start_fails_calibration() {
+        let upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let metrics = PylonMetrics::new().expect("metrics should initialize");
+        let stats_config = StatsCollectorConfig {
+            kv_cache_poll_interval: Duration::ZERO,
+            ..StatsCollectorConfig::default()
+        };
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &[],
+            stats_config.observation_channel_capacity,
+            None,
+        );
+        let stats = start_stats_collector(stats_config, observations, runtime_state.clone());
+        let control = stats.control();
+        stats
+            .shutdown_reporting_panic()
+            .await
+            .expect_err("the collector should panic after shutdown starts");
+        let generation = ModelGeneration::new("model-a", 1);
+        assert!(runtime_state.begin_generation(generation.clone()));
+        let mut supervisor = ModelLifecycleSupervisor {
+            config: calibration_discovery_config(&upstream.base_url, Duration::from_millis(10)),
+            runtime_state,
+            stats: control,
+            metrics: Some(metrics.clone()),
+            http_client: reqwest::Client::new(),
+            live: HashMap::from([(
+                generation.model_id().to_string(),
+                LiveModelGeneration {
+                    generation: generation.clone(),
+                    canary: None,
+                },
+            )]),
+            pending: Vec::new(),
+            next_generation: 2,
+            next_poll_at: None,
+        };
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+
+        let result = supervisor
+            .run_pending(
+                super::PendingInitialization {
+                    generation,
+                    retry_at: tokio::time::Instant::now(),
+                },
+                &CancellationToken::new(),
+            )
+            .await;
+
+        assert!(matches!(
+            result,
+            Err(ModelLifecycleError::StatsCollectorStopped)
+        ));
+        assert!(
+            supervisor.pending.is_empty(),
+            "calibration must not requeue"
+        );
+        let events = subscriber.events();
+        let warnings = events
+            .iter()
+            .filter(|event| {
+                event.fields.get("message").map(String::as_str) == Some(COLLECTOR_STOPPED_WARNING)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level, tracing::Level::WARN);
+        assert!(events.iter().all(|event| {
+            !matches!(
+                event.fields.get("message").map(String::as_str),
+                Some(PENDING_WARNING | FALLBACK_WARNING)
+            )
+        }));
+        let body = metrics.gather_text().expect("metrics should encode");
+        assert!(body.contains(
+            r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="error"} 1"#
+        ));
+        assert!(!body.contains(
+            r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="cancelled"}"#
+        ));
+        drop(default_guard);
+        supervisor.shutdown().await;
         upstream.shutdown().await;
     }
 }
