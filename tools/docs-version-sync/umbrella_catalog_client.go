@@ -53,9 +53,9 @@ var defaultCustomerCatalogEndpoints = customerCatalogEndpoints{
 // an umbrella promotion; persistent failures still surface as could not check.
 const customerCatalogMaxRetries = 3
 
-// customerCatalogMaxJSONBytes bounds token and manifest bodies. Real ones are a
-// few kilobytes; a larger body is cut off, fails to parse, and is reported as
-// could not check rather than read without limit.
+// customerCatalogMaxJSONBytes bounds token, manifest, and resource bodies.
+// Real ones are a few kilobytes; a larger body is cut off, fails to parse,
+// and is reported as could not check rather than read without limit.
 const customerCatalogMaxJSONBytes = 4 << 20
 
 // customerRetryAfterCap bounds a server-requested wait so that a long
@@ -168,9 +168,18 @@ func (c *customerCatalogClient) basicAuthorization() string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte("$oauthtoken:"+c.key))
 }
 
-// checkImage confirms that every platform of an image is pullable. path is the
-// repository under nvcr.io, such as nvidia/nvcf/nvca, and reference is the tag
-// or digest customers pull.
+// customerImagePlatforms are the platforms NVCF self-managed images are
+// published for, the pair the multi-platform oci.pull base images in
+// MODULE.bazel declare.
+// Stack inventories carry no platform data, so the pair applies to every NVCF
+// image. Matching is exact, as in tools/ci/check-oci-pins missing_platforms:
+// "linux/arm64" does not satisfy "linux/arm64/v8".
+var customerImagePlatforms = []string{"linux/amd64", "linux/arm64/v8"}
+
+// checkImage confirms that customers can pull an image for every platform in
+// customerImagePlatforms and that every listed platform manifest is readable.
+// path is the repository under nvcr.io, such as nvidia/nvcf/nvca, and
+// reference is the tag or digest customers pull.
 func (c *customerCatalogClient) checkImage(path, reference string) customerCheck {
 	token, check := c.registryToken(path)
 	if check.Status != "" {
@@ -194,7 +203,14 @@ func (c *customerCatalogClient) checkImage(path, reference string) customerCheck
 	if err := json.Unmarshal(response.body, &document); err != nil {
 		return customerCheck{customerCouldNotCheck, "manifest is not valid JSON"}
 	}
-	// A single-platform manifest has no manifests list and is complete here.
+	// A single-platform manifest has no manifests list, so it cannot serve
+	// both required platforms.
+	if document.Manifests == nil {
+		return customerCheck{customerMissing, "not a multi-platform index"}
+	}
+	type platformManifest struct{ platform, digest string }
+	var children []platformManifest
+	listed := map[string]bool{}
 	for _, child := range document.Manifests {
 		platform := child.Platform.OS + "/" + child.Platform.Architecture
 		if child.Platform.Variant != "" {
@@ -205,7 +221,20 @@ func (c *customerCatalogClient) checkImage(path, reference string) customerCheck
 		if platform == "unknown/unknown" {
 			continue
 		}
-		if _, check := c.readManifest(base+child.Digest, token, platform+": "); check.Status != "" {
+		listed[platform] = true
+		children = append(children, platformManifest{platform, child.Digest})
+	}
+	var missing []string
+	for _, platform := range customerImagePlatforms {
+		if !listed[platform] {
+			missing = append(missing, platform)
+		}
+	}
+	if len(missing) > 0 {
+		return customerCheck{customerMissing, "missing platforms: " + strings.Join(missing, ", ")}
+	}
+	for _, child := range children {
+		if _, check := c.readManifest(base+child.digest, token, child.platform+": "); check.Status != "" {
 			return check
 		}
 	}
@@ -292,13 +321,34 @@ func (c *customerCatalogClient) checkChart(path, name, version string) customerC
 	return classifyCustomerResponse(c.get(target, c.basicAuthorization(), "", false))
 }
 
-// checkBundle looks up a stack deployment bundle as an NGC resource version.
-// Only the HTTP status is trusted: the response body schema has not been
-// confirmed with a customer account, so it is not parsed. Revisit when the
-// publish workflow first runs this check with its real secret.
+// bundleUploadComplete is the NGC resource version status once every file is
+// uploaded. A version exists, and its lookup answers 200, from the moment it
+// is created; the NGC CLI refuses `ngc registry resource download-version`
+// until the status reaches this value, so customers cannot use it before.
+const bundleUploadComplete = "UPLOAD_COMPLETE"
+
+// checkBundle looks up a stack deployment bundle as an NGC resource version
+// and requires its upload to be complete. Only recipeVersion.status is read;
+// malware scan state and file counts are not checked.
 func (c *customerCatalogClient) checkBundle(org, team, name, version string) customerCheck {
 	target := fmt.Sprintf("%s/v2/org/%s/team/%s/resources/%s/versions/%s", c.endpoints.API, org, team, name, version)
-	return classifyCustomerResponse(c.get(target, "Bearer "+c.key, "application/json", false))
+	response, reason := c.get(target, "Bearer "+c.key, "application/json", true)
+	check := classifyCustomerResponse(response, reason)
+	if check.Status != customerAvailable {
+		return check
+	}
+	var body struct {
+		RecipeVersion struct {
+			Status string `json:"status"`
+		} `json:"recipeVersion"`
+	}
+	if err := json.Unmarshal(response.body, &body); err != nil || body.RecipeVersion.Status == "" {
+		return customerCheck{customerCouldNotCheck, "response has no upload status"}
+	}
+	if body.RecipeVersion.Status != bundleUploadComplete {
+		return customerCheck{customerMissing, "upload status " + body.RecipeVersion.Status}
+	}
+	return check
 }
 
 func classifyCustomerResponse(response customerResponse, reason string) customerCheck {

@@ -583,17 +583,26 @@ release, then checks each NVCF artifact once across the three stacks:
 
 - Images: a pull token from `nvcr.io`, the manifest customers pull (the pinned
   digest when the inventory has one, otherwise the tag), and the manifest of
-  each platform the index lists. Build attestation entries are skipped.
+  each platform the index lists. The index must list both `linux/amd64` and
+  `linux/arm64/v8`, the pair the multi-platform `oci.pull` base images
+  declare, matched exactly as `tools/ci/check-oci-pins` does. A single-platform manifest, or an
+  index that lacks one of the two, is missing. `linux/arm64` without the `v8`
+  variant does not count. Other platforms are
+  allowed and read. Build attestation entries are skipped.
 - Charts: a download of the chart package from the NGC Helm repository.
-- Deployment bundles: the NGC resource version, without a download.
+- Deployment bundles: the NGC resource version, without a download. The
+  version must report upload status `UPLOAD_COMPLETE`; a version still
+  uploading is missing.
 
 Each item is available, missing, or could not check:
 
-- Missing: the registry answered that customers cannot pull it, either a
-  not-found response or a valid key that received no pull grant for the
-  repository.
-- Could not check: a rejected key, a denied read after a pull grant, or a
-  rate-limit, server, or network error that persisted after three retries.
+- Missing: the catalog answered that customers cannot use it: a not-found
+  response, a valid key that received no pull grant for the repository, an
+  image without both required platforms, or a bundle whose upload is not
+  complete.
+- Could not check: a rejected key, a denied read after a pull grant, a bundle
+  response without an upload status, or a rate-limit, server, or network
+  error that persisted after three retries.
 
 The report is Markdown, ready for a workflow job summary. Each section counts
 its items as available, missing, or could not check, and lists only the

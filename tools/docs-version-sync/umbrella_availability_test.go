@@ -127,20 +127,36 @@ func fakeDigest(seed string) string {
 	return "sha256:" + strings.Repeat(seed, 64)[:64]
 }
 
+// fakeIndex is an image index with one child per platform, such as
+// "linux/arm64/v8". Each child digest is fakeDigest of its seed.
+func fakeIndex(children ...[2]string) string {
+	entries := []string{}
+	for _, child := range children {
+		parts := strings.SplitN(child[0], "/", 3)
+		platform := fmt.Sprintf(`{"os":%q,"architecture":%q`, parts[0], parts[1])
+		if len(parts) == 3 {
+			platform += fmt.Sprintf(`,"variant":%q`, parts[2])
+		}
+		entries = append(entries, fmt.Sprintf(`{"digest":%q,"platform":%s}}`, fakeDigest(child[1]), platform))
+	}
+	return `{"schemaVersion":2,"manifests":[` + strings.Join(entries, ",") + `]}`
+}
+
+var (
+	fakeAMD64       = [2]string{"linux/amd64", "1"}
+	fakeARM64       = [2]string{"linux/arm64/v8", "2"}
+	fakeAttestation = [2]string{"unknown/unknown", "3"}
+)
+
 // publishImage serves a two-platform index plus an attestation entry, which
 // must never be requested.
 func (fake *fakeCustomerCatalog) publishImage(repository, version string) {
 	path := strings.TrimPrefix(repository, "nvcr.io/")
 	fake.grants[path] = true
-	amd, arm := fakeDigest("1"), fakeDigest("2")
-	index := fmt.Sprintf(`{"schemaVersion":2,"manifests":[
-		{"digest":%q,"platform":{"os":"linux","architecture":"amd64"}},
-		{"digest":%q,"platform":{"os":"linux","architecture":"arm64","variant":"v8"}},
-		{"digest":%q,"platform":{"os":"unknown","architecture":"unknown"}}]}`, amd, arm, fakeDigest("3"))
 	base := "/v2/" + path + "/manifests/"
-	fake.serve(base+version, index, http.StatusOK)
-	fake.serve(base+amd, `{"schemaVersion":2}`, http.StatusOK)
-	fake.serve(base+arm, `{"schemaVersion":2}`, http.StatusOK)
+	fake.serve(base+version, fakeIndex(fakeAMD64, fakeARM64, fakeAttestation), http.StatusOK)
+	fake.serve(base+fakeDigest(fakeAMD64[1]), `{"schemaVersion":2}`, http.StatusOK)
+	fake.serve(base+fakeDigest(fakeARM64[1]), `{"schemaVersion":2}`, http.StatusOK)
 }
 
 func (fake *fakeCustomerCatalog) serve(path, body string, statuses ...int) {
@@ -154,6 +170,13 @@ func fakeChartPath(name, version string) string {
 
 func fakeBundlePath(resource, version string) string {
 	return "/v2/org/nvidia/team/nvcf/resources/" + resource + "/versions/" + version
+}
+
+// fakeBundleBody is an NGC resource version response with the given upload
+// status, trimmed to the fields the NGC CLI reads plus one it ignores.
+func fakeBundleBody(status string) string {
+	return fmt.Sprintf(`{"requestStatus":{"statusCode":"SUCCESS"},`+
+		`"recipeVersion":{"versionId":"1.0.0","status":%q,"totalFileCount":12}}`, status)
 }
 
 // availabilityFixture is a selected umbrella with its inventories on disk and
@@ -207,7 +230,7 @@ func newAvailabilityFixture(t *testing.T, stacks map[string][]resolvedInventoryA
 			Version: version, SourceTag: spec.TagPrefix + version, SourceCommit: strings.Repeat("a", 40),
 			InventoryAsset: spec.AssetName, InventorySHA256: umbrellaDigest(data), CompatibleWith: compatible,
 		}
-		fixture.catalog.serve(fakeBundlePath(spec.ResourceName, version), "{}", http.StatusOK)
+		fixture.catalog.serve(fakeBundlePath(spec.ResourceName, version), fakeBundleBody("UPLOAD_COMPLETE"), http.StatusOK)
 		for _, artifact := range artifacts {
 			switch {
 			case !isNVCFPublicationRepository(artifact.Repository):
@@ -305,11 +328,13 @@ func TestUmbrellaAvailabilityPassesWhenEverythingIsPublished(t *testing.T) {
 
 func TestUmbrellaAvailabilityReportListsUnavailableArtifacts(t *testing.T) {
 	const (
-		imageMissing   = "### Images\n\n3 items: 2 available, 1 missing, 0 could not check\n"
-		imageUnchecked = "### Images\n\n3 items: 2 available, 0 missing, 1 could not check\n"
-		chartMissing   = "### Charts\n\n1 items: 0 available, 1 missing, 0 could not check\n"
-		chartUnchecked = "### Charts\n\n1 items: 0 available, 0 missing, 1 could not check\n"
-		bundleMissing  = "### Deployment bundles\n\n3 items: 2 available, 1 missing, 0 could not check\n"
+		imageMissing    = "### Images\n\n3 items: 2 available, 1 missing, 0 could not check\n"
+		imageUnchecked  = "### Images\n\n3 items: 2 available, 0 missing, 1 could not check\n"
+		chartMissing    = "### Charts\n\n1 items: 0 available, 1 missing, 0 could not check\n"
+		chartUnchecked  = "### Charts\n\n1 items: 0 available, 0 missing, 1 could not check\n"
+		bundleMissing   = "### Deployment bundles\n\n3 items: 2 available, 1 missing, 0 could not check\n"
+		bundleUnchecked = "### Deployment bundles\n\n3 items: 2 available, 0 missing, 1 could not check\n"
+		bundleRow       = "| `nvidia/nvcf/nvcf-compute-plane-stack:1.1.1` | required | compute-plane | "
 	)
 	for _, test := range []struct {
 		name        string
@@ -331,7 +356,7 @@ func TestUmbrellaAvailabilityReportListsUnavailableArtifacts(t *testing.T) {
 		{
 			name: "missing platform manifest",
 			mutate: func(c *fakeCustomerCatalog) {
-				c.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest("2"), "", http.StatusNotFound)
+				c.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeARM64[1]), "", http.StatusNotFound)
 			},
 			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: linux/arm64/v8: HTTP 404 |", enforceFail: true,
 		},
@@ -357,7 +382,62 @@ func TestUmbrellaAvailabilityReportListsUnavailableArtifacts(t *testing.T) {
 			mutate: func(c *fakeCustomerCatalog) {
 				c.serve(fakeBundlePath(computeStackResourceName, "1.1.1"), "", http.StatusNotFound)
 			},
-			summary: bundleMissing, row: "| `nvidia/nvcf/nvcf-compute-plane-stack:1.1.1` | required | compute-plane | missing: HTTP 404 |", enforceFail: true,
+			summary: bundleMissing, row: bundleRow + "missing: HTTP 404 |", enforceFail: true,
+		},
+		{
+			name:    "an index without arm64 is missing that platform",
+			mutate:  func(c *fakeCustomerCatalog) { c.serve(testAPIImageV2, fakeIndex(fakeAMD64), http.StatusOK) },
+			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/arm64/v8 |", enforceFail: true,
+		},
+		{
+			// The platform pair is decided before any child read, so a broken
+			// child does not hide which platform is absent.
+			name: "a missing platform is reported before child reads",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(testAPIImageV2, fakeIndex(fakeAMD64), http.StatusOK)
+				c.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeAMD64[1]), "", http.StatusNotFound)
+			},
+			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/arm64/v8 |", enforceFail: true,
+		},
+		{
+			name: "linux/arm64 without the v8 variant is not linux/arm64/v8",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(testAPIImageV2, fakeIndex(fakeAMD64, [2]string{"linux/arm64", "2"}), http.StatusOK)
+			},
+			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/arm64/v8 |", enforceFail: true,
+		},
+		{
+			name:    "an attestation-only index is missing both platforms",
+			mutate:  func(c *fakeCustomerCatalog) { c.serve(testAPIImageV2, fakeIndex(fakeAttestation), http.StatusOK) },
+			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/amd64, linux/arm64/v8 |", enforceFail: true,
+		},
+		{
+			name: "a bundle still uploading is missing",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(fakeBundlePath(computeStackResourceName, "1.1.1"), fakeBundleBody("UPLOAD_PENDING"), http.StatusOK)
+			},
+			summary: bundleMissing, row: bundleRow + "missing: upload status UPLOAD_PENDING |", enforceFail: true,
+		},
+		{
+			name: "a bundle with an empty body cannot be checked",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(fakeBundlePath(computeStackResourceName, "1.1.1"), "", http.StatusOK)
+			},
+			summary: bundleUnchecked, row: bundleRow + "could not check: response has no upload status |", enforceFail: true,
+		},
+		{
+			name: "a bundle with a malformed body cannot be checked",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(fakeBundlePath(computeStackResourceName, "1.1.1"), "<html>", http.StatusOK)
+			},
+			summary: bundleUnchecked, row: bundleRow + "could not check: response has no upload status |", enforceFail: true,
+		},
+		{
+			name: "a bundle response without recipeVersion cannot be checked",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(fakeBundlePath(computeStackResourceName, "1.1.1"), `{"requestStatus":{"statusCode":"SUCCESS"}}`, http.StatusOK)
+			},
+			summary: bundleUnchecked, row: bundleRow + "could not check: response has no upload status |", enforceFail: true,
 		},
 		{
 			name:    "missing optional image is a warning",
@@ -460,11 +540,28 @@ func TestUmbrellaAvailabilityRejectedKeyCannotCheckImages(t *testing.T) {
 func TestUmbrellaAvailabilityChecksSinglePlatformManifest(t *testing.T) {
 	fixture := newAvailabilityFixture(t, defaultAvailabilityStacks())
 	fixture.catalog.serve(testAPIImageV2, `{"schemaVersion":2,"config":{"digest":"`+fakeDigest("4")+`"}}`, http.StatusOK)
-	if output, err := fixture.run("enforce"); err != nil {
-		t.Fatalf("enforce failed: %v\n%s", err, output)
+	output, err := fixture.run("enforce")
+	if err == nil || !strings.Contains(output, "| `"+testAPIImage+"` | required | self-managed | missing: not a multi-platform index |") {
+		t.Fatalf("a single-platform image passed: %v\n%s", err, output)
 	}
-	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest("1")]; got != 0 {
+	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeAMD64[1])]; got != 0 {
 		t.Fatal("a single-platform manifest has no children to read")
+	}
+}
+
+func TestUmbrellaAvailabilityReadsExtraPlatforms(t *testing.T) {
+	fixture := newAvailabilityFixture(t, defaultAvailabilityStacks())
+	ppc := [2]string{"linux/ppc64le", "5"}
+	fixture.catalog.serve(testAPIImageV2, fakeIndex(fakeAMD64, fakeARM64, ppc, fakeAttestation), http.StatusOK)
+	fixture.catalog.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest("5"), `{"schemaVersion":2}`, http.StatusOK)
+	if output, err := fixture.run("enforce"); err != nil {
+		t.Fatalf("enforce failed with an extra platform: %v\n%s", err, output)
+	}
+	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest("5")]; got != 1 {
+		t.Fatalf("extra platform manifest read %d times, want 1", got)
+	}
+	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest("3")]; got != 0 {
+		t.Fatal("the attestation manifest was read")
 	}
 }
 
@@ -549,7 +646,7 @@ func TestUmbrellaAvailabilityReadsPinnedDigest(t *testing.T) {
 	stacks[control][0] = umbrellaFixtureImage(testAPIImage+"@"+digest, umbrellaFixtureSource(control, "api", ManifestRequired))
 	fixture := newAvailabilityFixture(t, stacks)
 	// Customers pull the pinned digest, so the digest, not the tag, must resolve.
-	fixture.catalog.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+digest, `{"schemaVersion":2}`, http.StatusOK)
+	fixture.catalog.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+digest, fakeIndex(fakeAMD64, fakeARM64), http.StatusOK)
 	delete(fixture.catalog.responses, testAPIImageV2)
 	if output, err := fixture.run("enforce"); err != nil {
 		t.Fatalf("enforce failed: %v\n%s", err, output)
