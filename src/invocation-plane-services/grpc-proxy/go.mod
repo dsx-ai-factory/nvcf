@@ -17,7 +17,6 @@ require (
 	github.com/go-chi/cors v1.2.2
 	github.com/goccy/go-json v0.10.5
 	github.com/google/uuid v1.6.0
-	github.com/gorilla/websocket v1.5.3
 	github.com/grpc-ecosystem/go-grpc-middleware v1.4.0
 	github.com/hashicorp/go-metrics v0.5.4
 	github.com/hellofresh/health-go/v5 v5.5.5
