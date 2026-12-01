@@ -14,7 +14,10 @@ the library preloaded, as NIXL loads its UCX plugin. It checks that
   * a new endpoint to the rebuilt worker's new address, with a new rkey of
     the same (rebuilt) memory registration, lands a put; the app's event fd
     is the new worker's;
-  * this holds over a second round.
+  * this holds over a second round;
+  * a new endpoint and rkey from the address and rkey cached before the
+    release (as NIXL caches its agent metadata) land a put after
+    "ucx-rebuild", "ucx-map" and "ucx-rebind", and do not without them.
 
 Run: python3 -I tests/gpushare/host/test_ucx_release_real.py
 (CUDA_INC names the directory with cuda.h; UCX's headers come from the
@@ -51,13 +54,43 @@ static ucp_ep_h ep;
 static ucp_rkey_h rkey;
 static int efd = -1;
 static char dst[64];
+/* B's address and dst's packed rkey as first published: what NIXL keeps in
+ * its agent metadata, built once. */
+static char cached_addr[4096], cached_rkey[1024];
+static size_t cached_addr_len, cached_rkey_len;
 
 static ucs_status_t wait_req(ucs_status_ptr_t r)
 {
     if (!UCS_PTR_IS_PTR(r)) return UCS_PTR_STATUS(r);
     ucs_status_t s;
-    while ((s = ucp_request_check_status(r)) == UCS_INPROGRESS) ucp_worker_progress(wa), ucp_worker_progress(wb);
+    for (long i = 0; (s = ucp_request_check_status(r)) == UCS_INPROGRESS; i++) {
+        if (i > 20000000) return UCS_ERR_TIMED_OUT;  /* a dead peer must not hang the test */
+        ucp_worker_progress(wa), ucp_worker_progress(wb);
+    }
     ucp_request_free(r);
+    return s;
+}
+
+/* A new endpoint from A to the cached address, with the cached rkey. */
+static ucs_status_t link_cached(void)
+{
+    ucp_ep_params_t p = { .field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS, .address = (ucp_address_t *)cached_addr };
+    ucs_status_t s = ucp_ep_create(wa, &p, &ep);
+    if (!s) s = ucp_ep_rkey_unpack(ep, cached_rkey, &rkey);
+    return s;
+}
+
+static ucs_status_t cache_metadata(void)
+{
+    ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
+    ucs_status_t s = ucp_worker_query(wb, &a);
+    if (s) return s;
+    memcpy(cached_addr, a.address, cached_addr_len = a.address_length);
+    ucp_worker_release_address(wb, a.address);
+    void *rb;
+    if ((s = ucp_rkey_pack(ctx, memh, &rb, &cached_rkey_len))) return s;
+    memcpy(cached_rkey, rb, cached_rkey_len);
+    ucp_rkey_buffer_release(rb);
     return s;
 }
 
@@ -106,10 +139,12 @@ int plugin(char c, char *out, size_t n)
         ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_MAP_PARAM_FIELD_LENGTH,
                                     .address = dst, .length = sizeof(dst) };
         if (!s) s = ucp_mem_map(ctx, &mp, &memh);
+        if (!s) s = cache_metadata();
         if (!s) s = link_up();
         if (!s) s = put("hello one");
     } else if (c == 'p') s = put("stale");
     else if (c == 'n') { s = link_up(); if (!s) s = put("hello two"); }
+    else if (c == 'o') { s = link_cached(); if (!s) s = put("hello cached"); }  /* from the metadata as first cached */
     else if (c == 'e') {
         int fd = -1;
         s = ucp_worker_get_efd(wa, &fd);
@@ -193,6 +228,25 @@ class UcxReleaseReal(unittest.TestCase):
         rep = s.recv(4096).rstrip(b"\0").decode()
         s.close()
         return rep
+
+    def test_rebind_reconnects_from_cached_metadata(self):
+        # The app reconnects from what it cached before the release, as NIXL
+        # does: the rebind maps the old address and rkey to the new ones.
+        self.assertEqual(self.do("i"), "0")
+        m = os.path.join(self.tmp, "map-%d" % self.w.pid)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("ucx-rebuild").endswith("UCX work held until ucx-rebind"))
+        self.assertEqual(self.ctl("ucx-map " + m), "ok 1 address(es), 1 rkey(s)")
+        self.assertEqual(self.ctl("ucx-rebind " + m), "ok rebound 1 address(es), 1 rkey(s)")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("p"), "-25")  # the old endpoint stays dead
+        self.assertEqual(self.do("o"), "0")    # a new one from the cached metadata lands a put
+
+    def test_without_rebind_cached_metadata_does_not_reconnect(self):
+        self.assertEqual(self.do("i"), "0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertNotEqual(self.do("o"), "0")
 
     def test_release_and_rebuild_with_real_ucx(self):
         self.assertEqual(self.do("i"), "0")

@@ -101,6 +101,7 @@ static void ux_ulog(const char *fmt, ...)
     X(ucs_status_t, mem_unmap, (ucp_context_h, ucp_mem_h))                                                         \
     X(ucs_status_t, mem_query, (const ucp_mem_h, ucp_mem_attr_t *))                                                \
     X(ucs_status_t, rkey_pack, (ucp_context_h, ucp_mem_h, void **, size_t *))                                      \
+    X(void, rkey_buffer_release, (void *))                                                                         \
     X(ucs_status_t, ep_rkey_unpack, (ucp_ep_h, const void *, ucp_rkey_h *))                                        \
     X(void, rkey_destroy, (ucp_rkey_h))                                                                            \
     X(ucs_status_ptr_t, put_nbx, (ucp_ep_h, const void *, size_t, uint64_t, ucp_rkey_h, const ucp_request_param_t *)) \
@@ -125,7 +126,7 @@ static const char *const ux_handled[] = {
 #define F(r, n, a) "ucp_" #n,
     UCP_FNS(F)
 #undef F
-    "ucp_get_version", "ucp_get_version_string", "ucp_lib_query", "ucp_rkey_buffer_release",
+    "ucp_get_version", "ucp_get_version_string", "ucp_lib_query",
     "ucp_device_local_mem_list_create", "ucp_device_remote_mem_list_create", "ucp_device_mem_list_release",
 };
 
@@ -190,6 +191,10 @@ enum ux_kind { K_CTX = 1, K_WORKER, K_EP, K_MEMH, K_RKEY, K_CONFIG, K_REQ };
 
 struct ux_conf_mod { char *name, *value; };
 
+/* Bytes the app was given and may have sent to peers (a worker's address,
+ * a packed rkey), and what they are after the latest rebuild. */
+struct ux_blob { void *old; size_t old_len; void *cur; size_t cur_len; char type; };
+
 struct ux_obj {
     enum ux_kind kind;
     void *app;            /* the value the app holds */
@@ -198,6 +203,8 @@ struct ux_obj {
     int alloc;            /* app is a stand-in we allocated */
     struct ux_ucpl *lib;
     struct ux_obj *parent;   /* ctx of a worker or memh; worker of an ep; ep of an rkey */
+    struct ux_blob *blobs;   /* a worker's addresses, a memh's packed rkeys, as given to the app */
+    int n_blobs;
     union {
         struct {  /* K_CTX, K_CONFIG */
             unsigned major, minor;
@@ -300,8 +307,39 @@ static void ux_free_obj(struct ux_obj *o)
         free(o->u.w.name);
         if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
     }
+    for (int i = 0; i < o->n_blobs; i++) free(o->blobs[i].old), free(o->blobs[i].cur);
+    free(o->blobs);
     if (o->alloc) free(o->app);
     free(o);
+}
+
+/* ux_mu held: remember bytes given to the app for o (once). */
+static void ux_keep_blob(struct ux_obj *o, char type, const void *p, size_t len)
+{
+    for (int i = 0; i < o->n_blobs; i++)
+        if (o->blobs[i].old_len == len && !memcmp(o->blobs[i].old, p, len)) return;
+    o->blobs = realloc(o->blobs, (o->n_blobs + 1) * sizeof(*o->blobs));
+    struct ux_blob *b = &o->blobs[o->n_blobs++];
+    *b = (struct ux_blob){ malloc(len), len, NULL, 0, type };
+    memcpy(b->old, p, len);
+}
+
+/* Peers' old -> new bytes (ucx-rebind): a stale address or rkey the app
+ * passes on is replaced by its peer's current one. */
+static struct ux_blob *ux_rb;
+static int ux_n_rb;
+
+/* ux_mu held: the peer's current bytes for p (of type), or NULL. The first
+ * 8 bytes (UCX's header: worker id, md map) are compared before the rest,
+ * so a shorter blob of another peer is not read past its header. */
+static const struct ux_blob *ux_rebound(char type, const void *p)
+{
+    for (int i = 0; p && i < ux_n_rb; i++) {
+        const struct ux_blob *b = &ux_rb[i];
+        size_t h = b->old_len < 8 ? b->old_len : 8;
+        if (b->type == type && !memcmp(p, b->old, h) && !memcmp(p, b->old, b->old_len)) return b;
+    }
+    return NULL;
 }
 
 /* The record behind an app value, taken out of the table before the call
@@ -581,6 +619,11 @@ API ucs_status_t ucp_worker_query(ucp_worker_h worker, ucp_worker_attr_t *attr)
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
     ucs_status_t s = l ? l->worker_query(UREAL(o, worker), attr) : UCS_ERR_NO_ELEM;
+    if (s == UCS_OK && o && (attr->field_mask & UCP_WORKER_ATTR_FIELD_ADDRESS) && attr->address) {
+        pthread_mutex_lock(&ux_mu);
+        ux_keep_blob(o, 'A', attr->address, attr->address_length);
+        pthread_mutex_unlock(&ux_mu);
+    }
     ux_leave();
     return s;
 }
@@ -732,6 +775,11 @@ API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 
 /* ---- Endpoints and rkeys. --------------------------------------------- */
 
+static const uint64_t ux_ep_known = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE |
+    UCP_EP_PARAM_FIELD_ERR_HANDLER | UCP_EP_PARAM_FIELD_USER_DATA | UCP_EP_PARAM_FIELD_SOCK_ADDR |
+    UCP_EP_PARAM_FIELD_FLAGS | UCP_EP_PARAM_FIELD_CONN_REQUEST | UCP_EP_PARAM_FIELD_NAME |
+    UCP_EP_PARAM_FIELD_LOCAL_SOCK_ADDR;
+
 API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *params, ucp_ep_h *ep_p)
 {
     ux_enter(1);
@@ -752,7 +800,15 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
      * stand-in.) */
     struct ux_obj *o = ux_new_obj(K_EP, NULL, l, w);
     ucp_ep_h real;
-    ucs_status_t s = l->ep_create(w->real, params, &real);
+    ucp_ep_params_t copy;
+    const ucp_ep_params_t *p = params;
+    if ((params->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !(params->field_mask & ~ux_ep_known)) {
+        pthread_mutex_lock(&ux_mu);
+        const struct ux_blob *b = ux_rebound('A', params->address);
+        if (b) copy = *params, copy.address = b->cur, p = &copy;  /* a peer rebuilt since it gave this */
+        pthread_mutex_unlock(&ux_mu);
+    }
+    ucs_status_t s = l->ep_create(w->real, p, &real);
     if (s != UCS_OK) {
         free(o);
         ux_leave();
@@ -829,6 +885,15 @@ API ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h ep, const ucp_ep_evaluate_perf_pa
     return s;
 }
 
+static const void *ux_rebound_rkey(const void *buf)
+{
+    if (!__atomic_load_n(&ux_n_rb, __ATOMIC_RELAXED)) return buf;
+    pthread_mutex_lock(&ux_mu);
+    const struct ux_blob *b = ux_rebound('R', buf);
+    pthread_mutex_unlock(&ux_mu);
+    return b ? b->cur : buf;  /* entries are never freed */
+}
+
 API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rkey_h *rkey_p)
 {
     ux_enter(1);
@@ -837,7 +902,7 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
     ucs_status_t s;
     if (e && e->dead) s = UCS_ERR_CONNECTION_RESET;
     else if (!l) s = UCS_ERR_NO_ELEM;
-    else if ((s = l->ep_rkey_unpack(UREAL(e, ep), rkey_buffer, rkey_p)) == UCS_OK && e) {
+    else if ((s = l->ep_rkey_unpack(UREAL(e, ep), ux_rebound_rkey(rkey_buffer), rkey_p)) == UCS_OK && e) {
         struct ux_obj *o = ux_new_obj(K_RKEY, *rkey_p, l, e);
         pthread_mutex_lock(&ux_mu);
         o->app = ux_app_value(*rkey_p, &o->alloc);
@@ -928,6 +993,11 @@ API ucs_status_t ucp_rkey_pack(ucp_context_h context, ucp_mem_h memh, void **rke
     struct ux_obj *c = ux_look(context, K_CTX), *o = ux_look(memh, K_MEMH);
     struct ux_ucpl *l = ULIB(c);
     ucs_status_t s = l ? l->rkey_pack(UREAL(c, context), UREAL(o, memh), rkey_buffer_p, size_p) : UCS_ERR_NO_ELEM;
+    if (s == UCS_OK && o) {
+        pthread_mutex_lock(&ux_mu);
+        ux_keep_blob(o, 'R', *rkey_buffer_p, *size_p);
+        pthread_mutex_unlock(&ux_mu);
+    }
     ux_leave();
     return s;
 }
@@ -1277,9 +1347,43 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
     return s;
 }
 
-int nvsnap_ucx_rebuild(char *reply, size_t n)
+static int ux_held_for_rebind;  /* rebuilt with UCX work held until ucx-rebind */
+
+/* ux_mu held: what o's blobs are now, on its rebuilt object. */
+static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
 {
-    if (!ux_released) return 0;
+    ucs_status_t s = UCS_OK;
+    for (int i = 0; s == UCS_OK && i < o->n_blobs; i++) {
+        struct ux_blob *b = &o->blobs[i];
+        free(b->cur);
+        b->cur = NULL;
+        if (b->type == 'A') {
+            ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
+            if ((s = o->lib->worker_query(o->real, &a)) != UCS_OK) break;
+            b->cur = malloc(a.address_length);
+            memcpy(b->cur, a.address, b->cur_len = a.address_length);
+            o->lib->worker_release_address(o->real, a.address);
+        } else {
+            void *buf;
+            size_t len;
+            if ((s = o->lib->rkey_pack(o->parent->real, o->real, &buf, &len)) != UCS_OK) break;
+            b->cur = malloc(len);
+            memcpy(b->cur, buf, b->cur_len = len);
+            o->lib->rkey_buffer_release(buf);
+        }
+    }
+    return s;
+}
+
+int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
+{
+    if (!ux_released) {
+        if (!hold && ux_held_for_rebind) {  /* "resume" without a rebind */
+            ux_held_for_rebind = 0;
+            ux_open_gate();
+        }
+        return 0;
+    }
     pthread_mutex_lock(&ux_mu);
     ucs_status_t s = UCS_OK;
     int nc = 0, nw = 0, nm = 0;
@@ -1296,6 +1400,8 @@ int nvsnap_ucx_rebuild(char *reply, size_t n)
                 UCS_OK)
             nm++;
         else if (s != UCS_OK) what = "memory map";
+    for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
+        if ((s = ux_refresh_blobs(ux_objs[k])) != UCS_OK) what = "address or rkey";
     pthread_mutex_unlock(&ux_mu);
     if (s != UCS_OK) {
         /* Nothing can run on half a UCX: new work keeps waiting. */
@@ -1304,13 +1410,82 @@ int nvsnap_ucx_rebuild(char *reply, size_t n)
     }
     __atomic_add_fetch(&ux_generation, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ux_released, 0, __ATOMIC_SEQ_CST);
-    ux_open_gate();
+    if (hold) ux_held_for_rebind = 1;
+    else ux_open_gate();
     pthread_mutex_lock(&ux_mu);
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_WORKER && ux_objs[k]->real) ux_objs[k]->lib->worker_signal(ux_objs[k]->real);
     pthread_mutex_unlock(&ux_mu);
     snprintf(reply, n, "ok rebuilt %d context(s), %d worker(s), %d memory map(s); endpoints and rkeys from before "
-             "are dead", nc, nw, nm);
+             "are dead%s", nc, nw, nm, hold ? "; UCX work held until ucx-rebind" : "");
+    ux_ulog("%s", reply + 3);
+    return 0;
+}
+
+/* This process's old -> new addresses and rkeys since its last rebuild, as
+ * records of: type ('A' address, 'R' rkey), u64 old length, old bytes, u64
+ * new length, new bytes. */
+int nvsnap_ucx_map(const char *path, char *reply, size_t n)
+{
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "we");
+    if (!f) return snprintf(reply, n, "err %s: %s", tmp, strerror(errno)), -1;
+    int na = 0, nr = 0;
+    pthread_mutex_lock(&ux_mu);
+    for (int k = 0; k < ux_n_objs; k++)
+        for (int i = 0; i < ux_objs[k]->n_blobs; i++) {
+            struct ux_blob *b = &ux_objs[k]->blobs[i];
+            if (!b->cur) continue;
+            uint64_t ol = b->old_len, cl = b->cur_len;
+            fwrite(&b->type, 1, 1, f), fwrite(&ol, 8, 1, f), fwrite(b->old, 1, ol, f);
+            fwrite(&cl, 8, 1, f), fwrite(b->cur, 1, cl, f);
+            b->type == 'A' ? na++ : nr++;
+        }
+    pthread_mutex_unlock(&ux_mu);
+    int bad = ferror(f) | fclose(f);
+    if (bad || rename(tmp, path)) return snprintf(reply, n, "err write %s: %s", path, strerror(errno)), -1;
+    snprintf(reply, n, "ok %d address(es), %d rkey(s)", na, nr);
+    return 0;
+}
+
+/* Install peers' maps (paths, space-separated), then let UCX work run. */
+int nvsnap_ucx_rebind(const char *paths, char *reply, size_t n)
+{
+    char list[2048], *save = NULL;
+    int na = 0, nr = 0;
+    snprintf(list, sizeof(list), "%s", paths);
+    for (char *p = strtok_r(list, " ", &save); p; p = strtok_r(NULL, " ", &save)) {
+        FILE *f = fopen(p, "re");
+        if (!f) return snprintf(reply, n, "err %s: %s", p, strerror(errno)), -1;
+        char type;
+        uint64_t ol, cl;
+        while (fread(&type, 1, 1, f) == 1) {
+            void *old = NULL, *cur = NULL;
+            int ok = (type == 'A' || type == 'R') && fread(&ol, 8, 1, f) == 1 && ol && ol < (1 << 20) &&
+                     (old = malloc(ol)) && fread(old, 1, ol, f) == ol && fread(&cl, 8, 1, f) == 1 && cl &&
+                     cl < (1 << 20) && (cur = malloc(cl)) && fread(cur, 1, cl, f) == cl;
+            if (!ok) {
+                free(old), free(cur), fclose(f);
+                return snprintf(reply, n, "err %s: not a UCX map", p), -1;
+            }
+            pthread_mutex_lock(&ux_mu);
+            int i = 0;
+            while (i < ux_n_rb && !(ux_rb[i].type == type && ux_rb[i].old_len == ol && !memcmp(ux_rb[i].old, old, ol))) i++;
+            if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
+            else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
+            ux_rb[i] = (struct ux_blob){ old, ol, cur, cl, type };
+            if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&ux_mu);
+            type == 'A' ? na++ : nr++;
+        }
+        fclose(f);
+    }
+    if (ux_held_for_rebind) {
+        ux_held_for_rebind = 0;
+        ux_open_gate();
+    }
+    snprintf(reply, n, "ok rebound %d address(es), %d rkey(s)", na, nr);
     ux_ulog("%s", reply + 3);
     return 0;
 }

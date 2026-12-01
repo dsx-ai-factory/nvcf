@@ -24,6 +24,10 @@ worker's control socket. It checks that
     ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
   * a new endpoint whose address UCX reuses gets a stand-in value, and
     works;
+  * after "ucx-rebuild", "ucx-map" and "ucx-rebind", an endpoint and rkey
+    made from the address and rkey cached before the release (as NIXL
+    caches its agent metadata) reach the new worker and memory; without
+    the rebind they are refused as stale;
   * the rebuild's memory registration, which calls CUDA functions gpushare
     wraps (as UCX's memory detection does), completes: it does not wait on
     gpushare's state lock, which the rebuild holds;
@@ -59,8 +63,25 @@ UCP = r"""
 #include <ucp/api/ucp.h>
 
 enum { LIVE = 0x11ce, DEAD = 0xdead };
-struct o { int magic, kind, fd; ucp_am_recv_callback_t am; void *am_arg; struct o *next; };
+struct o { int magic, kind, fd; unsigned serial; ucp_am_recv_callback_t am; void *am_arg; struct o *next; };
 static struct o *freelist;
+static unsigned serials;
+/* A worker's address and a memh's packed rkey name the object and its
+ * serial: one from a destroyed object is refused, even when a new object
+ * reuses its memory. */
+struct stamp { void *o; unsigned serial; char what[4]; };
+static int stamp_live(const void *p, int kind)
+{
+    const struct stamp *s = p;
+    const struct o *o = s->o;
+    return o && o->magic == LIVE && o->kind == kind && o->serial == s->serial;
+}
+static void *stamp(void *p)
+{
+    struct stamp *s = malloc(sizeof(*s));
+    *s = (struct stamp){ p, ((struct o *)p)->serial, "STM" };
+    return s;
+}
 int stub_live[8];   /* by kind: 1 ctx 2 worker 3 ep 4 memh 5 rkey 6 request */
 int stub_uaf;       /* calls on a destroyed object */
 int stub_efd = -1;  /* the live worker's event fd */
@@ -73,6 +94,7 @@ static struct o *mk(int kind)
     memset(o, 0, sizeof(*o));
     o->magic = LIVE;
     o->kind = kind;
+    o->serial = ++serials;
     o->fd = -1;
     stub_live[kind]++;
     return o;
@@ -115,7 +137,13 @@ ucs_status_t ucp_worker_create(ucp_context_h x, const ucp_worker_params_t *p, uc
     return UCS_OK;
 }
 void ucp_worker_destroy(ucp_worker_h w) { if (ok(w, 2)) { close(((struct o *)w)->fd); stub_efd = -1; rm(w); } }
-ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a) { (void)a; return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    if (a->field_mask & UCP_WORKER_ATTR_FIELD_ADDRESS)
+        a->address = (ucp_address_t *)stamp(w), a->address_length = sizeof(struct stamp);
+    return UCS_OK;
+}
 unsigned ucp_worker_progress(ucp_worker_h w) { ok(w, 2); return 0; }
 ucs_status_t ucp_worker_get_efd(ucp_worker_h w, int *fd) { if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM; *fd = ((struct o *)w)->fd; return UCS_OK; }
 ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
@@ -131,8 +159,8 @@ ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h w, const ucp_am_handler
 ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h w, const ucp_request_param_t *p) { (void)p; ok(w, 2); return NULL; }
 ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e)
 {
-    (void)p;
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    if ((p->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !stamp_live(p->address, 2)) return UCS_ERR_UNREACHABLE;
     *e = (ucp_ep_h)mk(3);
     return UCS_OK;
 }
@@ -153,9 +181,15 @@ ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem
 }
 ucs_status_t ucp_mem_unmap(ucp_context_h x, ucp_mem_h m) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; rm(m); return UCS_OK; }
 ucs_status_t ucp_mem_query(const ucp_mem_h m, ucp_mem_attr_t *a) { (void)a; return ok(m, 4) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
-ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; *b = malloc(8); *n = 8; return UCS_OK; }
+ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; *b = stamp(m); *n = sizeof(struct stamp); return UCS_OK; }
 void ucp_rkey_buffer_release(void *b) { free(b); }
-ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h e, const void *b, ucp_rkey_h *k) { (void)b; if (!ok(e, 3)) return UCS_ERR_INVALID_PARAM; *k = (ucp_rkey_h)mk(5); return UCS_OK; }
+ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h e, const void *b, ucp_rkey_h *k)
+{
+    if (!ok(e, 3)) return UCS_ERR_INVALID_PARAM;
+    if (!stamp_live(b, 4)) return UCS_ERR_INVALID_PARAM;  /* a stale key */
+    *k = (ucp_rkey_h)mk(5);
+    return UCS_OK;
+}
 void ucp_rkey_destroy(ucp_rkey_h k) { if (ok(k, 5)) rm(k); }
 /* A put with param->user_data set leaves a request for the app to free. */
 static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *p)
@@ -197,6 +231,7 @@ static ucp_rkey_h rkey, rkey2;
 static void *held_req;
 static int efd = -1;
 static char buf[4096];
+static char cached_addr[64], cached_rkey[64];  /* as NIXL keeps them in its agent metadata */
 static ucs_status_t am(void *a, const void *h, size_t hl, void *d, size_t l, const ucp_am_recv_param_t *p)
 { (void)a; (void)h; (void)hl; (void)d; (void)l; (void)p; return UCS_OK; }
 
@@ -239,6 +274,14 @@ int plugin(char c, char *out, size_t n)
         if (!s) s = ucp_worker_get_efd(w, &efd);
         if (!s) s = ucp_worker_set_am_recv_handler(w, &ap);
         if (!s) s = ucp_mem_map(ctx, &mp, &memh);
+        if (!s) {
+            ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
+            void *rb; size_t rs;
+            s = ucp_worker_query(w, &a);
+            if (!s) memcpy(cached_addr, a.address, a.address_length), ucp_worker_release_address(w, a.address);
+            if (!s) s = ucp_rkey_pack(ctx, memh, &rb, &rs);
+            if (!s) memcpy(cached_rkey, rb, rs), ucp_rkey_buffer_release(rb);
+        }
         if (!s) s = link_up(&ep, &rkey);
         if (!s) s = put(ep, rkey, 0);
     } else if (c == 'p') s = put(ep, rkey, 0);                      /* on the first endpoint */
@@ -251,6 +294,11 @@ int plugin(char c, char *out, size_t n)
         int fd = -1;
         s = ucp_worker_get_efd(w, &fd);  /* the same open file (eventfds all share one inode) */
         if (!s) s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, efd, fd) != 0;
+    } else if (c == 'O') {                                          /* reconnect from the cached metadata */
+        ucp_ep_params_t p = { .field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS, .address = (ucp_address_t *)cached_addr };
+        s = ucp_ep_create(w, &p, &ep2);
+        if (!s) s = ucp_ep_rkey_unpack(ep2, cached_rkey, &rkey2);
+        if (!s) s = put(ep2, rkey2, 0);
     } else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
     snprintf(out, n, "%d", s);
     return s;
@@ -380,6 +428,24 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
         self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_rebind_maps_cached_address_and_rkey(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        m = os.path.join(self.tmp, "map-%d" % self.w.pid)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("ucx-rebuild").endswith("UCX work held until ucx-rebind"))
+        self.assertEqual(self.ctl("ucx-map " + m), "ok 1 address(es), 1 rkey(s)")
+        self.assertEqual(self.ctl("ucx-rebind " + m), "ok rebound 1 address(es), 1 rkey(s)")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_without_rebind_cached_metadata_is_stale(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("O"), "-6 live=1,1,0,1,0,0 uaf=0")  # UCS_ERR_UNREACHABLE
 
     def test_a_request_not_freed_is_busy(self):
         self.start()

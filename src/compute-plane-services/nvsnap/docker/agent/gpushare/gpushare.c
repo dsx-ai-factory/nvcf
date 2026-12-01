@@ -1543,7 +1543,7 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
-    if (reply[0] && nvsnap_ucx_released() && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0)
+    if (reply[0] && nvsnap_ucx_released() && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0)
         logf_("quiesce: refused (%s), and %s", reply, uq);
     if (reply[0]) gate_open();
     else {
@@ -1914,7 +1914,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         r = CUDA_ERROR_UNKNOWN;
     }
     char uq[200];
-    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0) {
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0) {
         snprintf(reply, n, "%s", uq);  /* and UCX's */
         r = CUDA_ERROR_UNKNOWN;
     }
@@ -2168,7 +2168,7 @@ static void do_resume(char *reply, size_t n, int hold)
         nm++;
     }
     char uq[200];
-    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq)) < 0) {  /* no "load" since a release */
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0) {  /* no "load" since a release */
         snprintf(reply, n, "%s", uq);
         r = CUDA_ERROR_UNKNOWN;
     }
@@ -2950,6 +2950,20 @@ static void serve(int s)
     else if (!strncmp(buf, "fabmap ", 7)) { do_fabmap(rep, sizeof(rep), buf + 7); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "touch ", 6)) { do_touch(rep, sizeof(rep), buf + 6); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume")) { do_resume(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
+    /* UCX rebind (nvsnap_ucx.c): rebuild holding UCX work, write this
+     * process's map, take its peers' maps and let UCX work run. */
+    else if (!strcmp(buf, "ucx-rebuild") || !strncmp(buf, "ucx-map ", 8) || !strncmp(buf, "ucx-rebind ", 11)) {
+        rep[0] = 0;
+        if (lock_ctl()) snprintf(rep, sizeof(rep), "err busy (state lock)");
+        else {
+            if (!strcmp(buf, "ucx-rebuild")) {
+                if (nvsnap_ucx_rebuild(rep, sizeof(rep), 1) == 0 && !rep[0]) snprintf(rep, sizeof(rep), "ok nothing released");
+            } else if (!strncmp(buf, "ucx-map ", 8)) nvsnap_ucx_map(buf + 8, rep, sizeof(rep));
+            else nvsnap_ucx_rebind(buf + 11, rep, sizeof(rep));
+            pthread_mutex_unlock(&mu);
+        }
+        msg_send(s, rep, -1);
+    }
     else if (!strcmp(buf, "resume hold")) { do_resume(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume hold lease")) {
         /* The lease first: the sender's death after the reply still opens. */
