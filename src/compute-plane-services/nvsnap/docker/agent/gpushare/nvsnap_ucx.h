@@ -37,6 +37,9 @@ NVSNAP_UCX_HIDDEN int nvsnap_ucx_map(FILE *f);
  * not UCX's). A stale address passed to ucp_ep_create, or rkey to
  * ucp_ep_rkey_unpack, is then replaced by the peer's current one. */
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_rebind_line(const char *line);
+/* After peers' maps are in: make dead endpoints again to their peers' new
+ * addresses, and their rkeys, under the values the app holds. */
+NVSNAP_UCX_HIDDEN int nvsnap_ucx_revive(void);
 /* RDMA files UCX opened, which "release" closes. */
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_fds(int *own, int max);
 #endif

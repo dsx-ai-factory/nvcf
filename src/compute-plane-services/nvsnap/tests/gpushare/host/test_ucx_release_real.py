@@ -17,8 +17,9 @@ the library preloaded, as NIXL loads its UCX plugin. It checks that
     the same (rebuilt) memory registration, lands a put (the event fd
     is checked against the worker's own in test_ucx_release.py);
   * this holds over a second round;
-  * a new endpoint and rkey from the address and rkey cached before the
-    release (as NIXL caches its agent metadata) land a put after
+  * with the map, the endpoint the app had works again, and a new endpoint
+    and rkey from the address and rkey cached before the release (as NIXL
+    caches its agent metadata) land a put after
     "fabmap" and "remap" with the map, and do not without it.
 
 Run: python3 -I tests/gpushare/host/test_ucx_release_real.py
@@ -253,8 +254,8 @@ class UcxReleaseReal(unittest.TestCase):
         # does: the rebind maps the old address and rkey to the new ones.
         self.assertEqual(self.do("i"), "0")
         self.cycle(rebind=True)
-        self.assertEqual(self.do("p"), "-25")  # the old endpoint stays dead
-        self.assertEqual(self.do("o"), "0")    # a new one from the cached metadata lands a put
+        self.assertEqual(self.do("p"), "0")  # the endpoint the app had works again: made to B's new address
+        self.assertEqual(self.do("o"), "0")  # and a new one from the cached metadata lands a put
 
     def test_without_rebind_cached_metadata_does_not_reconnect(self):
         self.assertEqual(self.do("i"), "0")

@@ -25,6 +25,9 @@ worker's control socket. It checks that
     ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
   * a new endpoint whose address UCX reuses gets a stand-in value, and
     works;
+  * after "fabmap" and "remap" with the map, an endpoint made to a peer's
+    address, and its rkey, work again under the app's values (an endpoint
+    made without an address stays dead); without the map it stays dead;
   * after "fabmap" and "remap" with the map, an endpoint and rkey
     made from the address and rkey cached before the release (as NIXL
     caches its agent metadata) reach the new worker and memory; without
@@ -299,7 +302,8 @@ int plugin(char c, char *out, size_t n)
         s = ucp_ep_create(w, &p, &ep2);
         if (!s) s = ucp_ep_rkey_unpack(ep2, cached_rkey, &rkey2);
         if (!s) s = put(ep2, rkey2, 0);
-    } else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
+    } else if (c == 'Q') s = put(ep2, rkey2, 0);                   /* on the endpoint 'O' made */
+    else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
     snprintf(out, n, "%d", s);
     return s;
 }
@@ -455,6 +459,23 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.cycle(rebind=True)
         self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_rebind_revives_an_endpoint_made_to_a_peer_address(self):
+        # An engine that never dials again (vLLM's NIXL connector) keeps
+        # using the endpoint and rkey it had: made again under its values.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=True)
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # made without an address: stays dead
+
+    def test_without_rebind_an_endpoint_to_a_peer_stays_dead(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("Q"), "-25 live=1,1,0,1,0,0 uaf=0")
 
     def test_without_rebind_cached_metadata_is_stale(self):
         self.start()

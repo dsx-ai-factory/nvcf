@@ -1974,7 +1974,8 @@ static int read_fabmap(const char *path, char *reply, size_t n)
     free(line);
     fclose(fp);
     if (bad) { snprintf(reply, n, "err %.200s: a malformed UCX line", path); return -1; }
-    nvsnap_ucx_open();  /* peers' UCX addresses and keys are in: UCX work runs */
+    nvsnap_ucx_revive();  /* peers' UCX addresses and keys are in: endpoints to them work again */
+    nvsnap_ucx_open();
     return 0;
 }
 

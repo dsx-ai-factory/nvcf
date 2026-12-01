@@ -55,6 +55,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <ucp/api/ucp.h>
 #include <unistd.h>
@@ -225,6 +226,17 @@ struct ux_obj {
             int n_am;
             int unknown;
         } w;
+        struct {  /* K_EP: what it takes to make it again to a rebound peer */
+            ucp_ep_params_t p;
+            char *name;
+            unsigned char addr[128];  /* the start of the address the app gave */
+            size_t addr_n;
+            int revivable;
+        } e;
+        struct {  /* K_RKEY */
+            unsigned char buf[256];   /* the start of the packed rkey the app gave */
+            size_t buf_n;
+        } k;
         struct {  /* K_MEMH */
             ucp_mem_map_params_t p;
             int unremappable;
@@ -308,6 +320,7 @@ static void ux_free_obj(struct ux_obj *o)
         for (int i = 0; i < o->u.c.n_mods; i++) free(o->u.c.mods[i].name), free(o->u.c.mods[i].value);
         free(o->u.c.mods);
     }
+    if (o->kind == K_EP) free(o->u.e.name);
     if (o->kind == K_WORKER) {
         free(o->u.w.name);
         if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
@@ -361,6 +374,8 @@ static struct ux_obj *ux_take(void *app, enum ux_kind kind)
                 ux_objs[k] = ux_objs[--ux_n_objs];
                 break;
             }
+        for (int k = 0; k < ux_n_objs; k++)
+            if (ux_objs[k]->parent == o) ux_objs[k]->parent = NULL;  /* rkeys outlive their endpoint */
         ux_tab_rebuild(ux_tab_cap);
     }
     pthread_mutex_unlock(&ux_mu);
@@ -788,6 +803,20 @@ API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 
 /* ---- Endpoints and rkeys. --------------------------------------------- */
 
+/* Up to max bytes at p, as many as are readable (an app's address or
+ * rkey: its length is not given). */
+static size_t ux_peek(void *dst, const void *p, size_t max)
+{
+    struct iovec l = { dst, max }, r = { (void *)p, max };
+    ssize_t n = p ? process_vm_readv(getpid(), &l, 1, &r, 1, 0) : -1;
+    if (n < 0 && p) {  /* a fault: read up to the end of p's page */
+        size_t pg = (size_t)sysconf(_SC_PAGESIZE), room = pg - ((uintptr_t)p % pg);
+        l.iov_len = r.iov_len = room < max ? room : max;
+        n = process_vm_readv(getpid(), &l, 1, &r, 1, 0);
+    }
+    return n > 0 ? (size_t)n : 0;
+}
+
 static const uint64_t ux_ep_known = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_PARAM_FIELD_ERR_HANDLING_MODE |
     UCP_EP_PARAM_FIELD_ERR_HANDLER | UCP_EP_PARAM_FIELD_USER_DATA | UCP_EP_PARAM_FIELD_SOCK_ADDR |
     UCP_EP_PARAM_FIELD_FLAGS | UCP_EP_PARAM_FIELD_CONN_REQUEST | UCP_EP_PARAM_FIELD_NAME |
@@ -826,6 +855,15 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
         free(o);
         ux_leave();
         return s;
+    }
+    /* Made to a peer's address with parameters this library knows: it can
+     * be made again to that peer's new address (see nvsnap_ucx_revive). */
+    if ((params->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !(params->field_mask & ~ux_ep_known) &&
+        !(params->field_mask & (UCP_EP_PARAM_FIELD_SOCK_ADDR | UCP_EP_PARAM_FIELD_CONN_REQUEST))) {
+        o->u.e.p = *params;
+        o->u.e.name = (params->field_mask & UCP_EP_PARAM_FIELD_NAME) ? ux_dup_or_null(params->name) : NULL;
+        o->u.e.addr_n = ux_peek(o->u.e.addr, params->address, sizeof(o->u.e.addr));
+        o->u.e.revivable = o->u.e.addr_n >= 16;
     }
     pthread_mutex_lock(&ux_mu);
     o->real = real;
@@ -917,6 +955,7 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
     else if (!l) s = UCS_ERR_NO_ELEM;
     else if ((s = l->ep_rkey_unpack(UREAL(e, ep), ux_rebound_rkey(rkey_buffer), rkey_p)) == UCS_OK && e) {
         struct ux_obj *o = ux_new_obj(K_RKEY, *rkey_p, l, e);
+        o->u.k.buf_n = ux_peek(o->u.k.buf, rkey_buffer, sizeof(o->u.k.buf));
         pthread_mutex_lock(&ux_mu);
         o->app = ux_app_value(*rkey_p, &o->alloc);
         *rkey_p = o->app;
@@ -1567,4 +1606,57 @@ int nvsnap_ucx_fds(int *own, int max)
     memcpy(own, ux_own, n * sizeof(int));
     pthread_mutex_unlock(&ux_mu);
     return n;
+}
+
+/* ux_mu held: the peer's entry for the n bytes read at p. An address may
+ * be longer than what was kept of it: its first 16 or more bytes (UCX's
+ * header names the worker) must match. An rkey (short) must match whole. */
+static const struct ux_blob *ux_rebound_prefix(char type, const unsigned char *p, size_t n)
+{
+    for (int i = 0; i < ux_n_rb; i++) {
+        const struct ux_blob *b = &ux_rb[i];
+        size_t m = b->old_len < n ? b->old_len : n;
+        if (b->type != type || (type == 'A' ? m < 16 : m != b->old_len)) continue;
+        if (!memcmp(p, b->old, m)) return b;
+    }
+    return NULL;
+}
+
+/* "remap", once peers' maps are in: make each dead endpoint again to its
+ * peer's new address, under the value the app holds, and unpack its rkeys
+ * again from the peer's new keys. The app's handles then work as before
+ * the release, with no reconnect (an engine that never dials again, as
+ * vLLM's NIXL connector, goes on). An endpoint whose peer sent no map (a
+ * clone's sources) stays dead. Returns how many endpoints. */
+int nvsnap_ucx_revive(void)
+{
+    int ne = 0, nk = 0;
+    pthread_mutex_lock(&ux_mu);
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_EP || !o->dead || !o->u.e.revivable || !o->parent || !o->parent->real) continue;
+        const struct ux_blob *b = ux_rebound_prefix('A', o->u.e.addr, o->u.e.addr_n);
+        if (!b) continue;
+        ucp_ep_params_t p = o->u.e.p;
+        p.address = b->cur;
+        p.name = o->u.e.name;
+        ucp_ep_h real;
+        if (o->lib->ep_create(o->parent->real, &p, &real) != UCS_OK) continue;
+        o->real = real;
+        o->dead = 0;
+        ne++;
+    }
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_RKEY || !o->dead || !o->parent || o->parent->dead || !o->parent->real) continue;
+        const struct ux_blob *b = ux_rebound_prefix('R', o->u.k.buf, o->u.k.buf_n);
+        ucp_rkey_h real;
+        if (!b || o->lib->ep_rkey_unpack(o->parent->real, b->cur, &real) != UCS_OK) continue;
+        o->real = real;
+        o->dead = 0;
+        nk++;
+    }
+    pthread_mutex_unlock(&ux_mu);
+    if (ne || nk) ux_ulog("rebound %d endpoint(s), %d rkey(s) to their peers' new addresses and keys", ne, nk);
+    return ne;
 }

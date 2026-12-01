@@ -587,7 +587,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   made again, on the NICs the process now has. New UCX work keeps waiting
   until `remap` (with the exchange file) or `resume`. A worker's event fd
   keeps its number; an app waiting on it is woken.
-- **Clone semantics:** endpoints and rkeys from before are not made again.
+- **Clone semantics:** endpoints and rkeys from before are not made again
+  unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
   destroying one succeeds), so no stale path can reach the memory of a
   process this one was cloned from. The engine connects again through its
@@ -601,9 +602,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   rows), the tool or the agent hands the merged lists to `remap` as for
   fabric handles, and from then on a stale address passed to
   `ucp_ep_create`, or rkey to `ucp_ep_rkey_unpack`, is replaced by the
-  peer's current one. The engine reconnects through its own error path
-  (for NIXL: drop the peer and load its metadata again), with no new
-  identity. The tool exchanges lists between the pids it drives also when
+  peer's current one. Endpoints the app made to a peer's address before
+  the release are made again to that peer's new address at `remap`, under
+  the values the app holds, with their rkeys: an engine that never dials
+  again (vLLM's NIXL connector) goes on with the handles it has. One whose
+  peer sent no map, or made without an address, stays dead. The tool exchanges lists between the pids it drives also when
   only UCX is in use (`ucx` verb). Processes restored as clones are not in
   their sources' exchange: their peers outside it keep the sources.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
