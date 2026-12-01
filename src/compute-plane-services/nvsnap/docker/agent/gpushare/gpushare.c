@@ -3389,7 +3389,10 @@ void ucp_device_mem_list_release(void *mem_list_h)
     int counted = 0;
     pthread_mutex_lock(&ucx_dev_mu);
     for (int i = 0; mem_list_h && !counted && i < n_ucx_dev_tab; i++)
-        if (ucx_dev_tab[i].h == mem_list_h) counted = 1, owner = ucx_dev_tab[i].release;
+        if (ucx_dev_tab[i].h == mem_list_h) {
+            counted = 1, owner = ucx_dev_tab[i].release;
+            if (owner) DEL(ucx_dev_tab, i); /* gone before its handle can be reused; still counted */
+        }
     pthread_mutex_unlock(&ucx_dev_mu);
     if (counted && !owner) {
         logf_("ucp_device_mem_list_release(%p): the UCX copy that made it is unknown: not released", mem_list_h);
@@ -3399,12 +3402,7 @@ void ucp_device_mem_list_release(void *mem_list_h)
                                                           (void *)ucp_device_mem_list_release);
     if (owner) owner(mem_list_h);
     if (!counted) return;
-    int gone = 0;
-    pthread_mutex_lock(&ucx_dev_mu);
-    for (int i = 0; !gone && i < n_ucx_dev_tab; i++)
-        if (ucx_dev_tab[i].h == mem_list_h) DEL(ucx_dev_tab, i), gone = 1;
-    pthread_mutex_unlock(&ucx_dev_mu);
-    if (gone) __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)

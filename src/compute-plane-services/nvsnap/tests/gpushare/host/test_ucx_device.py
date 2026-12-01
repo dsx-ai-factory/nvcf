@@ -235,6 +235,7 @@ class UcxDevice(unittest.TestCase):
     def test_a_create_inside_ucx_refuses_quiesce(self):
         self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
+        os.unlink(self.entered)  # the first create's
         open(self.block, "w").close()
         self.send("c")
         self.wait_for(lambda: os.path.exists(self.entered), "the create to reach UCX")
