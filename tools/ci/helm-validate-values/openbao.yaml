@@ -1,0 +1,22 @@
+# CI-only values for helm lint/template validation.
+global:
+  security:
+    allowInsecureImages: true
+openbao:
+  global:
+    imagePullSecrets: []
+  server:
+    image:
+      registry: example.com
+      repository: nvcf/nvcf-openbao
+  migrations:
+    image:
+      registry: example.com
+      repository: nvcf/nvcf-openbao-migrations
+  injector:
+    image:
+      registry: example.com
+      repository: hashicorp/vault-k8s
+    agentImage:
+      registry: example.com
+      repository: nvcf/nvcf-openbao
