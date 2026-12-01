@@ -35,6 +35,7 @@ Run: python3 -I tests/gpushare/host/test_memory_guard.py
 """
 
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -205,9 +206,20 @@ class MemoryGuard(unittest.TestCase):
         os.mkfifo(path)
 
         def feed():
+            # One value per read: keep each write end open until its reader
+            # has closed (POLLERR: no reader left). Reopened at once, the
+            # next value would join the same reader's pipe, which reads one
+            # line and drops the rest, and the next read would find no
+            # writer.
             for v in values:
-                with open(path, "w") as f:
-                    f.write(v)
+                fd = os.open(path, os.O_WRONLY)
+                try:
+                    os.write(fd, v.encode())
+                    p = select.poll()
+                    p.register(fd, select.POLLERR)
+                    p.poll(30000)
+                finally:
+                    os.close(fd)
         threading.Thread(target=feed, daemon=True).start()
 
     def test_cache_reclaimed_and_refilled_between_reads_is_not_room(self):
