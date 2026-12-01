@@ -262,7 +262,7 @@ v2config:
 | `offlineMessage` | No | Non-empty value returns `503 Service Unavailable` with this message. |
 | `tooManyRequestsMessage` | No | Message appended to upstream `429 Too Many Requests` responses for this model. Recognizes an OpenAI error object, an RFC 7807 problem document, and a bare `{"message": "..."}`. Any other body is returned unchanged. Rejected on the decision routes. |
 | `shadows` | No | List of per-target shadow configs. It must be a list; `null` is rejected, and so is `null` for any field inside an entry. It cannot be combined with any legacy top-level shadow field. Not supported for multipart image edit or variation endpoints. |
-| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. Every caller of the primary model must be able to invoke the target function, because a copy carries the caller's credentials. See Shadow Traffic Support. |
+| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. Every caller of the primary model must be able to invoke the target function with the credential header it sent, because a copy carries the caller's credentials. See Shadow Traffic Support. |
 | `shadows[].percentage` | No | Percentage of primary requests sent to this target, from `1` to `100`. Defaults to `100`. |
 | `shadows[].samplingMethod` | No | Admission method or ordered method list for this target. All endpoints support `random` and `perBearerKey`. Chat Completions, Responses, and Messages also support `promptCacheKey` and `firstMessageHash`. Defaults to `random`. |
 | `shadows[].cancelOnClientDisconnect` | No | When `true`, cancels this target if the primary request context is canceled. Defaults to `false`. |
@@ -283,20 +283,43 @@ section as the primary model. The gateway rewrites the request `model` field to
 the shadow target and marks the replay with `NVCF-Shadow: true` so shadow
 requests do not recursively shadow.
 
-A shadow copy carries the caller's `Authorization` header. Every caller of the
-primary model must be able to invoke the target function.
+A shadow copy carries the caller's credential headers. Every caller of the
+primary model must be able to invoke the target function with the credential
+header it sent.
+
+Target types accept different credential headers. A target invoked through the
+invocation service reads only `Authorization`, and the gateway removes
+`X-Api-Key` before forwarding, see [Mapping Config](#mapping-config). An LLM
+Gateway target (`functionType: LLM`) also accepts `X-Api-Key` on Messages. A
+Messages request that authenticates only with `x-api-key` can therefore succeed
+on an LLM Gateway primary while its copy to an invocation service target
+returns `401`, even when the account can invoke both functions.
 
 A public function can be invoked directly by any caller, not only through
 shadow copies. Before making a shadow target public, check that direct access
 is acceptable for that function.
 
-If a caller cannot invoke the target, the upstream refuses that copy, often
-with `404`. The refusal happens after dispatch, so it does not increment
-`nvcf_ai_api_gateway_shadow_requests_dropped_total`. To find refused copies,
-read the shadow replay server metric: series with `nvcf_shadow="true"` carry
-the target in `openai_model_name`, the target function in `function_id`, and
-the replay status in `http_response_status_code`. The status is the upstream
-status, or `504` when the shadow timeout expires.
+If a caller cannot invoke the target, the upstream refuses that copy. The
+refusal happens after dispatch, so it does not increment
+`nvcf_ai_api_gateway_shadow_requests_dropped_total`, and a `4xx` status does
+not appear in 5xx views. The shadow replay server metric records every copy:
+series with `nvcf_shadow="true"` carry the target in `openai_model_name`, the
+target function in `function_id`, and the replay handler's final status in
+`http_response_status_code`. That status is the upstream status or a local
+one: `504` when the shadow timeout expires, `503` or `410` when the target is
+offline or past end of life, `502` when the proxy fails, and `499` when
+`cancelOnClientDisconnect` cancels the copy. A target model missing from the
+mapping section gives a local `404` without the target labels.
+
+Investigate `401`, `403`, and `404`: they usually mean that callers cannot
+invoke the target with the credential they sent. This query lists them by
+target:
+
+```promql
+sum by (openai_model_name, function_id, http_response_status_code) (
+  rate(http_server_request_duration_seconds_count{nvcf_shadow="true", http_response_status_code=~"401|403|404"}[15m])
+)
+```
 
 Each `shadows` entry has its own `percentage`, `samplingMethod`, and
 `cancelOnClientDisconnect` policy. The gateway evaluates each target against
