@@ -350,16 +350,17 @@ run_case() {
     [[ "$(tunnel_closes a)" == "${closes_a}" ]] || fail "stargate closed pylon-a's healthy tunnel"
     echo "PASS: stargate closed the frozen pylon-b tunnel after about ${elapsed} s (limit ${detect_limit_seconds} s)"
 
-    local index served served_a=0 others=()
+    # The closed tunnel fails fast, and Stargate retries on pylon-a, so every
+    # request must be a complete stream from pylon-a.
+    local index served results=() all_a=1
     for index in $(seq 1 6); do
         served=$(chat_request "frozen-${index}")
-        case "${served}" in
-            pylon-a) served_a=$((served_a + 1)) ;;
-            *) others+=("${served}") ;;
-        esac
+        results+=("frozen-${index}=${served}")
+        [[ "${served}" == pylon-a ]] || all_a=0
     done
-    [[ ${served_a} -gt 0 ]] || fail "pylon-a should keep serving while pylon-b is frozen"
-    echo "PASS: pylon-a served ${served_a} of 6 requests while pylon-b was frozen; other results: ${others[*]:-none}"
+    [[ ${all_a} -eq 1 ]] ||
+        fail "pylon-a should serve all 6 requests while pylon-b is frozen: ${results[*]}"
+    echo "PASS: pylon-a served all 6 requests while pylon-b was frozen"
 
     # 4. The resumed Pylon reconnects and serves again. Count from here, so a
     # reconnect during after-quiet does not satisfy the wait.
