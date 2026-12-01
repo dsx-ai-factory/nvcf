@@ -143,8 +143,9 @@ This release does not wire the catalog into backend selection. Runtime use requi
 | `webhook.resources.requests.cpu`    | CPU request for the nvca webhook container    | `500m`  |
 | `webhook.resources.requests.memory` | Memory request for the nvca webhook container | `50Mi`  |
 
-Set `webhook.resources.limits.cpu` to a quantity string (for example, `"400m"`)
-to cap webhook CPU. Omit it or set it to `null` for no CPU limit. The chart removes
+Set `webhook.resources.limits.cpu` to a quantity string (for example, `"1"`)
+at least as large as the CPU request (`500m` by default) to cap webhook CPU.
+Omit it or set it to `null` for no CPU limit. The chart removes
 an explicit `null` from `WEBHOOK_RESOURCES_B64` before the operator decodes it;
 otherwise Kubernetes quantity decoding turns `null` into a zero quantity.
 Explicit quantity strings, including `"0"`, are preserved. Memory limits, CPU
