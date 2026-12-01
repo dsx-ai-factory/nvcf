@@ -20,8 +20,8 @@ worker's control socket. It checks that
     registration again; the event fd number the app polls stays valid and
     is the new worker's;
   * endpoints and rkeys from before are dead: a put on one fails with
-    UCS_ERR_CONNECTION_RESET, closing it succeeds, and no call reaches a
-    destroyed object;
+    UCS_ERR_CONNECTION_RESET, closing it (ucp_ep_close_nbx or the older
+    ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
   * a new endpoint whose address UCX reuses gets a stand-in value, and
     works;
   * a request the app has not freed refuses "quiesce" as busy, with nothing
@@ -133,6 +133,7 @@ ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e
     return UCS_OK;
 }
 ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; if (ok(e, 3)) rm(e); return NULL; }
+ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h e, unsigned m) { (void)m; if (ok(e, 3)) rm(e); return NULL; }
 ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; ok(e, 3); return NULL; }
 ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h e, const ucp_ep_evaluate_perf_param_t *p, ucp_ep_evaluate_perf_attr_t *a) { (void)p; (void)a; return ok(e, 3) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
 ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem_h *m) { (void)p; if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM; *m = (ucp_mem_h)mk(4); return UCS_OK; }
@@ -226,6 +227,7 @@ int plugin(char c, char *out, size_t n)
     else if (c == 'h') s = put(ep, rkey, 1);                        /* keep the request */
     else if (c == 'f') { ucp_request_free(held_req); held_req = NULL; }
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
+    else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'e') {                                            /* is efd the live worker's event fd? */
         int fd = -1;
         s = ucp_worker_get_efd(w, &fd);  /* the same open file (eventfds all share one inode) */
@@ -357,6 +359,7 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
+        self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_a_request_not_freed_is_busy(self):

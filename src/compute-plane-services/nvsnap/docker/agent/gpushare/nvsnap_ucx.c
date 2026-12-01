@@ -94,6 +94,7 @@ static void ux_ulog(const char *fmt, ...)
     X(ucs_status_ptr_t, worker_flush_nbx, (ucp_worker_h, const ucp_request_param_t *))                             \
     X(ucs_status_t, ep_create, (ucp_worker_h, const ucp_ep_params_t *, ucp_ep_h *))                                \
     X(ucs_status_ptr_t, ep_close_nbx, (ucp_ep_h, const ucp_request_param_t *))                                     \
+    X(ucs_status_ptr_t, ep_close_nb, (ucp_ep_h, unsigned))                                                         \
     X(ucs_status_ptr_t, ep_flush_nbx, (ucp_ep_h, const ucp_request_param_t *))                                     \
     X(ucs_status_t, ep_evaluate_perf, (ucp_ep_h, const ucp_ep_evaluate_perf_param_t *, ucp_ep_evaluate_perf_attr_t *)) \
     X(ucs_status_t, mem_map, (ucp_context_h, const ucp_mem_map_params_t *, ucp_mem_h *))                           \
@@ -797,6 +798,28 @@ API ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *pa
         struct ux_ucpl *l = ULIB(o);
         r = l ? l->ep_close_nbx(UREAL(o, ep), param) : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
+    }
+    if (o) {
+        pthread_mutex_lock(&ux_mu);
+        ux_drop_rkeys_of(o);
+        ux_tab_rebuild(ux_tab_cap);
+        ux_del(o);
+        pthread_mutex_unlock(&ux_mu);
+    }
+    ux_leave();
+    return r;
+}
+
+/* The older form (NIXL 1.4 still calls it). */
+API ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
+{
+    ux_enter(1);
+    struct ux_obj *o = ux_look(ep, K_EP);
+    ucs_status_ptr_t r = NULL;
+    if (!o || !o->dead) {
+        struct ux_ucpl *l = ULIB(o);
+        r = l ? l->ep_close_nb(UREAL(o, ep), mode) : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
+        ux_track(r, NULL);
     }
     if (o) {
         pthread_mutex_lock(&ux_mu);
