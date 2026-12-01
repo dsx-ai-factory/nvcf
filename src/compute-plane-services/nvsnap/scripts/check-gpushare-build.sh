@@ -30,6 +30,7 @@ for platform in ${PLATFORMS:-linux/amd64 linux/arm64}; do
     hdr="$(mktemp -d)"
     cid="$(docker create --platform "$platform" "$cuda")"
     docker cp "$cid:/usr/local/cuda/include/cuda.h" "$hdr/cuda.h" >/dev/null
+    docker cp "$cid:/usr/local/cuda/include/nvml.h" "$hdr/nvml.h" >/dev/null
     docker rm "$cid" >/dev/null
     docker run --rm --platform "$platform" -e MAX_GLIBC="$max_glibc" \
         -v "$root:/src:ro" -v "$hdr:/cuda/include:ro" "$builder" bash -ceu '

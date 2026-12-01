@@ -356,8 +356,9 @@ struct lmap {
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
  * holds for a driver handle (see "Handle values"); ret: one from
- * cuMemRetainAllocationHandle, so the app may hold the driver's value too. */
-struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; };
+ * cuMemRetainAllocationHandle, so the app may hold the driver's value too.
+ * loaded: cur_h is already a handle of this "load" (see xdrop_load_all). */
+struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
 
 /* An fd this process exported (dup kept until "release", to identify it).
  * id 0: the handle h was not mapped yet; w_map assigns the id (NCCL exports
@@ -389,6 +390,11 @@ VEC(struct imp, imps);
 VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
+/* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
+ * across unmap and remap: references are not counted, so one stays marked
+ * until cuMemCreate hands out its value for a new allocation (see
+ * xd_eligible). */
+VEC(CUmemGenericAllocationHandle, retained);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -443,15 +449,18 @@ struct mcbind {
     int memh_released;                   /* app released memh: retain from ucva */
     CUdeviceptr ucva;
     int unbound;
+    int loaded;                          /* memh is already a handle of this "load" (see xdrop_load_all) */
 };
 VEC(struct mcobj, mcs);
 VEC(struct mcbind, mcbinds);
 VEC(struct map, mcmaps);  /* .imp: index into mcs */
-/* An allocation the app created and shares (cuMemCreate + export): the
- * driver checkpoint saves it otherwise, and on driver 610 it fails with
- * OUT_OF_MEMORY on some (a 512 MiB FlashInfer MNNVL workspace in a
- * multi-node vLLM worker). "release" saves it like a valloc and frees it;
- * "load" creates it again at the same VA with the same access. Host
+/* An allocation the app created (cuMemCreate + cuMemMap), shared or not:
+ * the driver checkpoint saves it otherwise, into the process's host
+ * memory (TensorRT-LLM's KV cache manager v2 maps its whole KV cache this
+ * way: tens of GB per rank), and on driver 610 it fails with
+ * OUT_OF_MEMORY on some shared ones (a 512 MiB FlashInfer MNNVL workspace
+ * in a multi-node vLLM worker). "release" saves it like a valloc and frees
+ * it; "load" creates it again at the same VA with the same access. Host
  * memory shared this way (NCCL's SHM transport, between GPUs without P2P)
  * too: the driver checkpoints it but cannot restore it (UNKNOWN). */
 struct xdrop {
@@ -1668,12 +1677,14 @@ static void do_release(char *reply, size_t n, const char *args)
     int nx = 0;
     size_t nxb = 0;
     if (r == CUDA_SUCCESS) {
-        what = "save shared allocation";
+        what = "save app allocation";
         r = xdrop_save_all(&nx, &nxb);
         nb += nxb;
     }
-    if (nx) logf_("release: saved and freed %d shared allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
+    if (nx) logf_("release: saved and freed %d allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
     for (int i = 0; i < n_lmaps; i++) lmaps[i].fresh = 0;  /* pre-checkpoint from now on */
+    for (int i = 0; i < n_swaps; i++) swaps[i].loaded = 0;
+    for (int i = 0; i < n_mcbinds; i++) mcbinds[i].loaded = 0;
     if (r == CUDA_SUCCESS) what = "write chunk list";
     if (chunk_list) {  /* durable before the checkpoint is reported done */
         if (fclose(chunk_list) != 0 && r == CUDA_SUCCESS) r = CUDA_ERROR_FILE_NOT_FOUND;
@@ -2215,7 +2226,7 @@ static CUresult replace_alloc(int k)
     int held = 0;
     for (int j = 0; j < n_swaps; j++)
         if (swaps[j].cur_h == old) { swaps[j].cur_h = nh; held |= !swaps[j].ret; }
-    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0 }));
+    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0, 1 }));  /* nh is new: not translated again */
 out:
     pop_ctx(dev);
     return r;
@@ -3387,6 +3398,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         }
     }
     pthread_mutex_unlock(&mu);
+    if (r == CUDA_SUCCESS && i < 0 && m < 0) start_ctl();  /* "release" must save it (xdrop) */
     return r;
 }
 
@@ -3490,8 +3502,13 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
+    int k = 0;
+    while (k < n_retained && retained[k] != *h) k++;
+    if (k == n_retained) PUSH(retained, *h);
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1 }));
+    /* Retained between a partial load and its retry: *h is already this
+     * load's (see xdrop_load_all), not to be translated again. */
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -3810,15 +3827,18 @@ static CUresult valloc_save(struct valloc *v)
         if (!(v->save = malloc(v->size))) return CUDA_ERROR_OUT_OF_MEMORY;
         r = CU(cuMemcpyDtoH_v2, v->save, v->va, v->size);
     }
-    if (r == CUDA_SUCCESS) r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size);
+    int unmapped = 0;
+    if (r == CUDA_SUCCESS && (r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size)) == CUDA_SUCCESS) unmapped = 1;
     if (r == CUDA_SUCCESS && v->h) r = REAL(r_release, "cuMemRelease")(v->h);
-    if (r != CUDA_SUCCESS) {
+    if (r != CUDA_SUCCESS && !unmapped) {
         free(v->save); v->save = NULL;
         free(v->chunks); v->chunks = NULL;
         return r;
     }
+    /* Unmapped: the saved contents are all there is, so keep them for
+     * "load", also when the release failed (its handle then leaks). */
     v->dropped = 1;
-    return CUDA_SUCCESS;
+    return r;
 }
 
 static CUresult valloc_load(struct valloc *v);
@@ -3869,10 +3889,15 @@ static CUresult valloc_load(struct valloc *v)
     return CUDA_SUCCESS;
 }
 
-/* ── Shared allocations of the app (see struct xdrop) ─────────────── */
+/* ── The app's own allocations (see struct xdrop) ─────────────────── */
 
-/* lmaps[k] is an allocation the app created and shares, mapped once from
- * offset 0 (mu held). */
+/* lmaps[k] is an allocation the app created, shared or not, mapped once
+ * from offset 0 (mu held); the driver maps an allocation only whole
+ * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
+ * nobody and has retained a handle of
+ * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
+ * still holds would keep the old memory past "release", and handle
+ * references are not counted here. */
 static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
@@ -3882,8 +3907,10 @@ static int xd_eligible(int k)
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return 1;
-    return 0;
+        if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
+    for (int j = 0; j < n_retained; j++)
+        if (retained[j] == l->h) return 0;
+    return 1;
 }
 
 /* "release": save and free them (mu held). */
@@ -3941,10 +3968,11 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
-        if (r != CUDA_SUCCESS) break;
-        PUSH(xdrops, x);
+        if (r != CUDA_SUCCESS && !x.sv.dropped) break;
+        PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
         *nb += x.size;
+        if (r != CUDA_SUCCESS) break;
     }
     return r;
 }
@@ -3988,7 +4016,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
-            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
+            /* Copied in with write access; read-only mappings get theirs after. */
+            CUmemAccessDesc rw[MAX_DEV + 1];
+            int ro = 0;
+            for (int a = 0; a < x->na; a++) {
+                rw[a] = x->acc[a];
+                ro |= rw[a].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                rw[a].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            }
+            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, rw, x->na);
             if (r == CUDA_SUCCESS) step = "copy";
             const struct valloc *v = &x->sv;
             if (r == CUDA_SUCCESS && !v->chunks && v->save) r = CU(cuMemcpyHtoD_v2, v->va, v->save, v->size);
@@ -3999,6 +4035,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 if (chunk_get(c, len) != 0) { r = CUDA_ERROR_FILE_NOT_FOUND; break; }
                 r = CU(cuMemcpyHtoD_v2, v->va + o, stage, len);
             }
+            if (r == CUDA_SUCCESS && ro) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
         }
         pop_ctx(dev);
         if (r != CUDA_SUCCESS) {
@@ -4033,19 +4070,22 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
     int done = i;  /* xdrops[0..done) are loaded */
     /* The new allocations take the old ones' place (as in replace_alloc).
      * Old handle values are free again and a new handle may reuse one, so
-     * each reference is translated once, from its value before this load. */
+     * each reference is translated once, from its value before the load: a
+     * retry after a partial load skips what that load already moved (loaded),
+     * whose new value may equal a pending entry's old one. */
     for (int j = 0; j < n_mcbinds; j++)
-        for (int k = 0; k < done; k++)
-            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; break; }
+        for (int k = 0; !mcbinds[j].loaded && k < done; k++)
+            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; mcbinds[j].loaded = 1; break; }
     for (int j = 0; j < n_swaps; j++)
-        for (int k = 0; k < done; k++)
+        for (int k = 0; !swaps[j].loaded && k < done; k++)
             if (swaps[j].cur_h == xdrops[k].old) {
                 swaps[j].cur_h = xdrops[k].nh;
+                swaps[j].loaded = 1;
                 if (!swaps[j].ret && !xdrops[k].app_rel) xdrops[k].app_rel = -1;  /* the app's handle */
                 break;
             }
     for (int k = 0; k < done; k++)  /* none yet: the app's handle is the old one */
-        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0 }));
+        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0, 1 }));
     /* Keep what is not loaded yet, for a retry. */
     if (done > 0) {
         memmove(xdrops, xdrops + done, (n_xdrops - done) * sizeof(*xdrops));
@@ -4239,8 +4279,9 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
+    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0 }));
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;

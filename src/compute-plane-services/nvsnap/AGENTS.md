@@ -27,6 +27,26 @@ bazel test //src/compute-plane-services/nvsnap/internal/agent:agent_test
 `deploy/helm/nvsnap/templates/agent-rbac.yaml` allows every typed client call
 the agent makes. Add the rule in the same change as the call.
 
+## Writing docs
+
+Write for a reader who wants an answer, not for a reviewer who wants every
+caveat.
+
+- **Lead with the answer.** The first screen says what the reader came for:
+  what it does, the number, the command, the decision. Context, method and
+  caveats come after it, or in the linked page that owns them.
+- **Numbers in tables.** A result is a row: workload, cold, with nvsnap,
+  speed-up. How it was measured goes below the table, once.
+- **Say it once.** Each fact lives in one page; others link to it. Do not
+  restate a design doc in the README or a runbook.
+- **Short sentences, no hedging.** Cut "note that", "it is worth noting",
+  "in order to", and qualifiers that change nothing. Keep a caveat only when
+  it changes what the reader does.
+- **Evidence stays, but out of the way.** Every number keeps its source
+  (raw data, code path), in a footnote, a details section or the linked
+  results file.
+- **Delete what is stale** rather than annotating it.
+
 ## Capture and restore changes
 
 These rules apply to any change that touches how an instance is captured,
