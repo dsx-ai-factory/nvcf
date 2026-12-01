@@ -209,6 +209,7 @@ struct ux_obj {
             ucp_worker_params_t p;
             char *name;
             int efd;                     /* the number the app polls, or -1 */
+            int real_efd;                /* UCX's own number for it (efd until a rebuild) */
             int placeholder;             /* eventfd at efd while released */
             ucp_am_handler_param_t am[16];
             int n_am;
@@ -332,7 +333,7 @@ static struct ux_obj *ux_new_obj(enum ux_kind ux_kind, void *real, struct ux_ucp
     o->real = real;
     o->lib = lib;
     o->parent = parent;
-    if (ux_kind == K_WORKER) o->u.w.efd = o->u.w.placeholder = -1;
+    if (ux_kind == K_WORKER) o->u.w.efd = o->u.w.real_efd = o->u.w.placeholder = -1;
     return o;
 }
 
@@ -605,9 +606,10 @@ API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
     ucs_status_t s = l ? l->worker_get_efd(UREAL(o, worker), fd) : UCS_ERR_NO_ELEM;
-    if (s == UCS_OK && o) {
+    if (s == UCS_OK && o) {  /* the app keeps the number it was first given */
         pthread_mutex_lock(&ux_mu);
-        o->u.w.efd = *fd;
+        if (o->u.w.efd < 0) o->u.w.efd = o->u.w.real_efd = *fd;
+        *fd = o->u.w.efd;
         pthread_mutex_unlock(&ux_mu);
     }
     ux_leave();
@@ -1226,10 +1228,12 @@ int nvsnap_ucx_release(char *reply, size_t n, int ms)
     for (int k = 0; k < ux_n_objs; k++) {
         struct ux_obj *o = ux_objs[k];
         if (o->kind != K_WORKER || !o->real) continue;
+        /* The app's number gets a stand-in eventfd: at once when it is a
+         * dup of UCX's (after a rebuild), else when UCX closes it. */
         if (o->u.w.efd >= 0) {
             o->u.w.placeholder = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-            ux_keep_fd = o->u.w.efd;
-            ux_keep_with = o->u.w.placeholder;
+            if (o->u.w.real_efd != o->u.w.efd) dup2(o->u.w.placeholder, o->u.w.efd);
+            else ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
         }
         o->lib->worker_destroy(o->real);
         ux_keep_fd = ux_keep_with = -1;
@@ -1274,8 +1278,9 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
     if (s == UCS_OK && o->u.w.efd >= 0) {
         int fd;
         if ((s = o->lib->worker_get_efd(o->real, &fd)) == UCS_OK) {
-            uint64_t ux_one = 1;
-            if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &ux_one, sizeof(ux_one)) < 0) {}  /* wake a poll */
+            uint64_t wake = 1;
+            if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &wake, sizeof(wake)) < 0) {}  /* wake a poll */
+            o->u.w.real_efd = fd;
             if (fd != o->u.w.efd && dup2(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
             if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
             o->u.w.placeholder = -1;

@@ -356,6 +356,7 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
         self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_a_request_not_freed_is_busy(self):
