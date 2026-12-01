@@ -383,6 +383,22 @@ class KeysByAccountIndexMigrationIntegrationTest {
     }
 
     @Test
+    void rerunAfterDeletingTheMarkerRecreatesItForAKeyCreatedByTheWritePath() {
+        var key = KEY_VO_1.toBuilder().ncaId(properties.getNcaId()).build();
+        keysDao.create(key, KEY_OWNER_VO_1);
+        var task = task(dao);
+        task.runUnchecked(() -> { });
+        assertThat(completed()).isTrue();
+
+        session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
+                KeysByAccountIndexMigrationTask.MARKER_TABLE, KeysByAccountIndexMigrationTask.MARKER_RECORD);
+        assertThat(completed()).isFalse();
+        task.runUnchecked(() -> { });
+
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
     void concurrentSuspendWinsOverStaleCopyAndIsRepairedOnNextScan() {
         var source = source();
         seed(source, true);
