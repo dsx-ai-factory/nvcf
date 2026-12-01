@@ -52,6 +52,11 @@ Feature: An API key created before the API Keys upgrade keeps working
       """
     Then the command exit code should be 0
     And the command output should contain "(0 rows)"
+    When I run command:
+      """
+      /bin/bash ${REPO_ROOT}/tests/bdd/scripts/api-keys-cql.sh "${UPGRADE_KUBECONFIG}" "${UPGRADE_CONTEXT}" "SELECT key_id FROM api_keys_api.keys_by_owner_and_account_and_service LIMIT 1;"
+      """
+    Then the command output should contain "does not exist"
 
     # Before the upgrade: create a key with the legacy function service ID and use it.
     When I successfully run command:
@@ -79,7 +84,10 @@ Feature: An API key created before the API Keys upgrade keeps working
       """
       ${UPGRADE_APPLY_COMMAND}
       """
-    Then deployment "api-keys" in namespace "api-keys" using context "${UPGRADE_CONTEXT}" should complete rollout within "10m"
+    When I successfully run command:
+      """
+      kubectl --kubeconfig "${UPGRADE_KUBECONFIG}" --context "${UPGRADE_CONTEXT}" -n api-keys rollout status deployment/api-keys --timeout=10m
+      """
     When I successfully run command:
       """
       kubectl --kubeconfig "${UPGRADE_KUBECONFIG}" --context "${UPGRADE_CONTEXT}" -n api-keys get deploy api-keys -o jsonpath={.spec.template.spec.containers[0].image}
@@ -125,6 +133,7 @@ Feature: An API key created before the API Keys upgrade keeps working
       """
     Then the command exit code should be 0
     And the command output should not contain "null"
+    And the command output should contain "${UPGRADE_NCA_ID}"
 
     When I successfully run command:
       """
@@ -186,6 +195,7 @@ Feature: An API key created before the API Keys upgrade keeps working
       """
     Then the command exit code should be 0
     And the command output should not contain "null"
+    And the command output should contain "${UPGRADE_NCA_ID}"
 
     When I successfully run command:
       """
