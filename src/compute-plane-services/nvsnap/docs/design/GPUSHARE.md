@@ -628,18 +628,41 @@ rollback.
     handle exchange, `remap`, then its launches stay held until every node
     has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
     no node runs multicast work before another has bound it. The driver
-    must keep serving the exchange and sync-open after an `abort`. Every
-    node comes out the same only if the driver sends one verdict per attempt
-    to every node and never changes it, and sends `abort` whenever it sees a
-    `refuse`, including one written after a `fit`. A node that voted `fit` or
-    `unknown` does not roll back on its own: with no verdict by
-    `--timeout-ms` it takes its vote back (rewrites it as `refuse`, or
-    removes it if that fails) and keeps waiting. It goes on if the driver had
-    already sent `go`, and rolls back on `abort`, like every other node. Only
-    a driver silent for another `MS` ends the wait (`refused: no memory vote
-    verdict (the driver is gone)`); a node can then split from one told
-    `go` before. A node that voted `refuse` may give up at `--timeout-ms`:
-    no driver sends `go` over a `refuse`. A usage over the limit (cgroup v2
+    must keep serving the exchange and sync-open after an `abort`. It sends
+    one verdict per attempt to every node and never changes it. (The agent
+    does not drive the memory vote yet: this is the contract it must meet.)
+    - Claiming a vote: the driver counts only a vote it has claimed, by
+      renaming `DIR/m` to `DIR/mc` (an atomic step on the node's
+      filesystem, so the node's agent does it) and reading `DIR/mc`. A
+      `refuse` that appears in `DIR/m` later is claimed the same way, and
+      means `abort`.
+    - No verdict by `--timeout-ms`: a node that voted `fit` or `unknown`
+      tries to take its vote back by removing `DIR/m`. Exactly one of the
+      removal and the driver's claim succeeds. If the removal succeeds, the
+      driver never read the vote and cannot send `go` to any node for this
+      attempt: the node writes `refuse` to `DIR/m`, which aborts the other
+      nodes, and rolls back (`refused: no memory vote verdict by the deadline
+      (this node took its vote back before the driver read it, ...)`). If
+      the removal fails (the driver claimed the vote, or `DIR/m` cannot be
+      removed), the vote may count toward a `go`. The node then waits
+      another `MS` for the verdict and follows it.
+    - Still no verdict: the node neither rolls back nor checkpoints, since
+      another node may have been told `go`. That node has released for
+      good, so this node's `remap` would wait on handles that never come.
+      It stays released with its launches held (`release` ended their
+      lease) and exits with `refused: no memory vote verdict, and this
+      node's vote may have counted toward a "go" another node took` and
+      `suspend failed and so did the rollback`. A failed rollback prints the
+      same line. The agent reads that line as a source left suspended
+      (`gpushare.go` `suspendRollbackFailed`) and replaces every pod of the
+      group, which ends the hold. This case needs a driver that stops
+      answering mid-vote.
+    - A node that voted `refuse` gives up at `--timeout-ms`: no driver sends
+      `go` over a `refuse`.
+
+    So a node rolls back only on `abort`, or when it has shown that no node
+    can be told `go`. A node told `go` checkpoints. No two nodes of an
+    attempt act on different verdicts. A usage over the limit (cgroup v2
     allows it for a while) is headroom 0, not "no limit".
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.

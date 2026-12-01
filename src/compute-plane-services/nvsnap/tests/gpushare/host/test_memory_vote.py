@@ -21,10 +21,16 @@ The test checks that
   * when one node refuses, both roll back: no lock, every rank held at its
     resume and opened only once both nodes resumed, and each node says
     "refused:", the one over the limit with its figures;
-  * a node that gets no verdict by its deadline takes its "fit" back
-    (DIR/m reads "refuse") but does not roll back on its own: it goes on on
-    a "go" the driver had decided before, rolls back on "abort", and gives
-    up only when the driver stays silent (gone);
+  * the driver counts only a vote it claimed (renamed DIR/m to DIR/mc). A
+    node with no verdict by its deadline takes an unclaimed "fit" back
+    (DIR/m then reads "refuse") and rolls back: no node can be told "go",
+    and the "refuse" aborts the others. A node whose "fit" was claimed
+    waits for the verdict and follows it: it goes on on a late "go"; with
+    none it neither rolls back nor checkpoints while a peer told "go"
+    checkpoints, and asks to be replaced. So does a node whose vote cannot
+    be removed;
+  * a failed rollback prints the line the agent reads as a source left
+    suspended;
   * usage over the limit (cgroup v2 allows it for a while) is no headroom,
     not "no limit";
   * --memory-vote goes only with --fabric-map and suspend.
@@ -51,18 +57,29 @@ GIB = 1 << 30
 
 
 class Driver(threading.Thread):
-    """The agent's side of a session across the nodes' directories. memory:
-    answer the memory vote (False: never answer it). A verdict, once
-    written for an attempt, is final."""
+    """The agent's side of a session across the nodes' directories. It
+    counts a node's memory vote only once it has claimed it, by renaming
+    DIR/m to DIR/mc, and a verdict, once decided for an attempt, is final.
 
-    def __init__(self, dirs, memory=True, late=None):
-        """late: decide the memory vote only once a node has taken its vote
-        back: "go" (a driver that had decided before), "abort" (one that
-        decides now and sees the "refuse")."""
+    memory: take part in the memory vote at all (False: never claims or
+    answers). unread: directories whose "fit" or "unknown" it never claims
+    (only a "refuse" there). answer: write the verdict (False: claim and go
+    silent). delay: seconds from claiming every vote to deciding. deliver:
+    the directories it writes the verdict to (default all). seal: make each
+    directory read-only once its vote is there, unclaimed (the vote cannot
+    be removed). break_exchange: put a directory at out.tmp before writing a
+    verdict, so that the rollback's handle exchange fails."""
+
+    def __init__(self, dirs, memory=True, unread=(), answer=True, delay=0, deliver=None, seal=False,
+                 break_exchange=False):
         super().__init__(daemon=True)
-        self.dirs, self.memory, self.late = dirs, memory, late
+        self.dirs, self.memory, self.unread, self.answer = dirs, memory, set(unread), answer
+        self.delay, self.deliver, self.seal, self.break_exchange = delay, deliver or dirs, seal, break_exchange
+        self.sealed = set()
+        self.exchange = None  # the directories whose handle exchange it serves (default all)
         self.stop = threading.Event()
         self.done = {}  # (file, attempt) -> verdict
+        self.claimed_at = {}
         self.opened_at = None
 
     def read(self, d, name):
@@ -86,16 +103,47 @@ class Driver(threading.Thread):
             if self.read(d, answer) != "%s %s\n" % (a, self.done[(answer, a)]):
                 write_atomic(os.path.join(d, answer), "%s %s\n" % (a, self.done[(answer, a)]))
 
+    def memory_vote(self):
+        for d in self.dirs:
+            m = self.read(d, "m")
+            if not m or d in self.sealed:
+                continue
+            if self.seal:
+                os.chmod(d, 0o555)
+                self.sealed.add(d)
+                continue
+            if d not in self.unread or m.split()[1] == "refuse":
+                try:
+                    os.rename(os.path.join(d, "m"), os.path.join(d, "mc"))
+                except OSError:
+                    pass
+        votes = [self.read(d, "mc") for d in self.dirs]
+        if not all(votes) or len({v.split()[0] for v in votes}) != 1:
+            return
+        a = votes[0].split()[0]
+        if ("md", a) not in self.done:
+            t = self.claimed_at.setdefault(a, time.monotonic())
+            if time.monotonic() - t < self.delay:
+                return
+            self.done[("md", a)] = "abort" if any(v.split()[1] == "refuse" for v in votes) else "go"
+        if not self.answer:
+            return
+        line = "%s %s\n" % (a, self.done[("md", a)])
+        for d in self.deliver:
+            if self.read(d, "md") != line:
+                if self.break_exchange and not os.path.isdir(os.path.join(d, "out.tmp")):
+                    os.mkdir(os.path.join(d, "out.tmp"))
+                write_atomic(os.path.join(d, "md"), line)
+
     def run(self):
         while not self.stop.is_set():
             self.vote("q", "d", lambda v: "go" if all(x == "ok" for x in v) else "retry")
-            if self.memory and not self.late:
-                self.vote("m", "md", lambda v: "abort" if "refuse" in v else "go")
-            if self.late and any((self.read(d, "m") or "").split()[1:2] == ["refuse"] for d in self.dirs):
-                self.vote("m", "md", lambda v: self.late)
-            outs = [self.read(d, "out") for d in self.dirs]
-            if all(o is not None for o in outs) and any(self.read(d, "in") is None for d in self.dirs):
-                for d in self.dirs:
+            if self.memory:
+                self.memory_vote()
+            ex = self.exchange or self.dirs
+            outs = [self.read(d, "out") for d in ex]
+            if all(o is not None for o in outs) and any(self.read(d, "in") is None for d in ex):
+                for d in ex:
                     write_atomic(os.path.join(d, "in"), "".join(outs))
             resumed = [self.read(d, "resumed") for d in self.dirs]
             if all(resumed):
@@ -179,11 +227,31 @@ class MemoryVote(unittest.TestCase):
         with open(log) as f:
             return [l.rstrip("\n").split(" ", 1) for l in f]
 
-    def drive(self, nodes, memory=True, late=None):
-        driver = Driver([n[2] for n in nodes], memory, late)
+    def drive(self, nodes, **kw):
+        driver = Driver([n[2] for n in nodes], **kw)
         driver.start()
         self.addCleanup(driver.stop.set)
         return driver
+
+    def vote_of(self, node, name="mc"):
+        with open(os.path.join(node[2], name)) as f:
+            return f.read().split()[1:]
+
+    def after_release(self, node):
+        """The verbs a node's rank got after its "release"."""
+        verbs = [c[1].split(" ")[0] for c in self.commands(node[1])]
+        return verbs[verbs.index("release") + 1:]
+
+    def assert_undecided(self, node, r, out):
+        """No verdict while this node's vote may count: neither checkpointed
+        nor rolled back, and the agent is asked to replace it."""
+        self.assertNotEqual(r, 0, out)
+        self.assertIn("neither checkpointed nor rolled back", out)
+        self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
+        self.assertNotIn("lock=", out)
+        self.assertNotIn("sync-open", out)
+        # Still released, launches held: no load, remap, resume or open.
+        self.assertEqual(self.after_release(node), [])
 
     def test_nodes_that_fit_go_on(self):
         a, b = self.node(), self.node()
@@ -197,8 +265,7 @@ class MemoryVote(unittest.TestCase):
         for out in (oa, ob):
             self.assertIn("checkpoint=", out)
             self.assertNotIn("refused:", out)
-        with open(os.path.join(a[2], "m")) as f:
-            self.assertEqual(f.read().split()[1:], ["fit", "1024", "7168"])
+        self.assertEqual(self.vote_of(a), ["fit", "1024", "7168"])
         self.resume(a, b)
 
     def test_one_refusal_rolls_back_every_node(self):
@@ -209,11 +276,10 @@ class MemoryVote(unittest.TestCase):
         took = time.monotonic() - t0
         self.assertNotEqual(ra, 0, oa)
         self.assertNotEqual(rb, 0, ob)
-        self.assertIn("refused: another node's checkpoint would not fit in its host memory (memory vote aborted)", oa)
+        self.assertIn("refused: the memory vote was aborted: another node refused", oa)
         self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
                       "container's 7168 MiB headroom (less a 2048 MiB margin)", ob)
-        with open(os.path.join(b[2], "m")) as f:
-            self.assertEqual(f.read().split()[1:], ["refuse", "10240", "7168"])
+        self.assertEqual(self.vote_of(b), ["refuse", "10240", "7168"])
         for out in (oa, ob):  # (the holder's stderr goes to its log)
             self.assertNotIn("lock=", out)
             self.assertIn("sync-open: every node resumed: launches let through", out)
@@ -222,8 +288,7 @@ class MemoryVote(unittest.TestCase):
         held, opened = [], []
         for node in (a, b):
             cmds = self.commands(node[1])
-            verbs = [c[1].split(" ")[0] for c in cmds]
-            after = verbs[verbs.index("release"):]
+            after = self.after_release(node)
             self.assertIn("load", after)
             self.assertIn("remap", after)
             held.append(next(float(t) for t, c in cmds if c.startswith("resume hold")))
@@ -233,45 +298,91 @@ class MemoryVote(unittest.TestCase):
         self.assertLess(max(held), min(opened))
         self.assertLess(took, 60, "a refusal must not wait out a timeout")
 
-    def test_go_decided_before_a_late_withdrawal_goes_on(self):
+    def test_a_claimed_vote_goes_on_on_a_late_go(self):
         a = self.node()
-        self.drive([a], late="go")
+        self.drive([a], delay=3.5)  # claims at once, decides after the node's 2 s deadline
         (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000)])
         self.assertEqual(r, 0, out + err)
-        self.assertIn("vote taken back", out)
+        self.assertIn("the driver has read this node's vote: waiting", out)
         self.assertIn('"go" for attempt', out)
         self.assertIn("checkpoint=", out)
+        self.assertEqual(self.vote_of(a), ["fit", "1024", "7168"])  # never rewritten
         self.resume(a)
 
-    def test_abort_after_a_late_withdrawal_rolls_back(self):
+    def test_an_unread_vote_is_taken_back_and_aborts_every_node(self):
+        a, b = self.node(), self.node()
+        self.drive([a, b], unread=[a[2]])  # b's "fit" counted at once, a's never
+        t0 = time.monotonic()
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024, timeout_ms=2000),
+                                                  self.suspend(b, 1024, timeout_ms=30000)])
+        took = time.monotonic() - t0
+        self.assertNotEqual(ra, 0, oa)
+        self.assertNotEqual(rb, 0, ob)
+        self.assertIn("vote taken back before the driver read it", oa)
+        self.assertIn("refused: no memory vote verdict by the deadline (this node took its vote back before the "
+                      "driver read it", oa)
+        self.assertEqual(self.vote_of(a), ["refuse", "1024", "7168"])  # what the driver counted
+        self.assertIn("refused: the memory vote was aborted", ob)
+        for node, out in ((a, oa), (b, ob)):
+            self.assertNotIn("lock=", out)
+            self.assertIn("sync-open: every node resumed: launches let through", out)
+            self.assertIn("remap", self.after_release(node))
+        self.assertLess(took, 25, "b follows a's \"refuse\", not its own deadline")
+
+    def test_no_driver_a_vote_is_taken_back_and_rolls_back_at_the_deadline(self):
         a = self.node()
-        self.drive([a], late="abort")
-        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000)])
+        self.drive([a], memory=False)
+        t0 = time.monotonic()
+        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000, vote_ms=30000)])
+        self.assertLess(time.monotonic() - t0, 25, "no wait for a verdict once no node can be told go")
         self.assertNotEqual(r, 0, out)
-        self.assertIn("refused: the memory vote was aborted after this node took its vote back", out)
+        self.assertIn("this node took its vote back before the driver read it", out)
+        self.assertEqual(self.vote_of(a, "m"), ["refuse", "1024", "7168"])
         self.assertNotIn("lock=", out)
+        self.assertIn("sync-open: every node resumed: launches let through", out)
+
+    def test_go_to_one_node_and_silence_to_another_does_not_split_them(self):
+        a, b = self.node(), self.node()
+        driver = self.drive([a, b], deliver=[b[2]])  # both votes counted, "go" reaches b only
+        t0 = time.monotonic()
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024, timeout_ms=2000, vote_ms=3000),
+                                                  self.suspend(b, 1024, timeout_ms=2000, vote_ms=3000)])
+        self.assertGreater(time.monotonic() - t0, 4.5, "a waited past its deadline for the verdict")
+        self.assertEqual(rb, 0, ob + eb)
+        self.assertIn("checkpoint=", ob)
+        # a must not roll back (its remap would wait on b's released memory)
+        # nor checkpoint without a "go".
+        self.assertIn("the driver has read this node's vote", oa)
+        self.assert_undecided(a, ra, oa)
+        driver.exchange = [b[2]]  # a is replaced, not resumed: b's resume exchanges with no one else
+        self.resume(b)
+
+    def test_a_vote_that_cannot_be_removed_is_not_rolled_back(self):
+        if os.geteuid() == 0:
+            self.skipTest("root writes to a read-only directory")
+        a = self.node()
+        self.addCleanup(os.chmod, a[2], 0o755)
+        self.drive([a], seal=True)  # the vote stays in DIR/m, readable
+        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000, vote_ms=3000)])
+        self.assertIn("the vote cannot be taken back", out)
+        self.assertEqual(self.vote_of(a, "m"), ["fit", "1024", "7168"])
+        self.assert_undecided(a, r, out)
+
+    def test_a_failed_rollback_asks_to_be_replaced(self):
+        a = self.node()
+        self.drive([a], break_exchange=True)
+        (r, out, err), = self.finish([self.suspend(a, 10240)])
+        self.assertNotEqual(r, 0, out)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
+        self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
 
     def test_usage_over_the_limit_is_no_headroom(self):
         a = self.node(current=9 * GIB)
         self.drive([a])
         (r, out, err), = self.finish([self.suspend(a, 1024)])
         self.assertNotEqual(r, 0, out)
-        with open(os.path.join(a[2], "m")) as f:
-            self.assertEqual(f.read().split()[1:], ["refuse", "1024", "0"])
+        self.assertEqual(self.vote_of(a), ["refuse", "1024", "0"])
         self.assertIn("over the container's 0 MiB headroom", out)
-
-    def test_no_verdict_takes_a_fit_back_and_gives_up_only_when_the_driver_is_gone(self):
-        a = self.node()
-        self.drive([a], memory=False)
-        t0 = time.monotonic()
-        (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000, vote_ms=3000)])
-        self.assertGreater(time.monotonic() - t0, 4.5, "waited past its deadline for the verdict")
-        self.assertNotEqual(r, 0, out)
-        self.assertIn("refused: no memory vote verdict (the driver is gone)", out)
-        with open(os.path.join(a[2], "m")) as f:
-            self.assertEqual(f.read().split()[1:], ["refuse", "1024", "7168"])  # taken back
-        self.assertNotIn("lock=", out)
-        self.assertIn("sync-open: every node resumed: launches let through", out)
 
     def test_unknown_memory_votes_unknown(self):
         a = self.node()
@@ -279,8 +390,7 @@ class MemoryVote(unittest.TestCase):
         (r, out, err), = self.finish([self.suspend(a, "na")])
         self.assertEqual(r, 0, out + err)
         self.assertIn("voting unknown", out)
-        with open(os.path.join(a[2], "m")) as f:
-            self.assertEqual(f.read().split()[1:], ["unknown", "-1", "-2"])
+        self.assertEqual(self.vote_of(a), ["unknown", "-1", "-2"])
         self.resume(a)
 
     def test_usage(self):
