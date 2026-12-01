@@ -509,17 +509,22 @@ impl ModelLifecycleSupervisor {
                 result = &mut attempt => {
                     let outcome = match result {
                         Ok(()) => InitializationAttemptOutcome::Ready,
-                        Err(error) => {
-                            let ended_by_shutdown = matches!(
-                                &error,
-                                ModelLifecycleError::Bringup(BringupError::StatsCollectorStopped)
-                            ) && self.stats.ended_by_shutdown().await;
-                            if ended_by_shutdown && stop.is_some() {
+                        Err(
+                            error @ ModelLifecycleError::Bringup(
+                                BringupError::StatsCollectorStopped,
+                            ),
+                        ) => {
+                            // A stopped collector cannot begin generations, so
+                            // replaying deferred discovery would fail and hide
+                            // this outcome.
+                            let ended_by_shutdown = self.stats.ended_by_shutdown().await;
+                            return Ok(if ended_by_shutdown && stop.is_some() {
                                 InitializationAttemptOutcome::Cancelled
                             } else {
                                 InitializationAttemptOutcome::Failed(error)
-                            }
+                            });
                         }
+                        Err(error) => InitializationAttemptOutcome::Failed(error),
                     };
                     for desired in deferred_desired {
                         self.reconcile(desired).await?;
@@ -3115,6 +3120,51 @@ mod tests {
             ));
             upstream.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_reports_calibration_failure_before_deferred_discovery() {
+        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let (runtime_state, stats) = start_test_stats();
+        let lifecycle = start_model_lifecycle(
+            calibration_discovery_config(&upstream.base_url, Duration::from_millis(10)),
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await
+        .expect("empty initial discovery should start");
+        let subscriber = RecordingTracingSubscriber::default();
+        let dispatch = tracing::Dispatch::new(subscriber.clone());
+        let default_guard = tracing::dispatcher::set_default(&dispatch);
+        let health_polls = upstream.hold_health();
+        upstream.set_models(&["model-a"]).await;
+        upstream
+            .wait_for_held_health_probe_after(health_polls)
+            .await;
+        upstream.set_models(&["model-a", "model-b"]).await;
+        let polls = upstream.discovery_polls.load(Ordering::SeqCst);
+        wait_for_discovery_polls(&upstream.discovery_polls, polls + 2).await;
+        let control = stats.control();
+
+        drop(stats);
+        wait_for_stats_collector_stop(&control, &ModelGeneration::new("collector-probe", 0)).await;
+        upstream.release_health();
+        upstream.next_calibration().await;
+        wait_for("calibration should stop the supervisor", || {
+            subscriber.event_count(SUPERVISOR_FAILED) > 0
+        })
+        .await;
+
+        lifecycle.shutdown().await;
+        drop(default_guard);
+        assert_eq!(
+            subscriber.event_count(COLLECTOR_STOPPED_WARNING),
+            1,
+            "deferred discovery must not hide the calibration failure"
+        );
+        assert!(runtime_state.current_generation("model-b").is_none());
+        upstream.shutdown().await;
     }
 
     #[tokio::test(flavor = "current_thread")]
