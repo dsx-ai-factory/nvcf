@@ -51,6 +51,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -58,6 +60,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -149,11 +152,23 @@ type capturedIdentity struct {
 	Keys      []identityKey
 }
 
-// write stores the identity in group record data d.
+// identityRecordBudget bounds the room an identity takes in its group
+// record, a ConfigMap of at most 1 MiB that also holds the members'
+// process configurations (processConfigRecordBudget), failures
+// (groupReasonMax) and refusal lists. The keys are stored as JSON, their
+// bytes base64: a Dynamo worker's registration is a few KiB.
+const identityRecordBudget = 256 << 10
+
+// write stores the identity in group record data d. An identity past
+// identityRecordBudget is an error, and d is left as it was: captureIdentity
+// checks it before the freeze, so such a worker is not captured with it.
 func (i *capturedIdentity) write(d map[string]string) error {
 	b, err := json.Marshal(i.Keys)
 	if err != nil {
 		return err
+	}
+	if n := len(b) + len(i.Endpoints) + len(i.PodIP) + 64; n > identityRecordBudget {
+		return fmt.Errorf("the identity takes %d bytes in the group record, past its %d-byte budget", n, identityRecordBudget)
 	}
 	d[identityBackendKey] = identityBackendEtcd
 	d[identityLeaseKey] = strconv.FormatInt(i.Lease, 10)
@@ -244,8 +259,10 @@ const (
 
 // keepsDynamoIdentity reports a pod the identity restore keeps as itself:
 // the flag on, and a worker it can take (identityRestoreCandidate). Its
-// Dynamo namespace is left as the pod sets it (webhook
-// dynamoNamespacePatches).
+// Dynamo namespace and lease TTL are left as the pod sets them (webhook
+// KeepsDynamoIdentity); a component that keeps only its namespace
+// (keepsDynamoNamespace) still gets the longer lease TTL a capture's
+// freeze needs.
 func (a *Agent) keepsDynamoIdentity(pod *corev1.Pod) bool {
 	if !a.identityEnabled() {
 		return false
@@ -485,9 +502,33 @@ var (
 // address with nothing that leads the new one to it (restore_address.go
 // restoreSourceAddress: the loopback alias alone).
 func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
+	// Its own span: how much of a registration the check takes, and how
+	// it ended. No address or port is recorded.
+	ctx, span := tracing.Tracer().Start(ctx, "identity.await_request_plane")
+	defer span.End()
+	span.SetAttributes(attribute.Int("nvsnap.identity.request_plane_addrs", len(addrs)))
+	outcome, err := dialRequestPlanes(ctx, addrs, ttl)
+	span.SetAttributes(attribute.String("nvsnap.identity.request_plane_outcome", outcome))
+	if err != nil {
+		span.SetStatus(codes.Error, outcome)
+	}
+	return err
+}
+
+// Outcomes of awaitRequestPlane, its span's outcome attribute.
+const (
+	requestPlaneReached   = "reached"
+	requestPlaneNoPort    = "no_port"
+	requestPlaneRefused   = "refused"
+	requestPlaneNoAnswer  = "no_answer"
+	requestPlaneCancelled = "cancelled"
+)
+
+// dialRequestPlanes is awaitRequestPlane's check, with its outcome.
+func dialRequestPlanes(ctx context.Context, addrs []string, ttl int64) (string, error) {
 	for _, addr := range addrs {
 		if err := requestPlanePort(addr); err != nil {
-			return err
+			return requestPlaneNoPort, err
 		}
 	}
 	dctx, cancel := context.WithTimeout(ctx, min(requestPlaneWait, time.Duration(ttl)*time.Second/4))
@@ -497,7 +538,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 		for {
 			err := dialRequestPlane(dctx, addr)
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return requestPlaneCancelled, ctx.Err()
 			}
 			if err == nil && dctx.Err() == nil {
 				break
@@ -507,11 +548,11 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 			}
 			if dctx.Err() != nil {
 				// The dial's error names the address: not logged.
-				why := "no answer"
+				why, outcome := "no answer", requestPlaneNoAnswer
 				if errors.Is(last, syscall.ECONNREFUSED) {
-					why = "refused"
+					why, outcome = "refused", requestPlaneRefused
 				}
-				return fmt.Errorf("the restored worker's TCP request plane does not accept connections at its new address (%s)", why)
+				return outcome, fmt.Errorf("the restored worker's TCP request plane does not accept connections at its new address (%s)", why)
 			}
 			select {
 			case <-dctx.Done():
@@ -519,7 +560,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 			}
 		}
 	}
-	return nil
+	return requestPlaneReached, nil
 }
 
 // identityLeaseOf finds, among the Dynamo keys kvs, the one lease that a
@@ -1100,7 +1141,11 @@ func awaitLeaseFree(ctx context.Context, e identityEtcd, id, ttl int64) error {
 }
 
 // grantLease grants lease id of identity id again with its recorded TTL.
-// etcd refuses a live ID: another process holds the identity.
+// etcd refuses a live ID: another process holds the identity. A refusal
+// that may answer this grant's own earlier attempt (errLeaseGrantAmbiguous)
+// is refused as an error, not as a live holder, and the lease is left
+// alone: an unkept grant of ours expires within its TTL, and a later
+// restore of the identity waits for that (awaitLeaseFree) before it grants.
 func grantLease(ctx context.Context, e identityEtcd, id *capturedIdentity) error {
 	if err := e.Grant(ctx, id.Lease, id.TTL); err != nil {
 		if errors.Is(err, errLeaseExists) {
@@ -1644,6 +1689,15 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 			closeFn()
 			return
 		}
+		// A keeper records the handoff before it drops its marker: one
+		// that ended since the record was read above passed the marker
+		// check, and only the record tells that its process keeps the
+		// lease now. Read again, after the marker check.
+		if now, _, rerr := c.a.identityRecord(ctx, key); rerr != nil || now[identityHolderKey] != h ||
+			now[identityGrantedKey] != h || now[identityHandoffKey] == h {
+			closeFn()
+			return
+		}
 		log.Info("identity restore: adopting the lease of a restored pod no agent keeps")
 		k := c.identityKeeper(ctx, key, id, e, closeFn, holder, holder.Status.PodIP, log)
 		go k.run(ctx)
@@ -1761,9 +1815,11 @@ func (c *criuAutoRestorer) finishRefused(ctx context.Context, key, checkpoint, r
 // settled; identityRefusedPodsKey lists the refusals a stall was counted
 // for (chargeRefusal), each until its pods are settled or its restore runs.
 //
-// Neither list drops an entry to make room. A refusal that would take
-// identityRefusingKey past identityRefusalListMax is not recorded, and so
-// not acted on, until entries settle (markRefusing); one that would take
+// Neither list drops a live entry to make room. A refusal that would take
+// identityRefusingKey past identityRefusalListMax first drops the entries
+// of pods that no longer exist (goneRefusing); past it still, it is not
+// recorded, and so not acted on, until entries settle (markRefusing); one
+// that would take
 // identityRefusedPodsKey past it is not counted, and its pods not
 // deleted, until entries go: settled, restored (clearRefusal), or dead
 // (deadRefusals).
@@ -1814,9 +1870,20 @@ func (c *criuAutoRestorer) markRefusing(ctx context.Context, key, rid string, po
 	if key == "" || len(pods) == 0 {
 		return nil
 	}
+	gone := c.goneRefusing(ctx, key, len(pods))
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		l, in := listed(d[identityRefusingKey]), refusing(d)
 		n := len(l)
+		if len(gone) > 0 {
+			l = slices.DeleteFunc(l, func(e string) bool {
+				uid, _, _ := strings.Cut(e, "=")
+				return gone[uid]
+			})
+			for uid := range gone {
+				delete(in, uid)
+			}
+			n = -1 // changed, whatever is added
+		}
 		for _, p := range pods {
 			if _, ok := in[string(p.UID)]; !ok {
 				l = append(l, string(p.UID)+"="+rid)
@@ -1846,6 +1913,50 @@ func (c *criuAutoRestorer) markRefusing(ctx context.Context, key, rid string, po
 		return nil
 	}
 	return err
+}
+
+// goneRefusing returns, when adding n entries would take record key's
+// refusals in progress past identityRefusalListMax, the pod UIDs listed
+// there whose pods no longer exist: a pod deleted before its own agent
+// settled it (its node lost, its agent stopped) gets no event that would
+// clear its entry, and must not hold room a new refusal needs. A pod is
+// known gone when its namespace (from its refusal's ID) lists no pod with
+// its UID; an entry whose namespace cannot be told or listed is kept. Nil
+// below the bound, or when the record cannot be read.
+func (c *criuAutoRestorer) goneRefusing(ctx context.Context, key string, n int) map[string]bool {
+	d, _, err := c.a.identityRecord(ctx, key)
+	if err != nil {
+		return nil
+	}
+	l := listed(d[identityRefusingKey])
+	if len(l)+n <= identityRefusalListMax {
+		return nil
+	}
+	live := map[string]map[types.UID]bool{} // by namespace; nil: not listed
+	gone := map[string]bool{}
+	for _, e := range l {
+		uid, rid, _ := strings.Cut(e, "=")
+		parts := strings.SplitN(rid, "/", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		ns := parts[0]
+		uids, seen := live[ns]
+		if !seen {
+			pods, lerr := c.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+			if lerr == nil {
+				uids = map[types.UID]bool{}
+				for i := range pods.Items {
+					uids[pods.Items[i].UID] = true
+				}
+			}
+			live[ns] = uids
+		}
+		if uids != nil && !uids[types.UID(uid)] {
+			gone[uid] = true
+		}
+	}
+	return gone
 }
 
 // unmarkRefusing drops pods from record key's refusals in progress. Once

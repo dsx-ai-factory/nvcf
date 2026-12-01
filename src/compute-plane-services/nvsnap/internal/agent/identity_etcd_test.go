@@ -1679,13 +1679,32 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 		rec := idRecord(t, keys, f)
 		pod := idPlaceholder("w-new", idNewIP)
 		kc := fake.NewSimpleClientset(rec, pod)
-		kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
-			return true, nil, errors.New("api down")
+		// The refusal's intent is recorded; only the update that counts
+		// the stall fails.
+		intents, stallWrites := 0, 0
+		kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			cm := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+			if cm.Data["stalls"] != "" {
+				stallWrites++
+				return true, nil, errors.New("api down")
+			}
+			if cm.Data[identityRefusingKey] != "" {
+				intents++
+			}
+			return false, nil, nil
+		})
+		deletes := 0
+		kc.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			deletes++
+			return false, nil, nil
 		})
 		again := false
 		idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
-		if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || !again {
-			t.Fatalf("pod kept: %v, again %v", err, again)
+		if intents == 0 || stallWrites == 0 {
+			t.Fatalf("intent writes %d, stall writes %d; want the intent recorded and the stall update tried", intents, stallWrites)
+		}
+		if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || deletes != 0 || !again {
+			t.Fatalf("pod kept: %v, delete attempts %d, again %v", err, deletes, again)
 		}
 	})
 	t.Run("a rank that cannot be read", func(t *testing.T) {
@@ -3285,6 +3304,136 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 					t.Fatalf("holder %q granted %q handoff %q; want the claim released", h, cm.Data[identityGrantedKey], cm.Data[identityHandoffKey])
 				}
 				time.Sleep(20 * time.Millisecond)
+			}
+		})
+	}
+}
+
+// An identity too large for its group record is refused before the
+// freeze, while the worker still runs (captureIdentity), never after a
+// dump that stopped it: a value of a few hundred KiB, base64 in the
+// record, would take the ConfigMap past its 1 MiB limit.
+func TestCaptureIdentity_RecordBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, big := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large value %v", big), func(t *testing.T) {
+			f := newFakeEtcd(t)
+			f.grant(idLease, 30)
+			f.dynamoWorkerKeys(idLease, idOldIP)
+			size := 1 << 10
+			if big {
+				size = 200 << 10 // 200 KiB, about 267 KiB as base64
+			}
+			f.put("v1/kv_cache/idpool/blob", strings.Repeat("x", size), idLease)
+			useFakeEtcd(t, f)
+			w := idWorker("w-a", idOldIP)
+			c := idAgent(fake.NewSimpleClientset(w), true).criuRestorer()
+			id, why := c.captureIdentity(ctx, w, []*corev1.Pod{w})
+			if big {
+				if id != nil || !strings.Contains(why, "budget") {
+					t.Fatalf("identity %v, why %q; want it refused for its size", id != nil, why)
+				}
+				d := map[string]string{"state": "x"}
+				if err := (&capturedIdentity{Keys: []identityKey{{Key: []byte("k"), Value: []byte(strings.Repeat("x", size))}}}).write(d); err == nil || len(d) != 1 {
+					t.Fatalf("write: %v, record %d keys; want an error and the record untouched", err, len(d))
+				}
+				return
+			}
+			if id == nil {
+				t.Fatalf("a worker whose identity fits was refused: %s", why)
+			}
+		})
+	}
+}
+
+// A keeper that hands its lease off after an adoption read the record,
+// and drops its marker before the adoption checks it, is not followed by
+// a second keeper: the adoption reads the record again and finds the
+// handoff.
+func TestConsider_AdoptionSeesALateHandoff(t *testing.T) {
+	fastIdentity(t)
+	ctx := context.Background()
+	f := newFakeEtcd(t)
+	keys := f.dynamoWorkerKeys(idLease, idOldIP)
+	rec := idRecord(t, keys, f)
+	f.grant(idLease, 30)
+	pod := idPlaceholder("w-new", idNewIP)
+	pod.Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	rec.Data[identityHolderKey], rec.Data[identityGrantedKey] = holderOf(pod), holderOf(pod)
+	useFakeEtcd(t, f)
+	kc := fake.NewSimpleClientset(rec, pod)
+	// The adoption reads the holder pod after the record: the keeper
+	// hands off right then.
+	var once sync.Once
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() {
+			obj, _ := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", rec.Name)
+			cm := obj.(*corev1.ConfigMap).DeepCopy()
+			cm.Data[identityHandoffKey] = holderOf(pod)
+			_ = kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), cm, "nvsnap-system")
+		})
+		return false, nil, nil
+	})
+	c := idAgent(kc, true).criuRestorer()
+	c.considerRestoredIdentity(ctx, pod)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, busy := c.attempted.Load("identity-adopt/" + idKey); !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the adoption did not end")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	f.mu.Lock()
+	calls := f.calls["/v3/lease/timetolive"] + f.calls["/v3/lease/keepalive"] + f.calls["/v3/kv/txn"]
+	f.mu.Unlock()
+	if _, running := c.attempted.Load("identity-keeper/" + idKey); running || calls != 0 {
+		t.Fatalf("keeper running %v, %d lease calls; want no second keeper after the handoff", running, calls)
+	}
+}
+
+// A full list of refusals in progress drops the entries of pods that no
+// longer exist (deleted before their own agents settled them) to record a
+// new refusal; entries of pods that still exist are kept, and the list
+// stays full.
+func TestMarkRefusing_GonePodsMakeRoom(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeEtcd(t)
+	for _, alive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listed pods exist %v", alive), func(t *testing.T) {
+			rec := idRecord(t, f.dynamoWorkerKeys(idLease, idOldIP), f)
+			objs := []runtime.Object{rec}
+			var l []string
+			for i := range identityRefusalListMax {
+				uid := fmt.Sprintf("u%d", i)
+				l = append(l, uid+"=shared/old-"+uid+"/"+uid)
+				if alive {
+					p := idPlaceholder("old-"+uid, "10.0.9.1")
+					p.UID = types.UID(uid)
+					objs = append(objs, p)
+				}
+			}
+			rec.Data[identityRefusingKey] = strings.Join(l, ",")
+			pod := idPlaceholder("w-new", idNewIP)
+			kc := fake.NewSimpleClientset(append(objs, pod)...)
+			c := idAgent(kc, true).criuRestorer()
+			err := c.markRefusing(ctx, idKey, holderOf(pod), []*corev1.Pod{pod})
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
+			if alive {
+				if !errors.Is(err, errRefusalListFull) || len(listed(cm.Data[identityRefusingKey])) != identityRefusalListMax {
+					t.Fatalf("live entries: %v, %d entries; want the list kept full", err, len(listed(cm.Data[identityRefusingKey])))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("gone entries: %v; want them dropped and the refusal recorded", err)
+			}
+			if got := refusing(cm.Data); len(got) != 1 || got[string(pod.UID)] != holderOf(pod) {
+				t.Fatalf("refusals in progress %v; want only the new one", got)
 			}
 		})
 	}

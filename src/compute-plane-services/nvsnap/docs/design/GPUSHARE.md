@@ -649,6 +649,28 @@ rollback.
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
   the pod's memory limit for it.
+- Memory guard: after `release`, the driver checkpoint copies the GPU memory
+  the processes still hold into their host memory. `suspend` reads that
+  from NVML and compares it with the container's cgroup v2 headroom:
+  `memory.max` less `memory.current`, plus the page cache the kernel drops
+  before it OOM-kills: the file LRU pages, `memory.stat` `active_file` +
+  `inactive_file` (tmpfs pages are on the anon LRUs and mlocked ones on the
+  unevictable LRU, so neither counts).
+  If it does not fit with a 2 GiB margin, `suspend` rolls back before the
+  lock and exits non-zero with `refused: the checkpoint would copy N MiB of
+  GPU memory into host memory, over the container's M MiB headroom (less a
+  2048 MiB margin)`. Otherwise it prints `memory guard: checkpoint copies N
+  MiB into host memory; ...`. Without NVML's per-process figures (also when
+  NVML lists none of the pids: another pid namespace) or a readable limit it
+  says `memory guard: ...; not checked` and goes on.
+  With `--fabric-map` it refuses only when the session has one GPU member,
+  which whoever drives the session writes to `DIR/members` (a group
+  capture's only GPU pod): its rollback waits on no peer. With more members,
+  or no `DIR/members`, it reports an overrun (`...; not refused in a
+  --fabric-map session of ...`) and goes on: by then this node, and maybe its
+  peers, have released, and a rollback would wait on handles that peers
+  which suspended never send. Refusing a multi-node suspend needs a decision
+  before any node releases.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.

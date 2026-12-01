@@ -30,6 +30,13 @@ import (
 // another process holds the identity.
 var errLeaseExists = errors.New("etcd: lease already exists")
 
+// errLeaseGrantAmbiguous is a LeaseGrant refused as a live ID by one
+// endpoint after an earlier endpoint may have granted it: the request
+// reached that endpoint and its answer was lost. The lease may be this
+// call's own grant, or another holder's; it is not known which, so it is
+// neither kept nor revoked: an unkept grant of ours expires within its TTL.
+var errLeaseGrantAmbiguous = errors.New("etcd: lease exists after a grant whose answer was lost; it may be this grant's")
+
 // etcdCallTimeout bounds one gateway call.
 const etcdCallTimeout = 5 * time.Second
 
@@ -129,9 +136,23 @@ func (e *gatewayError) Error() string {
 // post sends body to path and decodes the answer into out. A transport
 // error moves on to the next base; an answer, good or bad, ends the call.
 func (g *etcdGateway) post(ctx context.Context, path string, body, out any) error {
+	_, err := g.postFrom(ctx, path, body, out)
+	return err
+}
+
+// sentUnanswered reports a transport error after which the request may
+// have reached the endpoint: anything but a failed dial.
+func sentUnanswered(err error) bool {
+	var op *net.OpError
+	return !(errors.As(err, &op) && op.Op == "dial")
+}
+
+// postFrom is post that also reports whether an earlier base may have
+// received the request and applied it without an answer (maybeApplied).
+func (g *etcdGateway) postFrom(ctx context.Context, path string, body, out any) (maybeApplied bool, _ error) {
 	b, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var errs []error
 	for _, base := range g.bases {
@@ -139,13 +160,14 @@ func (g *etcdGateway) post(ctx context.Context, path string, body, out any) erro
 		req, err := http.NewRequestWithContext(cctx, http.MethodPost, base+path, bytes.NewReader(b))
 		if err != nil {
 			cancel()
-			return err
+			return maybeApplied, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := g.client.Do(req)
 		if err != nil {
 			cancel()
 			errs = append(errs, err)
+			maybeApplied = maybeApplied || sentUnanswered(err)
 			continue
 		}
 		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -153,6 +175,7 @@ func (g *etcdGateway) post(ctx context.Context, path string, body, out any) erro
 		cancel()
 		if rerr != nil {
 			errs = append(errs, rerr)
+			maybeApplied = true // answered: the request was applied or refused
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
@@ -168,21 +191,21 @@ func (g *etcdGateway) post(ctx context.Context, path string, body, out any) erro
 			if msg == "" {
 				msg = strings.TrimSpace(string(data))
 			}
-			return &gatewayError{Status: resp.StatusCode, Message: msg}
+			return maybeApplied, &gatewayError{Status: resp.StatusCode, Message: msg}
 		}
 		if out == nil {
-			return nil
+			return maybeApplied, nil
 		}
 		// A streaming call (keepalive) answers one JSON object per line.
 		if i := bytes.IndexByte(data, '\n'); i >= 0 && path == "/v3/lease/keepalive" {
 			data = data[:i]
 		}
 		if err := json.Unmarshal(data, out); err != nil {
-			return fmt.Errorf("etcd gateway %s: decode: %w", path, err)
+			return maybeApplied, fmt.Errorf("etcd gateway %s: decode: %w", path, err)
 		}
-		return nil
+		return maybeApplied, nil
 	}
-	return fmt.Errorf("etcd gateway %s: %w", path, errors.Join(errs...))
+	return maybeApplied, fmt.Errorf("etcd gateway %s: %w", path, errors.Join(errs...))
 }
 
 // int64String decodes an int64 that etcd's gateway sends as a JSON string
@@ -296,17 +319,23 @@ func (g *etcdGateway) Grant(ctx context.Context, id, ttl int64) error {
 		ID    int64String `json:"ID"`
 		Error string      `json:"error"`
 	}
-	err := g.post(ctx, "/v3/lease/grant", map[string]string{"ID": strconv.FormatInt(id, 10), "TTL": strconv.FormatInt(ttl, 10)}, &out)
+	maybeApplied, err := g.postFrom(ctx, "/v3/lease/grant", map[string]string{"ID": strconv.FormatInt(id, 10), "TTL": strconv.FormatInt(ttl, 10)}, &out)
+	exists := func() error {
+		if maybeApplied {
+			return errLeaseGrantAmbiguous
+		}
+		return errLeaseExists
+	}
 	var ge *gatewayError
 	if errors.As(err, &ge) && strings.Contains(ge.Message, "lease already exists") {
-		return errLeaseExists
+		return exists()
 	}
 	if err != nil {
 		return err
 	}
 	if out.Error != "" {
 		if strings.Contains(out.Error, "lease already exists") {
-			return errLeaseExists
+			return exists()
 		}
 		return fmt.Errorf("etcd grant: %s", out.Error)
 	}
@@ -351,31 +380,52 @@ func (g *etcdGateway) Revoke(ctx context.Context, id int64) error {
 	return err
 }
 
-// PutOwned is two transactions, each atomic: put when the key is absent;
-// else, when the key is under lease, succeed without writing.
+// PutOwned is one transaction: put when the key is absent; otherwise read
+// the key in the same transaction, so whether the lease holds it is
+// decided at that one revision. (Two transactions could see the key held
+// by another lease at the first and gone at the second, and refuse a key
+// that nothing owns.) A key reported absent by the failure branch cannot
+// be, since the comparison found it; that answer is tried again.
 func (g *etcdGateway) PutOwned(ctx context.Context, key, value []byte, lease int64) (bool, error) {
-	put := map[string]any{"requestPut": map[string]string{
-		"key":   base64.StdEncoding.EncodeToString(key),
-		"value": base64.StdEncoding.EncodeToString(value),
-		"lease": strconv.FormatInt(lease, 10),
-	}}
 	k := base64.StdEncoding.EncodeToString(key)
-	for _, step := range []struct {
-		cmp     map[string]string
-		success []any
-	}{
-		{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}, []any{put}},
-		{map[string]string{"key": k, "result": "EQUAL", "target": "LEASE", "lease": strconv.FormatInt(lease, 10)}, []any{}},
-	} {
+	body := map[string]any{
+		"compare": []any{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}},
+		"success": []any{map[string]any{"requestPut": map[string]string{
+			"key":   k,
+			"value": base64.StdEncoding.EncodeToString(value),
+			"lease": strconv.FormatInt(lease, 10),
+		}}},
+		"failure": []any{map[string]any{"requestRange": map[string]string{"key": k}}},
+	}
+	type rangeResp struct {
+		Kvs []gatewayKV `json:"kvs"`
+	}
+	for range 3 {
 		var out struct {
 			Succeeded bool `json:"succeeded"`
+			Responses []struct {
+				// The gateway names fields as the protobuf does; the
+				// camel-case form is accepted too.
+				Range      *rangeResp `json:"response_range"`
+				RangeCamel *rangeResp `json:"responseRange"`
+			} `json:"responses"`
 		}
-		if err := g.post(ctx, "/v3/kv/txn", map[string]any{"compare": []any{step.cmp}, "success": step.success}, &out); err != nil {
+		if err := g.post(ctx, "/v3/kv/txn", body, &out); err != nil {
 			return false, err
 		}
 		if out.Succeeded {
 			return true, nil
 		}
+		for _, r := range out.Responses {
+			rr := r.Range
+			if rr == nil {
+				rr = r.RangeCamel
+			}
+			if rr == nil || len(rr.Kvs) == 0 {
+				continue
+			}
+			return int64(rr.Kvs[0].Lease) == lease, nil
+		}
 	}
-	return false, nil
+	return false, errors.New("etcd txn: the key was found by the comparison but not by the read of the same transaction")
 }

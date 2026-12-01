@@ -49,6 +49,9 @@ type fakeEtcd struct {
 	// onKeepAliveReply, when set, runs (under the lock) once a keep-alive
 	// renewed its lease and before it answers: a late reply.
 	onKeepAliveReply func()
+	// onTxnReply, when set, runs (under the lock) once a transaction is
+	// applied and before it answers: a change right after it.
+	onTxnReply func()
 }
 
 func newFakeEtcd(t *testing.T) *fakeEtcd {
@@ -205,35 +208,57 @@ func (f *fakeEtcd) serve(w http.ResponseWriter, r *http.Request) {
 		f.puts = append(f.puts, kv)
 		reply(map[string]any{})
 	case "/v3/kv/txn":
+		type txnOp struct {
+			RequestPut *struct {
+				Key   string `json:"key"`
+				Value string `json:"value"`
+				Lease string `json:"lease"`
+			} `json:"requestPut"`
+			RequestRange *struct {
+				Key string `json:"key"`
+			} `json:"requestRange"`
+		}
 		var txn struct {
 			Compare []struct {
 				Key     string `json:"key"`
+				Result  string `json:"result"`
 				Target  string `json:"target"`
 				Version string `json:"version"`
 				Lease   string `json:"lease"`
 			} `json:"compare"`
-			Success []struct {
-				RequestPut struct {
-					Key   string `json:"key"`
-					Value string `json:"value"`
-					Lease string `json:"lease"`
-				} `json:"requestPut"`
-			} `json:"success"`
+			Success []txnOp `json:"success"`
+			Failure []txnOp `json:"failure"`
 		}
 		b, _ := json.Marshal(body)
 		_ = json.Unmarshal(b, &txn)
 		ok := true
 		for _, c := range txn.Compare {
+			// Only the comparisons the client sends: an unsupported one
+			// is refused, so a client that sent it would fail here.
+			if c.Result != "EQUAL" || (c.Target != "VERSION" && c.Target != "LEASE") {
+				fail(http.StatusBadRequest, "fake etcd: unsupported comparison "+c.Result+" on "+c.Target)
+				return
+			}
 			kv, exists := f.kvs[string(unb64(f.t, c.Key))]
 			switch c.Target {
 			case "VERSION":
-				ok = ok && !exists && c.Version == "0"
+				if c.Version != "0" {
+					fail(http.StatusBadRequest, "fake etcd: only version 0 is compared")
+					return
+				}
+				ok = ok && !exists
 			case "LEASE":
 				ok = ok && exists && kv.Lease == i64(c.Lease)
 			}
 		}
-		if ok {
-			for _, op := range txn.Success {
+		ops := txn.Success
+		if !ok {
+			ops = txn.Failure
+		}
+		var responses []map[string]any
+		for _, op := range ops {
+			switch {
+			case op.RequestPut != nil:
 				lease := i64(op.RequestPut.Lease)
 				if lease != 0 && f.leases[lease] == nil {
 					fail(http.StatusNotFound, "etcdserver: requested lease not found")
@@ -242,9 +267,26 @@ func (f *fakeEtcd) serve(w http.ResponseWriter, r *http.Request) {
 				kv := etcdKV{Key: unb64(f.t, op.RequestPut.Key), Value: unb64(f.t, op.RequestPut.Value), Lease: lease}
 				f.kvs[string(kv.Key)] = kv
 				f.puts = append(f.puts, kv)
+				responses = append(responses, map[string]any{"response_put": map[string]any{}})
+			case op.RequestRange != nil:
+				var kvs []map[string]string
+				if kv, exists := f.kvs[string(unb64(f.t, op.RequestRange.Key))]; exists {
+					m := map[string]string{"key": b64(kv.Key), "value": b64(kv.Value)}
+					if kv.Lease != 0 {
+						m["lease"] = strconv.FormatInt(kv.Lease, 10)
+					}
+					kvs = append(kvs, m)
+				}
+				responses = append(responses, map[string]any{"response_range": map[string]any{"kvs": kvs, "count": strconv.Itoa(len(kvs))}})
+			default:
+				fail(http.StatusBadRequest, "fake etcd: unsupported transaction operation")
+				return
 			}
 		}
-		reply(map[string]any{"succeeded": ok})
+		if f.onTxnReply != nil {
+			f.onTxnReply()
+		}
+		reply(map[string]any{"succeeded": ok, "responses": responses})
 	case "/v3/lease/grant":
 		id, ttl := i64(str("ID")), i64(str("TTL"))
 		if f.leases[id] != nil {

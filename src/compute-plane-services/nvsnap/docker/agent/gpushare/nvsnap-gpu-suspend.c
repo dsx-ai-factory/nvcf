@@ -156,6 +156,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <unistd.h>
 
 #include <cuda.h>
+#include <nvml.h>
 
 #include "gpushare.h"
 
@@ -1580,6 +1581,171 @@ static int open_synced(const int *pids, int n)
     return r;
 }
 
+/* ── Memory guard ─────────────────────────────────────────────────────── */
+
+#ifndef GPUSHARE_CGROUP_ROOT
+#define GPUSHARE_CGROUP_ROOT "/sys/fs/cgroup"  /* the host tests build with another */
+#endif
+#define GUARD_MARGIN (2LL << 30)
+
+/* A cgroup v2 file of pid's cgroup as a number (key: that line of a flat
+ * keyed file, as memory.stat; "a+b": the sum of those lines, from one read
+ * so they describe one moment): -1 for "max", -2 if it cannot be read. Run
+ * without a cgroup namespace of its own, the tool sees the host's path for
+ * pid; the container's mount shows the container's cgroup at its root. */
+static long long cg_read(int pid, const char *file, const char *key)
+{
+    char p[1100], line[512], cg[512] = "";
+    snprintf(p, sizeof(p), "/proc/%d/cgroup", pid);
+    FILE *f = fopen(p, "r");
+    while (f && fgets(line, sizeof(line), f))
+        if (!strncmp(line, "0::", 3)) snprintf(cg, sizeof(cg), "%s", line + 3), cg[strcspn(cg, "\n")] = 0;
+    if (f) fclose(f);
+    snprintf(p, sizeof(p), GPUSHARE_CGROUP_ROOT "%s/%s", cg, file);
+    if (!(f = fopen(p, "r"))) {
+        snprintf(p, sizeof(p), GPUSHARE_CGROUP_ROOT "/%s", file);
+        if (!(f = fopen(p, "r"))) return -2;
+    }
+    long long v = -2;
+    if (!key) {
+        if (fgets(line, sizeof(line), f)) v = !strncmp(line, "max", 3) ? -1 : strtoll(line, NULL, 10);
+        fclose(f);
+        return v;
+    }
+    int want = 1, got = 0;
+    for (const char *k = key; (k = strchr(k, '+')); k++) want++;
+    v = 0;
+    while (got < want && fgets(line, sizeof(line), f)) {
+        size_t kl = strcspn(line, " ");
+        for (const char *k = key; *k; k += strcspn(k, "+"), k += *k == '+')
+            if (kl == strcspn(k, "+") && !strncmp(line, k, kl)) { v += strtoll(line + kl + 1, NULL, 10); got++; }
+    }
+    fclose(f);
+    return got == want ? v : -2;
+}
+
+/* How many GPU members the --fabric-map session has, from DIR/members
+ * (written by whoever drives it); -1 if it does not say. The directory is
+ * the workload's: read without following a link. */
+static int fabric_members(void)
+{
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), fd, n = -1;
+    char b[16] = "";
+    if (dfd < 0) return -1;
+    if ((fd = openat(dfd, "members", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) >= 0) {
+        ssize_t got = read(fd, b, sizeof(b) - 1);
+        char *e;
+        long v = got > 0 ? strtol(b, &e, 10) : -1;
+        if (got > 0 && e != b && v > 0 && v < 100000) n = (int)v;
+        close(fd);
+    }
+    close(dfd);
+    return n;
+}
+
+/* Bytes of GPU memory the pids hold, from NVML; -1 (with why) if unknown. */
+static long long gpu_held(const int *pids, int n, char *why, size_t wl)
+{
+    void *h = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h) { snprintf(why, wl, "cannot load libnvidia-ml.so.1"); return -1; }
+    __typeof__(nvmlInit_v2) *init = dlsym(h, "nvmlInit_v2");
+    __typeof__(nvmlShutdown) *fini = dlsym(h, "nvmlShutdown");
+    __typeof__(nvmlDeviceGetCount_v2) *count = dlsym(h, "nvmlDeviceGetCount_v2");
+    __typeof__(nvmlDeviceGetHandleByIndex_v2) *dev = dlsym(h, "nvmlDeviceGetHandleByIndex_v2");
+    __typeof__(nvmlDeviceGetComputeRunningProcesses_v3) *procs = dlsym(h, "nvmlDeviceGetComputeRunningProcesses_v3");
+    long long sum = -1;
+    unsigned nd = 0;
+    int matched = 0;
+    if (!init || !fini || !count || !dev || !procs) snprintf(why, wl, "libnvidia-ml.so.1 lacks an entry point");
+    else if (init() != NVML_SUCCESS) snprintf(why, wl, "nvmlInit failed");
+    else {
+        if (count(&nd) != NVML_SUCCESS) snprintf(why, wl, "nvmlDeviceGetCount failed");
+        else sum = 0;
+        for (unsigned d = 0; sum >= 0 && d < nd; d++) {
+            nvmlDevice_t dh;
+            nvmlProcessInfo_t info[256];
+            unsigned np = 256;
+            if (dev(d, &dh) != NVML_SUCCESS || procs(dh, &np, info) != NVML_SUCCESS) {
+                snprintf(why, wl, "cannot list the processes on GPU %u", d);
+                sum = -1;
+            }
+            for (unsigned k = 0; sum >= 0 && k < np; k++)
+                for (int i = 0; i < n; i++) {
+                    if ((int)info[k].pid != pids[i]) continue;
+                    if (info[k].usedGpuMemory == (unsigned long long)NVML_VALUE_NOT_AVAILABLE) {
+                        snprintf(why, wl, "NVML does not report pid %d's GPU memory", pids[i]);
+                        sum = -1;
+                    } else sum += info[k].usedGpuMemory, matched = 1;
+                }
+        }
+        fini();
+    }
+    dlclose(h);
+    /* A pid without a context has no record, but NVML listing none of them
+     * means it reports pids from another pid namespace: their memory is
+     * unknown, not 0. */
+    if (sum >= 0 && !matched) snprintf(why, wl, "NVML lists none of the pids (another pid namespace?)"), sum = -1;
+    return sum;
+}
+
+/* After "release": the driver checkpoint copies the GPU memory the pids
+ * still hold into their host memory. Refuse (-1) if that would not fit in
+ * the container's memory limit, less GUARD_MARGIN: the copy would get the
+ * container OOM-killed. The headroom counts the page cache the kernel
+ * reclaims before it OOM-kills, or a container near its limit with cache
+ * (the store's writes, model files) is refused for nothing: the file LRU
+ * pages, memory.stat active_file + inactive_file. tmpfs pages sit on the
+ * anon LRUs and mlocked ones on the unevictable LRU, so neither is in it
+ * (file less shmem less unevictable takes locked /dev/shm pages off twice).
+ * Without NVML or a cgroup v2 limit it cannot tell, says so and lets the
+ * suspend go on (0).
+ *
+ * With --fabric-map and more than one member, or a session that does not
+ * say how many (DIR/members), it reports and does not refuse: this node
+ * has released, its peers may have too, and rolling back would wait on
+ * peer handles that peers which suspended never send. Refusing a
+ * multi-node suspend needs a decision before any node releases. A session
+ * of one member (a group capture's only GPU pod) refuses as on one node:
+ * its rollback waits on no peer. The pids are one container's. */
+static int memory_guard(const int *pids, int n)
+{
+    char why[128] = "";
+    long long need = gpu_held(pids, n, why, sizeof(why));
+    /* No read sees cache and usage at one moment: cache, usage, cache,
+     * usage, and the smaller cache with the larger usage counted. Cache that
+     * grows, is reclaimed, or is reclaimed and refilled between the reads
+     * then makes the headroom err low, never high. */
+    long long max = cg_read(pids[0], "memory.max", NULL);
+    long long lru = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
+    long long cur = cg_read(pids[0], "memory.current", NULL);
+    long long lru2 = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
+    long long cur2 = cg_read(pids[0], "memory.current", NULL);
+    if (cur2 > cur) cur = cur2;
+    if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
+    if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
+    long long cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
+    long long room = max - cur + cache;
+    if (need + GUARD_MARGIN <= room) {
+        printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
+               need >> 20, room >> 20, cache >> 20);
+        return 0;
+    }
+    int members = fabric_dir ? fabric_members() : 1;
+    if (members != 1) {
+        char who[48];
+        if (members > 1) snprintf(who, sizeof(who), "%d members", members);
+        else snprintf(who, sizeof(who), "no member count (members)");
+        printf("memory guard: the checkpoint copies %lld MiB of GPU memory into host memory, over the container's "
+               "%lld MiB headroom (less a %lld MiB margin); not refused in a --fabric-map session of %s\n",
+               need >> 20, room >> 20, GUARD_MARGIN >> 20, who);
+        return 0;
+    }
+    printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
+           "%lld MiB headroom (less a %lld MiB margin)\n", need >> 20, room >> 20, GUARD_MARGIN >> 20);
+    return -1;
+}
+
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
@@ -1653,6 +1819,10 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     if (store_dir) snprintf(release, sizeof(release), "release %s %s%s%s", store_dir, ckpt_dir,
                             cache_dir ? " " : "", cache_dir ? cache_dir : "");
     if (shared && ctl_all_par(pids, n, release) < 0) {
+        undo(pids, n, 0, shared);
+        goto out;
+    }
+    if (memory_guard(pids, n) < 0) {
         undo(pids, n, 0, shared);
         goto out;
     }

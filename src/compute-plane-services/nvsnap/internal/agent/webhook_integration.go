@@ -256,6 +256,7 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// their liveness probes widened.
 		mut.CaptureCandidate = a.captureCandidate
 		mut.KeepsDynamoNamespace = a.keepsDynamoNamespace
+		mut.KeepsDynamoIdentity = a.keepsDynamoIdentity
 		mut.CRIUCapture = true
 		// The node agents release held pods (startCRIUAutoRestore runs
 		// whenever CRIU is the default).

@@ -384,12 +384,18 @@ type Mutator struct {
 	// those components get unless they set one; 0 leaves Dynamo's default.
 	DynamoLeaseTTL int
 	// KeepsDynamoNamespace reports a Dynamo component that keeps its own
-	// Dynamo namespace, prefix and lease TTL (dynamoNamespacePatches):
+	// Dynamo namespace and prefix (dynamoNamespacePatches):
 	// with the agent's identity restore on, every component that registers
 	// in an etcd it names, worker and frontend alike, so a worker restored
 	// as itself and the frontend that routes to it never resolve
 	// differently. Nil: none does.
 	KeepsDynamoNamespace func(pod *corev1.Pod) bool
+	// KeepsDynamoIdentity reports, among the components that keep their
+	// Dynamo namespace, a worker the agent's identity restore captures
+	// alone with its registry identity: it keeps its own lease TTL too.
+	// Every other one gets DynamoLeaseTTL, so a capture that freezes it
+	// does not let its lease expire. Nil: none does.
+	KeepsDynamoIdentity func(pod *corev1.Pod) bool
 	// CaptureLivenessBudget, in seconds, is the silence the liveness
 	// probes of a pod a capture may freeze are widened to tolerate, so the
 	// freeze does not get the pod restarted (liveness.go); 0 leaves probes
