@@ -153,13 +153,28 @@ func TestMonitorSameModTime(t *testing.T) {
 		RespondToWork: responseChan,
 	})
 
+	// A second request in its own directory acts as a barrier. The monitor
+	// handles events from one watcher in order, so once a barrier update is
+	// delivered, every earlier event for the main request has been handled.
+	barrierId := "reqid-same-mtime-barrier"
+	barrierChan := make(chan *http.Response, 1)
+	monitor.Monitor(barrierId, &MonitoredWork{
+		Context:       context.Background(),
+		MeteringEvent: newMeteringEvent(barrierId),
+		RespondToWork: barrierChan,
+	})
+
 	requestDir := filepath.Join(testDir, requestId)
+	barrierDir := filepath.Join(testDir, barrierId)
 	require.NoError(t, os.Mkdir(requestDir, 0777))
+	require.NoError(t, os.Mkdir(barrierDir, 0777))
 	require.Eventually(t, func() bool {
-		return slices.Contains(monitor.watcher.WatchList(), requestDir)
-	}, 5*time.Second, time.Millisecond, "request directory was not watched")
+		watched := monitor.watcher.WatchList()
+		return slices.Contains(watched, requestDir) && slices.Contains(watched, barrierDir)
+	}, 5*time.Second, time.Millisecond, "request directories were not watched")
 
 	progressFile := filepath.Join(requestDir, "progress")
+	barrierFile := filepath.Join(barrierDir, "progress")
 	modTime := time.Unix(1_700_000_000, 0)
 	receive := func(want uint32) {
 		t.Helper()
@@ -176,10 +191,24 @@ func TestMonitorSameModTime(t *testing.T) {
 	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
 	receive(45)
 
-	// Republish the same content with the same mtime. The monitor handles
-	// events in order, so if this duplicate were delivered it would arrive
-	// before 75.
+	// Republish the same content with the same mtime, then wait for the
+	// barrier so the duplicate event is handled while the file still holds 45.
+	// No message for the main request may have been sent.
 	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
+	require.NoError(t, writeProgressMessageAt(barrierFile, barrierId, 1, modTime))
+	select {
+	case resp := <-barrierChan:
+		require.Equal(t, "1", resp.Header.Get("Nvcf-Percent-Complete"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for barrier progress update")
+	}
+	select {
+	case resp := <-responseChan:
+		t.Fatalf("unchanged progress file was delivered again with progress %s",
+			resp.Header.Get("Nvcf-Percent-Complete"))
+	default:
+	}
+
 	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 75, modTime))
 	receive(75)
 }
