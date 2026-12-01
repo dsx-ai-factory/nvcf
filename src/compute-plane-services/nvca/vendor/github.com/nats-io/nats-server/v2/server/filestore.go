@@ -16,6 +16,7 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -27,12 +28,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"math"
-	mrand "math/rand"
+	mrand "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -40,6 +43,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/klauspost/compress/s2"
 	"github.com/minio/highwayhash"
 	"github.com/nats-io/nats-server/v2/server/ats"
@@ -65,6 +69,8 @@ type FileStoreConfig struct {
 	SyncInterval time.Duration
 	// SyncAlways is when the stream should sync all data writes.
 	SyncAlways bool
+	// SyncOnFlush relaxes SyncAlways to flush writes on FlushAllPending.
+	SyncOnFlush bool
 	// AsyncFlush allows async flush to batch write operations.
 	AsyncFlush bool
 	// Cipher is the cipher to use when encrypting.
@@ -181,10 +187,14 @@ type fileStore struct {
 	ageChk      *time.Timer // Timer to expire messages.
 	ageChkRun   bool        // Whether message expiration is currently running.
 	ageChkTime  int64       // When the message expiration is scheduled to run.
+	recovering  bool        // Timers, schedules, TTLs etc won't fire while set.
 	syncTmr     *time.Timer
+	syncMu      sync.Mutex // Serializes background and explicit block syncs.
 	cfg         FileStreamInfo
 	fcfg        FileStoreConfig
-	syncAlways  atomic.Bool // Mirrors FileStoreConfig.SyncAlways for lock-free reads from writeFileWithOptionalSync.
+	syncAlways  atomic.Bool // Effective SyncAlways behavior for lock-free reads.
+	syncOnFlush atomic.Bool // Effective sync on flush behavior. True only if SyncAlways and replicas > 1.
+	logBacked   bool        // Writes are backed by the stream's Raft log, which relaxes SyncAlways and allows async flush.
 	prf         keyGen
 	oldprf      keyGen
 	aek         cipher.AEAD
@@ -193,12 +203,15 @@ type fileStore struct {
 	bim         map[uint32]*msgBlock
 	psim        *stree.SubjectTree[psi]
 	tsl         int
-	adml        int
+	wfsmu       sync.Mutex   // Only one writeFullState at a time to protect from overwrites.
+	wfsrun      atomic.Int64 // Is writeFullState already running? For timer check only
+	wfsadml     int          // writeFullState average dmap length, protected by wfsmu.
 	hh          *highwayhash.Digest64
 	qch         chan struct{}
 	fsld        chan struct{}
 	cmu         sync.RWMutex
 	cfs         []ConsumerStore
+	werr        error
 	sips        int
 	dirty       int
 	closing     bool
@@ -210,56 +223,58 @@ type fileStore struct {
 	scheduling  *MsgScheduling
 	sdm         *SDMMeta
 	lpex        time.Time // Last PurgeEx call.
+	dios        *diskIOSemaphore
+	sources     map[string]*StreamSourceState
 }
 
 // Represents a message store block and its data.
 type msgBlock struct {
 	// Here for 32bit systems and atomic.
-	first      msgId
-	last       msgId
-	mu         sync.RWMutex
-	fs         *fileStore
-	aek        cipher.AEAD
-	bek        cipher.Stream
-	seed       []byte
-	nonce      []byte
-	mfn        string
-	mfd        *os.File
-	cmp        StoreCompression // Effective compression at the time of loading the block
-	liwsz      int64
-	index      uint32
-	bytes      uint64 // User visible bytes count.
-	rbytes     uint64 // Total bytes (raw) including deleted. Used for rolling to new blk.
-	cbytes     uint64 // Bytes count after last compaction. 0 if no compaction happened yet.
-	msgs       uint64 // User visible message count.
-	fss        *stree.SubjectTree[SimpleState]
-	kfn        string
-	lwts       int64
-	llts       int64
-	lrts       int64
-	lsts       int64
-	llseq      uint64
-	hh         *highwayhash.Digest64
-	ecache     elastic.Pointer[cache]
-	cache      *cache
-	cloads     uint64
-	cexp       time.Duration
-	fexp       time.Duration
-	ctmr       *time.Timer
-	werr       error
-	dmap       avl.SequenceSet
-	fch        chan struct{}
-	qch        chan struct{}
-	lchk       [8]byte
-	loading    bool
-	flusher    bool
-	noTrack    bool
-	needSync   bool
-	syncAlways bool
-	noCompact  bool
-	closed     bool
-	ttls       uint64 // How many msgs have TTLs?
-	schedules  uint64 // How many msgs have schedules?
+	first       msgId
+	last        msgId
+	mu          sync.RWMutex
+	fs          *fileStore
+	aek         cipher.AEAD
+	bek         cipher.Stream
+	seed        []byte
+	nonce       []byte
+	mfn         string
+	mfd         *os.File
+	cmp         StoreCompression // Effective compression at the time of loading the block
+	liwsz       int64
+	index       uint32
+	bytes       uint64 // User visible bytes count.
+	rbytes      uint64 // Total bytes (raw) including deleted. Used for rolling to new blk.
+	cbytes      uint64 // Bytes count after last compaction. 0 if no compaction happened yet.
+	msgs        uint64 // User visible message count.
+	fss         *stree.SubjectTree[SimpleState]
+	kfn         string
+	lwts        int64
+	llts        int64
+	lrts        int64
+	lsts        int64
+	llseq       uint64
+	hh          *highwayhash.Digest64
+	ecache      elastic.Pointer[cache]
+	cache       *cache
+	cloads      uint64
+	cexp        time.Duration
+	fexp        time.Duration
+	ctmr        *time.Timer
+	werr        error
+	dmap        avl.SequenceSet
+	fch         chan struct{}
+	qch         chan struct{}
+	lchk        [8]byte
+	loading     bool
+	flusher     bool
+	noTrack     bool
+	needSync    bool
+	needKeySync bool // Key file is written once and immutable, cleared after its one sync.
+	noCompact   bool
+	closed      bool
+	ttls        uint64 // How many msgs have TTLs?
+	schedules   uint64 // How many msgs have schedules?
 
 	// Used to mock write failures.
 	mockWriteErr bool
@@ -272,6 +287,9 @@ type cache struct {
 	idx  []uint32
 	fseq uint64
 	nra  bool
+	// When GC collects this cache due to it being a weak pointer,
+	// recycle the buf back into the block buffer pools.
+	clean runtime.Cleanup
 }
 
 type msgId struct {
@@ -296,6 +314,8 @@ const (
 	msgDir = "msgs"
 	// This is where we temporarily move the messages dir.
 	purgeDir = "__msgs__"
+	// This is where we temporarily move the new message block during purge.
+	newMsgDir = "__new_msgs__"
 	// used to scan blk file names.
 	blkScan = "%d.blk"
 	// suffix of a block file
@@ -314,9 +334,6 @@ const (
 	consumerState = "o.dat"
 	// The suffix that will be given to a new temporary block for compression or when rewriting the full file.
 	blkTmpSuffix = ".tmp"
-	// This is where we keep state on templates.
-	// Deprecated: stream templates are deprecated and will be removed in a future version.
-	tmplsDir = "templates"
 	// default cache buffer expiration
 	defaultCacheBufferExpiration = 10 * time.Second
 	// default sync interval
@@ -343,6 +360,11 @@ const (
 
 	// This is the encoded message scheduling file.
 	msgSchedulingStreamStateFile = "sched.db"
+
+	// This is the encoded sources state file. Unlike the other state files it
+	// lives at the FileStoreConfig.StoreDir root rather than under msgDir, so
+	// a full purge does not also purge this file.
+	sourcesStreamStateFile = "sources.db"
 
 	// AEK key sizes
 	minMetaKeySize = 64
@@ -385,6 +407,10 @@ func newFileStore(fcfg FileStoreConfig, cfg StreamConfig) (*fileStore, error) {
 }
 
 func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created time.Time, prf, oldprf keyGen) (fs *fileStore, err error) {
+	return newFileStoreWithCreatedAndMode(fcfg, cfg, created, prf, oldprf, false)
+}
+
+func newFileStoreWithCreatedAndMode(fcfg FileStoreConfig, cfg StreamConfig, created time.Time, prf, oldprf keyGen, recovering bool) (fs *fileStore, err error) {
 	if cfg.Name == _EMPTY_ {
 		return nil, fmt.Errorf("name required")
 	}
@@ -407,6 +433,7 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 	if fcfg.SyncInterval == 0 {
 		fcfg.SyncInterval = defaultSyncInterval
 	}
+	dios := fcfg.srv.diskIOSemaphore()
 
 	// Check the directory
 	if stat, err := os.Stat(fcfg.StoreDir); os.IsNotExist(err) {
@@ -422,41 +449,38 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 	}
 
 	tmpfile.Close()
-	<-dios
+	dios.acquire()
 	os.Remove(tmpfile.Name())
-	dios <- struct{}{}
+	dios.release()
 
 	fs = &fileStore{
-		fcfg:   fcfg,
-		psim:   stree.NewSubjectTree[psi](),
-		bim:    make(map[uint32]*msgBlock),
-		cfg:    FileStreamInfo{Created: created, StreamConfig: cfg},
-		prf:    prf,
-		oldprf: oldprf,
-		qch:    make(chan struct{}),
-		fsld:   make(chan struct{}),
-		srv:    fcfg.srv,
+		fcfg:       fcfg,
+		dios:       dios,
+		psim:       stree.NewSubjectTree[psi](),
+		bim:        make(map[uint32]*msgBlock),
+		cfg:        FileStreamInfo{Created: created, StreamConfig: cfg},
+		prf:        prf,
+		oldprf:     oldprf,
+		qch:        make(chan struct{}),
+		fsld:       make(chan struct{}),
+		srv:        fcfg.srv,
+		recovering: recovering,
 	}
-	fs.syncAlways.Store(fcfg.SyncAlways)
+	fs.syncAlways.Store(fcfg.SyncAlways && !fcfg.SyncOnFlush)
+	fs.syncOnFlush.Store(fcfg.SyncOnFlush)
+	// A replicated stream is created clustered, the stream updates it when its write mode changes.
+	fs.logBacked = cfg.Replicas > 1
 
 	// Register with access time service.
 	ats.Register()
 
 	// If we error before completion make sure to cleanup.
-	defer func() {
+	defer func(fs *fileStore) {
 		if err != nil {
-			ats.Unregister()
+			// The state flusher has not started, and recovery may be incomplete.
+			fs.stop(false, false)
 		}
-	}()
-
-	// Only create a THW if we're going to allow TTLs.
-	if cfg.AllowMsgTTL {
-		fs.ttls = thw.NewHashWheel()
-	}
-	// Only create scheduling data structure if we're going to allow message schedules.
-	if cfg.AllowMsgSchedules {
-		fs.scheduling = newMsgScheduling(fs.runMsgScheduling)
-	}
+	}(fs)
 
 	// Set flush in place to AsyncFlush which by default is false.
 	fs.fip = !fcfg.AsyncFlush
@@ -541,24 +565,15 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 	// Use defer to ensure the lock is released if any of the enforcement operations
 	// run into issues to avoid potential deadlocks on exit.
 	unlocked := false
-	defer func() {
+	defer func(fs *fileStore) {
 		if !unlocked {
 			fs.mu.Unlock()
 		}
-	}()
+	}(fs)
 
-	// See if we can bring back our TTL timed hash wheel state from disk.
-	if cfg.AllowMsgTTL {
-		if err = fs.recoverTTLState(); err != nil && !os.IsNotExist(err) {
-			fs.warn("Recovering TTL state from index errored: %v", err)
-		}
-	}
-
-	// See if we can bring back our message scheduling state from disk.
-	if cfg.AllowMsgSchedules {
-		if err = fs.recoverMsgSchedulingState(); err != nil && !os.IsNotExist(err) {
-			fs.warn("Recovering message scheduling state from index errored: %v", err)
-		}
+	// Recover per-message state like TTLs and schedules.
+	if err = fs.recoverPerMessageState(); err != nil {
+		return nil, err
 	}
 
 	// Also make sure we get rid of old idx and fss files on return.
@@ -572,7 +587,10 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 	// Check if we have any left over tombstones to process.
 	if len(fs.tombs) > 0 {
 		for _, seq := range fs.tombs {
-			fs.removeMsg(seq, false, true, false)
+			_, err = fs.removeMsg(seq, false, true, false)
+			if err != nil && err != ErrStoreEOF && err != ErrStoreMsgNotFound {
+				return nil, err
+			}
 			fs.removeFromLostData(seq)
 		}
 		// Not needed after this phase.
@@ -580,13 +598,16 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 	}
 
 	// Limits checks and enforcement.
-	fs.enforceMsgLimit()
-	fs.enforceBytesLimit()
+	if err = fs.enforceMsgLimit(); err != nil {
+		return nil, err
+	}
+	if err = fs.enforceBytesLimit(); err != nil {
+		return nil, err
+	}
 
 	// Do age checks too, make sure to call in place.
 	if fs.cfg.MaxAge != 0 {
-		err := fs.expireMsgsOnRecover()
-		if isPermissionError(err) {
+		if err = fs.expireMsgsOnRecover(); err != nil {
 			return nil, err
 		}
 		fs.startAgeChk()
@@ -594,7 +615,9 @@ func newFileStoreWithCreated(fcfg FileStoreConfig, cfg StreamConfig, created tim
 
 	// If we have max msgs per subject make sure the is also enforced.
 	if fs.cfg.MaxMsgsPer > 0 {
-		fs.enforceMsgPerSubjectLimit(false)
+		if err = fs.enforceMsgPerSubjectLimit(false); err != nil {
+			return nil, err
+		}
 	}
 
 	// Grab first sequence for check below while we have lock.
@@ -657,6 +680,106 @@ func (fs *fileStore) unlockAllMsgBlocks() {
 	}
 }
 
+func (fs *fileStore) setCreatedTime(created time.Time) {
+	fs.mu.Lock()
+	fs.cfg.Created = created
+	fs.mu.Unlock()
+}
+
+// setLogBackedLocked sets whether writes are backed by a Raft log.
+// Lock should be held.
+func (fs *fileStore) setLogBackedLocked(logBacked bool) error {
+	fs.logBacked = logBacked
+	fs.resetDurabilitySettingsLocked()
+	return fs.updateAsyncFlushLocked()
+}
+
+func (fs *fileStore) updateDurabilitySettingsLocked(syncOnFlush bool) {
+	if !fs.fcfg.SyncAlways {
+		return
+	}
+	// If the stream is backed by a Raft WAL we relax the SyncAlways
+	// setting in favor of SyncOnFlush. Enable the new sync mode
+	// before disabling the old one so writes are never processed
+	// with both modes disabled.
+	if syncOnFlush {
+		fs.syncOnFlush.Store(true)
+		fs.syncAlways.Store(false)
+	} else {
+		fs.syncAlways.Store(true)
+		fs.syncOnFlush.Store(false)
+	}
+}
+
+func (fs *fileStore) resetDurabilitySettingsLocked() {
+	fs.updateDurabilitySettingsLocked(fs.logBacked)
+}
+
+// updateAsyncFlushLocked enables or disables async flush based on whether
+// writes are backed by a Raft log and the persist mode.
+// Lock should be held.
+func (fs *fileStore) updateAsyncFlushLocked() error {
+	lmb := fs.lmb
+	if lmb == nil {
+		return nil
+	}
+	// Enable/disable async flush depending on if it's supported and already initialized.
+	supportsAsyncFlush := !fs.fcfg.SyncAlways && fs.logBacked
+
+	// Async persist mode opts in to async flushing,
+	// sync always would also be disabled if it was configured.
+	if fs.cfg.PersistMode == AsyncPersistMode {
+		supportsAsyncFlush = true
+		fs.fcfg.SyncAlways = false
+		fs.syncAlways.Store(false)
+	}
+
+	if supportsAsyncFlush && !fs.fcfg.AsyncFlush {
+		fs.fcfg.AsyncFlush = true
+		lmb.spinUpFlushLoop()
+	} else if !supportsAsyncFlush && fs.fcfg.AsyncFlush {
+		fs.fcfg.AsyncFlush = false
+		lmb.mu.Lock()
+		// Quit the flush loop.
+		if lmb.qch != nil {
+			close(lmb.qch)
+			lmb.qch = nil
+		}
+		// A new flush loop can spin up before the old one exits.
+		lmb.fch, lmb.flusher = nil, false
+		_, err := lmb.flushPendingMsgsLocked()
+		lmb.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	// Set flush in place to AsyncFlush which by default is false.
+	fs.fip = !fs.fcfg.AsyncFlush
+	return nil
+}
+
+// flushForScaleDown transitions a SyncOnFlush store back to SyncAlways.
+func (fs *fileStore) flushForScaleDown() error {
+	fs.mu.Lock()
+	if !fs.fcfg.SyncAlways {
+		fs.mu.Unlock()
+		return fs.FlushAllPending()
+	}
+	// Turn off syncOnFlush, and enable sync after every write.
+	// First enable sync after every write, so that any inflight
+	// or subsequent write gets synced
+	fs.updateDurabilitySettingsLocked(false)
+	fs.mu.Unlock()
+
+	// Sync all dirty blocks, so that we no longer have to rely
+	// on the backing Raft WAL.
+	fs.syncBlocks()
+
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.werr
+}
+
 func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 	start := time.Now()
 	defer func() {
@@ -665,9 +788,6 @@ func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 		}
 	}()
 
-	if fs.isClosed() {
-		return ErrStoreClosed
-	}
 	if cfg.Name == _EMPTY_ {
 		return fmt.Errorf("name required")
 	}
@@ -679,6 +799,10 @@ func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 	}
 
 	fs.mu.Lock()
+	if fs.isClosed() {
+		fs.mu.Unlock()
+		return ErrStoreClosed
+	}
 	new_cfg := FileStreamInfo{Created: fs.cfg.Created, StreamConfig: *cfg}
 	old_cfg := fs.cfg
 	// The reference story has changed here, so this full msg block lock
@@ -694,22 +818,20 @@ func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 		return err
 	}
 
-	// Create or delete the THW if needed.
-	if cfg.AllowMsgTTL && fs.ttls == nil {
-		fs.recoverTTLState()
-	} else if !cfg.AllowMsgTTL && fs.ttls != nil {
-		fs.ttls = nil
+	// Recover per-message state like TTLs and schedules.
+	if err := fs.recoverPerMessageState(); err != nil {
+		fs.mu.Unlock()
+		return err
 	}
-	// Create or delete the message scheduling state if needed.
-	if cfg.AllowMsgSchedules && fs.scheduling == nil {
-		fs.recoverMsgSchedulingState()
-	} else if !cfg.AllowMsgSchedules && fs.scheduling != nil {
-		fs.scheduling = nil
-	}
-
 	// Limits checks and enforcement.
-	fs.enforceMsgLimit()
-	fs.enforceBytesLimit()
+	if err := fs.enforceMsgLimit(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	if err := fs.enforceBytesLimit(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
 
 	// Do age timers.
 	if fs.ageChk == nil && fs.cfg.MaxAge != 0 {
@@ -722,40 +844,16 @@ func (fs *fileStore) UpdateConfig(cfg *StreamConfig) error {
 	}
 
 	if fs.cfg.MaxMsgsPer > 0 && (old_cfg.MaxMsgsPer <= 0 || fs.cfg.MaxMsgsPer < old_cfg.MaxMsgsPer) {
-		fs.enforceMsgPerSubjectLimit(true)
+		if err := fs.enforceMsgPerSubjectLimit(true); err != nil {
+			fs.mu.Unlock()
+			return err
+		}
 	}
 
-	if lmb := fs.lmb; lmb != nil {
-		// Enable/disable async flush depending on if it's supported and already initialized.
-		supportsAsyncFlush := !fs.fcfg.SyncAlways && cfg.Replicas > 1
-
-		// Async persist mode opts in to async flushing,
-		// sync always would also be disabled if it was configured.
-		if cfg.PersistMode == AsyncPersistMode {
-			supportsAsyncFlush = true
-			fs.fcfg.SyncAlways = false
-			fs.syncAlways.Store(false)
-			lmb.mu.Lock()
-			lmb.syncAlways = false
-			lmb.mu.Unlock()
-		}
-
-		if supportsAsyncFlush && !fs.fcfg.AsyncFlush {
-			fs.fcfg.AsyncFlush = true
-			lmb.spinUpFlushLoop()
-		} else if !supportsAsyncFlush && fs.fcfg.AsyncFlush {
-			fs.fcfg.AsyncFlush = false
-			lmb.mu.Lock()
-			// Quit the flush loop.
-			if lmb.qch != nil {
-				close(lmb.qch)
-				lmb.qch = nil
-			}
-			lmb.flushPendingMsgsLocked()
-			lmb.mu.Unlock()
-		}
-		// Set flush in place to AsyncFlush which by default is false.
-		fs.fip = !fs.fcfg.AsyncFlush
+	fs.resetDurabilitySettingsLocked()
+	if err := fs.updateAsyncFlushLocked(); err != nil {
+		fs.mu.Unlock()
+		return err
 	}
 	fs.mu.Unlock()
 
@@ -1019,6 +1117,37 @@ func getMsgBlockBuf(sz int) (buf []byte) {
 	}
 }
 
+// registerRecycle arranges for the cache's buffer to be returned to the
+// block buffer pools when the cache itself is garbage collected due to it
+// remaining as a weak pointer. Without it, subsequent block loads would
+// allocate fresh buffers, which could result in GC re-running, which is
+// pathological under sustained block loads.
+func (c *cache) registerRecycle() {
+	if c == nil {
+		return
+	}
+	// Any previous registration is canceled first.
+	c.stopRecycle()
+	// Skip if recycle isn't allowed or nothing to recycle.
+	if c.nra || cap(c.buf) == 0 {
+		return
+	}
+	// Don't make this cleanup conditional (e.g. skip if under memory pressure), GC
+	// will drain the block buffer pools separately, so this doesn't pin memory.
+	// Skipping would be worse, we'd delay freeing the buffer until the next GC cycle.
+	c.clean = runtime.AddCleanup(c, recycleMsgBlockBuf, c.buf)
+}
+
+// stopRecycle cancels a pending recycle registration. Must be called before
+// the buffer is recycled or handed off explicitly, otherwise the cleanup
+// could return the same buffer to the pool a second time while it is in use.
+func (c *cache) stopRecycle() {
+	if c.clean != (runtime.Cleanup{}) {
+		c.clean.Stop()
+		c.clean = runtime.Cleanup{}
+	}
+}
+
 // Recycle the msg block.
 func recycleMsgBlockBuf(buf []byte) {
 	switch cap(buf) {
@@ -1053,12 +1182,11 @@ func (fs *fileStore) noTrackSubjects() bool {
 // Will init the basics for a message block.
 func (fs *fileStore) initMsgBlock(index uint32) *msgBlock {
 	mb := &msgBlock{
-		fs:         fs,
-		index:      index,
-		cexp:       fs.fcfg.CacheExpire,
-		fexp:       fs.fcfg.SubjectStateExpire,
-		noTrack:    fs.noTrackSubjects(),
-		syncAlways: fs.fcfg.SyncAlways,
+		fs:      fs,
+		index:   index,
+		cexp:    fs.fcfg.CacheExpire,
+		fexp:    fs.fcfg.SubjectStateExpire,
+		noTrack: fs.noTrackSubjects(),
 	}
 
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
@@ -1170,7 +1298,13 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 	}
 
 	// Make sure encryption loaded if needed.
-	fs.loadEncryptionForMsgBlock(mb)
+	if err = fs.loadEncryptionForMsgBlock(mb); err != nil {
+		// If the encryption key is truncated or unrecoverable, return the block so it can be deleted.
+		if err == errBadKeySize || err == errKeyInvalid {
+			return mb, err
+		}
+		return nil, err
+	}
 
 	// Grab last checksum from main block file.
 	var lchk [8]byte
@@ -1184,12 +1318,14 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 			}
 			// We can recycle it now.
 			recycleMsgBlockBuf(buf)
-		} else {
-			file.ReadAt(lchk[:], int64(mb.rbytes)-checksumSize)
+		} else if _, err = file.ReadAt(lchk[:], int64(mb.rbytes)-checksumSize); err != nil {
+			return nil, err
 		}
 	}
 
-	file.Close()
+	if err = file.Close(); err != nil {
+		return nil, err
+	}
 
 	// Read our index file. Use this as source of truth if possible.
 	// This not applicable in >= 2.10 servers. Here for upgrade paths from < 2.10.
@@ -1198,7 +1334,9 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 		// Note this only checks that the message blk file is not newer then this file, or is empty and we expect empty.
 		if (mb.rbytes == 0 && mb.msgs == 0) || bytes.Equal(lchk[:], mb.lchk[:]) {
 			if mb.msgs > 0 && !mb.noTrack && fs.psim != nil {
-				fs.populateGlobalPerSubjectInfo(mb)
+				if err = fs.populateGlobalPerSubjectInfo(mb); err != nil {
+					return nil, err
+				}
 				// Try to dump any state we needed on recovery.
 				mb.tryForceExpireCacheLocked()
 			}
@@ -1208,8 +1346,10 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 	}
 
 	// If we get data loss rebuilding the message block state record that with the fs itself.
-	ld, tombs, _ := mb.rebuildState()
-	if ld != nil {
+	ld, tombs, err := mb.rebuildState()
+	if err != nil {
+		return nil, err
+	} else if ld != nil {
 		fs.addLostData(ld)
 	}
 	// Collect all tombstones.
@@ -1218,12 +1358,16 @@ func (fs *fileStore) recoverMsgBlock(index uint32) (*msgBlock, error) {
 	}
 
 	if mb.msgs > 0 && !mb.noTrack && fs.psim != nil {
-		fs.populateGlobalPerSubjectInfo(mb)
+		if err = fs.populateGlobalPerSubjectInfo(mb); err != nil {
+			return nil, err
+		}
 		// Try to dump any state we needed on recovery.
 		mb.tryForceExpireCacheLocked()
 	}
 
-	mb.closeFDs()
+	if err = mb.closeFDs(); err != nil {
+		return nil, err
+	}
 	fs.addMsgBlock(mb)
 
 	return mb, nil
@@ -1390,6 +1534,7 @@ func (mb *msgBlock) convertCipher() error {
 		}
 
 		// Reset the cache since we just read everything in.
+		mb.cache.stopRecycle()
 		mb.cache = nil
 		mb.ecache.Set(nil)
 
@@ -1397,19 +1542,19 @@ func (mb *msgBlock) convertCipher() error {
 		// the old keyfile back.
 		if err := fs.genEncryptionKeysForBlock(mb); err != nil {
 			keyFile := filepath.Join(mdir, fmt.Sprintf(keyScan, mb.index))
-			fs.writeFileWithOptionalSync(keyFile, ekey, defaultFilePerms)
+			writeFileWithSync(fs.dios, keyFile, ekey, defaultFilePerms)
 			return err
 		}
 		mb.bek.XORKeyStream(buf, buf)
-		<-dios
+		mb.fs.dios.acquire()
 		err = os.WriteFile(mb.mfn, buf, defaultFilePerms)
-		dios <- struct{}{}
+		mb.fs.dios.release()
 		if err != nil {
 			return err
 		}
 		return nil
 	}
-	return fmt.Errorf("unable to recover keys")
+	return errKeyInvalid
 }
 
 // Convert a plaintext block to encrypted.
@@ -1433,6 +1578,7 @@ func (mb *msgBlock) convertToEncrypted() error {
 		return err
 	}
 	// Undo cache from above for later.
+	mb.cache.stopRecycle()
 	mb.cache = nil
 	mb.ecache.Set(nil)
 	// Regenerate mb.bek so that the keystream offset is at zero. This matches
@@ -1443,9 +1589,9 @@ func (mb *msgBlock) convertToEncrypted() error {
 		return err
 	}
 	mb.bek.XORKeyStream(buf, buf)
-	<-dios
+	mb.fs.dios.acquire()
 	err = os.WriteFile(mb.mfn, buf, defaultFilePerms)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 	if err != nil {
 		return err
 	}
@@ -1477,6 +1623,10 @@ func (mb *msgBlock) rebuildStateLocked() (*LostStreamData, []uint64, error) {
 	defer recycleMsgBlockBuf(buf)
 
 	if err != nil || len(buf) == 0 {
+		// Only allow continuing to mark lost data if the file itself doesn't exist, or was empty.
+		if err != nil && err != errNoBlkData {
+			return nil, nil, err
+		}
 		var ld *LostStreamData
 		// No data to rebuild from here.
 		if mb.msgs > 0 {
@@ -1493,7 +1643,7 @@ func (mb *msgBlock) rebuildStateLocked() (*LostStreamData, []uint64, error) {
 			mb.dmap.Empty()
 			atomic.StoreUint64(&mb.first.seq, atomic.LoadUint64(&mb.last.seq)+1)
 		}
-		return ld, nil, err
+		return ld, nil, nil
 	}
 
 	// Check if we need to decrypt.
@@ -1527,38 +1677,67 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		mb.dmap.Insert(seq)
 	}
 
+	// For tombstones that we find and collect.
+	var (
+		tombstones      []uint64
+		maxTombstoneSeq uint64
+		maxTombstoneTs  int64
+	)
+
+	defer func() {
+		// For empty msg blocks make sure we recover last seq correctly based off of first.
+		// Or if we seem to have no messages but had a tombstone, which we use to remember
+		// sequences and timestamps now, use that to properly setup the first and last.
+		if mb.msgs == 0 {
+			fseq := atomic.LoadUint64(&mb.first.seq)
+			if fseq > 0 {
+				atomic.StoreUint64(&mb.last.seq, fseq-1)
+			} else if fseq == 0 && maxTombstoneSeq > 0 {
+				atomic.StoreUint64(&mb.first.seq, maxTombstoneSeq+1)
+				mb.first.ts = 0
+				if mb.last.seq == 0 {
+					atomic.StoreUint64(&mb.last.seq, maxTombstoneSeq)
+					mb.last.ts = maxTombstoneTs
+				}
+			}
+		}
+	}()
+
 	var le = binary.LittleEndian
 
-	truncate := func(index uint32) {
-		// There are cases where we're not allowed to truncate, like for an encrypted or compressed
-		// block since the index will be the decrypted and decompressed index.
-		if !allowTruncate {
-			return
-		}
-
+	// There are cases where we're not allowed to truncate, like for an encrypted or compressed
+	// block since the index will be the decrypted and decompressed index.
+	truncate := func(index uint32) error {
 		var fd *os.File
 		if mb.mfd != nil {
 			fd = mb.mfd
 		} else {
-			<-dios
+			mb.fs.dios.acquire()
 			fd, err = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
-			dios <- struct{}{}
+			mb.fs.dios.release()
 			if err == nil {
 				defer fd.Close()
 			}
 		}
 		if fd == nil {
-			return
+			return nil
 		}
-		if err := fd.Truncate(int64(index)); err == nil {
-			// Update our checksum.
-			if index >= 8 {
-				var lchk [8]byte
-				fd.ReadAt(lchk[:], int64(index-8))
-				copy(mb.lchk[0:], lchk[:])
+		if err := fd.Truncate(int64(index)); err != nil {
+			return err
+		}
+
+		// Update our checksum.
+		if index >= 8 {
+			var lchk [8]byte
+			if _, err = fd.ReadAt(lchk[:], int64(index-8)); err != nil {
+				return err
 			}
-			fd.Sync()
+			copy(mb.lchk[0:], lchk[:])
 		}
+		if err = fd.Sync(); err != nil {
+			return err
+		}
+		return nil
 	}
 
 	gatherLost := func(lb uint32) *LostStreamData {
@@ -1569,13 +1748,6 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		ld.Bytes = uint64(lb)
 		return &ld
 	}
-
-	// For tombstones that we find and collect.
-	var (
-		tombstones      []uint64
-		maxTombstoneSeq uint64
-		maxTombstoneTs  int64
-	)
 
 	// To detect gaps from compaction, and to ensure the sequence keeps moving up.
 	var last uint64
@@ -1600,8 +1772,13 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 
 	for index, lbuf := uint32(0), uint32(len(buf)); index < lbuf; {
 		if index+msgHdrSize > lbuf {
-			truncate(index)
-			return gatherLost(lbuf - index), tombstones, nil
+			err = errBadMsg{mb.mfn, fmt.Sprintf("message overrun (index %d lbuf %d)", index, lbuf)}
+			if allowTruncate {
+				if err = truncate(index); err != nil {
+					return nil, nil, err
+				}
+			}
+			return gatherLost(lbuf - index), tombstones, err
 		}
 
 		hdr := buf[index : index+msgHdrSize]
@@ -1617,8 +1794,13 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 		dlen := int(rl) - msgHdrSize
 		// Do some quick sanity checks here.
 		if dlen < 0 || shlen > (dlen-recordHashSize) || dlen > int(rl) || index+rl > lbuf || rl > rlBadThresh {
-			truncate(index)
-			return gatherLost(lbuf - index), tombstones, errBadMsg{mb.mfn, fmt.Sprintf("sanity check failed (dlen %d slen %d rl %d index %d lbuf %d)", dlen, slen, rl, index, lbuf)}
+			err = errBadMsg{mb.mfn, fmt.Sprintf("sanity check failed (dlen %d slen %d rl %d index %d lbuf %d)", dlen, slen, rl, index, lbuf)}
+			if allowTruncate {
+				if err = truncate(index); err != nil {
+					return nil, nil, err
+				}
+			}
+			return gatherLost(lbuf - index), tombstones, err
 		}
 
 		// Check for checksum failures before additional processing.
@@ -1635,8 +1817,13 @@ func (mb *msgBlock) rebuildStateFromBufLocked(buf []byte, allowTruncate bool) (*
 			}
 			checksum := hh.Sum(hb[:0])
 			if !bytes.Equal(checksum, data[len(data)-recordHashSize:]) {
-				truncate(index)
-				return gatherLost(lbuf - index), tombstones, errBadMsg{mb.mfn, "invalid checksum"}
+				err = errBadMsg{mb.mfn, "invalid checksum"}
+				if allowTruncate {
+					if err = truncate(index); err != nil {
+						return nil, nil, err
+					}
+				}
+				return gatherLost(lbuf - index), tombstones, err
 			}
 			copy(mb.lchk[0:], checksum)
 		}
@@ -1731,6 +1918,26 @@ func (fs *fileStore) warn(format string, args ...any) {
 	fs.srv.Warnf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
 }
 
+// For doing rate-limited warn logging.
+// Lock should be held.
+func (fs *fileStore) rateLimitWarn(format string, args ...any) {
+	// No-op if no server configured.
+	if fs.srv == nil {
+		return
+	}
+	fs.srv.RateLimitWarnf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+}
+
+// For doing error logging.
+// Lock should be held.
+func (fs *fileStore) error(format string, args ...any) {
+	// No-op if no server configured.
+	if fs.srv == nil {
+		return
+	}
+	fs.srv.Errorf(fmt.Sprintf("Filestore [%s] %s", fs.cfg.Name, format), args...)
+}
+
 // For doing debug logging.
 // Lock should be held.
 func (fs *fileStore) debug(format string, args ...any) {
@@ -1774,15 +1981,15 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	defer fs.mu.Unlock()
 
 	// Check for any left over purged messages.
-	<-dios
-	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
-	if _, err := os.Stat(pdir); err == nil {
-		os.RemoveAll(pdir)
+	fs.dios.acquire()
+	if err := fs.recoverPartialPurge(); err != nil {
+		fs.dios.release()
+		return err
 	}
 	// Grab our stream state file and load it in.
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
 	buf, err := os.ReadFile(fn)
-	dios <- struct{}{}
+	fs.dios.release()
 
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -1793,7 +2000,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	const minLen = 32
 	if len(buf) < minLen {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state too short (%d bytes)", len(buf))
 		return errCorruptState
 	}
@@ -1805,7 +2012,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	fs.hh.Write(buf)
 	var hb [highwayhash.Size64]byte
 	if !bytes.Equal(h, fs.hh.Sum(hb[:0])) {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state checksum did not match")
 		return errCorruptState
 	}
@@ -1824,7 +2031,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	version := buf[1]
 	if buf[0] != fullStateMagic || version < fullStateMinVersion || version > fullStateVersion {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state magic and version mismatch")
 		return errCorruptState
 	}
@@ -1874,15 +2081,24 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	setTime(&state.LastTime, readI64())
 
 	// Check for per subject info.
-	if numSubjects := int(readU64()); numSubjects > 0 {
+	numSubjects := readU64()
+	// Each subject takes at least one byte, so the count can't exceed the remaining length.
+	if bi < 0 || numSubjects > uint64(len(buf)-bi) {
+		_ = os.Remove(fn)
+		fs.warn("Stream state bad subject count (%d)", numSubjects)
+		return errCorruptState
+	}
+	if numSubjects > 0 {
 		fs.psim, fs.tsl = fs.psim.Empty(), 0
-		for i := 0; i < numSubjects; i++ {
-			if lsubj := int(readU64()); lsubj > 0 {
-				if bi+lsubj > len(buf) {
-					os.Remove(fn)
-					fs.warn("Stream state bad subject len (%d)", lsubj)
-					return errCorruptState
-				}
+		for i := uint64(0); i < numSubjects; i++ {
+			// Compare against the remaining length so a large subject length can't overflow.
+			n := readU64()
+			if bi < 0 || n > uint64(len(buf)-bi) {
+				_ = os.Remove(fn)
+				fs.warn("Stream state bad subject len (%d)", n)
+				return errCorruptState
+			}
+			if lsubj := int(n); lsubj > 0 {
 				// If we have lots of subjects this will alloc for each one.
 				// We could reference the underlying buffer, but we could guess wrong if
 				// number of blocks is large and subjects is low, since we would reference buf.
@@ -1890,13 +2106,13 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 				// We had a bug that could cause memory corruption in the PSIM that could have gotten stored to disk.
 				// Only would affect subjects, so do quick check.
 				if !isValidSubject(bytesToString(subj), true) {
-					os.Remove(fn)
+					_ = os.Remove(fn)
 					fs.warn("Stream state corrupt subject detected")
 					return errCorruptState
 				}
 				bi += lsubj
 				psi := psi{total: readU64(), fblk: uint32(readU64())}
-				if psi.total > 1 {
+				if psi.total > 1 || version >= 4 {
 					psi.lblk = uint32(readU64())
 				} else {
 					psi.lblk = psi.fblk
@@ -1910,7 +2126,14 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	// Track the state as represented by the blocks themselves.
 	var mstate StreamState
 
-	if numBlocks := readU64(); numBlocks > 0 {
+	numBlocks := readU64()
+	// Each block takes at least one byte, so the count can't exceed the remaining length.
+	if bi < 0 || numBlocks > uint64(len(buf)-bi) {
+		_ = os.Remove(fn)
+		fs.warn("Stream state bad block count (%d)", numBlocks)
+		return errCorruptState
+	}
+	if numBlocks > 0 {
 		lastIndex := int(numBlocks - 1)
 		fs.blks = make([]*msgBlock, 0, numBlocks)
 		for i := 0; i < int(numBlocks); i++ {
@@ -1924,7 +2147,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 				schedules = readU64()
 			}
 			if bi < 0 {
-				os.Remove(fn)
+				_ = os.Remove(fn)
 				return errCorruptState
 			}
 			mb := fs.initMsgBlock(index)
@@ -1937,7 +2160,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 			if numDeleted > 0 {
 				dmap, n, err := avl.Decode(buf[bi:])
 				if err != nil {
-					os.Remove(fn)
+					_ = os.Remove(fn)
 					fs.warn("Stream state error decoding avl dmap: %v", err)
 					return errCorruptState
 				}
@@ -1976,7 +2199,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 
 	// Check if we had any errors.
 	if bi < 0 {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state has no checksum present")
 		return errCorruptState
 	}
@@ -1989,7 +2212,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	var matched bool
 	mb := fs.lmb
 	if mb == nil || mb.index != blkIndex {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state block does not exist or index mismatch")
 		return errCorruptState
 	}
@@ -2011,12 +2234,12 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
 	var dirs []os.DirEntry
 
-	<-dios
+	fs.dios.acquire()
 	if f, err := os.Open(mdir); err == nil {
 		dirs, _ = f.ReadDir(-1)
 		f.Close()
 	}
-	dios <- struct{}{}
+	fs.dios.release()
 
 	var index uint32
 	for _, fi := range dirs {
@@ -2051,7 +2274,7 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	// We check first and last seq and number of msgs and bytes. If there is a difference,
 	// return and error so we rebuild from the message block state on disk.
 	if !trackingStatesEqual(&fs.state, &mstate) {
-		os.Remove(fn)
+		_ = os.Remove(fn)
 		fs.warn("Stream state encountered internal inconsistency on recover")
 		return errCorruptState
 	}
@@ -2059,16 +2282,229 @@ func (fs *fileStore) recoverFullState() (rerr error) {
 	return nil
 }
 
+// Recover per-message state like TTLs and schedules. Doing a linear scan through the stream
+// only once if both states need to be recovered from the same sequences.
 // Lock should be held.
-func (fs *fileStore) recoverTTLState() error {
+func (fs *fileStore) recoverPerMessageState() error {
+	scanSeq := uint64(math.MaxUint64)
+	var ttlSeq, schedSeq, sourcesSeq uint64
+	var ttlRecover, schedRecover, sourcesRecover bool
+	allowMsgTTL, allowMsgSchedules := fs.cfg.AllowMsgTTL, fs.cfg.AllowMsgSchedules
+
+	var sources map[string]*StreamSource
+	if len(fs.cfg.Sources) > 0 {
+		sources = make(map[string]*StreamSource, len(fs.cfg.Sources))
+		for _, ssi := range fs.cfg.Sources {
+			sources[ssi.composeIName()] = ssi
+		}
+	}
+
+	// Create or delete the THW if needed.
+	if allowMsgTTL && fs.ttls == nil {
+		ttlSeq = fs.recoverTTLState()
+		ttlRecover = true
+		scanSeq = min(scanSeq, ttlSeq)
+	} else if !allowMsgTTL && fs.ttls != nil {
+		fs.ttls = nil
+	}
+
+	// Create or delete the message scheduling state if needed.
+	if allowMsgSchedules && fs.scheduling == nil {
+		schedSeq = fs.recoverMsgSchedulingState()
+		schedRecover = true
+		scanSeq = min(scanSeq, schedSeq)
+	} else if !allowMsgSchedules && fs.scheduling != nil {
+		fs.scheduling = nil
+	}
+
+	// Create or delete the source tracking if needed.
+	var sourcesScan map[string]*StreamSource
+	if sources != nil && fs.sources == nil {
+		sourcesSeq = fs.recoverSourcesState()
+		sourcesRecover = true
+		scanSeq = min(scanSeq, sourcesSeq)
+		if sourcesSeq <= fs.state.LastSeq {
+			sourcesScan = sources
+		}
+	}
+	if len(sources) > 0 {
+		// Ensure the map exists even on a fresh stream that has no persisted
+		// index yet, so storeRawMsg can validate headers against the configured
+		// set (zero sequence == configured but not yet observed).
+		if fs.sources == nil {
+			fs.sources = make(map[string]*StreamSourceState, len(sources))
+		}
+		// Remove sources that are tracked but no longer exist.
+		for k := range fs.sources {
+			if _, ok := sources[k]; !ok {
+				delete(fs.sources, k)
+			}
+		}
+		// Seed sources that aren't in the map yet.
+		for k, v := range sources {
+			if _, ok := fs.sources[k]; !ok {
+				fs.sources[k] = &StreamSourceState{}
+				// Since we're adding a new source, we'll need to recover its sequence (if any).
+				sourcesSeq = fs.state.FirstSeq
+				sourcesRecover = true
+				scanSeq = min(scanSeq, sourcesSeq)
+				if sourcesScan == nil {
+					sourcesScan = make(map[string]*StreamSource)
+				}
+				if _, ok = sourcesScan[k]; !ok {
+					sourcesScan[k] = v
+				}
+			}
+		}
+	}
+	// No sources configured anymore, clear and remove the index from disk.
+	if fs.sources != nil && len(sources) == 0 {
+		fs.sources = nil
+		_ = os.Remove(fs.sourcesStatePath())
+	}
+
+	// Short-circuit if no recovering is required.
+	if !ttlRecover && !schedRecover && !sourcesRecover {
+		return nil
+	}
+
+	if allowMsgTTL {
+		defer fs.resetAgeChk(0)
+	}
+	if allowMsgSchedules {
+		defer fs.scheduling.resetTimer()
+	}
+
+	// If only sources need recovering, then we can optimize to a backward scan.
+	if sourcesRecover && !ttlRecover && !schedRecover {
+		if fs.state.Msgs > 0 && sourcesSeq <= fs.state.LastSeq {
+			fs.warn("Sourcing state is outdated; attempting to recover using backward scan (seq %d to %d)", sourcesSeq, fs.state.LastSeq)
+			if err := fs.recoverSourcesBackwardScan(sourcesSeq, sourcesScan); err != nil {
+				return err
+			}
+			// Persist the recovered state, so the next start doesn't scan again.
+			fs.dirty++
+		}
+		return nil
+	}
+
+	if fs.state.Msgs > 0 && scanSeq <= fs.state.LastSeq {
+		if ttlRecover && ttlSeq <= fs.state.LastSeq {
+			fs.warn("TTL state is outdated; attempting to recover using linear scan (seq %d to %d)", ttlSeq, fs.state.LastSeq)
+		}
+		if schedRecover && schedSeq <= fs.state.LastSeq {
+			fs.warn("Message scheduling state is outdated; attempting to recover using linear scan (seq %d to %d)", schedSeq, fs.state.LastSeq)
+		}
+		if sourcesRecover && sourcesSeq <= fs.state.LastSeq {
+			fs.warn("Sourcing state is outdated; attempting to recover using linear scan (seq %d to %d)", sourcesSeq, fs.state.LastSeq)
+		}
+		// Only consider sources that need recovering.
+		update := func(iName string, sseq uint64, ident string) {
+			if _, ok := sourcesScan[iName]; !ok {
+				return
+			}
+			if sss, ok := fs.sources[iName]; ok {
+				sss.Seq, sss.Ident = sseq, ident
+			}
+		}
+		var (
+			mb     *msgBlock
+			sm     StoreMsg
+			mblseq uint64
+		)
+		for seq := scanSeq; seq <= fs.state.LastSeq; seq++ {
+		retry:
+			if mb == nil {
+				if mb = fs.selectMsgBlock(seq); mb == nil {
+					// Selecting the message block should return a block that contains this sequence,
+					// or a later block if it can't be found.
+					// It's an error if we can't find any block within the bounds of first and last seq.
+					fs.warn("Error loading msg block with seq %d for recovering per-message state", seq)
+					continue
+				}
+				seq = atomic.LoadUint64(&mb.first.seq)
+				mblseq = atomic.LoadUint64(&mb.last.seq)
+			}
+			// Check if this block can be skipped.
+			ttlBlock := ttlRecover && mblseq >= ttlSeq
+			schedBlock := schedRecover && mblseq >= schedSeq
+			sourcesBlock := sourcesRecover && mblseq >= sourcesSeq
+			if !sourcesBlock && (!ttlBlock || mb.ttls == 0) && (!schedBlock || mb.schedules == 0) {
+				// None of the messages in the block have state that needs recovering, so
+				// don't bother doing anything further with this block, skip to the end.
+				seq = mblseq + 1
+			}
+			if seq > mblseq {
+				// We've reached the end of the loaded block, so let's go back to the
+				// beginning and process the next block.
+				mb.tryForceExpireCache()
+				mb = nil
+				if seq <= fs.state.LastSeq {
+					goto retry
+				}
+				// Done.
+				break
+			}
+			mb.mu.Lock()
+			msg, _, err := mb.fetchMsgNoCopyLocked(seq, &sm)
+			if err != nil {
+				mb.finishedWithCache()
+				mb.mu.Unlock()
+				if err == ErrStoreMsgNotFound || err == errDeletedMsg {
+					continue
+				}
+				fs.warn("Error loading msg seq %d for recovering per-message state: %s", seq, err)
+				return err
+			}
+			if len(msg.hdr) > 0 {
+				if ttlRecover && seq >= ttlSeq {
+					if ttl, _ := getMessageTTL(msg.hdr); ttl > 0 {
+						expires := time.Duration(msg.ts) + (time.Second * time.Duration(ttl))
+						fs.ttls.Add(seq, int64(expires))
+					}
+				}
+				if schedRecover && seq >= schedSeq {
+					if schedule, apiErr := nextMessageSchedule(msg.hdr, msg.ts); apiErr == nil && !schedule.IsZero() {
+						// Copy the subject, as it's stored in the scheduling maps and the backing cache could be reused in the meantime.
+						fs.scheduling.init(seq, copyString(msg.subj), schedule.UnixNano())
+					}
+				}
+				if sourcesRecover && seq >= sourcesSeq {
+					if ss := sliceHeader(JSStreamSource, msg.hdr); len(ss) > 0 {
+						streamName, iName, sseq, ident := streamAndSeq(bytesToString(ss))
+						if iName == _EMPTY_ {
+							// Pre-2.10 message header means it's a match for any source using that stream name.
+							// Such headers carry no identity, so it is left unset.
+							for _, ssi := range fs.cfg.Sources {
+								if streamName == ssi.Name || (ssi.External != nil && streamName == ssi.Name+":"+getHash(ssi.External.ApiPrefix)) {
+									update(ssi.composeIName(), sseq, _EMPTY_)
+								}
+							}
+						} else {
+							update(iName, sseq, ident)
+						}
+					}
+				}
+			}
+			mb.finishedWithCache()
+			mb.mu.Unlock()
+		}
+		// Persist the recovered state, so the next start doesn't scan again.
+		fs.dirty++
+	}
+	return nil
+}
+
+// Lock should be held.
+func (fs *fileStore) recoverTTLState() uint64 {
 	// See if we have a timed hash wheel for TTLs.
-	<-dios
+	fs.dios.acquire()
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, ttlStreamStateFile)
 	buf, err := os.ReadFile(fn)
-	dios <- struct{}{}
+	fs.dios.release()
 
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		fs.warn("Recovering TTL state from index errored: %v", err)
 	}
 
 	fs.ttls = thw.NewHashWheel()
@@ -2087,78 +2523,23 @@ func (fs *fileStore) recoverTTLState() error {
 	if ttlseq < fs.state.FirstSeq {
 		ttlseq = fs.state.FirstSeq
 	}
-
-	defer fs.resetAgeChk(0)
-	if fs.state.Msgs > 0 && ttlseq <= fs.state.LastSeq {
-		fs.warn("TTL state is outdated; attempting to recover using linear scan (seq %d to %d)", ttlseq, fs.state.LastSeq)
-		var (
-			mb     *msgBlock
-			sm     StoreMsg
-			mblseq uint64
-		)
-		for seq := ttlseq; seq <= fs.state.LastSeq; seq++ {
-		retry:
-			if mb == nil {
-				if mb = fs.selectMsgBlock(seq); mb == nil {
-					// Selecting the message block should return a block that contains this sequence,
-					// or a later block if it can't be found.
-					// It's an error if we can't find any block within the bounds of first and last seq.
-					fs.warn("Error loading msg block with seq %d for recovering TTL", seq)
-					continue
-				}
-				seq = atomic.LoadUint64(&mb.first.seq)
-				mblseq = atomic.LoadUint64(&mb.last.seq)
-			}
-			if mb.ttls == 0 {
-				// None of the messages in the block have message TTLs so don't
-				// bother doing anything further with this block, skip to the end.
-				seq = atomic.LoadUint64(&mb.last.seq) + 1
-			}
-			if seq > mblseq {
-				// We've reached the end of the loaded block, so let's go back to the
-				// beginning and process the next block.
-				mb.tryForceExpireCache()
-				mb = nil
-				if seq <= fs.state.LastSeq {
-					goto retry
-				}
-				// Done.
-				break
-			}
-			mb.mu.Lock()
-			msg, _, err := mb.fetchMsgNoCopyLocked(seq, &sm)
-			if err != nil {
-				mb.finishedWithCache()
-				mb.mu.Unlock()
-				fs.warn("Error loading msg seq %d for recovering TTL: %s", seq, err)
-				continue
-			}
-			if len(msg.hdr) > 0 {
-				if ttl, _ := getMessageTTL(msg.hdr); ttl > 0 {
-					expires := time.Duration(msg.ts) + (time.Second * time.Duration(ttl))
-					fs.ttls.Add(seq, int64(expires))
-				}
-			}
-			mb.finishedWithCache()
-			mb.mu.Unlock()
-		}
-	}
-	return nil
+	return ttlseq
 }
 
 // Lock should be held.
-func (fs *fileStore) recoverMsgSchedulingState() error {
-	// See if we have a timed hash wheel for TTLs.
-	<-dios
+func (fs *fileStore) recoverMsgSchedulingState() uint64 {
+	// See if we have a schedule index file.
+	fs.dios.acquire()
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, msgSchedulingStreamStateFile)
 	buf, err := os.ReadFile(fn)
-	dios <- struct{}{}
+	fs.dios.release()
 
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		fs.warn("Recovering message scheduling state from index errored: %v", err)
 	}
 
 	fs.scheduling = newMsgScheduling(fs.runMsgScheduling)
+	fs.scheduling.paused = fs.recovering
 
 	var schedSeq uint64
 	if err == nil {
@@ -2168,69 +2549,14 @@ func (fs *fileStore) recoverMsgSchedulingState() error {
 			// Remove the file, and reset collected state (if any).
 			_ = os.Remove(fn)
 			fs.scheduling = newMsgScheduling(fs.runMsgScheduling)
+			fs.scheduling.paused = fs.recovering
 		}
 	}
 
 	if schedSeq < fs.state.FirstSeq {
 		schedSeq = fs.state.FirstSeq
 	}
-
-	defer fs.scheduling.resetTimer()
-	if fs.state.Msgs > 0 && schedSeq <= fs.state.LastSeq {
-		fs.warn("Message scheduling state is outdated; attempting to recover using linear scan (seq %d to %d)", schedSeq, fs.state.LastSeq)
-		var (
-			mb     *msgBlock
-			sm     StoreMsg
-			mblseq uint64
-		)
-		for seq := schedSeq; seq <= fs.state.LastSeq; seq++ {
-		retry:
-			if mb == nil {
-				if mb = fs.selectMsgBlock(seq); mb == nil {
-					// Selecting the message block should return a block that contains this sequence,
-					// or a later block if it can't be found.
-					// It's an error if we can't find any block within the bounds of first and last seq.
-					fs.warn("Error loading msg block with seq %d for recovering message schedules", seq)
-					continue
-				}
-				seq = atomic.LoadUint64(&mb.first.seq)
-				mblseq = atomic.LoadUint64(&mb.last.seq)
-			}
-			if mb.schedules == 0 {
-				// None of the messages in the block have message schedules, so don't
-				// bother doing anything further with this block, skip to the end.
-				seq = atomic.LoadUint64(&mb.last.seq) + 1
-			}
-			if seq > mblseq {
-				// We've reached the end of the loaded block, so let's go back to the
-				// beginning and process the next block.
-				mb.tryForceExpireCache()
-				mb = nil
-				if seq <= fs.state.LastSeq {
-					goto retry
-				}
-				// Done.
-				break
-			}
-			mb.mu.Lock()
-			msg, _, err := mb.fetchMsgNoCopyLocked(seq, &sm)
-			if err != nil {
-				mb.finishedWithCache()
-				mb.mu.Unlock()
-				fs.warn("Error loading msg seq %d for recovering message schedules: %s", seq, err)
-				continue
-			}
-			if len(msg.hdr) > 0 {
-				if schedule, ok := getMessageSchedule(msg.hdr); ok && !schedule.IsZero() {
-					// Copy the subject, as it's stored in the scheduling maps and the backing cache could be reused in the meantime.
-					fs.scheduling.init(seq, copyString(msg.subj), schedule.UnixNano())
-				}
-			}
-			mb.finishedWithCache()
-			mb.mu.Unlock()
-		}
-	}
-	return nil
+	return schedSeq
 }
 
 // Grabs last checksum for the named block file.
@@ -2250,7 +2576,7 @@ func (mb *msgBlock) lastChecksum() []byte {
 		return lchk[:]
 	}
 	// Encrypted?
-	if err := mb.checkAndLoadEncryption(); err != nil {
+	if err = mb.checkAndLoadEncryption(); err != nil {
 		return nil
 	}
 	if mb.bek != nil {
@@ -2259,9 +2585,11 @@ func (mb *msgBlock) lastChecksum() []byte {
 				return nil
 			}
 			copy(lchk[0:], buf[len(buf)-checksumSize:])
+		} else {
+			return nil
 		}
-	} else {
-		f.ReadAt(lchk[:], int64(mb.rbytes)-checksumSize)
+	} else if _, err = f.ReadAt(lchk[:], int64(mb.rbytes)-checksumSize); err != nil {
+		return nil
 	}
 	return lchk[:]
 }
@@ -2272,9 +2600,9 @@ func (fs *fileStore) cleanupOldMeta() {
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
 	fs.mu.RUnlock()
 
-	<-dios
+	fs.dios.acquire()
 	f, err := os.Open(mdir)
-	dios <- struct{}{}
+	fs.dios.release()
 	if err != nil {
 		return
 	}
@@ -2299,20 +2627,20 @@ func (fs *fileStore) recoverMsgs() error {
 	defer fs.mu.Unlock()
 
 	// Check for any left over purged messages.
-	<-dios
-	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
-	if _, err := os.Stat(pdir); err == nil {
-		os.RemoveAll(pdir)
+	fs.dios.acquire()
+	if err := fs.recoverPartialPurge(); err != nil {
+		fs.dios.release()
+		return err
 	}
 	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
 	f, err := os.Open(mdir)
 	if err != nil {
-		dios <- struct{}{}
+		fs.dios.release()
 		return errNotReadable
 	}
 	dirs, err := f.ReadDir(-1)
 	f.Close()
-	dios <- struct{}{}
+	fs.dios.release()
 
 	if err != nil {
 		return errNotReadable
@@ -2339,7 +2667,10 @@ func (fs *fileStore) recoverMsgs() error {
 			// out from underneath of us this is possible.
 			mb.mu.Lock()
 			if atomic.LoadUint64(&mb.first.seq) == 0 {
-				mb.dirtyCloseWithRemove(true)
+				if err := mb.dirtyCloseWithRemove(true); err != nil {
+					mb.mu.Unlock()
+					return err
+				}
 				fs.removeMsgBlockFromList(mb)
 				mb.mu.Unlock()
 				continue
@@ -2379,6 +2710,18 @@ func (fs *fileStore) recoverMsgs() error {
 				mb.last.ts = fs.state.LastTime.UnixNano()
 			}
 			mb.mu.Unlock()
+		} else if (err == errBadKeySize || err == errKeyInvalid) && mb != nil {
+			// If we can't load the encryption key, we can't decrypt the block's data.
+			// We'll revert to deleting this block until there is peer-based recovery. This still
+			// catches up from the leader if it happened in the stream's tail.
+			mb.mu.Lock()
+			if err := mb.dirtyCloseWithRemove(true); err != nil {
+				mb.mu.Unlock()
+				return err
+			}
+			fs.removeMsgBlockFromList(mb)
+			mb.mu.Unlock()
+			continue
 		} else {
 			return err
 		}
@@ -2386,8 +2729,8 @@ func (fs *fileStore) recoverMsgs() error {
 
 	if len(fs.blks) > 0 {
 		fs.lmb = fs.blks[len(fs.blks)-1]
-	} else {
-		_, err = fs.newMsgBlockForWrite()
+	} else if _, err = fs.newMsgBlockForWrite(); err != nil {
+		return err
 	}
 
 	// Check if we encountered any lost data.
@@ -2401,13 +2744,12 @@ func (fs *fileStore) recoverMsgs() error {
 		for _, mb := range emptyBlks {
 			// Need the mb lock here.
 			mb.mu.Lock()
-			fs.removeMsgBlock(mb)
+			err = fs.forceRemoveMsgBlock(mb)
 			mb.mu.Unlock()
+			if err != nil {
+				return err
+			}
 		}
-	}
-
-	if err != nil {
-		return err
 	}
 
 	// Check for keyfiles orphans.
@@ -2463,7 +2805,9 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			last.ts = mb.last.ts
 		}
 		// Make sure we do subject cleanup as well.
-		mb.ensurePerSubjectInfoLoaded()
+		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+			return err
+		}
 		mb.fss.IterOrdered(func(bsubj []byte, ss *SimpleState) bool {
 			subj := bytesToString(bsubj)
 			for i := uint64(0); i < ss.Msgs; i++ {
@@ -2471,8 +2815,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			}
 			return true
 		})
-		err := mb.dirtyCloseWithRemove(true)
-		if isPermissionError(err) {
+		if err := mb.dirtyCloseWithRemove(true); err != nil {
 			return err
 		}
 		deleted++
@@ -2492,7 +2835,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			bytes += mb.bytes
 			err := deleteEmptyBlock(mb)
 			mb.mu.Unlock()
-			if isPermissionError(err) {
+			if err != nil {
 				return err
 			}
 			continue
@@ -2502,7 +2845,7 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 		// This will load fss as well.
 		if err := mb.loadMsgsWithLock(); err != nil {
 			mb.mu.Unlock()
-			break
+			return err
 		}
 
 		var smv StoreMsg
@@ -2556,7 +2899,11 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			}
 			// Update fss
 			// Make sure we have fss loaded.
-			mb.removeSeqPerSubject(sm.subj, seq)
+			if _, err = mb.removeSeqPerSubject(sm.subj, seq); err != nil {
+				mb.finishedWithCache()
+				mb.mu.Unlock()
+				return err
+			}
 			fs.removePerSubject(sm.subj)
 		}
 		// Make sure we have a proper next first sequence.
@@ -2564,11 +2911,15 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 			mb.selectNextFirst()
 		}
 		// Check if empty after processing, could happen if tail of messages are all deleted.
+		var err error
 		if mb.msgs == 0 {
-			deleteEmptyBlock(mb)
+			err = deleteEmptyBlock(mb)
 		}
 		mb.finishedWithCache()
 		mb.mu.Unlock()
+		if err != nil {
+			return err
+		}
 		break
 	}
 
@@ -2604,13 +2955,20 @@ func (fs *fileStore) expireMsgsOnRecover() error {
 		fs.state.Bytes = 0
 	}
 	// Make sure to we properly set the fs first sequence and timestamp.
-	fs.selectNextFirst()
+	if err := fs.selectNextFirst(); err != nil {
+		return err
+	}
 
 	// Check if we have no messages and blocks left.
 
 	if fs.lmb == nil && last.seq != 0 {
-		if lmb, _ := fs.newMsgBlockForWrite(); lmb != nil {
-			fs.writeTombstone(last.seq, last.ts)
+		if lmb, err := fs.newMsgBlockForWrite(); err != nil || lmb == nil {
+			if err == nil {
+				err = errors.New("lmb missing")
+			}
+			return err
+		} else if err = fs.writeTombstone(last.seq, last.ts); err != nil {
+			return err
 		}
 		// Clear any global subject state.
 		fs.psim, fs.tsl = fs.psim.Empty(), 0
@@ -2729,111 +3087,75 @@ func (mb *msgBlock) firstMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *
 	if seq := atomic.LoadUint64(&mb.first.seq); seq > start {
 		start = seq
 	}
+
+	fseq := start
 	lseq := atomic.LoadUint64(&mb.last.seq)
 
 	// If the FSS state has fewer entries than sequences in the linear scan,
 	// then use intersection instead as likely going to be cheaper. This will
 	// often be the case with high numbers of deletes, as well as a smaller
 	// number of subjects in the block.
-	if uint64(mb.fss.Size()) < lseq-start {
+	useIndex := uint64(mb.fss.Size()) < min(mb.msgs, lseq-start)
+	if useIndex {
 		// If there are no subject matches then this is effectively no-op.
-		hseq := uint64(math.MaxUint64)
+		fseq = uint64(math.MaxUint64)
 		var ierr error
 		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				// mb is already loaded into the cache so should be fast-ish.
-				mb.recalculateForSubj(bytesToString(subj), ss)
-			}
-			first := max(start, ss.First)
-			if first > ss.Last || first >= hseq {
-				// The start cutoff is after the last sequence for this subject,
-				// or we think we already know of a subject with an earlier msg
-				// than our first seq for this subject.
-				return true
-			}
-			// Need messages loaded from here on out.
-			if mb.cacheNotLoaded() {
-				if ierr = mb.loadMsgsWithLock(); ierr != nil {
+				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
 					return false
 				}
-				didLoad = true
 			}
-			if sm == nil {
-				sm = new(StoreMsg)
+			if start <= ss.Last {
+				fseq = min(fseq, max(start, ss.First))
 			}
-			if first == ss.First {
-				// If the start floor is below where this subject starts then we can
-				// short-circuit, avoiding needing to scan for the next message.
-				if fsm, err := mb.cacheLookup(ss.First, sm); err == nil {
-					sm = fsm
-					hseq = ss.First
-				}
-				return true
-			}
-			for seq := first; seq <= ss.Last; seq++ {
-				// Otherwise we have a start floor that intersects where this subject
-				// has messages in the block, so we need to walk up until we find a
-				// message matching the subject.
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
-					// Instead we will update it only once in a defer.
-					updateLLTS = true
-					continue
-				}
-				llseq := mb.llseq
-				fsm, err := mb.cacheLookup(seq, sm)
-				if err != nil {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				if sl.HasInterest(fsm.subj) {
-					hseq = seq
-					sm = fsm
-					break
-				}
-				// If we are here we did not match, so put the llseq back.
-				mb.llseq = llseq
-			}
-			return true
+			// No candidate can precede the requested starting sequence.
+			return fseq != start
 		})
 		if ierr != nil {
 			return nil, false, ierr
 		}
-		if hseq < uint64(math.MaxUint64) && sm != nil {
-			return sm, didLoad && start == lseq, nil
+		if fseq == uint64(math.MaxUint64) {
+			return nil, didLoad, ErrStoreMsgNotFound
 		}
-	} else {
-		// Need messages loaded from here on out.
-		if mb.cacheNotLoaded() {
-			if err := mb.loadMsgsWithLock(); err != nil {
-				return nil, false, err
-			}
-			didLoad = true
-		}
-		if sm == nil {
-			sm = new(StoreMsg)
-		}
+	}
 
-		for seq := start; seq <= lseq; seq++ {
-			if mb.dmap.Exists(seq) {
-				// Optimisation to avoid calling cacheLookup which hits time.Now().
-				// Instead we will update it only once in a defer.
-				updateLLTS = true
-				continue
-			}
-			llseq := mb.llseq
-			fsm, err := mb.cacheLookup(seq, sm)
-			if err != nil {
-				continue
-			}
-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
-			updateLLTS = false // cacheLookup already updated it.
-			if sl.HasInterest(fsm.subj) {
-				return fsm, expireOk, nil
-			}
-			// If we are here we did not match, so put the llseq back.
-			mb.llseq = llseq
+	// Need messages loaded from here on out.
+	if mb.cacheNotLoaded() {
+		if err := mb.loadMsgsWithLock(); err != nil {
+			return nil, false, err
 		}
+		didLoad = true
+	}
+	if sm == nil {
+		sm = new(StoreMsg)
+	}
+
+	var scanMsg StoreMsg
+	for seq := fseq; seq <= lseq; seq++ {
+		if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+			// Optimisation to avoid calling cacheLookup which hits time.Now().
+			// Instead we will update it only once in a defer.
+			updateLLTS = true
+			if end >= lseq {
+				break
+			}
+			seq = end
+			continue
+		}
+		llseq := mb.llseq
+		fsm, err := mb.cacheLookupNoCopy(seq, &scanMsg)
+		if err != nil {
+			continue
+		}
+		expireOk := !useIndex && seq == lseq && mb.llseq != llseq && mb.llseq == seq
+		updateLLTS = false // cacheLookup already updated it.
+		if sl.HasInterest(fsm.subj) {
+			fsm.deepCopy(sm)
+			return sm, expireOk, nil
+		}
+		// If we are here we did not match, so put the llseq back.
+		mb.llseq = llseq
 	}
 
 	return nil, didLoad, ErrStoreMsgNotFound
@@ -2916,17 +3238,27 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 		// If we have a wildcard match against all tracked subjects we know about.
 		fseq = lseq + 1
 		if bfilter := stringToBytes(filter); wc {
-			mb.fss.Match(bfilter, func(bsubj []byte, ss *SimpleState) {
+			var ierr error
+			mb.fss.MatchUntil(bfilter, func(bsubj []byte, ss *SimpleState) bool {
 				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					mb.recalculateForSubj(bytesToString(bsubj), ss)
+					if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+						return false
+					}
 				}
 				if start <= ss.Last {
 					fseq = min(fseq, max(start, ss.First))
 				}
+				// No candidate can precede the requested starting sequence.
+				return fseq != start
 			})
+			if ierr != nil {
+				return nil, false, ierr
+			}
 		} else if ss, _ := mb.fss.Find(bfilter); ss != nil {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(filter, ss)
+				if err := mb.recalculateForSubj(filter, ss); err != nil {
+					return nil, false, err
+				}
 			}
 			if start <= ss.Last {
 				fseq = min(fseq, max(start, ss.First))
@@ -2950,15 +3282,23 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 		sm = new(StoreMsg)
 	}
 
+	fsm := sm
+	if !isAll {
+		fsm = &StoreMsg{}
+	}
 	for seq := fseq; seq <= lseq; seq++ {
-		if mb.dmap.Exists(seq) {
+		if end, deleted := mb.dmap.SpanEnd(seq); deleted {
 			// Optimisation to avoid calling cacheLookup which hits time.Now().
 			// Instead we will update it only once in a defer.
 			updateLLTS = true
+			if end >= lseq {
+				break
+			}
+			seq = end
 			continue
 		}
 		llseq := mb.llseq
-		fsm, err := mb.cacheLookup(seq, sm)
+		_, err := mb.cacheLookupEx(seq, fsm, isAll)
 		if err != nil {
 			if err == errPartialCache || err == errNoCache {
 				return nil, false, err
@@ -2968,12 +3308,11 @@ func (mb *msgBlock) firstMatching(filter string, wc bool, start uint64, sm *Stor
 		updateLLTS = false // cacheLookup already updated it.
 		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
 		if isAll {
-			return fsm, expireOk, nil
+			return sm, expireOk, nil
 		}
-		if wc && isMatch(sm.subj) {
-			return fsm, expireOk, nil
-		} else if !wc && fsm.subj == filter {
-			return fsm, expireOk, nil
+		if (wc && isMatch(fsm.subj)) || (!wc && fsm.subj == filter) {
+			fsm.deepCopy(sm)
+			return sm, expireOk, nil
 		}
 		// If we are here we did not match, so put the llseq back.
 		mb.llseq = llseq
@@ -2995,6 +3334,54 @@ func (mb *msgBlock) prevMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *S
 		mb.mu.Unlock()
 	}()
 
+	if mb.fssNotLoaded() {
+		// Make sure we have fss loaded.
+		if err := mb.loadMsgsWithLock(); err != nil {
+			return nil, false, err
+		}
+		didLoad = true
+	}
+
+	// Mark fss activity.
+	mb.lsts = ats.AccessTime()
+
+	// Make sure to start at mb.last.seq if start > mb.last.seq.
+	if seq := atomic.LoadUint64(&mb.last.seq); start > seq {
+		start = seq
+	}
+
+	end := start
+	lseq := atomic.LoadUint64(&mb.first.seq)
+
+	// If the FSS state has fewer entries than sequences in the linear scan,
+	// then use intersection instead as likely going to be cheaper. This will
+	// often be the case with high numbers of deletes, as well as a smaller
+	// number of subjects in the block.
+	useIndex := uint64(mb.fss.Size()) < min(mb.msgs, start-lseq)
+	if useIndex {
+		// If there are no subject matches then this is effectively no-op.
+		end = 0
+		var ierr error
+		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
+			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+				if ierr = mb.recalculateForSubj(bytesToString(subj), ss); ierr != nil {
+					return false
+				}
+			}
+			if start >= ss.First {
+				end = max(end, min(start, ss.Last))
+			}
+			// No candidate can follow the requested starting sequence.
+			return end != start
+		})
+		if ierr != nil {
+			return nil, false, ierr
+		}
+		if end == 0 {
+			return nil, didLoad, ErrStoreMsgNotFound
+		}
+	}
+
 	// Need messages loaded from here on out.
 	if mb.cacheNotLoaded() {
 		if err := mb.loadMsgsWithLock(); err != nil {
@@ -3002,103 +3389,38 @@ func (mb *msgBlock) prevMatchingMulti(sl *gsl.SimpleSublist, start uint64, sm *S
 		}
 		didLoad = true
 	}
-
-	// Make sure to start at mb.last.seq if lseq < mb.last.seq
-	if seq := atomic.LoadUint64(&mb.last.seq); start > seq {
-		start = seq
-	}
-	lseq := atomic.LoadUint64(&mb.first.seq)
-
 	if sm == nil {
 		sm = new(StoreMsg)
 	}
 
-	// If the FSS state has fewer entries than sequences in the linear scan,
-	// then use intersection instead as likely going to be cheaper. This will
-	// often be the case with high numbers of deletes, as well as a smaller
-	// number of subjects in the block.
-	if uint64(mb.fss.Size()) < start-lseq {
-		// If there are no subject matches then this is effectively no-op.
-		hseq := uint64(0)
-		stree.IntersectGSL(mb.fss, sl, func(subj []byte, ss *SimpleState) bool {
-			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				// mb is already loaded into the cache so should be fast-ish.
-				mb.recalculateForSubj(bytesToString(subj), ss)
-			}
-			first := min(start, ss.Last)
-			// Skip if cutoff is before this subject's first, or if we already
-			// have a higher-or-equal candidate (hseq holds the highest found).
-			if first < ss.First || first <= hseq {
-				// The start cutoff is before the first sequence for this subject,
-				// or we already know of a subject with a later-or-equal msg.
-				return true
-			}
-			if first == ss.Last {
-				// If the start floor is above where this subject starts then we can
-				// short-circuit, avoiding needing to scan for the next message.
-				if fsm, err := mb.cacheLookup(ss.Last, sm); err == nil {
-					sm = fsm
-					hseq = ss.Last
-				}
-				return true
-			}
-			for seq := first; seq >= ss.First; seq-- {
-				// Otherwise we have a start floor that intersects where this subject
-				// has messages in the block, so we need to walk up until we find a
-				// message matching the subject.
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
-					// Instead we will update it only once in a defer.
-					updateLLTS = true
-					continue
-				}
-				llseq := mb.llseq
-				fsm, err := mb.cacheLookup(seq, sm)
-				if err != nil {
-					continue
-				}
-				updateLLTS = false // cacheLookup already updated it.
-				if sl.HasInterest(fsm.subj) {
-					hseq = seq
-					sm = fsm
-					break
-				}
-				// If we are here we did not match, so put the llseq back.
-				mb.llseq = llseq
-			}
-			return true
-		})
-		if hseq > 0 && sm != nil {
-			return sm, didLoad && start == lseq, nil
+	var scanMsg StoreMsg
+	for seq := end; seq >= lseq; seq-- {
+		if mb.dmap.Exists(seq) {
+			// Optimisation to avoid calling cacheLookup which hits time.Now().
+			// Instead we will update it only once in a defer.
+			updateLLTS = true
+			continue
 		}
-	} else {
-		for seq := start; seq >= lseq; seq-- {
-			if mb.dmap.Exists(seq) {
-				// Optimisation to avoid calling cacheLookup which hits time.Now().
-				// Instead we will update it only once in a defer.
-				updateLLTS = true
-				continue
-			}
-			llseq := mb.llseq
-			fsm, err := mb.cacheLookup(seq, sm)
-			if err != nil {
-				continue
-			}
-			expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
-			updateLLTS = false // cacheLookup already updated it.
-			if sl.HasInterest(fsm.subj) {
-				return fsm, expireOk, nil
-			}
-			// If we are here we did not match, so put the llseq back.
-			mb.llseq = llseq
+		llseq := mb.llseq
+		fsm, err := mb.cacheLookupNoCopy(seq, &scanMsg)
+		if err != nil {
+			continue
 		}
+		expireOk := !useIndex && seq == lseq && mb.llseq != llseq && mb.llseq == seq
+		updateLLTS = false // cacheLookup already updated it.
+		if sl.HasInterest(fsm.subj) {
+			fsm.deepCopy(sm)
+			return sm, expireOk, nil
+		}
+		// If we are here we did not match, so put the llseq back.
+		mb.llseq = llseq
 	}
 
 	return nil, didLoad, ErrStoreMsgNotFound
 }
 
 // This will traverse a message block and generate the filtered pending.
-func (mb *msgBlock) filteredPending(subj string, wc bool, seq uint64) (total, first, last uint64) {
+func (mb *msgBlock) filteredPending(subj string, wc bool, seq uint64) (total, first, last uint64, err error) {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 	return mb.filteredPendingLocked(subj, wc, seq)
@@ -3106,16 +3428,23 @@ func (mb *msgBlock) filteredPending(subj string, wc bool, seq uint64) (total, fi
 
 // This will traverse a message block and generate the filtered pending.
 // Lock should be held.
-func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (total, first, last uint64) {
+func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (total, first, last uint64, err error) {
 	isAll := filter == _EMPTY_ || filter == fwcs
 
 	// First check if we can optimize this part.
 	// This means we want all and the starting sequence was before this block.
 	if isAll {
 		if fseq := atomic.LoadUint64(&mb.first.seq); sseq <= fseq {
-			return mb.msgs, fseq, atomic.LoadUint64(&mb.last.seq)
+			return mb.msgs, fseq, atomic.LoadUint64(&mb.last.seq), nil
 		}
 	}
+
+	needsCleanup := mb.cache == nil
+	defer func() {
+		if needsCleanup {
+			mb.finishedWithCache()
+		}
+	}()
 
 	if filter == _EMPTY_ {
 		filter, wc = fwcs, true
@@ -3132,7 +3461,9 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 	}
 
 	// Make sure we have fss loaded.
-	mb.ensurePerSubjectInfoLoaded()
+	if err = mb.ensurePerSubjectInfoLoaded(); err != nil {
+		return 0, 0, 0, err
+	}
 
 	var havePartial bool
 
@@ -3140,7 +3471,9 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 	if !wc {
 		if ss, ok := mb.fss.Find(stringToBytes(filter)); ok && ss != nil {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(filter, ss)
+				if err = mb.recalculateForSubj(filter, ss); err != nil {
+					return 0, 0, 0, err
+				}
 			}
 			if sseq <= ss.First {
 				update(ss)
@@ -3150,13 +3483,11 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 			}
 		}
 	} else {
-		mb.fss.Match(stringToBytes(filter), func(bsubj []byte, ss *SimpleState) {
-			if havePartial {
-				// If we already found a partial then don't do anything else.
-				return
-			}
+		mb.fss.MatchUntil(stringToBytes(filter), func(bsubj []byte, ss *SimpleState) bool {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(bytesToString(bsubj), ss)
+				if err = mb.recalculateForSubj(bytesToString(bsubj), ss); err != nil {
+					return false
+				}
 			}
 			if sseq <= ss.First {
 				update(ss)
@@ -3164,12 +3495,16 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 				// We matched but its a partial.
 				havePartial = true
 			}
+			return !havePartial
 		})
+		if err != nil {
+			return 0, 0, 0, err
+		}
 	}
 
 	// If we did not encounter any partials we can return here.
 	if !havePartial {
-		return total, first, last
+		return total, first, last, nil
 	}
 
 	// If we are here we need to scan the msgs.
@@ -3179,10 +3514,11 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 	// If we load the cache for a linear scan we want to expire that cache upon exit.
 	var shouldExpire bool
 	if mb.cacheNotLoaded() {
-		mb.loadMsgsWithLock()
+		if err = mb.loadMsgsWithLock(); err != nil {
+			return 0, 0, 0, err
+		}
 		shouldExpire = true
 	}
-	defer mb.finishedWithCache()
 
 	_tsa, _fsa := [32]string{}, [32]string{}
 	tsa, fsa := _tsa[:0], _fsa[:0]
@@ -3203,8 +3539,18 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 	// 3. If we match and we need to do a partial, break and clear any totals and do a full scan like num pending.
 
 	var smv StoreMsg
-	for seq, lseq := sseq, atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
+	var updateLLTS bool
+	for seq, lseq := max(sseq, atomic.LoadUint64(&mb.first.seq)), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
+		if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+			updateLLTS = true
+			if end >= lseq {
+				break
+			}
+			seq = end
+			continue
+		}
 		sm, _ := mb.cacheLookupNoCopy(seq, &smv)
+		updateLLTS = false // cacheLookup already updated it.
 		if sm == nil {
 			continue
 		}
@@ -3218,16 +3564,19 @@ func (mb *msgBlock) filteredPendingLocked(filter string, wc bool, sseq uint64) (
 			}
 		}
 	}
+	if updateLLTS {
+		mb.llts = ats.AccessTime()
+	}
 	// If we loaded this block for this operation go ahead and expire it here.
 	if shouldExpire {
 		mb.tryForceExpireCacheLocked()
 	}
 
-	return total, first, last
+	return total, first, last, nil
 }
 
 // FilteredState will return the SimpleState associated with the filtered subject and a proposed starting sequence.
-func (fs *fileStore) FilteredState(sseq uint64, subj string) SimpleState {
+func (fs *fileStore) FilteredState(sseq uint64, subj string) (SimpleState, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
@@ -3244,14 +3593,16 @@ func (fs *fileStore) FilteredState(sseq uint64, subj string) SimpleState {
 		// Make sure we track sequences
 		ss.First = fs.state.FirstSeq
 		ss.Last = fs.state.LastSeq
-		return ss
+		return ss, nil
 	}
 
 	// If we want all msgs that match we can shortcircuit.
 	// TODO(dlc) - This can be extended for all cases but would
 	// need to be careful on total msgs calculations etc.
 	if sseq == fs.state.FirstSeq {
-		fs.numFilteredPending(subj, &ss)
+		if err := fs.numFilteredPending(subj, &ss); err != nil {
+			return ss, err
+		}
 	} else {
 		wc := subjectHasWildcard(subj)
 		// Tracking subject state.
@@ -3261,7 +3612,10 @@ func (fs *fileStore) FilteredState(sseq uint64, subj string) SimpleState {
 			if sseq > atomic.LoadUint64(&mb.last.seq) {
 				continue
 			}
-			t, f, l := mb.filteredPending(subj, wc, sseq)
+			t, f, l, err := mb.filteredPending(subj, wc, sseq)
+			if err != nil {
+				return ss, err
+			}
 			ss.Msgs += t
 			if ss.First == 0 || (f > 0 && f < ss.First) {
 				ss.First = f
@@ -3272,7 +3626,38 @@ func (fs *fileStore) FilteredState(sseq uint64, subj string) SimpleState {
 		}
 	}
 
-	return ss
+	return ss, nil
+}
+
+// filteredBlockRange returns the first and last block indexes that may contain
+// messages with subjects matching the given filter.
+// Returns (0, 0) if no subjects match. Lock should be held.
+func (fs *fileStore) filteredBlockRange(filter string, wc bool) (uint32, uint32) {
+	start, stop := uint32(math.MaxUint32), uint32(0)
+	if len(fs.blks) == 0 {
+		return 0, 0
+	}
+
+	if wc {
+		firstBlock, lastBlock := fs.blks[0].index, fs.lmb.index
+		fs.psim.MatchUntil(stringToBytes(filter), func(_ []byte, info *psi) bool {
+			start = min(start, info.fblk)
+			stop = max(stop, info.lblk)
+			if start <= firstBlock && stop >= lastBlock {
+				return false
+			}
+			return true
+		})
+	} else {
+		if info, ok := fs.psim.Find(stringToBytes(filter)); ok {
+			start, stop = info.fblk, info.lblk
+		}
+	}
+
+	if stop == 0 {
+		return 0, 0
+	}
+	return start, stop
 }
 
 // This is used to see if we can selectively jump start blocks based on filter subject and a starting block index.
@@ -3282,25 +3667,11 @@ func (fs *fileStore) checkSkipFirstBlock(filter string, wc bool, bi int) (int, e
 	if filter == _EMPTY_ || filter == fwcs {
 		return bi + 1, nil
 	}
-	// Move through psim to gather start and stop bounds.
-	start, stop := uint32(math.MaxUint32), uint32(0)
-	if wc {
-		if fs.psim.Size() > highCardinalityThreshold {
-			return bi + 1, nil
-		}
-		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
-			if psi.fblk < start {
-				start = psi.fblk
-			}
-			if psi.lblk > stop {
-				stop = psi.lblk
-			}
-		})
-	} else if psi, ok := fs.psim.Find(stringToBytes(filter)); ok {
-		start, stop = psi.fblk, psi.lblk
+	if wc && fs.psim.Size() > highCardinalityThreshold {
+		return bi + 1, nil
 	}
-	// Nothing was found.
-	if start == uint32(math.MaxUint32) {
+	start, stop := fs.filteredBlockRange(filter, wc)
+	if stop == 0 {
 		return -1, ErrStoreEOF
 	}
 	return fs.selectSkipFirstBlock(bi, start, stop)
@@ -3358,22 +3729,78 @@ func (fs *fileStore) selectSkipFirstBlock(bi int, start, stop uint32) (int, erro
 	return bi + 1, nil
 }
 
+// This is used to see if we can selectively jump back blocks based on filter subject and a starting block index.
+// Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
+func (fs *fileStore) checkSkipLastBlock(filter string, wc bool, bi int) (int, error) {
+	// If we match everything, just move to previous blk.
+	if filter == _EMPTY_ || filter == fwcs {
+		return bi - 1, nil
+	}
+	if wc && fs.psim.Size() > highCardinalityThreshold {
+		return bi - 1, nil
+	}
+	start, stop := fs.filteredBlockRange(filter, wc)
+	if stop == 0 {
+		return -1, ErrStoreEOF
+	}
+	return fs.selectSkipLastBlock(bi, start, stop)
+}
+
+// This is used to see if we can selectively jump back blocks based on filter subjects and a starting block index.
+// Will return -1 and ErrStoreEOF if no matches at all or no more from where we are.
+func (fs *fileStore) checkSkipLastBlockMulti(sl *gsl.SimpleSublist, bi int) (int, error) {
+	// Don't bother if full wildcard.
+	if sl.MatchesFullWildcard() || fs.psim.Size() > highCardinalityThreshold {
+		return bi - 1, nil
+	}
+	// Move through psim to gather start and stop bounds.
+	// Only subjects with msgs before bi can move stop, since we missed searching bi.
+	mbi, guard := fs.blks[bi].getIndex(), fs.blks[bi-1].getIndex()
+	start, stop := uint32(math.MaxUint32), uint32(0)
+	stree.IntersectGSL(fs.psim, sl, func(_ []byte, psi *psi) bool {
+		start = min(start, psi.fblk)
+		if psi.fblk < mbi {
+			stop = max(stop, psi.lblk)
+		}
+		// One of the subjects matches the previous block, so there's no point in carrying on trying to skip.
+		return stop < guard
+	})
+	return fs.selectSkipLastBlock(bi, start, stop)
+}
+
+func (fs *fileStore) selectSkipLastBlock(bi int, start, stop uint32) (int, error) {
+	// All matching msgs are behind us.
+	// Greater than AND equal is important because we were called because we missed searching bi.
+	if start >= fs.blks[bi].getIndex() {
+		return -1, ErrStoreEOF
+	}
+	// If stop is < previous index return dereference of fs.blks index.
+	if stop < fs.blks[bi-1].getIndex() {
+		if mb := fs.bim[stop]; mb != nil {
+			ni, _ := fs.selectMsgBlockWithIndex(atomic.LoadUint64(&mb.last.seq))
+			return ni, nil
+		}
+	}
+	// Otherwise just bump to the previous one.
+	return bi - 1, nil
+}
+
 // Optimized way for getting all num pending matching a filter subject.
 // Lock should be held.
-func (fs *fileStore) numFilteredPending(filter string, ss *SimpleState) {
-	fs.numFilteredPendingWithLast(filter, true, ss)
+func (fs *fileStore) numFilteredPending(filter string, ss *SimpleState) error {
+	return fs.numFilteredPendingWithLast(filter, true, ss)
 }
 
 // Optimized way for getting all num pending matching a filter subject and first sequence only.
 // Lock should be held.
-func (fs *fileStore) numFilteredPendingNoLast(filter string, ss *SimpleState) {
-	fs.numFilteredPendingWithLast(filter, false, ss)
+func (fs *fileStore) numFilteredPendingNoLast(filter string, ss *SimpleState) error {
+	return fs.numFilteredPendingWithLast(filter, false, ss)
 }
 
 // Optimized way for getting all num pending matching a filter subject.
 // Optionally look up last sequence. Sometimes do not need last and this avoids cost.
 // Read lock should be held.
-func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *SimpleState) {
+func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *SimpleState) error {
 	isAll := filter == _EMPTY_ || filter == fwcs
 
 	// If isAll we do not need to do anything special to calculate the first and last and total.
@@ -3381,7 +3808,7 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 		ss.First = fs.state.FirstSeq
 		ss.Last = fs.state.LastSeq
 		ss.Msgs = fs.state.Msgs
-		return
+		return nil
 	}
 	// Always reset.
 	ss.First, ss.Last, ss.Msgs = 0, 0, 0
@@ -3408,13 +3835,16 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 
 	// Did not find anything.
 	if stop == 0 {
-		return
+		return nil
 	}
 
 	// Do start
 	mb := fs.bim[start]
 	if mb != nil {
-		_, f, _ := mb.filteredPending(filter, wc, 0)
+		_, f, _, err := mb.filteredPending(filter, wc, 0)
+		if err != nil {
+			return err
+		}
 		ss.First = f
 	}
 
@@ -3429,7 +3859,9 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 			if mb == nil {
 				continue
 			}
-			if _, f, _ := mb.filteredPending(filter, wc, 0); f > 0 {
+			if _, f, _, err := mb.filteredPending(filter, wc, 0); err != nil {
+				return err
+			} else if f > 0 {
 				ss.First = f
 				break
 			}
@@ -3458,10 +3890,14 @@ func (fs *fileStore) numFilteredPendingWithLast(filter string, last bool, ss *Si
 	// Now gather last sequence if asked to do so.
 	if last {
 		if mb = fs.bim[stop]; mb != nil {
-			_, _, l := mb.filteredPending(filter, wc, 0)
+			_, _, l, err := mb.filteredPending(filter, wc, 0)
+			if err != nil {
+				return err
+			}
 			ss.Last = l
 		}
 	}
+	return nil
 }
 
 // SubjectsState returns a map of SimpleState for all matching subjects.
@@ -3516,10 +3952,16 @@ func (fs *fileStore) SubjectsState(subject string) map[string]SimpleState {
 		}
 		// Mark fss activity.
 		mb.lsts = ats.AccessTime()
+		var ierr error
 		mb.fss.Match(stringToBytes(subject), func(bsubj []byte, ss *SimpleState) {
+			if ierr != nil {
+				return
+			}
 			subj := string(bsubj)
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(subj, ss)
+				if ierr = mb.recalculateForSubj(subj, ss); ierr != nil {
+					return
+				}
 			}
 			oss := fss[subj]
 			if oss.First == 0 { // New
@@ -3537,7 +3979,9 @@ func (fs *fileStore) SubjectsState(subject string) map[string]SimpleState {
 			mb.finishedWithCache()
 		}
 		mb.mu.Unlock()
-
+		if ierr != nil {
+			return nil
+		}
 		if mb == stop {
 			break
 		}
@@ -3582,13 +4026,16 @@ func (fs *fileStore) allLastSeqsLocked() ([]uint64, error) {
 			shouldExpire = true
 		}
 
+		var ierr error
 		mb.fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
 			// Check if already been processed and accounted.
 			if _, ok := subs[string(bsubj)]; !ok {
 				// Check if we need to recalculate. We only care about the last sequence.
 				if ss.lastNeedsUpdate {
 					// mb is already loaded into the cache so should be fast-ish.
-					mb.recalculateForSubj(bytesToString(bsubj), ss)
+					if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+						return false
+					}
 				}
 				seqs = append(seqs, ss.Last)
 				subs[string(bsubj)] = struct{}{}
@@ -3601,6 +4048,9 @@ func (fs *fileStore) allLastSeqsLocked() ([]uint64, error) {
 		}
 		mb.finishedWithCache()
 		mb.mu.Unlock()
+		if ierr != nil {
+			return nil, ierr
+		}
 	}
 
 	slices.Sort(seqs)
@@ -3611,6 +4061,9 @@ func (fs *fileStore) allLastSeqsLocked() ([]uint64, error) {
 // Most clients send in subjects even if they match the stream's ingest subjects.
 // Lock should be held.
 func (fs *fileStore) filterIsAll(filters []string) bool {
+	if len(filters) == 1 && filters[0] == fwcs {
+		return true
+	}
 	if len(filters) != len(fs.cfg.Subjects) {
 		return false
 	}
@@ -3631,7 +4084,14 @@ func (fs *fileStore) filterIsAll(filters []string) bool {
 func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed int) ([]uint64, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+	if fs.isClosed() {
+		return nil, ErrStoreClosed
+	}
+	return fs.multiLastSeqsLocked(filters, maxSeq, maxAllowed)
+}
 
+// Lock should be held.
+func (fs *fileStore) multiLastSeqsLocked(filters []string, maxSeq uint64, maxAllowed int) ([]uint64, error) {
 	if fs.state.Msgs == 0 || fs.noTrackSubjects() {
 		return nil, nil
 	}
@@ -3656,52 +4116,54 @@ func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed i
 		return nil, nil
 	}
 
-	// Grab our last mb index (not same as blk index).
-	lastMB.mu.RLock()
-	lastMBIndex := lastMB.index
-	lastMB.mu.RUnlock()
-
+	// Find a starting point for the backward scan over matching subjects.
 	subs := make(map[string]*psi)
-	var numLess int
 	var maxBlk uint32
 
 	for _, filter := range filters {
 		fs.psim.Match(stringToBytes(filter), func(subj []byte, psi *psi) {
 			subs[string(subj)] = psi
-			if psi.lblk < lastMBIndex {
-				numLess++
-				if psi.lblk > maxBlk {
-					maxBlk = psi.lblk
-				}
+			if psi.lblk > maxBlk {
+				maxBlk = psi.lblk
 			}
 		})
 	}
 
-	// If all subjects have a lower last index, select the largest for our walk backwards.
-	if numLess == len(subs) {
-		lastMB = fs.bim[maxBlk]
+	if len(subs) == 0 {
+		return nil, nil
 	}
 
 	// Collect all sequences needed.
 	seqs := make([]uint64, 0, len(subs))
-	for i, lnf := lastBlkIndex, false; i >= 0; i-- {
+
+	// If covering the whole stream, check fast path of visiting only last blocks.
+	if maxSeq >= fs.state.LastSeq {
+		if maxAllowed > 0 && len(subs) > maxAllowed {
+			return nil, ErrTooManyResults
+		}
+		if err := fs.multiLastSeqsByLastBlockLocked(subs, &seqs); err != nil {
+			return nil, err
+		}
+	}
+
+	for i := lastBlkIndex; i >= 0; i-- {
 		if len(subs) == 0 {
 			break
 		}
 		mb := fs.blks[i]
-		if !lnf {
-			if mb != lastMB {
-				continue
-			}
-			lnf = true
+		if mb.index > maxBlk {
+			continue
 		}
 		// We can start properly looking here.
 		mb.mu.Lock()
-		mb.ensurePerSubjectInfoLoaded()
+		var ierr error
+		if ierr = mb.ensurePerSubjectInfoLoaded(); ierr != nil {
+			mb.mu.Unlock()
+			return nil, ierr
+		}
 
 		// Iterate the fss and check against our subs. We will delete from subs as we add.
 		// Once len(subs) == 0 we are done.
-		var ierr error
 		mb.fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
 			// Already been processed and accounted for was not matched in the first place.
 			if subs[string(bsubj)] == nil {
@@ -3710,7 +4172,9 @@ func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed i
 			// Check if we need to recalculate. We only care about the last sequence.
 			if ss.lastNeedsUpdate {
 				// mb is already loaded into the cache so should be fast-ish.
-				mb.recalculateForSubj(bytesToString(bsubj), ss)
+				if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+					return false
+				}
 			}
 			// If we are equal or below just add to seqs slice.
 			if ss.Last <= maxSeq {
@@ -3718,12 +4182,14 @@ func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed i
 				delete(subs, bytesToString(bsubj))
 			} else {
 				// Need to search for the real last since recorded last is > maxSeq.
-				var didLoad bool
+				needsCleanup := mb.cache == nil
 				if mb.cacheNotLoaded() {
 					if ierr = mb.loadMsgsWithLock(); ierr != nil {
+						if needsCleanup {
+							mb.finishedWithCache()
+						}
 						return false
 					}
-					didLoad = true
 				}
 				var smv StoreMsg
 				fseq := atomic.LoadUint64(&mb.first.seq)
@@ -3738,7 +4204,7 @@ func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed i
 					delete(subs, ssubj)
 					break
 				}
-				if didLoad {
+				if needsCleanup {
 					mb.finishedWithCache()
 				}
 			}
@@ -3761,6 +4227,107 @@ func (fs *fileStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed i
 	return seqs, nil
 }
 
+// MultiLastMsgs delivers the last message per subject matching the filters,
+// up to maxSeq and skipping sequences below minSeq, in ascending sequence
+// order through cb, all within a single read section so the batch is a
+// point-in-time snapshot of the store.
+func (fs *fileStore) MultiLastMsgs(filters []string, minSeq, maxSeq uint64, maxAllowed int, cb func(sm *StoreMsg, np uint64) bool) (uint64, uint64, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	seqs, err := fs.multiLastSeqsLocked(filters, maxSeq, maxAllowed)
+	if err != nil || len(seqs) == 0 {
+		return 0, 0, err
+	}
+	total := uint64(len(seqs))
+	np := total
+	for _, seq := range seqs {
+		if np > 0 {
+			np--
+		}
+		if seq < minSeq {
+			continue
+		}
+		var svp StoreMsg
+		sm, err := fs.msgForSeqLocked(seq, &svp, false)
+		if err != nil {
+			return total, np, err
+		}
+		if !cb(sm, np) {
+			break
+		}
+	}
+	return total, np, nil
+}
+
+// multiLastSeqsByLastBlockLocked resolves last sequences via each subject's
+// last block (psi.lblk), moving resolved subjects from subs into seqs and
+// leaving unresolved ones (e.g. stale lblk) in subs for the caller.
+// Lock should be held.
+func (fs *fileStore) multiLastSeqsByLastBlockLocked(subs map[string]*psi, seqs *[]uint64) error {
+	// Sort requested subjects by their last block so each block is visited
+	// once and in order, one flat slice instead of per-block map bookkeeping.
+	type lblkSubj struct {
+		lblk uint32
+		subj string
+		info *psi
+	}
+	pairs := make([]lblkSubj, 0, len(subs))
+	for subj, info := range subs {
+		pairs = append(pairs, lblkSubj{info.lblk, subj, info})
+	}
+	slices.SortFunc(pairs, func(a, b lblkSubj) int {
+		return cmp.Compare(a.lblk, b.lblk)
+	})
+
+	var unresolved []lblkSubj
+	for i := 0; i < len(pairs); {
+		blkIdx := pairs[i].lblk
+		j := i + 1
+		for j < len(pairs) && pairs[j].lblk == blkIdx {
+			j++
+		}
+		mb := fs.bim[blkIdx]
+		if mb == nil {
+			unresolved = append(unresolved, pairs[i:j]...)
+			i = j
+			continue
+		}
+		mb.mu.Lock()
+		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+			mb.mu.Unlock()
+			return err
+		}
+		for ; i < j; i++ {
+			subj := pairs[i].subj
+			ss, ok := mb.fss.Find(stringToBytes(subj))
+			if !ok || ss == nil {
+				unresolved = append(unresolved, pairs[i])
+				continue
+			}
+			// Check if we need to recalculate. We only care about the last sequence.
+			if ss.lastNeedsUpdate {
+				if err := mb.recalculateForSubj(subj, ss); err != nil {
+					mb.mu.Unlock()
+					return err
+				}
+			}
+			*seqs = append(*seqs, ss.Last)
+		}
+		mb.mu.Unlock()
+	}
+
+	// Shrink subs down to only the unresolved subjects, clearing wholesale
+	// rather than deleting per resolved subject.
+	if len(unresolved) < len(subs) {
+		clear(subs)
+		for _, p := range unresolved {
+			subs[p.subj] = p.info
+		}
+	}
+	return nil
+}
+
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
 // Optimized for stream num pending calculations for consumers.
 func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error) {
@@ -3774,36 +4341,78 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		return 0, validThrough, nil
 	}
 
-	// If sseq is less then our first set to first.
-	if sseq < fs.state.FirstSeq {
-		sseq = fs.state.FirstSeq
-	}
-	// Track starting for both block for the sseq and staring block that matches any subject.
-	var seqStart int
-	// See if we need to figure out starting block per sseq.
-	if sseq > fs.state.FirstSeq {
-		// This should not, but can return -1, so make sure we check to avoid panic below.
-		if seqStart, _ = fs.selectMsgBlockWithIndex(sseq); seqStart < 0 {
-			seqStart = 0
-		}
-	}
-
 	isAll := filter == _EMPTY_ || filter == fwcs
 	if isAll && filter == _EMPTY_ {
 		filter = fwcs
 	}
 	wc := subjectHasWildcard(filter)
 
+	// Resolve exact filters once, including those with no retained messages.
+	var info *psi
+	if !isAll && !wc {
+		var ok bool
+		if info, ok = fs.psim.Find(stringToBytes(filter)); !ok {
+			return 0, validThrough, nil
+		}
+	}
+
+	// When starting at the beginning, count directly from stream and subject state.
+	// No message blocks need to be loaded, even if there are sequence gaps.
+	if sseq <= fs.state.FirstSeq {
+		if isAll {
+			if lastPerSubject {
+				return uint64(fs.psim.Size()), validThrough, nil
+			}
+			return fs.state.Msgs, validThrough, nil
+		}
+		if !wc {
+			if lastPerSubject {
+				return 1, validThrough, nil
+			}
+			return info.total, validThrough, nil
+		}
+		fs.psim.Match(stringToBytes(filter), func(_ []byte, info *psi) {
+			if lastPerSubject {
+				total++
+			} else {
+				total += info.total
+			}
+		})
+		return total, validThrough, nil
+	}
+
 	// See if filter was provided but its the only subject.
 	if !isAll && !wc && fs.psim.Size() == 1 {
-		_, isAll = fs.psim.Find(stringToBytes(filter))
+		isAll = true
 	}
 	// If we are isAll and have no deleted we can do a simpler calculation.
 	if !lastPerSubject && isAll && (fs.state.LastSeq-fs.state.FirstSeq+1) == fs.state.Msgs {
-		if sseq == 0 {
-			return fs.state.Msgs, validThrough, nil
-		}
 		return fs.state.LastSeq - sseq + 1, validThrough, nil
+	}
+
+	// The remaining paths start after FirstSeq and need the starting block.
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	// This should not, but can return -1, so make sure we check to avoid panic below.
+	if seqStart < 0 {
+		seqStart = 0
+	}
+
+	// Block indexes can have gaps, and fblk can lag after deletions. Search the
+	// retained blocks for the subject's conservative bounds rather than requiring
+	// the indexed blocks to still exist.
+	blkStart, blkEnd := 0, len(fs.blks)
+	if info != nil {
+		blkStart = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= info.fblk })
+		blkEnd = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > info.lblk })
+		if seqStart >= blkEnd {
+			return 0, validThrough, nil
+		}
+		if seqStart < blkStart {
+			if lastPerSubject {
+				return 1, validThrough, nil
+			}
+			return info.total, validThrough, nil
+		}
 	}
 
 	_tsa, _fsa := [32]string{}, [32]string{}
@@ -3823,16 +4432,13 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 		return isSubsetMatchTokenized(tsa, fsa)
 	}
 
-	// Handle last by subject a bit differently.
+	// Use the per-subject index when at most one message per subject should be counted.
+	// This applies to last-per-subject consumers and streams limited to one message per subject.
 	// We will scan PSIM since we accurately track the last block we have seen the subject in. This
 	// allows us to only need to load at most one block now.
 	// For the last block, we need to track the subjects that we know are in that block, and track seen
 	// while in the block itself, but complexity there worth it.
-	if lastPerSubject {
-		// If we want all and our start sequence is equal or less than first return number of subjects.
-		if isAll && sseq <= fs.state.FirstSeq {
-			return uint64(fs.psim.Size()), validThrough, nil
-		}
+	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
 		// If we are here we need to scan. We are going to scan the PSIM looking for lblks that are >= seqStart.
 		// This will build up a list of all subjects from the selected block onward.
 		lbm := make(map[string]bool)
@@ -3851,6 +4457,11 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 				lbm[string(subj)] = true
 			}
 		})
+
+		// Subjects whose last block is later need no correction in this block.
+		if len(lbm) == 0 {
+			return total, validThrough, nil
+		}
 
 		// Now check if we need to inspect the seqStart block.
 		// Grab write lock in case we need to load in msgs.
@@ -3872,9 +4483,13 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			}
 			var smv StoreMsg
 			for seq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+					// Skip the deleted span without calling cacheLookup, which hits time.Now().
 					updateLLTS = true
+					if end >= lseq {
+						break
+					}
+					seq = end
 					continue
 				}
 				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
@@ -3912,80 +4527,28 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 	}
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
-	// TODO(dlc) - Redo properly with sublists etc for subject-based filtering.
 	if seqStart >= (len(fs.blks) / 2) {
-		for i := seqStart; i < len(fs.blks); i++ {
-			var shouldExpire bool
+		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			mb := fs.blks[i]
-			// Hold write lock in case we need to load cache.
 			mb.mu.Lock()
 			if isAll && sseq <= atomic.LoadUint64(&mb.first.seq) {
 				total += mb.msgs
 				mb.mu.Unlock()
 				continue
 			}
-			// If we are here we need to at least scan the subject fss.
-			// Make sure we have fss loaded.
-			if mb.fssNotLoaded() {
-				if err = mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return 0, 0, err
-				}
-				shouldExpire = true
+			shouldExpire := mb.fssNotLoaded()
+			n, _, _, err := mb.filteredPendingLocked(filter, wc, sseq)
+			if err != nil {
+				mb.mu.Unlock()
+				return 0, 0, err
 			}
-			// Mark fss activity.
-			mb.lsts = ats.AccessTime()
-
-			var t uint64
-			var havePartial bool
-			mb.fss.Match(stringToBytes(filter), func(bsubj []byte, ss *SimpleState) {
-				if havePartial {
-					// If we already found a partial then don't do anything else.
-					return
-				}
-				subj := bytesToString(bsubj)
-				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					mb.recalculateForSubj(subj, ss)
-				}
-				if sseq <= ss.First {
-					t += ss.Msgs
-				} else if sseq <= ss.Last {
-					// We matched but its a partial.
-					havePartial = true
-				}
-			})
-
-			// See if we need to scan msgs here.
-			if havePartial {
-				// Make sure we have the cache loaded.
-				if mb.cacheNotLoaded() {
-					if err = mb.loadMsgsWithLock(); err != nil {
-						mb.mu.Unlock()
-						return 0, 0, err
-					}
-					shouldExpire = true
-				}
-				// Clear on partial.
-				t = 0
-				start := sseq
-				if fseq := atomic.LoadUint64(&mb.first.seq); fseq > start {
-					start = fseq
-				}
-				var smv StoreMsg
-				for seq, lseq := start, atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-					if sm, _ := mb.cacheLookupNoCopy(seq, &smv); sm != nil && isMatch(sm.subj) {
-						t++
-					}
-				}
-			}
-			// If we loaded this block for this operation go ahead and expire it here.
 			if shouldExpire {
 				mb.tryForceExpireCacheLocked()
 			} else {
 				mb.finishedWithCache()
 			}
 			mb.mu.Unlock()
-			total += t
+			total += n
 		}
 		return total, validThrough, nil
 	}
@@ -3993,16 +4556,16 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 	// If we are here it's better to calculate totals from psim and adjust downward by scanning less blocks.
 	// TODO(dlc) - Eventually when sublist uses generics, make this sublist driven instead.
 	start := uint32(math.MaxUint32)
-	fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
-		total += psi.total
-		// Keep track of start index for this subject.
-		if psi.fblk < start {
-			start = psi.fblk
-		}
-	})
-	// See if we were asked for all, if so we are done.
-	if sseq <= fs.state.FirstSeq {
-		return total, validThrough, nil
+	if info != nil {
+		total, start = info.total, info.fblk
+	} else {
+		fs.psim.Match(stringToBytes(filter), func(_ []byte, psi *psi) {
+			total += psi.total
+			// Keep track of start index for this subject.
+			if psi.fblk < start {
+				start = psi.fblk
+			}
+		})
 	}
 
 	// If we are here we need to calculate partials for the first blocks.
@@ -4015,7 +4578,7 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 
 	// Track how many we need to adjust against the total.
 	var adjust uint64
-	for i := 0; i <= seqStart; i++ {
+	for i := blkStart; i <= seqStart && i < blkEnd; i++ {
 		mb := fs.blks[i]
 		// We can skip blks if we know they are below the first one that has any subject matches.
 		if !firstSubjBlkFound {
@@ -4064,9 +4627,13 @@ func (fs *fileStore) NumPending(sseq uint64, filter string, lastPerSubject bool)
 			// We need to walk all messages in this block
 			var smv StoreMsg
 			for seq := atomic.LoadUint64(&mb.first.seq); seq < last; seq++ {
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+					// Skip the deleted span without calling cacheLookup, which hits time.Now().
 					updateLLTS = true
+					if end >= last {
+						break
+					}
+					seq = end
 					continue
 				}
 				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
@@ -4115,21 +4682,27 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		return 0, validThrough, nil
 	}
 
-	// If sseq is less then our first set to first.
-	if sseq < fs.state.FirstSeq {
-		sseq = fs.state.FirstSeq
-	}
-	// Track starting for both block for the sseq and staring block that matches any subject.
-	var seqStart int
-	// See if we need to figure out starting block per sseq.
-	if sseq > fs.state.FirstSeq {
-		// This should not, but can return -1, so make sure we check to avoid panic below.
-		if seqStart, _ = fs.selectMsgBlockWithIndex(sseq); seqStart < 0 {
-			seqStart = 0
-		}
-	}
-
 	isAll := sl == nil
+
+	// When starting at the beginning, count directly from stream and subject state.
+	// No message blocks need to be loaded, even if there are sequence gaps.
+	if sseq <= fs.state.FirstSeq {
+		if isAll {
+			if lastPerSubject {
+				return uint64(fs.psim.Size()), validThrough, nil
+			}
+			return fs.state.Msgs, validThrough, nil
+		}
+		stree.IntersectGSL(fs.psim, sl, func(_ []byte, info *psi) bool {
+			if lastPerSubject {
+				total++
+			} else {
+				total += info.total
+			}
+			return true
+		})
+		return total, validThrough, nil
+	}
 
 	// See if filter was provided but its the only subject.
 	if !isAll && fs.psim.Size() == 1 {
@@ -4140,11 +4713,55 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	}
 	// If we are isAll and have no deleted we can do a simpler calculation.
 	if !lastPerSubject && isAll && (fs.state.LastSeq-fs.state.FirstSeq+1) == fs.state.Msgs {
-		if sseq == 0 {
-			return fs.state.Msgs, validThrough, nil
-		}
 		return fs.state.LastSeq - sseq + 1, validThrough, nil
 	}
+
+	// The remaining paths start after FirstSeq and need the starting block.
+	seqStart, _ := fs.selectMsgBlockWithIndex(sseq)
+	// This should not, but can return -1, so make sure we check to avoid panic below.
+	if seqStart < 0 {
+		seqStart = 0
+	}
+
+	// Resolve the matching subjects' conservative block bounds once. Block
+	// indexes can have gaps, and first-block tracking can lag after deletions.
+	blkStart, blkEnd := 0, len(fs.blks)
+	start, stop := uint32(math.MaxUint32), uint32(0)
+	var matchedMsgs, matchedSubjects, pendingSubjects uint64
+	var lbm map[string]bool
+	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
+		lbm = make(map[string]bool)
+	}
+	if sl != nil {
+		bi := fs.blks[seqStart].index
+		stree.IntersectGSL(fs.psim, sl, func(subj []byte, info *psi) bool {
+			matchedMsgs += info.total
+			matchedSubjects++
+			start, stop = min(start, info.fblk), max(stop, info.lblk)
+			if lbm != nil && info.lblk >= bi {
+				pendingSubjects++
+				if info.lblk == bi {
+					lbm[string(subj)] = true
+				}
+			}
+			return true
+		})
+		if matchedSubjects == 0 {
+			return 0, validThrough, nil
+		}
+		blkStart = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index >= start })
+		blkEnd = sort.Search(len(fs.blks), func(i int) bool { return fs.blks[i].index > stop })
+		if seqStart >= blkEnd {
+			return 0, validThrough, nil
+		}
+		if seqStart < blkStart {
+			if lastPerSubject {
+				return matchedSubjects, validThrough, nil
+			}
+			return matchedMsgs, validThrough, nil
+		}
+	}
+
 	// Setup the isMatch function.
 	isMatch := func(subj string) bool {
 		if isAll {
@@ -4153,35 +4770,35 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 		return sl.HasInterest(subj)
 	}
 
-	// Handle last by subject a bit differently.
+	// Use the per-subject index when at most one message per subject should be counted.
+	// This applies to last-per-subject consumers and streams limited to one message per subject.
 	// We will scan PSIM since we accurately track the last block we have seen the subject in. This
 	// allows us to only need to load at most one block now.
 	// For the last block, we need to track the subjects that we know are in that block, and track seen
 	// while in the block itself, but complexity there worth it.
-	if lastPerSubject {
-		// If we want all and our start sequence is equal or less than first return number of subjects.
-		if isAll && sseq <= fs.state.FirstSeq {
-			return uint64(fs.psim.Size()), validThrough, nil
-		}
+	if lastPerSubject || fs.cfg.MaxMsgsPer == 1 {
 		// If we are here we need to scan. We are going to scan the PSIM looking for lblks that are >= seqStart.
 		// This will build up a list of all subjects from the selected block onward.
-		lbm := make(map[string]bool)
 		mb := fs.blks[seqStart]
 		bi := mb.index
 
-		stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
-			// If the select blk start is greater than entry's last blk skip.
-			if bi > psi.lblk {
+		if sl != nil {
+			total = pendingSubjects
+		} else {
+			fs.psim.IterFast(func(subj []byte, info *psi) bool {
+				if info.lblk >= bi {
+					total++
+					if info.lblk == bi {
+						lbm[string(subj)] = true
+					}
+				}
 				return true
-			}
-			total++
-			// We will track the subjects that are an exact match to the last block.
-			// This is needed for last block processing.
-			if psi.lblk == bi {
-				lbm[string(subj)] = true
-			}
-			return true
-		})
+			})
+		}
+		// Subjects whose last block is later need no correction in this block.
+		if len(lbm) == 0 {
+			return total, validThrough, nil
+		}
 
 		// Now check if we need to inspect the seqStart block.
 		// Grab write lock in case we need to load in msgs.
@@ -4203,9 +4820,13 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			}
 			var smv StoreMsg
 			for seq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+					// Skip the deleted span without calling cacheLookup, which hits time.Now().
 					updateLLTS = true
+					if end >= lseq {
+						break
+					}
+					seq = end
 					continue
 				}
 				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
@@ -4244,7 +4865,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 
 	// If we would need to scan more from the beginning, revert back to calculating directly here.
 	if seqStart >= (len(fs.blks) / 2) {
-		for i := seqStart; i < len(fs.blks); i++ {
+		for i := max(seqStart, blkStart); i < blkEnd; i++ {
 			var shouldExpire bool
 			mb := fs.blks[i]
 			// Hold write lock in case we need to load cache.
@@ -4267,12 +4888,15 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			mb.lsts = ats.AccessTime()
 
 			var t uint64
+			var ierr error
 			var havePartial bool
 			var updateLLTS bool
 			stree.IntersectGSL[SimpleState](mb.fss, sl, func(bsubj []byte, ss *SimpleState) bool {
 				subj := bytesToString(bsubj)
 				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					mb.recalculateForSubj(subj, ss)
+					if ierr = mb.recalculateForSubj(subj, ss); ierr != nil {
+						return false
+					}
 				}
 				if sseq <= ss.First {
 					t += ss.Msgs
@@ -4283,6 +4907,10 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				}
 				return true
 			})
+			if ierr != nil {
+				mb.mu.Unlock()
+				return 0, 0, ierr
+			}
 
 			// See if we need to scan msgs here.
 			if havePartial {
@@ -4302,9 +4930,13 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 				}
 				var smv StoreMsg
 				for seq, lseq := start, atomic.LoadUint64(&mb.last.seq); seq <= lseq; seq++ {
-					if mb.dmap.Exists(seq) {
-						// Optimisation to avoid calling cacheLookup which hits time.Now().
+					if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+						// Skip the deleted span without calling cacheLookup, which hits time.Now().
 						updateLLTS = true
+						if end >= lseq {
+							break
+						}
+						seq = end
 						continue
 					}
 					if sm, _ := mb.cacheLookupNoCopy(seq, &smv); sm != nil && isMatch(sm.subj) {
@@ -4329,19 +4961,10 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 	}
 
 	// If we are here it's better to calculate totals from psim and adjust downward by scanning less blocks.
-	start := uint32(math.MaxUint32)
-	stree.IntersectGSL(fs.psim, sl, func(subj []byte, psi *psi) bool {
-		total += psi.total
-		// Keep track of start index for this subject.
-		if psi.fblk < start {
-			start = psi.fblk
-		}
-		return true
-	})
-
-	// See if we were asked for all, if so we are done.
-	if sseq <= fs.state.FirstSeq {
-		return total, validThrough, nil
+	if sl != nil {
+		total = matchedMsgs
+	} else {
+		total, start = fs.state.Msgs, fs.blks[0].index
 	}
 
 	// If we are here we need to calculate partials for the first blocks.
@@ -4354,7 +4977,7 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 
 	// Track how many we need to adjust against the total.
 	var adjust uint64
-	for i := 0; i <= seqStart; i++ {
+	for i := blkStart; i <= seqStart && i < blkEnd; i++ {
 		mb := fs.blks[i]
 		// We can skip blks if we know they are below the first one that has any subject matches.
 		if !firstSubjBlkFound {
@@ -4403,9 +5026,13 @@ func (fs *fileStore) NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPer
 			// We need to walk all messages in this block
 			var smv StoreMsg
 			for seq := atomic.LoadUint64(&mb.first.seq); seq < last; seq++ {
-				if mb.dmap.Exists(seq) {
-					// Optimisation to avoid calling cacheLookup which hits time.Now().
+				if end, deleted := mb.dmap.SpanEnd(seq); deleted {
+					// Skip the deleted span without calling cacheLookup, which hits time.Now().
 					updateLLTS = true
+					if end >= last {
+						break
+					}
+					seq = end
 					continue
 				}
 				sm, _ := mb.cacheLookupNoCopy(seq, &smv)
@@ -4461,6 +5088,45 @@ func (fs *fileStore) subjectsTotalsLocked(filter string) map[string]uint64 {
 		fst[string(subj)] = psi.total
 	})
 	return fst
+}
+
+// ApplySourcesState replaces the tracked sourcing state with the leader's.
+func (fs *fileStore) ApplySourcesState(sources map[string]StreamSourceState) {
+	if len(sources) == 0 {
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	// Nil means no sources are configured, so there is nothing to track.
+	if fs.sources == nil {
+		return
+	}
+	clear(fs.sources)
+	for name, ss := range sources {
+		fs.sources[name] = &StreamSourceState{Seq: ss.Seq, Ident: ss.Ident}
+	}
+	// Keep every configured source present, seeded as not yet observed, which is
+	// the invariant recoverPerMessageState and storeRawMsg expect.
+	for _, ssi := range fs.cfg.Sources {
+		if iname := ssi.composeIName(); fs.sources[iname] == nil {
+			fs.sources[iname] = &StreamSourceState{}
+		}
+	}
+	fs.dirty++
+}
+
+// SourcesState return sources keys and their last known state.
+func (fs *fileStore) SourcesState() map[string]StreamSourceState {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if len(fs.sources) == 0 {
+		return nil
+	}
+	dst := make(map[string]StreamSourceState, len(fs.sources))
+	for k, ss := range fs.sources {
+		dst[k] = *ss
+	}
+	return dst
 }
 
 // RegisterStorageUpdates registers a callback for updates to storage changes.
@@ -4520,6 +5186,7 @@ func (mb *msgBlock) setupWriteCache(buf []byte) error {
 
 	// Looks like there isn't an existing file on disk, mint a new cache.
 	mb.cache = &cache{buf: buf}
+	mb.cache.registerRecycle()
 	mb.ecache.Set(mb.cache)
 	mb.llts = ats.AccessTime()
 	mb.startCacheExpireTimer()
@@ -4552,8 +5219,16 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			close(lmb.qch)
 			lmb.qch = nil
 		}
+		// If we had a write error before, don't allow continuing into a new block.
+		if err := lmb.werr; err != nil {
+			lmb.mu.Unlock()
+			return nil, err
+		}
 		// Flush any pending messages.
-		lmb.flushPendingMsgsLocked()
+		if _, err := lmb.flushPendingMsgsLocked(); err != nil {
+			lmb.mu.Unlock()
+			return nil, err
+		}
 		// Determine if we can reclaim any resources here.
 		lmb.closeFDsLockedNoCheck()
 		if lmb.cache != nil {
@@ -4568,7 +5243,8 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 			go func() {
 				lmb.mu.Lock()
 				defer lmb.mu.Unlock()
-				lmb.recompressOnDiskIfNeeded()
+				// Might error, but we can't handle it here anyway.
+				_ = lmb.recompressOnDiskIfNeeded()
 			}()
 		}
 	}
@@ -4597,15 +5273,15 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 	}
 	mb.hh = hh
 
-	<-dios
+	fs.dios.acquire()
 	mfd, err := os.OpenFile(mb.mfn, os.O_CREATE|os.O_RDWR, defaultFilePerms)
-	dios <- struct{}{}
+	fs.dios.release()
 
 	if err != nil {
 		if isPermissionError(err) {
 			return nil, err
 		}
-		mb.dirtyCloseWithRemove(true)
+		_ = mb.dirtyCloseWithRemove(true)
 		return nil, fmt.Errorf("Error creating msg block file: %v", err)
 	}
 	mb.mfd = mfd
@@ -4613,6 +5289,7 @@ func (fs *fileStore) newMsgBlockForWrite() (*msgBlock, error) {
 	// Check if encryption is enabled.
 	if fs.prf != nil {
 		if err := fs.genEncryptionKeysForBlock(mb); err != nil {
+			_ = mb.dirtyCloseWithRemove(true)
 			return nil, err
 		}
 	}
@@ -4643,17 +5320,20 @@ func (fs *fileStore) genEncryptionKeysForBlock(mb *msgBlock) error {
 	if _, err := os.Stat(keyFile); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	err = fs.writeFileWithOptionalSync(keyFile, encrypted, defaultFilePerms)
+	sync := fs.syncAlways.Load() || fs.syncOnFlush.Load()
+	err = writeAtomically(fs.dios, keyFile, encrypted, defaultFilePerms, sync)
 	if err != nil {
 		return err
 	}
 	mb.kfn = keyFile
+	// If we did not sync the key file above, mark it to be synced on the next syncBlocks pass.
+	mb.needKeySync = !sync
 	return nil
 }
 
 // Stores a raw message with expected sequence number and timestamp.
 // Lock should be held.
-func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64) (err error) {
+func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64, discardNewCheck bool) (err error) {
 	if fs.isClosed() {
 		return ErrStoreClosed
 	}
@@ -4662,36 +5342,43 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 	mmp := uint64(fs.cfg.MaxMsgsPer)
 	var psmc uint64
 	psmax := mmp > 0 && len(subj) > 0
+	var info *psi
 	if psmax {
-		if info, ok := fs.psim.Find(stringToBytes(subj)); ok {
-			psmc = info.total
+		if info, _ = fs.psim.Find(stringToBytes(subj)); info != nil {
+			// Take current total, but add 1 for the message we are about to store.
+			psmc = info.total + 1
 		}
 	}
 
 	var fseq uint64
 	// Check if we are discarding new messages when we reach the limit.
-	if fs.cfg.Discard == DiscardNew {
+	// If we are clustered, we do the enforcement above and should not disqualify
+	// the message here since it could cause replicas to drift.
+	if discardNewCheck && fs.cfg.Discard == DiscardNew {
 		var asl bool
-		if psmax && psmc >= mmp {
+		if psmax && psmc > mmp {
 			// If we are instructed to discard new per subject, this is an error.
-			if fs.cfg.DiscardNewPer {
+			// However, allow rollup messages through since they will purge old
+			// messages for the subject after storing, restoring the limit.
+			if fs.cfg.DiscardNewPer && len(sliceHeader(JSMsgRollup, hdr)) == 0 {
 				return ErrMaxMsgsPerSubject
 			}
 			if fseq, err = fs.firstSeqForSubj(subj); err != nil {
 				return err
 			}
-			asl = true
-		}
-		// If we are discard new and limits policy and clustered, we do the enforcement
-		// above and should not disqualify the message here since it could cause replicas to drift.
-		if fs.cfg.Retention == LimitsPolicy || fs.cfg.Replicas == 1 {
-			if fs.cfg.MaxMsgs > 0 && fs.state.Msgs >= uint64(fs.cfg.MaxMsgs) && !asl {
-				return ErrMaxMsgs
+			// fs.firstSeqForSubj releases and re-acquires the lock, need to fetch the state again.
+			if info, _ = fs.psim.Find(stringToBytes(subj)); info != nil {
+				// Take current total, but add 1 for the message we are about to store.
+				psmc = info.total + 1
 			}
-			if fs.cfg.MaxBytes > 0 && fs.state.Bytes+fileStoreMsgSize(subj, hdr, msg) >= uint64(fs.cfg.MaxBytes) {
-				if !asl || fs.sizeForSeq(fseq) <= int(fileStoreMsgSize(subj, hdr, msg)) {
-					return ErrMaxBytes
-				}
+			asl = psmc > mmp
+		}
+		if fs.cfg.MaxMsgs > 0 && fs.state.Msgs >= uint64(fs.cfg.MaxMsgs) && !asl {
+			return ErrMaxMsgs
+		}
+		if fs.cfg.MaxBytes > 0 && fs.state.Bytes+fileStoreMsgSize(subj, hdr, msg) > uint64(fs.cfg.MaxBytes) {
+			if !asl || fs.sizeForSeq(fseq) < int(fileStoreMsgSize(subj, hdr, msg)) {
+				return ErrMaxBytes
 			}
 		}
 	}
@@ -4704,6 +5391,17 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 		seq = fs.state.LastSeq + 1
 	}
 
+	// Return previous write errors immediately.
+	if fs.werr != nil {
+		return fs.werr
+	}
+	// Persist any returned errors to be used in the future.
+	defer func() {
+		if err != nil {
+			fs.setWriteErr(err)
+		}
+	}()
+
 	// Write msg record.
 	// Add expiry bit to sequence if needed. This is so that if we need to
 	// rebuild, we know which messages to look at more quickly.
@@ -4715,13 +5413,16 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 	// Adjust top level tracking of per subject msg counts.
 	if len(subj) > 0 && fs.psim != nil {
 		index := fs.lmb.index
-		if info, ok := fs.psim.Find(stringToBytes(subj)); ok {
+		if info == nil {
+			info, _ = fs.psim.Find(stringToBytes(subj))
+		}
+		if info != nil {
 			info.total++
 			if index > info.lblk {
 				info.lblk = index
 			}
 		} else {
-			fs.psim.Insert(stringToBytes(subj), psi{total: 1, fblk: index, lblk: index})
+			info, _ = fs.psim.Insert(stringToBytes(subj), psi{total: 1, fblk: index, lblk: index})
 			fs.tsl += len(subj)
 		}
 	}
@@ -4739,40 +5440,49 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 	fs.state.LastTime = now
 
 	// Enforce per message limits.
-	// We snapshotted psmc before our actual write, so >= comparison needed.
-	if psmax && psmc >= mmp {
+	for psmax && psmc > mmp {
 		// We may have done this above.
 		if fseq == 0 {
-			fseq, _ = fs.firstSeqForSubj(subj)
-		}
-		if ok, _ := fs.removeMsgViaLimits(fseq); ok {
-			// Make sure we are below the limit.
-			if psmc--; psmc >= mmp {
-				bsubj := stringToBytes(subj)
-				for info, ok := fs.psim.Find(bsubj); ok && info.total > mmp; info, ok = fs.psim.Find(bsubj) {
-					if seq, _ := fs.firstSeqForSubj(subj); seq > 0 {
-						if ok, _ := fs.removeMsgViaLimits(seq); !ok {
-							break
-						}
-					} else {
-						break
-					}
-				}
+			fseq, err = fs.firstSeqForSubj(subj)
+			if err != nil {
+				return err
+			} else if fseq == 0 {
+				break
 			}
-		} else if mb := fs.selectMsgBlock(fseq); mb != nil {
-			// If we are here we could not remove fseq from above, so rebuild.
-			var ld *LostStreamData
-			if ld, _, _ = mb.rebuildState(); ld != nil {
-				fs.rebuildStateLocked(ld)
+			// fs.firstSeqForSubj releases and re-acquires the lock, need to fetch the state again.
+			if info, _ = fs.psim.Find(stringToBytes(subj)); info != nil {
+				psmc = info.total
+			} else {
+				break
 			}
+			// Re-check if we're at the limit.
+			continue
 		}
+		if _, err = fs.removeMsgViaLimits(fseq); err != nil && err != ErrStoreMsgNotFound {
+			return err
+		}
+		fseq = 0
+		// fs.removeMsgViaLimits releases and re-acquires the lock, need to fetch the state again.
+		if info, _ = fs.psim.Find(stringToBytes(subj)); info != nil {
+			psmc = info.total
+		} else {
+			break
+		}
+	}
+	// If we only ever store one/last message for a subject, can correct the first block to where we've just written.
+	if info != nil && info.total == 1 && mmp == 1 {
+		info.fblk = info.lblk
 	}
 
 	// Limits checks and enforcement.
 	// If they do any deletions they will update the
 	// byte count on their own, so no need to compensate.
-	fs.enforceMsgLimit()
-	fs.enforceBytesLimit()
+	if err = fs.enforceMsgLimit(); err != nil {
+		return err
+	}
+	if err = fs.enforceBytesLimit(); err != nil {
+		return err
+	}
 
 	// Per-message TTL.
 	if ttl > 0 {
@@ -4797,7 +5507,7 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 
 	// Message scheduling.
 	if fs.scheduling != nil {
-		if schedule, ok := getMessageSchedule(hdr); ok && !schedule.IsZero() {
+		if schedule, apiErr := nextMessageSchedule(hdr, ts); apiErr == nil && !schedule.IsZero() {
 			fs.scheduling.add(seq, subj, schedule.UnixNano())
 			fs.lmb.mu.Lock()
 			fs.lmb.schedules++
@@ -4805,15 +5515,87 @@ func (fs *fileStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 		} else if getMessageScheduler(hdr) == _EMPTY_ {
 			fs.scheduling.removeSubject(subj)
 		}
+
+		// Check for a repeating schedule and update such that it triggers again.
+		if scheduleNext := bytesToString(sliceHeader(JSScheduleNext, hdr)); scheduleNext != _EMPTY_ && scheduleNext != JSScheduleNextPurge {
+			scheduler := getMessageScheduler(hdr)
+			if next, err := time.Parse(time.RFC3339Nano, scheduleNext); err == nil && scheduler != _EMPTY_ {
+				fs.scheduling.update(scheduler, next.UnixNano())
+			}
+		}
+	}
+
+	// Track sources.
+	if len(fs.cfg.Sources) > 0 {
+		if ss := sliceHeader(JSStreamSource, hdr); len(ss) > 0 {
+			_, indexName, sseq, ident := streamAndSeq(bytesToString(ss))
+			if sss, ok := fs.sources[indexName]; ok {
+				sss.Seq, sss.Ident = sseq, ident
+			}
+		}
 	}
 
 	return nil
 }
 
+// isReadErr reports whether err originated from reading or interpreting
+// existing on-disk data rather than from a failed write. These surface through
+// cache/load paths and should not permanently disable writes.
+func isReadErr(err error) bool {
+	var badMsg errBadMsg
+	return errors.Is(err, errNoCache) ||
+		errors.Is(err, errDeletedMsg) ||
+		errors.Is(err, errPartialCache) ||
+		errors.Is(err, errCorruptState) ||
+		errors.Is(err, errPriorState) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, errMsgBlkTooBig) ||
+		errors.As(err, &badMsg)
+}
+
+// Lock should be held.
+func (fs *fileStore) setWriteErr(err error) {
+	if fs.werr != nil {
+		return
+	}
+	// Ignore non-write errors.
+	if err == ErrStoreClosed {
+		return
+	}
+	// If this is a not found report but do not disable.
+	if os.IsNotExist(err) {
+		fs.warn("Resource not found: %v", err)
+		return
+	}
+	// Read/decode errors surfaced from existing on-disk data are not write failures.
+	// Log and continue instead of disabling writes.
+	if isReadErr(err) {
+		fs.rateLimitWarn("Ignoring non-write error: %v", err)
+		assert.Unreachable("Filestore encountered read error", map[string]any{
+			"name":  fs.cfg.Name,
+			"err":   err,
+			"stack": string(debug.Stack()),
+		})
+		return
+	}
+	fs.error("Critical write error: %v", err)
+	fs.werr = err
+	assert.Unreachable("Filestore encountered write error", map[string]any{
+		"name":  fs.cfg.Name,
+		"err":   err,
+		"stack": string(debug.Stack()),
+	})
+}
+
 // StoreRawMsg stores a raw message with expected sequence number and timestamp.
-func (fs *fileStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64) error {
+func (fs *fileStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64, discardNewCheck bool) error {
 	fs.mu.Lock()
-	err := fs.storeRawMsg(subj, hdr, msg, seq, ts, ttl)
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+	err := fs.storeRawMsg(subj, hdr, msg, seq, ts, ttl, discardNewCheck)
 	cb := fs.scb
 	// Check if first message timestamp requires expiry
 	// sooner than initial replica expiry timer set to MaxAge when initializing.
@@ -4833,8 +5615,14 @@ func (fs *fileStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, t
 // Store stores a message. We hold the main filestore lock for any write operation.
 func (fs *fileStore) StoreMsg(subj string, hdr, msg []byte, ttl int64) (uint64, int64, error) {
 	fs.mu.Lock()
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		fs.mu.Unlock()
+		return 0, 0, err
+	}
 	seq, ts := fs.state.LastSeq+1, time.Now().UnixNano()
-	err := fs.storeRawMsg(subj, hdr, msg, seq, ts, ttl)
+	// This is called for a R1 with no expected sequence number, so perform DiscardNew checks on the store-level.
+	err := fs.storeRawMsg(subj, hdr, msg, seq, ts, ttl, true)
 	cb := fs.scb
 	fs.mu.Unlock()
 
@@ -4852,13 +5640,17 @@ func (fs *fileStore) StoreMsg(subj string, hdr, msg []byte, ttl int64) (uint64, 
 // we will place an empty record marking the sequence as used. The
 // sequence will be marked erased.
 // fs lock should be held.
-func (mb *msgBlock) skipMsg(seq uint64, ts int64) {
+func (mb *msgBlock) skipMsg(seq uint64, ts int64) error {
 	if mb == nil {
-		return
+		return nil
 	}
 	var needsRecord bool
 
 	mb.mu.Lock()
+	if err := mb.werr; err != nil {
+		mb.mu.Unlock()
+		return err
+	}
 	// If we are empty can just do meta.
 	if mb.msgs == 0 {
 		atomic.StoreUint64(&mb.last.seq, seq)
@@ -4871,12 +5663,16 @@ func (mb *msgBlock) skipMsg(seq uint64, ts int64) {
 		mb.dmap.Insert(seq)
 	}
 	if needsRecord {
-		mb.writeMsgRecordLocked(emptyRecordLen, seq|ebit, _EMPTY_, nil, nil, ts, true, true)
+		if err := mb.writeMsgRecordLocked(emptyRecordLen, seq|ebit, _EMPTY_, nil, nil, ts, true, true); err != nil {
+			mb.mu.Unlock()
+			return err
+		}
 	}
 	mb.mu.Unlock()
 	if !needsRecord {
 		mb.kickFlusher()
 	}
+	return nil
 }
 
 // SkipMsg will use the next sequence number but not store anything.
@@ -4893,6 +5689,14 @@ func (fs *fileStore) SkipMsgNoInterest(seq uint64) (uint64, error) {
 func (fs *fileStore) skipMsg(seq uint64, noInterest bool) (uint64, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+
+	if fs.isClosed() {
+		return 0, ErrStoreClosed
+	}
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return 0, err
+	}
 
 	// Check sequence matches our last sequence.
 	if seq != fs.state.LastSeq+1 {
@@ -4918,7 +5722,10 @@ func (fs *fileStore) skipMsg(seq uint64, noInterest bool) (uint64, error) {
 	}
 
 	// Write skip msg.
-	mb.skipMsg(seq, ts)
+	if err = mb.skipMsg(seq, ts); err != nil {
+		fs.setWriteErr(err)
+		return 0, err
+	}
 
 	// Update fs state.
 	fs.state.LastSeq = seq
@@ -4937,10 +5744,18 @@ func (fs *fileStore) skipMsg(seq uint64, noInterest bool) (uint64, error) {
 	return seq, nil
 }
 
-// Skip multiple msgs. We will determine if we can fit into current lmb or we need to create a new block.
+// SkipMsgs skips multiple msgs. We will determine if we can fit into current lmb or we need to create a new block.
 func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+
+	if fs.isClosed() {
+		return ErrStoreClosed
+	}
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return err
+	}
 
 	// Check sequence matches our last sequence.
 	if seq != fs.state.LastSeq+1 {
@@ -4949,16 +5764,20 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 		}
 		seq = fs.state.LastSeq + 1
 	}
+	// Make sure the last sequence leaves room for the next message.
+	if num == 0 || seq == 0 || num > math.MaxUint64-seq {
+		return ErrSequenceMismatch
+	}
 
 	// Limit number of dmap entries
 	const maxDeletes = 64 * 1024
 	mb := fs.lmb
 
 	var msgs uint64
-	numDeletes := int(num)
+	numDeletes := num
 	if mb != nil {
 		mb.mu.RLock()
-		numDeletes += mb.dmap.Size()
+		numDeletes = addSaturate(numDeletes, uint64(mb.dmap.Size()))
 		msgs = mb.msgs
 		mb.mu.RUnlock()
 	}
@@ -4979,6 +5798,10 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 	lseq := seq + num - 1
 
 	mb.mu.Lock()
+	if err := mb.werr; err != nil {
+		mb.mu.Unlock()
+		return err
+	}
 	// If we are empty update meta directly.
 	if mb.msgs == 0 {
 		atomic.StoreUint64(&mb.last.seq, lseq)
@@ -4991,8 +5814,12 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 		}
 	}
 	// Write out our placeholder.
-	mb.writeMsgRecordLocked(emptyRecordLen, lseq|ebit, _EMPTY_, nil, nil, ts, true, true)
+	err := mb.writeMsgRecordLocked(emptyRecordLen, lseq|ebit, _EMPTY_, nil, nil, ts, true, true)
 	mb.mu.Unlock()
+	if err != nil {
+		fs.setWriteErr(err)
+		return err
+	}
 
 	// Now update FS accounting.
 	// Update fs state.
@@ -5011,20 +5838,30 @@ func (fs *fileStore) SkipMsgs(seq uint64, num uint64) error {
 }
 
 // FlushAllPending flushes all data that was still pending to be written.
-func (fs *fileStore) FlushAllPending() {
+func (fs *fileStore) FlushAllPending() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	fs.checkAndFlushLastBlock()
+	// Return previous write errors immediately.
+	if fs.werr != nil {
+		return fs.werr
+	}
+	if fs.syncOnFlush.Load() {
+		fs.mu.Unlock()
+		fs.syncBlocks()
+		fs.mu.Lock()
+		return fs.werr
+	}
+	return fs.checkAndFlushLastBlock()
 }
 
 // Lock should be held.
-func (fs *fileStore) rebuildFirst() {
+func (fs *fileStore) rebuildFirst() error {
 	if len(fs.blks) == 0 {
-		return
+		return nil
 	}
 	fmb := fs.blks[0]
 	if fmb == nil {
-		return
+		return nil
 	}
 
 	ld, _, _ := fmb.rebuildState()
@@ -5033,11 +5870,17 @@ func (fs *fileStore) rebuildFirst() {
 	fmb.mu.RUnlock()
 	if isEmpty {
 		fmb.mu.Lock()
-		fs.removeMsgBlock(fmb)
+		err := fs.forceRemoveMsgBlock(fmb)
 		fmb.mu.Unlock()
+		if err != nil {
+			return err
+		}
 	}
-	fs.selectNextFirst()
+	if err := fs.selectNextFirst(); err != nil {
+		return err
+	}
 	fs.rebuildStateLocked(ld)
+	return nil
 }
 
 // Optimized helper function to return first sequence.
@@ -5065,10 +5908,20 @@ func (fs *fileStore) firstSeqForSubj(subj string) (uint64, error) {
 		fs.mu.Unlock()
 
 		mb.mu.Lock()
+		// If marked closed, the block is already gone.
+		if mb.closed {
+			mb.mu.Unlock()
+			fs.mu.Lock()
+			continue
+		}
+		needsCleanup := mb.cache == nil
 		var shouldExpire bool
 		if mb.fssNotLoaded() {
 			// Make sure we have fss loaded.
 			if err := mb.loadMsgsWithLock(); err != nil {
+				if needsCleanup {
+					mb.finishedWithCache()
+				}
 				mb.mu.Unlock()
 				// Re-acquire fs lock
 				fs.mu.Lock()
@@ -5081,8 +5934,12 @@ func (fs *fileStore) firstSeqForSubj(subj string) (uint64, error) {
 
 		bsubj := stringToBytes(subj)
 		if ss, ok := mb.fss.Find(bsubj); ok && ss != nil {
+			var err error
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(subj, ss)
+				err = mb.recalculateForSubj(subj, ss)
+			}
+			if needsCleanup {
+				mb.finishedWithCache()
 			}
 			mb.mu.Unlock()
 			// Re-acquire fs lock
@@ -5093,13 +5950,16 @@ func (fs *fileStore) firstSeqForSubj(subj string) (uint64, error) {
 					info.fblk = i
 				}
 			}
+			if err != nil {
+				return 0, err
+			}
 			return ss.First, nil
 		}
 		// If we did not find it and we loaded this msgBlock try to expire as long as not the last.
 		if shouldExpire {
 			// Expire this cache before moving on.
 			mb.tryForceExpireCacheLocked()
-		} else {
+		} else if needsCleanup {
 			mb.finishedWithCache()
 		}
 		mb.mu.Unlock()
@@ -5111,12 +5971,12 @@ func (fs *fileStore) firstSeqForSubj(subj string) (uint64, error) {
 
 // Will check the msg limit and drop firstSeq msg if needed.
 // Lock should be held.
-func (fs *fileStore) enforceMsgLimit() {
+func (fs *fileStore) enforceMsgLimit() error {
 	if fs.cfg.Discard != DiscardOld {
-		return
+		return nil
 	}
 	if fs.cfg.MaxMsgs <= 0 || fs.state.Msgs <= uint64(fs.cfg.MaxMsgs) {
-		return
+		return nil
 	}
 	for nmsgs := fs.state.Msgs; nmsgs > uint64(fs.cfg.MaxMsgs); nmsgs = fs.state.Msgs {
 		// If the first block can be removed fully, purge it entirely without needing to walk sequences.
@@ -5126,25 +5986,29 @@ func (fs *fileStore) enforceMsgLimit() {
 			msgs := fmb.msgs
 			fmb.mu.RUnlock()
 			if nmsgs-msgs > uint64(fs.cfg.MaxMsgs) {
-				fs.purgeMsgBlock(fmb)
+				if err := fs.purgeMsgBlock(fmb, nil); err != nil {
+					return err
+				}
 				continue
 			}
 		}
-		if removed, err := fs.deleteFirstMsg(); err != nil || !removed {
-			fs.rebuildFirst()
-			return
+		if removed, err := fs.deleteFirstMsg(); err != nil {
+			return err
+		} else if !removed {
+			return fs.rebuildFirst()
 		}
 	}
+	return nil
 }
 
 // Will check the bytes limit and drop msgs if needed.
 // Lock should be held.
-func (fs *fileStore) enforceBytesLimit() {
+func (fs *fileStore) enforceBytesLimit() error {
 	if fs.cfg.Discard != DiscardOld {
-		return
+		return nil
 	}
 	if fs.cfg.MaxBytes <= 0 || fs.state.Bytes <= uint64(fs.cfg.MaxBytes) {
-		return
+		return nil
 	}
 	for bs := fs.state.Bytes; bs > uint64(fs.cfg.MaxBytes); bs = fs.state.Bytes {
 		// If the first block can be removed fully, purge it entirely without needing to walk sequences.
@@ -5154,22 +6018,26 @@ func (fs *fileStore) enforceBytesLimit() {
 			bytes := fmb.bytes
 			fmb.mu.RUnlock()
 			if bs-bytes > uint64(fs.cfg.MaxBytes) {
-				fs.purgeMsgBlock(fmb)
+				if err := fs.purgeMsgBlock(fmb, nil); err != nil {
+					return err
+				}
 				continue
 			}
 		}
-		if removed, err := fs.deleteFirstMsg(); err != nil || !removed {
-			fs.rebuildFirst()
-			return
+		if removed, err := fs.deleteFirstMsg(); err != nil {
+			return err
+		} else if !removed {
+			return fs.rebuildFirst()
 		}
 	}
+	return nil
 }
 
 // Will make sure we have limits honored for max msgs per subject on recovery or config update.
 // We will make sure to go through all msg blocks etc. but in practice this
 // will most likely only be the last one, so can take a more conservative approach.
 // Lock should be held.
-func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
+func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) error {
 	start := time.Now()
 	defer func() {
 		if took := time.Since(start); took > time.Minute {
@@ -5214,10 +6082,14 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 		fs.psim, fs.tsl = fs.psim.Empty(), 0
 		for _, mb := range fs.blks {
 			ld, _, err := mb.rebuildState()
-			if err != nil && ld != nil {
+			if err != nil {
+				return err
+			} else if ld != nil {
 				fs.addLostData(ld)
 			}
-			fs.populateGlobalPerSubjectInfo(mb)
+			if err = fs.populateGlobalPerSubjectInfo(mb); err != nil {
+				return err
+			}
 		}
 		// Rebuild fs state too.
 		fs.rebuildStateLocked(nil)
@@ -5240,7 +6112,7 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 
 	// If nothing to do then stop.
 	if fblk == math.MaxUint32 {
-		return
+		return nil
 	}
 
 	// Collect all the msgBlks we alter.
@@ -5255,7 +6127,10 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 			continue
 		}
 		mb.mu.Lock()
-		mb.ensurePerSubjectInfoLoaded()
+		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+			mb.mu.Unlock()
+			return err
+		}
 		// It isn't safe to intersect mb.fss directly, because removeMsgViaLimits modifies it
 		// during the iteration, which can cause us to miss keys. We won't copy the entire
 		// SimpleState structs though but rather just take pointers for speed.
@@ -5265,15 +6140,19 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 			return true
 		})
 		mb.mu.Unlock()
+		var ierr error
 		stree.LazyIntersect(needAttention, fss, func(subj []byte, total *uint64, ssptr **SimpleState) {
-			if ssptr == nil || total == nil {
+			if ssptr == nil || total == nil || ierr != nil {
 				return
 			}
 			ss := *ssptr
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
 				mb.mu.Lock()
-				mb.recalculateForSubj(bytesToString(subj), ss)
+				ierr = mb.recalculateForSubj(bytesToString(subj), ss)
 				mb.mu.Unlock()
+				if ierr != nil {
+					return
+				}
 			}
 			for first := ss.First; *total > maxMsgsPer && first <= ss.Last; {
 				m, _, err := mb.firstMatching(bytesToString(subj), false, first, &sm)
@@ -5287,6 +6166,9 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 				}
 			}
 		})
+		if ierr != nil {
+			return ierr
+		}
 	}
 
 	// Expire the cache if we can.
@@ -5297,6 +6179,7 @@ func (fs *fileStore) enforceMsgPerSubjectLimit(fireCallback bool) {
 		}
 		mb.mu.Unlock()
 	}
+	return nil
 }
 
 // Lock should be held.
@@ -5331,12 +6214,7 @@ func (fs *fileStore) removePerSubject(subj string) uint64 {
 	bsubj := stringToBytes(subj)
 	if info, ok := fs.psim.Find(bsubj); ok {
 		info.total--
-		if info.total == 1 {
-			// This is only correct if the last message for this subject still exists and was
-			// not removed. The 2.12 line can't handle this better sadly, 2.14+ persists both
-			// fblk and lblk, so it does not contain this block.
-			info.fblk = info.lblk
-		} else if info.total == 0 {
+		if info.total == 0 {
 			if _, ok = fs.psim.Delete(bsubj); ok {
 				fs.tsl -= len(subj)
 				return 0
@@ -5364,10 +6242,14 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	}
 
 	fsLock()
+	defer fsUnlock()
 
 	if fs.isClosed() {
-		fsUnlock()
 		return false, ErrStoreClosed
+	}
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return false, err
 	}
 	// If in encrypted mode negate secure rewrite here.
 	if secure && fs.prf != nil {
@@ -5380,37 +6262,49 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		if seq <= fs.state.LastSeq {
 			err = ErrStoreMsgNotFound
 		}
-		fsUnlock()
 		return false, err
 	}
 
+	return fs.removeMsgFromBlock(mb, seq, secure, viaLimits)
+}
+
+// Remove a message from the given block, optionally rewriting the mb file.
+// fs lock should be held.
+func (fs *fileStore) removeMsgFromBlock(mb *msgBlock, seq uint64, secure, viaLimits bool) (removed bool, rerr error) {
 	mb.mu.Lock()
 
 	// See if we are closed or the sequence number is still relevant or if we know its deleted.
 	if mb.closed || seq < atomic.LoadUint64(&mb.first.seq) || mb.dmap.Exists(seq) {
 		mb.mu.Unlock()
-		fsUnlock()
 		return false, nil
 	}
+
+	// Persist any write errors.
+	defer func() {
+		if rerr != nil {
+			fs.setWriteErr(rerr)
+		}
+	}()
 
 	fifo := seq == atomic.LoadUint64(&mb.first.seq)
 	isLastBlock := mb == fs.lmb
 	isEmpty := mb.msgs == 1 // ... about to be zero though.
 
 	// We used to not have to load in the messages except with callbacks or the filtered subject state (which is now always on).
-	// Now just load regardless.
+	// Only load from disk if the cache is not already in memory, cacheNotLoaded will also revive a weakly held cache.
 	// TODO(dlc) - Figure out a way not to have to load it in, we need subject tracking outside main data block.
-	var didLoad bool
+	needsCleanup := mb.cache == nil
 	if mb.cacheNotLoaded() {
 		if err := mb.loadMsgsWithLock(); err != nil {
+			if needsCleanup {
+				mb.finishedWithCache()
+			}
 			mb.mu.Unlock()
-			fsUnlock()
 			return false, err
 		}
-		didLoad = true
 	}
 	finishedWithCache := func() {
-		if didLoad {
+		if needsCleanup {
 			mb.finishedWithCache()
 		}
 	}
@@ -5426,9 +6320,8 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	if err != nil {
 		finishedWithCache()
 		mb.mu.Unlock()
-		fsUnlock()
 		// Mimic err behavior from above check to dmap. No error returned if already removed.
-		if err == errDeletedMsg {
+		if err == ErrStoreMsgNotFound || err == errDeletedMsg {
 			err = nil
 		}
 		return false, err
@@ -5450,13 +6343,15 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		mb.mu.Unlock() // Only safe way to checkLastBlock is to unlock here...
 		lmb, err := fs.checkLastBlock(emptyRecordLen)
 		if err != nil {
+			mb.mu.Lock()
 			finishedWithCache()
-			fsUnlock()
+			mb.mu.Unlock()
 			return false, err
 		}
 		if err := lmb.writeTombstone(seq, ts); err != nil {
+			mb.mu.Lock()
 			finishedWithCache()
-			fsUnlock()
+			mb.mu.Unlock()
 			return false, err
 		}
 		mb.mu.Lock() // We'll need the lock back to carry on safely.
@@ -5470,18 +6365,24 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 
 	// Must always perform the erase, even if the block is empty as it could contain tombstones.
 	if secure {
+		// The cache may have been expired or recycled while we dropped mb.mu above.
+		if mb.cacheNotLoaded() {
+			if err := mb.loadMsgsWithLock(); err != nil {
+				finishedWithCache()
+				mb.mu.Unlock()
+				return false, err
+			}
+		}
 		// Grab record info, but use the pre-computed record length.
 		ri, _, _, err := mb.slotInfo(int(seq - mb.cache.fseq))
 		if err != nil {
 			finishedWithCache()
 			mb.mu.Unlock()
-			fsUnlock()
 			return false, err
 		}
 		if err := mb.eraseMsg(seq, int(ri), int(msz), isLastBlock); err != nil {
 			finishedWithCache()
 			mb.mu.Unlock()
-			fsUnlock()
 			return false, err
 		}
 	}
@@ -5513,10 +6414,18 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	fs.dirty++
 
 	// If we are tracking subjects here make sure we update that accounting.
-	mb.ensurePerSubjectInfoLoaded()
+	if err = mb.ensurePerSubjectInfoLoaded(); err != nil {
+		finishedWithCache()
+		mb.mu.Unlock()
+		return false, err
+	}
 
 	// If we are tracking multiple subjects here make sure we update that accounting.
-	mb.removeSeqPerSubject(subj, seq)
+	if _, err = mb.removeSeqPerSubject(subj, seq); err != nil {
+		finishedWithCache()
+		mb.mu.Unlock()
+		return false, err
+	}
 	fs.removePerSubject(subj)
 	if fs.ttls != nil && ttl > 0 {
 		expires := time.Duration(ts) + (time.Second * time.Duration(ttl))
@@ -5544,7 +6453,11 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		// Note that we do not have to store empty records for the deleted, so don't use to calculate.
 		// TODO(dlc) - This should not be inline, should kick the sync routine.
 		if !isLastBlock && mb.shouldCompactInline() {
-			mb.compact()
+			if err = mb.compact(); err != nil {
+				finishedWithCache()
+				mb.mu.Unlock()
+				return false, err
+			}
 		}
 	}
 
@@ -5560,7 +6473,11 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	var firstSeqNeedsUpdate bool
 	if isEmpty {
 		// This writes tombstone iff mb == lmb, so no need to do above.
-		fs.removeMsgBlock(mb)
+		if err = fs.removeMsgBlock(mb); err != nil {
+			finishedWithCache()
+			mb.mu.Unlock()
+			return false, err
+		}
 		firstSeqNeedsUpdate = seq == fs.state.FirstSeq
 	}
 	finishedWithCache()
@@ -5570,7 +6487,9 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 	// then we need to jump message blocks. We will also write the index so
 	// we don't lose track of the first sequence.
 	if firstSeqNeedsUpdate {
-		fs.selectNextFirst()
+		if err = fs.selectNextFirst(); err != nil {
+			return false, err
+		}
 	}
 
 	if cb := fs.scb; cb != nil {
@@ -5580,15 +6499,57 @@ func (fs *fileStore) removeMsg(seq uint64, secure, viaLimits, needFSLock bool) (
 		delta := int64(msz)
 		cb(-1, -delta, seq, subj)
 
-		if !needFSLock {
-			fs.mu.Lock()
-		}
-	} else if needFSLock {
-		// We acquired it so release it.
-		fs.mu.Unlock()
+		fs.mu.Lock()
 	}
 
 	return true, nil
+}
+
+// Remove all messages in the range [first, last]
+// If agg is set the storage updates for fully removed blocks are aggregated.
+// Lock should be held.
+func (fs *fileStore) removeMsgsInRange(first, last uint64, viaLimits bool, agg *storeUpdateAgg) error {
+	last = min(last, fs.state.LastSeq)
+	if first > last {
+		return nil
+	}
+
+	firstBlock := sort.Search(len(fs.blks), func(i int) bool {
+		return atomic.LoadUint64(&fs.blks[i].last.seq) >= first
+	})
+	if firstBlock >= len(fs.blks) {
+		return nil
+	}
+
+	for i := firstBlock; i < len(fs.blks); {
+		mb := fs.blks[i]
+		mbFirstSeq := atomic.LoadUint64(&mb.first.seq)
+		mbLastSeq := atomic.LoadUint64(&mb.last.seq)
+		if mbFirstSeq > last {
+			break
+		}
+		if mbFirstSeq >= first && mbLastSeq <= last && mb.numPriorTombs() == 0 {
+			// If this block stores no tombstones for previous blocks,
+			// and its sequences are within the range to be removed,
+			// we can get rid of the block entirely. To do that we use
+			// purgeMgsBlock, which also removes the block from fs.blks.
+			// After purgeMsgBlock, i will be the index of the following
+			// msgBlock, if any. Therefore, continue without incrementing i.
+			if err := fs.purgeMsgBlock(mb, agg); err != nil {
+				return err
+			}
+		} else {
+			from := max(first, mbFirstSeq)
+			to := min(last, mbLastSeq)
+			for seq := from; seq <= to; seq++ {
+				if _, err := fs.removeMsgFromBlock(mb, seq, false, viaLimits); err != nil {
+					return err
+				}
+			}
+			i++
+		}
+	}
+	return nil
 }
 
 // Tests whether we should try to compact this block while inline removing msgs.
@@ -5609,8 +6570,8 @@ func (mb *msgBlock) shouldCompactSync() bool {
 
 // This will compact and rewrite this block. This version will not process any tombstone cleanup.
 // Write lock needs to be held.
-func (mb *msgBlock) compact() {
-	mb.compactWithFloor(0)
+func (mb *msgBlock) compact() error {
+	return mb.compactWithFloor(0, nil)
 }
 
 // This will compact and rewrite this block. This should only be called when we know we want to rewrite this block.
@@ -5618,7 +6579,7 @@ func (mb *msgBlock) compact() {
 // writing new messages. We will silently bail on any issues with the underlying block and let someone else detect.
 // if fseq > 0 we will attempt to cleanup stale tombstones.
 // Write lock needs to be held.
-func (mb *msgBlock) compactWithFloor(floor uint64) error {
+func (mb *msgBlock) compactWithFloor(floor uint64, fsDmap *interiorDeletes) error {
 	wasLoaded := mb.cache != nil && mb.cacheAlreadyLoaded()
 	if !wasLoaded {
 		if err := mb.loadMsgsWithLock(); err != nil {
@@ -5635,6 +6596,7 @@ func (mb *msgBlock) compactWithFloor(floor uint64) error {
 	var le = binary.LittleEndian
 	var firstSet bool
 	var last uint64
+	var lastTime int64
 	var msgs uint64
 
 	fseq := atomic.LoadUint64(&mb.first.seq)
@@ -5672,7 +6634,9 @@ func (mb *msgBlock) compactWithFloor(floor uint64) error {
 				// If this entry is for a lower seq than ours then keep around.
 				// We also check that it is greater than our floor. Floor is zero on normal
 				// calls to compact.
-				if seq < fseq && seq >= floor {
+				// If the global delete map is set, check if a tombstone is still
+				// referencing a message in another block. If not, it can be removed.
+				if seq < fseq && seq >= floor && (fsDmap == nil || fsDmap.Exists(seq)) {
 					nbuf = append(nbuf, buf[index:index+rl]...)
 				}
 			} else {
@@ -5684,9 +6648,7 @@ func (mb *msgBlock) compactWithFloor(floor uint64) error {
 					atomic.StoreUint64(&mb.first.seq, seq)
 				}
 				if seq >= last {
-					last = seq
-					atomic.StoreUint64(&mb.last.seq, last)
-					mb.last.ts = ts
+					last, lastTime = seq, ts
 				}
 			}
 		}
@@ -5723,20 +6685,20 @@ func (mb *msgBlock) compactWithFloor(floor uint64) error {
 
 	// We will write to a new file and mv/rename it in case of failure.
 	mfn := filepath.Join(mb.fs.fcfg.StoreDir, msgDir, fmt.Sprintf(newScan, mb.index))
-	<-dios
-	err := os.WriteFile(mfn, nbuf, defaultFilePerms)
-	dios <- struct{}{}
-	if err != nil {
-		os.Remove(mfn)
-		return err
-	}
-	if err := os.Rename(mfn, mb.mfn); err != nil {
-		os.Remove(mfn)
+	sync := mb.fs.syncAlways.Load() || mb.fs.syncOnFlush.Load()
+	if err := writeAtomicallyWithTemp(mb.fs.dios, mfn, mb.mfn, nbuf, defaultFilePerms, sync); err != nil {
 		return err
 	}
 
-	// Make sure to sync
-	mb.needSync = true
+	// Block selection reads last.seq without mb.mu, so publish it only
+	// after the replacement file is installed.
+	if msgs > 0 {
+		atomic.StoreUint64(&mb.last.seq, last)
+		mb.last.ts = lastTime
+	}
+
+	// Make sure to sync if we have not done so yet
+	mb.needSync = !sync
 
 	// Capture the updated rbytes.
 	if rbytes := uint64(len(nbuf)); rbytes == mb.rbytes {
@@ -5861,14 +6823,13 @@ func (mb *msgBlock) kickFlusher() {
 	kickFlusher(mb.fch)
 }
 
-func (mb *msgBlock) setInFlusher() {
+func (mb *msgBlock) clearInFlusher(fch chan struct{}) {
 	mb.mu.Lock()
-	mb.flusher = true
-	mb.mu.Unlock()
-}
-
-func (mb *msgBlock) clearInFlusher() {
-	mb.mu.Lock()
+	// A newer flush loop took over after ours was stopped.
+	if mb.fch != fch {
+		mb.mu.Unlock()
+		return
+	}
 	mb.flusher = false
 	if mb.qch != nil {
 		close(mb.qch)
@@ -5883,8 +6844,7 @@ func (mb *msgBlock) clearInFlusher() {
 
 // flushLoop watches for messages, index info, or recently closed msg block updates.
 func (mb *msgBlock) flushLoop(fch, qch chan struct{}) {
-	mb.setInFlusher()
-	defer mb.clearInFlusher()
+	defer mb.clearInFlusher(fch)
 
 	for {
 		select {
@@ -5909,7 +6869,8 @@ func (mb *msgBlock) flushLoop(fch, qch chan struct{}) {
 					ts *= 2
 				}
 
-				mb.flushPendingMsgs()
+				// Ignore error here, the error is persisted as mb.werr and will be bubbled up later.
+				_ = mb.flushPendingMsgs()
 			}
 
 			// Check if we are no longer the last message block. If we are
@@ -6061,11 +7022,17 @@ func (mb *msgBlock) truncate(tseq uint64, ts int64) (nmsgs, nbytes uint64, err e
 			return 0, 0, err
 		}
 	} else if mb.mfd != nil {
-		mb.mfd.Truncate(eof)
-		mb.mfd.Sync()
+		if err = mb.mfd.Truncate(eof); err != nil {
+			return 0, 0, err
+		}
+		if err = mb.mfd.Sync(); err != nil {
+			return 0, 0, err
+		}
 		// Update our checksum.
 		var lchk [8]byte
-		mb.mfd.ReadAt(lchk[:], eof-8)
+		if _, err = mb.mfd.ReadAt(lchk[:], eof-8); err != nil {
+			return 0, 0, err
+		}
 		copy(mb.lchk[0:], lchk[:])
 	} else {
 		return 0, 0, fmt.Errorf("failed to truncate msg block %d, file not open", mb.index)
@@ -6079,7 +7046,9 @@ func (mb *msgBlock) truncate(tseq uint64, ts int64) (nmsgs, nbytes uint64, err e
 	mb.clearCacheAndOffset()
 
 	// Redo per subject info for this block.
-	mb.resetPerSubjectInfo()
+	if err = mb.resetPerSubjectInfo(); err != nil {
+		return purged, bytes, err
+	}
 
 	// Load msgs again.
 	return purged, bytes, mb.loadMsgsWithLock()
@@ -6130,7 +7099,7 @@ func (mb *msgBlock) selectNextFirst() {
 // Select the next FirstSeq
 // Also cleans up empty blocks at the start only containing tombstones.
 // Lock should be held.
-func (fs *fileStore) selectNextFirst() {
+func (fs *fileStore) selectNextFirst() error {
 	if len(fs.blks) > 0 {
 		for len(fs.blks) > 1 {
 			mb := fs.blks[0]
@@ -6140,8 +7109,11 @@ func (fs *fileStore) selectNextFirst() {
 				mb.mu.Unlock()
 				break
 			}
-			fs.forceRemoveMsgBlock(mb)
+			err := fs.forceRemoveMsgBlock(mb)
 			mb.mu.Unlock()
+			if err != nil {
+				return err
+			}
 		}
 		mb := fs.blks[0]
 		mb.mu.RLock()
@@ -6159,6 +7131,7 @@ func (fs *fileStore) selectNextFirst() {
 	}
 	// Mark first as moved. Plays into tombstone cleanup for syncBlocks.
 	fs.firstMoved = true
+	return nil
 }
 
 // Lock should be held.
@@ -6211,6 +7184,7 @@ func (mb *msgBlock) clearCache() {
 	buf := mbcache.buf
 	mb.cache = nil
 	mb.ecache.Set(nil)
+	mbcache.stopRecycle()
 	recycleMsgBlockBuf(buf)
 }
 
@@ -6254,6 +7228,10 @@ func (mb *msgBlock) tryExpireWriteCache() []byte {
 		// Clear last write time since we now are about to move on to a new lmb.
 		mb.lwts = 0
 		return buf[:0]
+	}
+	// The cache may have expired above without recycling the buffer.
+	if mb.cache == nil && !nra {
+		recycleMsgBlockBuf(buf)
 	}
 	return nil
 }
@@ -6309,6 +7287,7 @@ func (mb *msgBlock) tryExpireCacheLocked() {
 	// If we are here we will at least expire the core msg buffer.
 	// We need to capture offset in case we do a write next before a full load.
 	if mb.cache != nil {
+		mb.cache.stopRecycle()
 		if !mb.cache.nra {
 			recycleMsgBlockBuf(mb.cache.buf)
 		}
@@ -6323,7 +7302,7 @@ func (mb *msgBlock) tryExpireCacheLocked() {
 }
 
 func (fs *fileStore) startAgeChk() {
-	if fs.ageChk != nil {
+	if fs.recovering || fs.ageChk != nil {
 		return
 	}
 	if fs.cfg.MaxAge != 0 || fs.ttls != nil {
@@ -6333,6 +7312,9 @@ func (fs *fileStore) startAgeChk() {
 
 // Lock should be held.
 func (fs *fileStore) resetAgeChk(delta int64) {
+	if fs.recovering || fs.isClosed() {
+		return
+	}
 	// If we're already expiring messages, it will make sure to reset.
 	// Don't trigger again, as that could result in many expire goroutines.
 	if fs.ageChkRun {
@@ -6416,6 +7398,11 @@ func (fs *fileStore) expireMsgs() {
 	var sm *StoreMsg
 
 	fs.mu.Lock()
+	if fs.recovering || fs.isClosed() {
+		fs.cancelAgeChk()
+		fs.mu.Unlock()
+		return
+	}
 	maxAge := int64(fs.cfg.MaxAge)
 	minAge := ats.AccessTime() - maxAge
 	rmcb := fs.rmcb
@@ -6482,7 +7469,17 @@ func (fs *fileStore) expireMsgs() {
 	// Remove messages collected by THW.
 	if !sdmEnabled {
 		for _, rm := range rmSeqs {
-			fs.removeMsg(rm.Seq, false, false, false)
+			removed, err := fs.removeMsg(rm.Seq, false, false, false)
+			// The message may already be gone, removed out of band by a purge, a rollup,
+			// a compact or a truncate, none of which consult the THW. Drop the entry in
+			// that case, otherwise it is collected again on every pass forever. A genuine
+			// removal failure (write error, closed store) keeps the entry so it is retried.
+			if !removed && (err == nil || err == ErrStoreMsgNotFound || err == ErrStoreEOF) {
+				fs.ttls.Remove(rm.Seq, rm.Expires)
+				// The removal that orphaned the entry may already have been flushed, so
+				// mark the state dirty or the pruned wheel never reaches thw.db.
+				fs.dirty++
+			}
 		}
 	} else {
 		// THW is unordered, so must sort by sequence and must not be holding the lock.
@@ -6505,6 +7502,7 @@ func (fs *fileStore) expireMsgs() {
 			sm, _ = fs.msgForSeqLocked(rm.Seq, &smv, false)
 			if sm == nil {
 				fs.ttls.Remove(rm.Seq, rm.Expires)
+				fs.dirty++
 				fs.mu.Unlock()
 				continue
 			}
@@ -6594,7 +7592,7 @@ func (fs *fileStore) runMsgScheduling() {
 	defer fs.mu.Unlock()
 
 	// If scheduling is enabled, but handler isn't set up yet. Try again later.
-	if fs.scheduling == nil {
+	if fs.scheduling == nil || fs.scheduling.paused {
 		return
 	}
 	if fs.pmsgcb == nil {
@@ -6603,10 +7601,16 @@ func (fs *fileStore) runMsgScheduling() {
 	}
 	fs.scheduling.running = true
 
-	scheduledMsgs := fs.scheduling.getScheduledMessages(func(seq uint64, smv *StoreMsg) *StoreMsg {
-		sm, _ := fs.msgForSeqLocked(seq, smv, false)
-		return sm
-	})
+	scheduledMsgs := fs.scheduling.getScheduledMessages(
+		func(seq uint64, smv *StoreMsg) *StoreMsg {
+			sm, _ := fs.msgForSeqLocked(seq, smv, false)
+			return sm
+		},
+		func(subj string, smv *StoreMsg) *StoreMsg {
+			sm, _ := fs.loadLastLocked(subj, smv)
+			return sm
+		},
+	)
 	if len(scheduledMsgs) > 0 {
 		fs.mu.Unlock()
 		for _, msg := range scheduledMsgs {
@@ -6620,44 +7624,77 @@ func (fs *fileStore) runMsgScheduling() {
 }
 
 // Lock should be held.
-func (fs *fileStore) checkAndFlushLastBlock() {
+func (fs *fileStore) checkAndFlushLastBlock() error {
 	lmb := fs.lmb
 	if lmb == nil {
-		return
+		return nil
 	}
-	if lmb.pendingWriteSize() > 0 {
-		// Since fs lock is held need to pull this apart in case we need to rebuild state.
-		lmb.mu.Lock()
-		ld, _ := lmb.flushPendingMsgsLocked()
+	lmb.mu.Lock()
+	if err := lmb.werr; err != nil {
 		lmb.mu.Unlock()
-		if ld != nil {
-			fs.rebuildStateLocked(ld)
-		}
+		return err
 	}
+
+	if lmb.pendingWriteSizeLocked() == 0 {
+		lmb.mu.Unlock()
+		return nil
+	}
+	ld, err := lmb.flushPendingMsgsLocked()
+	lmb.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	// Since fs lock is held need to unlock the mb in case we need to rebuild state.
+	if ld != nil {
+		fs.rebuildStateLocked(ld)
+	}
+	return nil
 }
 
 // This will check all the checksums on messages and report back any sequence numbers with errors.
-func (fs *fileStore) checkMsgs() *LostStreamData {
+func (fs *fileStore) checkMsgs() (*LostStreamData, error) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	fs.checkAndFlushLastBlock()
+	var firstErr error
+	storeErr := func(err error) error {
+		fs.warn("checkMsgs: %v", err)
+		if firstErr == nil {
+			firstErr = err
+		}
+		return err
+	}
+
+	if err := fs.checkAndFlushLastBlock(); err != nil {
+		return nil, storeErr(fmt.Errorf("flush of last block failed: %w", err))
+	}
 
 	// Clear any global subject state.
 	fs.psim, fs.tsl = fs.psim.Empty(), 0
 
 	for _, mb := range fs.blks {
 		// Make sure encryption loaded if needed for the block.
-		fs.loadEncryptionForMsgBlock(mb)
+		if err := fs.loadEncryptionForMsgBlock(mb); err != nil {
+			_ = storeErr(fmt.Errorf("loading encryption for block %d failed: %w", mb.index, err))
+			continue
+		}
 		// FIXME(dlc) - check tombstones here too?
-		if ld, _, err := mb.rebuildState(); err != nil && ld != nil {
+		ld, _, err := mb.rebuildState()
+		if err != nil {
+			_ = storeErr(fmt.Errorf("rebuildState for block %d failed: %w", mb.index, err))
+			continue
+		}
+		if ld != nil {
 			// Rebuild fs state too.
 			fs.rebuildStateLocked(ld)
 		}
-		fs.populateGlobalPerSubjectInfo(mb)
+		if err = fs.populateGlobalPerSubjectInfo(mb); err != nil {
+			_ = storeErr(fmt.Errorf("populating per-subject info for block %d failed: %w", mb.index, err))
+			continue
+		}
 	}
 
-	return fs.ld
+	return fs.ld, firstErr
 }
 
 // Lock should be held.
@@ -6668,9 +7705,9 @@ func (mb *msgBlock) enableForWriting(fip bool) error {
 	if mb.mfd != nil {
 		return nil
 	}
-	<-dios
+	mb.fs.dios.acquire()
 	mfd, err := os.OpenFile(mb.mfn, os.O_CREATE|os.O_RDWR, defaultFilePerms)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 	if err != nil {
 		return fmt.Errorf("error opening msg block file [%q]: %v", mb.mfn, err)
 	}
@@ -6708,7 +7745,36 @@ func (mb *msgBlock) writeMsgRecord(rl, seq uint64, subj string, mhdr, msg []byte
 // Will write the message record to the underlying message block.
 // filestore lock will be held.
 // mb lock should be held.
-func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg []byte, ts int64, flush, kick bool) error {
+func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg []byte, ts int64, flush, kick bool) (rerr error) {
+	// Return previous write errors immediately.
+	if mb.werr != nil {
+		return mb.werr
+	}
+	// Persist any returned errors to be used in the future.
+	defer func() {
+		if rerr != nil && mb.werr == nil {
+			// Read/decode errors surfaced from existing on-disk data are not write failures.
+			// Log and continue instead of disabling writes.
+			if isReadErr(rerr) {
+				mb.fs.rateLimitWarn("Ignoring non-write error: %v", rerr)
+				assert.Unreachable("Filestore msg block encountered read error", map[string]any{
+					"name":     mb.fs.cfg.Name,
+					"mb.index": mb.index,
+					"err":      rerr,
+					"stack":    string(debug.Stack()),
+				})
+				return
+			}
+			mb.werr = rerr
+			assert.Unreachable("Filestore msg block encountered write error", map[string]any{
+				"name":     mb.fs.cfg.Name,
+				"mb.index": mb.index,
+				"err":      rerr,
+				"stack":    string(debug.Stack()),
+			})
+		}
+	}()
+
 	// Enable for writing if our mfd is not open.
 	if mb.mfd == nil {
 		if err := mb.enableForWriting(flush && kick); err != nil {
@@ -6749,11 +7815,13 @@ func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg 
 	// from the next pool size up to save us from reallocating in append() below.
 	if nsz := len(mb.cache.buf) + int(rl); cap(mb.cache.buf) < nsz {
 		prev := mb.cache.buf
+		mb.cache.stopRecycle()
 		mb.cache.buf = getMsgBlockBuf(nsz)
 		if prev != nil {
 			mb.cache.buf = mb.cache.buf[:copy(mb.cache.buf[:nsz], prev)]
 			recycleMsgBlockBuf(prev)
 		}
+		mb.cache.registerRecycle()
 	}
 
 	// Indexing
@@ -6841,9 +7909,12 @@ func (mb *msgBlock) writeMsgRecordLocked(rl, seq uint64, subj string, mhdr, msg 
 	}
 
 	fch, werr := mb.fch, mb.werr
+	if werr != nil {
+		return werr
+	}
 
 	// If we should be flushing, or had a write error, do so here.
-	if (flush && mb.fs.fip) || werr != nil {
+	if flush && mb.fs.fip {
 		ld, err := mb.flushPendingMsgsLocked()
 		if ld != nil {
 			// We have the mb lock here, this needs the mb locks so do in its own go routine.
@@ -6898,7 +7969,7 @@ func (mb *msgBlock) closeFDsLocked() error {
 
 func (mb *msgBlock) closeFDsLockedNoCheck() {
 	if mb.mfd != nil {
-		mb.mfd.Close()
+		_ = mb.mfd.Close()
 		mb.mfd = nil
 	}
 }
@@ -6975,7 +8046,7 @@ func (fs *fileStore) checkLastBlock(rl uint64) (lmb *msgBlock, err error) {
 func (fs *fileStore) writeMsgRecord(seq uint64, ts int64, subj string, hdr, msg []byte) (uint64, error) {
 	// Get size for this message.
 	rl := fileStoreMsgSize(subj, hdr, msg)
-	if rl&hbit != 0 || rl > rlBadThresh {
+	if isFileStoreMsgTooLarge(rl) {
 		return 0, ErrMsgTooLarge
 	}
 	// Grab our current last message block.
@@ -7031,9 +8102,9 @@ func (mb *msgBlock) recompressOnDiskIfNeeded() error {
 	//    header, in which case we do nothing.
 	// 2. The block will be uncompressed, in which case we will compress it
 	//    and then write it back out to disk, re-encrypting if necessary.
-	<-dios
+	mb.fs.dios.acquire()
 	origBuf, err := os.ReadFile(mb.mfn)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 
 	if err != nil {
 		return fmt.Errorf("failed to read original block from disk: %w", err)
@@ -7048,29 +8119,19 @@ func (mb *msgBlock) recompressOnDiskIfNeeded() error {
 		return err
 	}
 
-	meta := &CompressionInfo{}
-	if _, err := meta.UnmarshalMetadata(origBuf); err != nil {
-		// An error is only returned here if there's a problem with parsing
-		// the metadata. If the file has no metadata at all, no error is
-		// returned and the algorithm defaults to no compression.
-		return fmt.Errorf("failed to read existing metadata header: %w", err)
+	decoded, diskAlg, err := mb.decode(origBuf)
+	if err != nil {
+		return fmt.Errorf("failed to decode original block: %w", err)
 	}
-	if meta.Algorithm == alg {
+	if diskAlg == alg {
 		// The block is already compressed with the chosen algorithm so there
 		// is nothing else to do. This is not a common case, it is here only
 		// to ensure we don't do unnecessary work in case something asked us
 		// to recompress an already compressed block with the same algorithm.
 		return nil
-	} else if alg != NoCompression {
-		// The block is already compressed using some algorithm, so we need
-		// to decompress the block using the existing algorithm before we can
-		// recompress it with the new one.
-		if origBuf, err = meta.Algorithm.Decompress(origBuf); err != nil {
-			return fmt.Errorf("failed to decompress original block: %w", err)
-		}
 	}
 
-	return mb.atomicOverwriteFile(origBuf, true)
+	return mb.atomicOverwriteFile(decoded, true)
 }
 
 // Lock should be held.
@@ -7087,17 +8148,17 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 	// operation if something goes wrong), create a new temporary file. We will
 	// write out the new block here and then swap the files around afterwards
 	// once everything else has succeeded correctly.
-	<-dios
+	mb.fs.dios.acquire()
 	tmpFD, err := os.OpenFile(tmpFN, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, defaultFilePerms)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 
 	if err != nil {
 		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 
 	errorCleanup := func(err error) error {
-		tmpFD.Close()
-		os.Remove(tmpFN)
+		_ = tmpFD.Close()
+		_ = os.Remove(tmpFN)
 		return err
 	}
 
@@ -7158,24 +8219,43 @@ func (mb *msgBlock) atomicOverwriteFile(buf []byte, allowCompress bool) error {
 }
 
 // Lock should be held.
-func (mb *msgBlock) decompressIfNeeded(buf []byte) ([]byte, error) {
+func (mb *msgBlock) decode(buf []byte) ([]byte, StoreCompression, error) {
 	var meta CompressionInfo
 	if n, err := meta.UnmarshalMetadata(buf); err != nil {
 		// There was a problem parsing the metadata header of the block.
 		// If there's no metadata header, an error isn't returned here,
 		// we will instead just use default values of no compression.
-		return nil, err
+		return nil, meta.Algorithm, err
 	} else if n == 0 {
 		// There were no metadata bytes, so we assume the block is not
 		// compressed and return it as-is.
-		return buf, nil
+		return buf, NoCompression, nil
 	} else {
-		// Metadata was present so it's quite likely the block contents
-		// are compressed. If by any chance the metadata claims that the
-		// block is uncompressed, then the input slice is just returned
-		// unmodified.
-		return meta.Algorithm.Decompress(buf[n:])
+		// Metadata was present, so try to decompress the block.
+		decoded, err := meta.Algorithm.Decompress(buf[n:])
+		if err == nil {
+			return decoded, meta.Algorithm, nil
+		}
+		// Decompression failed. Before returning the error, check if the
+		// buffer happens to store a valid uncompressed record.
+		// A record with length 24145251 without headers happens to
+		// collide with a valid compression header "cmp" and
+		// compression algorithm 1 (S2).
+		if meta.Algorithm == S2Compression && len(buf) >= 24145251 {
+			var sm StoreMsg
+			if _, msgErr := mb.msgFromBufNoCopy(buf, &sm, mb.hh); msgErr == nil {
+				return buf, NoCompression, nil
+			}
+		}
+		// Return the original error
+		return nil, meta.Algorithm, err
 	}
+}
+
+// Lock should be held.
+func (mb *msgBlock) decompressIfNeeded(buf []byte) ([]byte, error) {
+	decoded, _, err := mb.decode(buf)
+	return decoded, err
 }
 
 // Lock should be held.
@@ -7209,19 +8289,70 @@ func (mb *msgBlock) ensureRawBytesLoaded() error {
 	return nil
 }
 
+// Lock should be held.
+func (mb *msgBlock) syncFile() error {
+	mb.fs.dios.acquire()
+	defer mb.fs.dios.release()
+	fd, didOpen := mb.mfd, false
+	if fd == nil {
+		var err error
+		fd, err = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		didOpen = true
+	}
+	if err := fd.Sync(); err != nil {
+		// Close fd if we opened it, but ignore its error since sync takes precedence.
+		if didOpen {
+			_ = fd.Close()
+		}
+		return err
+	}
+	if didOpen {
+		return fd.Close()
+	}
+	return nil
+}
+
 // Sync msg and index files as needed. This is called from a timer.
 func (fs *fileStore) syncBlocks() {
+	fs.syncMu.Lock()
+	defer fs.syncMu.Unlock()
+
 	if fs.isClosed() {
 		return
 	}
 	fs.mu.Lock()
+	if err := fs.werr; err != nil {
+		fs.mu.Unlock()
+		return
+	}
 	blks := append([]*msgBlock(nil), fs.blks...)
 	lmb, firstMoved, firstSeq := fs.lmb, fs.firstMoved, fs.state.FirstSeq
 	// Clear first moved.
 	fs.firstMoved = false
 	fs.mu.Unlock()
 
+	storeFsWerr := func(err error) {
+		// A file or directory that no longer exists was removed by a
+		// concurrent purge, compact or delete. Syncing it is moot, not a
+		// write failure.
+		if os.IsNotExist(err) {
+			return
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		fs.setWriteErr(err)
+	}
+
+	var fsDmap *interiorDeletes
+
 	var markDirty bool
+	var needDirSync bool
 	for _, mb := range blks {
 		// Do actual sync. Hold lock for consistency.
 		mb.mu.Lock()
@@ -7229,9 +8360,19 @@ func (fs *fileStore) syncBlocks() {
 			mb.mu.Unlock()
 			continue
 		}
+		// Bubble up an individual block error into the broader filestore.
+		if err := mb.werr; err != nil {
+			mb.mu.Unlock()
+			storeFsWerr(err)
+			continue
+		}
 		// See if we can close FDs due to being idle.
 		if mb.mfd != nil && mb.sinceLastWriteActivity() > closeFDsIdle && mb.pendingWriteSizeLocked() == 0 {
-			mb.dirtyCloseWithRemove(false)
+			if err := mb.dirtyCloseWithRemove(false); err != nil {
+				mb.mu.Unlock()
+				storeFsWerr(err)
+				continue
+			}
 		}
 		// If our first has moved and we are set to noCompact (which is from tombstones),
 		// clear so that we might cleanup tombstones.
@@ -7247,60 +8388,94 @@ func (fs *fileStore) syncBlocks() {
 		}
 
 		// Flush anything that may be pending.
-		mb.flushPendingMsgsLocked()
+		if _, err := mb.flushPendingMsgsLocked(); err != nil {
+			mb.mu.Unlock()
+			storeFsWerr(err)
+			continue
+		}
 		// Check if we need to sync. We will not hold lock during actual sync.
 		needSync := mb.needSync
+		needKeySync, kfn := mb.needKeySync, mb.kfn
+
+		// Reset. Because we let go of the lock, we could write new data to this mb which might or
+		// might not be synced later if we would've reset after letting go of the lock.
+		mb.needSync = false
+		mb.needKeySync = false
 		mb.mu.Unlock()
 
 		// Check if we should compact here.
 		// Need to hold fs lock in case we reference psim when loading in the mb and we may remove this block if truly empty.
 		if needsCompact {
+			// Load a delete map containing only interior deletes.
+			// This is used when compacting to know if tombstones are still relevant,
+			// and if not they can be compacted.
+			if fsDmap == nil {
+				fsDmap = deleteMap(blks)
+			}
 			fs.mu.RLock()
 			mb.mu.Lock()
-			mb.compactWithFloor(firstSeq)
+			// If the block has already been removed in the meantime, we can simply skip.
+			if _, ok := fs.bim[mb.index]; !ok {
+				mb.mu.Unlock()
+				fs.mu.RUnlock()
+				continue
+			}
+			err := mb.compactWithFloor(firstSeq, fsDmap)
 			// If this compact removed all raw bytes due to tombstone cleanup, schedule to remove.
 			shouldRemove := mb.rbytes == 0
+			needSync = mb.needSync
 			mb.mu.Unlock()
 			fs.mu.RUnlock()
+			if err != nil {
+				storeFsWerr(err)
+				continue
+			}
+			needDirSync = needDirSync || needSync || shouldRemove
 
 			// Check if we should remove. This will not be common, so we will re-take fs write lock here vs changing
 			//  it above which we would prefer to be a readlock such that other lookups can occur while compacting this block.
 			if shouldRemove {
 				fs.mu.Lock()
 				mb.mu.Lock()
-				fs.removeMsgBlock(mb)
+				err = fs.removeMsgBlock(mb)
 				mb.mu.Unlock()
 				fs.mu.Unlock()
 				needSync = false
+				if err != nil {
+					storeFsWerr(err)
+					continue
+				}
+			}
+		}
+
+		// Check if we need to sync this block's key file.
+		if needKeySync && kfn != _EMPTY_ {
+			if err := fs.syncFileAndDir(kfn); err != nil {
+				storeFsWerr(err)
+				continue
 			}
 		}
 
 		// Check if we need to sync this block.
 		if needSync {
 			mb.mu.Lock()
-			var fd *os.File
-			var didOpen bool
-			if mb.mfd != nil {
-				fd = mb.mfd
-			} else {
-				<-dios
-				fd, _ = os.OpenFile(mb.mfn, os.O_RDWR, defaultFilePerms)
-				dios <- struct{}{}
-				didOpen = true
-			}
-			// If we have an fd.
-			if fd != nil {
-				canClear := fd.Sync() == nil
-				// If we opened the file close the fd.
-				if didOpen {
-					fd.Close()
-				}
-				// Only clear sync flag on success.
-				if canClear {
-					mb.needSync = false
-				}
+			err := mb.syncFile()
+			if err == nil {
+				mb.needSync = false
 			}
 			mb.mu.Unlock()
+			if err != nil {
+				storeFsWerr(err)
+				continue
+			}
+		}
+	}
+	if needDirSync && canFsyncDirectories {
+		fs.dios.acquire()
+		err := syncDir(filepath.Join(fs.fcfg.StoreDir, msgDir))
+		fs.dios.release()
+		if err != nil {
+			storeFsWerr(err)
 		}
 	}
 
@@ -7308,23 +8483,37 @@ func (fs *fileStore) syncBlocks() {
 		return
 	}
 	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	fs.setSyncTimer()
 	if markDirty {
 		fs.dirty++
 	}
 
 	// Sync state file if we are not running with sync always.
-	if !fs.fcfg.SyncAlways {
+	if !fs.syncAlways.Load() {
 		fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
-		<-dios
-		fd, _ := os.OpenFile(fn, os.O_RDWR, defaultFilePerms)
-		dios <- struct{}{}
+		var fd *os.File
+		var err error
+		fs.dios.acquire()
+		fd, err = os.OpenFile(fn, os.O_RDWR, defaultFilePerms)
+		fs.dios.release()
+		if err != nil && !os.IsNotExist(err) {
+			fs.setWriteErr(err)
+			return
+		}
 		if fd != nil {
-			fd.Sync()
-			fd.Close()
+			if err = fd.Sync(); err != nil {
+				// Close fd, but ignore its error since sync takes precedence.
+				_ = fd.Close()
+				fs.setWriteErr(err)
+				return
+			}
+			if err = fd.Close(); err != nil {
+				fs.setWriteErr(err)
+				return
+			}
 		}
 	}
-	fs.mu.Unlock()
 }
 
 // Select the message block where this message should be found.
@@ -7408,6 +8597,33 @@ func (fs *fileStore) selectMsgBlockForStart(minTime time.Time) *msgBlock {
 	return nil
 }
 
+var (
+	natsHeaderKeyPrefix = []byte("Nats-")
+	ttlHeaderKey        = []byte(JSMessageTTL + ":")
+	scheduleHeaderKey   = []byte(JSSchedulePattern + ":")
+)
+
+// hasTTLAndScheduleHeaders reports whether hdr has a Nats-TTL or Nats-Schedule key.
+// A key with an empty value also counts, which only overcounts the block's hints.
+func hasTTLAndScheduleHeaders(hdr []byte) (hasTTL, hasSchedule bool) {
+	for i := 0; !hasTTL || !hasSchedule; {
+		// Search for the shared prefix once, instead of a full scan per key.
+		n := bytes.Index(hdr[i:], natsHeaderKeyPrefix)
+		if n < 0 {
+			break
+		}
+		k := i + n
+		i = k + len(natsHeaderKeyPrefix)
+		// Only match at the start of a header line.
+		if k < 2 || hdr[k-2] != '\r' || hdr[k-1] != '\n' {
+			continue
+		}
+		hasTTL = hasTTL || bytes.HasPrefix(hdr[k:], ttlHeaderKey)
+		hasSchedule = hasSchedule || bytes.HasPrefix(hdr[k:], scheduleHeaderKey)
+	}
+	return hasTTL, hasSchedule
+}
+
 // Index a raw msg buffer.
 // Lock should be held.
 func (mb *msgBlock) indexCacheBuf(buf []byte) error {
@@ -7439,6 +8655,7 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 		// The buf arg already came from the pool probably, so there's
 		// no point in reusing mb.cache.buf's underlying capacity here.
 		// Just recycle it for the next block load.
+		mb.cache.stopRecycle()
 		recycleMsgBlockBuf(mb.cache.buf)
 	}
 	if idx = mb.cache.idx; uint64(cap(idx)) >= idxSz {
@@ -7465,7 +8682,6 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 
 	lbuf := uint32(len(buf))
 	var seq, ttls, schedules uint64
-	var sm StoreMsg // Used for finding headers
 
 	// To ensure the sequence keeps moving up. As well as confirming our index
 	// is aligned with the mb's first and last sequence.
@@ -7562,13 +8778,17 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 			}
 
 			// Count how many TTLs/schedules we think are in this message block.
-			// TODO(nat): Not terribly optimal...
+			// The headers follow the subject and their 4 byte length. The sanity checks
+			// above keep that length field inside the record, the length is checked here.
 			if hasHeaders {
-				if fsm, err := mb.msgFromBufNoCopy(buf[index:], &sm, nil); err == nil && fsm != nil {
-					if ttl := sliceHeader(JSMessageTTL, fsm.hdr); len(ttl) > 0 {
+				data := buf[index+msgHdrSize : index+rl-recordHashSize]
+				hdrs := data[slen+4:]
+				if hl := le.Uint32(data[slen:]); uint64(hl) <= uint64(len(hdrs)) {
+					hasTTL, hasSchedule := hasTTLAndScheduleHeaders(hdrs[:hl])
+					if hasTTL {
 						ttls++
 					}
-					if sched := sliceHeader(JSSchedulePattern, fsm.hdr); len(sched) > 0 {
+					if hasSchedule {
 						schedules++
 					}
 				}
@@ -7589,6 +8809,7 @@ func (mb *msgBlock) indexCacheBuf(buf []byte) error {
 	mb.cache.wp = int(lbuf)
 	mb.ttls = ttls
 	mb.schedules = schedules
+	mb.cache.registerRecycle()
 
 	return nil
 }
@@ -7618,25 +8839,22 @@ func (mb *msgBlock) writeAt(buf []byte, woff int64) (int, error) {
 		mb.mockWriteErr = false
 		return 0, errors.New("mock write error")
 	}
-	<-dios
+	mb.fs.dios.acquire()
 	n, err := mb.mfd.WriteAt(buf, woff)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 	return n, err
 }
 
 // flushPendingMsgsLocked writes out any messages for this message block.
 // Lock should be held.
 func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
-	// Signals us that we need to rebuild filestore state.
-	var fsLostData *LostStreamData
-
 	var weakenCache bool
 	if mb.cache == nil {
 		mb.cache = mb.ecache.Value()
 		weakenCache = mb.cache != nil
 	}
-	if mb.cache == nil || mb.mfd == nil {
-		return nil, errNoCache
+	if mb.cache == nil || mb.mfd == nil || mb.werr != nil {
+		return nil, mb.werr
 	}
 
 	buf, err := mb.bytesPending()
@@ -7677,9 +8895,16 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 	for lbb := lob; lbb > 0; lbb = len(buf) {
 		n, err := mb.writeAt(buf, wp)
 		if err != nil {
-			mb.dirtyCloseWithRemove(false)
+			// Ignore the errors here, we'll try reloading just to figure out and return the lost data if we can.
+			_ = mb.dirtyCloseWithRemove(false)
 			ld, _, _ := mb.rebuildStateLocked()
 			mb.werr = err
+			assert.Unreachable("Filestore msg block encountered flush error", map[string]any{
+				"name":     mb.fs.cfg.Name,
+				"mb.index": mb.index,
+				"err":      err,
+				"stack":    string(debug.Stack()),
+			})
 			return ld, err
 		}
 		// Update our write offset.
@@ -7687,20 +8912,26 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 		buf = buf[n:]
 	}
 
-	// Clear any error.
-	mb.werr = nil
-
 	// Cache may be gone.
 	if mb.cache == nil || mb.mfd == nil {
-		return fsLostData, mb.werr
+		return nil, mb.werr
 	}
 
 	// Update write pointer.
 	mb.cache.wp = int(wp)
 
 	// Check if we are in sync always mode.
-	if mb.syncAlways {
-		mb.mfd.Sync()
+	if mb.fs.syncAlways.Load() {
+		if err = mb.mfd.Sync(); err != nil {
+			mb.werr = err
+			assert.Unreachable("Filestore msg block encountered sync error", map[string]any{
+				"name":     mb.fs.cfg.Name,
+				"mb.index": mb.index,
+				"err":      err,
+				"stack":    string(debug.Stack()),
+			})
+			return nil, err
+		}
 	} else {
 		mb.needSync = true
 	}
@@ -7710,7 +8941,7 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 	// not releasing the lock during I/O operation. Therefore this will always
 	// return zero.
 	if mb.pendingWriteSizeLocked() > 0 {
-		return fsLostData, mb.werr
+		return nil, mb.werr
 	}
 
 	// Check last access time. If we think the block still has read interest
@@ -7721,13 +8952,13 @@ func (mb *msgBlock) flushPendingMsgsLocked() (*LostStreamData, error) {
 			mb.ecache.Weaken()
 		}
 		mb.resetCacheExpireTimer(0)
-		return fsLostData, mb.werr
+		return nil, mb.werr
 	}
 
 	// If not, we'll just drop the cache altogether & recycle the buffer.
 	mb.cache.nra = false
 	mb.tryExpireCacheLocked()
-	return fsLostData, mb.werr
+	return nil, mb.werr
 }
 
 // Lock should be held.
@@ -7770,9 +9001,9 @@ func (mb *msgBlock) fssNotLoaded() bool {
 // Lock should be held
 func (mb *msgBlock) openBlock() (*os.File, error) {
 	// Gate with concurrent IO semaphore.
-	<-dios
+	mb.fs.dios.acquire()
 	f, err := os.Open(mb.mfn)
-	dios <- struct{}{}
+	mb.fs.dios.release()
 	return f, err
 }
 
@@ -7817,9 +9048,9 @@ func (mb *msgBlock) loadBlock(buf []byte) ([]byte, error) {
 		buf = getMsgBlockBuf(sz)
 	}
 
-	<-dios
+	mb.fs.dios.acquire()
 	n, err := io.ReadFull(f, buf[:sz])
-	dios <- struct{}{}
+	mb.fs.dios.release()
 	// On success capture raw bytes size.
 	if err == nil {
 		mb.rbytes = uint64(n)
@@ -7877,7 +9108,7 @@ checkCache:
 	if err != nil {
 		mb.fs.warn("loadBlock error: %v", err)
 		if err == errNoBlkData {
-			if ld, _, err := mb.rebuildStateLocked(); err != nil && ld != nil {
+			if ld, _, _ := mb.rebuildStateLocked(); ld != nil {
 				// Rebuild fs state too.
 				go mb.fs.rebuildState(ld)
 			}
@@ -7986,6 +9217,7 @@ var (
 	errPendingData   = errors.New("pending data still present")
 	errNoEncryption  = errors.New("encryption not enabled")
 	errBadKeySize    = errors.New("encryption bad key size")
+	errKeyInvalid    = errors.New("unable to recover keys")
 	errNoMsgBlk      = errors.New("no message block")
 	errMsgBlkTooBig  = errors.New("message block size exceeded int capacity")
 	errUnknownCipher = errors.New("unknown cipher")
@@ -8367,43 +9599,54 @@ func (fs *fileStore) loadLast(subj string, sm *StoreMsg) (lsm *StoreMsg, err err
 
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+	return fs.loadLastLocked(subj, sm)
+}
 
-	if fs.lmb == nil {
-		return nil, ErrStoreClosed
+// Lock should be held.
+func (fs *fileStore) loadLastLocked(subj string, sm *StoreMsg) (lsm *StoreMsg, err error) {
+	mb, l, err := fs.lastSeqLocked(subj)
+	if err != nil || l == 0 {
+		return nil, err
+	}
+
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	needsCleanup := mb.cache == nil
+	if mb.cacheNotLoaded() {
+		if err := mb.loadMsgsWithLock(); err != nil {
+			if needsCleanup {
+				mb.finishedWithCache()
+			}
+			return nil, err
+		}
+	}
+	lsm, err = mb.cacheLookup(l, sm)
+	if needsCleanup {
+		mb.finishedWithCache()
+	}
+	return lsm, err
+}
+
+// lastSeqLocked returns the last sequence for a subject and the block holding it.
+// The sequence is zero if no message matches. Subject should be non empty and not ">".
+// Lock should be held.
+func (fs *fileStore) lastSeqLocked(subj string) (*msgBlock, uint64, error) {
+	if fs.isClosed() || fs.lmb == nil {
+		return nil, 0, ErrStoreClosed
 	}
 
 	if len(fs.blks) == 0 {
-		return nil, ErrStoreMsgNotFound
+		return nil, 0, ErrStoreMsgNotFound
 	}
 
 	wc := subjectHasWildcard(subj)
-	var start, stop uint32
-
-	// If literal subject check for presence.
-	if wc {
-		start = fs.lmb.index
-		fs.psim.Match(stringToBytes(subj), func(_ []byte, psi *psi) {
-			// Keep track of start and stop indexes for this subject.
-			if psi.fblk < start {
-				start = psi.fblk
-			}
-			if psi.lblk > stop {
-				stop = psi.lblk
-			}
-		})
-		// None matched.
-		if stop == 0 {
-			return nil, ErrStoreMsgNotFound
-		}
-		// These need to be swapped.
-		start, stop = stop, start
-	} else if info, ok := fs.psim.Find(stringToBytes(subj)); ok {
-		start, stop = info.lblk, info.fblk
-	} else {
-		return nil, ErrStoreMsgNotFound
+	start, stop := fs.filteredBlockRange(subj, wc)
+	if stop == 0 {
+		return nil, 0, ErrStoreMsgNotFound
 	}
 
 	// Walk blocks backwards.
+	start, stop = stop, start
 	for i := start; i >= stop; i-- {
 		mb := fs.bim[i]
 		if mb == nil {
@@ -8412,7 +9655,7 @@ func (fs *fileStore) loadLast(subj string, sm *StoreMsg) (lsm *StoreMsg, err err
 		mb.mu.Lock()
 		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
 			mb.mu.Unlock()
-			return nil, err
+			return nil, 0, err
 		}
 		// Mark fss activity.
 		mb.lsts = ats.AccessTime()
@@ -8424,34 +9667,28 @@ func (fs *fileStore) loadLast(subj string, sm *StoreMsg) (lsm *StoreMsg, err err
 				// Check if we need to recalculate. We only care about the last sequence.
 				if ss.lastNeedsUpdate {
 					// mb is already loaded into the cache so should be fast-ish.
-					mb.recalculateForSubj(subj, ss)
+					if err := mb.recalculateForSubj(subj, ss); err != nil {
+						mb.mu.Unlock()
+						return nil, 0, err
+					}
 				}
 				l = ss.Last
 			}
 		}
 		if l == 0 {
-			_, _, l = mb.filteredPendingLocked(subj, wc, atomic.LoadUint64(&mb.first.seq))
-		}
-		var didLoad bool
-		if l > 0 {
-			if mb.cacheNotLoaded() {
-				if err := mb.loadMsgsWithLock(); err != nil {
-					mb.mu.Unlock()
-					return nil, err
-				}
-				didLoad = true
+			var err error
+			_, _, l, err = mb.filteredPendingLocked(subj, wc, atomic.LoadUint64(&mb.first.seq))
+			if err != nil {
+				mb.mu.Unlock()
+				return nil, 0, err
 			}
-			lsm, err = mb.cacheLookup(l, sm)
-		}
-		if didLoad {
-			mb.finishedWithCache()
 		}
 		mb.mu.Unlock()
 		if l > 0 {
-			break
+			return mb, l, nil
 		}
 	}
-	return lsm, err
+	return nil, 0, nil
 }
 
 // LoadLastMsg will return the last message we have that matches a given subject.
@@ -8462,10 +9699,34 @@ func (fs *fileStore) LoadLastMsg(subject string, smv *StoreMsg) (sm *StoreMsg, e
 	} else {
 		sm, err = fs.loadLast(subject, smv)
 	}
-	if sm == nil || (err != nil && err != ErrStoreClosed) {
+	if sm == nil {
 		err = ErrStoreMsgNotFound
 	}
 	return sm, err
+}
+
+// LoadLastSeq will return the sequence of the last message that matches a given subject.
+// Unlike LoadLastMsg it doesn't load the message itself.
+// The subject can be a wildcard.
+func (fs *fileStore) LoadLastSeq(subject string) (uint64, error) {
+	// The stream's last sequence stays after its message is removed or purged.
+	// Load the message to only return it if it still exists, like LoadLastMsg.
+	if subject == _EMPTY_ || subject == fwcs {
+		var smv StoreMsg
+		sm, err := fs.LoadLastMsg(subject, &smv)
+		if sm == nil {
+			return 0, err
+		}
+		return sm.seq, nil
+	}
+
+	fs.mu.RLock()
+	_, seq, _ := fs.lastSeqLocked(subject)
+	fs.mu.RUnlock()
+	if seq == 0 {
+		return 0, ErrStoreMsgNotFound
+	}
+	return seq, nil
 }
 
 // LoadNextMsgMulti will find the next message matching any entry in the sublist.
@@ -8526,11 +9787,16 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 			} else if err != ErrStoreMsgNotFound {
 				return nil, 0, err
 			} else {
+				// Check if we can expire.
+				if expireOk {
+					mb.tryForceExpireCache()
+				}
 				// Nothing found in this block. We missed, if first block (bi) check psim.
 				// Similar to above if start <= first seq.
 				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
 				// We should not do this at all if we are already on the last block.
-				if i == bi && i < len(fs.blks)-1 {
+				// Nor if the next block is the last one, since we can simply skip to it.
+				if i == bi && i < len(fs.blks)-2 {
 					nbi, err := fs.checkSkipFirstBlockMulti(sl, bi)
 					// Nothing available.
 					if err == ErrStoreEOF {
@@ -8540,12 +9806,8 @@ func (fs *fileStore) LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 					// Right now we can only spin on first, so if we have interior sparseness need to favor checking per block fss if loaded.
 					// For v2 will track all blocks that have matches for psim.
 					if nbi > i {
-						i = nbi - 1 // For the iterator condition i++
+						i = nbi - 1 // Offset the loop's i++
 					}
-				}
-				// Check if we can expire.
-				if expireOk {
-					mb.tryForceExpireCache()
 				}
 			}
 		}
@@ -8574,7 +9836,9 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 	// let's check the psim to see if we can skip ahead.
 	if start <= fs.state.FirstSeq {
 		var ss SimpleState
-		fs.numFilteredPendingNoLast(filter, &ss)
+		if err := fs.numFilteredPendingNoLast(filter, &ss); err != nil {
+			return nil, 0, err
+		}
 		// Nothing available.
 		if ss.Msgs == 0 {
 			return nil, fs.state.LastSeq, ErrStoreEOF
@@ -8596,13 +9860,18 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 			} else if err != ErrStoreMsgNotFound {
 				return nil, 0, err
 			} else {
+				// Check if we can expire.
+				if expireOk {
+					mb.tryForceExpireCache()
+				}
 				// Nothing found in this block. We missed, if first block (bi) check psim.
 				// Similar to above if start <= first seq.
 				// TODO(dlc) - For v2 track these by filter subject since they will represent filtered consumers.
 				// We should not do this at all if we are already on the last block.
+				// Nor if the next block is the last one, since we can simply skip to it.
 				// Also if we are a wildcard do not check if large subject space.
 				const wcMaxSizeToCheck = 64 * 1024
-				if i == bi && i < len(fs.blks)-1 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
+				if i == bi && i < len(fs.blks)-2 && (!wc || fs.psim.Size() < wcMaxSizeToCheck) {
 					nbi, err := fs.checkSkipFirstBlock(filter, wc, bi)
 					// Nothing available.
 					if err == ErrStoreEOF {
@@ -8612,12 +9881,8 @@ func (fs *fileStore) LoadNextMsg(filter string, wc bool, start uint64, sm *Store
 					// Right now we can only spin on first, so if we have interior sparseness need to favor checking per block fss if loaded.
 					// For v2 will track all blocks that have matches for psim.
 					if nbi > i {
-						i = nbi - 1 // For the iterator condition i++
+						i = nbi - 1 // Offset the loop's i++
 					}
-				}
-				// Check if we can expire.
-				if expireOk {
-					mb.tryForceExpireCache()
 				}
 			}
 		}
@@ -8692,30 +9957,36 @@ func (mb *msgBlock) prevMatching(filter string, wc bool, start uint64, sm *Store
 		var first, last uint64
 		if bfilter := stringToBytes(filter); wc {
 			var ierr error
-			mb.fss.Match(bfilter, func(bsubj []byte, ss *SimpleState) {
-				if ierr != nil {
-					return
-				}
+			mb.fss.MatchUntil(bfilter, func(bsubj []byte, ss *SimpleState) bool {
 				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					mb.recalculateForSubj(bytesToString(bsubj), ss)
+					if ierr = mb.recalculateForSubj(bytesToString(bsubj), ss); ierr != nil {
+						return false
+					}
 				}
 				if end < ss.First {
-					return
+					return true
 				}
 				if !found {
 					found = true
 					first, last = ss.First, min(end, ss.Last)
-					return
+				} else {
+					first = min(first, ss.First)
+					last = max(last, min(end, ss.Last))
 				}
-				first = min(first, ss.First)
-				last = max(last, min(end, ss.Last))
+				// No remaining subject can expand either bound of the scan.
+				if first <= lseq && last >= end {
+					return false
+				}
+				return true
 			})
 			if ierr != nil {
 				return nil, false, ierr
 			}
 		} else if ss, _ := mb.fss.Find(bfilter); ss != nil {
 			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-				mb.recalculateForSubj(filter, ss)
+				if err := mb.recalculateForSubj(filter, ss); err != nil {
+					return nil, false, err
+				}
 			}
 			if end >= ss.First {
 				found = true
@@ -8739,13 +10010,17 @@ func (mb *msgBlock) prevMatching(filter string, wc bool, start uint64, sm *Store
 		sm = new(StoreMsg)
 	}
 
+	fsm := sm
+	if !isAll {
+		fsm = &StoreMsg{}
+	}
 	for seq := end; seq >= lseq; seq-- {
 		if mb.dmap.Exists(seq) {
 			updateLLTS = true
 			continue
 		}
 		llseq := mb.llseq
-		fsm, err := mb.cacheLookup(seq, sm)
+		_, err := mb.cacheLookupEx(seq, fsm, isAll)
 		if err != nil {
 			if err == errPartialCache || err == errNoCache {
 				return nil, false, err
@@ -8755,12 +10030,11 @@ func (mb *msgBlock) prevMatching(filter string, wc bool, start uint64, sm *Store
 		updateLLTS = false
 		expireOk := seq == lseq && mb.llseq != llseq && mb.llseq == seq
 		if isAll {
-			return fsm, expireOk, nil
+			return sm, expireOk, nil
 		}
-		if wc && isMatch(sm.subj) {
-			return fsm, expireOk, nil
-		} else if !wc && fsm.subj == filter {
-			return fsm, expireOk, nil
+		if (wc && isMatch(fsm.subj)) || (!wc && fsm.subj == filter) {
+			fsm.deepCopy(sm)
+			return sm, expireOk, nil
 		}
 		mb.llseq = llseq
 	}
@@ -8795,8 +10069,24 @@ func (fs *fileStore) LoadPrevMsg(filter string, wc bool, start uint64, smp *Stor
 				return sm, sm.seq, nil
 			} else if err != ErrStoreMsgNotFound {
 				return nil, 0, err
-			} else if expireOk {
-				mb.tryForceExpireCache()
+			} else {
+				if expireOk {
+					mb.tryForceExpireCache()
+				}
+				// Nothing found in this block. We missed, if first block (bi) check psim.
+				// We should not do this at all if we are already on the first block.
+				// Nor if the previous block is the first one, since we can simply skip to it.
+				if i == bi && i > 1 {
+					nbi, err := fs.checkSkipLastBlock(filter, wc, bi)
+					// Nothing available.
+					if err == ErrStoreEOF {
+						return nil, fs.state.FirstSeq, ErrStoreEOF
+					}
+					// See if we can jump back here.
+					if nbi < i {
+						i = nbi + 1 // Offset the loop's i--
+					}
+				}
 			}
 		}
 	}
@@ -8818,7 +10108,12 @@ func (fs *fileStore) LoadPrevMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+	return fs.loadPrevMsgMultiLocked(sl, start, smp)
+}
 
+// loadPrevMsgMultiLocked will find the previous message matching any entry in the sublist.
+// Lock should be held.
+func (fs *fileStore) loadPrevMsgMultiLocked(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
 	if fs.state.Msgs == 0 || start < fs.state.FirstSeq {
 		return nil, fs.state.FirstSeq, ErrStoreEOF
 	}
@@ -8836,8 +10131,24 @@ func (fs *fileStore) LoadPrevMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *
 				return sm, sm.seq, nil
 			} else if err != ErrStoreMsgNotFound {
 				return nil, 0, err
-			} else if expireOk {
-				mb.tryForceExpireCache()
+			} else {
+				if expireOk {
+					mb.tryForceExpireCache()
+				}
+				// Nothing found in this block. We missed, if first block (bi) check psim.
+				// We should not do this at all if we are already on the first block.
+				// Nor if the previous block is the first one, since we can simply skip to it.
+				if i == bi && i > 1 {
+					nbi, err := fs.checkSkipLastBlockMulti(sl, bi)
+					// Nothing available.
+					if err == ErrStoreEOF {
+						return nil, fs.state.FirstSeq, ErrStoreEOF
+					}
+					// See if we can jump back here.
+					if nbi < i {
+						i = nbi + 1 // Offset the loop's i--
+					}
+				}
 			}
 		}
 	}
@@ -8956,6 +10267,12 @@ func fileStoreMsgSize(subj string, hdr, msg []byte) uint64 {
 	return fileStoreMsgSizeRaw(len(subj), len(hdr), len(msg))
 }
 
+// isFileStoreMsgTooLarge reports whether a message record cannot be represented
+// safely by the file store.
+func isFileStoreMsgTooLarge(rl uint64) bool {
+	return rl&hbit != 0 || rl > rlBadThresh
+}
+
 func fileStoreMsgSizeEstimate(slen, maxPayload int) uint64 {
 	return uint64(emptyRecordLen + slen + 4 + maxPayload)
 }
@@ -8966,6 +10283,27 @@ func (fs *fileStore) ResetState() {
 	defer fs.mu.Unlock()
 	if fs.scheduling != nil {
 		fs.scheduling.clearInflight()
+	}
+}
+
+func (fs *fileStore) Ready() {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if !fs.recovering {
+		return
+	}
+	fs.recovering = false
+	var ageDelta int64
+	if fs.cfg.MaxAge > 0 && !fs.state.FirstTime.IsZero() {
+		ageDelta = time.Until(fs.state.FirstTime.Add(fs.cfg.MaxAge)).Nanoseconds()
+		if ageDelta <= 0 {
+			ageDelta = 1
+		}
+	}
+	fs.resetAgeChk(ageDelta)
+	if fs.scheduling != nil {
+		fs.scheduling.paused = false
+		fs.scheduling.resetTimer()
 	}
 }
 
@@ -9196,6 +10534,15 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 		}
 	}
 
+	// Persist any write errors.
+	defer func() {
+		if err != nil {
+			fs.mu.Lock()
+			fs.setWriteErr(err)
+			fs.mu.Unlock()
+		}
+	}()
+
 	eq, wc := compareFn(subject), subjectHasWildcard(subject)
 	var firstSeqNeedsUpdate bool
 	var bytes uint64
@@ -9203,9 +10550,9 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 	// If we have a "keep" designation need to get full filtered state so we know how many to purge.
 	var maxp uint64
 	if keep > 0 {
-		ss := fs.FilteredState(1, subject)
-		if keep >= ss.Msgs {
-			return 0, nil
+		ss, err := fs.FilteredState(1, subject)
+		if err != nil || keep >= ss.Msgs {
+			return 0, err
 		}
 		maxp = ss.Msgs - keep
 	}
@@ -9215,33 +10562,22 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 	var lowSeq uint64
 
 	fs.mu.Lock()
+	if fs.isClosed() {
+		fs.mu.Unlock()
+		return purged, ErrStoreClosed
+	}
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		fs.mu.Unlock()
+		return purged, err
+	}
 	if len(fs.blks) == 0 || fs.lmb == nil {
 		fs.mu.Unlock()
 		return purged, nil
 	}
 
-	var start, stop uint32
-
-	// If literal subject check for presence.
-	if wc {
-		start = fs.lmb.index
-		fs.psim.Match(stringToBytes(subject), func(_ []byte, psi *psi) {
-			// Keep track of start and stop indexes for this subject.
-			if psi.fblk < start {
-				start = psi.fblk
-			}
-			if psi.lblk > stop {
-				stop = psi.lblk
-			}
-		})
-		// None matched.
-		if stop == 0 {
-			fs.mu.Unlock()
-			return purged, nil
-		}
-	} else if info, ok := fs.psim.Find(stringToBytes(subject)); ok {
-		start, stop = info.fblk, info.lblk
-	} else {
+	start, stop := fs.filteredBlockRange(subject, wc)
+	if stop == 0 {
 		fs.mu.Unlock()
 		return purged, nil
 	}
@@ -9259,7 +10595,12 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 		// If we do not have our fss, try to expire the cache if we have no items in this block.
 		shouldExpire := mb.fssNotLoaded()
 
-		t, f, l := mb.filteredPendingLocked(subject, wc, atomic.LoadUint64(&mb.first.seq))
+		t, f, l, err := mb.filteredPendingLocked(subject, wc, atomic.LoadUint64(&mb.first.seq))
+		if err != nil {
+			mb.mu.Unlock()
+			fs.mu.Unlock()
+			return purged, err
+		}
 		if t == 0 {
 			// Expire if we were responsible for loading.
 			if shouldExpire {
@@ -9311,7 +10652,12 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 					bytes += rl
 				}
 				// PSIM and FSS updates.
-				nr := mb.removeSeqPerSubject(sm.subj, seq)
+				nr, err := mb.removeSeqPerSubject(sm.subj, seq)
+				if err != nil {
+					mb.mu.Unlock()
+					fs.mu.Unlock()
+					return purged, err
+				}
 				nrg = fs.removePerSubject(sm.subj)
 
 				// Track tombstones we need to write.
@@ -9326,7 +10672,11 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 					if mb.isEmpty() {
 						// Since we are removing this block don't need to write tombstones.
 						tombs = tombs[:te]
-						fs.removeMsgBlock(mb)
+						if err = fs.removeMsgBlock(mb); err != nil {
+							mb.mu.Unlock()
+							fs.mu.Unlock()
+							return 0, err
+						}
 						i--
 						// keep flag set, if set previously
 						firstSeqNeedsUpdate = firstSeqNeedsUpdate || seq == fs.state.FirstSeq
@@ -9373,7 +10723,10 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 		}
 	}
 	if firstSeqNeedsUpdate {
-		fs.selectNextFirst()
+		if err = fs.selectNextFirst(); err != nil {
+			fs.mu.Unlock()
+			return purged, err
+		}
 	}
 
 	// Update the last purgeEx call time.
@@ -9383,14 +10736,17 @@ func (fs *fileStore) PurgeEx(subject string, sequence, keep uint64) (purged uint
 	// When writing multiple tombstones we will flush at the end.
 	if len(tombs) > 0 {
 		for _, tomb := range tombs {
-			if err := fs.writeTombstoneNoFlush(tomb.seq, tomb.ts); err != nil {
+			if err = fs.writeTombstoneNoFlush(tomb.seq, tomb.ts); err != nil {
 				fs.mu.Unlock()
 				return purged, err
 			}
 		}
 		// Flush any pending. If we change blocks the newMsgBlockForWrite() will flush any pending for us.
 		if lmb := fs.lmb; lmb != nil {
-			lmb.flushPendingMsgs()
+			if err = lmb.flushPendingMsgs(); err != nil {
+				fs.mu.Unlock()
+				return purged, err
+			}
 		}
 	}
 
@@ -9417,14 +10773,38 @@ func (fs *fileStore) Purge() (uint64, error) {
 }
 
 func (fs *fileStore) purge(fseq uint64) (uint64, error) {
+	fs.mu.Lock()
 	if fs.isClosed() {
+		fs.mu.Unlock()
 		return 0, ErrStoreClosed
 	}
+	cb := fs.scb
+	purged, bytes, err := fs.purgeLocked(fseq)
+	if err != nil {
+		fs.setWriteErr(err)
+		fs.mu.Unlock()
+		return purged, err
+	}
+	fs.mu.Unlock()
 
-	fs.mu.Lock()
+	// Force a new index.db to be written.
+	if purged > 0 {
+		fs.forceWriteFullState()
+	}
+	if cb != nil {
+		cb(-int64(purged), -int64(bytes), 0, _EMPTY_)
+	}
+	return purged, nil
+}
 
-	purged := fs.state.Msgs
-	rbytes := int64(fs.state.Bytes)
+// Lock must be held.
+func (fs *fileStore) purgeLocked(fseq uint64) (purged, bytes uint64, err error) {
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return 0, 0, err
+	}
+
+	purged, bytes = fs.state.Msgs, fs.state.Bytes
 
 	fs.state.FirstSeq = fs.state.LastSeq + 1
 	fs.state.FirstTime = time.Time{}
@@ -9440,52 +10820,15 @@ func (fs *fileStore) purge(fseq uint64) (uint64, error) {
 		mb.mu.Unlock()
 	}
 
-	fs.blks = nil
-	fs.lmb = nil
-	fs.bim = make(map[uint32]*msgBlock)
-	// Clear any per subject tracking.
-	fs.psim, fs.tsl = fs.psim.Empty(), 0
-	fs.sdm.empty()
-	// Mark dirty.
-	fs.dirty++
-
-	// Move the msgs directory out of the way, will delete out of band.
-	// FIXME(dlc) - These can error and we need to change api above to propagate?
-	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
-	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
-	// If purge directory still exists then we need to wait
-	// in place and remove since rename would fail.
-	if _, err := os.Stat(pdir); err == nil {
-		<-dios
-		os.RemoveAll(pdir)
-		dios <- struct{}{}
-	}
-
-	<-dios
-	os.Rename(mdir, pdir)
-	dios <- struct{}{}
-
-	go func() {
-		<-dios
-		os.RemoveAll(pdir)
-		dios <- struct{}{}
-	}()
-
-	// Create new one.
-	<-dios
-	os.MkdirAll(mdir, defaultDirPerms)
-	dios <- struct{}{}
-
-	// Make sure we have a lmb to write to.
-	if _, err := fs.newMsgBlockForWrite(); err != nil {
-		fs.mu.Unlock()
-		return purged, err
-	}
-
 	// Check if we need to set the first seq to a new number.
 	if fseq > fs.state.FirstSeq {
 		fs.state.FirstSeq = fseq
 		fs.state.LastSeq = fseq - 1
+	}
+
+	// Make sure we have a lmb to write to.
+	if _, err := fs.newMsgBlockForWrite(); err != nil {
+		return purged, bytes, err
 	}
 
 	lmb := fs.lmb
@@ -9496,22 +10839,143 @@ func (fs *fileStore) purge(fseq uint64) (uint64, error) {
 	if lseq := atomic.LoadUint64(&lmb.last.seq); lseq > 0 {
 		// Leave a tombstone so we can remember our starting sequence in case
 		// full state becomes corrupted.
-		fs.writeTombstone(lseq, lmb.last.ts)
+		if err := fs.writeTombstone(lseq, lmb.last.ts); err != nil {
+			return purged, bytes, err
+		}
+	}
+	// Close FDs since we'll move the file. We re-enable the FD after the purge is complete.
+	if err := lmb.flushPendingMsgs(); err != nil {
+		return purged, bytes, err
+	}
+	if err := lmb.closeFDs(); err != nil {
+		return purged, bytes, err
 	}
 
-	cb := fs.scb
-	fs.mu.Unlock()
+	fs.blks = nil
+	fs.lmb = nil
+	fs.bim = make(map[uint32]*msgBlock)
+	// Clear any per subject tracking.
+	fs.psim, fs.tsl = fs.psim.Empty(), 0
+	fs.sdm.empty()
+	// Mark dirty.
+	fs.dirty++
+	fs.addMsgBlock(lmb)
 
-	// Force a new index.db to be written.
-	if purged > 0 {
-		fs.forceWriteFullState()
+	// Move the msgs directory out of the way, will delete out of band.
+	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
+	ndir := filepath.Join(fs.fcfg.StoreDir, newMsgDir)
+	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
+	fs.dios.acquire()
+	// If purge directory still exists then we need to wait
+	// in place and remove since rename would fail.
+	if _, err := os.Stat(ndir); err == nil {
+		if err = os.RemoveAll(ndir); err != nil {
+			fs.dios.release()
+			return purged, bytes, err
+		}
+	} else if !os.IsNotExist(err) {
+		fs.dios.release()
+		return purged, bytes, err
+	}
+	if _, err := os.Stat(pdir); err == nil {
+		if err = os.RemoveAll(pdir); err != nil {
+			fs.dios.release()
+			return purged, bytes, err
+		}
+	} else if !os.IsNotExist(err) {
+		fs.dios.release()
+		return purged, bytes, err
 	}
 
-	if cb != nil {
-		cb(-int64(purged), -rbytes, 0, _EMPTY_)
+	// Create directory to move the new tombstone to.
+	if err := os.MkdirAll(ndir, defaultDirPerms); err != nil {
+		fs.dios.release()
+		return purged, bytes, err
+	}
+	// Move out the block containing the tombstone. Also move the key file if encrypted.
+	// The block file itself MUST be moved last to ensure we can assume the prior renames
+	// were successful during recovery.
+	for _, mbf := range []string{fmt.Sprintf(keyScan, lmb.index), fmt.Sprintf(blkScan, lmb.index)} {
+		b := filepath.Join(mdir, mbf)
+		a := filepath.Join(ndir, mbf)
+		if err := os.Rename(b, a); err != nil && !os.IsNotExist(err) {
+			fs.dios.release()
+			return purged, bytes, err
+		}
+	}
+	// Purge all remaining messages.
+	if err := os.Rename(mdir, pdir); err != nil {
+		fs.dios.release()
+		return purged, bytes, err
+	}
+	// Rename the directory back to be left only with the tombstone.
+	if err := os.Rename(ndir, mdir); err != nil {
+		fs.dios.release()
+		return purged, bytes, err
+	}
+	fs.dios.release()
+
+	// Remove the purged messages directory asynchronously.
+	go func() {
+		fs.dios.acquire()
+		_ = os.RemoveAll(pdir)
+		fs.dios.release()
+	}()
+
+	// Re-enable writing for the lmb.
+	lmb.mu.Lock()
+	err = lmb.enableForWriting(fs.fip)
+	lmb.mu.Unlock()
+	if err != nil {
+		return purged, bytes, err
 	}
 
-	return purged, nil
+	return purged, bytes, nil
+}
+
+// Lock and dios should be held.
+func (fs *fileStore) recoverPartialPurge() error {
+	mdir := filepath.Join(fs.fcfg.StoreDir, msgDir)
+	ndir := filepath.Join(fs.fcfg.StoreDir, newMsgDir)
+	if entries, err := os.ReadDir(ndir); err != nil && !os.IsNotExist(err) {
+		return err
+	} else if err == nil {
+		hasBlk := slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			return strings.HasSuffix(e.Name(), blkSuffix)
+		})
+		if hasBlk {
+			// We have a tombstone, we can purge the old messages.
+			if err = os.RemoveAll(mdir); err != nil {
+				return err
+			}
+			if err = os.Rename(ndir, mdir); err != nil {
+				return err
+			}
+		} else {
+			// No .blk means the purge did not complete, so clear
+			// any progress made by the partial purge.
+			for _, entry := range entries {
+				var index uint32
+				if n, err := fmt.Sscanf(entry.Name(), keyScan, &index); err != nil || n != 1 {
+					continue
+				}
+				// Found a key file, remove the corresponding .blk, if any.
+				// Recovery may otherwise wrongly conclude that the .blk is
+				// is plaintext, and consider it corrupt when trying to open it.
+				err := os.Remove(filepath.Join(mdir, fmt.Sprintf(blkScan, index)))
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+			_ = os.RemoveAll(ndir)
+			return nil
+		}
+	}
+	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
+	if _, err := os.Stat(pdir); err == nil {
+		_ = os.RemoveAll(pdir)
+	}
+	return nil
 }
 
 // Compact will remove all messages from this store up to
@@ -9522,28 +10986,53 @@ func (fs *fileStore) Compact(seq uint64) (uint64, error) {
 }
 
 func (fs *fileStore) compact(seq uint64) (uint64, error) {
-	if seq == 0 {
-		return fs.purge(seq)
-	}
-
+	var err error
 	var purged, bytes uint64
-
 	fs.mu.Lock()
-	// Same as purge all.
-	if lseq := fs.state.LastSeq; seq > lseq {
+	if fs.isClosed() {
 		fs.mu.Unlock()
-		return fs.purge(seq)
+		return 0, ErrStoreClosed
 	}
+	if seq == 0 || seq > fs.state.LastSeq {
+		purged, bytes, err = fs.purgeLocked(seq)
+	} else {
+		purged, bytes, err = fs.compactLocked(seq)
+	}
+	if err != nil {
+		fs.setWriteErr(err)
+		fs.mu.Unlock()
+		return purged, err
+	}
+	cb := fs.scb
+	fs.mu.Unlock()
+
+	// Force a new index.db to be written.
+	if purged > 0 {
+		fs.forceWriteFullState()
+	}
+
+	if cb != nil && purged > 0 {
+		cb(-int64(purged), -int64(bytes), 0, _EMPTY_)
+	}
+
+	return purged, nil
+}
+
+// Lock must be held.
+func (fs *fileStore) compactLocked(seq uint64) (purged, bytes uint64, err error) {
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return 0, 0, err
+	}
+
 	// Short-circuit if the store was already compacted past this point.
 	if fs.state.FirstSeq > seq {
-		fs.mu.Unlock()
-		return purged, nil
+		return 0, 0, nil
 	}
 	// We have to delete interior messages.
 	smb := fs.selectMsgBlock(seq)
 	if smb == nil {
-		fs.mu.Unlock()
-		return 0, nil
+		return 0, 0, nil
 	}
 
 	// All msgblocks up to this one can be thrown away.
@@ -9556,7 +11045,10 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 		purged += mb.msgs
 		bytes += mb.bytes
 		// Make sure we do subject cleanup as well.
-		mb.ensurePerSubjectInfoLoaded()
+		if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+			mb.mu.Unlock()
+			return 0, 0, err
+		}
 		mb.fss.IterOrdered(func(bsubj []byte, ss *SimpleState) bool {
 			subj := bytesToString(bsubj)
 			for i := uint64(0); i < ss.Msgs; i++ {
@@ -9565,13 +11057,15 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 			return true
 		})
 		// Now close.
-		mb.dirtyCloseWithRemove(true)
+		err := mb.dirtyCloseWithRemove(true)
 		mb.mu.Unlock()
+		if err != nil {
+			return purged, bytes, err
+		}
 		deleted++
 	}
 
 	var smv StoreMsg
-	var err error
 	var tombs []msgId
 
 	smb.mu.Lock()
@@ -9584,10 +11078,11 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 	// Make sure we have the messages loaded.
 	if smb.cacheNotLoaded() {
 		if err = smb.loadMsgsWithLock(); err != nil {
-			goto SKIP
+			smb.mu.Unlock()
+			return purged, bytes, err
 		}
 		defer func() {
-			// The lock is released once we get here, so need to re-acquire.
+			// The block lock is released once we get here, so need to re-acquire.
 			smb.mu.Lock()
 			smb.finishedWithCache()
 			smb.mu.Unlock()
@@ -9612,7 +11107,10 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 				purged++
 			}
 			// Update fss
-			smb.removeSeqPerSubject(sm.subj, mseq)
+			if _, err := smb.removeSeqPerSubject(sm.subj, mseq); err != nil {
+				smb.mu.Unlock()
+				return purged, bytes, err
+			}
 			fs.removePerSubject(sm.subj)
 			tombs = append(tombs, msgId{sm.seq, sm.ts})
 		}
@@ -9622,7 +11120,10 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 	if isEmpty := smb.msgs == 0; isEmpty {
 		// Only remove if not the last block.
 		if smb != fs.lmb {
-			smb.dirtyCloseWithRemove(true)
+			if err = smb.dirtyCloseWithRemove(true); err != nil {
+				smb.mu.Unlock()
+				return purged, bytes, err
+			}
 			deleted++
 		} else {
 			// Make sure to sync changes.
@@ -9652,7 +11153,10 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 		if smb.rbytes > compactMinimum && smb.bytes*2 < smb.rbytes {
 			var moff uint32
 			moff, _, _, err = smb.slotInfo(int(atomic.LoadUint64(&smb.first.seq) - smb.cache.fseq))
-			if err != nil || moff >= uint32(len(smb.cache.buf)) {
+			if err != nil {
+				smb.mu.Unlock()
+				return purged, bytes, err
+			} else if moff >= uint32(len(smb.cache.buf)) {
 				goto SKIP
 			}
 			buf := smb.cache.buf[moff:]
@@ -9667,8 +11171,7 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 				originalSize := len(nbuf)
 				if nbuf, err = smb.cmp.Compress(nbuf); err != nil {
 					smb.mu.Unlock()
-					fs.mu.Unlock()
-					return purged, err
+					return purged, bytes, err
 				}
 				meta := &CompressionInfo{
 					Algorithm:    smb.cmp,
@@ -9681,7 +11184,8 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 				// Recreate to reset counter.
 				bek, err := genBlockEncryptionKey(smb.fs.fcfg.Cipher, smb.seed, smb.nonce)
 				if err != nil {
-					goto SKIP
+					smb.mu.Unlock()
+					return purged, bytes, err
 				}
 				// For future writes make sure to set smb.bek to keep counter correct.
 				smb.bek = bek
@@ -9689,18 +11193,13 @@ func (fs *fileStore) compact(seq uint64) (uint64, error) {
 			}
 
 			// We will write to a new file and mv/rename it in case of failure.
-			mfn := filepath.Join(smb.fs.fcfg.StoreDir, msgDir, fmt.Sprintf(newScan, smb.index))
-			<-dios
-			err := os.WriteFile(mfn, nbuf, defaultFilePerms)
-			dios <- struct{}{}
+			sync := fs.syncAlways.Load() || fs.syncOnFlush.Load()
+			err = writeAtomically(fs.dios, smb.mfn, nbuf, defaultFilePerms, sync)
 			if err != nil {
-				os.Remove(mfn)
-				goto SKIP
+				smb.mu.Unlock()
+				return purged, bytes, err
 			}
-			if err := os.Rename(mfn, smb.mfn); err != nil {
-				os.Remove(mfn)
-				goto SKIP
-			}
+			smb.needSync = !sync
 
 			// Make sure to remove fss state.
 			smb.fss = nil
@@ -9718,14 +11217,15 @@ SKIP:
 	// When writing multiple tombstones we will flush at the end.
 	if len(tombs) > 0 {
 		for _, tomb := range tombs {
-			if err := fs.writeTombstoneNoFlush(tomb.seq, tomb.ts); err != nil {
-				fs.mu.Unlock()
-				return purged, err
+			if err = fs.writeTombstoneNoFlush(tomb.seq, tomb.ts); err != nil {
+				return purged, bytes, err
 			}
 		}
 		// Flush any pending. If we change blocks the newMsgBlockForWrite() will flush any pending for us.
 		if lmb := fs.lmb; lmb != nil {
-			lmb.flushPendingMsgs()
+			if err = lmb.flushPendingMsgs(); err != nil {
+				return purged, bytes, err
+			}
 		}
 	}
 
@@ -9764,28 +11264,17 @@ SKIP:
 	// after we release the lock.
 	os.Remove(filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile))
 	fs.dirty++
-	cb := fs.scb
-	fs.mu.Unlock()
 
-	// Force a new index.db to be written.
-	if purged > 0 {
-		fs.forceWriteFullState()
-	}
-
-	if cb != nil && purged > 0 {
-		cb(-int64(purged), -int64(bytes), 0, _EMPTY_)
-	}
-
-	return purged, err
+	return purged, bytes, nil
 }
 
 // Will completely reset our store.
 func (fs *fileStore) reset() error {
+	fs.mu.Lock()
 	if fs.isClosed() {
+		fs.mu.Unlock()
 		return ErrStoreClosed
 	}
-
-	fs.mu.Lock()
 
 	var purged, bytes uint64
 	cb := fs.scb
@@ -9794,8 +11283,12 @@ func (fs *fileStore) reset() error {
 		mb.mu.Lock()
 		purged += mb.msgs
 		bytes += mb.bytes
-		mb.dirtyCloseWithRemove(true)
+		err := mb.dirtyCloseWithRemove(true)
 		mb.mu.Unlock()
+		if err != nil {
+			fs.mu.Unlock()
+			return err
+		}
 	}
 
 	// Reset
@@ -9870,18 +11363,88 @@ func (mb *msgBlock) tombsLocked() []msgId {
 	return tombs
 }
 
-// Truncate will truncate a stream store up to seq. Sequence needs to be valid.
-func (fs *fileStore) Truncate(seq uint64) error {
-	if fs.isClosed() {
-		return ErrStoreClosed
+// fs lock should be held.
+func (mb *msgBlock) numPriorTombs() int {
+	mb.mu.Lock()
+	defer mb.mu.Unlock()
+	return mb.numPriorTombsLocked()
+}
+
+// Return number of tombstones for messages prior to this msgBlock.
+// Both locks should be held.
+// Write lock should be held for block.
+func (mb *msgBlock) numPriorTombsLocked() int {
+	if mb.cacheNotLoaded() {
+		if err := mb.loadMsgsWithLock(); err != nil {
+			return 0
+		}
+	}
+	defer mb.finishedWithCache()
+
+	var fseq uint64
+	var tombs int
+	var le = binary.LittleEndian
+	buf := mb.cache.buf
+
+	for index, lbuf := uint32(0), uint32(len(buf)); index < lbuf; {
+		if index+msgHdrSize > lbuf {
+			return tombs
+		}
+		hdr := buf[index : index+msgHdrSize]
+		rl, seq := le.Uint32(hdr[0:]), le.Uint64(hdr[4:])
+		// Clear any headers bit that could be set.
+		rl &^= hbit
+		// Check for tombstones.
+		if seq&tbit != 0 {
+			seq = seq &^ tbit
+			// Tombstones below the global first seq are irrelevant.
+			// And we only count tombstones below this block's first seq.
+			if seq >= mb.fs.state.FirstSeq && (fseq == 0 || seq < fseq) {
+				tombs++
+			}
+			index += rl
+			continue
+		}
+		if seq == 0 || seq&ebit != 0 {
+			index += rl
+			continue
+		}
+		// Advance to next record.
+		index += rl
+		if fseq == 0 {
+			fseq = seq
+		}
 	}
 
+	return tombs
+}
+
+// Truncate will truncate a stream store up to seq. Sequence needs to be valid.
+func (fs *fileStore) Truncate(seq uint64) (rerr error) {
 	// Check for request to reset.
 	if seq == 0 {
 		return fs.reset()
 	}
 
 	fs.mu.Lock()
+	if fs.isClosed() {
+		fs.mu.Unlock()
+		return ErrStoreClosed
+	}
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		fs.mu.Unlock()
+		return err
+	}
+
+	// Persist any write errors.
+	defer func() {
+		if rerr != nil {
+			fs.mu.Lock()
+			fs.setWriteErr(rerr)
+			fs.mu.Unlock()
+		}
+	}()
 
 	// Any existing state file will no longer be applicable. We will force write a new one
 	// at the end, after we release the lock.
@@ -9889,17 +11452,15 @@ func (fs *fileStore) Truncate(seq uint64) error {
 
 	var hasLsm bool
 	var lastTime int64
+	var lsm StoreMsg
 	smb := fs.selectMsgBlock(seq)
 	if smb != nil {
-		smb.mu.Lock()
-		lsm, _, err := smb.fetchMsgNoCopyLocked(seq, nil)
-		if lsm != nil {
+		_, _, err := smb.prevMatching(fwcs, true, seq, &lsm)
+		if err == nil && lsm.seq == seq {
 			hasLsm = true
 			lastTime = lsm.ts
 		}
-		smb.finishedWithCache()
-		smb.mu.Unlock()
-		if err != nil && err != ErrStoreMsgNotFound && err != errDeletedMsg {
+		if err != nil && err != ErrStoreMsgNotFound {
 			fs.mu.Unlock()
 			return err
 		}
@@ -9965,13 +11526,20 @@ func (fs *fileStore) Truncate(seq uint64) error {
 			mb.mu.Unlock()
 			for _, tomb := range tombs {
 				if tomb.seq < seq {
-					fs.writeTombstone(tomb.seq, tomb.ts)
+					if err = fs.writeTombstone(tomb.seq, tomb.ts); err != nil {
+						fs.mu.Unlock()
+						return err
+					}
 				}
 			}
 			mb.mu.Lock()
 		}
-		fs.forceRemoveMsgBlock(mb)
+		err = fs.forceRemoveMsgBlock(mb)
 		mb.mu.Unlock()
+		if err != nil {
+			fs.mu.Unlock()
+			return err
+		}
 	}
 
 	hasWrittenTombstones := len(tmb.tombs()) > 0
@@ -9987,13 +11555,20 @@ func (fs *fileStore) Truncate(seq uint64) error {
 				smb.mu.Unlock()
 				for _, tomb := range tombs {
 					if tomb.seq < seq {
-						fs.writeTombstone(tomb.seq, tomb.ts)
+						if err = fs.writeTombstone(tomb.seq, tomb.ts); err != nil {
+							fs.mu.Unlock()
+							return err
+						}
 					}
 				}
 				smb.mu.Lock()
 			}
-			fs.forceRemoveMsgBlock(smb)
+			err = fs.forceRemoveMsgBlock(smb)
 			smb.mu.Unlock()
+			if err != nil {
+				fs.mu.Unlock()
+				return err
+			}
 			goto SKIP
 		}
 
@@ -10005,7 +11580,7 @@ func (fs *fileStore) Truncate(seq uint64) error {
 		}
 
 		// Truncate our selected message block.
-		nmsgs, nbytes, err := smb.truncate(seq, lastTime)
+		nmsgs, nbytes, err := smb.truncate(lsm.seq, lsm.ts)
 		if err != nil {
 			smb.mu.Unlock()
 			fs.mu.Unlock()
@@ -10034,8 +11609,12 @@ SKIP:
 	if !hasWrittenTombstones {
 		fs.lmb = smb
 		tmb.mu.Lock()
-		fs.forceRemoveMsgBlock(tmb)
+		err = fs.forceRemoveMsgBlock(tmb)
 		tmb.mu.Unlock()
+		if err != nil {
+			fs.mu.Unlock()
+			return err
+		}
 	}
 
 	// Reset last.
@@ -10052,7 +11631,10 @@ SKIP:
 	fs.state.Bytes -= bytes
 
 	// Reset our subject lookup info.
-	fs.resetGlobalPerSubjectInfo()
+	if err = fs.resetGlobalPerSubjectInfo(); err != nil {
+		fs.mu.Unlock()
+		return err
+	}
 
 	fs.dirty++
 
@@ -10112,38 +11694,60 @@ func (fs *fileStore) removeMsgBlockFromList(mb *msgBlock) {
 
 // Removes the msgBlock
 // Both locks should be held.
-func (fs *fileStore) removeMsgBlock(mb *msgBlock) {
+func (fs *fileStore) removeMsgBlock(mb *msgBlock) error {
 	// Check for us being last message block
 	lseq, lts := atomic.LoadUint64(&mb.last.seq), mb.last.ts
 	if mb == fs.lmb {
 		// Creating a new message write block requires that the lmb lock is not held.
 		mb.mu.Unlock()
 		// Write the tombstone to remember since this was last block.
-		if lmb, _ := fs.newMsgBlockForWrite(); lmb != nil {
-			fs.writeTombstone(lseq, lts)
+		if lmb, err := fs.newMsgBlockForWrite(); err != nil || lmb == nil {
+			if err != nil {
+				err = errors.New("lmb missing")
+			}
+			// Re-acquire mb lock
+			mb.mu.Lock()
+			return err
+		} else if err = fs.writeTombstone(lseq, lts); err != nil {
+			// Re-acquire mb lock
+			mb.mu.Lock()
+			return err
 		}
 		mb.mu.Lock()
 	} else if lseq == fs.state.LastSeq {
 		// Need to write a tombstone for the last sequence if we're removing the block containing it.
-		fs.writeTombstone(lseq, lts)
+		if err := fs.writeTombstone(lseq, lts); err != nil {
+			return err
+		}
 	}
 	// Only delete message block after (potentially) writing a tombstone.
-	fs.forceRemoveMsgBlock(mb)
+	// But only if it doesn't contain any tombstones for prior blocks.
+	if mb.numPriorTombsLocked() > 0 {
+		return nil
+	}
+	return fs.forceRemoveMsgBlock(mb)
 }
 
 // Removes the msgBlock, without writing tombstones to ensure the last sequence is preserved.
 // Both locks should be held.
-func (fs *fileStore) forceRemoveMsgBlock(mb *msgBlock) {
-	mb.dirtyCloseWithRemove(true)
+func (fs *fileStore) forceRemoveMsgBlock(mb *msgBlock) error {
+	if err := mb.dirtyCloseWithRemove(true); err != nil {
+		return err
+	}
 	fs.removeMsgBlockFromList(mb)
+	return nil
 }
 
 // Purges and removes the msgBlock from the store.
+// If agg is set the storage updates for fully removed blocks are aggregated.
 // Lock should be held.
-func (fs *fileStore) purgeMsgBlock(mb *msgBlock) {
+func (fs *fileStore) purgeMsgBlock(mb *msgBlock, agg *storeUpdateAgg) error {
 	mb.mu.Lock()
 	// Adjust per-subject tracking if present.
-	if err := mb.ensurePerSubjectInfoLoaded(); err == nil && mb.fss != nil {
+	if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+		mb.mu.Unlock()
+		return err
+	} else if mb.fss != nil {
 		mb.fss.IterFast(func(bsubj []byte, ss *SimpleState) bool {
 			subj := bytesToString(bsubj)
 			for range ss.Msgs {
@@ -10154,21 +11758,25 @@ func (fs *fileStore) purgeMsgBlock(mb *msgBlock) {
 	}
 	// Clean up scheduled message metadata if we know this block contained any.
 	if fs.scheduling != nil && mb.schedules > 0 {
-		cacheLoaded := !mb.cacheNotLoaded()
-		if !cacheLoaded {
-			cacheLoaded = mb.loadMsgsWithLock() == nil
+		if mb.cacheNotLoaded() {
+			if err := mb.loadMsgsWithLock(); err != nil {
+				mb.mu.Unlock()
+				return err
+			}
 		}
-		if cacheLoaded {
-			var smv StoreMsg
-			fseq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq)
-			for seq := fseq; seq <= lseq; seq++ {
-				sm, err := mb.cacheLookupNoCopy(seq, &smv)
-				if err != nil || sm == nil {
-					continue
-				}
-				if schedule, ok := getMessageSchedule(sm.hdr); ok && !schedule.IsZero() {
-					fs.scheduling.remove(seq)
-				}
+		var smv StoreMsg
+		fseq, lseq := atomic.LoadUint64(&mb.first.seq), atomic.LoadUint64(&mb.last.seq)
+		for seq := fseq; seq <= lseq; seq++ {
+			sm, err := mb.cacheLookupNoCopy(seq, &smv)
+			if err != nil && err != errDeletedMsg {
+				mb.mu.Unlock()
+				return err
+			}
+			if sm == nil {
+				continue
+			}
+			if schedule, apiErr := getMessageSchedule(sm.hdr); apiErr == nil && !schedule.IsZero() {
+				fs.scheduling.remove(seq)
 			}
 		}
 	}
@@ -10182,19 +11790,28 @@ func (fs *fileStore) purgeMsgBlock(mb *msgBlock) {
 	}
 	fs.state.Msgs -= msgs
 	fs.state.Bytes -= bytes
-	fs.removeMsgBlock(mb)
+	if err := fs.removeMsgBlock(mb); err != nil {
+		mb.mu.Unlock()
+		return err
+	}
 	mb.tryForceExpireCacheLocked()
 	mb.finishedWithCache()
 	mb.mu.Unlock()
-	fs.selectNextFirst()
+	if err := fs.selectNextFirst(); err != nil {
+		return err
+	}
 
-	if cb := fs.scb; cb != nil {
+	if agg != nil {
+		// Aggregating, so no callback and no need to release fs.mu.
+		agg.md, agg.bd = agg.md-int64(msgs), agg.bd-int64(bytes)
+	} else if cb := fs.scb; cb != nil {
 		// If we have a callback registered, we need to release lock regardless since consumers will recalculate pending.
 		fs.mu.Unlock()
 		// Storage updates.
 		cb(-int64(msgs), -int64(bytes), 0, _EMPTY_)
 		fs.mu.Lock()
 	}
+	return nil
 }
 
 // Called by purge to simply get rid of the cache and close our fds.
@@ -10222,9 +11839,11 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 		close(mb.qch)
 		mb.qch = nil
 	}
-	if mb.mfd != nil {
-		mb.mfd.Close()
+	if fd := mb.mfd; fd != nil {
 		mb.mfd = nil
+		if err := fd.Close(); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	if remove {
 		// The block is being destroyed, so mark it closed.
@@ -10232,15 +11851,13 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 		// Clear any tracking by subject if we are removing.
 		mb.fss = nil
 		if mb.mfn != _EMPTY_ {
-			err := os.Remove(mb.mfn)
-			if isPermissionError(err) {
+			if err := os.Remove(mb.mfn); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 			mb.mfn = _EMPTY_
 		}
 		if mb.kfn != _EMPTY_ {
-			err := os.Remove(mb.kfn)
-			if isPermissionError(err) {
+			if err := os.Remove(mb.kfn); err != nil && !os.IsNotExist(err) {
 				return err
 			}
 		}
@@ -10250,21 +11867,23 @@ func (mb *msgBlock) dirtyCloseWithRemove(remove bool) error {
 
 // Remove a seq from the fss and select new first.
 // Lock should be held.
-func (mb *msgBlock) removeSeqPerSubject(subj string, seq uint64) uint64 {
-	mb.ensurePerSubjectInfoLoaded()
+func (mb *msgBlock) removeSeqPerSubject(subj string, seq uint64) (uint64, error) {
+	if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
+		return 0, err
+	}
 	if mb.fss == nil {
-		return 0
+		return 0, nil
 	}
 	bsubj := stringToBytes(subj)
 	ss, ok := mb.fss.Find(bsubj)
 	if !ok || ss == nil {
-		return 0
+		return 0, nil
 	}
 
 	mb.fs.sdm.removeSeqAndSubject(seq, subj)
 	if ss.Msgs == 1 {
 		mb.fss.Delete(bsubj)
-		return 0
+		return 0, nil
 	}
 
 	ss.Msgs--
@@ -10274,12 +11893,12 @@ func (mb *msgBlock) removeSeqPerSubject(subj string, seq uint64) uint64 {
 		if !ss.lastNeedsUpdate && seq != ss.Last {
 			ss.First = ss.Last
 			ss.firstNeedsUpdate = false
-			return 1
+			return 1, nil
 		}
 		if !ss.firstNeedsUpdate && seq != ss.First {
 			ss.Last = ss.First
 			ss.lastNeedsUpdate = false
-			return 1
+			return 1, nil
 		}
 	}
 
@@ -10287,17 +11906,20 @@ func (mb *msgBlock) removeSeqPerSubject(subj string, seq uint64) uint64 {
 	ss.firstNeedsUpdate = seq == ss.First || ss.firstNeedsUpdate
 	ss.lastNeedsUpdate = seq == ss.Last || ss.lastNeedsUpdate
 
-	return ss.Msgs
+	return ss.Msgs, nil
 }
 
 // Will recalculate the first and/or last sequence for this subject in this block.
 // Will avoid slower path message lookups and scan the cache directly instead.
-func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
+func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) error {
 	// Need to make sure messages are loaded.
+	needsCleanup := mb.cache == nil
 	if mb.cacheNotLoaded() {
 		if err := mb.loadMsgsWithLock(); err != nil {
-			return
+			return err
 		}
+	}
+	if needsCleanup {
 		defer mb.finishedWithCache()
 	}
 
@@ -10309,7 +11931,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 		ss.First = ss.Last
 		ss.firstNeedsUpdate = false
 		ss.lastNeedsUpdate = false
-		return
+		return nil
 	}
 
 	endSlot := int(ss.Last - mb.cache.fseq)
@@ -10317,7 +11939,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 		endSlot = 0
 	}
 	if endSlot >= len(mb.cache.idx) || startSlot > endSlot {
-		return
+		return nil
 	}
 
 	var le = binary.LittleEndian
@@ -10340,7 +11962,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 				ss.First = ss.Last
 				// Only need to reset ss.lastNeedsUpdate, ss.firstNeedsUpdate is already reset above.
 				ss.lastNeedsUpdate = false
-				return
+				return nil
 			}
 			buf := mb.cache.buf[li:]
 			hdr := buf[:msgHdrSize]
@@ -10354,7 +11976,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 				if ss.Msgs == 1 {
 					ss.Last = seq
 					ss.lastNeedsUpdate = false
-					return
+					return nil
 				}
 				// Skip the start slot ahead, if we need to recalculate last we can stop early.
 				startSlot = slot
@@ -10379,7 +12001,7 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 			li := int(bi)
 			if li >= len(mb.cache.buf) {
 				// Can't overwrite ss.Last, just skip.
-				return
+				return nil
 			}
 			buf := mb.cache.buf[li:]
 			hdr := buf[:msgHdrSize]
@@ -10398,22 +12020,26 @@ func (mb *msgBlock) recalculateForSubj(subj string, ss *SimpleState) {
 					ss.First = seq
 					ss.firstNeedsUpdate = false
 				}
-				return
+				return nil
 			}
 		}
 	}
+	return nil
 }
 
 // Lock should be held.
-func (fs *fileStore) resetGlobalPerSubjectInfo() {
+func (fs *fileStore) resetGlobalPerSubjectInfo() error {
 	// Clear any global subject state.
 	fs.psim, fs.tsl = fs.psim.Empty(), 0
 	if fs.noTrackSubjects() {
-		return
+		return nil
 	}
 	for _, mb := range fs.blks {
-		fs.populateGlobalPerSubjectInfo(mb)
+		if err := fs.populateGlobalPerSubjectInfo(mb); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // Lock should be held.
@@ -10430,15 +12056,21 @@ func (mb *msgBlock) generatePerSubjectInfo() error {
 		return nil
 	}
 
+	needsCleanup := mb.cache == nil
 	if mb.cacheNotLoaded() {
 		if err := mb.loadMsgsWithLock(); err != nil {
+			if needsCleanup {
+				mb.finishedWithCache()
+			}
 			return err
 		}
-		// indexCacheBuf can produce fss now, so if non-nil we are good.
-		if mb.fss != nil {
-			return nil
-		}
+	}
+	if needsCleanup {
 		defer mb.finishedWithCache()
+	}
+	// indexCacheBuf can produce fss now, so if non-nil we are good.
+	if mb.fss != nil {
+		return nil
 	}
 
 	// Create new one regardless.
@@ -10461,6 +12093,9 @@ func (mb *msgBlock) generatePerSubjectInfo() error {
 			if err == errNoCache {
 				return nil
 			}
+			// Clear partially built fss so callers don't operate on incomplete state.
+			mb.fss = nil
+			mb.clearCacheAndOffset()
 			return err
 		}
 		if sm != nil && len(sm.subj) > 0 {
@@ -10503,12 +12138,12 @@ func (mb *msgBlock) ensurePerSubjectInfoLoaded() error {
 
 // Called on recovery to populate the global psim state.
 // Lock should be held.
-func (fs *fileStore) populateGlobalPerSubjectInfo(mb *msgBlock) {
+func (fs *fileStore) populateGlobalPerSubjectInfo(mb *msgBlock) error {
 	mb.mu.Lock()
 	defer mb.mu.Unlock()
 
 	if err := mb.ensurePerSubjectInfoLoaded(); err != nil {
-		return
+		return err
 	}
 
 	// Now populate psim.
@@ -10526,24 +12161,25 @@ func (fs *fileStore) populateGlobalPerSubjectInfo(mb *msgBlock) {
 		}
 		return true
 	})
+	return nil
 }
 
 // Calls os.RemoveAll on the given `dir` directory, but if an error occurs,
 // retries up to one second. If that still fails, returns the last error
 // that os.RemoveAll returned.
-func removeAllWithRetry(dir string) error {
-	<-dios
+func removeAllWithRetry(dios *diskIOSemaphore, dir string) error {
+	dios.acquire()
 	err := os.RemoveAll(dir)
-	dios <- struct{}{}
+	dios.release()
 	if err == nil {
 		return nil
 	}
 	ttl := time.Now().Add(time.Second)
 	for time.Now().Before(ttl) {
 		time.Sleep(10 * time.Millisecond)
-		<-dios
+		dios.acquire()
 		err = os.RemoveAll(dir)
-		dios <- struct{}{}
+		dios.release()
 		if err == nil {
 			return nil
 		}
@@ -10616,10 +12252,8 @@ func (fs *fileStore) Delete(inline bool) error {
 	}
 
 	pdir := filepath.Join(fs.fcfg.StoreDir, purgeDir)
-	// If purge directory still exists then we need to wait
-	// in place and remove since rename would fail.
 	if _, err := os.Stat(pdir); err == nil {
-		os.RemoveAll(pdir)
+		_ = os.RemoveAll(pdir)
 	}
 
 	// Quickly close all blocks and simulate a purge w/o overhead an new write block.
@@ -10654,11 +12288,11 @@ func (fs *fileStore) Delete(inline bool) error {
 	// Do this in separate Go routine in case lots of blocks.
 	// Purge above protects us as does the removal of meta artifacts above.
 	if inline {
-		if err := removeAllWithRetry(ndir); err != nil {
+		if err := removeAllWithRetry(fs.dios, ndir); err != nil {
 			return err
 		}
 	} else {
-		go removeAllWithRetry(ndir)
+		go removeAllWithRetry(fs.dios, ndir)
 	}
 	return nil
 }
@@ -10671,7 +12305,7 @@ func (fs *fileStore) setSyncTimer() {
 		// First time this fires will be between SyncInterval/2 and SyncInterval,
 		// so that different stores are spread out, rather than having many of
 		// them trying to all sync at once, causing blips and contending dios.
-		start := (fs.fcfg.SyncInterval / 2) + (time.Duration(mrand.Int63n(int64(fs.fcfg.SyncInterval / 2))))
+		start := (fs.fcfg.SyncInterval / 2) + (time.Duration(mrand.Int64N(int64(fs.fcfg.SyncInterval / 2))))
 		fs.syncTmr = time.AfterFunc(start, fs.syncBlocks)
 	}
 }
@@ -10690,7 +12324,7 @@ func (fs *fileStore) cancelSyncTimer() {
 const (
 	fullStateMagic      = uint8(11)
 	fullStateMinVersion = uint8(1) // What is the minimum version we know how to parse?
-	fullStateVersion    = uint8(3) // What is the current version written out to index.db?
+	fullStateVersion    = uint8(4) // What is the current version written out to index.db?
 )
 
 // This go routine periodically writes out our full stream state index.
@@ -10701,7 +12335,7 @@ func (fs *fileStore) flushStreamStateLoop(qch, done chan struct{}) {
 	// Make sure we do not try to write these out too fast.
 	// Spread these out for large numbers on a server restart.
 	const writeThreshold = 2 * time.Minute
-	writeJitter := time.Duration(mrand.Int63n(int64(30 * time.Second)))
+	writeJitter := time.Duration(mrand.Int64N(int64(30 * time.Second)))
 	t := time.NewTicker(writeThreshold + writeJitter)
 	defer t.Stop()
 
@@ -10734,17 +12368,12 @@ func timestampNormalized(t time.Time) int64 {
 // writeFullState will proceed to write the full meta state iff not complex and time consuming.
 // Since this is for quick recovery it is optional and should not block/stall normal operations.
 func (fs *fileStore) writeFullState() error {
-	return fs._writeFullState(false, true)
+	return fs._writeFullState(false)
 }
 
 // forceWriteFullState will proceed to write the full meta state.
 func (fs *fileStore) forceWriteFullState() error {
-	return fs._writeFullState(true, true)
-}
-
-// forceWriteFullStateLocked will proceed to write the full meta state. This should only be called by stop()
-func (fs *fileStore) forceWriteFullStateLocked() error {
-	return fs._writeFullState(true, false)
+	return fs._writeFullState(true)
 }
 
 // This will write the full binary state for the stream.
@@ -10754,27 +12383,44 @@ func (fs *fileStore) forceWriteFullStateLocked() error {
 // 2. PSIM - Per Subject Index Map - Tracks first and last blocks with subjects present.
 // 3. MBs - Index, Bytes, First and Last Sequence and Timestamps, and the deleted map (avl.seqset).
 // 4. Last block index and hash of record inclusive to this stream state.
-func (fs *fileStore) _writeFullState(force, needLock bool) error {
+func (fs *fileStore) _writeFullState(force bool) error {
 	if fs.isClosed() {
 		return nil
 	}
 
-	fsLock := func() {
-		if needLock {
-			fs.mu.Lock()
-		}
+	// If we aren't forcing an update then only queue this up if we aren't already
+	// running. This means we can keep waiting on shutdown if needed but not build up
+	// lots of waiting goroutines in a bad timer case.
+	if fs.wfsrun.Add(1) > 1 && !force {
+		fs.wfsrun.Add(-1)
+		return nil
 	}
-	fsUnlock := func() {
-		if needLock {
-			fs.mu.Unlock()
-		}
-	}
+	defer fs.wfsrun.Add(-1)
+
+	// Only allow one _writeFullState to take place at a time, otherwise we can
+	// have multiple goroutines trying to write the same file after we've released
+	// the store lock.
+	fs.wfsmu.Lock()
+	defer fs.wfsmu.Unlock()
 
 	start := time.Now()
-	fsLock()
+	fs.mu.RLock()
 	if fs.dirty == 0 {
-		fsUnlock()
+		fs.mu.RUnlock()
 		return nil
+	}
+
+	// Configure encryption if needed.
+	if fs.prf != nil {
+		// Re-acquire temporarily as write lock to set up AEK.
+		fs.mu.RUnlock()
+		fs.mu.Lock()
+		err := fs.setupAEK()
+		fs.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		fs.mu.RLock()
 	}
 
 	// For calculating size and checking time costs for non forced calls.
@@ -10791,13 +12437,13 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 			numDeleted = int((fs.state.LastSeq - fs.state.FirstSeq + 1) - fs.state.Msgs)
 		}
 		if numSubjects > highCardinalityThreshold || numDeleted > highCardinalityThreshold {
-			fsUnlock()
+			fs.mu.RUnlock()
 			return errStateTooBig
 		}
 	}
 
 	// We track this through subsequent runs to get an avg per blk used for subsequent runs.
-	avgDmapLen := fs.adml
+	avgDmapLen := fs.wfsadml
 	// If first time through could be 0
 	if avgDmapLen == 0 && ((fs.state.LastSeq-fs.state.FirstSeq+1)-fs.state.Msgs) > 0 {
 		avgDmapLen = 1024
@@ -10839,9 +12485,7 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 			buf = append(buf, subj...)
 			buf = binary.AppendUvarint(buf, psi.total)
 			buf = binary.AppendUvarint(buf, uint64(psi.fblk))
-			if psi.total > 1 {
-				buf = binary.AppendUvarint(buf, uint64(psi.lblk))
-			}
+			buf = binary.AppendUvarint(buf, uint64(psi.lblk))
 		})
 	}
 
@@ -10874,7 +12518,7 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 		buf = binary.AppendUvarint(buf, mb.ttls)      // Field is new in version 2
 		buf = binary.AppendUvarint(buf, mb.schedules) // Field is new in version 3
 		if numDeleted > 0 {
-			dmap, _ := mb.dmap.Encode(scratch[:0])
+			dmap := mb.dmap.Encode(scratch[:0])
 			dmapTotalLen += len(dmap)
 			buf = append(buf, dmap...)
 		}
@@ -10889,7 +12533,7 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 		mb.mu.RUnlock()
 	}
 	if dmapTotalLen > 0 {
-		fs.adml = dmapTotalLen / len(fs.blks)
+		fs.wfsadml = dmapTotalLen / len(fs.blks)
 	}
 
 	// Place block index and hash onto the end.
@@ -10898,16 +12542,12 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 
 	// Encrypt if needed.
 	if fs.prf != nil {
-		if err := fs.setupAEK(); err != nil {
-			fsUnlock()
-			return err
-		}
 		nonce := make([]byte, fs.aek.NonceSize(), fs.aek.NonceSize()+len(buf)+fs.aek.Overhead())
 		if n, err := rand.Read(nonce); err != nil {
-			fsUnlock()
+			fs.mu.RUnlock()
 			return err
 		} else if n != len(nonce) {
-			fsUnlock()
+			fs.mu.RUnlock()
 			return fmt.Errorf("not enough nonce bytes read (%d != %d)", n, len(nonce))
 		}
 		buf = fs.aek.Seal(nonce, nonce, buf, nil)
@@ -10915,26 +12555,25 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, streamStreamStateFile)
 
-	fs.hh.Reset()
-	fs.hh.Write(buf)
-	buf = fs.hh.Sum(buf)
+	// Need to have our own hasher here, as under a read lock we can't mutate the
+	// fs.hh safely.
+	key := sha256.Sum256([]byte(fs.cfg.Name))
+	hh, _ := highwayhash.NewDigest64(key[:])
+	hh.Write(buf)
+	buf = hh.Sum(buf)
 
 	// Snapshot prior dirty count.
 	priorDirty := fs.dirty
 
 	statesEqual := trackingStatesEqual(&fs.state, &mstate)
 	// Release lock.
-	fsUnlock()
+	fs.mu.RUnlock()
 
 	// Check consistency here.
 	if !statesEqual {
 		fs.warn("Stream state encountered internal inconsistency on write")
 		// Rebuild our fs state from the mb state.
-		if needLock {
-			fs.rebuildState(nil)
-		} else {
-			fs.rebuildStateLocked(nil)
-		}
+		fs.rebuildState(nil)
 		return errCorruptState
 	}
 
@@ -10949,70 +12588,251 @@ func (fs *fileStore) _writeFullState(force, needLock bool) error {
 
 	// Write our update index.db
 	// Protect with dios.
-	<-dios
+	fs.dios.acquire()
 	err := os.WriteFile(fn, buf, defaultFilePerms)
 	// if file system is not writable isPermissionError is set to true
-	dios <- struct{}{}
-	if isPermissionError(err) {
+	fs.dios.release()
+	if err != nil {
 		return err
 	}
 
 	// Update dirty if successful.
-	if err == nil {
-		fsLock()
-		fs.dirty -= priorDirty
-		fsUnlock()
-	}
+	fs.mu.Lock()
+	fs.dirty -= priorDirty
+	fs.mu.Unlock()
 
-	// Attempt to write both files, an error in one should not prevent the other from being written.
-	ttlErr := fs.writeTTLState(needLock)
-	schedErr := fs.writeMsgSchedulingState(needLock)
+	// Attempt to write other index files, an error in one should not prevent the other from being written.
+	ttlErr := fs.writeTTLState()
+	schedErr := fs.writeMsgSchedulingState()
+	sourcesErr := fs.writeSourcesState()
 	if ttlErr != nil {
 		return ttlErr
 	} else if schedErr != nil {
 		return schedErr
+	} else if sourcesErr != nil {
+		return sourcesErr
 	}
 	return nil
 }
 
-func (fs *fileStore) writeTTLState(needLock bool) error {
-	if needLock {
-		fs.mu.RLock()
-	}
+func (fs *fileStore) writeTTLState() error {
+	fs.mu.RLock()
 	if fs.ttls == nil {
-		if needLock {
-			fs.mu.RUnlock()
-		}
+		fs.mu.RUnlock()
 		return nil
 	}
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, ttlStreamStateFile)
 	// Must be lseq+1 to identify up to which sequence the TTLs are valid.
 	buf := fs.ttls.Encode(fs.state.LastSeq + 1)
-	if needLock {
-		fs.mu.RUnlock()
-	}
+	fs.mu.RUnlock()
 
 	return fs.writeFileWithOptionalSync(fn, buf, defaultFilePerms)
 }
 
-func (fs *fileStore) writeMsgSchedulingState(needLock bool) error {
-	if needLock {
-		fs.mu.RLock()
-	}
+func (fs *fileStore) writeMsgSchedulingState() error {
+	fs.mu.RLock()
 	if fs.scheduling == nil {
-		if needLock {
-			fs.mu.RUnlock()
-		}
+		fs.mu.RUnlock()
 		return nil
 	}
 	fn := filepath.Join(fs.fcfg.StoreDir, msgDir, msgSchedulingStreamStateFile)
 	// Must be lseq+1 to identify up to which sequence the schedules are valid.
 	buf := fs.scheduling.encode(fs.state.LastSeq + 1)
-	if needLock {
-		fs.mu.RUnlock()
-	}
+	fs.mu.RUnlock()
 
 	return fs.writeFileWithOptionalSync(fn, buf, defaultFilePerms)
+}
+
+const sourcesHeaderLen = 17 // 1 byte magic + 2x uint64s
+
+func (fs *fileStore) sourcesStatePath() string {
+	return filepath.Join(fs.fcfg.StoreDir, sourcesStreamStateFile)
+}
+
+func (fs *fileStore) writeSourcesState() error {
+	fs.mu.RLock()
+	if len(fs.sources) == 0 {
+		fs.mu.RUnlock()
+		return nil
+	}
+	fn := fs.sourcesStatePath()
+
+	// Must be lseq+1 to identify up to which sequence the sources are valid.
+	highSeq := fs.state.LastSeq + 1
+
+	count := uint64(len(fs.sources))
+	var sz uint64
+	for source, ss := range fs.sources {
+		// Length prefix + source bytes + seq varint +
+		// length prefix + identity bytes.
+		sz += uint64(uvarintLen(uint64(len(source)))) + uint64(len(source)) + binary.MaxVarintLen64 +
+			uint64(uvarintLen(uint64(len(ss.Ident)))) + uint64(len(ss.Ident))
+	}
+	buf := make([]byte, 0, sourcesHeaderLen+sz)
+	buf = append(buf, 1)                                 // Magic version
+	buf = binary.LittleEndian.AppendUint64(buf, count)   // Entry count
+	buf = binary.LittleEndian.AppendUint64(buf, highSeq) // Stamp
+	for source, ss := range fs.sources {
+		buf = binary.AppendUvarint(buf, uint64(len(source)))
+		buf = append(buf, source...)
+		buf = binary.AppendUvarint(buf, ss.Seq)
+		buf = binary.AppendUvarint(buf, uint64(len(ss.Ident)))
+		buf = append(buf, ss.Ident...)
+	}
+	fs.mu.RUnlock()
+
+	return fs.writeFileWithOptionalSync(fn, buf, defaultFilePerms)
+}
+
+// Lock should be held.
+func (fs *fileStore) recoverSourcesState() uint64 {
+	// See if we have a sources index file.
+	fs.dios.acquire()
+	fn := fs.sourcesStatePath()
+	buf, err := os.ReadFile(fn)
+	fs.dios.release()
+
+	if err != nil && !os.IsNotExist(err) {
+		fs.warn("Recovering sources state from index errored: %v", err)
+	}
+
+	var sourcesSeq uint64
+	if err == nil {
+		sourcesSeq, err = fs.decodeSourcesState(buf)
+		if err != nil {
+			fs.warn("Error decoding sources state: %s", err)
+			// Remove the file, and reset collected state (if any).
+			_ = os.Remove(fn)
+			fs.sources = nil
+		}
+	}
+
+	if sourcesSeq < fs.state.FirstSeq {
+		sourcesSeq = fs.state.FirstSeq
+	}
+	return sourcesSeq
+}
+
+var errSourcesInvalidVersion = errors.New("sources: encoded version not known")
+
+func (fs *fileStore) decodeSourcesState(b []byte) (uint64, error) {
+	if len(b) < sourcesHeaderLen {
+		return 0, io.ErrShortBuffer
+	}
+	if b[0] != 1 {
+		return 0, errSourcesInvalidVersion
+	}
+
+	count := binary.LittleEndian.Uint64(b[1:])
+	stamp := binary.LittleEndian.Uint64(b[9:])
+	if count > 0 && fs.sources == nil {
+		fs.sources = make(map[string]*StreamSourceState)
+	}
+	b = b[sourcesHeaderLen:]
+	readStr := func() (string, bool) {
+		n, vn := binary.Uvarint(b)
+		if vn <= 0 || uint64(len(b)-vn) < n {
+			return _EMPTY_, false
+		}
+		b = b[vn:]
+		s := string(b[:n])
+		b = b[n:]
+		return s, true
+	}
+	for i := uint64(0); i < count; i++ {
+		source, ok := readStr()
+		if !ok {
+			return 0, io.ErrUnexpectedEOF
+		}
+		seq, vn := binary.Uvarint(b)
+		if vn <= 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		b = b[vn:]
+		ident, ok := readStr()
+		if !ok {
+			return 0, io.ErrUnexpectedEOF
+		}
+		fs.sources[source] = &StreamSourceState{Seq: seq, Ident: ident}
+	}
+	return stamp, nil
+}
+
+// recoverSourcesBackwardScan recovers fs.sources by scanning the stream backwards.
+// Lock should be held.
+func (fs *fileStore) recoverSourcesBackwardScan(stopSeq uint64, sources map[string]*StreamSource) error {
+	var sl *gsl.SimpleSublist
+	refreshSublist := func() {
+		sl = gsl.NewSimpleSublist()
+		for _, src := range sources {
+			if src.FilterSubject == _EMPTY_ {
+				sl.Insert(fwcs, struct{}{})
+			} else {
+				sl.Insert(src.FilterSubject, struct{}{})
+			}
+			for _, tr := range src.SubjectTransforms {
+				if tr.Destination == _EMPTY_ {
+					sl.Insert(fwcs, struct{}{})
+				} else {
+					sl.Insert(tr.Destination, struct{}{})
+				}
+			}
+		}
+	}
+	refreshSublist()
+
+	update := func(iName string, sseq uint64, ident string) {
+		// Only consider sources that are configured and not yet found. The backward
+		// scan visits the highest matching sequence first, so the first hit per source
+		// is the latest and overwrites any older decoded value.
+		if _, ok := sources[iName]; !ok {
+			return
+		}
+		if fs.sources == nil {
+			fs.sources = make(map[string]*StreamSourceState, 1)
+		}
+		fs.sources[iName] = &StreamSourceState{Seq: sseq, Ident: ident}
+		delete(sources, iName)
+		refreshSublist()
+	}
+
+	var smv StoreMsg
+	for last := fs.state.LastSeq; ; {
+		sm, seq, err := fs.loadPrevMsgMultiLocked(sl, last, &smv)
+		if err == ErrStoreEOF {
+			// Done.
+			break
+		}
+		if err != nil {
+			return err
+		}
+		// Stop if we've gone below the point where decoded state is still valid.
+		if seq < stopSeq {
+			break
+		}
+		if len(sm.hdr) > 0 {
+			if ss := sliceHeader(JSStreamSource, sm.hdr); len(ss) > 0 {
+				streamName, iName, sseq, ident := streamAndSeq(bytesToString(ss))
+				if iName == _EMPTY_ {
+					// Pre-2.10 message header means it's a match for any source using that stream name.
+					// Such headers carry no identity, so it is left unset.
+					for _, ssi := range fs.cfg.Sources {
+						if streamName == ssi.Name || (ssi.External != nil && streamName == ssi.Name+":"+getHash(ssi.External.ApiPrefix)) {
+							update(ssi.composeIName(), sseq, _EMPTY_)
+						}
+					}
+				} else {
+					update(iName, sseq, ident)
+				}
+			}
+		}
+		// Done once every source has been resolved, or we've reached the floor.
+		if len(sources) == 0 || seq <= stopSeq {
+			break
+		}
+		last = seq - 1
+	}
+	return nil
 }
 
 // Stop the current filestore.
@@ -11058,7 +12878,9 @@ func (fs *fileStore) stop(delete, writeState bool) error {
 
 	if writeState {
 		// Write full state if needed. If not dirty this is a no-op.
-		fs.forceWriteFullStateLocked()
+		fs.mu.Unlock()
+		fs.forceWriteFullState()
+		fs.mu.Lock()
 	}
 
 	// Mark as closed. Last message block needs to be cleared after
@@ -11069,6 +12891,14 @@ func (fs *fileStore) stop(delete, writeState bool) error {
 	// We should update the upper usage layer on a stop.
 	cb, bytes := fs.scb, int64(fs.state.Bytes)
 	fs.mu.Unlock()
+
+	// Wait for any in-flight syncBlocks to finish now that we are marked
+	// closed. This ensures a Delete can't remove or rename directories from
+	// underneath a running sync. Any sync starting after this sees closed and
+	// returns immediately. Must not hold fs.mu here, syncBlocks acquires
+	// syncMu before fs.mu.
+	fs.syncMu.Lock()
+	fs.syncMu.Unlock() //nolint:staticcheck // Only waiting for in-flight syncBlocks.
 
 	fs.cmu.Lock()
 	var _cfs [256]ConsumerStore
@@ -11091,13 +12921,14 @@ func (fs *fileStore) stop(delete, writeState bool) error {
 	// Unregister from the access time service.
 	ats.Unregister()
 
+	fs.debug("Stopped")
 	return nil
 }
 
 const errFile = "errors.txt"
 
 // Stream our snapshot through S2 compression and tar.
-func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, errCh chan string) {
+func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, errCh chan error) {
 	defer close(errCh)
 	defer w.Close()
 
@@ -11134,8 +12965,8 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 		return nil
 	}
 
-	writeErr := func(err string) {
-		writeFile(errFile, []byte(err))
+	writeErr := func(err error) {
+		writeFile(errFile, []byte(err.Error()))
 		errCh <- err
 	}
 
@@ -11146,7 +12977,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 	meta, err := json.Marshal(fs.cfg)
 	if err != nil {
 		fs.mu.Unlock()
-		writeErr(fmt.Sprintf("Could not gather stream meta file: %v", err))
+		writeErr(fmt.Errorf("could not gather stream meta file: %w", err))
 		return
 	}
 	hh := fs.hh
@@ -11179,7 +13010,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 		bbuf, err = mb.loadBlock(bbuf)
 		if err != nil {
 			mb.mu.Unlock()
-			writeErr(fmt.Sprintf("Could not read message block [%d]: %v", mb.index, err))
+			writeErr(fmt.Errorf("could not read message block [%d]: %w", mb.index, err))
 			return
 		}
 		// Check for encryption.
@@ -11187,7 +13018,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 			rbek, err := genBlockEncryptionKey(fs.fcfg.Cipher, mb.seed, mb.nonce)
 			if err != nil {
 				mb.mu.Unlock()
-				writeErr(fmt.Sprintf("Could not create encryption key for message block [%d]: %v", mb.index, err))
+				writeErr(fmt.Errorf("could not create encryption key for message block [%d]: %w", mb.index, err))
 				return
 			}
 			rbek.XORKeyStream(bbuf, bbuf)
@@ -11195,7 +13026,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 		// Check for compression.
 		if bbuf, err = mb.decompressIfNeeded(bbuf); err != nil {
 			mb.mu.Unlock()
-			writeErr(fmt.Sprintf("Could not decompress message block [%d]: %v", mb.index, err))
+			writeErr(fmt.Errorf("could not decompress message block [%d]: %w", mb.index, err))
 			return
 		}
 		mb.mu.Unlock()
@@ -11251,7 +13082,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 		meta, err := json.Marshal(o.cfg)
 		if err != nil {
 			o.mu.Unlock()
-			writeErr(fmt.Sprintf("Could not gather consumer meta file for %q: %v", o.name, err))
+			writeErr(fmt.Errorf("could not gather consumer meta file for %q: %w", o.name, err))
 			return
 		}
 		o.hh.Reset()
@@ -11263,7 +13094,7 @@ func (fs *fileStore) streamSnapshot(w io.WriteCloser, includeConsumers bool, err
 		state, err := o.encodeState()
 		if err != nil {
 			o.mu.Unlock()
-			writeErr(fmt.Sprintf("Could not encode consumer state for %q: %v", o.name, err))
+			writeErr(fmt.Errorf("could not encode consumer state for %q: %w", o.name, err))
 			return
 		}
 		odirPre := filepath.Join(consumerDir, o.name)
@@ -11298,8 +13129,18 @@ func (fs *fileStore) Snapshot(deadline time.Duration, checkMsgs, includeConsumer
 	fs.mu.Unlock()
 
 	if checkMsgs {
-		ld := fs.checkMsgs()
+		ld, err := fs.checkMsgs()
+		clearSips := func() {
+			fs.mu.Lock()
+			fs.sips--
+			fs.mu.Unlock()
+		}
+		if err != nil {
+			clearSips()
+			return nil, fmt.Errorf("snapshot check failed: %w", err)
+		}
 		if ld != nil && len(ld.Msgs) > 0 {
+			clearSips()
 			return nil, fmt.Errorf("snapshot check detected %d bad messages", len(ld.Msgs))
 		}
 	}
@@ -11316,7 +13157,7 @@ func (fs *fileStore) Snapshot(deadline time.Duration, checkMsgs, includeConsumer
 	fs.FastState(&state)
 
 	// Stream in separate Go routine.
-	errCh := make(chan string, 1)
+	errCh := make(chan error, 1)
 	go fs.streamSnapshot(pw, includeConsumers, errCh)
 
 	return &SnapshotResult{pr, state, errCh}, nil
@@ -11346,9 +13187,12 @@ func (fs *fileStore) readUnlockAllMsgBlocks() {
 }
 
 // Binary encoded state snapshot, >= v2.10 server.
-func (fs *fileStore) EncodedStreamState(failed uint64) ([]byte, error) {
+func (fs *fileStore) EncodedStreamState(failed uint64, withSources bool) ([]byte, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
+
+	withSources = withSources && len(fs.sources) > 0
+	version := streamStateVersion
 
 	// Calculate deleted.
 	var numDeleted int64
@@ -11359,107 +13203,327 @@ func (fs *fileStore) EncodedStreamState(failed uint64) ([]byte, error) {
 		}
 	}
 
-	// Encoded is Msgs, Bytes, FirstSeq, LastSeq, Failed, NumDeleted and optional DeletedBlocks
-	var buf [1024]byte
-	buf[0], buf[1] = streamStateMagic, streamStateVersion
-	n := hdrLen
-	n += binary.PutUvarint(buf[n:], fs.state.Msgs)
-	n += binary.PutUvarint(buf[n:], fs.state.Bytes)
-	n += binary.PutUvarint(buf[n:], fs.state.FirstSeq)
-	n += binary.PutUvarint(buf[n:], fs.state.LastSeq)
-	n += binary.PutUvarint(buf[n:], failed)
-	n += binary.PutUvarint(buf[n:], uint64(numDeleted))
+	// Encoded is Msgs, Bytes, FirstSeq, LastSeq, Failed, NumDeleted and optional DeletedBlocks.
+	// Calculate the exact encoded size up front so the buffer is allocated once.
+	total := hdrLen + uvarintLen(fs.state.Msgs) + uvarintLen(fs.state.Bytes) +
+		uvarintLen(fs.state.FirstSeq) + uvarintLen(fs.state.LastSeq) +
+		uvarintLen(failed) + uvarintLen(uint64(numDeleted))
 
-	b := buf[0:n]
-
-	if numDeleted > 0 {
-		var scratch [4 * 1024]byte
-
-		fs.readLockAllMsgBlocks()
-		defer fs.readUnlockAllMsgBlocks()
-
-		for _, db := range fs.deleteBlocks() {
-			switch db := db.(type) {
-			case *DeleteRange:
-				first, _, num := db.State()
-				scratch[0] = runLengthMagic
-				i := 1
-				i += binary.PutUvarint(scratch[i:], first)
-				i += binary.PutUvarint(scratch[i:], num)
-				b = append(b, scratch[0:i]...)
-			case *avl.SequenceSet:
-				buf, err := db.Encode(scratch[:0])
-				if err != nil {
-					return nil, err
-				}
-				b = append(b, buf...)
-			default:
-				return nil, errors.New("no impl")
+	var numSources uint64
+	var sourcesLen int
+	if withSources {
+		for name, ss := range fs.sources {
+			if ss.Seq == 0 {
+				continue
 			}
+			numSources++
+			// Length prefix + source bytes + seq varint +
+			// length prefix + identity bytes.
+			sourcesLen += uvarintLen(uint64(len(name))) + len(name) + uvarintLen(ss.Seq) +
+				uvarintLen(uint64(len(ss.Ident))) + len(ss.Ident)
+		}
+		// Nothing observed yet, then there is nothing to carry.
+		if withSources = numSources > 0; withSources {
+			total += uvarintLen(numSources) + sourcesLen
+			version = streamStateVersionSources
 		}
 	}
 
+	var dbs DeleteBlocks
+	if numDeleted > 0 {
+		fs.readLockAllMsgBlocks()
+		defer fs.readUnlockAllMsgBlocks()
+		var sz int
+		dbs, sz = fs.deleteBlocks()
+		total += sz
+	}
+
+	b := make([]byte, 0, total)
+	b = append(b, streamStateMagic, version)
+	b = binary.AppendUvarint(b, fs.state.Msgs)
+	b = binary.AppendUvarint(b, fs.state.Bytes)
+	b = binary.AppendUvarint(b, fs.state.FirstSeq)
+	b = binary.AppendUvarint(b, fs.state.LastSeq)
+	b = binary.AppendUvarint(b, failed)
+	if withSources {
+		b = binary.AppendUvarint(b, numSources)
+		for name, ss := range fs.sources {
+			if ss.Seq == 0 {
+				continue
+			}
+			b = binary.AppendUvarint(b, uint64(len(name)))
+			b = append(b, name...)
+			b = binary.AppendUvarint(b, ss.Seq)
+			b = binary.AppendUvarint(b, uint64(len(ss.Ident)))
+			b = append(b, ss.Ident...)
+		}
+	}
+	b = binary.AppendUvarint(b, uint64(numDeleted))
+
+	for _, db := range dbs {
+		switch db := db.(type) {
+		case *DeleteRange:
+			b = appendRunLength(b, db.First, db.Num)
+		case *avl.SequenceSet:
+			enc := db.Encode(b[len(b):])
+			if n := len(b) + len(enc); n <= cap(b) {
+				b = b[:n]
+			} else {
+				// Fallback if the buffer didn't have spare capacity.
+				b = append(b, enc...)
+			}
+		default:
+			return nil, errors.New("no impl")
+		}
+	}
+
+	if len(b) != total {
+		assert.Unreachable("Filestore EncodedStreamState size accounting mismatch", map[string]any{
+			"name":   fs.cfg.Name,
+			"total":  total,
+			"length": len(b),
+		})
+	}
 	return b, nil
 }
 
-// We used to be more sophisticated to save memory, but speed is more important.
+// deleteBlocks returns DeleteBlocks representing interior deletes
+// and gaps between blocks, as well as their total binary encoded size.
 // All blocks should be at least read locked.
-func (fs *fileStore) deleteBlocks() DeleteBlocks {
-	var dbs DeleteBlocks
+func (fs *fileStore) deleteBlocks() (dbs DeleteBlocks, sz int) {
 	var prevLast uint64
+	var prevRange *DeleteRange
+	var msgsSinceGap bool
 
 	for _, mb := range fs.blks {
 		// Detect if we have a gap between these blocks.
 		fseq := atomic.LoadUint64(&mb.first.seq)
 		if prevLast > 0 && prevLast+1 != fseq {
-			dbs = append(dbs, &DeleteRange{First: prevLast + 1, Num: fseq - prevLast - 1})
+			gapSize := fseq - prevLast - 1
+			// The previous DeleteRange can be extended
+			// to include this gap, if there are no
+			// blocks containing messages between the
+			// two gaps.
+			if prevRange != nil && !msgsSinceGap {
+				sz -= runLengthEncodeLen(prevRange.First, prevRange.Num)
+				prevRange.Num += gapSize
+				sz += runLengthEncodeLen(prevRange.First, prevRange.Num)
+			} else {
+				prevRange = &DeleteRange{
+					First: prevLast + 1,
+					Num:   gapSize,
+				}
+				sz += runLengthEncodeLen(prevRange.First, prevRange.Num)
+				msgsSinceGap = false
+				dbs = append(dbs, prevRange)
+			}
 		}
 		if mb.dmap.Size() > 0 {
 			dbs = append(dbs, &mb.dmap)
+			sz += mb.dmap.EncodeLen()
+			prevRange = nil
 		}
 		prevLast = atomic.LoadUint64(&mb.last.seq)
+		msgsSinceGap = msgsSinceGap || mb.msgs > 0
 	}
-	return dbs
+	return dbs, sz
+}
+
+// interiorDeletes is a point-in-time view of the interior deletes tracked by
+// the live message blocks, held as per-block clones of each mb.dmap. Blocks
+// own disjoint ascending sequence ranges, so a lookup binary searches for the
+// owning clone. Reads require no locks.
+type interiorDeletes struct {
+	sets []*avl.SequenceSet // Per-block dmap clones, ascending disjoint ranges.
+	maxs []uint64           // Last sequence of the block owning each clone.
+	last int                // Clone index of the previous lookup.
+}
+
+// Exists returns whether the sequence was marked as an interior delete by a
+// live block at the time the view was built.
+// Not safe for concurrent use.
+func (v *interiorDeletes) Exists(seq uint64) bool {
+	if v == nil {
+		return false
+	}
+	// Check the clone that answered the previous lookup first, sequences are
+	// mostly checked in ascending order and cluster per block.
+	if i := v.last; i < len(v.maxs) && seq <= v.maxs[i] && (i == 0 || v.maxs[i-1] < seq) {
+		return v.sets[i].Exists(seq)
+	}
+	// First clone whose max is >= seq is the only one that can contain it.
+	i, _ := slices.BinarySearch(v.maxs, seq)
+	if i == len(v.sets) {
+		return false
+	}
+	v.last = i
+	return v.sets[i].Exists(seq)
+}
+
+// deleteMap returns a view of all interior deletes for each of the given blocks,
+// based on the mb.dmap. Specifically, this will not contain any deletes for blocks
+// that had already been removed. This is useful to know whether a tombstone is
+// still relevant and marked as deleted by an active block.
+// No locks should be held on entry.
+func deleteMap(blks []*msgBlock) *interiorDeletes {
+	v := interiorDeletes{
+		sets: make([]*avl.SequenceSet, 0, len(blks)),
+		maxs: make([]uint64, 0, len(blks)),
+	}
+	for _, mb := range blks {
+		mb.mu.RLock()
+		if !mb.closed && mb.dmap.Size() > 0 {
+			// The block's last sequence bounds all of its dmap entries and
+			// preserves the ascending disjoint ordering across clones.
+			v.sets = append(v.sets, mb.dmap.Clone())
+			v.maxs = append(v.maxs, atomic.LoadUint64(&mb.last.seq))
+		}
+		mb.mu.RUnlock()
+	}
+	return &v
+}
+
+// storeUpdateAgg aggregates storage update deltas, so removing multiple blocks
+// fires one storage callback instead of one per block.
+// fs lock should be held for all access.
+type storeUpdateAgg struct {
+	md, bd int64
 }
 
 // SyncDeleted will make sure this stream has same deleted state as dbs.
 // This will only process deleted state within our current state.
-func (fs *fileStore) SyncDeleted(dbs DeleteBlocks) {
+func (fs *fileStore) SyncDeleted(dbs DeleteBlocks) error {
 	if len(dbs) == 0 {
-		return
+		return nil
 	}
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
-	lseq := fs.state.LastSeq
-	var needsCheck DeleteBlocks
+	if fs.isClosed() {
+		return ErrStoreClosed
+	}
 
-	fs.readLockAllMsgBlocks()
-	mdbs := fs.deleteBlocks()
-	for i, db := range dbs {
-		first, last, num := db.State()
-		// If the block is same as what we have we can skip.
-		if i < len(mdbs) {
-			eFirst, eLast, eNum := mdbs[i].State()
-			if first == eFirst && last == eLast && num == eNum {
-				continue
-			}
-		} else if first > lseq {
-			// Skip blocks not applicable to our current state.
-			continue
+	// Always return previous write errors.
+	if err := fs.werr; err != nil {
+		return err
+	}
+
+	// Removing a block has all consumers recalculate their pending state, so
+	// aggregate those into one callback at the end. Single message removals
+	// keep NumPending up to date incrementally, which is cheaper.
+	agg := &storeUpdateAgg{}
+	defer func() {
+		if agg.md == 0 && agg.bd == 0 {
+			return
 		}
-		// Need to insert these.
-		needsCheck = append(needsCheck, db)
+		if cb := fs.scb; cb != nil {
+			fs.mu.Unlock()
+			cb(agg.md, agg.bd, 0, _EMPTY_)
+			fs.mu.Lock()
+		}
+	}()
+
+	lseq := fs.state.LastSeq
+	fs.readLockAllMsgBlocks()
+	mdbs, _ := fs.deleteBlocks()
+	// We'll release the locks below, so need to copy the ones that are references
+	// which are only safe while the locks are still held.
+	for i, db := range mdbs {
+		if ss, ok := db.(*avl.SequenceSet); ok {
+			mdbs[i] = ss.Clone()
+		}
 	}
 	fs.readUnlockAllMsgBlocks()
 
-	for _, db := range needsCheck {
-		db.Range(func(dseq uint64) bool {
-			fs.removeMsg(dseq, false, true, false)
-			return true
-		})
+	for _, db := range dbs {
+		first, last, _ := db.State()
+		if first > lseq {
+			break
+		}
+
+		var prune bool
+		if prune, mdbs = pruneDeleteBlock(db, mdbs); prune {
+			continue
+		}
+
+		var err error
+		if _, ok := db.(*DeleteRange); ok {
+			err = fs.removeMsgsInRange(first, last, true, agg)
+		} else {
+			db.Range(func(dseq uint64) bool {
+				_, err = fs.removeMsg(dseq, false, true, false)
+				// Can continue safely if the message doesn't exist.
+				if err == ErrStoreEOF || err == ErrStoreMsgNotFound {
+					err = nil
+				}
+				return err == nil
+			})
+		}
+		if err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// pruneDeleteBlock tries to find a delete block in the ordered blocks slice
+// that matches db. It skips blocks that are already behind db and returns
+// whether the next candidate matches exactly, along with the remaining
+// suffix to use for the next comparison.
+func pruneDeleteBlock(db DeleteBlock, blocks DeleteBlocks) (bool, DeleteBlocks) {
+	if len(blocks) == 0 {
+		return false, blocks
+	}
+
+	aFirst, aLast, aNum := db.State()
+	bFirst, bLast, bNum := blocks[0].State()
+
+	// Drop blocks that end before db starts.
+	for bLast < aFirst {
+		blocks = blocks[1:]
+		if len(blocks) == 0 {
+			return false, blocks
+		}
+		bFirst, bLast, bNum = blocks[0].State()
+	}
+
+	if aFirst == bFirst && aLast == bLast && aNum == bNum {
+		// Matching state is only conclusive for a dense block; two sparse
+		// sequence sets can share the same state but differ in contents.
+		if aNum == aLast-aFirst+1 || deleteBlockContentsEqual(db, blocks[0]) {
+			return true, blocks[1:]
+		}
+	}
+
+	return false, blocks
+}
+
+// deleteBlockContentsEqual reports whether two sparse delete blocks with
+// identical State() contain the same sequences. If neither block is a
+// sequence set we can't compare cheaply and safely report unequal.
+func deleteBlockContentsEqual(a, b DeleteBlock) bool {
+	ssa, aIsSet := a.(*avl.SequenceSet)
+	ssb, bIsSet := b.(*avl.SequenceSet)
+	if aIsSet && bIsSet {
+		return ssa.Equal(ssb)
+	}
+	// Use whichever side is a SequenceSet for fast Exists lookups.
+	var ss *avl.SequenceSet
+	var other DeleteBlock
+	if bIsSet {
+		ss, other = ssb, a
+	} else if aIsSet {
+		ss, other = ssa, b
+	} else {
+		return false
+	}
+	equal := true
+	other.Range(func(seq uint64) bool {
+		equal = ss.Exists(seq)
+		return equal
+	})
+	return equal
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -11499,8 +13563,10 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	// We now allow overrides from a stream being a filestore type and forcing a consumer to be memory store.
 	if cfg.MemoryStorage {
 		// Create directly here.
-		o := &consumerMemStore{ms: fs, cfg: *cfg}
-		fs.AddConsumer(o)
+		o := &consumerMemStore{ms: fs, name: name, cfg: *cfg}
+		if err := fs.AddConsumer(o); err != nil {
+			return nil, err
+		}
 		return o, nil
 	}
 
@@ -11566,7 +13632,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	if _, err := os.Stat(meta); err != nil && os.IsNotExist(err) {
 		didCreate = true
 		if err := o.writeConsumerMeta(); err != nil {
-			os.RemoveAll(odir)
+			_ = os.RemoveAll(odir)
 			return nil, err
 		}
 	}
@@ -11578,7 +13644,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 		if _, err := os.Stat(keyFile); err != nil && os.IsNotExist(err) {
 			if err := o.writeConsumerMeta(); err != nil {
 				if didCreate {
-					os.RemoveAll(odir)
+					_ = os.RemoveAll(odir)
 				}
 				return nil, err
 			}
@@ -11592,7 +13658,7 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 					err = fs.writeFileWithOptionalSync(o.ifn, state, defaultFilePerms)
 					if err != nil {
 						if didCreate {
-							os.RemoveAll(odir)
+							_ = os.RemoveAll(odir)
 						}
 						return nil, err
 					}
@@ -11604,7 +13670,6 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	// Create channels to control our flush go routine.
 	o.fch = make(chan struct{}, 1)
 	o.qch = make(chan struct{})
-	go o.flushLoop(o.fch, o.qch)
 
 	// Make sure to load in our state from disk if needed.
 	if err = o.loadState(); err != nil {
@@ -11612,8 +13677,11 @@ func (fs *fileStore) ConsumerStore(name string, created time.Time, cfg *Consumer
 	}
 
 	// Assign to filestore.
-	fs.AddConsumer(o)
+	if err = fs.AddConsumer(o); err != nil {
+		return nil, err
+	}
 
+	go o.flushLoop(o.fch, o.qch)
 	return o, nil
 }
 
@@ -11767,11 +13835,9 @@ func (o *consumerFileStore) flushLoop(fch, qch chan struct{}) {
 func (o *consumerFileStore) SetStarting(sseq uint64) error {
 	o.mu.Lock()
 	o.state.Delivered.Stream = sseq
-	buf, err := o.encodeState()
+	o.state.AckFloor.Stream = sseq
+	buf := encodeConsumerState(&o.state)
 	o.mu.Unlock()
-	if err != nil {
-		return err
-	}
 	return o.writeState(buf)
 }
 
@@ -11789,6 +13855,14 @@ func (o *consumerFileStore) UpdateStarting(sseq uint64) {
 	}
 	// Make sure we flush to disk.
 	o.kickFlusher()
+}
+
+// Reset all values in the store, and reset the starting sequence.
+func (o *consumerFileStore) Reset(sseq uint64) error {
+	o.mu.Lock()
+	o.state = ConsumerState{}
+	o.mu.Unlock()
+	return o.SetStarting(sseq)
 }
 
 // HasState returns if this store has a recorded state.
@@ -11895,8 +13969,12 @@ func (o *consumerFileStore) UpdateAcks(dseq, sseq uint64) error {
 		kick = true
 	}
 
+	// Check for AckAll (or AckFlowControl which functions like AckAll).
+	ackAll := o.cfg.AckPolicy == AckAll || o.cfg.AckPolicy == AckFlowControl
+
 	// On restarts the old leader may get a replay from the raft logs that are old.
-	if dseq <= o.state.AckFloor.Consumer {
+	// AckAll checks the stream sequence, since older servers could set the delivery floor above pending messages.
+	if (ackAll && sseq <= o.state.AckFloor.Stream) || (!ackAll && dseq <= o.state.AckFloor.Consumer) {
 		return nil
 	}
 
@@ -11907,8 +13985,11 @@ func (o *consumerFileStore) UpdateAcks(dseq, sseq uint64) error {
 	// Done with the consistency checks, we'll always kick for below updates.
 	kick = true
 
-	// Check for AckAll here (or AckFlowControl which functions like AckAll).
-	if o.cfg.AckPolicy == AckAll {
+	if ackAll {
+		// Use the original delivery sequence.
+		if p := o.state.Pending[sseq]; dseq > p.Sequence && p.Sequence > 0 {
+			dseq = p.Sequence
+		}
 		sgap := sseq - o.state.AckFloor.Stream
 		o.state.AckFloor.Consumer = dseq
 		o.state.AckFloor.Stream = sseq
@@ -11924,6 +14005,11 @@ func (o *consumerFileStore) UpdateAcks(dseq, sseq uint64) error {
 				delete(o.state.Pending, seq)
 				delete(o.state.Redelivered, seq)
 			}
+		}
+		// Nothing pending, so move the floor up to the last delivered message.
+		if len(o.state.Pending) == 0 {
+			o.state.AckFloor.Consumer = o.state.Delivered.Consumer
+			o.state.AckFloor.Stream = o.state.Delivered.Stream
 		}
 		return nil
 	}
@@ -11997,6 +14083,20 @@ func (o *consumerFileStore) encodeState() ([]byte, error) {
 	return encodeConsumerState(state), nil
 }
 
+func (o *consumerFileStore) GetConfig() *ConsumerConfig {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	clone := o.cfg.clone()
+	clone.Name = o.name
+	return clone
+}
+
+func (o *consumerFileStore) setCreatedTime(created time.Time) {
+	o.mu.Lock()
+	o.cfg.Created = created
+	o.mu.Unlock()
+}
+
 func (o *consumerFileStore) UpdateConfig(cfg *ConsumerConfig) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -12055,6 +14155,50 @@ func (o *consumerFileStore) Update(state *ConsumerState) error {
 	return nil
 }
 
+// ForceUpdate updates the consumer state without the backwards check.
+// This is used during recovery when we need to reset the consumer to an earlier sequence.
+func (o *consumerFileStore) ForceUpdate(state *ConsumerState) error {
+	// Sanity checks.
+	if state.AckFloor.Consumer > state.Delivered.Consumer {
+		return fmt.Errorf("bad ack floor for consumer")
+	}
+	if state.AckFloor.Stream > state.Delivered.Stream {
+		return fmt.Errorf("bad ack floor for stream")
+	}
+
+	// Copy to our state.
+	var pending map[uint64]*Pending
+	var redelivered map[uint64]uint64
+	if len(state.Pending) > 0 {
+		pending = make(map[uint64]*Pending, len(state.Pending))
+		for seq, p := range state.Pending {
+			pending[seq] = &Pending{p.Sequence, p.Timestamp}
+			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
+				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
+			}
+		}
+	}
+	if len(state.Redelivered) > 0 {
+		redelivered = make(map[uint64]uint64, len(state.Redelivered))
+		for seq, dc := range state.Redelivered {
+			redelivered[seq] = dc
+		}
+	}
+
+	// Replace our state.
+	o.mu.Lock()
+	o.state.Delivered = state.Delivered
+	o.state.AckFloor = state.AckFloor
+	o.state.Pending = pending
+	o.state.Redelivered = redelivered
+	buf, err := o.encodeState()
+	o.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return o.writeState(buf)
+}
+
 // Will encrypt the state with our asset key. Will be a no-op if encryption not enabled.
 // Lock should be held.
 func (o *consumerFileStore) encryptState(buf []byte) ([]byte, error) {
@@ -12071,32 +14215,14 @@ func (o *consumerFileStore) encryptState(buf []byte) ([]byte, error) {
 	return o.aek.Seal(nonce, nonce, buf, nil), nil
 }
 
-// Used to limit number of disk IO calls in flight since they could all be blocking an OS thread.
-// https://github.com/nats-io/nats-server/issues/2742
-var dios chan struct{}
-
-// Used to setup our simplistic counting semaphore using buffered channels.
-// golang.org's semaphore seemed a bit heavy.
-func init() {
-	// Limit ourselves to a sensible number of blocking I/O calls. Range between
-	// 4-16 concurrent disk I/Os based on CPU cores, or 50% of cores if greater
-	// than 32 cores.
-	mp := runtime.GOMAXPROCS(-1)
-	nIO := min(16, max(4, mp))
-	if mp > 32 {
-		// If the system has more than 32 cores then limit dios to 50% of cores.
-		nIO = max(16, min(mp, mp/2))
-	}
-	dios = make(chan struct{}, nIO)
-	// Fill it up to start.
-	for i := 0; i < nIO; i++ {
-		dios <- struct{}{}
-	}
-}
-
 func (o *consumerFileStore) writeState(buf []byte) error {
-	// Check if we have the index file open.
 	o.mu.Lock()
+	// Don't write after being stopped or deleted, otherwise we could recreate the state file.
+	if o.closed {
+		o.mu.Unlock()
+		return ErrStoreClosed
+	}
+	// Check if we have the index file open.
 	if o.writing || len(buf) == 0 {
 		o.mu.Unlock()
 		return nil
@@ -12140,6 +14266,10 @@ func (o *consumerFileStore) updateConfig(cfg ConsumerConfig) error {
 // Write out the consumer meta data, i.e. state.
 // Lock should be held.
 func (cfs *consumerFileStore) writeConsumerMeta() error {
+	// Don't write after being stopped or deleted, otherwise we'd write into the working directory.
+	if cfs.closed {
+		return ErrStoreClosed
+	}
 	meta := filepath.Join(cfs.odir, JetStreamMetaFile)
 	if _, err := os.Stat(meta); err != nil && !os.IsNotExist(err) {
 		return err
@@ -12274,9 +14404,9 @@ func (o *consumerFileStore) stateWithCopyLocked(doCopy bool) (*ConsumerState, er
 	}
 
 	// Read the state in here from disk..
-	<-dios
+	o.fs.dios.acquire()
 	buf, err := os.ReadFile(o.ifn)
-	dios <- struct{}{}
+	o.fs.dios.release()
 
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -12484,10 +14614,13 @@ func (o *consumerFileStore) Stop() error {
 	ifn, fs := o.ifn, o.fs
 	o.mu.Unlock()
 
-	fs.RemoveConsumer(o)
+	if err = fs.RemoveConsumer(o); err != nil {
+		return err
+	}
 
+	// Wait for an in-progress flush, even if not dirty, so the state is on disk when we return.
+	o.waitOnFlusher()
 	if len(buf) > 0 {
-		o.waitOnFlusher()
 		err = o.fs.writeFileWithOptionalSync(ifn, buf, defaultFilePerms)
 	}
 	return err
@@ -12535,7 +14668,7 @@ func (o *consumerFileStore) delete(streamDeleted bool) error {
 
 	// If our stream was not deleted this will remove the directories.
 	if odir != _EMPTY_ && !streamDeleted {
-		if err := removeAllWithRetry(odir); err != nil {
+		if err := removeAllWithRetry(o.fs.dios, odir); err != nil {
 			return err
 		}
 	}
@@ -12568,61 +14701,17 @@ func (fs *fileStore) RemoveConsumer(o ConsumerStore) error {
 	return nil
 }
 
-////////////////////////////////////////////////////////////////////////////////
-// Templates
-////////////////////////////////////////////////////////////////////////////////
+func (fs *fileStore) Consumers() iter.Seq[ConsumerStore] {
+	return func(yield func(ConsumerStore) bool) {
+		fs.cmu.RLock()
+		defer fs.cmu.RUnlock()
 
-// Deprecated: stream templates are deprecated and will be removed in a future version.
-type templateFileStore struct {
-	dir string
-	hh  *highwayhash.Digest64
-}
-
-// Deprecated: stream templates are deprecated and will be removed in a future version.
-func newTemplateFileStore(storeDir string) *templateFileStore {
-	tdir := filepath.Join(storeDir, tmplsDir)
-	key := sha256.Sum256([]byte("templates"))
-	hh, err := highwayhash.NewDigest64(key[:])
-	if err != nil {
-		return nil
+		for _, v := range fs.cfs {
+			if !yield(v) {
+				return
+			}
+		}
 	}
-	return &templateFileStore{dir: tdir, hh: hh}
-}
-
-// Deprecated: stream templates are deprecated and will be removed in a future version.
-func (ts *templateFileStore) Store(t *streamTemplate) error {
-	dir := filepath.Join(ts.dir, t.Name)
-	if err := os.MkdirAll(dir, defaultDirPerms); err != nil {
-		return fmt.Errorf("could not create templates storage directory for %q- %v", t.Name, err)
-	}
-	meta := filepath.Join(dir, JetStreamMetaFile)
-	if _, err := os.Stat(meta); (err != nil && !os.IsNotExist(err)) || err == nil {
-		return err
-	}
-	t.mu.Lock()
-	b, err := json.Marshal(t)
-	t.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(meta, b, defaultFilePerms); err != nil {
-		return err
-	}
-	// FIXME(dlc) - Do checksum
-	ts.hh.Reset()
-	ts.hh.Write(b)
-	var hb [highwayhash.Size64]byte
-	checksum := hex.EncodeToString(ts.hh.Sum(hb[:0]))
-	sum := filepath.Join(dir, JetStreamMetaFileSum)
-	if err := os.WriteFile(sum, []byte(checksum), defaultFilePerms); err != nil {
-		return err
-	}
-	return nil
-}
-
-// Deprecated: stream templates are deprecated and will be removed in a future version.
-func (ts *templateFileStore) Delete(t *streamTemplate) error {
-	return os.RemoveAll(filepath.Join(ts.dir, t.Name))
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -12648,7 +14737,9 @@ func (c *CompressionInfo) UnmarshalMetadata(b []byte) (int, error) {
 	if len(b) < 5 { // 4 + min 1 for uvarint uint64
 		return 0, nil
 	}
-	if b[0] != 'c' || b[1] != 'm' || b[2] != 'p' {
+	// An uncompressed record with length 7,368,035 starts with "cmp",
+	// so we also check algorithm byte.
+	if b[0] != 'c' || b[1] != 'm' || b[2] != 'p' || StoreCompression(b[3]) != S2Compression {
 		return 0, nil
 	}
 	var n int
@@ -12733,28 +14824,35 @@ func (alg StoreCompression) Decompress(buf []byte) ([]byte, error) {
 // sets O_SYNC on the open file if SyncAlways is set. The dios semaphore is
 // handled automatically by this function, so don't wrap calls to it in dios.
 func (fs *fileStore) writeFileWithOptionalSync(name string, data []byte, perm fs.FileMode) error {
-	return writeAtomically(name, data, perm, fs.syncAlways.Load())
+	sync := fs.syncAlways.Load() || fs.syncOnFlush.Load()
+	return writeAtomically(fs.dios, name, data, perm, sync)
 }
 
-func writeFileWithSync(name string, data []byte, perm fs.FileMode) error {
-	return writeAtomically(name, data, perm, true)
+func writeFileWithSync(dios *diskIOSemaphore, name string, data []byte, perm fs.FileMode) error {
+	return writeAtomically(dios, name, data, perm, true)
 }
 
-func writeAtomically(name string, data []byte, perm fs.FileMode, sync bool) error {
-	tmp := name + ".tmp"
+// Windows does not support fsyncing directory metadata, it results in a panic, so
+// we need to skip doing this there.
+const canFsyncDirectories = runtime.GOOS != "windows"
+
+func writeAtomically(dios *diskIOSemaphore, name string, data []byte, perm fs.FileMode, sync bool) error {
+	return writeAtomicallyWithTemp(dios, name+".tmp", name, data, perm, sync)
+}
+
+func writeAtomicallyWithTemp(dios *diskIOSemaphore, tmp, name string, data []byte, perm fs.FileMode, sync bool) error {
 	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	if sync {
 		flags = flags | os.O_SYNC
 	}
-	<-dios
-	defer func() {
-		dios <- struct{}{}
-	}()
+	dios.acquire()
+	defer dios.release()
 	f, err := os.OpenFile(tmp, flags, perm)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
+		// Close fd, but ignore its error since write takes precedence.
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err
@@ -12767,13 +14865,56 @@ func writeAtomically(name string, data []byte, perm fs.FileMode, sync bool) erro
 		_ = os.Remove(tmp)
 		return err
 	}
-	if sync {
+	if sync && canFsyncDirectories {
 		// To ensure that the file rename was persisted on all filesystems,
 		// also try to flush the directory metadata.
-		if d, err := os.Open(filepath.Dir(name)); err == nil {
-			_ = d.Sync()
-			_ = d.Close()
+		if err = syncDir(filepath.Dir(name)); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func (fs *fileStore) syncFileAndDir(name string) error {
+	fs.dios.acquire()
+	defer fs.dios.release()
+	f, err := os.OpenFile(name, os.O_RDWR, defaultFilePerms)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		// Close fd, but ignore its error since sync takes precedence.
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if canFsyncDirectories {
+		if err = syncDir(filepath.Dir(name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Dios should already be held.
+func syncDir(path string) error {
+	var d *os.File
+	var err error
+	if d, err = os.Open(path); err != nil {
+		return err
+	}
+	if err = d.Sync(); err != nil {
+		// Close fd, but ignore its error since sync takes precedence.
+		_ = d.Close()
+		return err
+	}
+	if err = d.Close(); err != nil {
+		return err
 	}
 	return nil
 }
