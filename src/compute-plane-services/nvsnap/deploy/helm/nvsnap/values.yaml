@@ -133,6 +133,10 @@ agent:
   # rewritten to the new pod address, before the process runs. A restore
   # whose identity is still held starts cold. Kubernetes discovery stays
   # refused. Turning it off makes such captures start cold.
+  # Requires an agent image built from the change that adds the
+  # --identity-restore flag, or later: the default image.tag above predates
+  # it, and an agent without the flag exits at start (crash loop on every
+  # node). Set agent.image.tag to such a build before enabling.
   identityRestore:
     enabled: false
 

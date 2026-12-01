@@ -6,7 +6,13 @@ SPDX-License-Identifier: Apache-2.0
 # Restoring a Dynamo worker into a shared namespace as its own identity
 
 Status: built for etcd discovery, behind `agent.identityRestore.enabled`
-(default off); not yet run on hardware with this code. Kubernetes discovery is
+(default off). The flag needs an agent image built from this change or later
+(an older agent rejects `--identity-restore` and exits). Run on GB300
+hardware with the identity on for one shape: two TensorRT-LLM workers of one
+StatefulSet sharing one etcd, NATS and frontend, each captured into its own
+pool slot and restored under its own lease
+([results](https://github.com/dsx-ai-factory/nvcf/pull/3690#issuecomment-7293947904)).
+The cases section 10 lists as not run stay unverified. Kubernetes discovery is
 not built. Scope: `internal/agent/identity_etcd.go`,
 `internal/agent/identity_etcd_client.go`, `internal/agent/identity_peer_reset.go`,
 and their call sites in `criu_group.go` (`captureGroup`, `checkpointInstance`,
@@ -113,12 +119,20 @@ is not looked up at all), and the restore refuses any other namespace
 Admission sets a fixed Dynamo namespace (`DYN_NAMESPACE`,
 `DYN_NAMESPACE_PREFIX`) and a longer lease TTL on Dynamo pods a CRIU capture
 may take, so a restored graph and a fresh one agree (`webhook`
-`dynamoNamespacePatches`). With the flag on, a worker the identity restore
-can take keeps its own (`Mutator.KeepsDynamoIdentity`, the agent's
-`keepsDynamoIdentity`): it is restored as itself, and in a namespace whose
-frontend and peers share one Dynamo namespace the fixed one would move it
-where the frontend never routes. Its lease TTL stays its own too: a longer
-one only lengthens the restore's wait for the dead source's lease.
+`dynamoNamespacePatches`). With the flag on, every component that registers
+in an etcd it names keeps its own namespace (`Mutator.KeepsDynamoNamespace`,
+the agent's `keepsDynamoNamespace`), worker and frontend alike, whether or
+not the identity restore could capture it: a worker is restored as itself,
+and a frontend moved to the fixed namespace would never route to it. Only a
+worker the identity restore captures alone also keeps its lease TTL
+(`Mutator.KeepsDynamoIdentity`, the agent's `keepsDynamoIdentity`): a longer
+one only lengthens the restore's wait for the dead source's lease. Any other
+component, a host-network worker for one, takes the ordinary group capture,
+which freezes it, and gets the longer TTL.
+
+The identity takes at most 256 KiB of its group record
+(`identityRecordBudget`, checked by `capturedIdentity.write` before the
+freeze): a worker whose lease holds more is not captured with its identity.
 
 ## 4. Resetting the source's outside connections
 
@@ -435,7 +449,10 @@ discovery): records `key`, `key-s1`, and so on, each with its own lease.
 - During a rolling upgrade of the agents, an identity capture whose
   holder is dumped by an agent that predates the check under the freeze
   fails after the dump, and its instance starts cold (section 3).
-- Not run on hardware with this code: the network-namespace dialer, the
-  net-unlock of a dump's lock and the probe through a Service address, and
-  Dynamo's own keep-alive resuming on the granted lease after a CRIU restore
-  (seen in a manual spike, not with this code).
+- Run on hardware with this code: the identity pool of section 9a with two
+  workers (see Status). That run reached the registry through the
+  network-namespace dialer, and both restored workers kept their captured
+  leases with no restart. Not verified on hardware: the net-unlock of a
+  dump's lock and the peer reset's probe through a Service address, checked
+  on their own; a group (multi-rank) identity restore; adoption after an
+  agent restart; and the refusal paths (live lease, held claim, stalls).
