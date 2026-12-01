@@ -19,6 +19,7 @@ package progress
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -124,13 +125,117 @@ func TestMonitor(t *testing.T) {
 	}
 }
 
+// TestMonitorSameModTime publishes updates that share one file modification
+// time, as happens when updates land within one filesystem timestamp tick.
+// Each distinct update must be delivered, and rewriting unchanged content must
+// not be delivered again.
+func TestMonitorSameModTime(t *testing.T) {
+	testDir := t.TempDir()
+	monitor := New(testDir)
+	require.NoError(t, monitor.Start())
+	responseChan := make(chan *http.Response, 4)
+	t.Cleanup(func() {
+		require.NoError(t, monitor.watcher.Close())
+		select {
+		case <-monitor.monitorClosed:
+			if extra := len(responseChan); extra != 0 {
+				t.Errorf("received %d unexpected extra progress messages", extra)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("progress monitor did not stop after closing its watcher")
+		}
+	})
+
+	requestId := "reqid-same-mtime"
+	monitor.Monitor(requestId, &MonitoredWork{
+		Context:       context.Background(),
+		MeteringEvent: newMeteringEvent(requestId),
+		RespondToWork: responseChan,
+	})
+
+	requestDir := filepath.Join(testDir, requestId)
+	require.NoError(t, os.Mkdir(requestDir, 0777))
+	require.Eventually(t, func() bool {
+		return slices.Contains(monitor.watcher.WatchList(), requestDir)
+	}, 5*time.Second, time.Millisecond, "request directory was not watched")
+
+	progressFile := filepath.Join(requestDir, "progress")
+	modTime := time.Unix(1_700_000_000, 0)
+	receive := func(want uint32) {
+		t.Helper()
+		select {
+		case resp := <-responseChan:
+			require.Equal(t, strconv.Itoa(int(want)), resp.Header.Get("Nvcf-Percent-Complete"))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for progress update %d", want)
+		}
+	}
+
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 15, modTime))
+	receive(15)
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
+	receive(45)
+
+	// Republish the same content with the same mtime. The monitor handles
+	// events in order, so if this duplicate were delivered it would arrive
+	// before 75.
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 75, modTime))
+	receive(75)
+}
+
+func TestIsNewUpdate(t *testing.T) {
+	lastUpdate := time.Unix(1_700_000_000, 0)
+	digestA := sha256.Sum256([]byte("a"))
+	digestB := sha256.Sum256([]byte("b"))
+
+	delivered := &MonitoredWork{}
+	delivered.markUpdated(lastUpdate, digestA)
+	seeded := &MonitoredWork{LastUpdate: lastUpdate}
+
+	tests := []struct {
+		name    string
+		work    *MonitoredWork
+		modTime time.Time
+		digest  [sha256.Size]byte
+		want    bool
+	}{
+		{"first update", &MonitoredWork{}, lastUpdate, digestA, true},
+		{"later mtime", delivered, lastUpdate.Add(time.Nanosecond), digestA, true},
+		{"earlier mtime", delivered, lastUpdate.Add(-time.Nanosecond), digestB, false},
+		{"same mtime same content", delivered, lastUpdate, digestA, false},
+		{"same mtime new content", delivered, lastUpdate, digestB, true},
+		{"same mtime as seeded LastUpdate", seeded, lastUpdate, digestB, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.work.isNewUpdate(tt.modTime, tt.digest))
+		})
+	}
+}
+
 func writeProgressMessage(progressFile string, requestId string, progress uint32) error {
+	return publishProgressMessage(progressFile, requestId, progress, nil)
+}
+
+// writeProgressMessageAt publishes a progress message whose file modification
+// time is modTime.
+func writeProgressMessageAt(progressFile string, requestId string, progress uint32, modTime time.Time) error {
+	return publishProgressMessage(progressFile, requestId, progress, &modTime)
+}
+
+func publishProgressMessage(progressFile string, requestId string, progress uint32, modTime *time.Time) error {
 	progressMessage := fmt.Sprintf("{\"id\": \"%s\", \"progress\": %d, \"partialResponse\": {\"message\": \"i'm %d complete\"}}", requestId, progress, progress)
 	// Publish a complete update atomically so the watcher never reads a
 	// truncated file while the next message is being written.
 	temporaryFile := progressFile + ".tmp"
 	if err := os.WriteFile(temporaryFile, []byte(progressMessage), 0644); err != nil {
 		return err
+	}
+	if modTime != nil {
+		if err := os.Chtimes(temporaryFile, *modTime, *modTime); err != nil {
+			return err
+		}
 	}
 	return os.Rename(temporaryFile, progressFile)
 }
