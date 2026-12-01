@@ -10,7 +10,7 @@ require (
 	// upgraded from gopkg.in/square/go-jose.v2 to v4 for CVE resolution
 	// note: plugin_helpers.go (which uses this) is not used by ess-agent runtime
 	// we still update the go-jose version in order to update main repo go.mod file
-	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/go-test/deep v1.0.2
 	github.com/hashicorp/errwrap v1.1.0
 	github.com/hashicorp/go-cleanhttp v0.5.2
