@@ -760,10 +760,12 @@ Each `/v1/models` entry and `/v1/models/{model}` response then carries only
 The default is `false`, which keeps the OpenAI shape. Anthropic-shaped
 discovery is unchanged.
 
-The setting applies to every client of the host. Without
-`supported_endpoints`, a model served only on a native protocol (Messages,
-decisions or System One) looks like a chat model, so such a host should list
-only models that accept chat completions.
+The setting applies to every client of the host, and OpenAI client libraries
+that require `object` and `owned_by` can fail to read the model list, so use a
+dedicated host for catalog feeds. Without `supported_endpoints`, a model
+served only on a native protocol (Messages, decisions or System One) looks
+like a chat model, so such a host should list only models that accept chat
+completions. `created` keeps its fixed value and stays reserved.
 
 ### Private Models
 
