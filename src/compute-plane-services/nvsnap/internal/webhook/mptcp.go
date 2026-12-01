@@ -26,8 +26,7 @@ const noMPTCP = "multipathtcp=0"
 // capture (the pods livenessBudgetPatches widens). The companions of an
 // NVCF function include pods nvsnap does not deploy (a grafana-alloy
 // telemetry collector the function runs, a NATS server), and one Go 1.24
-// program among them
-// kept the whole instance from being captured.
+// program among them kept the whole instance from being captured.
 //
 // The workload keeps its own choice: a container that sets multipathtcp in
 // its GODEBUG keeps it, one that sets other GODEBUG settings gets
