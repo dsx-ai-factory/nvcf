@@ -518,6 +518,96 @@ and requires this test. The ordinary Go suite skips rendering only when the
 tools are absent; setting the variable makes missing tools a failure. These
 isolated fixture renders do not qualify a production stack combination.
 
+## List NVCF-published artifacts
+
+List the artifacts of one stack inventory that NVCF publishes to the customer
+catalog:
+
+```bash
+go run -C tools/docs-version-sync . umbrella artifacts \
+  --inventory /tmp/selected-stack-inventories/nvcf-self-managed-stack-inventory.json
+```
+
+An artifact is NVCF-published when its repository is under
+`nvcr.io/nvidia/nvcf` or `https://helm.ngc.nvidia.com/nvidia/nvcf`, the same
+rule the documentation catalog uses. Upstream artifacts, such as images on
+`quay.io` or `docker.io`, and charts bundled in the stack by source path are
+skipped. The catalog denylist is not applied.
+
+An artifact is required when any of its inventory sources is required. A
+source without a requirement follows its release. An indirect image in a
+required release, such as a collector image passed through an environment
+variable, is optional because the inventory marks that source optional.
+
+The JSON names the stack, its version and source tag, the stack deployment
+bundle as an NGC resource, and each artifact with its sources:
+
+```json
+{
+  "schema_version": 1,
+  "stack": "self-managed",
+  "version": "1.1.9",
+  "source_tag": "deploy/stacks/self-managed/v1.1.9",
+  "bundle": {"resource": "nvidia/nvcf/nvcf-self-managed-stack", "version": "1.1.9"},
+  "artifacts": [
+    {"type": "container-image", "reference": "nvcr.io/nvidia/nvcf/nvcf-ui:1.1.2",
+     "repository": "nvcr.io/nvidia/nvcf/nvcf-ui", "name": "nvcf-ui", "version": "1.1.2",
+     "digest": "", "required": false,
+     "sources": [{"plane": "control-plane", "release": "nvcf-ui", "requirement": "optional"}]}
+  ]
+}
+```
+
+Release automation outside this repository reads this output. Adding a field
+keeps `schema_version`; changing or removing one bumps it.
+
+## Check customer availability
+
+Check that customers can pull every NVCF artifact an umbrella selects, and
+that each selected stack's deployment bundle exists:
+
+```bash
+export NGC_EXTERNAL_API_KEY=<pull-only customer account key>
+go run -C tools/docs-version-sync . umbrella availability \
+  --manifest deploy/releases/<version>/manifest.json \
+  --inventories /tmp/selected-stack-inventories \
+  --mode report
+```
+
+Use the key of an account outside the `nvidia/nvcf` org with pull access
+only. An org member can pull artifacts that customers cannot. The key is read
+from the environment only and never printed.
+
+The command verifies each inventory against the manifest checksum and source
+release, then checks each NVCF artifact once across the three stacks:
+
+- Images: a pull token from `nvcr.io`, the manifest customers pull (the pinned
+  digest when the inventory has one, otherwise the tag), and the manifest of
+  each platform the index lists. Build attestation entries are skipped.
+- Charts: a download of the chart package from the NGC Helm repository.
+- Deployment bundles: the NGC resource version, without a download.
+
+Each item is available, missing, or could not check:
+
+- Missing: the registry answered that customers cannot pull it, either a
+  not-found response or a valid key that received no pull grant for the
+  repository.
+- Could not check: a rejected key, a denied read after a pull grant, or a
+  rate-limit, server, or network error that persisted after three retries.
+
+The report is Markdown, ready for a workflow job summary. Each section counts
+its items as available, missing, or could not check, and lists only the
+missing and could-not-check ones, with their requirement and stacks.
+
+- `report` exits zero whatever the registry answers.
+- `enforce` exits non-zero and names each required artifact or bundle that is
+  missing or could not be checked. A missing optional artifact is a warning.
+
+Invalid input fails in both modes: an unknown mode, a missing key, a missing
+or changed inventory, or an NVCF chart in an OCI repository, which the check
+does not support yet. Publish Umbrella Release will run this command before
+promotion (#3776).
+
 ## Compare release sets
 
 Store each release set's inventory JSON files in a directory, then run:
