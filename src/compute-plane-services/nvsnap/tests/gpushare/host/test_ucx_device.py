@@ -20,6 +20,8 @@ socket. It checks that
   * a create reaches the caller's own UCX copy;
   * a release reaches the copy that made the list, even when another
     copy's plugin passes it on, and only then stops counting it;
+  * a create while launches are held waits for "resume", so the list it
+    makes is never live through a checkpoint;
   * a call from outside any copy's scope with two copies loaded is not
     guessed: it fails, and nothing is counted.
 
@@ -33,6 +35,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -173,6 +176,18 @@ class UcxDevice(unittest.TestCase):
         self.assertEqual(self.worker("x"), "r=0 a=0 b=0")  # B passed A's lists on: A released them
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_create_waits_while_launches_are_held(self):
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")  # starts the control socket
+        self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.w.stdin.write("c\n")
+        self.w.stdin.flush()
+        time.sleep(0.5)  # the create is waiting at the launch gate
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.w.stdout.readline().strip(), "r=0 a=2 b=0")  # made only after "resume"
+        self.assertEqual(self.ctl("quiesce"), REFUSED)
 
     def test_a_call_outside_any_copy_is_not_guessed(self):
         # UCS_ERR_NO_ELEM; neither copy reached, nothing counted.

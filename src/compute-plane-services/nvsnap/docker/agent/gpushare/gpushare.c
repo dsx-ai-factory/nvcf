@@ -67,14 +67,15 @@ static void logf_(const char *fmt, ...)
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
 static void *(*real_dlsym)(void *, const char *);
-static int ucx_dev_lists;  /* see ucp_device_local_mem_list_create */
+static int ucx_dev_lists;    /* see ucp_device_local_mem_list_create */
+static int ucx_dev_pending;  /* creates under way (counted as live until they return) */
 
 /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
  * hold NIC handles that no release can take back. 1 (reply set) while a
  * device memory list is live. */
 static int ucx_dev_refused(char *reply, size_t n)
 {
-    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED);
+    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_SEQ_CST) + __atomic_load_n(&ucx_dev_pending, __ATOMIC_SEQ_CST);
     if (dl <= 0) return 0;
     snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
              "handles that no release can take back", dl);
@@ -1511,7 +1512,7 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
-    if (!reply[0]) ucx_dev_refused(reply, n);  /* a list made since the check above */
+    int ucx_late = !reply[0] && ucx_dev_refused(reply, n);  /* a list made since the check above */
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1526,7 +1527,8 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
-    if (reply[0]) gate_open();
+    if (ucx_late && holding) hold_launches();  /* held by "hold": stay level with the held peers */
+    else if (reply[0]) gate_open();
     else {
         verify_log("quiesce");
         snprintf(reply, n, "ok quiesced");
@@ -3335,6 +3337,22 @@ struct ucx_dev_list { void *h; void (*release)(void *); };
 VEC(struct ucx_dev_list, ucx_dev_tab);
 static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* A create counts as live from its start (a "quiesce" that runs meanwhile
+ * refuses), and waits while launches are held: a list made after a
+ * "quiesce" passed would be live through the checkpoint. Not through the
+ * launch gate's own entry, whose "step" permits pace the catch-up. */
+static void ucx_dev_enter(void)
+{
+    for (;;) {
+        __atomic_add_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) return;
+        __atomic_sub_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        while (lgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
+        pthread_mutex_unlock(&gate_mu);
+    }
+}
+
 /* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
 #define UCX_DEV_CREATE(fn)                                                                        \
     int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
@@ -3343,23 +3361,27 @@ static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
         int8_t (*real)(const void *, void *) =                                                    \
             (int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
         if (!real) return -12;                                                                    \
+        start_ctl(); /* "quiesce" must reach it to refuse */                                      \
+        ucx_dev_enter();                                                                          \
         int8_t r = real(params, mem_list_h);                                                      \
         if (r == 0 && mem_list_h) {                                                               \
             pthread_mutex_lock(&ucx_dev_mu);                                                      \
             PUSH(ucx_dev_tab, ((struct ucx_dev_list){ *(void **)mem_list_h,                       \
                  (void (*)(void *))ucx_dev_owner_release((void *)real) }));                       \
-            __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_RELAXED);                    \
+            __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_SEQ_CST);                    \
             pthread_mutex_unlock(&ucx_dev_mu);                                                    \
-            start_ctl(); /* "quiesce" must reach it to refuse */                                  \
         }                                                                                         \
+        __atomic_sub_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);                                \
         return r;                                                                                 \
     }
 UCX_DEV_CREATE(ucp_device_local_mem_list_create)
 UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
 
-/* A counted list goes to the copy that made it and is then no longer
- * counted; one whose copy is unknown stays counted (the capture keeps being
- * refused). Any other goes to the caller's copy, as without this library. */
+/* A counted list goes to the copy that made it, and stops counting only
+ * once that release has returned (a "quiesce" meanwhile refuses). One whose
+ * copy is unknown is not passed anywhere: it stays counted, and the capture
+ * keeps being refused. Any other goes to the caller's copy, as without
+ * this library. */
 void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
 void ucp_device_mem_list_release(void *mem_list_h)
 {
@@ -3367,17 +3389,21 @@ void ucp_device_mem_list_release(void *mem_list_h)
     int counted = 0;
     pthread_mutex_lock(&ucx_dev_mu);
     for (int i = 0; mem_list_h && !counted && i < n_ucx_dev_tab; i++)
-        if (ucx_dev_tab[i].h == mem_list_h) {
-            counted = 1;
-            if ((owner = ucx_dev_tab[i].release)) {
-                DEL(ucx_dev_tab, i);
-                __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_RELAXED);
-            }
-        }
+        if (ucx_dev_tab[i].h == mem_list_h) counted = 1, owner = ucx_dev_tab[i].release;
     pthread_mutex_unlock(&ucx_dev_mu);
-    if (!owner) owner = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
-                                                        (void *)ucp_device_mem_list_release);
+    if (counted && !owner) {
+        logf_("ucp_device_mem_list_release(%p): the UCX copy that made it is unknown: not released", mem_list_h);
+        return;
+    }
+    if (!counted) owner = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                          (void *)ucp_device_mem_list_release);
     if (owner) owner(mem_list_h);
+    if (!counted) return;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == mem_list_h) { DEL(ucx_dev_tab, i); break; }
+    __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&ucx_dev_mu);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
