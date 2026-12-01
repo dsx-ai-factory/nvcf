@@ -491,7 +491,11 @@ struct xdrop {
 };
 VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
-static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+/* Recursive: UCX's release and rebuild (nvsnap_ucx.c) run with it held, and
+ * UCX's memory detection calls CUDA functions this library wraps (e.g.
+ * cuMemRetainAllocationHandle) that take it. (The gated wrappers are handed
+ * out through cuGetProcAddress only; UCX's direct calls do not meet them.) */
+static pthread_mutex_t mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 
 /* Registry id for the allocation mapped at va (mu held). */
 static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h)

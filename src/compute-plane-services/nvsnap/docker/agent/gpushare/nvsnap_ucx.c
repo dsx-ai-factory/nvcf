@@ -216,10 +216,6 @@ struct ux_obj {
             int n_am;
             int unknown;
         } w;
-        struct {  /* K_EP */
-            ucp_err_handler_cb_t cb;
-            void *arg;
-        } e;
         struct {  /* K_MEMH */
             ucp_mem_map_params_t p;
             int unremappable;
@@ -308,16 +304,24 @@ static void ux_free_obj(struct ux_obj *o)
     free(o);
 }
 
-/* ux_mu held */
-static void ux_del(struct ux_obj *o)
+/* The record behind an app value, taken out of the table before the call
+ * that destroys it goes to UCX: UCX may call back into the app from that
+ * call (an endpoint's error handler closing it again), and a nested call
+ * must find nothing, as without this library. The caller frees it. */
+static struct ux_obj *ux_take(void *app, enum ux_kind kind)
 {
-    for (int k = 0; k < ux_n_objs; k++)
-        if (ux_objs[k] == o) {
-            ux_objs[k] = ux_objs[--ux_n_objs];
-            break;
-        }
-    ux_tab_rebuild(ux_tab_cap);
-    ux_free_obj(o);
+    pthread_mutex_lock(&ux_mu);
+    struct ux_obj *o = ux_find(app, kind);
+    if (o) {
+        for (int k = 0; k < ux_n_objs; k++)
+            if (ux_objs[k] == o) {
+                ux_objs[k] = ux_objs[--ux_n_objs];
+                break;
+            }
+        ux_tab_rebuild(ux_tab_cap);
+    }
+    pthread_mutex_unlock(&ux_mu);
+    return o;
 }
 
 /* ux_mu held: the value to give the app for a new object real. */
@@ -501,14 +505,10 @@ static struct ux_obj *ux_look(void *app, enum ux_kind ux_kind)
 API void ucp_cleanup(ucp_context_h context)
 {
     ux_enter(1);
-    struct ux_obj *o = ux_look(context, K_CTX);
+    struct ux_obj *o = ux_take(context, K_CTX);
     struct ux_ucpl *l = ULIB(o);
     if (l) l->cleanup(UREAL(o, context));
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);
     ux_leave();
 }
 
@@ -568,14 +568,10 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
 API void ucp_worker_destroy(ucp_worker_h worker)
 {
     ux_enter(1);
-    struct ux_obj *o = ux_look(worker, K_WORKER);
+    struct ux_obj *o = ux_take(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
     if (l) l->worker_destroy(UREAL(o, worker));
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);
     ux_leave();
 }
 
@@ -665,8 +661,14 @@ static ucs_status_t ux_am_cb(void *arg, const void *header, size_t header_length
     return t->cb(t->arg, header, header_length, data, length, &p);
 }
 
+static const uint64_t am_known = UCP_AM_HANDLER_PARAM_FIELD_ID | UCP_AM_HANDLER_PARAM_FIELD_FLAGS |
+    UCP_AM_HANDLER_PARAM_FIELD_CB | UCP_AM_HANDLER_PARAM_FIELD_ARG;
+
+/* A copy of a caller's struct is complete only when every field it sets is
+ * one this library's UCX headers know (newer fields are appended). */
 static ucs_status_t ux_set_am(struct ux_obj *o, void *real_worker, const ucp_am_handler_param_t *param)
 {
+    if (param->field_mask & ~am_known) return o->lib->worker_set_am_recv_handler(real_worker, param);
     ucp_am_handler_param_t p = *param;
     if ((p.field_mask & UCP_AM_HANDLER_PARAM_FIELD_CB) && p.cb) {
         struct ux_am_tramp *t = malloc(sizeof(*t));
@@ -730,13 +732,6 @@ API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 
 /* ---- Endpoints and rkeys. --------------------------------------------- */
 
-static void ux_err_cb(void *arg, ucp_ep_h ep, ucs_status_t status)
-{
-    struct ux_obj *o = arg;
-    (void)ep;
-    o->u.e.cb(o->u.e.arg, o->app, status);
-}
-
 API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *params, ucp_ep_h *ep_p)
 {
     ux_enter(1);
@@ -751,16 +746,13 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
         ux_leave();
         return s;
     }
+    /* The parameters go on untouched: the caller's struct may be a newer
+     * UCX's, larger than this library's. (An error handler therefore sees
+     * UCX's value for the endpoint, which differs from the app's only for a
+     * stand-in.) */
     struct ux_obj *o = ux_new_obj(K_EP, NULL, l, w);
-    ucp_ep_params_t p = *params;
-    if ((p.field_mask & UCP_EP_PARAM_FIELD_ERR_HANDLER) && p.err_handler.cb) {
-        o->u.e.cb = p.err_handler.cb;
-        o->u.e.arg = p.err_handler.arg;
-        p.err_handler.cb = ux_err_cb;
-        p.err_handler.arg = o;
-    }
     ucp_ep_h real;
-    ucs_status_t s = l->ep_create(w->real, &p, &real);
+    ucs_status_t s = l->ep_create(w->real, params, &real);
     if (s != UCS_OK) {
         free(o);
         ux_leave();
@@ -776,36 +768,17 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
     return s;
 }
 
-/* ux_mu held: drop the rkeys of ep (they die with it in UCX too). */
-static void ux_drop_rkeys_of(struct ux_obj *ep)
-{
-    for (int k = ux_n_objs - 1; k >= 0; k--)
-        if (ux_objs[k]->kind == K_RKEY && ux_objs[k]->parent == ep) {
-            struct ux_obj *r = ux_objs[k];
-            ux_objs[k] = ux_objs[--ux_n_objs];
-            ux_free_obj(r);
-        }
-}
-
 API ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
 {
     ux_enter(1);
-    struct ux_obj *o = ux_look(ep, K_EP);
-    ucs_status_ptr_t r = NULL;
-    if (o && o->dead) {
-        r = NULL;  /* nothing left to close */
-    } else {
+    struct ux_obj *o = ux_take(ep, K_EP);
+    ucs_status_ptr_t r = NULL;  /* a dead one: nothing left to close */
+    if (!o || !o->dead) {
         struct ux_ucpl *l = ULIB(o);
         r = l ? l->ep_close_nbx(UREAL(o, ep), param) : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
     }
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_drop_rkeys_of(o);
-        ux_tab_rebuild(ux_tab_cap);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);  /* its rkeys stay: the app destroys them */
     ux_leave();
     return r;
 }
@@ -814,20 +787,14 @@ API ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *pa
 API ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
 {
     ux_enter(1);
-    struct ux_obj *o = ux_look(ep, K_EP);
+    struct ux_obj *o = ux_take(ep, K_EP);
     ucs_status_ptr_t r = NULL;
     if (!o || !o->dead) {
         struct ux_ucpl *l = ULIB(o);
         r = l ? l->ep_close_nb(UREAL(o, ep), mode) : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, NULL);
     }
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_drop_rkeys_of(o);
-        ux_tab_rebuild(ux_tab_cap);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);
     ux_leave();
     return r;
 }
@@ -885,16 +852,12 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
 API void ucp_rkey_destroy(ucp_rkey_h rkey)
 {
     ux_enter(1);
-    struct ux_obj *o = ux_look(rkey, K_RKEY);
+    struct ux_obj *o = ux_take(rkey, K_RKEY);
     if (!o || !o->dead) {
         struct ux_ucpl *l = ULIB(o);
         if (l) l->rkey_destroy(UREAL(o, rkey));
     }
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);
     ux_leave();
 }
 
@@ -941,14 +904,10 @@ API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *
 API ucs_status_t ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh)
 {
     ux_enter(1);
-    struct ux_obj *c = ux_look(context, K_CTX), *o = ux_look(memh, K_MEMH);
+    struct ux_obj *c = ux_look(context, K_CTX), *o = ux_take(memh, K_MEMH);
     struct ux_ucpl *l = ULIB(c);
     ucs_status_t s = l ? l->mem_unmap(UREAL(c, context), UREAL(o, memh)) : UCS_ERR_NO_ELEM;
-    if (o) {
-        pthread_mutex_lock(&ux_mu);
-        ux_del(o);
-        pthread_mutex_unlock(&ux_mu);
-    }
+    if (o) ux_free_obj(o);
     ux_leave();
     return s;
 }
@@ -975,12 +934,14 @@ API ucs_status_t ucp_rkey_pack(ucp_context_h context, ucp_mem_h memh, void **rke
 
 /* ---- Data and requests. ------------------------------------------------ */
 
-/* param with its memh mapped, in *copy when it changes. */
+/* param with its memh mapped, in *copy when it changes; NULL (for a
+ * param) when it cannot be copied whole. */
 static const ucp_request_param_t *ux_map_param(const ucp_request_param_t *param, ucp_request_param_t *copy)
 {
     if (!param || !(param->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) || !ux_generation) return param;
     struct ux_obj *m = ux_look(param->memh, K_MEMH);
     if (!m) return param;
+    if (param->op_attr_mask & 0xfe00) return NULL;  /* fields (bits 9-15) this library does not know: see callers */
     *copy = *param;
     copy->memh = m->real;
     return copy;
@@ -996,7 +957,8 @@ API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, 
     if ((e && e->dead) || (k && k->dead)) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        r = l ? l->put_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), ux_map_param(param, &copy))
+        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->put_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
     }
@@ -1014,7 +976,8 @@ API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64
     if ((e && e->dead) || (k && k->dead)) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        r = l ? l->get_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), ux_map_param(param, &copy))
+        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->get_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
     }
@@ -1032,7 +995,8 @@ API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *heade
     if (e && e->dead) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        r = l ? l->am_send_nbx(UREAL(e, ep), id, header, header_length, buffer, count, ux_map_param(param, &copy))
+        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->am_send_nbx(UREAL(e, ep), id, header, header_length, buffer, count, mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
     }

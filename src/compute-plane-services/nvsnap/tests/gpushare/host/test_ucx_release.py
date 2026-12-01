@@ -24,6 +24,9 @@ worker's control socket. It checks that
     ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
   * a new endpoint whose address UCX reuses gets a stand-in value, and
     works;
+  * the rebuild's memory registration, which calls CUDA functions gpushare
+    wraps (as UCX's memory detection does), completes: it does not wait on
+    gpushare's state lock, which the rebuild holds;
   * a request the app has not freed refuses "quiesce" as busy, with nothing
     destroyed;
   * memory mapped with ALLOCATE, or a ucp_* import the library does not
@@ -47,6 +50,7 @@ sys.path.insert(0, HERE)
 from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
 
 UCP = r"""
+#include <cuda.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,7 +140,17 @@ ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (v
 ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h e, unsigned m) { (void)m; if (ok(e, 3)) rm(e); return NULL; }
 ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; ok(e, 3); return NULL; }
 ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h e, const ucp_ep_evaluate_perf_param_t *p, ucp_ep_evaluate_perf_attr_t *a) { (void)p; (void)a; return ok(e, 3) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
-ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem_h *m) { (void)p; if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM; *m = (ucp_mem_h)mk(4); return UCS_OK; }
+/* As UCX's memory detection does: a CUDA call that gpushare wraps, taking its
+ * state lock. It reaches the stub driver, which lacks it: the result does not
+ * matter. */
+ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem_h *m)
+{
+    CUmemGenericAllocationHandle h;
+    if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM;
+    cuMemRetainAllocationHandle(&h, p->address);
+    *m = (ucp_mem_h)mk(4);
+    return UCS_OK;
+}
 ucs_status_t ucp_mem_unmap(ucp_context_h x, ucp_mem_h m) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; rm(m); return UCS_OK; }
 ucs_status_t ucp_mem_query(const ucp_mem_h m, ucp_mem_attr_t *a) { (void)a; return ok(m, 4) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
 ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; *b = malloc(8); *n = 8; return UCS_OK; }
@@ -159,6 +173,11 @@ void ucp_request_free(void *r) { if (ok(r, 6)) rm(r); }
 void ucp_request_cancel(ucp_worker_h w, void *r) { (void)r; ok(w, 2); }
 /* Not handled by the library: a plugin importing it refuses the release. */
 ucs_status_ptr_t ucp_tag_send_nbx(ucp_ep_h e, const void *b, size_t n, ucp_tag_t t, const ucp_request_param_t *p) { (void)b; (void)n; (void)t; return op(e, NULL, p); }
+"""
+
+# The driver call the stub UCX makes (see ucp_mem_map). It succeeds, so gpushare records the handle under its lock.
+CUDA_RETAIN = r"""
+int cuMemRetainAllocationHandle(unsigned long long *h, void *a) { (void)a; *h = 0x5eed; return 0; /* CUDA_SUCCESS: gpushare records it, under its lock */ }
 """
 
 # The plugin: what NIXL's UCX plugin does with UCX, by command.
@@ -282,7 +301,7 @@ class UcxRelease(unittest.TestCase):
 
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
-        for name, text in (("stub.c", STUB), ("ucp.c", UCP), ("plugin.c", PLUGIN), ("plugin-tag.c", PLUGIN_TAG),
+        for name, text in (("stub.c", STUB + CUDA_RETAIN), ("ucp.c", UCP), ("plugin.c", PLUGIN), ("plugin-tag.c", PLUGIN_TAG),
                            ("worker.c", WORKER)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
