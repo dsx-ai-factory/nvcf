@@ -1679,13 +1679,32 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 		rec := idRecord(t, keys, f)
 		pod := idPlaceholder("w-new", idNewIP)
 		kc := fake.NewSimpleClientset(rec, pod)
-		kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
-			return true, nil, errors.New("api down")
+		// The refusal's intent is recorded; only the update that counts
+		// the stall fails.
+		intents, stallWrites := 0, 0
+		kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			cm := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+			if cm.Data["stalls"] != "" {
+				stallWrites++
+				return true, nil, errors.New("api down")
+			}
+			if cm.Data[identityRefusingKey] != "" {
+				intents++
+			}
+			return false, nil, nil
+		})
+		deletes := 0
+		kc.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			deletes++
+			return false, nil, nil
 		})
 		again := false
 		idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
-		if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || !again {
-			t.Fatalf("pod kept: %v, again %v", err, again)
+		if intents == 0 || stallWrites == 0 {
+			t.Fatalf("intent writes %d, stall writes %d; want the intent recorded and the stall update tried", intents, stallWrites)
+		}
+		if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || deletes != 0 || !again {
+			t.Fatalf("pod kept: %v, delete attempts %d, again %v", err, deletes, again)
 		}
 	})
 	t.Run("a rank that cannot be read", func(t *testing.T) {
