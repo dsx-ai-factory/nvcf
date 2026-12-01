@@ -761,11 +761,12 @@ v2config:
 
 Anthropic-shaped discovery is the same in both formats.
 
-The `minimal` format applies to every client of the host, and OpenAI client
-libraries that require `object` and `owned_by` can fail to read the model list,
-so use a dedicated host for catalog feeds. Without `supported_endpoints`, a model
-served only on a native protocol (Messages, decisions or System One) looks
-like a chat model, so such a host should list only models that accept chat
+The `minimal` format applies to every client of `openai.host`, and OpenAI
+client libraries that require `object` and `owned_by` can fail to read the
+model list. A mapping config has one `openai.host`, so serve catalog feeds from
+a separate gateway deployment. Without `supported_endpoints`, a model served
+only on a native protocol (Messages, decisions or System One) looks like a chat
+model, so that deployment should list only models that accept chat
 completions. `created` keeps its fixed value and stays reserved.
 
 ### Private Models
