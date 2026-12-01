@@ -760,6 +760,11 @@ Each `/v1/models` entry and `/v1/models/{model}` response then carries only
 The default is `false`, which keeps the OpenAI shape. Anthropic-shaped
 discovery is unchanged.
 
+The setting applies to every client of the host. Without
+`supported_endpoints`, a model served only on a native protocol (Messages,
+decisions or System One) looks like a chat model, so such a host should list
+only models that accept chat completions.
+
 ### Private Models
 
 `GET /v1/models` lists public model names. When the request carries an NVCF
