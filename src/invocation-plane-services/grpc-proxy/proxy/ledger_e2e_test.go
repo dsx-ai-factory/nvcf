@@ -30,7 +30,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/websocket"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -309,7 +308,7 @@ func TestLedgerE2EWebSocketSessionEnd(t *testing.T) {
 		},
 		{
 			name:  "client closes",
-			end:   func(ws *webSocketClient, _ net.Conn) { _ = ws.tcp.Close() },
+			end:   func(ws *webSocketClient, _ net.Conn) { _ = ws.Close() },
 			cause: metrics.CloseReasonClientClosed,
 		},
 	}
@@ -333,9 +332,8 @@ func TestLedgerE2EWebSocketSessionEnd(t *testing.T) {
 				t.Fatal("the WebSocket dial did not finish")
 			}
 			require.NotNil(t, ws, "the WebSocket dial failed")
-			require.NoError(t, websocket.Message.Send(ws.Conn, "hello"))
-			var echoed string
-			require.NoError(t, websocket.Message.Receive(ws.Conn, &echoed))
+			echoed, err := ws.roundTrip("hello")
+			require.NoError(t, err)
 			require.Equal(t, "hello", echoed)
 
 			tc.end(ws, tunnel)

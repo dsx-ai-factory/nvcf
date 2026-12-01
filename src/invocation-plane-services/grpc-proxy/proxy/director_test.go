@@ -44,7 +44,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
-	"golang.org/x/net/websocket"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -753,12 +752,9 @@ func TestStreamDirectorWebSocket(t *testing.T) {
 		// and one larger than any single read must pass through intact.
 		messages := []string{"Hello WebSocket!", "second message", strings.Repeat("0123456789abcdef", 256<<10)}
 		for _, testMessage := range messages {
-			if err := websocket.Message.Send(conn.Conn, testMessage); err != nil {
-				t.Fatal("failed to write WebSocket message:", err)
-			}
-			var response string
-			if err := websocket.Message.Receive(conn.Conn, &response); err != nil {
-				t.Fatal("failed to read WebSocket message:", err)
+			response, err := conn.roundTrip(testMessage)
+			if err != nil {
+				t.Fatal("WebSocket round trip failed:", err)
 			}
 			if expectedResponse := "Echo: " + testMessage; response != expectedResponse {
 				t.Fatalf("unexpected response: got %d bytes %.40q, expected %d bytes %.40q",

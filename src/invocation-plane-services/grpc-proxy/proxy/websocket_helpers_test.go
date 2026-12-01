@@ -31,6 +31,10 @@ import (
 	"golang.org/x/net/websocket"
 )
 
+// webSocketRoundTripTimeout bounds each message exchange, so a stalled or
+// truncated frame fails the test instead of hanging it.
+const webSocketRoundTripTimeout = 10 * time.Second
+
 // webSocketEchoServer is a worker that echoes each text message with prefix
 // prepended. It accepts any origin and selects no subprotocol, because clients
 // only use Sec-WebSocket-Protocol to carry routing metadata to the proxy.
@@ -43,6 +47,9 @@ func webSocketEchoServer(prefix string) websocket.Server {
 		Handler: func(ws *websocket.Conn) {
 			defer func() { _ = ws.Close() }()
 			for {
+				if err := ws.SetDeadline(time.Now().Add(webSocketRoundTripTimeout)); err != nil {
+					return
+				}
 				var message string
 				if err := websocket.Message.Receive(ws, &message); err != nil {
 					return
@@ -56,12 +63,33 @@ func webSocketEchoServer(prefix string) websocket.Server {
 }
 
 // webSocketClient is a client connection that also keeps the raw TCP
-// connection, to drop it without a close frame, and the handshake response
-// headers, which x/net/websocket does not expose.
+// connection and the handshake response headers, which x/net/websocket does
+// not expose.
 type webSocketClient struct {
 	*websocket.Conn
 	tcp    net.Conn
 	header http.Header
+}
+
+// Close drops the TCP connection without a close frame, so it never blocks.
+func (c *webSocketClient) Close() error {
+	return c.tcp.Close()
+}
+
+// roundTrip sends message and returns the reply, with fresh read and write
+// deadlines for the exchange.
+func (c *webSocketClient) roundTrip(message string) (string, error) {
+	if err := c.tcp.SetDeadline(time.Now().Add(webSocketRoundTripTimeout)); err != nil {
+		return "", err
+	}
+	if err := websocket.Message.Send(c.Conn, message); err != nil {
+		return "", fmt.Errorf("write: %w", err)
+	}
+	var reply string
+	if err := websocket.Message.Receive(c.Conn, &reply); err != nil {
+		return "", fmt.Errorf("read: %w", err)
+	}
+	return reply, nil
 }
 
 // dialWebSocket opens a WebSocket to path through the proxy at addr. Like a
@@ -97,7 +125,7 @@ func dialWebSocket(ctx context.Context, addr, path string, separateHeaders bool,
 	_ = tcp.SetDeadline(time.Time{})
 	resp, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(recorder.handshake.Bytes())), nil)
 	if err != nil {
-		_ = ws.Close()
+		_ = tcp.Close()
 		return nil, fmt.Errorf("parse the recorded handshake response: %w", err)
 	}
 	return &webSocketClient{Conn: ws, tcp: tcp, header: resp.Header}, nil
