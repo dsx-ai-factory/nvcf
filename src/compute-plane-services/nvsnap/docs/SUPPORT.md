@@ -31,7 +31,7 @@ caches are captured, and the engine starts again with them.
 | vLLM, one pod, several GPUs (tensor parallel on one node) | Not tested | |
 | One engine over several pods and nodes: LeaderWorkerSet, Grove, or a StatefulSet whose pods carry a multi-node flag | Works, on request | annotate the pods `nvsnap.io/criu-capture: "true"`, or match them with `agent.criuCaptureOptIn` |
 | Dynamo + vLLM over several nodes, with the instance's own etcd and NATS (Kimi K3.1 Pro) | Works, on request | as above |
-| Dynamo disaggregated serving: prefill and decode workers of one pod each, Kubernetes discovery, NIXL KV over RDMA, several prefill replicas | Works, on request | as above, plus `webhook.nixlPause.enabled` and `nvsnap.io/nixl-pause: "true"` on the workers |
+| Dynamo disaggregated serving: prefill and decode workers of one pod each, Kubernetes discovery, NIXL KV over RDMA, several prefill replicas | Works, on request | as above; NIXL workers are detected and opted in by default (`webhook.nixlPause.enabled`; opt a pod out with `nvsnap.io/nixl-pause: "false"`) |
 | Dynamo disaggregated serving with a decode engine over several nodes (wide expert parallelism) | Refused | in progress |
 | Dynamo + TensorRT-LLM, aggregated, one worker pod with its etcd, NATS and frontend | Works, on request | annotate the pods `nvsnap.io/criu-capture: "true"` |
 | Several Dynamo workers sharing one etcd, NATS and frontend (etcd discovery) | Refused | |

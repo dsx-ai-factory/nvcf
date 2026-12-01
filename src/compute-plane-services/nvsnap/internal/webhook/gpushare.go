@@ -75,11 +75,12 @@ const (
 	gpushareFabricEnv   = "NVSNAP_GPUSHARE_FABRIC"
 	ncclIBVerbsLibEnv   = "NCCL_IBVERBS_LIB"
 
-	// NIXLPauseAnnotation opts a gpushare pod in to nixl-pause when it is
-	// "true" and webhook.nixlPause.enabled is on (default off; alone, the
-	// annotation does nothing). Its NIXL KV connector then releases its
-	// RDMA before the suspend and comes back after the restore
-	// (docs/design/NIXL-PAUSE.md; Mutator.NIXLPause).
+	// NIXLPauseAnnotation overrides whether a gpushare pod gets nixl-pause
+	// while webhook.nixlPause.enabled is on (the default): "false" opts a
+	// pod out, "true" opts in one nvsnap does not see using NIXL. Without
+	// it, a pod that uses NIXL is opted in (usesNIXL). Its NIXL KV
+	// connector then releases its RDMA before the suspend and comes back
+	// after the restore (docs/design/NIXL-PAUSE.md; Mutator.NIXLPause).
 	NIXLPauseAnnotation = "nvsnap.io/nixl-pause"
 	// nixlPauseEnv tells the agent the process's pod opted in.
 	nixlPauseEnv = "NVSNAP_NIXL_PAUSE"
@@ -120,18 +121,62 @@ func (m *Mutator) nixlPauseEnvOff(i int, c *corev1.Container) []PatchOp {
 }
 
 // nixlPauseWanted reports whether a gpushare pod gets the nixl-pause env:
-// annotated nvsnap.io/nixl-pause "true" with the cluster's switch on. The
-// annotation with the switch off is logged and ignored.
+// with the cluster's switch on, a pod annotated nvsnap.io/nixl-pause
+// "true", or one that uses NIXL (usesNIXL) and is not annotated "false".
+// A pod that is opted in but runs no NIXL connector is not paused and
+// captures as before (pauseNIXL). The annotation with the switch off is
+// logged and ignored.
 func (m *Mutator) nixlPauseWanted(pod *corev1.Pod) bool {
-	if pod.Annotations[NIXLPauseAnnotation] != "true" {
+	if !NIXLPauseRequested(pod) {
 		return false
 	}
+	a := pod.Annotations[NIXLPauseAnnotation]
 	if !m.NIXLPause {
-		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
-			Info("gpushare: the pod opts in to nixl-pause, which this cluster does not enable (webhook.nixlPause.enabled); ignoring it")
+		if a == "true" {
+			m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+				Info("gpushare: the pod opts in to nixl-pause, which this cluster does not enable (webhook.nixlPause.enabled); ignoring it")
+		}
 		return false
 	}
 	return true
+}
+
+// NIXLPauseRequested reports whether a pod asks for nixl-pause, by the one
+// rule the webhook and the agent share: annotated nvsnap.io/nixl-pause
+// "true", or using NIXL (usesNIXL) and not annotated "false". The cluster's
+// switch decides whether the request is granted.
+func NIXLPauseRequested(pod *corev1.Pod) bool {
+	switch pod.Annotations[NIXLPauseAnnotation] {
+	case "true":
+		return true
+	case "false":
+		return false
+	}
+	return usesNIXL(pod)
+}
+
+// nixlSideChannelEnv are the variables vLLM's NIXL KV connector reads its
+// side channel from; the Dynamo operator sets them on every vLLM worker of
+// a disaggregated graph.
+var nixlSideChannelEnv = []string{"VLLM_NIXL_SIDE_CHANNEL_HOST", "VLLM_NIXL_SIDE_CHANNEL_PORT"}
+
+// usesNIXL reports a pod with a container that sets a NIXL side-channel
+// variable or names NixlConnector on its command line.
+func usesNIXL(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		for _, name := range nixlSideChannelEnv {
+			if hasEnv(c, name) {
+				return true
+			}
+		}
+		for _, a := range append(append([]string{}, c.Command...), c.Args...) {
+			if strings.Contains(a, "NixlConnector") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // gpushareMode reports whether a pod runs under the gpushare library and
