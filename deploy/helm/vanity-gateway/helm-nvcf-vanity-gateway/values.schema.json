@@ -414,8 +414,12 @@
         "host": {
           "$ref": "#/definitions/nonEmptyString"
         },
-        "omitOpenAIModelFields": {
-          "type": "boolean"
+        "modelDiscoveryFormat": {
+          "type": "string",
+          "enum": [
+            "openai",
+            "minimal"
+          ]
         },
         "chatCompletions": {
           "$ref": "#/definitions/openAIStickyEndpointRoutes"

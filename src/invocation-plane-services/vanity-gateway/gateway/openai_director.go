@@ -101,7 +101,7 @@ type ModelDirector struct {
 	privateModels *privateModelAccess
 	sections      []endpointModelMapping // every model section with its path, in listing order
 
-	omitOpenAIModelFields bool // list responses carry no top-level object
+	minimalModelDiscovery bool // modelDiscoveryFormat minimal: the list carries no object
 
 	// Cache for filtered models
 	filteredModelsCache        []ModelInfo
@@ -166,7 +166,7 @@ type ModelMapping struct {
 
 type ModelInfo struct {
 	modelInfoFields    map[string]stdjson.RawMessage
-	omitOpenAIFields   bool
+	minimal            bool
 	SupportedEndpoints []string `json:"supported_endpoints,omitempty"`
 	Id                 string   `json:"id"`
 	Object             string   `json:"object"`
@@ -175,13 +175,13 @@ type ModelInfo struct {
 }
 
 // MarshalJSON flattens static metadata into a fresh response buffer. Published
-// director snapshots and their cached model lists remain immutable. With
-// omitOpenAIFields, only id and created precede the metadata.
+// director snapshots and their cached model lists remain immutable. In the
+// minimal discovery format, only id and created precede the metadata.
 func (m ModelInfo) MarshalJSON() ([]byte, error) {
 	type coreModelInfo ModelInfo
 	var core []byte
 	var err error
-	if m.omitOpenAIFields {
+	if m.minimal {
 		core, err = json.Marshal(struct {
 			Id      string `json:"id"`
 			Created int64  `json:"created"`
@@ -373,7 +373,7 @@ type endpointModelMapping struct {
 // annotated so shared discovery does not imply that such a model accepts
 // OpenAI chat requests. Each endpoint map gets the merged entry back so
 // single-model lookups match the list.
-func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, metadata map[string]map[string]stdjson.RawMessage, omitOpenAIFields bool, models func(ModelMapping) map[string]ModelInfo) []ModelInfo {
+func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, metadata map[string]map[string]stdjson.RawMessage, minimal bool, models func(ModelMapping) map[string]ModelInfo) []ModelInfo {
 	seen := make(map[string]ModelInfo)
 	for _, endpoint := range endpoints {
 		for id, info := range models(endpoint.mapping) {
@@ -397,7 +397,7 @@ func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, met
 	}
 	for id, info := range seen {
 		info.modelInfoFields = metadata[id]
-		info.omitOpenAIFields = omitOpenAIFields
+		info.minimal = minimal
 		seen[id] = info
 		for _, endpoint := range endpoints {
 			if _, ok := models(endpoint.mapping)[id]; ok {
@@ -480,9 +480,9 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 	}
 	native := []ModelMapping{messages, decisions, systemOne}
 	metadata := mapping.ModelInfoFieldsByName()
-	omit := mapping.OpenAI.OmitOpenAIModelFields
-	allModels := listModelInfos(endpoints, native, metadata, omit, func(m ModelMapping) map[string]ModelInfo { return m.modelNameToModelInfo })
-	allPrivateModels := listModelInfos(endpoints, native, metadata, omit, func(m ModelMapping) map[string]ModelInfo { return m.privateModelNameToModelInfo })
+	minimal := mapping.OpenAI.ModelDiscoveryFormat == config.ModelDiscoveryFormatMinimal
+	allModels := listModelInfos(endpoints, native, metadata, minimal, func(m ModelMapping) map[string]ModelInfo { return m.modelNameToModelInfo })
+	allPrivateModels := listModelInfos(endpoints, native, metadata, minimal, func(m ModelMapping) map[string]ModelInfo { return m.privateModelNameToModelInfo })
 
 	d := &ModelDirector{
 		chatCompletions:    chatCompletions,
@@ -501,7 +501,7 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 		shadower:           shadower,
 	}
 	d.sections = endpoints
-	d.omitOpenAIModelFields = omit
+	d.minimalModelDiscovery = minimal
 	d.privateIndex = indexPrivateModels(allPrivateModels, d.allMappings()...)
 	return d, nil
 }
@@ -706,7 +706,7 @@ func (d *ModelDirector) ListModels(writer http.ResponseWriter, request *http.Req
 	}
 
 	m := ModelListResponse{Data: activeModels}
-	if !d.omitOpenAIModelFields {
+	if !d.minimalModelDiscovery {
 		m.Object = "list"
 	}
 

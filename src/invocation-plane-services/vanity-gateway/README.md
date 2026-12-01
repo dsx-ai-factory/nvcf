@@ -745,24 +745,25 @@ schema, including for aliases shared with OpenAI sections.
 
 Some catalogs that poll `/v1/models` validate each entry against a strict
 schema and reject the OpenAI-specific keys. For such a host, set
-`omitOpenAIModelFields: true` under `openai`:
+`modelDiscoveryFormat: minimal` under `openai`:
 
 ```yaml
 v2config:
   openai:
     host: api.example.com
-    omitOpenAIModelFields: true
+    modelDiscoveryFormat: minimal
 ```
 
-Each `/v1/models` entry and `/v1/models/{model}` response then carries only
-`id`, `created` and its `modelInfoFields`; `object`, `owned_by` and
-`supported_endpoints` are left out, and so is the list's top-level `object`.
-The default is `false`, which keeps the OpenAI shape. Anthropic-shaped
-discovery is unchanged.
+| `modelDiscoveryFormat` | `/v1/models` and `/v1/models/{model}` |
+| --- | --- |
+| `openai` (default) | OpenAI shape: `object`, `owned_by` and, for native-protocol aliases, `supported_endpoints`, plus `modelInfoFields`. The list has `"object": "list"`. |
+| `minimal` | Each entry has only `id`, `created` and its `modelInfoFields`. The list has only `data`. |
 
-The setting applies to every client of the host, and OpenAI client libraries
-that require `object` and `owned_by` can fail to read the model list, so use a
-dedicated host for catalog feeds. Without `supported_endpoints`, a model
+Anthropic-shaped discovery is the same in both formats.
+
+The `minimal` format applies to every client of the host, and OpenAI client
+libraries that require `object` and `owned_by` can fail to read the model list,
+so use a dedicated host for catalog feeds. Without `supported_endpoints`, a model
 served only on a native protocol (Messages, decisions or System One) looks
 like a chat model, so such a host should list only models that accept chat
 completions. `created` keeps its fixed value and stays reserved.
