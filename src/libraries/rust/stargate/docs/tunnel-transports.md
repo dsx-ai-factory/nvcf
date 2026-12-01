@@ -113,9 +113,11 @@ holds for pylon and Stargate releases that keep the 30 s QUIC library default.
 It is not a strict deadline: the first packet the router sends after the last
 one it received restarts the timer, and QUIC never times out sooner than three
 probe timeouts. On a normal path, detection takes about 15 to 20 s with the
-defaults. `--relay-keep-alive-ms` must stay below `--relay-idle-timeout-ms`.
-When overriding either flag, set both so the pair stays valid across router
-upgrades and rollbacks.
+defaults. When only `--relay-keep-alive-ms` is set, the idle timeout is the
+larger of `15000` and three keep-alive intervals. An explicit
+`--relay-idle-timeout-ms` must stay above `--relay-keep-alive-ms`. Earlier
+routers default the keep-alive to `10000`, so an idle-only override of `10000`
+or less needs an explicit keep-alive below it to survive a rollback.
 
 On GKE internal LoadBalancer Services, expose backend-facing gRPC/TCP and
 Raw QUIC/UDP with separate single-protocol Services. The active-development
