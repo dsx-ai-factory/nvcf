@@ -107,11 +107,14 @@ struct StatsCollectorExitGuard {
     exited: CancellationToken,
     shutdown_started: CancellationToken,
     ended_by_shutdown: Arc<AtomicBool>,
+    /// Set only when the collector returns from its stop path. A panic, an
+    /// abort or a closed input leaves it false.
+    stopped: bool,
 }
 
 impl Drop for StatsCollectorExitGuard {
     fn drop(&mut self) {
-        let ended_by_shutdown = self.shutdown_started.is_cancelled() && !std::thread::panicking();
+        let ended_by_shutdown = self.shutdown_started.is_cancelled() && self.stopped;
         self.ended_by_shutdown
             .store(ended_by_shutdown, Ordering::Release);
         self.exited.cancel();
@@ -390,11 +393,12 @@ pub fn start_stats_collector_with_engine_stats(
         exited: exited.clone(),
         shutdown_started: shutdown_started.clone(),
         ended_by_shutdown: ended_by_shutdown.clone(),
+        stopped: false,
     };
     let stats_updates = stats_update_rx.clone();
     let task = OwnedTask::spawn("stats collector", move |stop| async move {
-        let _exit_guard = exit_guard;
-        run_stats_collector(
+        let mut exit_guard = exit_guard;
+        let exit = run_stats_collector(
             aggregator,
             observation_rx,
             stats_update_rx,
@@ -402,6 +406,7 @@ pub fn start_stats_collector_with_engine_stats(
             stop,
         )
         .await;
+        exit_guard.stopped = exit == StatsCollectorExit::Stopped;
     });
     StatsCollectorHandle {
         task,
@@ -432,13 +437,19 @@ fn publish_model_stats_updates(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StatsCollectorExit {
+    Stopped,
+    InputClosed,
+}
+
 async fn run_stats_collector(
     mut aggregator: StatsAggregator,
     observation_rx: flume::Receiver<RequestObservationEvent>,
     mut stats_update_rx: Option<flume::Receiver<StatsAggregatorUpdate>>,
     control_rx: flume::Receiver<StatsCollectorCommand>,
     stop: CancellationToken,
-) {
+) -> StatsCollectorExit {
     let config = aggregator.config.clone();
     let runtime_state = aggregator.runtime_state.clone();
     let http_client = reqwest::Client::new();
@@ -452,10 +463,10 @@ async fn run_stats_collector(
     'collector: loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break 'collector,
+            _ = stop.cancelled() => break 'collector StatsCollectorExit::Stopped,
             command = control_rx.recv_async() => {
                 let Ok(command) = command else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::InputClosed;
                 };
                 if matches!(command, StatsCollectorCommand::Snapshot { .. }) {
                     if let Some(rx) = &stats_update_rx {
@@ -478,7 +489,7 @@ async fn run_stats_collector(
             }
             event = observation_rx.recv_async() => {
                 let Ok(event) = event else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::InputClosed;
                 };
                 publish_observation_event(&mut aggregator, &runtime_state, event);
             }
@@ -535,7 +546,7 @@ async fn run_stats_collector(
                     .run_until_cancelled(poll_kv_cache_stats(&config, &http_client))
                     .await
                 else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::Stopped;
                 };
                 let Some(kv_cache) = kv_cache else {
                     continue;
@@ -4910,6 +4921,30 @@ mod tests {
         assert!(
             !control.ended_by_shutdown().await,
             "a panic during shutdown must remain an abnormal collector exit"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_collector_stop_abort_during_shutdown_is_not_a_clean_shutdown() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let collector = start_stats_collector(
+            StatsCollectorConfig::default(),
+            observation_rx,
+            PylonRuntimeState::default(),
+        );
+        let control = collector.control();
+        tokio::task::yield_now().await;
+        // A shutdown timeout aborts the task. On this runtime the abort lands
+        // before the collector can take its stop path.
+        collector.task.abort();
+
+        collector
+            .shutdown_reporting_panic()
+            .await
+            .expect_err("an aborted collector must not report a clean shutdown");
+        assert!(
+            !control.ended_by_shutdown().await,
+            "an abort during shutdown must remain an abnormal collector exit"
         );
     }
 
