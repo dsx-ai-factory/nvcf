@@ -200,7 +200,16 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		// restore): the namespace in its configuration is its own. The
 		// configuration hash leaves that wiring out and a tenant's
 		// namespaces share captures, so any other namespace is refused.
-		if name := NamesOwnInstance(m.asAdmitted(ctx, pod)); name != "" && !m.dynamoRestorable(pod) && g.IdentityNamespace != pod.Namespace {
+		// A worker whose Dynamo namespace is its pod's (it names none) holds
+		// that name in memory, so an identity capture of it restores only in
+		// the namespace it was taken in: elsewhere it would register under
+		// the captured name, which the new frontend does not route to, and
+		// no admission rewrite reaches it (ImplicitDynamoNamespace).
+		name := NamesOwnInstance(m.asAdmitted(ctx, pod))
+		if name == "" && g.IdentityNamespace != "" && ImplicitDynamoNamespace(pod) {
+			name = implicitDynamoNamespace
+		}
+		if name != "" && !m.dynamoRestorable(pod) && g.IdentityNamespace != pod.Namespace {
 			log.WithField("env", name).Info("CRIU group restore: the pod names its own instance in its configuration; it starts from the caches")
 			admit(metrics.AdmitCold, "own-instance")
 			return nil
