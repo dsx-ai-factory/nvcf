@@ -172,8 +172,10 @@ func (c *customerCatalogClient) basicAuthorization() string {
 // published for, the pair the multi-platform oci.pull base images in
 // MODULE.bazel declare.
 // Stack inventories carry no platform data, so the pair applies to every NVCF
-// image. Matching is exact, as in tools/ci/check-oci-pins missing_platforms:
-// "linux/arm64" does not satisfy "linux/arm64/v8".
+// image. Matching is exact except that an arm64 entry without a variant
+// counts as arm64/v8 (see checkImage). tools/ci/check-oci-pins
+// missing_platforms stays fully exact because rules_oci compares platform
+// strings at pin time; this check follows how customers pull.
 var customerImagePlatforms = []string{"linux/amd64", "linux/arm64/v8"}
 
 // checkImage confirms that customers can pull an image for every platform in
@@ -221,7 +223,15 @@ func (c *customerCatalogClient) checkImage(path, reference string) customerCheck
 		if platform == "unknown/unknown" {
 			continue
 		}
-		listed[platform] = true
+		// By convention an arm64 entry without a variant is arm64/v8, and
+		// containerd and Docker select it for linux/arm64/v8 pulls, so it
+		// serves those customers. Every other platform matches exactly. The
+		// child label below keeps the platform as the index lists it.
+		if child.Platform.Architecture == "arm64" && child.Platform.Variant == "" {
+			listed[platform+"/v8"] = true
+		} else {
+			listed[platform] = true
+		}
 		children = append(children, platformManifest{platform, child.Digest})
 	}
 	var missing []string

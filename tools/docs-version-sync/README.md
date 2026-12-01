@@ -585,10 +585,11 @@ release, then checks each NVCF artifact once across the three stacks:
   digest when the inventory has one, otherwise the tag), and the manifest of
   each platform the index lists. The index must list both `linux/amd64` and
   `linux/arm64/v8`, the pair the multi-platform `oci.pull` base images
-  declare, matched exactly as `tools/ci/check-oci-pins` does. A single-platform manifest, or an
-  index that lacks one of the two, is missing. `linux/arm64` without the `v8`
-  variant does not count. Other platforms are
-  allowed and read. Build attestation entries are skipped.
+  declare. An `arm64` entry without a variant counts as `linux/arm64/v8`, as
+  containerd and Docker match it; other platforms match exactly. A
+  single-platform manifest, or an index that lacks one of the two, is
+  missing. Other platforms are allowed and read. Build attestation entries
+  are skipped.
 - Charts: a download of the chart package from the NGC Helm repository.
 - Deployment bundles: the NGC resource version, without a download. The
   version must report upload status `UPLOAD_COMPLETE`; a version still

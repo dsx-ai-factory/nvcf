@@ -400,9 +400,19 @@ func TestUmbrellaAvailabilityReportListsUnavailableArtifacts(t *testing.T) {
 			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/arm64/v8 |", enforceFail: true,
 		},
 		{
-			name: "linux/arm64 without the v8 variant is not linux/arm64/v8",
+			// A bare arm64 entry satisfies linux/arm64/v8, but its child is
+			// reported under the platform the index lists.
+			name: "a bare arm64 child keeps its listed platform in the reason",
 			mutate: func(c *fakeCustomerCatalog) {
-				c.serve(testAPIImageV2, fakeIndex(fakeAMD64, [2]string{"linux/arm64", "2"}), http.StatusOK)
+				c.serve(testAPIImageV2, fakeIndex(fakeAMD64, [2]string{"linux/arm64", fakeARM64[1]}), http.StatusOK)
+				c.serve("/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeARM64[1]), "", http.StatusNotFound)
+			},
+			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: linux/arm64: HTTP 404 |", enforceFail: true,
+		},
+		{
+			name: "linux/arm64/v7 is not linux/arm64/v8",
+			mutate: func(c *fakeCustomerCatalog) {
+				c.serve(testAPIImageV2, fakeIndex(fakeAMD64, [2]string{"linux/arm64/v7", "2"}), http.StatusOK)
 			},
 			summary: imageMissing, row: "| `" + testAPIImage + "` | required | self-managed | missing: missing platforms: linux/arm64/v8 |", enforceFail: true,
 		},
@@ -546,6 +556,19 @@ func TestUmbrellaAvailabilityChecksSinglePlatformManifest(t *testing.T) {
 	}
 	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeAMD64[1])]; got != 0 {
 		t.Fatal("a single-platform manifest has no children to read")
+	}
+}
+
+func TestUmbrellaAvailabilityTreatsBareARM64AsV8(t *testing.T) {
+	fixture := newAvailabilityFixture(t, defaultAvailabilityStacks())
+	// By convention an arm64 entry without a variant is arm64/v8, and
+	// containerd and Docker select it for linux/arm64/v8 pulls.
+	fixture.catalog.serve(testAPIImageV2, fakeIndex(fakeAMD64, [2]string{"linux/arm64", fakeARM64[1]}), http.StatusOK)
+	if output, err := fixture.run("enforce"); err != nil {
+		t.Fatalf("enforce failed for a bare linux/arm64 entry: %v\n%s", err, output)
+	}
+	if got := fixture.catalog.requests["/v2/nvidia/nvcf/nvcf-api/manifests/"+fakeDigest(fakeARM64[1])]; got != 1 {
+		t.Fatalf("arm64 manifest read %d times, want 1", got)
 	}
 }
 
