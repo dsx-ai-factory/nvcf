@@ -31,8 +31,9 @@ The test checks that
     be removed;
   * a failed rollback prints the line the agent reads as a source left
     suspended;
-  * a verdict left in DIR/md by a previous suspend is removed first, also
-    under a long directory path;
+  * a vote or verdict left in DIR by a previous suspend is removed first,
+    also under a long directory path, and one that cannot be removed stops
+    the suspend before anything is held;
   * usage over the limit (cgroup v2 allows it for a while) is no headroom,
     not "no limit";
   * --memory-vote goes only with --fabric-map and suspend.
@@ -398,6 +399,21 @@ class MemoryVote(unittest.TestCase):
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertFalse(os.path.exists(os.path.join(deep, "md")))
         self.assertFalse(os.path.exists(os.path.join(deep, "mc")))
+
+    def test_a_vote_file_that_cannot_be_removed_stops_the_suspend(self):
+        for name in ("m", "md", "mc"):
+            with self.subTest(name=name):
+                pid, log, fabric = self.node()
+                os.makedirs(os.path.join(fabric, name, "x"))  # unlink(2) fails: a directory
+                a = (pid, log, fabric)
+                self.drive([a])
+                (r, out, err), = self.finish([self.suspend(a, 1024, timeout_ms=2000)])
+                if r == 0:
+                    self.resume(a)  # (let the rank go before failing)
+                self.assertNotEqual(r, 0, out)
+                self.assertIn("%s/%s: " % (fabric, name), out)
+                self.assertIn("a previous memory vote file cannot be removed", out)
+                self.assertEqual(self.commands(log), [])  # nothing held, nothing released
 
     def test_usage_over_the_limit_is_no_headroom(self):
         a = self.node(current=9 * GIB)

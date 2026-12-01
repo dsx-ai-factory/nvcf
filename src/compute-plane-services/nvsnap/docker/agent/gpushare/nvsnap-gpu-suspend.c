@@ -1940,10 +1940,12 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dfd < 0) { fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno)); goto out; }
         for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
-            /* A memory verdict left over would be read as this suspend's
-             * (attempts start at 0 again): no vote without removing it. */
-            if (unlinkat(dfd, stale[i], 0) != 0 && errno != ENOENT && memory_vote_ms && !strcmp(stale[i], "md")) {
-                fprintf(stderr, "%s/md: %s: a previous verdict cannot be removed\n", fabric_dir, strerror(errno));
+            /* A memory vote or verdict left over would be read as this
+             * suspend's (attempts start at 0 again): no vote without
+             * removing it. */
+            if (unlinkat(dfd, stale[i], 0) != 0 && errno != ENOENT && memory_vote_ms && stale[i][0] == 'm') {
+                fprintf(stderr, "%s/%s: %s: a previous memory vote file cannot be removed\n", fabric_dir, stale[i],
+                        strerror(errno));
                 close(dfd);
                 goto out;
             }
