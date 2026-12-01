@@ -71,7 +71,7 @@ func (h *Handler) runHelmTemplate(
 	logger := logFromContext(ctx)
 
 	helmCredsStore := credhelper.NewCredentialStore()
-	helmImageClient := newORASClient(h.httpClient, helmCredsStore)
+	helmImageClient := newORASClient(h.chartRegistryHTTPClient, helmCredsStore)
 	// The resettable cache lets this code save an API call to re-auth after each API call
 	// while getting around invalid cache entries for the same host.
 	helmImageClientCache := newAuthCache()

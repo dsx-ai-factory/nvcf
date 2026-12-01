@@ -78,6 +78,7 @@ type Handler struct {
 	ServiceName string
 
 	httpClient                *http.Client
+	chartRegistryHTTPClient   *http.Client    // h.httpClient plus the OCI chart blob size limit
 	safeTransport             *http.Transport // underlying transport for h.httpClient (ORAS / image checks)
 	helmGetterTransport       *http.Transport // Helm requires a concrete transport (DisableCompression: true)
 	helmInstrumentedTransport http.RoundTripper
@@ -98,6 +99,9 @@ type HandlerOptions struct {
 	PreserveLabels []string
 	// Configured annotations to preserve
 	PreserveAnnotations []string
+	// Largest OCI blob accepted while pulling a chart. Zero uses
+	// DefaultMaxOCIChartBlobBytes.
+	MaxOCIChartBlobBytes int64
 }
 
 type Config struct {
@@ -239,6 +243,12 @@ func NewHandler(
 
 	h.httpClient = &http.Client{
 		Transport:     newInstrumentedOutboundTransport(retry.NewTransport(trpt)),
+		CheckRedirect: checkRedirect,
+	}
+	h.chartRegistryHTTPClient = &http.Client{
+		Transport: newInstrumentedOutboundTransport(
+			newChartBlobLimitTransport(retry.NewTransport(trpt), opts.MaxOCIChartBlobBytes),
+		),
 		CheckRedirect: checkRedirect,
 	}
 	h.imageCache = cache.NewImageCache(h.Logger)

@@ -38,6 +38,8 @@ type RevalConfig struct {
 	PreserveLabels []string `mapstructure:"preserve-labels"`
 	// Configured annotations to preserve
 	PreserveAnnotations []string `mapstructure:"preserve-annotations"`
+	// Largest OCI blob, such as a chart layer, accepted while pulling a chart.
+	MaxOCIChartBlobBytes int64 `mapstructure:"max-oci-chart-blob-bytes" default:"33554432" usage:"Largest OCI chart blob in bytes that is downloaded; larger chart layers are rejected before they are buffered"`
 }
 
 type TracingConfig struct {

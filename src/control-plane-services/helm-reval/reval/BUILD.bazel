@@ -6,6 +6,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "reval",
     srcs = [
+        "chart_blob_limit.go",
         "helm_template.go",
         "image.go",
         "run.go",
@@ -72,6 +73,7 @@ alias(
 go_test(
     name = "reval_test",
     srcs = [
+        "chart_blob_limit_test.go",
         "helm_template_helpers_test.go",
         "helm_template_test.go",
         "image_test.go",
@@ -124,5 +126,6 @@ go_test(
         "@sh_helm_helm_v3//pkg/action",
         "@sh_helm_helm_v3//pkg/chart",
         "@sh_helm_helm_v3//pkg/getter",
+        "@sh_helm_helm_v3//pkg/registry",
     ],
 )

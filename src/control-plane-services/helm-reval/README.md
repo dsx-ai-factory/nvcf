@@ -184,6 +184,16 @@ curl -X POST http://localhost:8080/v1/render \
   }'
 ```
 
+## OCI chart size limit
+
+Helm reads an OCI chart layer into memory twice while pulling it, and each copy
+can use up to twice the layer size. To keep a large layer from exhausting the
+pod memory limit, reval rejects any OCI chart blob larger than
+`max-oci-chart-blob-bytes` (environment variable
+`REVAL_MAX_OCI_CHART_BLOB_BYTES`) before Helm buffers it. The request then
+returns a validation error. The default is 33554432 bytes (32 MiB), which keeps
+both copies at or below 128 MiB.
+
 ## Kubernetes
 
 - Chart: [`deploy/helm/helm-reval`](../../../deploy/helm/helm-reval/README.md)
