@@ -247,8 +247,10 @@ const (
 
 // keepsDynamoIdentity reports a pod the identity restore keeps as itself:
 // the flag on, and a worker it can take (identityRestoreCandidate). Its
-// Dynamo namespace is left as the pod sets it (webhook
-// dynamoNamespacePatches).
+// Dynamo namespace and lease TTL are left as the pod sets them (webhook
+// KeepsDynamoIdentity); a component that keeps only its namespace
+// (keepsDynamoNamespace) still gets the longer lease TTL a capture's
+// freeze needs.
 func (a *Agent) keepsDynamoIdentity(pod *corev1.Pod) bool {
 	if !a.identityEnabled() {
 		return false

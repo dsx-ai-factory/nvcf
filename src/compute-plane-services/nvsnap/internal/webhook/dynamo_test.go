@@ -157,8 +157,12 @@ func TestLocalHost(t *testing.T) {
 // A worker whose capture keeps its own registry identity (the agent's
 // identity restore) keeps its Dynamo namespace, prefix and lease TTL: in a
 // namespace whose frontend and peers share one Dynamo namespace, the fixed
-// one would move it out of their sight. Without it (identity restore off)
-// the fixed namespace is set, as before.
+// one would move it out of their sight. A component that keeps its
+// namespace but is captured without its identity (a host-network worker,
+// which takes the ordinary group capture) keeps the namespace and gets the
+// longer lease TTL, so the capture's freeze does not expire its lease.
+// Without either (identity restore off) the fixed namespace is set, as
+// before.
 func TestDynamoNamespaceKeptForIdentityRestore(t *testing.T) {
 	ctx := context.Background()
 	env := []corev1.EnvVar{
@@ -167,17 +171,22 @@ func TestDynamoNamespaceKeptForIdentityRestore(t *testing.T) {
 		{Name: "ETCD_ENDPOINTS", Value: "http://etcd:2379"},
 		{Name: "NATS_SERVER", Value: "nats://nats:4222"},
 	}
-	keeps := func(*corev1.Pod) bool { return true }
+	yes := func(*corev1.Pod) bool { return true }
+	no := func(*corev1.Pod) bool { return false }
 	for _, tc := range []struct {
-		name  string
-		keeps func(*corev1.Pod) bool
-		want  string
+		name             string
+		keepsNS, keepsID func(*corev1.Pod) bool
+		wantNS           string
+		wantTTL          bool
 	}{
-		{"identity restore keeps it", keeps, "identity"},
-		{"identity restore off", nil, "nvcf-nvsnap"},
+		{"identity restore keeps it", yes, yes, "identity", false},
+		{"namespace kept, captured without its identity", yes, no, "identity", true},
+		{"namespace kept, no identity callback", yes, nil, "identity", true},
+		{"identity restore off", nil, nil, "nvcf-nvsnap", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &Mutator{DynamoNamespace: "nvcf-nvsnap", DynamoLeaseTTL: 60, CaptureCandidate: criuCandidates, KeepsDynamoNamespace: tc.keeps}
+			m := &Mutator{DynamoNamespace: "nvcf-nvsnap", DynamoLeaseTTL: 60, CaptureCandidate: criuCandidates,
+				KeepsDynamoNamespace: tc.keepsNS, KeepsDynamoIdentity: tc.keepsID}
 			pod := dynamoPod(env...)
 			pod.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
 			got := applyPatches(t, pod, m.dynamoNamespacePatches(ctx, pod))
@@ -185,11 +194,11 @@ func TestDynamoNamespaceKeptForIdentityRestore(t *testing.T) {
 			for _, e := range got.Spec.Containers[0].Env {
 				vals[e.Name] = e.Value
 			}
-			if vals["DYN_NAMESPACE"] != tc.want || vals["DYN_NAMESPACE_PREFIX"] != tc.want {
-				t.Fatalf("env %v; want the Dynamo namespace %q", vals, tc.want)
+			if vals["DYN_NAMESPACE"] != tc.wantNS || vals["DYN_NAMESPACE_PREFIX"] != tc.wantNS {
+				t.Fatalf("env %v; want the Dynamo namespace %q", vals, tc.wantNS)
 			}
-			if _, ttl := vals["ETCD_LEASE_TTL"]; ttl != (tc.keeps == nil) {
-				t.Fatalf("lease TTL set %v; want %v", ttl, tc.keeps == nil)
+			if ttl, set := vals["ETCD_LEASE_TTL"]; set != tc.wantTTL || (set && ttl != "60") {
+				t.Fatalf("lease TTL %q (set %v); want set %v", ttl, set, tc.wantTTL)
 			}
 		})
 	}
