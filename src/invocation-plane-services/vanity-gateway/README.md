@@ -285,15 +285,19 @@ requests do not recursively shadow.
 
 A shadow copy keeps the original request headers, including the caller's
 `Authorization` header. The target function must therefore be invocable by
-every caller of the primary model. For a public model, use a public target
-function. If a caller cannot invoke the target, the upstream refuses that copy,
-often with `404`. The refusal happens after dispatch, so it does not
-increment `nvcf_ai_api_gateway_shadow_requests_dropped_total`. To find
-refused copies, read the shadow replay server metric: series with
-`nvcf_shadow="true"` carry the target in `openai_model_name`, the target
-function in `function_id`, and the replay status in
-`http_response_status_code`. The status is the upstream status, or `504` when
-the shadow timeout expires.
+every caller of the primary model. If a caller cannot invoke the target, the
+upstream refuses that copy, often with `404`. The refusal happens after
+dispatch, so it does not increment
+`nvcf_ai_api_gateway_shadow_requests_dropped_total`. To find refused copies,
+read the shadow replay server metric: series with `nvcf_shadow="true"` carry
+the target in `openai_model_name`, the target function in `function_id`, and
+the replay status in `http_response_status_code`. The status is the upstream
+status, or `504` when the shadow timeout expires.
+
+Making the target function public is one way to let every caller invoke it.
+A public function can also be invoked directly by any caller, not only through
+shadow copies. Check that direct access is acceptable for the target function
+before you make it public.
 
 Each `shadows` entry has its own `percentage`, `samplingMethod`, and
 `cancelOnClientDisconnect` policy. The gateway evaluates each target against
