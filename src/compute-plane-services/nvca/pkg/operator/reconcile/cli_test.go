@@ -78,6 +78,29 @@ func TestDecodeRR(t *testing.T) {
 	// invalid base64 -> default
 	got = decodeRR("@@@", def)
 	assert.Equal(t, def.Limits.Cpu().String(), got.Limits.Cpu().String())
+
+	// JSON null cpu limit -> no CPU limit (not a zero limit). NVBug 7139750.
+	b, _ = json.Marshal(map[string]json.RawMessage{
+		"limits":   json.RawMessage(`{"cpu":null,"memory":"200Mi"}`),
+		"requests": json.RawMessage(`{"cpu":"50m","memory":"50Mi"}`),
+	})
+	b64 = base64.StdEncoding.EncodeToString(b)
+	got = decodeRR(b64, def)
+	_, cpuLimitPresent := got.Limits[corev1.ResourceCPU]
+	assert.False(t, cpuLimitPresent, "null cpu limit must be omitted, not zero")
+	assert.Equal(t, "50m", got.Requests.Cpu().String())
+	assert.Equal(t, "200Mi", got.Limits.Memory().String())
+
+	// explicit zero cpu limit is kept: ResourceQuota checks require the limits
+	// key to be present when the quota tracks that resource.
+	b, _ = json.Marshal(map[string]json.RawMessage{
+		"limits":   json.RawMessage(`{"cpu":"0","memory":"200Mi"}`),
+		"requests": json.RawMessage(`{"cpu":"50m","memory":"50Mi"}`),
+	})
+	b64 = base64.StdEncoding.EncodeToString(b)
+	got = decodeRR(b64, def)
+	require.Contains(t, got.Limits, corev1.ResourceCPU, "explicit zero cpu limit must be kept, not deleted")
+	assert.Equal(t, "0", got.Limits.Cpu().String())
 }
 
 func TestDecodeTolerations(t *testing.T) {

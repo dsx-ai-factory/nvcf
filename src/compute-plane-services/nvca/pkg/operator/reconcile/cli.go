@@ -624,6 +624,21 @@ func decodeRR(b64 string, defRR corev1.ResourceRequirements) corev1.ResourceRequ
 	if err = json.Unmarshal(data, &rr); err != nil {
 		return defRR
 	}
+	// A JSON null for a resource key decodes into a zero Quantity with the key
+	// still present (k8s.io/apimachinery Quantity.UnmarshalJSON). Zero is a
+	// valid quantity that would set a 0 limit (and fail validation when a
+	// nonzero request remains), so a null resource value means "no limit":
+	// drop the key instead (NVBug 7139750). Explicit quantities, including
+	// "0", are kept — ResourceQuota checks require the limits key to be
+	// present when the quota tracks that resource.
+	var raw struct {
+		Limits   map[string]json.RawMessage `json:"limits"`
+		Requests map[string]json.RawMessage `json:"requests"`
+	}
+	if err = json.Unmarshal(data, &raw); err == nil {
+		dropNullResources(raw.Limits, rr.Limits)
+		dropNullResources(raw.Requests, rr.Requests)
+	}
 	// ensure maps not nil
 	if rr.Limits == nil && len(defRR.Limits) > 0 {
 		rr.Limits = defRR.Limits
@@ -632,6 +647,17 @@ func decodeRR(b64 string, defRR corev1.ResourceRequirements) corev1.ResourceRequ
 		rr.Requests = defRR.Requests
 	}
 	return rr
+}
+
+// dropNullResources removes resource keys whose raw JSON value is null.
+// corev1.ResourceRequirements decoding cannot distinguish null from zero, so
+// the raw map is inspected alongside it.
+func dropNullResources(raw map[string]json.RawMessage, list corev1.ResourceList) {
+	for name, value := range raw {
+		if string(value) == "null" {
+			delete(list, corev1.ResourceName(name))
+		}
+	}
 }
 
 // decodeEnvVarsMap decodes base64 JSON into a map of environment variables.
