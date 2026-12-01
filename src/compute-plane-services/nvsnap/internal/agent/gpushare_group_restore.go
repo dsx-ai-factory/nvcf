@@ -302,11 +302,15 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				PlaceholderNamespace:     m.PlaceholderNamespace,
 				PlaceholderPodName:       m.PlaceholderPodName,
 				PlaceholderContainerName: m.PlaceholderContainerName,
-				ReservePIDs:              m.ReservePIDs,
-				GPUShareFabricSession:    res.Session,
-				InetAddrMap:              addrMap,
-				GroupRestoreSpanMS:       rankSpan(entries[i].Group, groupSpan),
-				GroupRestoreSpanLearned:  spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
+				// Bound to the pod the restore was set up for: one
+				// replaced under the same name since awaitTargetPods
+				// saw it is refused before anything is restored.
+				PlaceholderPodUID:       m.PlaceholderUID,
+				ReservePIDs:             m.ReservePIDs,
+				GPUShareFabricSession:   res.Session,
+				InetAddrMap:             addrMap,
+				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
+				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})
 			mu.Lock()
 			defer mu.Unlock()
