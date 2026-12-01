@@ -414,6 +414,9 @@
         "host": {
           "$ref": "#/definitions/nonEmptyString"
         },
+        "omitOpenAIModelFields": {
+          "type": "boolean"
+        },
         "chatCompletions": {
           "$ref": "#/definitions/openAIStickyEndpointRoutes"
         },

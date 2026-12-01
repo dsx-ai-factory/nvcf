@@ -431,6 +431,9 @@ type V2Config struct {
 		ImageEdits       map[string]ModelFunctionDetails `json:"imageEdits"`
 		ImageVariations  map[string]ModelFunctionDetails `json:"imageVariations"`
 		Decisions        map[string]ModelFunctionDetails `json:"decisions"`
+		// OmitOpenAIModelFields leaves object, owned_by and supported_endpoints
+		// out of OpenAI model discovery entries, and object out of the list.
+		OmitOpenAIModelFields bool `json:"omitOpenAIModelFields"`
 	} `json:"openai"`
 	AnthropicMessages map[string]ModelFunctionDetails `json:"anthropicMessages"`
 	TypeSafeSystemOne map[string]ModelFunctionDetails `json:"typesafeSystemOne"`

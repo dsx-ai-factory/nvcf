@@ -743,6 +743,23 @@ snapshot. Metadata advertises configured values only; it adds no upstream
 lookup or limit enforcement. Anthropic-shaped discovery keeps its existing
 schema, including for aliases shared with OpenAI sections.
 
+Some catalogs that poll `/v1/models` validate each entry against a strict
+schema and reject the OpenAI-specific keys. For such a host, set
+`omitOpenAIModelFields: true` under `openai`:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    omitOpenAIModelFields: true
+```
+
+Each `/v1/models` entry and `/v1/models/{model}` response then carries only
+`id`, `created` and its `modelInfoFields`; `object`, `owned_by` and
+`supported_endpoints` are left out, and so is the list's top-level `object`.
+The default is `false`, which keeps the OpenAI shape. Anthropic-shaped
+discovery is unchanged.
+
 ### Private Models
 
 `GET /v1/models` lists public model names. When the request carries an NVCF
