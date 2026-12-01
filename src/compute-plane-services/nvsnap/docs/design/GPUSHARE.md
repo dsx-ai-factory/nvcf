@@ -573,38 +573,39 @@ exports the `ucp_*` calls NIXL's UCX plugin makes (`nvsnap_ucx.c`); being
 preloaded, they are the ones the plugin binds to. Each records what it made
 and passes the call on to the caller's UCX copy. No engine code is involved.
 
-- **`quiesce`**, once the GPU work has drained and before the RDMA check:
-  new UCX work waits, outstanding work drains (up to 2 s), and every rkey,
-  endpoint, memory registration and worker, then the context, is
-  destroyed. The RDMA check then finds none of UCX's devices. A refusal
-  later in `quiesce` makes UCX again at once.
-- **`load`**, once GPU memory is back at its addresses, or **`resume`**
-  when the process runs on without a checkpoint: the context, workers and
-  their active-message handlers, and memory registrations are made again,
-  on the NICs the process now has. A worker's event fd keeps its number;
-  an app waiting on it is woken.
+- **`quiesce`**, once the GPU work has drained: refuse what could not be
+  released (below), hold new UCX work, and drain outstanding work (up to
+  2 s). Nothing is destroyed: the RDMA check leaves UCX's own device files
+  out (those opened while UCX made a context or worker), as it does
+  NCCL's, and a quiesce that goes no further (refused later, given up,
+  `resume`, or the launch lease running out) lets UCX work run on as it
+  was.
+- **`release`**: every rkey, endpoint, memory registration and worker,
+  then the context, is destroyed, before any GPU memory goes.
+- **`load`**, once GPU memory is back at its addresses: the context,
+  workers and their active-message handlers, and memory registrations are
+  made again, on the NICs the process now has. New UCX work keeps waiting
+  until `remap` (with the exchange file) or `resume`. A worker's event fd
+  keeps its number; an app waiting on it is woken.
 - **Clone semantics:** endpoints and rkeys from before are not made again.
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
   destroying one succeeds), so no stale path can reach the memory of a
   process this one was cloned from. The engine connects again through its
   error path. The identity it shows its peers (engine id, NIXL agent name)
   is the engine's to refresh.
-- **Rebind (in-place resume and moves):** an engine may cache the
-  addresses and rkeys it published (NIXL builds its agent metadata once),
-  so after a rebuild peers would dial a destroyed worker. The library
-  records every worker address and packed rkey it hands the app; the tool
-  carries old -> new maps between the processes of a job, as it does for
-  fabric handles:
-  - `ucx-rebuild`: rebuild with new UCX work held (instead of the rebuild
-    in `load`/`resume`);
-  - `ucx-map PATH`: write this process's old -> new addresses and rkeys;
-  - `ucx-rebind PATH...`: install peers' maps and let UCX work run. From
-    then on a stale address passed to `ucp_ep_create`, or rkey to
-    `ucp_ep_rkey_unpack`, is replaced by the peer's current one.
-
-  The engine reconnects through its own error path (for NIXL: drop the
-  peer and load its metadata again), with no new identity. A `resume`
-  without a rebind lets held UCX work run. Clones get no rebind.
+- **Rebind:** an engine may cache the addresses and rkeys it published
+  (NIXL builds its agent metadata once), so after a rebuild its peers
+  would dial a destroyed worker. The library records every worker address
+  and packed rkey it hands the app. `fabmap` writes each one's old -> new
+  value (`ucxa:`/`ucxr:` lines, beside the fabric handles and NCCL's verbs
+  rows), the tool or the agent hands the merged lists to `remap` as for
+  fabric handles, and from then on a stale address passed to
+  `ucp_ep_create`, or rkey to `ucp_ep_rkey_unpack`, is replaced by the
+  peer's current one. The engine reconnects through its own error path
+  (for NIXL: drop the peer and load its metadata again), with no new
+  identity. The tool exchanges lists between the pids it drives also when
+  only UCX is in use (`ucx` verb). Processes restored as clones are not in
+  their sources' exchange: their peers outside it keep the sources.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.

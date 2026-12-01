@@ -9,15 +9,17 @@ linked against the system's libucp is dlopen'ed RTLD_LOCAL by a worker with
 the library preloaded, as NIXL loads its UCX plugin. It checks that
 
   * a put through an endpoint and rkey lands before the release;
-  * after "quiesce" and "resume" the old endpoint fails with
+  * a "quiesce" followed by "resume" leaves UCX as it was;
+  * after "quiesce", "release", "load", "remap" and "resume" the old
+    endpoint fails with
     UCS_ERR_CONNECTION_RESET, and nothing crashes;
   * a new endpoint to the rebuilt worker's new address, with a new rkey of
-    the same (rebuilt) memory registration, lands a put; the app's event fd
-    is the new worker's;
+    the same (rebuilt) memory registration, lands a put (the event fd
+    is checked against the worker's own in test_ucx_release.py);
   * this holds over a second round;
   * a new endpoint and rkey from the address and rkey cached before the
     release (as NIXL caches its agent metadata) land a put after
-    "ucx-rebuild", "ucx-map" and "ucx-rebind", and do not without them.
+    "fabmap" and "remap" with the map, and do not without it.
 
 Run: python3 -I tests/gpushare/host/test_ucx_release_real.py
 (CUDA_INC names the directory with cuda.h; UCX's headers come from the
@@ -229,32 +231,41 @@ class UcxReleaseReal(unittest.TestCase):
         s.close()
         return rep
 
+    def cycle(self, rebind):
+        """A suspend in place, as the tool drives it."""
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        if rebind:
+            self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        self.assertTrue(self.ctl("remap " + m if rebind else "remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
+        self.assertEqual(self.do("i"), "0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("p"), "0")  # the same endpoint lands a put
+
     def test_rebind_reconnects_from_cached_metadata(self):
         # The app reconnects from what it cached before the release, as NIXL
         # does: the rebind maps the old address and rkey to the new ones.
         self.assertEqual(self.do("i"), "0")
-        m = os.path.join(self.tmp, "map-%d" % self.w.pid)
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertTrue(self.ctl("ucx-rebuild").endswith("UCX work held until ucx-rebind"))
-        self.assertEqual(self.ctl("ucx-map " + m), "ok 1 address(es), 1 rkey(s)")
-        self.assertEqual(self.ctl("ucx-rebind " + m), "ok rebound 1 address(es), 1 rkey(s)")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=True)
         self.assertEqual(self.do("p"), "-25")  # the old endpoint stays dead
         self.assertEqual(self.do("o"), "0")    # a new one from the cached metadata lands a put
 
     def test_without_rebind_cached_metadata_does_not_reconnect(self):
         self.assertEqual(self.do("i"), "0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=False)
         self.assertNotEqual(self.do("o"), "0")
 
     def test_release_and_rebuild_with_real_ucx(self):
         self.assertEqual(self.do("i"), "0")
         self.assertEqual(self.do("p"), "0")
         for _ in range(2):
-            self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-            self.assertTrue(self.ctl("resume").startswith("ok"))
-            self.assertEqual(self.do("e"), "0")    # the app's event fd is the new worker's
+            self.cycle(rebind=False)
             self.assertEqual(self.do("p"), "-25")  # the old endpoint: UCS_ERR_CONNECTION_RESET
             self.assertEqual(self.do("n"), "0")    # a new one lands a put
         self.assertEqual(self.w.poll(), None)

@@ -11,20 +11,22 @@
  * they are the ones the plugin binds to. Each records what it made and
  * passes the call on to the caller's own UCX copy.
  *
- * "quiesce" runs nvsnap_ucx_release: new UCX work waits, outstanding work
- * drains, and every rkey, endpoint, memory registration and worker, then
- * the context, is destroyed. "load" (GPU memory back at its addresses) and
- * every path that lets the app run again without a checkpoint run
- * nvsnap_ucx_rebuild: the context, workers (their event fd numbers kept),
- * active-message handlers and memory registrations are made again, on the
- * NICs the process now has.
+ * "quiesce" (nvsnap_ucx_quiesce): new UCX work waits and outstanding work
+ * drains; nothing is destroyed, and a quiesce that goes no further lets
+ * it run on. "release" (nvsnap_ucx_release): every rkey, endpoint, memory
+ * registration and worker, then the context, is destroyed. "load" (GPU
+ * memory back at its addresses; nvsnap_ucx_rebuild): the context, workers
+ * (their event fd numbers kept), active-message handlers and memory
+ * registrations are made again, on the NICs the process now has, and UCX
+ * work runs at "remap" or "resume".
  *
- * Clone semantics: endpoints and rkeys from before the release are not
- * made again. They are dead: every call on one fails with
- * UCS_ERR_CONNECTION_RESET (closing or destroying one succeeds), so no
- * stale path reaches the memory of a process this one was cloned from.
- * The engine connects again through its own error path (and its peers'
- * caches see a new identity: that part is the engine's).
+ * Endpoints and rkeys from before the release are not made again. They
+ * are dead: every call on one fails with UCS_ERR_CONNECTION_RESET (closing
+ * or destroying one succeeds), so no stale path reaches the memory of a
+ * process this one was cloned from. The engine connects again through its
+ * own error path. Its peers may hold this process's old worker address
+ * and rkeys (NIXL caches them): "fabmap" lists old -> new, and a peer's
+ * "remap" makes its shim replace them (the rebind).
  *
  * The app keeps its handle values. Before the first release they are
  * UCX's own; after a rebuild the library maps an old value to the new
@@ -231,6 +233,9 @@ struct ux_obj {
 };
 
 static pthread_mutex_t ux_mu = PTHREAD_MUTEX_INITIALIZER;
+static int ux_own[64], ux_n_own;  /* RDMA files UCX opened (see nvsnap_ucx_fds) */
+static int ux_rdma_list(int *out, int max);
+static void ux_own_after(const int *before, int nb);
 static struct ux_obj **ux_objs;
 static int ux_n_objs, ux_cap_objs;
 
@@ -324,7 +329,7 @@ static void ux_keep_blob(struct ux_obj *o, char type, const void *p, size_t len)
     memcpy(b->old, p, len);
 }
 
-/* Peers' old -> new bytes (ucx-rebind): a stale address or rkey the app
+/* Peers' old -> new bytes ("remap"): a stale address or rkey the app
  * passes on is replaced by its peer's current one. */
 static struct ux_blob *ux_rb;
 static int ux_n_rb;
@@ -487,7 +492,11 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     if (!l) return UCS_ERR_NO_ELEM;
     start_ctl(); /* "quiesce" must reach a process that uses UCX */
     ux_enter(1);
+    int before[64], nb = ux_rdma_list(before, 64);
     ucs_status_t s = l->init_version(api_major_version, api_minor_version, params, config, context_p);
+    pthread_mutex_lock(&ux_mu);
+    ux_own_after(before, nb);
+    pthread_mutex_unlock(&ux_mu);
     if (s != UCS_OK) {
         ux_leave();
         return s;
@@ -576,7 +585,11 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
         ux_leave();
         return UCS_ERR_NO_ELEM;
     }
+    int before[64], nb = ux_rdma_list(before, 64);
     ucs_status_t s = l->worker_create(UREAL(c, context), params, worker_p);
+    pthread_mutex_lock(&ux_mu);
+    ux_own_after(before, nb);
+    pthread_mutex_unlock(&ux_mu);
     if (s != UCS_OK || !c) {
         ux_leave();
         return s;
@@ -1220,18 +1233,15 @@ int nvsnap_ucx_released(void) { return __atomic_load_n(&ux_released, __ATOMIC_SE
 
 unsigned nvsnap_ucx_generation(void) { return __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST); }
 
-int nvsnap_ucx_release(char *reply, size_t n, int ms)
+static int ux_quiesced;  /* held and drained by nvsnap_ucx_quiesce, nothing destroyed yet */
+static int ux_held_for_rebind;  /* rebuilt with UCX work held until peers' maps are in (remap) */
+
+int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
 {
-    if (ux_released) return 0;
+    if (ux_released || ux_quiesced) return 0;
     pthread_mutex_lock(&ux_mu);
-    int contexts = 0, workers = 0, eps = 0, memhs = 0, rkeys = 0;
-    for (int k = 0; k < ux_n_objs; k++) {
-        contexts += ux_objs[k]->kind == K_CTX;
-        workers += ux_objs[k]->kind == K_WORKER;
-        eps += ux_objs[k]->kind == K_EP && !ux_objs[k]->dead;
-        memhs += ux_objs[k]->kind == K_MEMH;
-        rkeys += ux_objs[k]->kind == K_RKEY && !ux_objs[k]->dead;
-    }
+    int contexts = 0;
+    for (int k = 0; k < ux_n_objs; k++) contexts += ux_objs[k]->kind == K_CTX;
     char why[200];
     const char *bad = contexts ? ux_unreleasable(why, sizeof(why)) : NULL;
     pthread_mutex_unlock(&ux_mu);
@@ -1256,8 +1266,40 @@ int nvsnap_ucx_release(char *reply, size_t n, int ms)
                  __atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST), __atomic_load_n(&ux_outstanding, __ATOMIC_SEQ_CST));
         return -1;
     }
-    /* Destroy, children first. */
+    ux_quiesced = 1;
+    return 0;
+}
+
+/* After a quiesce that is not followed by a release (refused, given up,
+ * or a lease that ran out): UCX work runs again, nothing was destroyed. */
+void nvsnap_ucx_open(void)
+{
+    if (!__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) && (ux_quiesced || ux_held_for_rebind)) {
+        ux_quiesced = ux_held_for_rebind = 0;
+        ux_open_gate();
+    }
+}
+
+int nvsnap_ucx_release(char *reply, size_t n)
+{
+    if (ux_released) return 0;
+    if (!ux_quiesced && nvsnap_ucx_quiesce(reply, n, 2000) < 0) return -1;
     pthread_mutex_lock(&ux_mu);
+    int contexts = 0, workers = 0, eps = 0, memhs = 0, rkeys = 0;
+    for (int k = 0; k < ux_n_objs; k++) {
+        contexts += ux_objs[k]->kind == K_CTX;
+        workers += ux_objs[k]->kind == K_WORKER;
+        eps += ux_objs[k]->kind == K_EP && !ux_objs[k]->dead;
+        memhs += ux_objs[k]->kind == K_MEMH;
+        rkeys += ux_objs[k]->kind == K_RKEY && !ux_objs[k]->dead;
+    }
+    if (!contexts) {
+        pthread_mutex_unlock(&ux_mu);
+        return 0;
+    }
+    /* Destroy, children first. */
+    ux_quiesced = 0;
+    ux_n_own = 0;  /* its RDMA files go with it */
     __atomic_store_n(&ux_released, 1, __ATOMIC_SEQ_CST);
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_RKEY && ux_objs[k]->real && !ux_objs[k]->dead) {
@@ -1347,7 +1389,6 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
     return s;
 }
 
-static int ux_held_for_rebind;  /* rebuilt with UCX work held until ucx-rebind */
 
 /* ux_mu held: what o's blobs are now, on its rebuilt object. */
 static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
@@ -1378,22 +1419,21 @@ static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
 int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
 {
     if (!ux_released) {
-        if (!hold && ux_held_for_rebind) {  /* "resume" without a rebind */
-            ux_held_for_rebind = 0;
-            ux_open_gate();
-        }
+        if (!hold) nvsnap_ucx_open();  /* "resume" without a release, or without a rebind */
         return 0;
     }
     pthread_mutex_lock(&ux_mu);
     ucs_status_t s = UCS_OK;
     int nc = 0, nw = 0, nm = 0;
     const char *what = "";
+    int before[64], nb = ux_rdma_list(before, 64);
     for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_CTX && (s = ux_rebuild_ctx(ux_objs[k])) == UCS_OK) nc++;
         else if (s != UCS_OK) what = "context";
     for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_WORKER && (s = ux_rebuild_worker(ux_objs[k])) == UCS_OK) nw++;
         else if (s != UCS_OK) what = "worker";
+    ux_own_after(before, nb);
     for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_MEMH &&
             (s = ux_objs[k]->lib->mem_map(ux_objs[k]->parent->real, &ux_objs[k]->u.m.p, (ucp_mem_h *)&ux_objs[k]->real)) ==
@@ -1417,75 +1457,114 @@ int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
         if (ux_objs[k]->kind == K_WORKER && ux_objs[k]->real) ux_objs[k]->lib->worker_signal(ux_objs[k]->real);
     pthread_mutex_unlock(&ux_mu);
     snprintf(reply, n, "ok rebuilt %d context(s), %d worker(s), %d memory map(s); endpoints and rkeys from before "
-             "are dead%s", nc, nw, nm, hold ? "; UCX work held until ucx-rebind" : "");
+             "are dead%s", nc, nw, nm, hold ? "; UCX work held until remap" : "");
     ux_ulog("%s", reply + 3);
     return 0;
 }
 
-/* This process's old -> new addresses and rkeys since its last rebuild, as
- * records of: type ('A' address, 'R' rkey), u64 old length, old bytes, u64
- * new length, new bytes. */
-int nvsnap_ucx_map(const char *path, char *reply, size_t n)
+static void ux_hex(FILE *f, const unsigned char *b, size_t n)
 {
-    char tmp[600];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "we");
-    if (!f) return snprintf(reply, n, "err %s: %s", tmp, strerror(errno)), -1;
-    int na = 0, nr = 0;
+    for (size_t i = 0; i < n; i++) fprintf(f, "%02x", b[i]);
+}
+
+/* fabmap: this process's old -> new worker addresses and rkeys since its
+ * last rebuild, one line each, "ucxa:<old hex> <new hex>" or "ucxr:...",
+ * beside the fabric handles and NCCL's verbs rows. Returns how many. */
+int nvsnap_ucx_map(FILE *f)
+{
+    int nl = 0;
     pthread_mutex_lock(&ux_mu);
     for (int k = 0; k < ux_n_objs; k++)
         for (int i = 0; i < ux_objs[k]->n_blobs; i++) {
             struct ux_blob *b = &ux_objs[k]->blobs[i];
             if (!b->cur) continue;
-            uint64_t ol = b->old_len, cl = b->cur_len;
-            fwrite(&b->type, 1, 1, f), fwrite(&ol, 8, 1, f), fwrite(b->old, 1, ol, f);
-            fwrite(&cl, 8, 1, f), fwrite(b->cur, 1, cl, f);
-            b->type == 'A' ? na++ : nr++;
+            fprintf(f, "ucx%c:", b->type == 'A' ? 'a' : 'r');
+            ux_hex(f, b->old, b->old_len);
+            fputc(' ', f);
+            ux_hex(f, b->cur, b->cur_len);
+            fputc('\n', f);
+            nl++;
         }
     pthread_mutex_unlock(&ux_mu);
-    int bad = ferror(f) | fclose(f);
-    if (bad || rename(tmp, path)) return snprintf(reply, n, "err write %s: %s", path, strerror(errno)), -1;
-    snprintf(reply, n, "ok %d address(es), %d rkey(s)", na, nr);
-    return 0;
+    return nl;
 }
 
-/* Install peers' maps (paths, space-separated), then let UCX work run. */
-int nvsnap_ucx_rebind(const char *paths, char *reply, size_t n)
+static void *ux_unhex(const char *s, size_t n, size_t *len)
 {
-    char list[2048], *save = NULL;
-    int na = 0, nr = 0;
-    snprintf(list, sizeof(list), "%s", paths);
-    for (char *p = strtok_r(list, " ", &save); p; p = strtok_r(NULL, " ", &save)) {
-        FILE *f = fopen(p, "re");
-        if (!f) return snprintf(reply, n, "err %s: %s", p, strerror(errno)), -1;
-        char type;
-        uint64_t ol, cl;
-        while (fread(&type, 1, 1, f) == 1) {
-            void *old = NULL, *cur = NULL;
-            int ok = (type == 'A' || type == 'R') && fread(&ol, 8, 1, f) == 1 && ol && ol < (1 << 20) &&
-                     (old = malloc(ol)) && fread(old, 1, ol, f) == ol && fread(&cl, 8, 1, f) == 1 && cl &&
-                     cl < (1 << 20) && (cur = malloc(cl)) && fread(cur, 1, cl, f) == cl;
-            if (!ok) {
-                free(old), free(cur), fclose(f);
-                return snprintf(reply, n, "err %s: not a UCX map", p), -1;
-            }
-            pthread_mutex_lock(&ux_mu);
-            int i = 0;
-            while (i < ux_n_rb && !(ux_rb[i].type == type && ux_rb[i].old_len == ol && !memcmp(ux_rb[i].old, old, ol))) i++;
-            if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
-            else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
-            ux_rb[i] = (struct ux_blob){ old, ol, cur, cl, type };
-            if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&ux_mu);
-            type == 'A' ? na++ : nr++;
-        }
-        fclose(f);
+    if (!n || n % 2) return NULL;
+    unsigned char *b = malloc(n / 2);
+    for (size_t i = 0; b && i < n / 2; i++) {
+        unsigned v;
+        if (sscanf(s + 2 * i, "%2x", &v) != 1) return free(b), NULL;
+        b[i] = v;
     }
-    if (ux_held_for_rebind) {
-        ux_held_for_rebind = 0;
-        ux_open_gate();
+    *len = n / 2;
+    return b;
+}
+
+/* remap: one line of the exchange. A UCX line installs a peer's old -> new
+ * bytes: 1, or -1 when it does not parse; 0 for any other line. */
+int nvsnap_ucx_rebind_line(const char *line)
+{
+    if (strncmp(line, "ucxa:", 5) && strncmp(line, "ucxr:", 5)) return 0;
+    char type = line[3] == 'a' ? 'A' : 'R';
+    const char *o = line + 5, *sp = strchr(o, ' ');
+    if (!sp) return -1;
+    size_t ol, cl, cn = strcspn(sp + 1, " \r\n");
+    void *old = ux_unhex(o, sp - o, &ol), *cur = ux_unhex(sp + 1, cn, &cl);
+    if (!old || !cur) return free(old), free(cur), -1;
+    pthread_mutex_lock(&ux_mu);
+    int i = 0;
+    while (i < ux_n_rb && !(ux_rb[i].type == type && ux_rb[i].old_len == ol && !memcmp(ux_rb[i].old, old, ol))) i++;
+    if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
+    else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
+    ux_rb[i] = (struct ux_blob){ old, ol, cur, cl, type };
+    if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&ux_mu);
+    return 1;
+}
+
+/* ---- RDMA files UCX opened (left out of "quiesce"'s RDMA check: they go
+ * at "release"). Files that appear during a call that opens devices are
+ * UCX's; one another thread opens meanwhile is taken for UCX's too, and
+ * then fails the dump instead, which rolls the capture back. */
+
+static int ux_rdma_list(int *out, int max)
+{
+    static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
+    DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
+    int n = 0;
+    char p[300], l[256];
+    for (struct dirent *e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fd/%s", e->d_name);
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        if (k <= 0) continue;
+        l[k] = 0;
+        if ((strncmp(l, GPUSHARE_RDMA_DIR, dl) && strcmp(l, GPUSHARE_RDMA_EVENT)) || n >= max) continue;
+        out[n++] = atoi(e->d_name);
     }
-    snprintf(reply, n, "ok rebound %d address(es), %d rkey(s)", na, nr);
-    ux_ulog("%s", reply + 3);
-    return 0;
+    if (d) closedir(d);
+    return n;
+}
+
+/* ux_mu held, around a call that may open devices. */
+static void ux_own_after(const int *before, int nb)
+{
+    int now[64], nn = ux_rdma_list(now, 64);
+    for (int i = 0; i < nn; i++) {
+        int seen = 0;
+        for (int j = 0; !seen && j < nb; j++) seen = before[j] == now[i];
+        for (int j = 0; !seen && j < ux_n_own; j++) seen = ux_own[j] == now[i];
+        if (!seen && ux_n_own < 64) ux_own[ux_n_own++] = now[i];
+    }
+}
+
+int nvsnap_ucx_fds(int *own, int max)
+{
+    pthread_mutex_lock(&ux_mu);
+    int n = ux_n_own < max ? ux_n_own : max;
+    memcpy(own, ux_own, n * sizeof(int));
+    pthread_mutex_unlock(&ux_mu);
+    return n;
 }

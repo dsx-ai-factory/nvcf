@@ -14,17 +14,18 @@ A plugin linked against it is dlopen'ed RTLD_LOCAL by a worker with the
 library preloaded, as NIXL loads its UCX plugin, and the test talks to the
 worker's control socket. It checks that
 
-  * "quiesce" destroys every UCX object, closing the RDMA file, and passes
-    the RDMA check;
-  * "resume" makes the context, worker, active-message handler and memory
-    registration again; the event fd number the app polls stays valid and
-    is the new worker's;
+  * "quiesce" holds UCX work and passes the RDMA check, leaving UCX's own
+    RDMA file out of it; a "resume" then leaves UCX as it was;
+  * "release" destroys every UCX object, closing the RDMA file;
+  * "load" makes the context, worker, active-message handler and memory
+    registration again, and UCX work runs at "remap" or "resume"; the
+    event fd number the app polls stays valid and is the new worker's;
   * endpoints and rkeys from before are dead: a put on one fails with
     UCS_ERR_CONNECTION_RESET, closing it (ucp_ep_close_nbx or the older
     ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
   * a new endpoint whose address UCX reuses gets a stand-in value, and
     works;
-  * after "ucx-rebuild", "ucx-map" and "ucx-rebind", an endpoint and rkey
+  * after "fabmap" and "remap" with the map, an endpoint and rkey
     made from the address and rkey cached before the release (as NIXL
     caches its agent metadata) reach the new worker and memory; without
     the rebind they are refused as stale;
@@ -291,9 +292,8 @@ int plugin(char c, char *out, size_t n)
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'e') {                                            /* is efd the live worker's event fd? */
-        int fd = -1;
-        s = ucp_worker_get_efd(w, &fd);  /* the same open file (eventfds all share one inode) */
-        if (!s) s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, efd, fd) != 0;
+        extern int stub_efd;  /* UCX's own fd for the live worker */
+        s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, efd, stub_efd) != 0;  /* the same open file */
     } else if (c == 'O') {                                          /* reconnect from the cached metadata */
         ucp_ep_params_t p = { .field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS, .address = (ucp_address_t *)cached_addr };
         s = ucp_ep_create(w, &p, &ep2);
@@ -403,14 +403,28 @@ class UcxRelease(unittest.TestCase):
                 pass
         return n
 
+    def cycle(self, rebind=True):
+        """A suspend in place, as the tool drives it: UCX goes at "release",
+        comes back held at "load", and runs again at "remap" (with peers'
+        maps, here this process's own) or "resume"."""
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.rdma_open(), 0)  # what CRIU could not dump is gone
+        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        if rebind:
+            m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+            self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+            self.assertTrue(self.ctl("remap " + m).startswith("ok"))
+        else:
+            self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
     def test_release_then_rebuild(self):
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.rdma_open(), 1)
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertEqual(self.rdma_open(), 0)  # what CRIU could not dump is gone
-        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=False)
         # Context, worker, memory map back; endpoint and rkey not.
         self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
         self.assertEqual(self.rdma_open(), 1)
@@ -422,29 +436,30 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # the old one is still dead
         self.assertEqual(self.do("c"), "0 live=1,1,1,1,1,0 uaf=0")    # and closes without reaching UCX
         # A second round.
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=False)
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
         self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
 
+    def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # UCX's RDMA file is left out of its check
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("s"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")  # the same endpoint still works
+
     def test_rebind_maps_cached_address_and_rkey(self):
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
-        m = os.path.join(self.tmp, "map-%d" % self.w.pid)
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertTrue(self.ctl("ucx-rebuild").endswith("UCX work held until ucx-rebind"))
-        self.assertEqual(self.ctl("ucx-map " + m), "ok 1 address(es), 1 rkey(s)")
-        self.assertEqual(self.ctl("ucx-rebind " + m), "ok rebound 1 address(es), 1 rkey(s)")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=True)
         self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_without_rebind_cached_metadata_is_stale(self):
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle(rebind=False)
         self.assertEqual(self.do("O"), "-6 live=1,1,0,1,0,0 uaf=0")  # UCS_ERR_UNREACHABLE
 
     def test_a_request_not_freed_is_busy(self):
@@ -455,8 +470,7 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(rep.startswith("err busy (UCX: 0 call(s) in progress, 1 request(s) not freed"), rep)
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,1 uaf=0")  # nothing destroyed; work goes on
         self.assertEqual(self.do("f"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.cycle()
 
     def test_allocated_memory_refuses(self):
         self.start()

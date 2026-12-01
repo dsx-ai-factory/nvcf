@@ -1043,6 +1043,7 @@ static void gate_open(void)
     pthread_cond_broadcast(&gate_cv);
     pthread_mutex_unlock(&gate_mu);
     ibv_unfence();
+    nvsnap_ucx_open();  /* UCX work held by a quiesce that went no further */
 }
 
 static int held;  /* "resume hold" left the gates closed for "open" */
@@ -1440,7 +1441,8 @@ static int rdma_files(int *open, int *mapped, int nccl)
 {
     int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
     int n = nccl ? nccl_rdma_fds(own) : 0;
-    if (rdma_scan(open, mapped, own, n) < 0) return -1;
+    int nu = nccl ? nvsnap_ucx_fds(own + n, RDMA_MAX_OWN - n) : 0;  /* UCX's: "release" closes them */
+    if (rdma_scan(open, mapped, own, n + nu) < 0) return -1;
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
     if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
@@ -1523,12 +1525,12 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
-    /* UCX's RDMA (NIXL's KV transfers): released here, once the GPU work
-     * has drained, so that the check below sees none of it; made again by
-     * "load", or below and by "resume" when the process runs on without a
-     * checkpoint. */
+    /* UCX (NIXL's KV transfers): refuse here what could not be released,
+     * hold new UCX work and drain it. Its RDMA files stay until "release"
+     * (the check below leaves them out), so a quiesce that goes no further
+     * leaves UCX as it was. */
     char uq[200] = "";
-    if (!reply[0] && nvsnap_ucx_release(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
+    if (!reply[0] && nvsnap_ucx_quiesce(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1543,8 +1545,6 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
-    if (reply[0] && nvsnap_ucx_released() && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0)
-        logf_("quiesce: refused (%s), and %s", reply, uq);
     if (reply[0]) gate_open();
     else {
         verify_log("quiesce");
@@ -1613,7 +1613,14 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
-    /* Before any memory goes: NCCL's registrations of it come first. */
+    /* Before any memory goes: UCX's and NCCL's registrations of it come
+     * first. UCX drained at "quiesce": its release cannot be refused. */
+    char uq[200] = "";
+    if (nvsnap_ucx_release(uq, sizeof(uq)) < 0) {
+        snprintf(reply, n, "%s", uq);
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     if (ibv_devices() > 0 && ibv.suspend(reply, n) < 0) {
         if (ibv.doomed && ibv.doomed()) {
             ibv_doomed_here = 1;
@@ -1914,8 +1921,10 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         r = CUDA_ERROR_UNKNOWN;
     }
     char uq[200];
-    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0) {
-        snprintf(reply, n, "%s", uq);  /* and UCX's */
+    /* And UCX's, holding UCX work until "remap" has its peers' new
+     * addresses and keys (or "resume"). */
+    if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 1) < 0) {
+        snprintf(reply, n, "%s", uq);
         r = CUDA_ERROR_UNKNOWN;
     }
     if (r == CUDA_SUCCESS)
@@ -1937,8 +1946,9 @@ static void do_fabmap(char *reply, size_t n, const char *path)
         fprintf(fp, "%s %s\n", a, b);
     }
     int nv = fp && ibv_devices() > 0 ? ibv.map(fp) : 0;  /* NCCL's queue pairs, keys and ports */
+    int nu = fp ? nvsnap_ucx_map(fp) : 0;                 /* UCX's addresses and keys */
     if (!fp || fclose(fp)) snprintf(reply, n, "err write %.200s: %s", path, strerror(errno));
-    else snprintf(reply, n, "ok %d fabric handle(s), %d verbs line(s)", n_pubs, nv);
+    else snprintf(reply, n, "ok %d fabric handle(s), %d verbs line(s), %d UCX line(s)", n_pubs, nv, nu);
     pthread_mutex_unlock(&mu);
 }
 
@@ -1946,15 +1956,25 @@ static void do_fabmap(char *reply, size_t n, const char *path)
 static int read_fabmap(const char *path, char *reply, size_t n)
 {
     FILE *fp = fopen(path, "re");
-    char a[2 * sizeof(((CUmemFabricHandle *)0)->data) + 1], b[sizeof(a)];
+    char a[2 * sizeof(((CUmemFabricHandle *)0)->data) + 1], b[sizeof(a)], *line = NULL;
+    size_t cap = 0;
     if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(errno)); return -1; }
     n_fmap = 0;
-    while (fscanf(fp, "%128s %128s", a, b) == 2) {
+    /* A line each: fabric handles here, UCX's addresses and keys (long)
+     * to nvsnap_ucx.c; NCCL's verbs rows are libnvsnap_ibv's. */
+    int bad = 0;
+    while (!bad && getline(&line, &cap, fp) > 0) {
+        int u = nvsnap_ucx_rebind_line(line);
         struct fabmap m;
-        if (hex_decode(a, m.old.data, sizeof(m.old.data)) == 0 && hex_decode(b, m.cur.data, sizeof(m.cur.data)) == 0)
+        if (u < 0) bad = 1;
+        else if (!u && sscanf(line, "%128s %128s", a, b) == 2 && hex_decode(a, m.old.data, sizeof(m.old.data)) == 0 &&
+                 hex_decode(b, m.cur.data, sizeof(m.cur.data)) == 0)
             PUSH(fmap, m);
     }
+    free(line);
     fclose(fp);
+    if (bad) { snprintf(reply, n, "err %.200s: a malformed UCX line", path); return -1; }
+    nvsnap_ucx_open();  /* peers' UCX addresses and keys are in: UCX work runs */
     return 0;
 }
 
@@ -2950,20 +2970,7 @@ static void serve(int s)
     else if (!strncmp(buf, "fabmap ", 7)) { do_fabmap(rep, sizeof(rep), buf + 7); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "touch ", 6)) { do_touch(rep, sizeof(rep), buf + 6); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume")) { do_resume(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
-    /* UCX rebind (nvsnap_ucx.c): rebuild holding UCX work, write this
-     * process's map, take its peers' maps and let UCX work run. */
-    else if (!strcmp(buf, "ucx-rebuild") || !strncmp(buf, "ucx-map ", 8) || !strncmp(buf, "ucx-rebind ", 11)) {
-        rep[0] = 0;
-        if (lock_ctl()) snprintf(rep, sizeof(rep), "err busy (state lock)");
-        else {
-            if (!strcmp(buf, "ucx-rebuild")) {
-                if (nvsnap_ucx_rebuild(rep, sizeof(rep), 1) == 0 && !rep[0]) snprintf(rep, sizeof(rep), "ok nothing released");
-            } else if (!strncmp(buf, "ucx-map ", 8)) nvsnap_ucx_map(buf + 8, rep, sizeof(rep));
-            else nvsnap_ucx_rebind(buf + 11, rep, sizeof(rep));
-            pthread_mutex_unlock(&mu);
-        }
-        msg_send(s, rep, -1);
-    }
+    else if (!strcmp(buf, "ucx")) { snprintf(rep, sizeof(rep), "ok ucx %d", nvsnap_ucx_in_use()); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume hold")) { do_resume(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "resume hold lease")) {
         /* The lease first: the sender's death after the reply still opens. */
