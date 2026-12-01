@@ -589,6 +589,22 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   process this one was cloned from. The engine connects again through its
   error path. The identity it shows its peers (engine id, NIXL agent name)
   is the engine's to refresh.
+- **Rebind (in-place resume and moves):** an engine may cache the
+  addresses and rkeys it published (NIXL builds its agent metadata once),
+  so after a rebuild peers would dial a destroyed worker. The library
+  records every worker address and packed rkey it hands the app; the tool
+  carries old -> new maps between the processes of a job, as it does for
+  fabric handles:
+  - `ucx-rebuild`: rebuild with new UCX work held (instead of the rebuild
+    in `load`/`resume`);
+  - `ucx-map PATH`: write this process's old -> new addresses and rkeys;
+  - `ucx-rebind PATH...`: install peers' maps and let UCX work run. From
+    then on a stale address passed to `ucp_ep_create`, or rkey to
+    `ucp_ep_rkey_unpack`, is replaced by the peer's current one.
+
+  The engine reconnects through its own error path (for NIXL: drop the
+  peer and load its metadata again), with no new identity. A `resume`
+  without a rebind lets held UCX work run. Clones get no rebind.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.
