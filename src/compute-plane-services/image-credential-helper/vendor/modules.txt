@@ -128,7 +128,7 @@ github.com/awslabs/amazon-ecr-credential-helper/ecr-login/version
 ## explicit
 github.com/davecgh/go-spew/spew
 # github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20260514233945-67568a2d4f00 => ../../libraries/go/lib
-## explicit; go 1.25.0
+## explicit; go 1.26.0
 github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common
 github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util
 github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/imagecredential
@@ -272,8 +272,8 @@ golang.org/x/net/internal/httpsfv
 ## explicit; go 1.25.0
 golang.org/x/oauth2
 golang.org/x/oauth2/internal
-# golang.org/x/sync v0.20.0
-## explicit; go 1.25.0
+# golang.org/x/sync v0.24.0
+## explicit; go 1.26.0
 golang.org/x/sync/errgroup
 golang.org/x/sync/semaphore
 # golang.org/x/sys v0.45.0
@@ -678,8 +678,8 @@ k8s.io/utils/clock
 k8s.io/utils/internal/third_party/forked/golang/net
 k8s.io/utils/net
 k8s.io/utils/ptr
-# oras.land/oras-go/v2 v2.6.0
-## explicit; go 1.23.0
+# oras.land/oras-go/v2 v2.7.0
+## explicit; go 1.26.0
 oras.land/oras-go/v2/content
 oras.land/oras-go/v2/errdef
 oras.land/oras-go/v2/internal/cas
