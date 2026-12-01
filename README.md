@@ -1,9 +1,16 @@
 <!-- markdownlint-disable-next-line MD041 -->
-![NVCF banner](docs/user/images/nvcf-banner.svg)
+![NVCF banner](docs/overview/images/nvcf-banner.svg)
 
-[![bazel](https://github.com/NVIDIA/nvcf/actions/workflows/bazel.yml/badge.svg?branch=main)](https://github.com/NVIDIA/nvcf/actions/workflows/bazel.yml?query=branch%3Amain)
+[![bazel](https://github.com/dsx-ai-factory/nvcf/actions/workflows/bazel.yml/badge.svg?branch=main)](https://github.com/dsx-ai-factory/nvcf/actions/workflows/bazel.yml?query=branch%3Amain)
 
-[Docs](https://docs.nvidia.com/nvcf/overview) | [Roadmap](#roadmap) | [Installation](docs/user/installation.md) | [API Reference](docs/user/api.md) | [Contributing](CONTRIBUTING.md) | [License](#license) | [build.nvidia.com Powered By NVCF](https://build.nvidia.com/)
+[Docs](https://docs.nvidia.com/nvcf/overview) | [Roadmap](#roadmap) | [Installation](docs/self-managed/installation.md) | [API Reference](docs/overview/api.md) | [Contributing](CONTRIBUTING.md) | [License](#license) | [build.nvidia.com Powered By NVCF](https://build.nvidia.com/)
+
+> Repository move: this repo moved from `NVIDIA/nvcf` to `dsx-ai-factory/nvcf`
+> on 2026-11-03.
+>
+> GitHub redirects old clone, fetch, and `go get` URLs to the new location, so
+> existing links and `github.com/NVIDIA/nvcf` module paths keep working. Update
+> your remotes and links to `dsx-ai-factory/nvcf` when convenient.
 
 # NVIDIA Cloud Functions
 
@@ -14,7 +21,7 @@ examples, CLI code, agent skills, and validation tooling.
 
 ## Architecture
 
-![NVCF architecture](docs/user/images/nvcf-high-level-stack.svg)
+![NVCF architecture](docs/overview/images/nvcf-high-level-stack.svg)
 
 NVCF runs as Kubernetes services that manage function lifecycle, invocation
 routing, GPU cluster integration, artifact access, secrets, observability, and
@@ -35,7 +42,7 @@ At a high level:
 The following diagram shows how self-managed NVCF can span regions and GPU
 clusters.
 
-<img src="docs/user/images/nvcf-multi-region-multi-cluster.svg" alt="NVCF multi-region and multi-cluster architecture" width="80%">
+<img src="docs/overview/images/nvcf-multi-region-multi-cluster.svg" alt="NVCF multi-region and multi-cluster architecture" width="80%">
 
 ### Workload types
 
@@ -81,8 +88,8 @@ nvcf-cli function invoke --request-body '{"message": "hello world"}'
 ```
 
 For the full setup, cleanup, and configuration flow, see
-[`docs/user/cli.md`](docs/user/cli.md) and
-[`docs/user/quickstart.md`](docs/user/quickstart.md).
+[`docs/overview/cli.md`](docs/overview/cli.md) and
+[`docs/overview/quickstart.md`](docs/overview/quickstart.md).
 
 ## Repository map
 
@@ -93,7 +100,7 @@ For the full setup, cleanup, and configuration flow, see
 | Compute plane | [`src/compute-plane-services/`](src/compute-plane-services/) | GPU cluster integration, cache services, image credentials, ESS Agent, and telemetry collection. |
 | CLI and libraries | [`src/clis/`](src/clis/), [`src/libraries/`](src/libraries/) | User and developer clients plus shared Go and Python code. |
 | Deployment | [`deploy/`](deploy/), [`migrations/`](migrations/) | Helm charts, stack installation, infrastructure services, and datastore migrations. |
-| Documentation | [`docs/user/`](docs/user/index.md), [`docs/dev/`](docs/dev/), [`fern/`](fern/) | Self-managed user docs, developer docs, and published docs navigation. |
+| Documentation | [`docs/overview/`](docs/overview/index.md), [`docs/self-managed/`](docs/self-managed/), [`docs/compute-plane/`](docs/compute-plane/), [`docs/observability/`](docs/observability/), [`docs/dev/`](docs/dev/), [`fern/`](fern/) | Per-stack user docs, shared overview docs, developer docs, and published docs navigation. |
 | Examples | [`examples/`](examples/) | Local development guides, function samples, and load-test assets. |
 | Tools | [`tools/`](tools/) | Build, docs, dependency, license, and validation utilities. |
 | AI tooling | [`ai-tooling/`](ai-tooling/) | Public agent skills and workflow helpers for NVCF users and developers. |
@@ -181,19 +188,19 @@ See [`BAZEL.md`](BAZEL.md) for the complete setup, cache, and CI map.
 
 ## Roadmap
 
-[GitHub issue #27](https://github.com/NVIDIA/nvcf/issues/27) is the current
+[GitHub issue #27](https://github.com/dsx-ai-factory/nvcf/issues/27) is the current
 public roadmap for the quarter. Use that issue as the source of truth for
 active priorities, status updates, and follow-up proposals.
 
-The broader [issues board](https://github.com/NVIDIA/nvcf/issues) tracks the
+The broader [issues board](https://github.com/dsx-ai-factory/nvcf/issues) tracks the
 remaining backlog. Have an idea or a request that is not covered by the
-quarterly roadmap? Start a [Discussion](https://github.com/NVIDIA/nvcf/discussions)
-or file a [feature issue](https://github.com/NVIDIA/nvcf/issues/new/choose).
+quarterly roadmap? Start a [Discussion](https://github.com/dsx-ai-factory/nvcf/discussions)
+or file a [feature issue](https://github.com/dsx-ai-factory/nvcf/issues/new/choose).
 
 ## Support
 
-- File bugs, feature ideas, and documentation requests as [GitHub issues](https://github.com/NVIDIA/nvcf/issues/new/choose). Use the appropriate template and include the component name in the title (for example, [nvcf-nvca] Pod fails to start on arm64).
-- Use [GitHub Discussions](https://github.com/NVIDIA/nvcf/discussions) for support and usage help.
+- File bugs, feature ideas, and documentation requests as [GitHub issues](https://github.com/dsx-ai-factory/nvcf/issues/new/choose). Use the appropriate template and include the component name in the title (for example, [nvcf-nvca] Pod fails to start on arm64).
+- Use [GitHub Discussions](https://github.com/dsx-ai-factory/nvcf/discussions) for support and usage help.
 - To report a security vulnerability see [`SECURITY.md`](SECURITY.md). Do not open a public issue.
 
 ## Contributing
@@ -204,7 +211,7 @@ We welcome contributions of all sizes, from typo fixes to new features. See
 NVCF is a new open source project, and we are actively smoothing the
 contribution workflow. We accept external contributions through GitHub pull
 requests today, with a few temporary wrinkles while the repository becomes more
-[GitHub-native](https://github.com/NVIDIA/nvcf/issues/27).
+[GitHub-native](https://github.com/dsx-ai-factory/nvcf/issues/27).
 
 Before changing a service, read [`AGENTS.md`](AGENTS.md) and the nearest nested
 `AGENTS.md`. The nested file is the best source for service-specific build,

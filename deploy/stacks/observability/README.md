@@ -96,6 +96,41 @@ metricsBackend:
 Invalid dependency combinations fail during Helmfile rendering. A disabled
 profile cannot install individual components.
 
+## Image settings
+
+`environments/base.yaml` declares the source of every image the stack
+deploys. Each image sets `registry` and `repository` as separate keys. To use
+a mirror, override them in a layered environment file:
+
+| Image | Values key | Tag |
+| --- | --- | --- |
+| Collector | `collector.image` | `collector.image.tag` |
+| OpenTelemetry Operator | `opentelemetryOperator.manager.image` | Chart `appVersion` |
+| Target Allocator | `opentelemetryOperator.manager.targetAllocatorImage` | `tag` in the same map |
+| Operator Helm test | `opentelemetryOperator.testFramework.image` | Chart default (`latest`) |
+| VictoriaMetrics | `victoriaMetrics.server.image` | Chart `appVersion` |
+
+The operator default collector image follows `collector.image`. Rendering
+fails when `collector.image` is a single string or when
+`opentelemetryOperator.manager.collectorImage` is set; both are earlier
+forms of these settings. A `repository` must not contain the registry host.
+Quote tags so YAML keeps them as strings; unquoted `1.10` reads as `1.1`.
+
+```yaml
+collector:
+  image:
+    registry: registry.example.com
+    repository: mirror/opentelemetry-collector-contrib
+victoriaMetrics:
+  server:
+    image:
+      registry: registry.example.com
+      repository: mirror/victoria-metrics
+```
+
+The `nvcf-otel-collector` chart has no image defaults. A direct Helm install
+sets `image.registry`, `image.repository` and `image.tag`.
+
 ## Metrics backend and autoscaler
 
 With the default `monitoring` namespace, the bundled VictoriaMetrics endpoints
@@ -132,6 +167,10 @@ Control-plane defaults scrape `state-metrics`, `invocation-service`,
 `grpc-proxy`, `llm-api-gateway`, and `function-autoscaler` in `nvcf`.
 Compute defaults select NVCA in `nvca-system`, DCGM pods by their NVCA
 metrics label, and NVCA-managed workload pods by `icms-request-id`.
+The worker and DCGM PodMonitors set the `job` label to `nvcf-worker` and
+`nvidia-dcgm-exporter` through `jobName`. BYOO platform metrics federation
+selects series by these names, so keep them aligned with the collector
+templates.
 
 The default observability namespace is `monitoring`. A different namespace
 also requires NetworkPolicy reachability to the collector.
@@ -143,3 +182,27 @@ make template HELMFILE_ENV=local
 make test
 git diff --check
 ```
+
+The profile test compares resolved release names and rendered monitor resource
+names with `tests/golden/profile-matrix.txt`. It does not snapshot third-party
+chart output. After an intentional profile or monitor change, update the
+fixture and review its diff:
+
+```sh
+make generate-test-golden
+git diff -- tests/golden/profile-matrix.txt
+```
+
+A stack release publishes each chart under `charts/` at its `Chart.yaml`
+version. When a chart changes after a stack release, bump its `version` and
+`appVersion`. `tests/chart-versions.sh` compares each chart with every
+published stack release and release candidate, on any train. It fails when a
+chart has no `appVersion`, or when the content differs from a release but keeps
+that release's `version` or `appVersion`. Untracked files in a chart count as
+changes unless Git ignores them; releases build from a clean checkout, so
+ignored files never ship. It skips the check when no release tag is available
+locally. `tests/chart-versions-selftest.sh` runs it against a scratch
+repository.
+
+Confirm that every changed row matches the intended profile contract before
+committing the fixture.

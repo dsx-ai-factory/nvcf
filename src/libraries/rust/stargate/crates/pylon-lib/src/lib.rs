@@ -18,6 +18,7 @@ pub use stargate_protocol::TunnelTransportProtocol;
 pub use stargate_tls::ServerTlsIdentity;
 
 mod bringup;
+mod drain;
 mod generated_request_id;
 mod model_discovery;
 mod model_lifecycle;
@@ -36,6 +37,7 @@ mod upstream_health;
 mod upstream_url;
 
 pub use bringup::{BringupConfig, BringupError, CalibrationConfig};
+pub use drain::DrainSummary;
 pub use model_discovery::{
     ModelDiscoveryConfig, ModelDiscoveryError, ModelDiscoveryProvider,
     ParseModelDiscoveryProviderError,
@@ -44,14 +46,19 @@ pub use model_lifecycle::{
     ModelInitialization, ModelLifecycleConfig, ModelLifecycleError, ModelLifecycleHandle,
     ModelSource, start_model_lifecycle,
 };
-pub use queue_admission::PylonQueueMismatchRetryConfig;
+pub use queue_admission::{
+    DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS, DEFAULT_QUEUE_MISMATCH_TOLERANCE_FACTOR,
+    PylonQueueMismatchRetryConfig,
+};
 pub use quic_http_tunnel::{
-    DEFAULT_MAX_SSE_BUFFER_BYTES, DEFAULT_PRIORITY_CEILING, PylonRetryConfig, QuicHttpTunnelConfig,
-    QuicHttpTunnelHandle, ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError,
-    TunnelForwardingConfig, UpstreamBackend, start_quic_http_tunnel, start_reverse_quic_tunnel,
+    DEFAULT_FIRST_OUTPUT_TIMEOUT, DEFAULT_MAX_SSE_BUFFER_BYTES, DEFAULT_OUTPUT_CHUNK_TIMEOUT,
+    DEFAULT_PRIORITY_CEILING, PylonRetryConfig, QuicHttpTunnelConfig, QuicHttpTunnelHandle,
+    ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError, TunnelForwardingConfig,
+    UpstreamBackend, start_quic_http_tunnel, start_reverse_quic_tunnel,
 };
 pub use registration::{
-    ClientError, InferenceServerRegistrationClient, InferenceServerRegistrationConfig,
+    ClientError, DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, InferenceServerRegistrationClient,
+    InferenceServerRegistrationConfig,
 };
 pub use request_observer::{
     RequestObservation, RequestObservationEndpoint, RequestObservationState,
@@ -60,10 +67,12 @@ pub use request_quality_monitor::RequestQualityMonitorConfig;
 pub use runtime_state::{CurrentModelStats, PylonRuntimeState, RequestObservationEvent};
 pub use stats::{
     EngineStatsStreamConfig, EngineStatsStreamHandle, EngineStatsStreamMode, MetricsServerHandle,
-    PylonMetrics, RequestCounterUpdate, RequestCounterUpdateInput, StatsAggregatorUpdate,
-    StatsCollectorConfig, StatsCollectorHandle, StatsUpdateSource,
+    PylonMetrics, RequestCounterUpdate, RequestCounterUpdateInput, StartupReadiness,
+    StatsAggregatorUpdate, StatsCollectorConfig, StatsCollectorHandle, StatsUpdateSource,
     parse_engine_stats_line_for_benchmark, start_engine_stats_stream, start_metrics_server,
     start_stats_collector, start_stats_collector_with_engine_stats,
     stats_aggregator_update_channel,
 };
-pub use upstream_health::{DEFAULT_UPSTREAM_HEALTH_PATHS, UpstreamHealthPaths};
+pub use upstream_health::{
+    DEFAULT_UPSTREAM_HEALTH_PATHS, ReadinessGate, ReadinessGateError, UpstreamHealthPaths,
+};

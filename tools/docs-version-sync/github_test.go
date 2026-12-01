@@ -33,7 +33,7 @@ func TestResolveStackSourceReleaseDiscoversLatestStableTag(t *testing.T) {
 	const latestCommit = "ffffffffffffffffffffffffffffffffffffffff"
 	var server *httptest.Server
 	server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/NVIDIA/nvcf/git/matching-refs/tags/deploy/stacks/self-managed/v" {
+		if r.URL.Path != "/repos/dsx-ai-factory/nvcf/git/matching-refs/tags/deploy/stacks/self-managed/v" {
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 			return
 		}
@@ -74,7 +74,7 @@ func TestResolveStackSourceReleaseDiscoversLatestStableTag(t *testing.T) {
 func TestResolveStackSourceReleaseAcceptsExplicitSelectors(t *testing.T) {
 	const commit = "1515151515151515151515151515151515151515"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/repos/NVIDIA/nvcf/git/ref/tags/deploy/stacks/self-managed/v0.15.0-rc.2" {
+		if r.URL.Path != "/repos/dsx-ai-factory/nvcf/git/ref/tags/deploy/stacks/self-managed/v0.15.0-rc.2" {
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 			return
 		}
@@ -108,9 +108,9 @@ func TestResolveStackSourceReleaseDereferencesAnnotatedTag(t *testing.T) {
 	)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/NVIDIA/nvcf/git/ref/tags/deploy/stacks/self-managed/v0.14.5":
+		case "/repos/dsx-ai-factory/nvcf/git/ref/tags/deploy/stacks/self-managed/v0.14.5":
 			fmt.Fprint(w, `{"ref":"refs/tags/deploy/stacks/self-managed/v0.14.5","object":{"type":"tag","sha":"`+tagObject+`"}}`)
-		case "/repos/NVIDIA/nvcf/git/tags/" + tagObject:
+		case "/repos/dsx-ai-factory/nvcf/git/tags/" + tagObject:
 			fmt.Fprint(w, `{"object":{"type":"commit","sha":"`+commit+`"}}`)
 		default:
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
@@ -216,6 +216,54 @@ func TestResolveStackSourceReleaseRejectsOnlyPrereleaseTags(t *testing.T) {
 	_, err := client.resolveStackSourceRelease("")
 	if err == nil || !strings.Contains(err.Error(), "no stable") {
 		t.Fatalf("resolveStackSourceRelease error = %v, want no-stable-release rejection", err)
+	}
+}
+
+func TestResolvedStackInventoryRejectsMissingAsset(t *testing.T) {
+	source := stackSourceRelease{Version: "1.2.3", Tag: stackTagPrefix + "1.2.3", Commit: strings.Repeat("a", 40)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"tag_name":%q,"assets":[{"name":"other.json","browser_download_url":"https://example.com/other.json"}]}`, source.Tag)
+	}))
+	defer server.Close()
+
+	_, err := testGitHubClient(server, "").resolvedStackInventory(source)
+	if err == nil || !strings.Contains(err.Error(), "has no "+resolvedStackInventoryAssetName+" asset") {
+		t.Fatalf("resolvedStackInventory error = %v, want missing asset rejection", err)
+	}
+}
+
+func TestResolvedStackInventoryRejectsMismatchedSourceIdentity(t *testing.T) {
+	source := stackSourceRelease{Version: "1.2.3", Tag: stackTagPrefix + "1.2.3", Commit: strings.Repeat("a", 40)}
+	other := source
+	other.Commit = strings.Repeat("b", 40)
+	raw, err := marshalResolvedStackInventory(testCatalogResolvedInventory(t, other))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/dsx-ai-factory/nvcf/releases/tags/" + source.Tag:
+			_, _ = fmt.Fprintf(w, `{"tag_name":%q,"assets":[{"name":%q,"browser_download_url":%q}]}`, source.Tag, resolvedStackInventoryAssetName, server.URL+"/inventory")
+		case "/inventory":
+			_, _ = w.Write(raw)
+		default:
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	_, err = testGitHubClient(server, "").resolvedStackInventory(source)
+	if err == nil || !strings.Contains(err.Error(), "want selected release") {
+		t.Fatalf("resolvedStackInventory error = %v, want source identity rejection", err)
+	}
+}
+
+func TestDownloadPublicAssetRejectsExternalHTTP(t *testing.T) {
+	client := &githubClient{baseURL: defaultGitHubAPIURL, httpClient: http.DefaultClient}
+	_, err := client.downloadPublicAsset("http://example.com/inventory.json")
+	if err == nil || !strings.Contains(err.Error(), "refuse non-HTTPS GitHub asset URL") {
+		t.Fatalf("downloadPublicAsset error = %v, want non-HTTPS rejection", err)
 	}
 }
 

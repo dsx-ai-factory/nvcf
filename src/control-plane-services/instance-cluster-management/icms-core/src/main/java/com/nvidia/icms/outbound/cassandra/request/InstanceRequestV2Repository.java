@@ -20,6 +20,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
+import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
 import com.nvidia.icms.outbound.cassandra.SliceResult;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
@@ -76,6 +78,7 @@ public class InstanceRequestV2Repository {
             if (entity.getCreateTimeuuid() == null) {
                 entity.setCreateTimeuuid(TimeUtils.getTimeUuidNow());
             }
+            populateCreationBucket(entity);
 
             if (!instanceRequestV2Repo.isInserted(entity) ||
                     !instanceRequestV2ByDayRepo.isInserted(InstanceRequestConverter.toInstanceRequest2ByDayEntity(entity)))
@@ -139,6 +142,7 @@ public class InstanceRequestV2Repository {
     @Observed
     public void restore(InstanceRequestV2Entity entity) {
         try {
+            populateCreationBucket(entity);
             // Update: Update existing entry if present else insert
             instanceRequestV2Repo.update(entity);
             instanceRequestV2ByDayRepo.update(InstanceRequestConverter.toInstanceRequest2ByDayEntity(entity));
@@ -160,6 +164,35 @@ public class InstanceRequestV2Repository {
                     "class:InstanceRequestV2Repository function: update, failed to update information, requestId - {}, error - {}",
                     entity.getRequestId(), exception.getMessage(), exception);
             throw new IcmsInternalServerException(String.format("%s , error: %s", REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
+        }
+    }
+
+    @Observed
+    public boolean updateStatusIfPendingEvaluation(InstanceRequestV2Entity entity) {
+        try {
+            return instanceRequestV2Repo.updateStatusIfStateAndStatusCode(
+                    entity.getRequestId(), entity.getStatusCode(), entity.getStatusMessage(),
+                    entity.getStatusUpdateTime(), SpotInstanceRequestState.OPEN.name(),
+                    SpotRequestStatusCode.PENDING_EVALUATION.toString()).wasApplied();
+        } catch (Exception exception) {
+            log.error("Failed to conditionally update request status, requestId - {}",
+                    entity.getRequestId(), exception);
+            throw new IcmsInternalServerException(String.format("%s , error: %s",
+                    REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
+        }
+    }
+
+    @Observed
+    public boolean enableBatchwiseInfoIfOpenOrActive(String requestId) {
+        try {
+            return instanceRequestV2Repo.enableBatchwiseInfoIfOpenOrActive(requestId,
+                    SpotInstanceRequestState.OPEN.name(),
+                    SpotInstanceRequestState.ACTIVE.name()).wasApplied();
+        } catch (Exception exception) {
+            log.error("Failed to enable batch-wise request accounting, requestId - {}",
+                    requestId, exception);
+            throw new IcmsInternalServerException(String.format("%s , error: %s",
+                    REQUEST_UPDATE_FAILED, exception.getMessage()), exception);
         }
     }
 
@@ -297,14 +330,26 @@ public class InstanceRequestV2Repository {
 
             Set<String> allRequestIds = new HashSet<>();
 
+            boolean creationBucketReadsEnabled =
+                    icmsConfigurationProperties.isCreationBucketReadsEnabled();
 
             while (currentDate.isBefore(periodDateEnd)) {
-                List<InstanceRequestV2ByDayEntity> requestsByDay = instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(currentDate, Limit.unlimited());
-                requestsByDay.forEach(r -> {
-                    if (!r.isMarkedAsDeleted()) {
-                        allRequestIds.add(r.getKey().getRequestId());
-                    }
-                });
+                if (creationBucketReadsEnabled) {
+                    // Deleted requests are removed from the requests table,
+                    // so there are no tombstones to filter out.
+                    instanceRequestV2Repo.findRequestIdsByCreationBucket(currentDate)
+                            .forEach(row -> allRequestIds.add(
+                                    row.getString(InstanceRequestV2Entity.COLUMN_REQUEST_ID)));
+                } else {
+                    List<InstanceRequestV2ByDayEntity> requestsByDay =
+                            instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(
+                                    currentDate, Limit.unlimited());
+                    requestsByDay.forEach(r -> {
+                        if (!r.isMarkedAsDeleted()) {
+                            allRequestIds.add(r.getKey().getRequestId());
+                        }
+                    });
+                }
                 currentDate = currentDate.plus(1, ChronoUnit.DAYS);
             }
 
@@ -446,6 +491,13 @@ public class InstanceRequestV2Repository {
             }
         }
 
+    }
+
+    private void populateCreationBucket(InstanceRequestV2Entity entity) {
+        if (entity.getCreationBucket() == null && entity.getCreateTimeuuid() != null) {
+            entity.setCreationBucket(TimeUtils.getDateFromInstant(
+                    TimeUtils.getInstantFromUuid(entity.getCreateTimeuuid())));
+        }
     }
 
 

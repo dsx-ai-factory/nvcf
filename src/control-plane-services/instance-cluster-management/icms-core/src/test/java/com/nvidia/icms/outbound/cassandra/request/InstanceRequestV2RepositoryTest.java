@@ -17,6 +17,8 @@
 package com.nvidia.icms.outbound.cassandra.request;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.datastax.oss.driver.api.core.cql.SyncCqlSession;
@@ -57,6 +59,7 @@ import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
@@ -94,6 +97,91 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
                                                               instanceRequestV2ByDayRepo,
                                                               telemetryEventClient,
                                                               icmsConfigurationProperties);
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_updatesOnlyAcknowledgmentFields() {
+        var request = insertRequestsInDb("conditional-update", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+            row.setInstanceCount(5);
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        // A concurrent update to unrelated fields must survive the stale acknowledgment.
+        request.setInstanceCount(9);
+        instanceRequestV2Repository.update(request);
+
+        assertTrue(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        var stored = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        assertEquals(SpotInstanceRequestState.OPEN, stored.getState());
+        assertEquals(9, stored.getInstanceCount());
+        assertEquals(pending.getStatusCode(), stored.getStatusCode());
+        assertEquals(pending.getStatusMessage(), stored.getStatusMessage());
+        assertEquals(pending.getStatusUpdateTime(), stored.getStatusUpdateTime());
+        assertEquals(true, stored.getCheckBatchwiseInfo());
+        assertEquals(request.getRequest(), stored.getRequest());
+        assertEquals(request.getCreateTimeuuid(), stored.getCreateTimeuuid());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotInstanceRequestState.class,
+            names = {"CLOSED", "CANCELED", "FAILED", "ACTIVE"})
+    void updateStatusIfPendingEvaluation_preservesConcurrentStateChange(
+            SpotInstanceRequestState currentState) {
+        var request = insertRequestsInDb("conditional-state", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        request.setState(currentState);
+        request.setStatusCode(currentState == SpotInstanceRequestState.ACTIVE
+                ? SpotRequestStatusCode.FULFILLED.toString()
+                : SpotRequestStatusCode.REQUEST_TERMINATED_BY_USER.toString());
+        request.setInstanceCount(7);
+        instanceRequestV2Repository.update(request);
+        var before = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        var stored = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        assertInstanceRequestV2EntityEquals(before, stored);
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_preservesAlreadyAdvancedOpenRequest() {
+        var request = insertRequestsInDb("conditional-status", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        request.setStatusCode(SpotRequestStatusCode.PENDING_FULFILLMENT.toString());
+        instanceRequestV2Repository.update(request);
+        var before = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        assertInstanceRequestV2EntityEquals(before,
+                instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow());
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_doesNotRecreateDeletedRequest() {
+        var pending = pendingFulfillmentUpdate(InstanceRequestV2Entity.builder()
+                .requestId(UUID.randomUUID().toString()).build());
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        assertTrue(instanceRequestV2Repo.findById(pending.getRequestId()).isEmpty());
+    }
+
+    private InstanceRequestV2Entity pendingFulfillmentUpdate(InstanceRequestV2Entity request) {
+        return request.toBuilder()
+                .statusCode(SpotRequestStatusCode.PENDING_FULFILLMENT.toString())
+                .statusMessage("Instance request status set to pending-fulfillment")
+                .statusUpdateTime(Instant.now().truncatedTo(ChronoUnit.MILLIS))
+                .checkBatchwiseInfo(true)
+                .build();
     }
 
     @ParameterizedTest
@@ -135,9 +223,10 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
         assertEquals(SpotRequestStatusCode.FULFILLED.toString(),
                      instanceRequestV2Entity.get().getStatusCode());
         assertEquals(statusMessage, instanceRequestV2Entity.get().getStatusMessage());
+        assertEquals(createTime.truncatedTo(ChronoUnit.DAYS),
+                instanceRequestV2Entity.get().getCreationBucket());
 
     }
-
 
     @ParameterizedTest
     @ValueSource(ints = {1, 0, -1})
@@ -195,9 +284,10 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
                      requestByDay.get().getKey().getTruncatedTsByDay());
         assertEquals(requestId, requestByDay.get().getKey().getRequestId());
         assertEquals(instanceRequestV2Entity.get().getCreateTimeuuid(),
-                     requestByDay.get().getCreateTimeuuid());
+                      requestByDay.get().getCreateTimeuuid());
+        assertEquals(createTime.truncatedTo(ChronoUnit.DAYS),
+                instanceRequestV2Entity.get().getCreationBucket());
     }
-
 
     @Test
     void findByRequestId_findRecord() {
@@ -388,6 +478,42 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
         assertEquals(0, instanceRequestV2Entities.size());
     }
 
+
+    @Test
+    void findRequestsPerPeriod_creationBucketReads_findRecordsAndSkipDeleted() {
+
+        //Arrange
+        Mockito.when(icmsConfigurationProperties.isCreationBucketReadsEnabled()).thenReturn(true);
+
+        List<String> requestIds = RandomFactory.getRandomStringList(5, "requestId");
+
+        Instant createTimeNow = Instant.now();
+        Instant createTimeBefore1 = createTimeNow.minus(1, ChronoUnit.DAYS);
+        Instant createTimeBefore2 = createTimeNow.minus(2, ChronoUnit.DAYS);
+        Instant createTimeAfter1 = createTimeNow.plus(1, ChronoUnit.DAYS);
+        Instant createTimeAfter2 = createTimeNow.plus(2, ChronoUnit.DAYS);
+
+        insertRequestsInDb(requestIds.get(0), 1, createTimeNow, "cust", null);
+        insertRequestsInDb(requestIds.get(1), 1, createTimeBefore1, "cust", null);
+        insertRequestsInDb(requestIds.get(2), 1, createTimeBefore2, "cust", null);
+        List<InstanceRequestV2Entity> toDelete =
+                insertRequestsInDb(requestIds.get(3), 1, createTimeAfter1, "cust", null);
+        insertRequestsInDb(requestIds.get(4), 1, createTimeAfter2, "cust", null);
+        toDelete.forEach(r -> instanceRequestV2Repository.delete(r));
+
+        //Act
+        Set<String> ids = instanceRequestV2Repository.findRequestIdsPerPeriod(
+                createTimeBefore1, createTimeAfter1);
+        List<InstanceRequestV2Entity> entities = instanceRequestV2Repository.findRequestsPerPeriod(
+                createTimeBefore1, createTimeAfter1);
+
+        //Assert
+        // before2 and after2 are out of range, after1 is deleted
+        assertEquals(Set.of(requestIds.get(0), requestIds.get(1)), ids);
+        assertEquals(2, entities.size());
+        assertNotNull(findInstanceRequestV2EntityInList(entities, requestIds.get(0)));
+        assertNotNull(findInstanceRequestV2EntityInList(entities, requestIds.get(1)));
+    }
 
     @Test
     void findRequestsInRange_findRecords() {

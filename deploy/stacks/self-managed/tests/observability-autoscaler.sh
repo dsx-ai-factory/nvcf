@@ -94,6 +94,21 @@ write_autoscaler_values() {
     --output-file-template "$output_file" >/dev/null
 }
 
+write_stage_autoscaler_values() {
+  local output_file="$1"
+  shift
+
+  HELMFILE_ENV=stg HELMFILE_CACHE_HOME="$work_dir/helmfile-cache" helmfile \
+    --file "$test_stack_dir/helmfile.d/03-observability.yaml.gotmpl" \
+    --environment default \
+    "${state_values[@]}" \
+    --state-values-set observability.profile=control \
+    "$@" \
+    --selector name=function-autoscaler \
+    write-values \
+    --output-file-template "$output_file" >/dev/null
+}
+
 write_autoscaler_values "$work_dir/autoscaler-values.yaml"
 
 autoscaler_values="$work_dir/autoscaler-values.yaml"
@@ -115,6 +130,23 @@ for expected in \
   grep -q "$expected" "$autoscaler_values" ||
     fail "control profile did not render autoscaler value: $expected"
 done
+test "$(yq -r '.functionautoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE // "cassandra"' "$autoscaler_values")" = "cassandra" ||
+  fail "autoscaler defaulted to local discovery"
+
+cp "$test_stack_dir/environments/base.yaml" "$test_stack_dir/environments/stg.yaml"
+cp "$test_stack_dir/secrets/base-secrets.yaml" "$test_stack_dir/secrets/stg-secrets.yaml"
+write_stage_autoscaler_values "$work_dir/stage-autoscaler-values.yaml"
+test "$(yq -r '.functionautoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE // "cassandra"' "$work_dir/stage-autoscaler-values.yaml")" = "cassandra" ||
+  fail "stage-named environment unexpectedly enabled local discovery"
+yq -i '.functionAutoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE = "local_discovery"' \
+  "$test_stack_dir/environments/stg.yaml"
+write_stage_autoscaler_values "$work_dir/stage-local-autoscaler-values.yaml"
+test "$(yq -r '.functionautoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE' "$work_dir/stage-local-autoscaler-values.yaml")" = "local_discovery" ||
+  fail "stage autoscaler did not honor its environment values"
+write_stage_autoscaler_values "$work_dir/stage-cassandra-autoscaler-values.yaml" \
+  --state-values-set-string functionAutoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE=cassandra
+test "$(yq -r '.functionautoscaler.env.SCALING__ACTIVE_FUNCTION_SOURCE' "$work_dir/stage-cassandra-autoscaler-values.yaml")" = "cassandra" ||
+  fail "stage autoscaler did not honor the Cassandra override"
 
 write_autoscaler_values "$work_dir/custom-autoscaler-values.yaml" \
   --state-values-set-string functionAutoscaler.env.SCALING__LOOKBACK_SECONDS=90 \
@@ -161,6 +193,29 @@ grep -q 'TIMESERIES_DB__TIMESERIES_DB_URL: "http://vmsingle.monitoring.svc.clust
   fail "autoscaler chart did not consolidate the bundled PromQL endpoint into its env ConfigMap"
 grep -q '"helm.sh/hook": test' "$autoscaler_manifests" ||
   fail "autoscaler chart lost its runtime helm test hook"
+
+write_autoscaler_values "$work_dir/custom-namespace-autoscaler-values.yaml" \
+  --state-values-set victoriaMetrics.namespace=metrics-store
+
+custom_namespace_autoscaler_values="$work_dir/custom-namespace-autoscaler-values.yaml"
+grep -q \
+  'TIMESERIES_DB__TIMESERIES_DB_URL: http://vmsingle.metrics-store.svc.cluster.local:8428' \
+  "$custom_namespace_autoscaler_values" ||
+  fail "custom VictoriaMetrics namespace did not update the bundled PromQL endpoint"
+
+write_autoscaler_values "$work_dir/external-none-autoscaler-values.yaml" \
+  --state-values-set metricsBackend.mode=existing \
+  --state-values-set metricsBackend.type=external \
+  --state-values-set-string metricsBackend.promqlEndpoint=https://metrics.example.com \
+  --state-values-set metricsBackend.authentication.mode=none
+
+external_none_autoscaler_values="$work_dir/external-none-autoscaler-values.yaml"
+for expected in \
+  'TIMESERIES_DB__TIMESERIES_DB_URL: https://metrics.example.com' \
+  'TIMESERIES_DB__AUTH_MODE: none'; do
+  grep -q "$expected" "$external_none_autoscaler_values" ||
+    fail "external backend without authentication did not render autoscaler value: $expected"
+done
 
 write_autoscaler_values "$work_dir/external-autoscaler-values.yaml" \
   --state-values-set metricsBackend.mode=existing \

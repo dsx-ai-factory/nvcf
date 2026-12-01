@@ -18,10 +18,12 @@ package com.nvidia.icms.service.createInstances;
 
 import com.amazonaws.services.sqs.model.QueueAttributeName;
 import com.nvidia.icms.service.extensions.api.ReservationProcessor;
+import com.nvidia.icms.service.gating.CapacityGatingService;
 import com.nvidia.icms.service.platform.ComputePlatformService;
 import com.nvidia.icms.service.platform.ComputePlatformTestFixtures;
 import com.nvidia.icms.service.extensions.impl.NoOpInstanceDestinationProvider;
 import com.nvidia.icms.configuration.aws.AwsConfigurationProperties;
+import com.nvidia.icms.configuration.bean.CapacityGatingProperties;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.configuration.byoc.ByocConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
@@ -45,11 +47,8 @@ import com.nvidia.icms.outbound.cassandra.byoc.NvcaConverter;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdKey;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterGroupsByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterGroupsByAuthorizedAccountsKey;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.CreationQueueUdt;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeV5Udt;
@@ -74,15 +73,20 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.HttpStatus;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -127,6 +131,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -153,6 +158,8 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
     private InstanceLifecycleService instanceLifecycleService;
     @Mock
     private IcmsConfigurationProperties icmsConfigurationProperties;
+    @Mock
+    private CapacityGatingProperties capacityGatingProperties;
     @Mock
     private ByocConfigurationProperties byocConfigurationProperties;
     @Mock
@@ -231,12 +238,14 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
                 instanceLifecycleService,
                 byocValidationService,
                 icmsConfigurationProperties,
+                capacityGatingProperties,
                 requestDestinationProvider,
                 clusterTargetingHelper,
                 telemetryEventClient,
                 reservationProcessor,
                 computePlatformService,
-                instanceValidationService);
+                instanceValidationService,
+                new CapacityGatingService(capacityGatingProperties, unifiedErrorReporter));
 
         lenient().when(awsConfigurationProperties.getQueuePerInstanceNameFormat()).thenReturn("sqs_%s.fifo");
     }
@@ -486,143 +495,246 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
      * 2. No processing is performed
      */
     @Test
-    void keepNonByocAsSingleDestinationPerRegion_WithEmptyInput_ShouldReturnEmptySet() {
-        // Arrange
-        Set<RequestInstanceDestination> destinations = new HashSet<>();
-
-        // Act
-        Set<RequestInstanceDestination> result = createInstanceService.keepNonByocAsSingleDestinationPerRegion(
-            destinations);
-
-        // Assert
-        assertTrue(result.isEmpty());
+    void deduplicatePlatformDestinations_emptyInput_returnsEmptySet() {
+        assertTrue(createInstanceService.deduplicatePlatformDestinations(Set.of()).isEmpty());
     }
 
-    /**
-     * Tests {@code keepNonByocAsSingleDestinationPerRegion} when the input has no Non BYOC clusters
-     * (only a BYOC/AWS destination). Only Non BYOC destinations are collapsed to one per region;
-     * BYOC destinations pass through unchanged.
-     * The test verifies that the single BYOC destination is retained (returned set has size 1).
-     */
     @Test
-    void keepNonByocAsSingleDestinationPerRegion_WithNoNonByocClusters_ShouldReturnEmptySet() {
-        // Arrange
-        Set<RequestInstanceDestination> destinations = new HashSet<>();
-        RequestInstanceDestination awsDestination = createDestination(CloudProvider.AWS);
-        destinations.add(awsDestination);
+    void deduplicatePlatformDestinations_missingCapacityType_isNotPublished() {
+        var unsupported = platformDestination("zone-a", "region-1", "queue-a").toBuilder()
+                .capacityType(null).build();
 
-        // Act
-        Set<RequestInstanceDestination> result = createInstanceService.keepNonByocAsSingleDestinationPerRegion(
-            destinations);
+        assertTrue(createInstanceService.deduplicatePlatformDestinations(
+                Set.of(unsupported)).isEmpty());
+    }
 
-        // Assert
+    @Test
+    void deduplicatePlatformDestinations_distinctQueuesInSameRegion_retainsBoth() {
+        var first = platformDestination("zone-a", "region-1", "queue-a");
+        var second = platformDestination("zone-b", "region-1", "queue-b");
+
+        assertEquals(Set.of(first, second), createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second)));
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_distinctQueuesInDifferentRegions_retainsBoth() {
+        var first = platformDestination("zone-a", "region-1", "queue-a");
+        var second = platformDestination("zone-b", "region-2", "queue-b");
+
+        assertEquals(Set.of(first, second), createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second)));
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_sharedQueueAcrossRegions_publishesOnce() {
+        var first = platformDestination("zone-a", "region-1", "global-queue");
+        var second = platformDestination("zone-b", "region-2", "global-queue");
+
+        var result = createInstanceService.deduplicatePlatformDestinations(Set.of(first, second));
+
         assertEquals(1, result.size());
+        assertEquals("global-queue", result.iterator().next().getCreationQueueUrl());
     }
 
-    /**
-     * Tests the extraction of Non BYOC destinations with single region.
-     * This scenario occurs when all Non BYOC clusters are in the same region.
-     * The test verifies that:
-     * 1. Only one destination per region is returned
-     * 2. The correct region is preserved
-     */
     @Test
-    void keepNonByocAsSingleDestinationPerRegion_WithSingleRegion_ShouldReturnOneDestination() {
-        // Arrange
-        Set<RequestInstanceDestination> destinations = new HashSet<>();
+    void deduplicatePlatformDestinations_noRegion_retainsEveryDistinctQueue() {
+        var first = platformDestination("zone-a", null, "queue-a");
+        var second = platformDestination("zone-b", "", "queue-b");
 
-        // Add two Non BYOC destinations in the same region
-        RequestInstanceDestination nonByocDestination1 = createDestination(CloudProvider.OCI);
-        nonByocDestination1.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        nonByocDestination1.setRegion("region1");
-        destinations.add(nonByocDestination1);
-
-        RequestInstanceDestination nonByocDestination2 = createDestination(CloudProvider.OCI);
-        nonByocDestination2.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        nonByocDestination2.setRegion("region1");
-        destinations.add(nonByocDestination2);
-
-        // Act
-        Set<RequestInstanceDestination> result = createInstanceService.keepNonByocAsSingleDestinationPerRegion(
-            destinations);
-
-        // Assert
-        assertEquals(1, result.size());
-        RequestInstanceDestination resultDestination = result.iterator().next();
-        assertEquals("region1", resultDestination.getRegion());
+        assertEquals(Set.of(first, second), createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second)));
     }
 
-    /**
-     * Tests the extraction of Non BYOC destinations with multiple regions.
-     * This scenario occurs when Non BYOC clusters are spread across different regions.
-     * The test verifies that:
-     * 1. One destination per region is returned
-     * 2. All regions are represented
-     * 3. The correct regions are preserved
-     */
-    @Test
-    void extractNonByocAsSingleDestinationPerRegion_WithMultipleRegions_ShouldReturnOneDestinationPerRegion() {
-        // Arrange
-        Set<RequestInstanceDestination> destinations = new HashSet<>();
+    @ParameterizedTest
+    @ValueSource(strings = {"wildcard", "null", "empty", "mixed-wildcard"})
+    void deduplicatePlatformDestinations_publicAuthorization_retainsOneSpotPerRegion(
+            String authorization) {
+        Set<String> authorizedNcaIds = switch (authorization) {
+            case "wildcard" -> Set.of("*");
+            case "empty" -> Set.of();
+            case "mixed-wildcard" -> Set.of("*", TEST_NCA_ID);
+            default -> null;
+        };
+        var first = platformDestination("zone-a", "region-1", "queue-a").toBuilder()
+                .authorizedNcaIds(authorizedNcaIds).build();
+        var second = first.toBuilder().clusterId("zone-b").region("REGION-1")
+                .creationQueueUrl("queue-b").build();
+        var third = first.toBuilder().clusterId("zone-c").region("region-2")
+                .creationQueueUrl("queue-c").build();
 
-        // Add Non BYOC destinations in different regions
-        RequestInstanceDestination nonByocDestination1 = createDestination(CloudProvider.OCI);
-        nonByocDestination1.setRegion("region1");
-        nonByocDestination1.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        destinations.add(nonByocDestination1);
+        var result = createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second, third));
 
-        RequestInstanceDestination nonByocDestination2 = createDestination(CloudProvider.OCI);
-        nonByocDestination2.setRegion("region2");
-        nonByocDestination2.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        destinations.add(nonByocDestination2);
-
-        // Act
-        Set<RequestInstanceDestination> result = createInstanceService.keepNonByocAsSingleDestinationPerRegion(
-            destinations);
-
-        // Assert
         assertEquals(2, result.size());
-        Set<String> regions = result.stream()
-            .map(RequestInstanceDestination::getRegion)
-            .collect(Collectors.toSet());
-        assertEquals(Set.of("region1", "region2"), regions);
+        assertTrue(result.contains(third));
+        assertEquals(1, result.stream()
+                .filter(destination -> "region-1".equalsIgnoreCase(destination.getRegion()))
+                .count());
     }
 
-    /**
-     * Tests the extraction of Non BYOC destinations with mixed cloud providers.
-     * This scenario occurs when there are both Non BYOC and BYOC destinations.
-     * The test verifies that:
-     * 1. Only Non BYOC destinations are processed
-     * 2. One destination per region is returned for Non BYOC
-     * 3. BYOC destinations are ignored
-     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void deduplicatePlatformDestinations_rejectedPublicDestinationDoesNotCoverOtherKey(
+            boolean duplicateQueue) {
+        var first = platformDestination("zone-a", "region-1", "queue-a").toBuilder()
+                .authorizedNcaIds(Set.of("*")).build();
+        var rejected = first.toBuilder().clusterId("zone-b")
+                .region(duplicateQueue ? "region-2" : "REGION-1")
+                .creationQueueUrl(duplicateQueue ? "queue-a" : "queue-b").build();
+        var alternative = first.toBuilder().clusterId("zone-c").region("region-2")
+                .creationQueueUrl("queue-b").build();
+
+        var result = createInstanceService.deduplicatePlatformDestinations(
+                new LinkedHashSet<>(List.of(first, rejected, alternative)));
+
+        assertEquals(Set.of(first, alternative), result);
+    }
+
     @Test
-    void extractNonByocAsSingleDestinationPerRegion_WithMixedCloudProviders_ShouldReturnNonByocDestinationsOnly() {
-        // Arrange
+    void deduplicatePlatformDestinations_publicAndAuthorizedSameRegion_retainsEachZoneQueue() {
+        var first = platformDestination("zone-a", "region-1", "zone-a-queue");
+        var second = platformDestination("zone-b", "region-1", "zone-b-queue");
+        var publicFirst = platformDestination("public-a", "region-1", "regional-queue")
+                .toBuilder().authorizedNcaIds(Set.of("*")).build();
+        var publicSecond = publicFirst.toBuilder().clusterId("public-b").build();
 
-        Set<RequestInstanceDestination> destinations = new HashSet<>();
+        var result = createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second, publicFirst, publicSecond));
 
-        // Add AWS destination
-        RequestInstanceDestination awsDestination = createDestination(CloudProvider.AWS);
-        destinations.add(awsDestination);
-
-        // Add Non BYOC destinations in different regions
-        RequestInstanceDestination nonByocDestination1 = createDestination(CloudProvider.OCI);
-        nonByocDestination1.setRegion("region1");
-        nonByocDestination1.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        destinations.add(nonByocDestination1);
-
-        RequestInstanceDestination nonByocDestination2 = createDestination(CloudProvider.OCI);
-        nonByocDestination2.setRegion("region2");
-        nonByocDestination2.setClusterGroupName(PLATFORM_CLUSTER_GROUP_NAME);
-        destinations.add(nonByocDestination2);
-
-        // Act
-        Set<RequestInstanceDestination> result = createInstanceService.keepNonByocAsSingleDestinationPerRegion(
-            destinations);
-
-        // Assert
         assertEquals(3, result.size());
+        assertTrue(result.containsAll(Set.of(first, second)));
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_authorizationFilteringOff_sharedQueuePublishesOnce() {
+        var first = platformDestination("zone-a", "region-1", "regional-queue");
+        var second = first.toBuilder().clusterId("zone-b")
+                .instanceType(InstanceTypeV5Udt.builder()
+                        .name("alternative").value("alternative-value").build()).build();
+
+        var result = createInstanceService.deduplicatePlatformDestinations(Set.of(first, second));
+
+        assertEquals(1, result.size());
+        assertEquals("regional-queue", result.iterator().next().getCreationQueueUrl());
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_publicSpotWithoutRegion_retainsLegacyExclusion() {
+        var first = platformDestination("zone-a", null, "queue-a").toBuilder()
+                .authorizedNcaIds(Set.of("*")).build();
+        var second = first.toBuilder().clusterId("zone-b").region("")
+                .creationQueueUrl("queue-b").build();
+
+        assertTrue(createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second)).isEmpty());
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_nvcaClustersWithSharedQueue_retainsBoth() {
+        var first = platformDestination("zone-a", "region-1", "shared-queue");
+        first.setClusterGroupName(DUMMY_BYOC_CLUSTER_GROUP_NAME);
+        var second = first.toBuilder().clusterId("zone-b").build();
+
+        assertEquals(Set.of(first, second), createInstanceService.deduplicatePlatformDestinations(
+                Set.of(first, second)));
+    }
+
+    @Test
+    void deduplicatePlatformDestinations_reservedIdentityAndCapacityTypes_retainsEachPayload() {
+        UUID reservationId = UUID.randomUUID();
+        var reserved = platformDestination("zone-a", "region-1", "shared-queue").toBuilder()
+                .capacityType(CapacityType.RESERVED).reservationId(reservationId).build();
+        var reservedBackup = reserved.toBuilder().capacityType(CapacityType.RESERVED_BACKUP).build();
+        var otherReservation = reservedBackup.toBuilder().reservationId(UUID.randomUUID()).build();
+        var duplicateBackup = reservedBackup.toBuilder().clusterId("zone-b").build();
+        var spot = reserved.toBuilder().capacityType(CapacityType.SPOT).reservationId(null).build();
+
+        var destinations = Set.of(reserved, reservedBackup, otherReservation, duplicateBackup, spot);
+        assertEquals(destinations,
+                createInstanceService.deduplicatePlatformDestinations(destinations));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void processTargetedInstanceRequest_retainsEligibleZoneQueuesAfterFiltering(
+            boolean taskRequest, boolean regionsProvided) {
+        var instanceRequest = createInstanceRequestSchema(
+                DUMMY_NON_BYOC_INSTANCE_TYPE, null, DUMMY_GPU, TEST_NCA_ID, true);
+        instanceRequest.setRegions(regionsProvided ? Set.of("region-1", "region-2") : null);
+        if (taskRequest) {
+            instanceRequest.setTaskId(UUID.randomUUID());
+        } else {
+            instanceRequest.setFunctionId(FUNCTION_ID);
+            instanceRequest.setFunctionVersionId(FUNCTION_VERSION_ID);
+        }
+
+        var first = platformDestination("zone-a", "region-1", "zone-a-queue");
+        var second = platformDestination("zone-b", "region-1", "zone-b-queue");
+        var third = platformDestination("zone-c", "region-2", "zone-c-queue");
+        var unhealthy = platformDestination("unhealthy", "region-1", "unhealthy-queue");
+        var gated = platformDestination("gated", "region-2", "gated-queue");
+        var destinations = Set.of(first, second, third, unhealthy, gated);
+        Map<String, CloudHealthEntity> healthMap = new HashMap<>();
+        for (var destination : destinations) {
+            var status = destination == unhealthy
+                    ? CloudHealthStatus.UNHEALTHY : CloudHealthStatus.HEALTHY;
+            healthMap.put(destination.getClusterId(), createCloudHealthEntity(
+                    destination.getClusterId(), DUMMY_GPU, status,
+                    ResourceProvider.BYOC, 10, 5, 5));
+        }
+
+        // The provider supplies destinations after readiness, authorization and targeting filters.
+        var destinationProvider = Mockito.mock(RequestDestinationProvider.class);
+        when(destinationProvider.getAllTargetedDestinations(instanceRequest, healthMap))
+                .thenReturn(destinations);
+        var platformService = ComputePlatformTestFixtures.nonByocComputePlatformService();
+        createInstanceService = new CreateInstanceService(
+                byocCreateService, instanceLifecycleService, byocValidationService,
+                icmsConfigurationProperties, capacityGatingProperties, destinationProvider,
+                clusterTargetingHelper, telemetryEventClient, reservationProcessor, platformService,
+                instanceValidationService,
+                new CapacityGatingService(capacityGatingProperties, unifiedErrorReporter));
+        mockNonByocReservationProcessorWithNoOp();
+        when(capacityGatingProperties.isNcaAllowedForGpu(DUMMY_GPU, TEST_NCA_ID)).thenReturn(true);
+        when(capacityGatingProperties.hasCapacityGating(TEST_NCA_ID)).thenReturn(true);
+        when(capacityGatingProperties.isGpuAllowedForNca(TEST_NCA_ID, DUMMY_GPU)).thenReturn(true);
+        when(capacityGatingProperties.isInstanceTypeAllowedForNca(
+                TEST_NCA_ID, DUMMY_GPU, DUMMY_NON_BYOC_INSTANCE_TYPE)).thenReturn(true);
+        for (var destination : Set.of(first, second, third)) {
+            when(capacityGatingProperties.isClusterAllowedForNca(
+                    TEST_NCA_ID, destination.getClusterId())).thenReturn(true);
+        }
+        when(capacityGatingProperties.isClusterAllowedForNca(TEST_NCA_ID, "gated"))
+                .thenReturn(false);
+        var expectedResponse = new CreateSpotInstancesResponse();
+        Map<String, Object> auditProps = Map.of();
+        when(byocCreateService.processCreateRequest(TEST_CUSTOMER, Set.of(first, second, third),
+                instanceRequest, auditProps)).thenReturn(expectedResponse);
+
+        assertEquals(expectedResponse, createInstanceService.processTargetedInstanceRequest(
+                TEST_CUSTOMER, instanceRequest, auditProps, healthMap));
+        verify(byocCreateService).processCreateRequest(TEST_CUSTOMER, Set.of(first, second, third),
+                instanceRequest, auditProps);
+    }
+
+    private RequestInstanceDestination platformDestination(
+            String clusterId, String region, String queue) {
+        return RequestInstanceDestination.builder()
+                .clusterGroupName(PLATFORM_CLUSTER_GROUP_NAME)
+                .clusterGroupId(PLATFORM_CLUSTER_GROUP_ID)
+                .clusterId(clusterId)
+                .clusterName(clusterId)
+                .region(region)
+                .creationQueueUrl(queue)
+                .cloudProvider(CloudProvider.OCI)
+                .authorizedNcaIds(Set.of(TEST_NCA_ID))
+                .gpuName(DUMMY_GPU)
+                .instanceType(createInstanceTypeV5())
+                .capacityType(CapacityType.SPOT)
+                .instanceBatchCount(1)
+                .maxFulfillableInstances(1)
+                .build();
     }
 
     //////////////////////////////////////////////////////
@@ -1195,29 +1307,6 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
 
 
 
-    private ClusterGroupsByAuthorizedAccountsEntity getDummyClusterGroupResponse(
-            String clusterGroupName, String ncaId, String instanceType, String instanceTypeValue,
-            String gpuName, int gpuCount) {
-        return ClusterGroupsByAuthorizedAccountsEntity.builder()
-                .key(ClusterGroupsByAuthorizedAccountsKey.builder()
-                             .clusterGroupId(DUMMY_CLUSTER_GROUP_ID)
-                             .clusterGroupName(clusterGroupName)
-                             .ncaIdKey(ncaId)
-                             .build())
-                .ncaId(ncaId)
-                .authorizedNcaIds(Set.of("authorized_id_1"))
-                .creationQueueUrl(DUMMY_BYOC_CREATION_QUEUE_URL)
-                .gpus(Set.of(GpuUdt.builder()
-                                     .name(gpuName)
-                                     .instanceTypes(Set.of(InstanceTypeUdt.builder()
-                                                                   .name(instanceType)
-                                                                   .value(instanceTypeValue)
-                                                                   .gpuCount(gpuCount)
-                                                                   .build()))
-                                     .build()))
-                .build();
-    }
-
     private ClusterEntity getDummyClusterEntity(String clusterGroupName) {
         return getDummyClusterEntity(clusterGroupName, ClusterProviderEnum.GDN);
     }
@@ -1538,7 +1627,7 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
     /**
      * Tests that createNonByocOrBartNonTargetedInstanceDestination correctly sets cluster group name on the destination.
      * This test verifies that:
-     * 1. The method accepts a custom cluster group name through the ClusterGroupsByAuthorizedAccountsEntity
+     * 1. The method accepts a custom cluster group name on the destination.
      * 2. The resulting RequestInstanceDestination has the correct cluster group name set
      * 3. Other properties like GPU name are correctly preserved
      * 4. The destination is not marked as reserved (since it's non-targeted)
@@ -1717,7 +1806,7 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
                         ClusterProviderEnum.OCI)));
 
         // Restrict this GPU: the caller's NCA is NOT in the allowlist.
-        when(icmsConfigurationProperties.isNcaAllowedForGpu(DUMMY_GPU, TEST_NCA_ID)).thenReturn(false);
+        when(capacityGatingProperties.isNcaAllowedForGpu(DUMMY_GPU, TEST_NCA_ID)).thenReturn(false);
 
         // Act & Assert
         IcmsBadRequestException exception = assertThrows(IcmsBadRequestException.class, () ->
@@ -1726,6 +1815,209 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
 
         assertTrue(exception.getMessage().contains(DUMMY_GPU));
         assertTrue(exception.getMessage().contains("instance-type"));
+    }
+
+    @Test
+    void processTargetedInstanceRequest_capacityGatingAllowsRequestedGpu_proceeds() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                "instance-type", ResourceProvider.BYOC.toString(), DUMMY_GPU, DUMMY_BYOC_NCA_ID, true);
+        Map<String, Object> auditProps = new HashMap<>();
+        CreateSpotInstancesResponse expectedResponse = new CreateSpotInstancesResponse();
+
+        setupGatedTargetedRequest(expectedResponse, instanceRequest, auditProps);
+        when(capacityGatingProperties.isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU))
+                .thenReturn(true);
+        when(capacityGatingProperties.isInstanceTypeAllowedForNca(
+                DUMMY_BYOC_NCA_ID, DUMMY_GPU, "instance-type")).thenReturn(true);
+        // The destination's own cluster is judged by the policy like any other, so a GPU-only
+        // policy has to admit it explicitly here.
+        when(capacityGatingProperties.isClusterAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_CLUSTER_ID))
+                .thenReturn(true);
+
+        // Act
+        CreateSpotInstancesResponse response = createInstanceService.processInstanceRequest(
+                TEST_CUSTOMER, instanceRequest, auditProps);
+
+        // Assert
+        assertEquals(expectedResponse, response);
+    }
+
+    @Test
+    void processTargetedInstanceRequest_capacityGatingDeniesGpu_throwsNoAccessToGpuConflict() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                "instance-type", ResourceProvider.BYOC.toString(), DUMMY_GPU, DUMMY_BYOC_NCA_ID, true);
+        Map<String, Object> auditProps = new HashMap<>();
+
+        setupGatedTargetedRequest(null, instanceRequest, auditProps);
+        when(capacityGatingProperties.isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU))
+                .thenReturn(false);
+
+        // Act & Assert
+        IcmsHttpUnifiedErrorException exception = assertThrows(IcmsHttpUnifiedErrorException.class, () ->
+                createInstanceService.processInstanceRequest(TEST_CUSTOMER, instanceRequest, auditProps));
+
+        assertEquals(IcmsUnifiedError.NVCF_CUSTOMER_NO_ACCESS_TO_GPU, exception.unifiedError());
+        assertEquals(HttpStatus.CONFLICT, exception.getHttpStatus());
+        assertTrue(exception.getMessage().contains(DUMMY_GPU));
+        verify(byocCreateService, never()).processCreateRequest(any(), any(), any(), any());
+    }
+
+    @Test
+    void processTargetedInstanceRequest_capacityGatingDeniesInstanceType_throwsNoAccessToInstanceTypeConflict() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                "instance-type", ResourceProvider.BYOC.toString(), DUMMY_GPU, DUMMY_BYOC_NCA_ID, true);
+        Map<String, Object> auditProps = new HashMap<>();
+
+        setupGatedTargetedRequest(null, instanceRequest, auditProps);
+        when(capacityGatingProperties.isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU))
+                .thenReturn(true);
+        when(capacityGatingProperties.isInstanceTypeAllowedForNca(
+                DUMMY_BYOC_NCA_ID, DUMMY_GPU, "instance-type")).thenReturn(false);
+
+        // Act & Assert
+        IcmsHttpUnifiedErrorException exception = assertThrows(IcmsHttpUnifiedErrorException.class, () ->
+                createInstanceService.processInstanceRequest(TEST_CUSTOMER, instanceRequest, auditProps));
+
+        assertEquals(IcmsUnifiedError.NVCF_CUSTOMER_NO_ACCESS_TO_INSTANCE_TYPE, exception.unifiedError());
+        assertEquals(HttpStatus.CONFLICT, exception.getHttpStatus());
+        assertTrue(exception.getMessage().contains("instance-type"));
+        verify(byocCreateService, never()).processCreateRequest(any(), any(), any(), any());
+    }
+
+    /**
+     * Gating is the last filter, so a request that already fails on capacity must still report
+     * the capacity error. Otherwise a gating denial in the logs would not prove gating was the
+     * actual cause.
+     */
+    @Test
+    void processTargetedInstanceRequest_noCapacityAndGpuGated_reportsCapacityErrorNotGatingError() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                "instance-type", ResourceProvider.BYOC.toString(), DUMMY_GPU, DUMMY_BYOC_NCA_ID, true);
+        Map<String, Object> auditProps = new HashMap<>();
+
+        setupTargetedRequestMocks(DUMMY_BYOC_NCA_ID, DUMMY_CLUSTER_ID, DUMMY_BYOC_CLUSTER_NAME,
+                                  DUMMY_BYOC_CLUSTER_GROUP_NAME, DUMMY_GPU, "instance-type");
+        mockNonByocReservationProcessorWithNoOp();
+
+        CloudHealthEntity unhealthy = createCloudHealthEntity(DUMMY_CLUSTER_ID, DUMMY_GPU,
+                CloudHealthStatus.UNHEALTHY, ResourceProvider.BYOC, 10, 10, 0);
+        Map<String, CloudHealthEntity> healthMap = new HashMap<>();
+        healthMap.put(DUMMY_CLUSTER_ID, unhealthy);
+        when(clusterTargetingHelper.getAllClusterHealthInMap()).thenReturn(healthMap);
+
+        // Act & Assert
+        IcmsBadRequestException exception = assertThrows(IcmsBadRequestException.class, () ->
+                createInstanceService.processInstanceRequest(TEST_CUSTOMER, instanceRequest, auditProps));
+
+        assertTrue(exception.getMessage().contains("capacity"));
+        // Gating never runs, so the account is not even checked for a gating entry.
+        verify(capacityGatingProperties, never()).hasCapacityGating(anyString());
+    }
+
+    /**
+     * Both create flows share filterAndValidateDestinations, so the non-targeted flow must reject
+     * a gated GPU the same way the targeted flow does.
+     */
+    @Test
+    void processNonTargetedInstanceRequest_capacityGatingDeniesGpu_throwsNoAccessToGpuConflict() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_BYOC_CLUSTER_GROUP_NAME, DUMMY_GPU,
+                DUMMY_BYOC_NCA_ID, false);
+        Map<String, Object> auditProps = new HashMap<>();
+
+        ClustersByAuthorizedAccountsEntity cluster = createClusterForByoc(
+                DUMMY_BYOC_NCA_ID, DUMMY_BYOC_CLUSTER_GROUP_NAME, PLATFORM_CLUSTER_GROUP_ID,
+                DUMMY_CLUSTER_ID);
+        when(nvcaClusterRepository.getAllClustersInAuthorizedAccount(DUMMY_BYOC_NCA_ID))
+                .thenReturn(List.of(cluster));
+        when(nvcaClusterRepository.getAllClustersInAuthorizedAccount(ClusterRepository.WILDCARD))
+                .thenReturn(List.of());
+
+        ClusterEntity clusterEntity = toClusterEntity(cluster);
+        clusterEntity.setClusterStatus(ClusterStatusEnum.READY);
+        clusterEntity.setClusterProvider(ClusterProviderEnum.GDN);
+        when(clusterRepository.getClusterInfoByClusterId(DUMMY_CLUSTER_ID, false))
+                .thenReturn(Optional.of(clusterEntity));
+
+        CloudHealthEntity cloudHealth = createCloudHealthEntity(DUMMY_CLUSTER_ID, DUMMY_GPU,
+                CloudHealthStatus.HEALTHY, ResourceProvider.BYOC, 10, 5, 5);
+        Map<String, CloudHealthEntity> healthMap = new HashMap<>();
+        healthMap.put(DUMMY_CLUSTER_ID, cloudHealth);
+        when(clusterTargetingHelper.getAllClusterHealthInMap()).thenReturn(healthMap);
+
+        mockNonByocReservationProcessorWithNoOp();
+
+        when(capacityGatingProperties.hasCapacityGating(DUMMY_BYOC_NCA_ID)).thenReturn(true);
+        when(capacityGatingProperties.isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU))
+                .thenReturn(false);
+
+        // Act & Assert
+        IcmsHttpUnifiedErrorException exception = assertThrows(IcmsHttpUnifiedErrorException.class, () ->
+                createInstanceService.processInstanceRequest(TEST_CUSTOMER, instanceRequest, auditProps));
+
+        assertEquals(IcmsUnifiedError.NVCF_CUSTOMER_NO_ACCESS_TO_GPU, exception.unifiedError());
+        assertEquals(HttpStatus.CONFLICT, exception.getHttpStatus());
+        verify(byocCreateService, never()).processCreateRequest(any(), any(), any(), any());
+    }
+
+    /**
+     * gpu-allowed-nca-ids and capacity-gating are independent gates that both run on the same
+     * request.
+     * The older gate only drops compute-platform destinations, so a BYOC destination survives it
+     * even for a non-allowlisted org and is then judged by gating alone.
+     */
+    @Test
+    void processTargetedInstanceRequest_bothGpuGatesApplyToTheSameRequest() {
+        // Arrange
+        SpotInstanceRequestSchema instanceRequest = createInstanceRequestSchema(
+                "instance-type", ResourceProvider.BYOC.toString(), DUMMY_GPU, DUMMY_BYOC_NCA_ID, true);
+        Map<String, Object> auditProps = new HashMap<>();
+        CreateSpotInstancesResponse expectedResponse = new CreateSpotInstancesResponse();
+
+        setupGatedTargetedRequest(expectedResponse, instanceRequest, auditProps);
+        when(capacityGatingProperties.isNcaAllowedForGpu(DUMMY_GPU, DUMMY_BYOC_NCA_ID))
+                .thenReturn(false);
+        when(capacityGatingProperties.isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU))
+                .thenReturn(true);
+        when(capacityGatingProperties.isInstanceTypeAllowedForNca(
+                DUMMY_BYOC_NCA_ID, DUMMY_GPU, "instance-type")).thenReturn(true);
+        when(capacityGatingProperties.isClusterAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_CLUSTER_ID))
+                .thenReturn(true);
+
+        // Act
+        CreateSpotInstancesResponse response = createInstanceService.processInstanceRequest(
+                TEST_CUSTOMER, instanceRequest, auditProps);
+
+        // Assert
+        assertEquals(expectedResponse, response);
+        verify(capacityGatingProperties).isNcaAllowedForGpu(DUMMY_GPU, DUMMY_BYOC_NCA_ID);
+        verify(capacityGatingProperties).isGpuAllowedForNca(DUMMY_BYOC_NCA_ID, DUMMY_GPU);
+    }
+
+    /** Healthy single-cluster targeted request with gating enabled for the requesting account. */
+    private void setupGatedTargetedRequest(CreateSpotInstancesResponse expectedResponse,
+                                           SpotInstanceRequestSchema instanceRequest,
+                                           Map<String, Object> auditProps) {
+        setupTargetedRequestMocks(DUMMY_BYOC_NCA_ID, DUMMY_CLUSTER_ID, DUMMY_BYOC_CLUSTER_NAME,
+                                  DUMMY_BYOC_CLUSTER_GROUP_NAME, DUMMY_GPU, "instance-type");
+        mockNonByocReservationProcessorWithNoOp();
+
+        if (expectedResponse != null) {
+            setupByocCreateServiceMock(instanceRequest, auditProps, expectedResponse);
+        }
+
+        CloudHealthEntity cloudHealth = createCloudHealthEntity(DUMMY_CLUSTER_ID, DUMMY_GPU,
+                CloudHealthStatus.HEALTHY, ResourceProvider.BYOC, 10, 5, 5);
+        Map<String, CloudHealthEntity> healthMap = new HashMap<>();
+        healthMap.put(DUMMY_CLUSTER_ID, cloudHealth);
+        when(clusterTargetingHelper.getAllClusterHealthInMap()).thenReturn(healthMap);
+
+        when(capacityGatingProperties.hasCapacityGating(DUMMY_BYOC_NCA_ID)).thenReturn(true);
     }
 
     private void mockNonByocReservationProcessorWithNoOp() {

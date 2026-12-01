@@ -18,18 +18,26 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 func SyncInlineVersions(path, content string, catalog *Catalog) (string, bool, error) {
+	if sync := inlineVersionSyncer(path); sync != nil {
+		return sync(content, catalog)
+	}
+	return content, false, nil
+}
+
+func inlineVersionSyncer(path string) func(string, *Catalog) (string, bool, error) {
 	switch path {
-	case "docs/user/image-mirroring.md":
-		return syncImageMirroring(content, catalog)
-	case "docs/user/cluster-management/self-managed.md":
-		return syncClusterManagementSelfManaged(content, catalog)
-	case "docs/user/cluster-management/reference.md":
-		return syncClusterManagementReference(content, catalog)
+	case "docs/overview/image-mirroring.md":
+		return syncImageMirroring
+	case "docs/compute-plane/cluster-management/self-managed.md":
+		return syncClusterManagementSelfManaged
+	case "docs/compute-plane/cluster-management/reference.md":
+		return syncClusterManagementReference
 	default:
-		return content, false, nil
+		return nil
 	}
 }
 
@@ -45,7 +53,20 @@ func syncImageMirroring(content string, catalog *Catalog) (string, bool, error) 
 	updated := content
 	var total int
 	var count int
-	updated, count = replaceNVCAOperatorChartPull(updated, pullReference, chart.Version)
+	chartName := chart.RepositoryName
+	if chartName == "" {
+		chartName = chart.Name
+	}
+	variables := regexp.MustCompile(fmt.Sprintf(`(?m)^CHART_NAME="(?:helm-nvca-operator|%s)"\nCHART_VERSION="[^"\n]+"\nCHART_REFERENCE=[^\n]+`, regexp.QuoteMeta(chartName)))
+	total += len(variables.FindAllStringIndex(updated, -1))
+	referenceAssignment := pullReference
+	if !strings.HasPrefix(referenceAssignment, `"`) {
+		referenceAssignment = fmt.Sprintf("%q", referenceAssignment)
+	}
+	updated = variables.ReplaceAllStringFunc(updated, func(string) string {
+		return fmt.Sprintf("CHART_NAME=%q\nCHART_VERSION=%q\nCHART_REFERENCE=%s", chartName, chart.Version, referenceAssignment)
+	})
+	updated, count = replaceNVCAOperatorChartPull(updated, pullReference, chartName, chart.Version)
 	total += count
 	updated, count = replaceNVCAOperatorChartArchiveComments(updated, chart.Version)
 	total += count
@@ -66,13 +87,6 @@ func syncClusterManagementSelfManaged(content string, catalog *Catalog) (string,
 	if count == 0 {
 		return "", false, fmt.Errorf("version table for %s not found", chart.Name)
 	}
-	updated, _ = replaceHelmVersionArgument(updated, chart.Name, chart.Version)
-
-	nvca, ok := catalog.findArtifact("nvca")
-	if !ok {
-		return "", false, fmt.Errorf("artifact nvca is required")
-	}
-	updated, count = replaceYAMLStringValue(updated, "nvcaVersion", nvca.Version)
 	return updated, updated != content, nil
 }
 
@@ -98,22 +112,13 @@ func replaceVersionTable(content, chartName, version string) (string, int) {
 	return re.ReplaceAllString(content, "${1}`"+version+"`${2}"), count
 }
 
-func replaceHelmVersionArgument(content, chartName, version string) (string, int) {
-	pattern := fmt.Sprintf(`(?ms)(oci://[^\s]+/%s\s+\\\n(?:[^\n]*\\\n)*?\s+--version )[^\s\\]+`, regexp.QuoteMeta(chartName))
-	re := regexp.MustCompile(pattern)
-	count := len(re.FindAllStringIndex(content, -1))
-	return re.ReplaceAllString(content, "${1}"+version), count
-}
-
-func replaceYAMLStringValue(content, key, value string) (string, int) {
-	pattern := fmt.Sprintf(`(?m)^(\s+%s:\s*)"[^"]+"`, regexp.QuoteMeta(key))
-	re := regexp.MustCompile(pattern)
-	count := len(re.FindAllStringIndex(content, -1))
-	return re.ReplaceAllString(content, "${1}\""+value+"\""), count
-}
-
-func replaceNVCAOperatorChartPull(content, pullReference, version string) (string, int) {
-	re := regexp.MustCompile(`(?:(?:oci://[^\s]+/|[a-z0-9-]+/)(?:helm-nvca-operator|nvca-operator)|"\$\{HELM_NVCA_OPERATOR_REFERENCE:\?[^}]+\}") --version [^\s]+`)
+func replaceNVCAOperatorChartPull(content, pullReference, chartName, version string) (string, int) {
+	chartNamePattern := `helm-nvca-operator|nvca-operator`
+	if chartName != "helm-nvca-operator" && chartName != "nvca-operator" {
+		chartNamePattern += "|" + regexp.QuoteMeta(chartName)
+	}
+	pattern := `(?:(?:oci://[^\s]+/|[a-z0-9-]+/)(?:%s)|--repo https://[^\s]+ (?:%s)|"\$\{HELM_NVCA_OPERATOR_REFERENCE:\?[^}]+\}") --version [^\s]+`
+	re := regexp.MustCompile(fmt.Sprintf(pattern, chartNamePattern, chartNamePattern))
 	count := len(re.FindAllStringIndex(content, -1))
 	replacement := pullReference + " --version " + version
 	return re.ReplaceAllString(content, replacement), count

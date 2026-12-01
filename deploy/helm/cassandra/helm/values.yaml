@@ -14,6 +14,16 @@
 # limitations under the License.
 
 ---
+# CI indexes the image settings below. A chart must not choose an image
+# source: registry and repository belong in the stack base.yaml or a values
+# file. This chart still prefills them, so it renders without them today, and
+# is pending-fix in tools/docs-version-sync/chart-image-exclusions.yaml. Once
+# fixed, it must fail to render when either source is missing.
+# NVCF builds retain their owning image releases.
+ownedImages:
+  cassandraServer: cassandra.image
+  cassandraMigrations: cassandra.migrations.image
+
 cassandra:
   # Namespace to deploy chart resources. Defaults to the release namespace.
   namespace: ""
@@ -27,11 +37,9 @@ cassandra:
     defaultStorageClass: ""
 
   image:
-    # registry: must be supplied in additional values
-    # repository: must be supplied in additional values
-    registry: ""
-    repository: ""
-    tag: 5.0.8-nv-2.0.1
+    registry: nvcr.io
+    repository: nvidia/nvcf/cassandra
+    tag: 5.0.9-nv-2.0.7
     pullPolicy: IfNotPresent
 
   replicaCount: 3
@@ -74,6 +82,13 @@ cassandra:
     # streaming connection is rejected as version-incompatible even though
     # gossip and schema exchange succeed.
     storage_compatibility_mode: NONE
+    # Secondary-index (SAI) reads are range reads, which the coordinator never
+    # retries on another replica, so a crashed replica stalls them for the whole
+    # timeout. 5s gives healthy range reads room to finish (normal function
+    # lookups take up to about 2s on a small cluster) and leaves about 5s of the
+    # services' 10s driver request timeout for the driver retry policy to retry
+    # on another coordinator. Larger values leave the retry too little time.
+    range_request_timeout: 5000ms
     # Automatic repair (Cassandra 5.0). Values supplied by the Cassandra SME.
     reject_repair_compaction_threshold: 1024
     repair_disk_headroom_reject_ratio: 0.2
@@ -130,6 +145,17 @@ cassandra:
 
   podSecurityContext:
     fsGroup: 999
+    seccompProfile:
+      type: RuntimeDefault
+
+  containerSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
 
   # Cassandra JVM heap bounds. Leave empty to let the image auto-size from host
   # memory. Set maxHeapSize (e.g. "4G") on shared nodes or multi-node clusters
@@ -156,14 +182,29 @@ cassandra:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Zone spread; set by the HA value layer, empty by default. Needs a
+  # WaitForFirstConsumer StorageClass so each zonal PV binds in the pod's zone.
+  topologySpreadConstraints: []
 
   hooks:
+    cleanupLegacyInitializeClusterRbac:
+      # The pre-no-kubectl chart created a Helm hook ServiceAccount/Role/
+      # RoleBinding named cassandra-initialize-cluster with pods/exec access.
+      # Those hook resources are not ordinary Helm release resources, so simply
+      # removing the template does not delete them on upgrade. Leave this true
+      # for normal upgrades; set false only if the operator will delete the
+      # legacy RBAC out of band.
+      enabled: true
     initializeCluster:
       # Set false to skip the post-install keyspace-init job. Used when joining
       # a new datacenter to an existing cluster: the schema arrives through
       # gossip, so re-running init against the new datacenter is unnecessary and
       # can race the existing schema. See the datacenter-expansion upgrade guide.
       enabled: true
+      # Bound the hook independently of the invoking Helm client's timeout.
+      # The script handles transient CQL retries within this deadline.
+      activeDeadlineSeconds: 900
+      backoffLimit: 0
       podAnnotations: {}
       schedulingGates: []
       resources:
@@ -180,6 +221,10 @@ cassandra:
       # datacenter that is not yet in every keyspace's replication can re-apply
       # them from an earlier version. Leave true for normal installs.
       enabled: true
+      # The migration script retries transient failures itself. Do not have the
+      # Job controller rerun deterministic or dirty migration failures.
+      activeDeadlineSeconds: 900
+      backoffLimit: 0
       podAnnotations: {}
       schedulingGates: []
       resources:
@@ -192,13 +237,9 @@ cassandra:
 
   migrations:
     image:
-      # registry: must be supplied in additional values
-      # repository: must be supplied in additional values
-      registry: ""
-      repository: ""
-      # 0.17.3 includes the current NVCT task schema while preserving tables
-      # required by the published function autoscaler 1.21.0.
-      tag: 0.17.3
+      registry: nvcr.io
+      repository: nvidia/nvcf/nvcf-cassandra-migrations
+      tag: 0.19.4
       pullPolicy: Always
 
   dbUser:

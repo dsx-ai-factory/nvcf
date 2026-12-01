@@ -26,8 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 // HelmCacheBackend identifies the storage backend selected for the Helm model
@@ -57,9 +57,10 @@ const (
 )
 
 const (
-	// HelmCacheSharedStorageClassName is the shared storage class used for
-	// non-NVMesh cross-namespace model caching. It is either pre-provisioned
-	// by the operator or created by NVCA pointing at a Samba server.
+	// HelmCacheSharedStorageClassName is a legacy detection signal only: its
+	// presence tells SelectHelmCacheBackend that an operator provided a shared
+	// filesystem. Model cache volumes are provisioned on the model cache class,
+	// not on this one.
 	HelmCacheSharedStorageClassName = "nvcf-miniservice-sc"
 )
 

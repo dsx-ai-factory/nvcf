@@ -15,6 +15,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -165,6 +166,7 @@ metrics! {
         float_gauge output_tps("model_output_tps", "Current output TPS by model", ["model"]);
         float_gauge embedding_item_tps("model_embedding_item_tps", "Current embeddings item throughput by model", ["model"]);
         float_gauge last_mean_input_tps("model_last_mean_input_tps", "Last valid mean input TPS by model", ["model"]);
+        float_gauge max_input_tps("model_max_input_tps", "Generation max input TPS by model", ["model"]);
         float_gauge max_output_tps("model_max_output_tps", "Observed max output TPS by model", ["model"]);
         float_gauge max_embedding_item_tps("model_max_embedding_item_tps", "Observed max embeddings item throughput by model", ["model"]);
         float_gauge queue_size("model_queue_size", "Current queued request count by model", ["model"]);
@@ -176,6 +178,7 @@ metrics! {
         gauge stats_source("model_stats_source", "Binary gauge for observed stats source labels by model", ["model", "source"]);
         gauge advertised_status("model_advertised_status", "Current model status advertised to each stargate router; the active status label is 1 and other status labels are 0", ["router", "model", "status"]);
         histogram calibration_duration_ms("model_calibration_duration_ms", "Per-generation calibration traffic-ramp duration in milliseconds by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
+        counter canary_results_total("model_canary_results_total", "Health canary decisions by model, bringup phase, and result", ["model", "phase", "result"]);
     }
     retry {
         counter retryable_responses_total("retryable_responses_total", "Total number of retryable responses emitted or relayed by pylon", ["inference_server_id", "reason", "status"]);
@@ -350,6 +353,12 @@ impl PylonMetrics {
         ] {
             gauge.with_label_values(&[model_id]).set(value);
         }
+        match stats.max_input_tps {
+            Some(value) => self.max_input_tps.with_label_values(&[model_id]).set(value),
+            None => {
+                let _ = self.max_input_tps.remove_label_values(&[model_id]);
+            }
+        }
         for (gauge, values) in [
             (&self.stats_capability, &stats.stats_capabilities),
             (&self.stats_source, &stats.stats_sources),
@@ -391,6 +400,7 @@ impl PylonMetrics {
             &self.output_tps,
             &self.embedding_item_tps,
             &self.last_mean_input_tps,
+            &self.max_input_tps,
             &self.max_output_tps,
             &self.max_embedding_item_tps,
             &self.queue_size,
@@ -416,6 +426,15 @@ impl PylonMetrics {
                 .state_input_tokens
                 .remove_label_values(&[model_id, state]);
         }
+        for phase in CanaryPhase::ALL {
+            for result in CanaryResult::ALL {
+                let _ = self.canary_results_total.remove_label_values(&[
+                    model_id,
+                    phase.as_str(),
+                    result.as_str(),
+                ]);
+            }
+        }
         if let Some(stats) = stats {
             for capability in &stats.stats_capabilities {
                 let _ = self
@@ -437,6 +456,27 @@ impl PylonMetrics {
         self.calibration_duration_ms
             .with_label_values(&[model_id, outcome.as_str()])
             .observe(duration.as_secs_f64() * 1_000.0);
+    }
+
+    pub(crate) fn init_model_canary_results(&self, model_id: &str) {
+        for phase in CanaryPhase::ALL {
+            for result in phase.results() {
+                self.canary_results_total
+                    .with_label_values(&[model_id, phase.as_str(), result.as_str()])
+                    .inc_by(0);
+            }
+        }
+    }
+
+    pub(crate) fn observe_model_canary_result(
+        &self,
+        model_id: &str,
+        phase: CanaryPhase,
+        result: CanaryResult,
+    ) {
+        self.canary_results_total
+            .with_label_values(&[model_id, phase.as_str(), result.as_str()])
+            .inc();
     }
 
     metric_observer!(bool_gauge observe_registration_stream_connected(
@@ -590,6 +630,73 @@ impl CalibrationOutcome {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CanaryPhase {
+    Active,
+    Recovery,
+}
+
+impl CanaryPhase {
+    const ALL: [Self; 2] = [Self::Active, Self::Recovery];
+
+    /// Results each phase can record; recovery canaries never skip.
+    fn results(self) -> &'static [CanaryResult] {
+        match self {
+            Self::Active => &CanaryResult::ALL,
+            Self::Recovery => &[
+                CanaryResult::Passed,
+                CanaryResult::TimedOutUpstreamBusy,
+                CanaryResult::RejectedUpstreamBusy,
+                CanaryResult::Failed,
+            ],
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Recovery => "recovery",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CanaryResult {
+    /// The canary completed within its limits.
+    Passed,
+    /// Recent request progress on the model made the canary unnecessary.
+    SkippedRecentProgress,
+    /// The canary timed out while the upstream made progress on other requests.
+    /// In the recovery phase it restored the model.
+    TimedOutUpstreamBusy,
+    /// The upstream rejected the canary as overloaded while it made progress
+    /// on other requests. In the recovery phase it restored the model.
+    RejectedUpstreamBusy,
+    /// The canary failed and counted against the model, including a busy
+    /// recovery canary for a model demoted for a real failure.
+    Failed,
+}
+
+impl CanaryResult {
+    const ALL: [Self; 5] = [
+        Self::Passed,
+        Self::SkippedRecentProgress,
+        Self::TimedOutUpstreamBusy,
+        Self::RejectedUpstreamBusy,
+        Self::Failed,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::SkippedRecentProgress => "skipped_recent_progress",
+            Self::TimedOutUpstreamBusy => "timed_out_upstream_busy",
+            Self::RejectedUpstreamBusy => "rejected_upstream_busy",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 const QUEUE_ADMISSION_BUCKETS: &[f64] = &[
     0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1_000.0, 2_500.0, 5_000.0, 10_000.0,
     30_000.0, 60_000.0,
@@ -631,13 +738,29 @@ async fn get_metrics(
 
 owned_task_handle!(MetricsServerHandle);
 
+/// Backs `GET /ready`: 503 until a router acknowledges registration, or in
+/// reverse mode until a router has the connected tunnel, then 200 for the rest
+/// of the process. Canaries handle later upstream failures, so readiness never
+/// turns back.
+#[derive(Clone, Debug, Default)]
+pub struct StartupReadiness(Arc<AtomicBool>);
+
+impl StartupReadiness {
+    pub fn mark_ready(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 pub async fn start_metrics_server(
     addr: SocketAddr,
     registry: Arc<Registry>,
+    readiness: StartupReadiness,
 ) -> anyhow::Result<MetricsServerHandle> {
-    let router = Router::new()
-        .route("/metrics", get(get_metrics))
-        .with_state(registry);
+    let router = metrics_router(registry, readiness);
 
     let listener = TcpListener::bind(addr).await?;
     info!(addr = %addr, "pylon metrics server listening");
@@ -653,6 +776,25 @@ pub async fn start_metrics_server(
     Ok(MetricsServerHandle { task })
 }
 
+fn metrics_router(registry: Arc<Registry>, readiness: StartupReadiness) -> Router {
+    Router::new()
+        .route("/metrics", get(get_metrics))
+        .with_state(registry)
+        .route(
+            "/ready",
+            get(move || {
+                let is_ready = readiness.is_ready();
+                async move {
+                    if is_ready {
+                        (StatusCode::OK, "ready")
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, "not ready")
+                    }
+                }
+            }),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -660,12 +802,39 @@ mod tests {
 
     use stargate_proto::pb::InferenceServerStatus;
 
-    use super::CalibrationOutcome;
+    use super::{CalibrationOutcome, CanaryPhase, CanaryResult, StartupReadiness, metrics_router};
+    use crate::test_support::TestHttpServer;
 
     use crate::{
         CurrentModelStats, PylonMetrics, PylonRuntimeState, RequestObservation,
         RequestObservationEndpoint, RequestObservationState,
     };
+
+    #[tokio::test]
+    async fn ready_endpoint_turns_ready_once_and_stays_ready() {
+        let readiness = StartupReadiness::default();
+        let server = TestHttpServer::spawn(metrics_router(
+            PylonMetrics::new()
+                .expect("metrics should build")
+                .registry(),
+            readiness.clone(),
+        ))
+        .await;
+        let ready_url = format!("{}/ready", server.as_str());
+        let status = || async {
+            reqwest::get(&ready_url)
+                .await
+                .expect("ready request should succeed")
+                .status()
+        };
+
+        assert_eq!(status().await, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        readiness.mark_ready();
+        assert_eq!(status().await, reqwest::StatusCode::OK);
+        assert_eq!(status().await, reqwest::StatusCode::OK);
+
+        server.shutdown().await;
+    }
 
     #[test]
     fn tls_reload_metrics_are_preinitialized() {
@@ -828,6 +997,7 @@ mod tests {
         let metrics = PylonMetrics::new().expect("metrics should initialize");
         let stats = CurrentModelStats {
             last_mean_input_tps: 12.0,
+            max_input_tps: Some(13.0),
             stats_capabilities: vec!["input_tps".to_string()],
             stats_sources: vec!["engine_stats_stream".to_string()],
             ..CurrentModelStats::default()
@@ -995,6 +1165,7 @@ mod tests {
                 output_tps: 20.0,
                 embedding_item_tps: 25.0,
                 last_mean_input_tps: 30.0,
+                max_input_tps: Some(35.0),
                 max_output_tps: 40.0,
                 max_embedding_item_tps: 45.0,
                 queue_size: 2,
@@ -1014,6 +1185,7 @@ mod tests {
                 r#"pylon_model_output_tps{model="model-a"} 20"#,
                 r#"pylon_model_embedding_item_tps{model="model-a"} 25"#,
                 r#"pylon_model_last_mean_input_tps{model="model-a"} 30"#,
+                r#"pylon_model_max_input_tps{model="model-a"} 35"#,
                 r#"pylon_model_max_embedding_item_tps{model="model-a"} 45"#,
                 r#"pylon_model_queue_size{model="model-a"} 2"#,
                 r#"pylon_model_queued_input_tokens{model="model-a"} 17"#,
@@ -1022,6 +1194,10 @@ mod tests {
                 r#"pylon_model_stats_source{model="model-a",source="engine_stats_stream"} 1"#,
             ],
         );
+
+        metrics.observe_model_stats("model-a", &CurrentModelStats::default());
+        let body = metrics.gather_text().expect("metrics should encode");
+        assert!(!body.contains(r#"pylon_model_max_input_tps{model="model-a"}"#));
     }
 
     #[test]
@@ -1073,6 +1249,46 @@ mod tests {
                 r#"pylon_model_calibration_duration_ms_count{model="model-a",outcome="cancelled"} 1"#,
                 r#"pylon_model_calibration_duration_ms_sum{model="model-a",outcome="cancelled"} 3"#,
             ],
+        );
+    }
+
+    #[test]
+    fn canary_results_are_preinitialized_recorded_and_removed() {
+        let metrics = PylonMetrics::new().expect("metrics should initialize");
+
+        metrics.init_model_canary_results("model-a");
+        metrics.observe_model_canary_result(
+            "model-a",
+            CanaryPhase::Active,
+            CanaryResult::TimedOutUpstreamBusy,
+        );
+
+        let body = assert_metrics(
+            &metrics,
+            &[
+                r#"pylon_model_canary_results_total{model="model-a",phase="active",result="passed"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="active",result="skipped_recent_progress"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="active",result="timed_out_upstream_busy"} 1"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="active",result="rejected_upstream_busy"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="active",result="failed"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="recovery",result="passed"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="recovery",result="timed_out_upstream_busy"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="recovery",result="rejected_upstream_busy"} 0"#,
+                r#"pylon_model_canary_results_total{model="model-a",phase="recovery",result="failed"} 0"#,
+            ],
+        );
+        assert!(
+            !body.contains(r#"phase="recovery",result="skipped_recent_progress""#),
+            "unreachable recovery results should not be pre-initialized"
+        );
+
+        metrics.remove_model_gauges("model-a", None);
+        assert!(
+            !metrics
+                .gather_text()
+                .expect("metrics should render")
+                .contains("pylon_model_canary_results_total"),
+            "retired models should drop their canary result series"
         );
     }
 

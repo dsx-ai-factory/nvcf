@@ -71,6 +71,8 @@ type Config struct {
 	Token      string // Function creation specific token (NVCF_TOKEN)
 	NVCTAPIKey string // NVCT-scoped API key for task operations (NVCF_NVCT_API_KEY)
 
+	EventLedgerAPIKey string // Event Ledger read API key (EVENT_LEDGER_API_KEY)
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -202,9 +204,10 @@ func LoadConfig() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -361,9 +364,10 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -913,6 +917,7 @@ type FunctionData struct {
 	ContainerImage      string                  `json:"containerImage"`
 	CreationTime        string                  `json:"creationTime"`
 	LLMInvocationConfig *LLMInvocationConfigDto `json:"llmInvocationConfig,omitempty"`
+	Telemetries         *TelemetriesDto         `json:"telemetries,omitempty"`
 }
 
 // CreateFunction creates a new function
@@ -1431,6 +1436,8 @@ type InvokeFunctionResponse struct {
 // InvokeFunctionOptions represents options for function invocation
 type InvokeFunctionOptions struct {
 	InferenceURL        string // Function inference endpoint, or OpenAI path for LLM functions.
+	Path                string // Mapped request path for Vanity Gateway invocation.
+	VanityHost          string // Exact Vanity Gateway host header (preserves host without prefixing function ID).
 	ModelName           string // OpenAI model name for LLM functions.
 	PollDurationSeconds int    // Optional invocation hold-open duration in seconds
 }
@@ -1477,6 +1484,18 @@ func (c *Client) InvokeFunctionWithOptions(ctx context.Context, functionID, vers
 }
 
 func (c *Client) invokeURL(ctx context.Context, functionID, versionID string, options *InvokeFunctionOptions) (string, bool, error) {
+	if options != nil && options.VanityHost != "" {
+		reqPath := options.Path
+		if reqPath == "" {
+			reqPath = options.InferenceURL
+		}
+		if reqPath == "" {
+			return "", false, fmt.Errorf("path (or inference-url) is required for Vanity Gateway invocation")
+		}
+		fullURL, err := gatewayInvocationURL(c.invokeBaseURL(), reqPath)
+		return fullURL, false, err
+	}
+
 	funcDetails, err := c.GetFunctionDetails(ctx, functionID, versionID)
 	if err != nil {
 		if options != nil && options.InferenceURL != "" {
@@ -1614,7 +1633,7 @@ func (c *Client) newInvokeRequest(ctx context.Context, fullURL, functionID strin
 	}
 	req.Header.Set(headerContentType, contentTypeJSON)
 	req.Header.Set("Accept", "*/*")
-	c.applyInvokeRouting(req, functionID, isLLM)
+	c.applyInvokeRouting(req, functionID, isLLM, options)
 	applyInvokeOptions(req, options)
 	return req, nil
 }
@@ -1640,7 +1659,15 @@ func invokeRequestBody(functionID string, isLLM bool, requestBody map[string]int
 	return body, nil
 }
 
-func (c *Client) applyInvokeRouting(req *http.Request, functionID string, isLLM bool) {
+func (c *Client) applyInvokeRouting(req *http.Request, functionID string, isLLM bool, options *InvokeFunctionOptions) {
+	if options != nil && options.VanityHost != "" {
+		req.Host = options.VanityHost
+		if c.config.Debug {
+			log.Printf("DEBUG: Using Vanity Host header override: %s", req.Host)
+		}
+		return
+	}
+
 	if c.config.InvokeHost == "" {
 		return
 	}
@@ -1767,6 +1794,7 @@ type FunctionDto struct {
 	RateLimit               *RateLimitDto               `json:"rateLimit,omitempty"`
 	Models                  []ArtifactDto               `json:"models,omitempty"`
 	LLMInvocationConfig     *LLMInvocationConfigDto     `json:"llmInvocationConfig,omitempty"`
+	Telemetries             *TelemetriesDto             `json:"telemetries,omitempty"`
 }
 
 // ClusterGroupsResponse represents the response from listing cluster groups

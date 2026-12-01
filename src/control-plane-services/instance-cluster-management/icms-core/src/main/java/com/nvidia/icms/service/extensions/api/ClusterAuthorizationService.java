@@ -33,7 +33,7 @@ public interface ClusterAuthorizationService {
 
     /**
      * Build an authorized {@code ClusterGroups} response (or {@code null})
-     * for the given requester using the detailed-targeting flow.
+     * for the given requester using the authorized non-BYOC provider.
      *
      * <p>The implementation is expected to:
      * <ol>
@@ -41,9 +41,18 @@ public interface ClusterAuthorizationService {
      *   <li>Apply NCA-id authorization filtering (specific authorization,
      *       public/wildcard authorization, plus the backend-specific
      *       authorization-filtering-enabled flag).</li>
+     *   <li>If {@link #appliesCapacityGatingBeforeAggregation()} returns {@code true}, apply
+     *       the requester's capacity policy to the authorized real clusters, GPUs, and
+     *       instance types before aggregation. Capacity gating narrows authorization;
+     *       it must not cause a fallback to otherwise excluded public clusters.</li>
      *   <li>Aggregate the filtered clusters into a single response,
      *       applying the supplied {@code instanceTypeUsageEnum} filter.</li>
      * </ol>
+     * Providers that apply capacity gating before aggregation may return compatibility cluster
+     * IDs rather than the real cluster IDs used by the policy. Core callers skip aggregate
+     * capacity gating only when the provider explicitly opts in through that capability.
+     * Opted-in providers must return {@code null} if capacity gating leaves no eligible
+     * clusters or GPUs.
      *
      * @param requestingNcaId         the NCA id making the request
      * @param instanceTypeUsageEnum   instance-type usage filter to apply
@@ -55,14 +64,17 @@ public interface ClusterAuthorizationService {
             @NotNull InstanceTypeUsageEnum instanceTypeUsageEnum);
 
     /**
-     * Returns whether the non-BYOC detailed-targeting flow (authorized cluster aggregation via
-     * {@link #fetchAuthorizedClusterGroup}) is enabled for this deployment.
+     * Whether {@link #fetchAuthorizedClusterGroup} enforces the requester's complete capacity
+     * policy against real clusters, GPUs, and instance types before aggregation.
      *
-     * <p>When {@code false}, callers should treat back to the legacy BART path. The default no-op
-     * implementation returns {@code false} so that core code running without the internal
-     * backend registered never enters the detailed-targeting branch.</p>
+     * <p>Opt in only when all policy levels are enforced. The default keeps core's existing
+     * aggregate filtering for implementations compiled against older versions of this SPI.
+     *
+     * @return {@code true} to skip core's capacity filter on the aggregated response
      */
-    boolean isDetailedTargetingFlowEnabled();
+    default boolean appliesCapacityGatingBeforeAggregation() {
+        return false;
+    }
 
     /**
      * Apply backend-specific authorization filtering to the supplied mutable set of

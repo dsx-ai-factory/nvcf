@@ -18,11 +18,13 @@ import (
 )
 
 const (
-	defaultGitHubAPIURL = "https://api.github.com"
-	defaultGitHubOwner  = "NVIDIA"
-	defaultGitHubRepo   = "nvcf"
-	stackTagPrefix      = "deploy/stacks/self-managed/v"
-	stackRefPrefix      = "refs/tags/" + stackTagPrefix
+	defaultGitHubAPIURL             = "https://api.github.com"
+	defaultGitHubOwner              = "dsx-ai-factory"
+	defaultGitHubRepo               = "nvcf"
+	resolvedStackInventoryAssetName = "nvcf-self-managed-stack-inventory.json"
+	resolvedStackInventoryMaxBytes  = 10 << 20
+	stackTagPrefix                  = "deploy/stacks/self-managed/v"
+	stackRefPrefix                  = "refs/tags/" + stackTagPrefix
 )
 
 var (
@@ -50,6 +52,17 @@ type githubRefObject struct {
 type githubRef struct {
 	Ref    string          `json:"ref"`
 	Object githubRefObject `json:"object"`
+}
+
+// githubRelease contains the release identity and downloadable assets needed by the updater.
+type githubRelease struct {
+	TagName string               `json:"tag_name"`
+	Assets  []githubReleaseAsset `json:"assets"`
+}
+
+type githubReleaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
 // stackSourceRelease identifies an immutable self-managed stack source release.
@@ -94,11 +107,15 @@ func newGitHubClientFromEnvironment() *githubClient {
 
 // resolveStackSourceRelease selects the latest stable release or an explicit stack source ref.
 func (client *githubClient) resolveStackSourceRelease(sourceRef string) (stackSourceRelease, error) {
+	return client.resolveStackSourceReleaseForSpec(stackInventorySpecs[0], sourceRef)
+}
+
+func (client *githubClient) resolveStackSourceReleaseForSpec(spec stackInventorySpec, sourceRef string) (stackSourceRelease, error) {
 	wantedRef := ""
 	wantedVersion := ""
 	if strings.TrimSpace(sourceRef) != "" {
 		var err error
-		wantedRef, wantedVersion, err = normalizeStackSourceRef(sourceRef)
+		wantedRef, wantedVersion, err = normalizeStackSourceRefForSpec(spec, sourceRef)
 		if err != nil {
 			return stackSourceRelease{}, err
 		}
@@ -116,37 +133,88 @@ func (client *githubClient) resolveStackSourceRelease(sourceRef string) (stackSo
 		return stackSourceRelease{Version: wantedVersion, Tag: strings.TrimPrefix(wantedRef, "refs/tags/"), Commit: commit}, nil
 	}
 
-	refs, err := client.stackRefs()
+	refs, err := client.stackRefsForSpec(spec)
 	if err != nil {
 		return stackSourceRelease{}, err
 	}
 
 	selected := -1
 	selectedVersion := stableStackVersion{}
-	selectedSourceVersion := ""
+	selectedStackVersion := ""
 	for i := range refs {
-		version, parsed, ok := parseStableStackRef(refs[i].Ref)
+		version, parsed, ok := parseStableStackRefForSpec(spec, refs[i].Ref)
 		if !ok {
 			continue
 		}
 		if selected == -1 || selectedVersion.less(parsed) {
 			selected = i
 			selectedVersion = parsed
-			selectedSourceVersion = version
+			selectedStackVersion = version
 		}
 	}
 	if selected == -1 {
-		return stackSourceRelease{}, fmt.Errorf("no stable %sX.Y.Z stack source refs found in GitHub", stackTagPrefix)
+		return stackSourceRelease{}, fmt.Errorf("no stable %sX.Y.Z stack source refs found in GitHub", spec.TagPrefix)
 	}
 	commit, err := client.resolveCommit(refs[selected].Object)
 	if err != nil {
 		return stackSourceRelease{}, fmt.Errorf("resolve stack source ref %s: %w", refs[selected].Ref, err)
 	}
 	return stackSourceRelease{
-		Version: selectedSourceVersion,
+		Version: selectedStackVersion,
 		Tag:     strings.TrimPrefix(refs[selected].Ref, "refs/tags/"),
 		Commit:  commit,
 	}, nil
+}
+
+// resolvedStackInventory downloads and validates the inventory attached to a selected release.
+func (client *githubClient) resolvedStackInventory(source stackSourceRelease) (resolvedStackInventory, error) {
+	return client.resolvedStackInventoryForSpec(stackInventorySpecs[0], source)
+}
+
+func (client *githubClient) resolvedStackInventoryForSpec(spec stackInventorySpec, source stackSourceRelease) (resolvedStackInventory, error) {
+	if err := validateStackSourceReleaseForSpec(source, spec); err != nil {
+		return resolvedStackInventory{}, err
+	}
+	path := fmt.Sprintf(
+		"/repos/%s/%s/releases/tags/%s",
+		url.PathEscape(client.owner),
+		url.PathEscape(client.repo),
+		url.PathEscape(source.Tag),
+	)
+	var release githubRelease
+	if _, err := client.getJSON(path, &release); err != nil {
+		return resolvedStackInventory{}, fmt.Errorf("read GitHub release for stack source %s: %w", source.Tag, err)
+	}
+	if release.TagName != source.Tag {
+		return resolvedStackInventory{}, fmt.Errorf("GitHub release tag is %s, want selected stack source %s", release.TagName, source.Tag)
+	}
+
+	assetURL := ""
+	for _, asset := range release.Assets {
+		if asset.Name != spec.AssetName {
+			continue
+		}
+		if assetURL != "" {
+			return resolvedStackInventory{}, fmt.Errorf("GitHub release %s has more than one %s asset", source.Tag, spec.AssetName)
+		}
+		assetURL = asset.BrowserDownloadURL
+	}
+	if assetURL == "" {
+		return resolvedStackInventory{}, fmt.Errorf("GitHub release %s has no %s asset", source.Tag, spec.AssetName)
+	}
+
+	raw, err := client.downloadPublicAsset(assetURL)
+	if err != nil {
+		return resolvedStackInventory{}, fmt.Errorf("download %s from GitHub release %s: %w", spec.AssetName, source.Tag, err)
+	}
+	inventory, err := parseResolvedStackInventory(raw)
+	if err != nil {
+		return resolvedStackInventory{}, fmt.Errorf("parse %s from GitHub release %s: %w", spec.AssetName, source.Tag, err)
+	}
+	if inventory.Source != source {
+		return resolvedStackInventory{}, fmt.Errorf("resolved inventory source is %+v, want selected release %+v", inventory.Source, source)
+	}
+	return inventory, nil
 }
 
 // stackRef reads one exact stack source ref from GitHub.
@@ -169,11 +237,15 @@ func (client *githubClient) stackRef(ref string) (githubRef, error) {
 
 // stackRefs reads every GitHub ref with the self-managed stack tag prefix.
 func (client *githubClient) stackRefs() ([]githubRef, error) {
+	return client.stackRefsForSpec(stackInventorySpecs[0])
+}
+
+func (client *githubClient) stackRefsForSpec(spec stackInventorySpec) ([]githubRef, error) {
 	path := fmt.Sprintf(
 		"/repos/%s/%s/git/matching-refs/tags/%s",
 		url.PathEscape(client.owner),
 		url.PathEscape(client.repo),
-		stackTagPrefix,
+		spec.TagPrefix,
 	)
 	var refs []githubRef
 	for page := 1; ; {
@@ -270,7 +342,7 @@ func (client *githubClient) getJSON(path string, target any) (http.Header, error
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("GitHub GET %s failed: %s: %s", path, resp.Status, strings.TrimSpace(string(body)))
@@ -281,16 +353,83 @@ func (client *githubClient) getJSON(path string, target any) (http.Header, error
 	return resp.Header.Clone(), nil
 }
 
+func (client *githubClient) downloadPublicAsset(downloadURL string) ([]byte, error) {
+	parsedURL, err := url.Parse(downloadURL)
+	if err != nil {
+		return nil, err
+	}
+	if !parsedURL.IsAbs() || parsedURL.Host == "" {
+		return nil, fmt.Errorf("asset URL must be absolute")
+	}
+	baseURL, err := url.Parse(client.baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse GitHub API base URL: %w", err)
+	}
+	if !strings.EqualFold(parsedURL.Scheme, "https") && !sameURLOrigin(parsedURL, baseURL) {
+		return nil, fmt.Errorf("refuse non-HTTPS GitHub asset URL %s", parsedURL.Redacted())
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, parsedURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("User-Agent", "nvcf-docs-version-sync")
+	httpClient := client.httpClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	requestClient := *httpClient
+	checkRedirect := requestClient.CheckRedirect
+	requestClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("refuse GitHub asset redirect from HTTPS to %s", req.URL.Scheme)
+		}
+		if checkRedirect != nil {
+			return checkRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	}
+	resp, err := requestClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("GitHub asset GET failed: %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, resolvedStackInventoryMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > resolvedStackInventoryMaxBytes {
+		return nil, fmt.Errorf("GitHub asset exceeds %d bytes", resolvedStackInventoryMaxBytes)
+	}
+	return body, nil
+}
+
+func sameURLOrigin(left, right *url.URL) bool {
+	return strings.EqualFold(left.Scheme, right.Scheme) && strings.EqualFold(left.Host, right.Host)
+}
+
 // normalizeStackSourceRef converts a version, tag, or full ref to a canonical tag ref.
 func normalizeStackSourceRef(sourceRef string) (string, string, error) {
+	return normalizeStackSourceRefForSpec(stackInventorySpecs[0], sourceRef)
+}
+
+func normalizeStackSourceRefForSpec(spec stackInventorySpec, sourceRef string) (string, string, error) {
 	value := strings.TrimSpace(sourceRef)
 	value = strings.TrimPrefix(value, "refs/tags/")
-	if !strings.HasPrefix(value, stackTagPrefix) {
-		value = stackTagPrefix + value
+	if !strings.HasPrefix(value, spec.TagPrefix) {
+		value = spec.TagPrefix + value
 	}
-	version := strings.TrimPrefix(value, stackTagPrefix)
+	version := strings.TrimPrefix(value, spec.TagPrefix)
 	if !validStackVersion(version) {
-		return "", "", fmt.Errorf("stack source %q must be a semantic version, %s tag, or refs/tags/%s ref", sourceRef, stackTagPrefix, stackTagPrefix)
+		return "", "", fmt.Errorf("stack source %q must be a semantic version, %s tag, or refs/tags/%s ref", sourceRef, spec.TagPrefix, spec.TagPrefix)
 	}
 	return "refs/tags/" + value, version, nil
 }
@@ -312,12 +451,22 @@ func validStackVersion(version string) bool {
 	return true
 }
 
+func validStableStackVersion(version string) bool {
+	match := stackVersionRE.FindStringSubmatch(version)
+	return match != nil && match[1] == ""
+}
+
 // parseStableStackRef parses a stable stack tag ref for numeric ordering.
 func parseStableStackRef(ref string) (string, stableStackVersion, bool) {
-	if !strings.HasPrefix(ref, stackRefPrefix) {
+	return parseStableStackRefForSpec(stackInventorySpecs[0], ref)
+}
+
+func parseStableStackRefForSpec(spec stackInventorySpec, ref string) (string, stableStackVersion, bool) {
+	refPrefix := "refs/tags/" + spec.TagPrefix
+	if !strings.HasPrefix(ref, refPrefix) {
 		return "", stableStackVersion{}, false
 	}
-	version := strings.TrimPrefix(ref, stackRefPrefix)
+	version := strings.TrimPrefix(ref, refPrefix)
 	match := stableStackVersionRE.FindStringSubmatch(version)
 	if match == nil {
 		return "", stableStackVersion{}, false

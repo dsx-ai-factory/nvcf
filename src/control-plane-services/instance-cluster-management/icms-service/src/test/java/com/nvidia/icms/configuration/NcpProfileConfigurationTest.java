@@ -19,7 +19,7 @@ package com.nvidia.icms.configuration;
 import static com.nvidia.icms.configuration.YamlEnvironmentTestUtils.loadYamlEnvironment;
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.nvidia.icms.configuration.bean.NatsConfigurationProperties;
+import com.nvidia.icms.configuration.nats.NatsConfigurationProperties;
 import com.nvidia.icms.configuration.byoc.ByocConfigurationProperties;
 import java.io.IOException;
 import java.time.Duration;
@@ -44,14 +44,13 @@ class NcpProfileConfigurationTest {
                 .bind("icms.byoc", ByocConfigurationProperties.class)
                 .orElseThrow(IllegalStateException::new);
 
-        assertThat(nats.isNatsEnabled()).isTrue();
+        assertThat(nats.isEnabled()).isTrue();
         assertThat(nats.isCreateNatsStreams()).isTrue();
-        assertThat(nats.isCreateNatsConsumers()).isFalse();
         assertThat(nats.getConnectionTimeout()).isEqualTo(Duration.ofSeconds(10));
         assertThat(nats.getPingInterval()).isEqualTo(Duration.ofSeconds(5));
         assertThat(nats.getReconnectWait()).isEqualTo(Duration.ofMillis(100));
         assertThat(nats.getReconnectJitter()).isEqualTo(Duration.ofSeconds(1));
-        assertThat(nats.isReconnectAllowed()).isFalse();
+        assertThat(nats.isUnlimitedReconnects()).isTrue();
         assertThat(nats.getForceReconnectFlush()).isEqualTo(Duration.ofSeconds(5));
         assertThat(nats.getDelayBetweenMessages()).isEqualTo(Duration.ofMillis(100));
         assertThat(nats.getMessageTtl()).isEqualTo(Duration.ofHours(96));
@@ -62,7 +61,7 @@ class NcpProfileConfigurationTest {
         assertThat(environment.getProperty("spring.cassandra.local-datacenter")).isEqualTo("ncp");
         assertThat(environment.getProperty("spring.security.oauth2.resourceserver.jwt.issuer-uri"))
                 .isEqualTo("http://api.sis.svc.cluster.local");
-        // AuthManagerResolver enables the second (CLI admin) issuer only when BOTH
+        // AuthManagerResolverConfiguration enables the second (CLI admin) issuer only when BOTH
         // admin-issuer-uri and admin-jwk-set-uri are non-blank; assert the pair so
         // dropping either key fails here.
         assertThat(environment.getProperty("spring.security.oauth2.resourceserver.jwt.admin-issuer-uri"))

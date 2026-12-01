@@ -25,8 +25,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 )
 
 func (r *Reconciler) selectHelmCacheBackend(
@@ -111,7 +111,11 @@ func validatePersistedModelCacheStorageRequest(
 		existing.Spec.Type != nvcav2beta1.ModelCacheRequest {
 		return conflict("name or type does not match")
 	}
-	if backend != nvcastorage.HelmCacheBackendNVMesh {
+	switch backend {
+	case nvcastorage.HelmCacheBackendNVMesh, nvcastorage.HelmCacheBackendSharedFS, nvcastorage.HelmCacheBackendSamba:
+		// The backends that create a model cache StorageRequest; keep in step
+		// with makeStorageRequests.
+	default:
 		return conflict(fmt.Sprintf("backend %q does not create a StorageRequest", backend))
 	}
 	if existing.Spec.ModelCache == nil {

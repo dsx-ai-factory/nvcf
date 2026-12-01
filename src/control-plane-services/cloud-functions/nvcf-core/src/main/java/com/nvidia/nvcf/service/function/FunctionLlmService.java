@@ -19,6 +19,7 @@ package com.nvidia.nvcf.service.function;
 import com.nimbusds.oauth2.sdk.util.CollectionUtils;
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.NotFoundException;
+import com.nvidia.nvcf.configuration.LlmProperties;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionType;
 import com.nvidia.nvcf.rest.function.management.dto.CreateFunctionRequest;
@@ -26,6 +27,7 @@ import com.nvidia.nvcf.rest.function.management.dto.FunctionModelDto;
 import com.nvidia.nvcf.rest.function.management.dto.FunctionTypeEnum;
 import com.nvidia.nvcf.rest.function.management.dto.LlmConfigValidator;
 import com.nvidia.nvcf.rest.function.management.dto.LlmInvocationConfigDto;
+import com.nvidia.nvcf.rest.function.management.dto.LlmRoutingMethodValidator;
 import com.nvidia.nvcf.rest.function.management.dto.UpdateFunctionRequest;
 import jakarta.annotation.Nullable;
 import java.util.Comparator;
@@ -57,6 +59,10 @@ public class FunctionLlmService {
             "Function id '%s', version '%s': Only LLM functions support model config updates";
     private static final String MESG_FUNCTION_NOT_LLM_INVOCATION_CONFIG =
             "Only LLM functions support llmInvocationConfig";
+    private static final String MESG_INVALID_TERMINATION_GRACE_PERIOD =
+            "llmInvocationConfig.terminationGracePeriodDuration must be between %s and %s";
+    private static final String MESG_INVALID_TERMINATION_GRACE_PERIOD_UPDATE =
+            "Function id '%s', version '%s': %s";
     private static final String MESG_MODEL_CONFIG_MODEL_NOT_FOUND =
             "Function id '%s', version '%s': Model '%s' not found";
     private static final String MESG_MODEL_CONFIG_MISSING =
@@ -73,6 +79,7 @@ public class FunctionLlmService {
 
     private final FunctionLookupService functionLookupService;
     private final FunctionMapperService functionMapperService;
+    private final LlmProperties llmProperties;
 
     /**
      * Resolves the caller's invocation priority: the per-account override when the caller has one,
@@ -98,6 +105,7 @@ public class FunctionLlmService {
             log.error(MESG_FUNCTION_NOT_LLM_INVOCATION_CONFIG);
             throw new BadRequestException(MESG_FUNCTION_NOT_LLM_INVOCATION_CONFIG);
         }
+        validateGracePeriod(request.getLlmInvocationConfig(), null, null);
     }
 
     /**
@@ -120,6 +128,28 @@ public class FunctionLlmService {
             log.error(MESG_FUNCTION_NOT_LLM_INVOCATION_CONFIG);
             throw new BadRequestException(MESG_FUNCTION_NOT_LLM_INVOCATION_CONFIG);
         }
+        validateGracePeriod(request.llmInvocationConfig(), function.getFunctionId(),
+                            function.getFunctionVersionId());
+    }
+
+    private void validateGracePeriod(
+            @Nullable LlmInvocationConfigDto config,
+            @Nullable UUID functionId,
+            @Nullable UUID functionVersionId) {
+        if (config == null || config.terminationGracePeriodDuration() == null) {
+            return;
+        }
+        var duration = config.terminationGracePeriodDuration();
+        var gracePeriod = llmProperties.getWorker().getTerminationGracePeriod();
+        var min = gracePeriod.getMin();
+        var max = gracePeriod.getMax();
+        if (duration.compareTo(min) < 0 || duration.compareTo(max) > 0) {
+            var detail = MESG_INVALID_TERMINATION_GRACE_PERIOD.formatted(min, max);
+            var message = functionId == null ? detail
+                    : MESG_INVALID_TERMINATION_GRACE_PERIOD_UPDATE.formatted(
+                            functionId, functionVersionId, detail);
+            throw new BadRequestException(message);
+        }
     }
 
     /**
@@ -131,6 +161,8 @@ public class FunctionLlmService {
             FunctionEntity functionEntity,
             CreateFunctionRequest request,
             List<FunctionEntity> siblings) {
+        validateGracePeriod(request.getLlmInvocationConfig(), functionEntity.getFunctionId(),
+                            functionEntity.getFunctionVersionId());
         var siblingsToResave = new HashMap<UUID, FunctionEntity>();
         if (!CollectionUtils.isEmpty(request.getModels())) {
             siblingsToResave.putAll(reconcileModelLlmConfigAcrossVersions(
@@ -178,6 +210,8 @@ public class FunctionLlmService {
         var requestedByName = requestedModels.stream()
                 .collect(Collectors.toMap(FunctionModelDto::getName, Function.identity()));
 
+        // Overrides hold the stored routingMethod form so a request that differs only by outer
+        // spaces does not rewrite an unchanged sibling.
         var overrides = requestedModels.stream()
                 .filter(m -> m.getLlmConfig() != null)
                 .filter(m -> m.getLlmConfig().getTokenRateLimit() != null
@@ -186,7 +220,8 @@ public class FunctionLlmService {
                         FunctionModelDto::getName,
                         m -> FunctionModelDto.LlmConfigDto.builder()
                                 .tokenRateLimit(m.getLlmConfig().getTokenRateLimit())
-                                .routingMethod(m.getLlmConfig().getRoutingMethod())
+                                .routingMethod(LlmRoutingMethodValidator.withoutOuterSpaces(
+                                        m.getLlmConfig().getRoutingMethod()))
                                 .build()));
 
         // One pass per sibling: validate uris/tokenizer and apply overrides, re-serializing only
@@ -403,7 +438,7 @@ public class FunctionLlmService {
                     llmConfig.setTokenRateLimit(llmConfigUpdate.tokenRateLimit());
                 }
                 if (llmConfigUpdate.routingMethod() != null) {
-                    LlmConfigValidator.validateRoutingMethod(
+                    LlmRoutingMethodValidator.validate(
                             modelUpdate.modelName(), llmConfigUpdate.routingMethod());
                     llmConfig.setRoutingMethod(llmConfigUpdate.routingMethod());
                 }

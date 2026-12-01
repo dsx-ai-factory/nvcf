@@ -4,17 +4,17 @@
 
 # Build NVSNAP agent with layered caching
 # - Base image: CRIU, system deps (slow, rarely changes)
-# - App image: Go binaries, intercept lib (fast, changes often)
+# - App image: Go binaries (fast, changes often)
 #
 # Commands:
 #   base             Build base image (CRIU, system deps) - slow, ~5 min
-#   app              Build app image (Go, intercept) - fast, ~30 sec
+#   app              Build app image (Go) - fast, ~30 sec
 #   all              Build both images
 #   push-base        Push base image to registry
 #   push-app         Push app image to registry
 #   deploy           Deploy agent to k8s cluster
 #   bump             Increment app version (v0.9.22 -> v0.9.23)
-#   sync-versions    Update K8s manifests + Dockerfile.app from versions.sh
+#   sync-versions    Update K8s manifests + docker/agent/Dockerfile from versions.sh
 #   build-and-deploy Sync + build app + push + deploy (single command)
 #   show-versions    Display current versions
 
@@ -62,16 +62,17 @@ usage() {
     echo ""
     echo "Commands:"
     echo "  base             - Build base image (CRIU, system deps) - slow, ~5 min"
-    echo "  app              - Build app image (Go, intercept) - fast, ~30 sec"
+    echo "  app              - Build app image (Go) - fast, ~30 sec"
     echo "  all              - Build both images"
     echo "  push-base        - Push base image to registry"
     echo "  push-app         - Push app image to registry"
     echo "  deploy           - Deploy agent to k8s cluster"
     echo "  bump             - Increment app version in versions.sh (v0.9.22 -> v0.9.23)"
-    echo "  sync-versions    - Update K8s manifests + Dockerfile.app from versions.sh"
+    echo "  sync-versions    - Update K8s manifests + docker/agent/Dockerfile from versions.sh"
     echo "  build-and-deploy - sync-versions + build app + push + deploy"
     echo "  full-cycle       - sync + build base + verify + push + build app + push + deploy"
     echo "  show-versions    - Display current versions from versions.sh"
+    echo "  check-criu-ref   - Verify the CRIU checkout and the last base build match NVSNAP_CRIU_REF"
     echo ""
     echo "Environment (override via env vars or versions.sh):"
     echo "  BASE_VERSION=${BASE_VERSION}"
@@ -107,6 +108,48 @@ record_criu_commit() {
     git -C "${CRIU_SRC}" rev-parse HEAD > "$CRIU_BASE_COMMIT_FILE" 2>/dev/null || true
 }
 
+# The CRIU the base image is built from must be the pinned ref. Two forks
+# drifted apart once (2026-10-03): a local sibling checkout on one line
+# built the shipped base while versions.sh pointed the OSS build at the
+# other. The pin is the fork of record (github.com/balajinvda/criu); a
+# local checkout is only an optimisation and has to be at the same commit.
+# NVSNAP_CRIU_ALLOW_REF_MISMATCH=1 overrides for a deliberate experiment.
+check_criu_ref() {
+    local head pinned
+    head=$(git -C "${CRIU_SRC}" rev-parse HEAD 2>/dev/null || echo "unknown")
+    pinned=$(git -C "${CRIU_SRC}" rev-parse --verify --quiet "${NVSNAP_CRIU_REF}^{commit}" 2>/dev/null || echo "${NVSNAP_CRIU_REF}")
+    case "$head" in
+        "$pinned"|"${pinned}"*) ;;
+        *)
+            if [ "${NVSNAP_CRIU_ALLOW_REF_MISMATCH:-0}" = "1" ]; then
+                echo "WARNING: CRIU source ${CRIU_SRC} is at ${head:0:12}, pinned ref is ${NVSNAP_CRIU_REF:0:12}; building anyway (NVSNAP_CRIU_ALLOW_REF_MISMATCH=1)"
+                return 0
+            fi
+            echo "ERROR: CRIU source ${CRIU_SRC} is at ${head:0:12} but versions.sh pins NVSNAP_CRIU_REF=${NVSNAP_CRIU_REF:0:12}"
+            echo "  The base image must be built from the fork of record at the pinned ref."
+            echo "  Fix: check out ${NVSNAP_CRIU_REF:0:12} from ${NVSNAP_CRIU_REPO} in ${CRIU_SRC}, or bump NVSNAP_CRIU_REF in scripts/versions.sh."
+            echo "  Override for an experiment only: NVSNAP_CRIU_ALLOW_REF_MISMATCH=1"
+            return 1
+            ;;
+    esac
+    echo "  CRIU source at pinned ref ${head:0:12}"
+}
+
+# The recorded base commit must be the pinned ref too, or the app image
+# would be layered on a base nobody can reproduce from versions.sh.
+warn_base_commit_drift() {
+    [ -f "$CRIU_BASE_COMMIT_FILE" ] || return 0
+    local last
+    last=$(cat "$CRIU_BASE_COMMIT_FILE")
+    case "$last" in
+        "${NVSNAP_CRIU_REF}"*|"${NVSNAP_CRIU_REF%%[!0-9a-f]*}") ;;
+        *)
+            echo "WARNING: the last base build used CRIU ${last:0:12}, versions.sh pins ${NVSNAP_CRIU_REF:0:12}."
+            echo "  Rebuild the base from the pinned ref before shipping this app image."
+            ;;
+    esac
+}
+
 build_base() {
     echo "=== Building BASE image (CRIU, system deps) ==="
     echo "This takes ~5 minutes but caches well"
@@ -132,6 +175,8 @@ build_base() {
                 echo "ERROR: fetch ${NVSNAP_CRIU_REF} from ${NVSNAP_CRIU_REPO} failed"; exit 1; }
     fi
 
+    check_criu_ref || exit 1
+
     # Smart --no-cache: auto-detect if CRIU source changed
     local cache_flag=""
     if [ "${NO_CACHE:-0}" = "1" ]; then
@@ -141,34 +186,44 @@ build_base() {
         cache_flag="--no-cache"
     fi
 
-    # Create build context for base
-    BUILD_CTX=$(mktemp -d)
-    trap "rm -rf $BUILD_CTX" RETURN
+    # docker/agent/Dockerfile, base stages only, with the nvsnap root as the
+    # context. CRIU comes from the checkout above, passed as the criu-src
+    # stage (git archive: its committed tree, no build artifacts), so the
+    # same pinned commit is built as the release pipeline fetches.
+    local criu_ctx
+    criu_ctx=$(mktemp -d)
+    trap "rm -rf $criu_ctx" RETURN
+    git -C "${CRIU_SRC}" archive HEAD | tar -x -C "${criu_ctx}"
+    git -C "${CRIU_SRC}" rev-parse HEAD > "${criu_ctx}/.criu-ref"
 
-    cp "${PROJECT_ROOT}/docker/agent/Dockerfile.base" "${BUILD_CTX}/Dockerfile"
-    # Use git archive to get clean source without build artifacts
-    mkdir -p "${BUILD_CTX}/criu-src"
-    git -C "${CRIU_SRC}" archive HEAD | tar -x -C "${BUILD_CTX}/criu-src"
-
-    # nvsnap-cuda-checkpoint source (required by Dockerfile.base's
-    # cuda-cli-builder stage — built from source for x86-64/arm64, replacing
-    # the previously committed NVIDIA prebuilt binary).
-    if [ -f "${PROJECT_ROOT}/docker/agent/nvsnap-cuda-checkpoint.c" ]; then
-        cp "${PROJECT_ROOT}/docker/agent/nvsnap-cuda-checkpoint.c" "${BUILD_CTX}/nvsnap-cuda-checkpoint.c"
+    # PLATFORMS with a comma builds a multi-arch manifest with buildx and
+    # pushes it straight to the registry (multi-platform images cannot be
+    # loaded into the local daemon); the CRIU verification below then runs
+    # against the amd64 slice pulled back.
+    if [[ "${PLATFORMS:-linux/amd64}" == *,* ]]; then
+        docker buildx build ${BUILDX_BUILDER:+--builder "$BUILDX_BUILDER"} \
+            $cache_flag \
+            --platform "${PLATFORMS}" \
+            --push \
+            --target base \
+            --build-context criu-src="${criu_ctx}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
+            -t "${BASE_IMAGE}" \
+            "${PROJECT_ROOT}"
+        docker pull --platform linux/amd64 "${BASE_IMAGE}"
     else
-        echo "ERROR: nvsnap-cuda-checkpoint.c not found at ${PROJECT_ROOT}/docker/agent/"
-        exit 1
+        # The Engine's own builder: the app build reads the base from the
+        # Engine image store, which a docker-container builder cannot.
+        docker buildx build --builder default \
+            $cache_flag \
+            --platform "${PLATFORMS:-linux/amd64}" \
+            --load \
+            --target base \
+            --build-context criu-src="${criu_ctx}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
+            -t "${BASE_IMAGE}" \
+            "${PROJECT_ROOT}"
     fi
-
-    # Wrapper script — Dockerfile.base COPYs it into /criu-bundle/cuda-checkpoint
-    # (the wrapper that the CRIU plugin actually invokes via PATH).
-    cp "${PROJECT_ROOT}/docker/agent/cuda-checkpoint-wrapper.sh" "${BUILD_CTX}/cuda-checkpoint-wrapper.sh"
-
-    docker build \
-        $cache_flag \
-        --platform linux/amd64 \
-        -t "${BASE_IMAGE}" \
-        "${BUILD_CTX}"
 
     # Verify the CRIU binary has expected PIE restorer strings
     echo ""
@@ -209,25 +264,20 @@ build_base() {
 }
 
 build_app() {
-    echo "=== Building APP image (Go binaries, intercept lib) ==="
+    echo "=== Building APP image (Go binaries) ==="
     echo "Base: ${BASE_IMAGE}"
     echo "Image: ${APP_IMAGE}"
     echo ""
+    warn_base_commit_drift
 
-    # Warn about untracked .c files in intercept library
-    local untracked
-    untracked=$(cd "$PROJECT_ROOT" && git ls-files --others --exclude-standard lib/nvsnap_intercept/src/*.c 2>/dev/null)
-    if [ -n "$untracked" ]; then
-        echo "WARNING: Untracked .c files in intercept library: $untracked"
-        echo "  These will be missing from the Docker build context!"
-        echo "  Run: git add $untracked"
-    fi
 
     # Verify base image CRIU binary
     echo "Verifying base image CRIU binary..."
+    # docker create prints its error on stdout as well, so a failed create
+    # must not be taken for a container id (a missing base once made the
+    # build exit silently here, 2026-10-02).
     local verify_id
-    verify_id=$(docker create "${BASE_IMAGE}" 2>/dev/null)
-    if [ -z "$verify_id" ]; then
+    if ! verify_id=$(docker create "${BASE_IMAGE}" 2>/dev/null) || [ -z "$verify_id" ]; then
         echo "ERROR: Base image ${BASE_IMAGE} not found locally or in registry"
         echo "Run './scripts/build-agent.sh base' first, or './scripts/build-agent.sh full-cycle'"
         exit 1
@@ -246,29 +296,24 @@ build_app() {
     echo "  OK: base CRIU verified"
     echo ""
 
-    # Create build context for app
-    BUILD_CTX=$(mktemp -d)
-    trap "rm -rf $BUILD_CTX" RETURN
-
-    cp "${PROJECT_ROOT}/docker/agent/Dockerfile.app" "${BUILD_CTX}/Dockerfile"
-
-    # Copy Go project
-    rsync -a \
-        --exclude='.git' \
-        --exclude='vendor' \
-        --exclude='bin' \
-        --exclude='docker' \
-        --exclude='placeholder' \
-        --exclude='*.tar.gz' \
-        "${PROJECT_ROOT}/" "${BUILD_CTX}/"
-
-    # Copy intercept library source
-    cp -r "${PROJECT_ROOT}/lib/nvsnap_intercept" "${BUILD_CTX}/lib/"
-
-    # cuda-checkpoint wrapper only: the real binary is built from source in
-    # the BASE image (Dockerfile.base cuda-cli-builder stage); Dockerfile.app
-    # just re-overlays the wrapper at /criu-bundle/cuda-checkpoint.
-    cp "${PROJECT_ROOT}/docker/agent/cuda-checkpoint-wrapper.sh" "${BUILD_CTX}/"
+    # The base must be built from this tree's gpushare sources: an app image
+    # on an older base would ship the agent with a gpushare it was not
+    # qualified with. A release build (ci/build-image.sh agent, or the
+    # release pipeline) builds both from one commit and needs no check.
+    local tree_sha base_sha info_id
+    tree_sha=$(cd "${PROJECT_ROOT}/docker/agent/gpushare" && cat Makefile *.c *.h *.map | sha256sum | cut -c1-64)
+    info_id=$(docker create "${BASE_IMAGE}" 2>/dev/null) || true
+    base_sha=$( [ -n "$info_id" ] && docker cp "$info_id:/criu-bundle/BASE_BUILD_INFO" - 2>/dev/null | tar -xO 2>/dev/null | sed -n 's/^gpushare_src_sha256=//p')
+    [ -n "$info_id" ] && docker rm "$info_id" > /dev/null 2>&1
+    if [ "$base_sha" != "$tree_sha" ]; then
+        if [ "${NVSNAP_ALLOW_STALE_BASE:-0}" = "1" ]; then
+            echo "WARNING: base ${BASE_IMAGE} has gpushare ${base_sha:-unknown}, this tree ${tree_sha}; building anyway (NVSNAP_ALLOW_STALE_BASE=1)"
+        else
+            echo "ERROR: base ${BASE_IMAGE} was built from other gpushare sources (${base_sha:-no BASE_BUILD_INFO}) than this tree (${tree_sha})"
+            echo "  Rebuild it: ./scripts/build-agent.sh base. Override for an experiment only: NVSNAP_ALLOW_STALE_BASE=1"
+            exit 1
+        fi
+    fi
 
     # Support NO_CACHE=1 environment variable to force rebuild
     local cache_flag=""
@@ -277,15 +322,28 @@ build_app() {
         echo "Building with --no-cache (forced rebuild)"
     fi
 
-    docker build \
-        $cache_flag \
-        --platform linux/amd64 \
-        --build-arg BASE_IMAGE="${BASE_IMAGE}" \
-        --build-arg UVLOOP_IMAGE="${REGISTRY}/uvloop-builder:${NVSNAP_UVLOOP_VERSION}" \
-        --build-arg LIBUV_IMAGE="${REGISTRY}/libuv-builder:${NVSNAP_LIBUV_VERSION}" \
-        --build-arg LIBZMQ_IMAGE="${REGISTRY}/libzmq-builder:${NVSNAP_LIBZMQ_VERSION}" \
-        -t "${APP_IMAGE}" \
-        "${BUILD_CTX}"
+    if [[ "${PLATFORMS:-linux/amd64}" == *,* ]]; then
+        docker buildx build ${BUILDX_BUILDER:+--builder "$BUILDX_BUILDER"} \
+            $cache_flag \
+            --platform "${PLATFORMS}" \
+            --push \
+            --build-arg BASE_IMAGE="${BASE_IMAGE}" \
+            --build-arg APP_VERSION="${APP_VERSION}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
+            -t "${APP_IMAGE}" \
+            "${PROJECT_ROOT}"
+        docker pull --platform linux/amd64 "${APP_IMAGE}"
+    else
+        docker buildx build --builder default \
+            $cache_flag \
+            --platform "${PLATFORMS:-linux/amd64}" \
+            --load \
+            --build-arg BASE_IMAGE="${BASE_IMAGE}" \
+            --build-arg APP_VERSION="${APP_VERSION}" \
+            -f "${PROJECT_ROOT}/docker/agent/Dockerfile" \
+            -t "${APP_IMAGE}" \
+            "${PROJECT_ROOT}"
+    fi
 
     # Verify final app image CRIU binary
     echo ""
@@ -318,28 +376,6 @@ push_app() {
     echo "Pushing app image: ${APP_IMAGE}"
     docker push "${APP_IMAGE}"
 
-    # Auto-build and push nvsnap-init with matching agent version.
-    # nvsnap-init bundles the agent's intercept lib + patched dependencies.
-    # Using the same tag as the agent prevents build-ID mismatch on restore.
-    local INIT_IMAGE="${REGISTRY}/nvsnap-init:${APP_VERSION}"
-    echo ""
-    echo "Building nvsnap-init: ${INIT_IMAGE}"
-    # --network=host so the build container's apt-get can reach
-    # archive.ubuntu.com via the host's DNS + proxy config. Without
-    # this, on a corp VPN the build container ends up in an isolated
-    # bridge network with no working DNS for ubuntu.com mirrors.
-    docker build --no-cache --network=host \
-        -t "${INIT_IMAGE}" \
-        --build-arg UVLOOP_IMAGE="${REGISTRY}/uvloop-builder:${NVSNAP_UVLOOP_VERSION}" \
-        --build-arg LIBUV_IMAGE="${REGISTRY}/libuv-builder:${NVSNAP_LIBUV_VERSION}" \
-        --build-arg LIBZMQ_IMAGE="${REGISTRY}/libzmq-builder:${NVSNAP_LIBZMQ_VERSION}" \
-        --build-arg PYZMQ_IMAGE="${REGISTRY}/pyzmq-builder:${NVSNAP_PYZMQ_VERSION}" \
-        --build-arg AGENT_IMAGE="${APP_IMAGE}" \
-        -f "${PROJECT_ROOT}/docker/init/Dockerfile" \
-        "${PROJECT_ROOT}"
-
-    echo "Pushing nvsnap-init: ${INIT_IMAGE}"
-    docker push "${INIT_IMAGE}"
     echo "Done."
 }
 
@@ -418,19 +454,17 @@ sync_versions() {
     echo "=== Syncing versions from versions.sh to manifests ==="
     echo "  APP_VERSION:   ${APP_VERSION}"
     echo "  BASE_VERSION:  ${BASE_VERSION}"
-    echo "  UVLOOP:        ${NVSNAP_UVLOOP_VERSION}"
-    echo "  LIBZMQ:        ${NVSNAP_LIBZMQ_VERSION}"
-    echo "  PYZMQ:         ${NVSNAP_PYZMQ_VERSION}"
     echo "  VLLM:          ${NVSNAP_VLLM_VERSION}"
     echo ""
 
     local files_updated=0
 
-    # --- Dockerfile.app: BASE_IMAGE default ---
-    local dockerfile="${PROJECT_ROOT}/docker/agent/Dockerfile.app"
+    # --- docker/agent/Dockerfile: the CRIU fork and commit it fetches ---
+    local dockerfile="${PROJECT_ROOT}/docker/agent/Dockerfile"
     if [ -f "$dockerfile" ]; then
-        sed -i "s|ARG BASE_IMAGE=nvcr.io/0651155215864979/ncp-dev/nvsnap-agent-base:[^ ]*|ARG BASE_IMAGE=${REGISTRY}/nvsnap-agent-base:${BASE_VERSION}|" "$dockerfile"
-        echo "  Updated: docker/agent/Dockerfile.app"
+        sed -i -e "s|^ARG NVSNAP_CRIU_REPO=.*|ARG NVSNAP_CRIU_REPO=${NVSNAP_CRIU_REPO}|" \
+               -e "s|^ARG NVSNAP_CRIU_REF=.*|ARG NVSNAP_CRIU_REF=${NVSNAP_CRIU_REF}|" "$dockerfile"
+        echo "  Updated: docker/agent/Dockerfile"
         files_updated=$((files_updated + 1))
     fi
 
@@ -452,11 +486,7 @@ sync_versions() {
     sync_workload_manifest() {
         local manifest="$1"
         sed -i \
-            -e "s|image: nvcr.io/0651155215864979/ncp-dev/uvloop-builder:[^ ]*|image: ${REGISTRY}/uvloop-builder:${NVSNAP_UVLOOP_VERSION}|" \
-            -e "s|image: nvcr.io/0651155215864979/ncp-dev/libzmq-builder:[^ ]*|image: ${REGISTRY}/libzmq-builder:${NVSNAP_LIBZMQ_VERSION}|" \
-            -e "s|image: nvcr.io/0651155215864979/ncp-dev/pyzmq-builder:[^ ]*|image: ${REGISTRY}/pyzmq-builder:${NVSNAP_PYZMQ_VERSION}|" \
             -e "s|image: nvcr.io/0651155215864979/ncp-dev/nvsnap-agent:[^ ]*|image: ${REGISTRY}/nvsnap-agent:${APP_VERSION}|" \
-            -e "s|image: nvcr.io/0651155215864979/ncp-dev/nvsnap-init:[^ ]*|image: ${REGISTRY}/nvsnap-init:${NVSNAP_INIT_VERSION}|" \
             -e "s|image: vllm/vllm-openai:[^ ]*|image: vllm/vllm-openai:${NVSNAP_VLLM_VERSION}|" \
             "$manifest"
         # Restore manifests reference the agent's checkpoint hostPath.
@@ -506,9 +536,6 @@ show_versions() {
     echo "  App image:     ${REGISTRY}/nvsnap-agent:${APP_VERSION}"
     echo ""
     echo "  Dependencies:"
-    echo "    uvloop:      ${REGISTRY}/uvloop-builder:${NVSNAP_UVLOOP_VERSION}"
-    echo "    libzmq:      ${REGISTRY}/libzmq-builder:${NVSNAP_LIBZMQ_VERSION}"
-    echo "    pyzmq:       ${REGISTRY}/pyzmq-builder:${NVSNAP_PYZMQ_VERSION}"
     echo "    vllm:        vllm/vllm-openai:${NVSNAP_VLLM_VERSION}"
     echo ""
     echo "  DOCKER_HOST:   ${DOCKER_HOST:-<not set>}"
@@ -601,6 +628,11 @@ case "${1:-help}" in
         ;;
     show-versions)
         show_versions
+        ;;
+    check-criu-ref)
+        [ -d "${CRIU_SRC}" ] || { echo "No local CRIU checkout (CRIU_SRC=${CRIU_SRC:-unset}); the base build fetches ${NVSNAP_CRIU_REPO} at ${NVSNAP_CRIU_REF:0:12}"; exit 0; }
+        check_criu_ref
+        warn_base_commit_drift
         ;;
     help|--help|-h)
         usage

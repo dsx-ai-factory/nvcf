@@ -19,9 +19,10 @@ package nvca
 
 import (
 	"context"
+	"strings"
 	"testing"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
@@ -33,8 +34,9 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -380,4 +382,158 @@ func TestGetInitCacheJobFailureReason_JobNotFound(t *testing.T) {
 
 	reason := bc.k8sArtifactHelper.(K8sComputeBackend).getInitCacheJobFailureReason(ctx, nonExistentJob)
 	assert.Equal(t, "job_not_found", reason)
+}
+
+func TestReaderMountOptionsForRequest(t *testing.T) {
+	durable := func(t *testing.T, mountOptions []string) string {
+		t.Helper()
+		raw, err := (&nvcastorage.PersistedModelCacheStorageSelection{
+			Version:              nvcastorage.ModelCacheStorageSelectionVersion,
+			Workflow:             nvcastorage.ModelCacheWorkflowRegular,
+			Mode:                 nvcastorage.ModelCacheSelectionDurable,
+			StorageClassName:     nvcastorage.DefaultModelCacheStorageClassName,
+			StorageClassUID:      "uid-1",
+			StorageClassDigest:   "v1:sha256:" + strings.Repeat("a", 64),
+			ProfileDigest:        "sha256:" + strings.Repeat("b", 64),
+			Provider:             nvcastorage.ModelCacheProviderNVMesh,
+			Provisioner:          nvcastorage.NVMeshStorageClassProvisioner,
+			Transition:           nvcastorage.ModelCacheTransitionROXReadOnly,
+			RequiredAccessModes:  []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce, corev1.ReadOnlyMany},
+			RequiredMountOptions: mountOptions,
+		}).Marshal()
+		require.NoError(t, err)
+		return raw
+	}
+	ephemeral := func(t *testing.T) string {
+		t.Helper()
+		raw, err := (&nvcastorage.PersistedModelCacheStorageSelection{
+			Version:  nvcastorage.ModelCacheStorageSelectionVersion,
+			Workflow: nvcastorage.ModelCacheWorkflowHelm,
+			Mode:     nvcastorage.ModelCacheSelectionEphemeral,
+		}).Marshal()
+		require.NoError(t, err)
+		return raw
+	}
+
+	const fssProvisioner = "fss.csi.oraclecloud.com"
+	nvmeshOptions := []string{"ro", "norecovery", "nouuid"}
+	fssDurable := func(t *testing.T) string {
+		t.Helper()
+		raw, err := (&nvcastorage.PersistedModelCacheStorageSelection{
+			Version:             nvcastorage.ModelCacheStorageSelectionVersion,
+			Workflow:            nvcastorage.ModelCacheWorkflowRegular,
+			Mode:                nvcastorage.ModelCacheSelectionDurable,
+			StorageClassName:    nvcastorage.DefaultModelCacheStorageClassName,
+			StorageClassUID:     "uid-1",
+			StorageClassDigest:  "v1:sha256:" + strings.Repeat("a", 64),
+			ProfileDigest:       "sha256:" + strings.Repeat("b", 64),
+			Provider:            "ociFss",
+			Provisioner:         fssProvisioner,
+			Transition:          nvcastorage.ModelCacheTransitionRWXReadOnly,
+			RequiredAccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
+		}).Marshal()
+		require.NoError(t, err)
+		return raw
+	}
+
+	tests := []struct {
+		name       string
+		annotation string
+		// pvDriver is the reader PV's CSI driver; empty means no PV or no CSI
+		// source, so the selection's provisioner, if any, is used.
+		pvDriver   string
+		configured []string
+		want       []string
+	}{
+		{
+			name:       "no selection keeps the configured options",
+			configured: []string{"noatime"},
+			want:       []string{"noatime"},
+		},
+		{
+			name:       "no selection on nvmesh keeps the configured nvmesh options",
+			pvDriver:   nvcastorage.NVMeshStorageClassProvisioner,
+			configured: nvmeshOptions,
+			want:       nvmeshOptions,
+		},
+		{
+			name:       "no selection on another driver drops the nvmesh-only options",
+			pvDriver:   fssProvisioner,
+			configured: nvmeshOptions,
+			want:       []string{"ro"},
+		},
+		{
+			name:       "no selection on another driver keeps a compatible override",
+			pvDriver:   fssProvisioner,
+			configured: []string{"ro", "sec=krb5p"},
+			want:       []string{"ro", "sec=krb5p"},
+		},
+		{
+			name:       "no selection on another driver with only nvmesh-only options gets none",
+			pvDriver:   fssProvisioner,
+			configured: []string{"norecovery", "nouuid"},
+			want:       nil,
+		},
+		{
+			name:       "durable nvmesh selection on an nvmesh PV keeps the nvmesh options",
+			annotation: durable(t, nvmeshOptions),
+			pvDriver:   nvcastorage.NVMeshStorageClassProvisioner,
+			configured: nvmeshOptions,
+			want:       nvmeshOptions,
+		},
+		{
+			name:       "durable fss selection gets none of the configured nvmesh options",
+			annotation: fssDurable(t),
+			pvDriver:   fssProvisioner,
+			configured: nvmeshOptions,
+			want:       []string{},
+		},
+		{
+			name:       "durable fss selection without a PV driver uses the selection's provisioner",
+			annotation: fssDurable(t),
+			configured: nvmeshOptions,
+			want:       []string{},
+		},
+		{
+			name:       "durable selection supplies the required options",
+			annotation: durable(t, []string{"ro", "norecovery", "nouuid"}),
+			want:       []string{"ro", "norecovery", "nouuid"},
+		},
+		{
+			name:       "configured extras follow the selection and cannot negate it",
+			annotation: durable(t, []string{"ro", "nouuid"}),
+			configured: []string{"rw", "uuid", "noatime"},
+			want:       []string{"ro", "nouuid", "noatime"},
+		},
+		{
+			name:       "ephemeral selection keeps the configured options",
+			annotation: ephemeral(t),
+			configured: []string{"noatime"},
+			want:       []string{"noatime"},
+		},
+		{
+			name:       "invalid selection keeps the configured options",
+			annotation: "{",
+			configured: []string{"noatime"},
+			want:       []string{"noatime"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := K8sComputeBackend{bk8s: &BackendK8sCache{csiVolumeMountOptions: tt.configured}}
+			req := &nvcav2beta1.ICMSRequest{ObjectMeta: metav1.ObjectMeta{Name: "req", Namespace: "ns"}}
+			if tt.annotation != "" {
+				req.Annotations = map[string]string{nvcastorage.ModelCacheStorageSelectionAnnotationKey: tt.annotation}
+			}
+			var pv *corev1.PersistentVolume
+			if tt.pvDriver != "" {
+				pv = &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{Driver: tt.pvDriver},
+					},
+				}}
+			}
+			assert.Equal(t, tt.want, c.readerMountOptionsForRequest(newTestContext(), req, pv))
+		})
+	}
 }

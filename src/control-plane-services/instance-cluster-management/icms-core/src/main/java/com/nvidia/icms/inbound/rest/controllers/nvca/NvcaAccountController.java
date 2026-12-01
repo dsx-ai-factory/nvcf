@@ -56,7 +56,7 @@ public class NvcaAccountController {
     private ClusterManagementService clusterManagementService;
 
     @PostMapping("{ncaId}/clusters")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'apikey:cluster-management')")
     @Operation(summary = "NVCA Cluster Creation",
             description = "API to create a new NVCA cluster",
             responses = {
@@ -87,7 +87,8 @@ public class NvcaAccountController {
     }
 
     @GetMapping("{ncaId}/clusters/{clusterId}")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'apikey:cluster-management', "
+            + "'apikey:read:cluster-management')")
     @Operation(summary = "Get NVCA Cluster",
             description = "API to get the cluster details for ncaId and clusterId",
             responses = {
@@ -113,7 +114,8 @@ public class NvcaAccountController {
     }
 
     @GetMapping("{ncaId}/clusterVersions")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'apikey:cluster-management', "
+            + "'apikey:read:cluster-management')")
     @Operation(summary = "Get NVCA version details",
             description = "API to get the NVCA version details",
             responses = {
@@ -135,7 +137,8 @@ public class NvcaAccountController {
     }
 
     @GetMapping("{ncaId}/clusters")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'read:cluster-management', "
+            + "'apikey:cluster-management', 'apikey:read:cluster-management')")
     @Operation(summary = "Get NVCA Clusters",
             description = "API to get the cluster details for given NcaId",
             responses = {
@@ -161,13 +164,23 @@ public class NvcaAccountController {
 
             @Schema(description = "If includeAuthorizedClusters=true then this param will be considered else ignored")
             @RequestParam(name = "includeNonByocInAuthorizedClusters", required = false)
-            Boolean includeNonByocInAuthorizedClusters) {
-        return clusterManagementService.getClusters(ncaId, includeAuthorizedClusters,
-                                                    includeNonByocInAuthorizedClusters);
+            Boolean includeNonByocInAuthorizedClusters,
+
+            @Schema(description = "Deprecated alias for includeNonByocInAuthorizedClusters",
+                    deprecated = true)
+            @RequestParam(name = "includeGfnInAuthorizedClusters", required = false)
+            Boolean includeGfnInAuthorizedClusters) {
+        // Honour the legacy param name only when the current one is absent, and keep passing null
+        // through untouched when neither is supplied so behaviour is unchanged for existing callers.
+        Boolean includeNonByoc = includeNonByocInAuthorizedClusters;
+        if (includeNonByoc == null && includeGfnInAuthorizedClusters != null) {
+            includeNonByoc = includeGfnInAuthorizedClusters;
+        }
+        return clusterManagementService.getClusters(ncaId, includeAuthorizedClusters, includeNonByoc);
     }
 
     @DeleteMapping("{ncaId}/clusters/{clusterId}")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'apikey:cluster-management')")
     @Operation(summary = "Delete NVCA Cluster",
             description = "API to delete the cluster for ncaId and clusterId",
             responses = {
@@ -195,7 +208,7 @@ public class NvcaAccountController {
     }
 
     @PutMapping("{ncaId}/clusters/{clusterId}")
-    @PreAuthorize("hasAuthority('cluster-management')")
+    @PreAuthorize("hasAnyAuthority('cluster-management', 'apikey:cluster-management')")
     @Operation(summary = "Update NVCA Cluster",
             description = "API to update the cluster for ncaId and clusterId",
             responses = {

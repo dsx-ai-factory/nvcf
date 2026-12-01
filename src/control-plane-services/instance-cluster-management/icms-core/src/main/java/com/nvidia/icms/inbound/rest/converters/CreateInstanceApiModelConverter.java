@@ -74,7 +74,9 @@ public class CreateInstanceApiModelConverter {
                     .terminationGracePeriodDuration(createRequest.getLaunchSpecification()
                                                             .getTerminationGracePeriodDuration())
                     .resultHandlingStrategy(createRequest.getLaunchSpecification()
-                                                    .getResultHandlingStrategy());
+                                                    .getResultHandlingStrategy())
+                    .maxRequestConcurrency(createRequest.getLaunchSpecification()
+                                                   .getMaxRequestConcurrency());
 
             if (createRequest.getLaunchSpecification().getDeploymentId() != null) {
                 builder.deploymentId(createRequest.getLaunchSpecification().getDeploymentId());
@@ -115,7 +117,9 @@ public class CreateInstanceApiModelConverter {
             builder.functionId(createRequest.getFunctionDetails().getFunctionId())
                     .functionName(createRequest.getFunctionDetails().getFunctionName())
                     .functionVersionId(createRequest.getFunctionDetails().getFunctionVersionId())
-                    .ownerNcaId(createRequest.getFunctionDetails().getOwnerNcaId());
+                    .ownerNcaId(createRequest.getFunctionDetails().getOwnerNcaId())
+                    .terminationGracePeriodDurationForFunction(
+                            createRequest.getFunctionDetails().getTerminationGracePeriodDuration());
 
             if (createRequest.getFunctionDetails().getFunctionType() != null) {
                 builder.functionType(createRequest.getFunctionDetails().getFunctionType());

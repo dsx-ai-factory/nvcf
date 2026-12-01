@@ -27,9 +27,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -46,17 +46,18 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	nvcaenvtest "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/envtest"
-	modelcachetypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcav1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	featureflagmock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcaenvtest "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/envtest"
+	modelcachetypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 func TestReconcile_ModelCache(t *testing.T) {
@@ -594,13 +595,28 @@ var nvmeshMountOptionDefaults = map[string]string{
 	NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
 }
 
+// newReaderPVOnDriver returns a reader PV whose CSI source names driver, or a
+// PV with no CSI source when driver is empty.
+func newReaderPVOnDriver(driver string) *corev1.PersistentVolume {
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "secondary-pv-test"}}
+	if driver != "" {
+		pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: "handle"}
+	}
+	return pv
+}
+
+const fssProvisioner = "fss.csi.oraclecloud.com"
+
 func TestResolveCacheMountOptions(t *testing.T) {
 	tests := []struct {
 		name        string
 		provisioner string
-		cmData      map[string]string
-		configured  []string
-		want        []string
+		// pvDriver is the reader PV's CSI driver; empty leaves the PV without a
+		// CSI source so the storage class provisioner is used.
+		pvDriver   string
+		cmData     map[string]string
+		configured []string
+		want       []string
 	}{
 		{
 			name:        "nvmesh provisioner gets its defaults when nothing configured",
@@ -639,21 +655,61 @@ func TestResolveCacheMountOptions(t *testing.T) {
 		},
 		{
 			// doModelCacheNVMesh also serves requests with an empty backend, whose
-			// storage class need not be NVMesh at all.
-			name:        "provisioner absent from the configmap uses configured options",
+			// storage class need not be NVMesh at all. The configured options
+			// are written for NVMesh, so another driver does not get them.
+			name:        "provisioner absent from the configmap gets no configured options",
 			provisioner: "ebs.csi.aws.com",
 			cmData:      nvmeshMountOptionDefaults,
 			configured:  []string{"noatime"},
-			want:        []string{"noatime"},
+			want:        nil,
 		},
 		{
+			// The ConfigMap entry is the whole set for a non-NVMesh driver.
 			name:        "a new provisioner is picked up from the configmap without a code change",
 			provisioner: "some-other.csi.driver",
 			cmData: map[string]string{
 				"some-other.csi.driver": "ro, nouuid ",
 			},
 			configured: []string{"noatime"},
-			want:       []string{"ro", "nouuid", "noatime"},
+			want:       []string{"ro", "nouuid"},
+		},
+		{
+			// The reported failure: NFS rejects norecovery and nouuid, so the
+			// reader on an OCI File Storage volume must not get them.
+			name:        "fss reader without a configmap entry gets none of the nvmesh options",
+			provisioner: "fss.csi.oraclecloud.com",
+			pvDriver:    "fss.csi.oraclecloud.com",
+			cmData:      nvmeshMountOptionDefaults,
+			configured:  []string{"ro", "norecovery", "nouuid"},
+			want:        nil,
+		},
+		{
+			name:        "fss reader with a configmap entry gets exactly that entry",
+			provisioner: "fss.csi.oraclecloud.com",
+			pvDriver:    "fss.csi.oraclecloud.com",
+			cmData: map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				"fss.csi.oraclecloud.com":     "ro",
+			},
+			configured: []string{"ro", "norecovery", "nouuid"},
+			want:       []string{"ro"},
+		},
+		{
+			name:        "nvmesh reader keeps the configured nvmesh options",
+			provisioner: NVMeshStorageClassProvisioner,
+			pvDriver:    NVMeshStorageClassProvisioner,
+			cmData:      nvmeshMountOptionDefaults,
+			configured:  []string{"ro", "norecovery", "nouuid"},
+			want:        []string{"ro", "norecovery", "nouuid"},
+		},
+		{
+			// The PV's own driver decides, not the storage class.
+			name:        "the reader PV driver wins over the storage class provisioner",
+			provisioner: NVMeshStorageClassProvisioner,
+			pvDriver:    "fss.csi.oraclecloud.com",
+			cmData:      nvmeshMountOptionDefaults,
+			configured:  []string{"ro", "norecovery", "nouuid"},
+			want:        nil,
 		},
 		{
 			// An unreadable ConfigMap is an error state, not a statement about the
@@ -684,11 +740,11 @@ func TestResolveCacheMountOptions(t *testing.T) {
 			want:        []string{"noatime"},
 		},
 		{
-			name:        "missing configmap on a non-nvmesh provisioner uses configured options",
+			name:        "missing configmap on a non-nvmesh provisioner gets no configured options",
 			provisioner: "ebs.csi.aws.com",
 			cmData:      nil,
 			configured:  []string{"noatime"},
-			want:        []string{"noatime"},
+			want:        nil,
 		},
 		{
 			name:        "missing storage class falls back to configured options",
@@ -706,9 +762,11 @@ func TestResolveCacheMountOptions(t *testing.T) {
 				WithObjects(newMountOptionDefaultsObjects(tt.provisioner, tt.cmData)...).
 				Build()
 			r := newMountOptionsReconciler(t, c, tt.configured)
-			pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "secondary-pv-test"}}
+			pv := newReaderPVOnDriver(tt.pvDriver)
 
-			if got := r.resolveCacheMountOptions(context.Background(), pv); !slices.Equal(got, tt.want) {
+			got, err := r.resolveCacheMountOptions(context.Background(), pv)
+			require.NoError(t, err)
+			if !slices.Equal(got, tt.want) {
 				t.Errorf("resolveCacheMountOptions() = %v, want %v", got, tt.want)
 			}
 		})
@@ -727,8 +785,8 @@ func TestResolveCacheMountOptions_ConfigMapEditTakesEffect(t *testing.T) {
 	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "secondary-pv-test"}}
 
 	want := []string{"ro", "norecovery", "nouuid"}
-	if got := r.resolveCacheMountOptions(ctx, pv); !slices.Equal(got, want) {
-		t.Fatalf("before edit = %v, want %v", got, want)
+	if got, err := r.resolveCacheMountOptions(ctx, pv); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("before edit = %v, %v, want %v", got, err, want)
 	}
 
 	cm := &corev1.ConfigMap{}
@@ -742,9 +800,74 @@ func TestResolveCacheMountOptions_ConfigMapEditTakesEffect(t *testing.T) {
 	}
 
 	want = []string{"ro", "norecovery", "nouuid", "noatime"}
-	if got := r.resolveCacheMountOptions(ctx, pv); !slices.Equal(got, want) {
-		t.Errorf("after edit = %v, want %v (edit did not take effect without a restart)", got, want)
+	if got, err := r.resolveCacheMountOptions(ctx, pv); err != nil || !slices.Equal(got, want) {
+		t.Errorf("after edit = %v, %v, want %v (edit did not take effect without a restart)", got, err, want)
 	}
+}
+
+// A ConfigMap read that fails for any reason other than NotFound must not be
+// read as "no entry": the reader PV would be written without the driver's
+// options (such as NFS sec=), and a shared-filesystem reader PV is not patched
+// afterwards. The error is returned so the reconcile retries, except for a
+// driver with built-in defaults, which still falls back to them.
+func TestReaderMountOptions_ConfigMapReadError(t *testing.T) {
+	readErr := apierrors.NewServiceUnavailable("etcd timeout")
+	newReconciler := func(t *testing.T) *Reconciler {
+		t.Helper()
+		c := fake.NewClientBuilder().
+			WithScheme(mgrScheme).
+			WithObjects(newMountOptionDefaultsObjects(NVMeshStorageClassProvisioner, map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				fssProvisioner:                "sec=krb5p",
+			})...).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+					opts ...client.GetOption,
+				) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).
+			Build()
+		return newMountOptionsReconciler(t, c, []string{"ro", "norecovery", "nouuid"})
+	}
+	durableFSS := storageRequestWithSelection(
+		readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionRWXReadOnly, nil))
+
+	t.Run("durable fss reader returns the error", func(t *testing.T) {
+		_, err := newReconciler(t).resolveReaderMountOptions(context.Background(), durableFSS,
+			newReaderPVOnDriver(fssProvisioner))
+		require.ErrorIs(t, err, readErr)
+	})
+	t.Run("legacy fss reader returns the error", func(t *testing.T) {
+		_, err := newReconciler(t).resolveCacheMountOptions(context.Background(),
+			newReaderPVOnDriver(fssProvisioner))
+		require.ErrorIs(t, err, readErr)
+	})
+	t.Run("nvmesh reader falls back to the built-in defaults", func(t *testing.T) {
+		got, err := newReconciler(t).resolveCacheMountOptions(context.Background(),
+			newReaderPVOnDriver(NVMeshStorageClassProvisioner))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"ro", "norecovery", "nouuid"}, got)
+	})
+	t.Run("durable rox fss reader does not read the ConfigMap", func(t *testing.T) {
+		roxFSS := storageRequestWithSelection(
+			readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionROXReadOnly, []string{"ro"}))
+		got, err := newReconciler(t).resolveReaderMountOptions(context.Background(), roxFSS,
+			newReaderPVOnDriver(fssProvisioner))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"ro"}, got)
+	})
+	t.Run("shared-fs reader PV is not built", func(t *testing.T) {
+		writerPV := newReaderPVOnDriver(fssProvisioner)
+		writerPV.Name = "writer-pv"
+		roPV, err := newReconciler(t).newSharedFSReaderPV(context.Background(), durableFSS,
+			&nvcav2beta1.ICMSRequest{}, writerPV, "ro-pvc")
+		require.ErrorIs(t, err, readErr)
+		assert.Nil(t, roPV)
+	})
 }
 
 // TestModelCacheStorageClassResolvedOnce covers the storage class NewReconciler
@@ -968,11 +1091,25 @@ func TestReconcileSecondaryPVMountOptions(t *testing.T) {
 		{
 			name:        "matching pv is left alone",
 			provisioner: "ebs.csi.aws.com",
+			cmData: map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				"ebs.csi.aws.com":             "noatime",
+			},
+			existing:   []string{"noatime"},
+			configured: []string{"noatime"},
+			want:       []string{"noatime"},
+			wantPatch:  false,
+		},
+		{
+			// A reader created before the driver check carries the NVMesh
+			// options; the next reconcile takes them off so the next mount works.
+			name:        "nvmesh options are removed from a pv on another driver",
+			provisioner: fssProvisioner,
 			cmData:      nvmeshMountOptionDefaults,
-			existing:    []string{"noatime"},
-			configured:  []string{"noatime"},
-			want:        []string{"noatime"},
-			wantPatch:   false,
+			existing:    []string{"ro", "norecovery", "nouuid"},
+			configured:  []string{"ro", "norecovery", "nouuid"},
+			want:        nil,
+			wantPatch:   true,
 		},
 	}
 
@@ -1000,7 +1137,7 @@ func TestReconcileSecondaryPVMountOptions(t *testing.T) {
 			}
 			rvBefore := stored.ResourceVersion
 
-			if err := r.reconcileSecondaryPVMountOptions(context.Background(), pv); err != nil {
+			if err := r.reconcileSecondaryPVMountOptions(context.Background(), nil, pv); err != nil {
 				t.Fatalf("reconcileSecondaryPVMountOptions() error = %v", err)
 			}
 
@@ -1297,7 +1434,14 @@ func newModelCacheICMSSpec(cacheHandle string) nvcav2beta1.ICMSRequestSpec {
 // primary/secondary PV), then a per-namespace read-only PVC on the shared class
 // is created and the request becomes Ready. The CSI probe is pre-seeded as ROX
 // so the path does not attempt a live probe under envtest.
-func TestReconcile_ModelCacheSharedFS(t *testing.T) {
+// startModelCacheController boots envtest and the model cache controller with
+// the given agent config, returning a context, the manager client, and the
+// manager error channel. Several model-cache envtests run in one process, so
+// controller name validation is skipped.
+func startModelCacheController(
+	t *testing.T, agentCfg nvcaconfig.Config,
+) (context.Context, client.Client, <-chan error, context.CancelFunc) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -1311,14 +1455,12 @@ func TestReconcile_ModelCacheSharedFS(t *testing.T) {
 		BaseContext:             func() context.Context { return ctx },
 		WebhookServer:           nvcaenvtest.NewFakeWebhookServer(),
 		Metrics:                 nvcaenvtest.NewFakeMetricsOptions(),
-		// Two model-cache envtests run in one process; the controller name
-		// "modelcache" is otherwise globally unique per controller-runtime.
-		Controller: ctrlconfig.Controller{SkipNameValidation: newBool(true)},
+		Controller:              ctrlconfig.Controller{SkipNameValidation: newBool(true)},
 	})
 	require.NoError(t, err)
 
 	defaultTimeConfig := (&k8sutil.TimeConfig{}).Complete()
-	err = BuildController(nvcaconfig.Config{}, nvcav1new.ModelCacheRequest, mgr, "my-cluster", "us-west-1", defaultTimeConfig, ControllerOptions{})
+	err = BuildController(agentCfg, nvcav1new.ModelCacheRequest, mgr, "my-cluster", "us-west-1", defaultTimeConfig, ControllerOptions{})
 	require.NoError(t, err)
 
 	mgrErrCh, err := nvcaenvtest.StartManager(ctx, mgr)
@@ -1328,26 +1470,39 @@ func TestReconcile_ModelCacheSharedFS(t *testing.T) {
 	mgr.GetCache().WaitForCacheSync(cctx)
 	ccancel()
 
-	c := mgr.GetClient()
+	return ctx, mgr.GetClient(), mgrErrCh, cancel
+}
 
+// createSharedFSModelCacheRequest creates the namespaces, ICMSRequest, and a
+// StorageRequest already routed to the shared filesystem backend for
+// cacheHandle, and returns the workload namespace.
+func createSharedFSModelCacheRequest(
+	t *testing.T, ctx context.Context, c client.Client, cacheHandle, workloadNSName string,
+) (*corev1.Namespace, *nvcav2beta1.ICMSRequest, *nvcav1new.StorageRequest) {
+	t.Helper()
+	return createSharedFSModelCacheRequestWithAnnotations(t, ctx, c, cacheHandle, workloadNSName, nil)
+}
+
+// createSharedFSModelCacheRequestWithAnnotations is the shared-FS request
+// fixture with annotations on the ICMSRequest, so a test can persist the
+// storage selection the agent would have recorded.
+func createSharedFSModelCacheRequestWithAnnotations(
+	t *testing.T, ctx context.Context, c client.Client, cacheHandle, workloadNSName string,
+	annotations map[string]string,
+) (*corev1.Namespace, *nvcav2beta1.ICMSRequest, *nvcav1new.StorageRequest) {
+	t.Helper()
 	srNamespace := &corev1.Namespace{}
 	srNamespace.Name = types.DefaultICMSRequestNamespace
 	require.NoError(t, c.Create(ctx, srNamespace))
 	require.NoError(t, c.Create(ctx, NewModelCacheInitNamespace()))
 
-	// The shared class exists (operator- or Samba-provided).
-	require.NoError(t, c.Create(ctx, &storagev1.StorageClass{
-		ObjectMeta:  metav1.ObjectMeta{Name: HelmCacheSharedStorageClassName},
-		Provisioner: SMBCSIDriverName,
-	}))
-
-	cacheHandle := "sharedfshandle"
 	workloadNS := &corev1.Namespace{}
-	workloadNS.Name = "sr-sharedfs"
+	workloadNS.Name = workloadNSName
 	require.NoError(t, c.Create(ctx, workloadNS))
 
 	sr := &nvcav2beta1.ICMSRequest{}
 	sr.Name, sr.Namespace = workloadNS.Name, srNamespace.Name
+	sr.Annotations = annotations
 	sr.Spec = newModelCacheICMSSpec(cacheHandle)
 	require.NoError(t, c.Create(ctx, sr))
 
@@ -1361,6 +1516,46 @@ func TestReconcile_ModelCacheSharedFS(t *testing.T) {
 		Backend:     string(HelmCacheBackendSharedFS),
 	}
 	require.NoError(t, c.Create(ctx, st))
+	return workloadNS, sr, st
+}
+
+// TestReconcile_ModelCacheSharedFSWriterHonorsClassOverride pins that the shared
+// filesystem writer claim takes the configured model cache class. The old code
+// hard-coded nvcf-miniservice-sc, so no configuration could reach the writer
+// and this assertion cannot pass against it.
+func TestReconcile_ModelCacheSharedFSWriterHonorsClassOverride(t *testing.T) {
+	const override = "custom-block-sc"
+	ctx, c, _, _ := startModelCacheController(t, nvcaconfig.Config{
+		Agent: nvcaconfig.AgentConfig{ModelCache: nvcaconfig.ModelCacheConfig{StorageClassName: override}},
+	})
+	cacheHandle := "sharedfsoverride"
+	_, _, _ = createSharedFSModelCacheRequest(t, ctx, c, cacheHandle, "sr-sharedfs-override")
+
+	rwPVC := &corev1.PersistentVolumeClaim{}
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		err := c.Get(ctx, client.ObjectKey{Name: "rw-pvc-" + cacheHandle, Namespace: ModelCacheInitNamespace}, rwPVC)
+		assert.NoError(ct, err)
+	}, 5*time.Second, 50*time.Millisecond)
+	require.NotNil(t, rwPVC.Spec.StorageClassName)
+	assert.Equal(t, override, *rwPVC.Spec.StorageClassName,
+		"the shared-FS writer must follow the configured model cache class")
+	assert.NotEqual(t, HelmCacheSharedStorageClassName, *rwPVC.Spec.StorageClassName,
+		"the detection class must never hold cache data")
+}
+
+func TestReconcile_ModelCacheSharedFS(t *testing.T) {
+	ctx, c, mgrErrCh, cancel := startModelCacheController(t, nvcaconfig.Config{})
+
+	// The shared class exists (operator- or Samba-provided).
+	require.NoError(t, c.Create(ctx, &storagev1.StorageClass{
+		ObjectMeta:  metav1.ObjectMeta{Name: HelmCacheSharedStorageClassName},
+		Provisioner: SMBCSIDriverName,
+	}))
+
+	cacheHandle := "sharedfshandle"
+	workloadNS, sr, st := createSharedFSModelCacheRequest(t, ctx, c, cacheHandle, "sr-sharedfs")
+	srNamespace := &corev1.Namespace{}
+	srNamespace.Name = types.DefaultICMSRequestNamespace
 
 	// The writer job is created on the shared backend.
 	initJob := &batchv1.Job{}
@@ -1369,11 +1564,14 @@ func TestReconcile_ModelCacheSharedFS(t *testing.T) {
 		assert.NoError(ct, err)
 	}, 5*time.Second, 50*time.Millisecond)
 
-	// The writer RW PVC is on the shared class, not an NVMesh class.
+	// The writer RW PVC lands on the model cache class like every other
+	// backend. nvcf-miniservice-sc only selected the path; provisioning on it
+	// would strand the cache on a cluster that has only the model cache class.
 	rwPVC := &corev1.PersistentVolumeClaim{}
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: "rw-pvc-" + cacheHandle, Namespace: ModelCacheInitNamespace}, rwPVC))
 	if assert.NotNil(t, rwPVC.Spec.StorageClassName) {
-		assert.Equal(t, HelmCacheSharedStorageClassName, *rwPVC.Spec.StorageClassName)
+		assert.Equal(t, DefaultModelCacheStorageClassName, *rwPVC.Spec.StorageClassName,
+			"the shared-FS writer must use the model cache class, not the detection class")
 	}
 
 	// Drive the writer job to "started" so the request moves to InitRunning.
@@ -1406,7 +1604,7 @@ func TestReconcile_ModelCacheSharedFS(t *testing.T) {
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
-			StorageClassName:              HelmCacheSharedStorageClassName,
+			StorageClassName:              DefaultModelCacheStorageClassName,
 			PersistentVolumeSource: corev1.PersistentVolumeSource{
 				CSI: &corev1.CSIPersistentVolumeSource{
 					Driver:       SMBCSIDriverName,
@@ -2119,4 +2317,462 @@ func TestNewSharedFSReaderPVResolvesMountOptions(t *testing.T) {
 		"the NVMesh handle must be rewritten for the reader namespace")
 	assert.True(t, roPV.Spec.CSI.ReadOnly,
 		"the CSI source must be read-only: access modes are not enforced by the kubelet")
+}
+
+// readerSelectionAnnotation marshals a durable selection whose reader mount
+// options come from the catalog, the shape a StorageRequest carries once the
+// agent has resolved its class against the catalog.
+func readerSelectionAnnotation(t *testing.T, provisioner string, transition string, mountOptions []string) string {
+	t.Helper()
+	selection := &PersistedModelCacheStorageSelection{
+		Version:              ModelCacheStorageSelectionVersion,
+		Workflow:             ModelCacheWorkflowRegular,
+		Mode:                 ModelCacheSelectionDurable,
+		StorageClassName:     DefaultModelCacheStorageClassName,
+		StorageClassUID:      "uid-1",
+		StorageClassDigest:   "v1:sha256:" + strings.Repeat("a", 64),
+		ProfileDigest:        "sha256:" + strings.Repeat("b", 64),
+		Provider:             "test-provider",
+		Provisioner:          provisioner,
+		Transition:           transition,
+		RequiredAccessModes:  requiredAccessModesForTransition(transition),
+		RequiredMountOptions: mountOptions,
+	}
+	raw, err := selection.Marshal()
+	require.NoError(t, err)
+	return raw
+}
+
+func storageRequestWithSelection(raw string) *nvcav1new.StorageRequest {
+	st := &nvcav1new.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr", Namespace: "reader-ns"},
+		Spec:       nvcav1new.StorageRequestSpec{ICMSRequestName: "req", Type: nvcav1new.ModelCacheRequest},
+	}
+	if raw != "" {
+		st.Annotations = map[string]string{ModelCacheStorageSelectionAnnotationKey: raw}
+	}
+	return st
+}
+
+func TestMergeReaderMountOptions(t *testing.T) {
+	tests := []struct {
+		name        string
+		required    []string
+		configured  []string
+		want        []string
+		wantDropped []string
+	}{
+		{
+			name:     "required only",
+			required: []string{"ro", "norecovery"},
+			want:     []string{"ro", "norecovery"},
+		},
+		{
+			name:       "configured only when nothing is required",
+			configured: []string{"noatime"},
+			want:       []string{"noatime"},
+		},
+		{
+			name:       "configured extras follow the required set without duplicates",
+			required:   []string{"ro", "nouuid"},
+			configured: []string{"nouuid", "noatime"},
+			want:       []string{"ro", "nouuid", "noatime"},
+		},
+		{
+			name:        "configured options negating a required one are dropped",
+			required:    []string{"ro", "norecovery", "nouuid"},
+			configured:  []string{"rw", "recovery", "uuid", "noatime"},
+			want:        []string{"ro", "norecovery", "nouuid", "noatime"},
+			wantDropped: []string{"rw", "recovery", "uuid"},
+		},
+		{
+			name: "empty in, empty out",
+			want: []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, dropped := MergeReaderMountOptions(tt.required, tt.configured)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantDropped, dropped)
+		})
+	}
+}
+
+func TestResolveReaderMountOptions(t *testing.T) {
+	wekaProvisioner := "csi.weka.io"
+	nvmeshOptions := []string{"ro", "norecovery", "nouuid"}
+	tests := []struct {
+		name      string
+		selection string
+		// pvDriver is the reader PV's CSI driver; empty leaves the PV without
+		// a CSI source so the selection's provisioner, then the storage class
+		// provisioner, is used.
+		pvDriver   string
+		cmData     map[string]string
+		configured []string
+		want       []string
+	}{
+		{
+			name:      "durable selection supplies the required options",
+			selection: readerSelectionAnnotation(t, wekaProvisioner, ModelCacheTransitionROXReadOnly, []string{"ro"}),
+			cmData:    nvmeshMountOptionDefaults,
+			want:      []string{"ro"},
+		},
+		{
+			name: "durable selection wins over a ConfigMap entry for the same provisioner",
+			selection: readerSelectionAnnotation(t, NVMeshStorageClassProvisioner, ModelCacheTransitionROXReadOnly,
+				[]string{"ro", "nouuid"}),
+			cmData: nvmeshMountOptionDefaults,
+			want:   []string{"ro", "nouuid"},
+		},
+		{
+			name: "configured extras are appended after the selection's options on nvmesh",
+			selection: readerSelectionAnnotation(t, NVMeshStorageClassProvisioner, ModelCacheTransitionROXReadOnly,
+				[]string{"ro"}),
+			configured: []string{"noatime"},
+			want:       []string{"ro", "noatime"},
+		},
+		{
+			name: "configured rw cannot negate the selection's ro",
+			selection: readerSelectionAnnotation(t, NVMeshStorageClassProvisioner, ModelCacheTransitionROXReadOnly,
+				[]string{"ro"}),
+			configured: []string{"rw", "noatime"},
+			want:       []string{"ro", "noatime"},
+		},
+		{
+			name:       "configured options are not appended on a driver they are not written for",
+			selection:  readerSelectionAnnotation(t, wekaProvisioner, ModelCacheTransitionROXReadOnly, []string{"ro"}),
+			configured: []string{"noatime"},
+			want:       []string{"ro"},
+		},
+		{
+			name:       "durable selection without reader options gets no configured ones on another driver",
+			selection:  readerSelectionAnnotation(t, wekaProvisioner, ModelCacheTransitionRWXReadOnly, nil),
+			cmData:     nvmeshMountOptionDefaults,
+			configured: []string{"noatime"},
+			want:       []string{},
+		},
+		{
+			name: "nvmesh reader keeps the nvmesh options",
+			selection: readerSelectionAnnotation(t, NVMeshStorageClassProvisioner, ModelCacheTransitionROXReadOnly,
+				nvmeshOptions),
+			pvDriver:   NVMeshStorageClassProvisioner,
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       nvmeshOptions,
+		},
+		{
+			// The reported failure: an OCI File Storage reader was handed
+			// norecovery and nouuid, which mount.nfs rejects.
+			name:       "fss reader gets none of the configured nvmesh options",
+			selection:  readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionRWXReadOnly, nil),
+			pvDriver:   fssProvisioner,
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       []string{},
+		},
+		{
+			// A durable rwxReadOnly selection carries no reader options, so an
+			// installation's per-driver ConfigMap entry (here NFS sec=) must
+			// still reach the reader.
+			name:      "fss reader on an rwx selection keeps its per-driver ConfigMap options",
+			selection: readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionRWXReadOnly, nil),
+			pvDriver:  fssProvisioner,
+			cmData: map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				fssProvisioner:                "sec=krb5p",
+			},
+			configured: nvmeshOptions,
+			want:       []string{"sec=krb5p"},
+		},
+		{
+			// A roxReadOnly selection already carries the catalog's complete
+			// reader options, so a legacy ConfigMap entry for the driver must not
+			// be added on top (here a conflicting nfsvers).
+			name: "rox selection on another driver ignores its ConfigMap entry",
+			selection: readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionROXReadOnly,
+				[]string{"ro", "nfsvers=4.1"}),
+			pvDriver: fssProvisioner,
+			cmData: map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				fssProvisioner:                "nfsvers=3",
+			},
+			configured: nvmeshOptions,
+			want:       []string{"ro", "nfsvers=4.1"},
+		},
+		{
+			name:       "fss reader on a PV without a CSI driver falls back to the selection's provisioner",
+			selection:  readerSelectionAnnotation(t, fssProvisioner, ModelCacheTransitionRWXReadOnly, nil),
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       []string{},
+		},
+		{
+			name:       "a driver with catalog reader options gets exactly those",
+			selection:  readerSelectionAnnotation(t, wekaProvisioner, ModelCacheTransitionROXReadOnly, []string{"ro"}),
+			pvDriver:   wekaProvisioner,
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       []string{"ro"},
+		},
+		{
+			name:       "fallback without a selection: nvmesh reader keeps the nvmesh options",
+			pvDriver:   NVMeshStorageClassProvisioner,
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       nvmeshOptions,
+		},
+		{
+			name:       "fallback without a selection: fss reader gets none of the nvmesh options",
+			pvDriver:   fssProvisioner,
+			cmData:     nvmeshMountOptionDefaults,
+			configured: nvmeshOptions,
+			want:       nil,
+		},
+		{
+			name:     "fallback without a selection: a driver's configmap entry is the whole set",
+			pvDriver: fssProvisioner,
+			cmData: map[string]string{
+				NVMeshStorageClassProvisioner: NVMeshCacheMountOptions,
+				fssProvisioner:                "ro",
+			},
+			configured: nvmeshOptions,
+			want:       []string{"ro"},
+		},
+		{
+			name:   "request without a selection uses the ConfigMap defaults",
+			cmData: nvmeshMountOptionDefaults,
+			want:   []string{"ro", "norecovery", "nouuid"},
+		},
+		{
+			name: "ephemeral selection uses the ConfigMap defaults",
+			selection: func() string {
+				raw, err := (&PersistedModelCacheStorageSelection{
+					Version:  ModelCacheStorageSelectionVersion,
+					Workflow: ModelCacheWorkflowHelm,
+					Mode:     ModelCacheSelectionEphemeral,
+				}).Marshal()
+				require.NoError(t, err)
+				return raw
+			}(),
+			cmData: nvmeshMountOptionDefaults,
+			want:   []string{"ro", "norecovery", "nouuid"},
+		},
+		{
+			name:      "invalid selection falls back to the ConfigMap defaults",
+			selection: "{",
+			cmData:    nvmeshMountOptionDefaults,
+			want:      []string{"ro", "norecovery", "nouuid"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The model cache class is NVMesh so the ConfigMap path has defaults to
+			// offer; the selection must be what stops them from applying.
+			objs := newMountOptionDefaultsObjects(NVMeshStorageClassProvisioner, tt.cmData)
+			c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(objs...).Build()
+			r := newMountOptionsReconciler(t, c, tt.configured)
+			pv := newReaderPVOnDriver(tt.pvDriver)
+
+			got, err := r.resolveReaderMountOptions(context.Background(), storageRequestWithSelection(tt.selection), pv)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestReconcileSecondaryPVMountOptions_SelectionDriven(t *testing.T) {
+	// The PV was created from the ConfigMap defaults; the request's selection
+	// now records a smaller catalog set, so the PV must follow the selection.
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "secondary-pv-test"},
+		Spec: corev1.PersistentVolumeSpec{
+			MountOptions: []string{"ro", "norecovery", "nouuid"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: NVMeshStorageClassProvisioner, VolumeHandle: "handle"},
+			},
+		},
+	}
+	objs := append(newMountOptionDefaultsObjects(NVMeshStorageClassProvisioner, nvmeshMountOptionDefaults), pv)
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(objs...).Build()
+	r := newMountOptionsReconciler(t, c, []string{"noatime"})
+	st := storageRequestWithSelection(readerSelectionAnnotation(t, NVMeshStorageClassProvisioner,
+		ModelCacheTransitionROXReadOnly, []string{"ro", "nouuid"}))
+
+	require.NoError(t, r.reconcileSecondaryPVMountOptions(context.Background(), st, pv))
+
+	got := &corev1.PersistentVolume{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: "secondary-pv-test"}, got))
+	assert.Equal(t, []string{"ro", "nouuid", "noatime"}, got.Spec.MountOptions)
+}
+
+func TestNewSharedFSReaderPVTakesMountOptionsFromSelection(t *testing.T) {
+	wekaProvisioner := "csi.weka.io"
+	// No ConfigMap entry exists for this provisioner, so without the selection
+	// the reader would get only the configured options.
+	c := fake.NewClientBuilder().
+		WithScheme(mgrScheme).
+		WithRESTMapper(newTestRESTMapper(mgrScheme)).
+		WithObjects(newMountOptionDefaultsObjects(wekaProvisioner, nvmeshMountOptionDefaults)...).
+		Build()
+	r := newMountOptionsReconciler(t, c, []string{"rw", "noatime"})
+
+	writerPV := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "writer-pv"},
+		Spec: corev1.PersistentVolumeSpec{
+			Capacity:     corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			MountOptions: []string{"rw"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{Driver: wekaProvisioner, VolumeHandle: "weka/v2/csivol-pvc-8e38c07d"},
+			},
+		},
+	}
+	st := storageRequestWithSelection(readerSelectionAnnotation(t, wekaProvisioner,
+		ModelCacheTransitionROXReadOnly, []string{"ro"}))
+	icmsReq := &nvcav2beta1.ICMSRequest{ObjectMeta: metav1.ObjectMeta{Name: "req", Namespace: "reader-ns"}}
+
+	roPV, err := r.newSharedFSReaderPV(context.Background(), st, icmsReq, writerPV, "ro-pvc")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ro"}, roPV.Spec.MountOptions,
+		"the catalog's reader options are the whole set; the configured options are not for this driver")
+	assert.True(t, roPV.Spec.CSI.ReadOnly)
+}
+
+// TestNewSharedFSReaderPVOnFSSGetsNoNVMeshOptions reproduces the Helm model
+// cache on OCI File Storage: the agent keeps the default NVMesh cache mount
+// options, the cluster's mount option ConfigMap has only the NVMesh entry, and
+// the derived reader PV is on fss.csi.oraclecloud.com. mount.nfs rejects
+// norecovery and nouuid, so the reader must get neither, with or without a
+// durable selection on the request.
+func TestNewSharedFSReaderPVOnFSSGetsNoNVMeshOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		selection string
+	}{
+		{name: "durable selection", selection: readerSelectionAnnotation(t, fssProvisioner,
+			ModelCacheTransitionRWXReadOnly, nil)},
+		{name: "no selection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().
+				WithScheme(mgrScheme).
+				WithRESTMapper(newTestRESTMapper(mgrScheme)).
+				WithObjects(newMountOptionDefaultsObjects(fssProvisioner, nvmeshMountOptionDefaults)...).
+				Build()
+			r := newMountOptionsReconciler(t, c, []string{"ro", "norecovery", "nouuid"})
+
+			writerPV := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "writer-pv"},
+				Spec: corev1.PersistentVolumeSpec{
+					Capacity:     corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+					MountOptions: []string{"hard", "nconnect=16", "local_lock=all"},
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       fssProvisioner,
+							VolumeHandle: "filesystem-id:10.0.0.1:/csi-fss-export",
+						},
+					},
+				},
+			}
+			st := storageRequestWithSelection(tc.selection)
+			icmsReq := &nvcav2beta1.ICMSRequest{ObjectMeta: metav1.ObjectMeta{Name: "req", Namespace: "reader-ns"}}
+
+			roPV, err := r.newSharedFSReaderPV(context.Background(), st, icmsReq, writerPV, "ro-pvc")
+			require.NoError(t, err)
+			assert.NotContains(t, roPV.Spec.MountOptions, "norecovery")
+			assert.NotContains(t, roPV.Spec.MountOptions, "nouuid")
+			assert.Empty(t, roPV.Spec.MountOptions,
+				"the catalog lists no reader options for this driver and it has no ConfigMap entry")
+			assert.True(t, roPV.Spec.CSI.ReadOnly, "the CSI source keeps the reader read-only")
+			assert.Equal(t, "filesystem-id:10.0.0.1:/csi-fss-export", roPV.Spec.CSI.VolumeHandle)
+		})
+	}
+}
+
+// TestReconcile_ModelCacheSharedFSWriterIdentity pins that the Helm
+// shared-filesystem writer honors the identity the agent persisted on the
+// request: root where the CSI driver skips fsGroup on ReadWriteMany claims,
+// the translator's non-root identity everywhere else.
+func TestReconcile_ModelCacheSharedFSWriterIdentity(t *testing.T) {
+	cases := []struct {
+		name         string
+		identity     string
+		wantUID      int64
+		wantNonRoot  *bool
+		wantExplicit bool
+	}{
+		{name: "root", identity: ModelCacheWriterIdentityRoot, wantUID: 0, wantNonRoot: ptrBool(false), wantExplicit: true},
+		{name: "fsgroup", identity: ModelCacheWriterIdentityFSGroup, wantUID: 65532},
+		{name: "legacy", identity: "", wantUID: 65532},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, c, _, _ := startModelCacheController(t, nvcaconfig.Config{})
+			require.NoError(t, c.Create(ctx, &storagev1.StorageClass{
+				ObjectMeta:  metav1.ObjectMeta{Name: HelmCacheSharedStorageClassName},
+				Provisioner: SMBCSIDriverName,
+			}))
+			cacheHandle := "sharedfsid" + tc.name
+			var annotations map[string]string
+			if tc.identity != "" {
+				annotations = map[string]string{ModelCacheStorageSelectionAnnotationKey: sharedFSSelectionAnnotation(t, tc.identity)}
+			}
+			createSharedFSModelCacheRequestWithAnnotations(t, ctx, c, cacheHandle, "sr-sharedfs-"+tc.name, annotations)
+
+			initJob := &batchv1.Job{}
+			assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+				assert.NoError(ct, c.Get(ctx, client.ObjectKey{Name: "writer-job-" + cacheHandle, Namespace: ModelCacheInitNamespace}, initJob))
+			}, 5*time.Second, 50*time.Millisecond)
+
+			var writer *corev1.Container
+			for i := range initJob.Spec.Template.Spec.Containers {
+				if MountsSharedClaimReadWrite(&initJob.Spec.Template.Spec.Containers[i]) {
+					writer = &initJob.Spec.Template.Spec.Containers[i]
+				}
+			}
+			require.NotNil(t, writer, "the translator's writer container mounts the model volume read-write")
+			require.NotNil(t, writer.SecurityContext)
+			require.NotNil(t, writer.SecurityContext.RunAsUser)
+			assert.EqualValues(t, tc.wantUID, *writer.SecurityContext.RunAsUser)
+			if tc.wantExplicit {
+				require.NotNil(t, writer.SecurityContext.RunAsNonRoot)
+				assert.Equal(t, *tc.wantNonRoot, *writer.SecurityContext.RunAsNonRoot)
+			} else {
+				assert.Nil(t, writer.SecurityContext.RunAsNonRoot, "the translator sets no container-level runAsNonRoot")
+			}
+			// Readers never gain privileges whatever the writer runs as.
+			if fsGroup := initJob.Spec.Template.Spec.SecurityContext.FSGroup; assert.NotNil(t, fsGroup) {
+				assert.EqualValues(t, 65532, *fsGroup, "the translator's fsGroup is kept")
+			}
+		})
+	}
+}
+
+func ptrBool(b bool) *bool { return &b }
+
+func TestLegacyReaderMountOptions(t *testing.T) {
+	const fss = "fss.csi.oraclecloud.com"
+	nvmesh := []string{"ro", "norecovery", "nouuid"}
+	tests := []struct {
+		name        string
+		driver      string
+		configured  []string
+		wantKept    []string
+		wantDropped []string
+	}{
+		{"nvmesh keeps every option", NVMeshStorageClassProvisioner, nvmesh, nvmesh, nil},
+		{"unknown driver keeps every option", "", nvmesh, nvmesh, nil},
+		{"another driver drops the nvmesh-only options", fss, nvmesh, []string{"ro"}, []string{"norecovery", "nouuid"}},
+		{"another driver keeps a compatible override", fss, []string{"ro", "sec=krb5p"},
+			[]string{"ro", "sec=krb5p"}, nil},
+		{"nothing configured", fss, nil, nil, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			kept, dropped := LegacyReaderMountOptions(tt.driver, tt.configured)
+			assert.Equal(t, tt.wantKept, kept)
+			assert.Equal(t, tt.wantDropped, dropped)
+		})
+	}
 }

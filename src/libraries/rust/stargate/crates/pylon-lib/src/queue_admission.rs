@@ -18,13 +18,21 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use reqwest::header::HeaderMap;
-use stargate_protocol::common::{queue_time_delta_ms, valid_last_mean_input_tps};
+use stargate_protocol::common::{
+    has_available_engine_slot, queue_time_delta_ms, valid_last_mean_input_tps,
+};
 use stargate_protocol::tunnel_contract::HEADER_STARGATE_EXPECTED_QUEUE_MS;
 
 use crate::request_observer::{RequestObservation, RequestObservationState, RequiredTunnelHeaders};
 use crate::runtime_state::ModelGeneration;
 
-pub(crate) const RETRY_REASON_QUEUE_ESTIMATE_MISMATCH: &str = "queue_estimate_mismatch";
+/// Stargate's queue estimate comes from a snapshot that is up to about a
+/// second old, and several Stargates can release requests to one backend at
+/// once, so Pylon's local queue routinely runs ahead of it under load. Only
+/// reroute when the estimate is clearly wrong: at least this much longer...
+pub const DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS: u64 = 10_000;
+/// ...and at least this many times Stargate's estimate.
+pub const DEFAULT_QUEUE_MISMATCH_TOLERANCE_FACTOR: f64 = 4.0;
 
 #[derive(Debug, Clone)]
 pub struct PylonQueueMismatchRetryConfig {
@@ -34,12 +42,25 @@ pub struct PylonQueueMismatchRetryConfig {
     pub retry_after_ms: Option<u64>,
 }
 
+#[cfg(test)]
+impl PylonQueueMismatchRetryConfig {
+    /// Thresholds small enough that tests trigger a mismatch with a few queued
+    /// tokens.
+    pub(crate) fn strict() -> Self {
+        Self {
+            min_delta_ms: 25,
+            tolerance_factor: 1.25,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for PylonQueueMismatchRetryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_delta_ms: 25,
-            tolerance_factor: 1.25,
+            min_delta_ms: DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS,
+            tolerance_factor: DEFAULT_QUEUE_MISMATCH_TOLERANCE_FACTOR,
             retry_after_ms: None,
         }
     }
@@ -60,6 +81,7 @@ struct QueueAdmissionState {
 #[derive(Debug, Default)]
 struct QueueModelState {
     last_mean_input_tps: Option<f64>,
+    input_tps_from_seed: bool,
     phase_requests: [usize; 3],
     // Exact totals keep public saturation from making exclusion or removal lossy.
     total_input_tokens: u128,
@@ -173,6 +195,10 @@ pub(crate) enum QueueAdmissionDecision {
     UnknownLocalEstimate {
         expected_ms: u64,
     },
+    UnmeasuredRate {
+        expected_ms: u64,
+        actual_ms: u64,
+    },
     Disabled,
 }
 
@@ -184,6 +210,7 @@ impl QueueAdmissionDecision {
             Self::Rejected { .. } => "rejected",
             Self::MissingEstimate => "missing_estimate",
             Self::UnknownLocalEstimate { .. } => "unknown_local_estimate",
+            Self::UnmeasuredRate { .. } => "unmeasured_rate",
         }
     }
 
@@ -191,14 +218,17 @@ impl QueueAdmissionDecision {
         match self {
             Self::Accepted { expected_ms, .. }
             | Self::Rejected { expected_ms, .. }
-            | Self::UnknownLocalEstimate { expected_ms } => Some(*expected_ms),
+            | Self::UnknownLocalEstimate { expected_ms }
+            | Self::UnmeasuredRate { expected_ms, .. } => Some(*expected_ms),
             _ => None,
         }
     }
 
     pub(crate) fn actual_ms(&self) -> Option<u64> {
         match self {
-            Self::Accepted { actual_ms, .. } | Self::Rejected { actual_ms, .. } => Some(*actual_ms),
+            Self::Accepted { actual_ms, .. }
+            | Self::Rejected { actual_ms, .. }
+            | Self::UnmeasuredRate { actual_ms, .. } => Some(*actual_ms),
             _ => None,
         }
     }
@@ -226,14 +256,13 @@ impl LiveRequestState {
         &self,
         generation: &ModelGeneration,
         last_mean_input_tps: f64,
+        input_tps_from_seed: bool,
     ) {
         let mut state = self.inner.lock();
         if valid_last_mean_input_tps(last_mean_input_tps) {
-            state
-                .models
-                .entry(generation.clone())
-                .or_default()
-                .last_mean_input_tps = Some(last_mean_input_tps);
+            let model = state.models.entry(generation.clone()).or_default();
+            model.last_mean_input_tps = Some(last_mean_input_tps);
+            model.input_tps_from_seed = input_tps_from_seed;
         } else if let Some(model) = state.models.get_mut(generation) {
             model.last_mean_input_tps = None;
             state.remove_model_if_unused(generation);
@@ -256,7 +285,11 @@ impl LiveRequestState {
 
     #[cfg(test)]
     pub(crate) fn update_model_throughput(&self, model_id: &str, last_mean_input_tps: f64) {
-        self.update_generation_throughput(&ModelGeneration::new(model_id, 0), last_mean_input_tps);
+        self.update_generation_throughput(
+            &ModelGeneration::new(model_id, 0),
+            last_mean_input_tps,
+            false,
+        );
     }
 
     #[cfg(test)]
@@ -271,6 +304,7 @@ impl LiveRequestState {
             required,
             Some(&ModelGeneration::new(required.model_id.clone(), 0)),
             headers,
+            None,
         )
     }
 
@@ -280,6 +314,7 @@ impl LiveRequestState {
         required: &RequiredTunnelHeaders,
         generation: Option<&ModelGeneration>,
         headers: &HeaderMap,
+        max_engine_concurrency: Option<u64>,
     ) -> QueueAdmissionDecision {
         if !config.enabled {
             return QueueAdmissionDecision::Disabled;
@@ -291,7 +326,7 @@ impl LiveRequestState {
         else {
             return QueueAdmissionDecision::MissingEstimate;
         };
-        let actual_ms = {
+        let local_estimate = {
             let state = self.inner.lock();
             generation.and_then(|generation| {
                 state.models.get(generation).and_then(|model| {
@@ -303,16 +338,27 @@ impl LiveRequestState {
                             LiveRequest::Observed(_) => None,
                         })
                         .filter(|request| request.generation == *generation);
-                    model.queue_estimate_ms_for_priority_excluding(
-                        required.queue_priority(),
-                        excluded_request,
-                    )
+                    model
+                        .queue_estimate_ms_for_priority_excluding(
+                            required.queue_priority(),
+                            excluded_request,
+                            max_engine_concurrency,
+                        )
+                        .map(|actual_ms| (actual_ms, model.input_tps_from_seed))
                 })
             })
         };
-        let Some(actual_ms) = actual_ms else {
+        let Some((actual_ms, input_tps_from_seed)) = local_estimate else {
             return QueueAdmissionDecision::UnknownLocalEstimate { expected_ms };
         };
+        // A seeded rate is a guess, so a gap to Stargate's estimate does not
+        // show that Stargate is wrong. Admit until a request measures the rate.
+        if input_tps_from_seed {
+            return QueueAdmissionDecision::UnmeasuredRate {
+                expected_ms,
+                actual_ms,
+            };
+        }
         let threshold_ms = mismatch_threshold_ms(expected_ms, config);
         if actual_ms > threshold_ms {
             QueueAdmissionDecision::Rejected {
@@ -697,7 +743,19 @@ impl QueueModelState {
         &self,
         priority: u32,
         excluded_request: Option<&TrackedPromptRequest>,
+        max_engine_concurrency: Option<u64>,
     ) -> Option<u64> {
+        let active_requests = self
+            .phase_requests
+            .iter()
+            .try_fold(0usize, |total, count| total.checked_add(*count))
+            .expect("model running request count overflowed")
+            .saturating_sub(usize::from(excluded_request.is_some()));
+        if max_engine_concurrency
+            .is_some_and(|limit| has_available_engine_slot(saturated_u64(active_requests), limit))
+        {
+            return Some(0);
+        }
         let last_mean_input_tps = self.last_mean_input_tps?;
         let mut input_tokens = self
             .prompt_work_by_priority
@@ -1006,8 +1064,74 @@ mod tests {
     }
 
     #[test]
+    fn admission_uses_live_capacity_including_decode_and_excludes_its_own_reservation() {
+        let runtime = crate::PylonRuntimeState::new(
+            stargate_proto::pb::InferenceServerStatus::Active,
+            &["model-a".to_string()],
+        );
+        runtime.set_model_stats(
+            "model-a",
+            crate::CurrentModelStats {
+                last_mean_input_tps: 8_000.0,
+                max_engine_concurrency: Some(25),
+                ..Default::default()
+            },
+        );
+        let mut prefill = runtime.track_request(&required("prefill", 0, 80_000));
+        prefill.on_backend_submission();
+        let _decode: Vec<_> = (0..23)
+            .map(|index| {
+                let mut guard = runtime.track_request(&required(&format!("decode-{index}"), 0, 10));
+                guard.observe_output();
+                guard
+            })
+            .collect();
+        let incoming = required("incoming", 0, 120_000);
+        let _incoming = runtime.track_request(&incoming);
+        let generation = runtime.current_generation("model-a").unwrap();
+        let evaluate = || {
+            runtime.evaluate_generation_queue_admission(
+                &PylonQueueMismatchRetryConfig::strict(),
+                &incoming,
+                Some(&generation),
+                &headers_with_expected("0"),
+            )
+        };
+        assert_eq!(evaluate().actual_ms(), Some(0));
+        assert!(matches!(
+            evaluate(),
+            QueueAdmissionDecision::Accepted { .. }
+        ));
+
+        // The next pending assignment consumes the last free slot. Decode
+        // requests still occupy slots even though they have no prompt backlog.
+        let pending = runtime.track_request(&required("pending", 0, 8_000));
+        assert_eq!(evaluate(), rejected(11_000));
+        drop(pending);
+        assert_eq!(evaluate().actual_ms(), Some(0));
+
+        // A withdrawn capacity report must restore conservative queue handling.
+        runtime.set_model_stats(
+            "model-a",
+            crate::CurrentModelStats {
+                last_mean_input_tps: 8_000.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(evaluate(), rejected(10_000));
+    }
+
+    #[test]
+    fn default_threshold_tolerates_stale_router_estimates() {
+        let config = PylonQueueMismatchRetryConfig::default();
+        assert_eq!(mismatch_threshold_ms(0, &config), 10_000);
+        assert_eq!(mismatch_threshold_ms(1_000, &config), 11_000);
+        assert_eq!(mismatch_threshold_ms(5_000, &config), 20_000);
+    }
+
+    #[test]
     fn threshold_helper_accepts_at_threshold_and_rejects_above() {
-        let mut config = PylonQueueMismatchRetryConfig::default();
+        let mut config = PylonQueueMismatchRetryConfig::strict();
         let threshold = mismatch_threshold_ms(100, &config);
         assert_eq!(threshold, 125);
         assert!(126 > threshold);
@@ -1168,7 +1292,7 @@ mod tests {
         );
         assert_eq!(
             live_requests.evaluate(
-                &PylonQueueMismatchRetryConfig::default(),
+                &PylonQueueMismatchRetryConfig::strict(),
                 &required("req-new", 0, 1),
                 &headers_with_expected("0"),
             ),
@@ -1188,7 +1312,7 @@ mod tests {
         assert_eq!(snapshot.queued_input_size, u64::MAX);
         assert_eq!(
             live_requests.evaluate(
-                &PylonQueueMismatchRetryConfig::default(),
+                &PylonQueueMismatchRetryConfig::strict(),
                 &current,
                 &headers_with_expected("0"),
             ),
@@ -1211,14 +1335,14 @@ mod tests {
     #[test]
     fn admission_transitions_from_unknown_to_rejected_after_throughput_update() {
         let live_requests = LiveRequestState::default();
-        let config = PylonQueueMismatchRetryConfig::default();
+        let config = PylonQueueMismatchRetryConfig::strict();
         let request = required("req-inflight", 0, 100);
         let _guard = live_requests.track_request(&request);
         let incoming = required("req-new", 0, 1);
         let headers = headers_with_expected("0");
 
         assert_eq!(
-            live_requests.evaluate_generation(&config, &incoming, None, &headers),
+            live_requests.evaluate_generation(&config, &incoming, None, &headers, None),
             QueueAdmissionDecision::UnknownLocalEstimate { expected_ms: 0 }
         );
         assert_eq!(
@@ -1236,7 +1360,7 @@ mod tests {
     #[test]
     fn admission_excludes_current_request_even_when_observed_before_evaluation() {
         let live_requests = LiveRequestState::default();
-        let config = PylonQueueMismatchRetryConfig::default();
+        let config = PylonQueueMismatchRetryConfig::strict();
         let current = required("req-current", 0, 10);
         let _guard = live_requests.track_request(&current);
         live_requests.update_model_throughput("model-a", 100.0);
@@ -1259,7 +1383,7 @@ mod tests {
         let _guard = live_requests.track_request(&inflight);
         let config = PylonQueueMismatchRetryConfig {
             enabled: false,
-            ..PylonQueueMismatchRetryConfig::default()
+            ..PylonQueueMismatchRetryConfig::strict()
         };
 
         let decision = live_requests.evaluate(
@@ -1274,7 +1398,7 @@ mod tests {
     #[test]
     fn admission_accepts_missing_or_invalid_expected_queue_header() {
         let live_requests = LiveRequestState::default();
-        let config = PylonQueueMismatchRetryConfig::default();
+        let config = PylonQueueMismatchRetryConfig::strict();
         let incoming = required("req-new", 0, 1);
         for headers in [HeaderMap::new(), headers_with_expected("nope")] {
             assert_eq!(

@@ -62,12 +62,16 @@ import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.resttestclient.TestRestTemplate;
@@ -596,6 +600,55 @@ class FunctionsWithLlmModelsTest {
     }
 
     @Test
+    void shouldStoreRoutingExpressionsWithoutOuterSpacesOnCreateAndUpdate() {
+        var functionName = TEST_FUNCTION_NAME + "-" + Instant.now().toEpochMilli();
+        var storedRoutingMethod = "Pulsar_Wait_And_Widen; seed=stable-a;n=2";
+        var function = createInitialLlmFunction(
+                functionName, "1-M", "  " + storedRoutingMethod + "  ");
+
+        assertThat(function.models().getFirst().getLlmConfig().getRoutingMethod())
+                .isEqualTo(storedRoutingMethod);
+        assertLlmConfigPersisted(function.versionId(), "1-M", storedRoutingMethod);
+
+        // A different value forces the sibling write, which stores the trimmed form too.
+        var secondRoutingMethod = "wait-and-widen;n=3";
+        var secondVersion = createAdditionalLlmFunctionVersion(
+                function.id(), functionName, "1-M", " " + secondRoutingMethod + " ");
+        assertThat(secondVersion.models().getFirst().getLlmConfig().getRoutingMethod())
+                .isEqualTo(secondRoutingMethod);
+        assertLlmConfigPersisted(function.versionId(), "1-M", secondRoutingMethod);
+        assertLlmConfigPersisted(secondVersion.versionId(), "1-M", secondRoutingMethod);
+
+        // Unknown method and parameter: well formed, so it persists; the router owns semantics.
+        var updatedRoutingMethod = "fastest;widen=2";
+        var updateToken = MOCK_OAUTH2_TOKEN_SERVER.getJwt(
+                TEST_CLIENT_SUBJECT, List.of(SCOPE_UPDATE_FUNCTION), 100);
+        var updateRequest = UpdateFunctionRequest.builder()
+                .modelUpdates(List.of(UpdateFunctionRequest.ModelUpdateDto.builder()
+                        .modelName(TEST_LLM_MODEL_NAME)
+                        .llmConfig(UpdateFunctionRequest.LlmConfigUpdateDto.builder()
+                                .routingMethod(" " + updatedRoutingMethod + " ")
+                                .build())
+                        .build()))
+                .build();
+        var updateEntity = RequestEntity.put(URI.create("/v2/nvcf/functions/" + function.id()
+                        + "/versions/" + function.versionId()))
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + updateToken)
+                .body(updateRequest);
+
+        var response = testRestTemplate.exchange(updateEntity, FunctionResponse.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).isNotNull();
+        var updatedModel = response.getBody().function().models().getFirst();
+        assertThat(updatedModel.getLlmConfig().getRoutingMethod())
+                .isEqualTo(updatedRoutingMethod);
+        assertLlmConfigPersisted(function.versionId(), "1-M", updatedRoutingMethod);
+        assertLlmConfigPersisted(secondVersion.versionId(), "1-M", updatedRoutingMethod);
+    }
+
+    @Test
     void shouldRejectCreateWithInvalidRoutingMethod() {
         var createToken = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
                                                           List.of(SCOPE_REGISTER_FUNCTION), 100);
@@ -605,7 +658,7 @@ class FunctionsWithLlmModelsTest {
                 .inferenceUrl(TEST_INFERENCE_URL)
                 .inferencePort(TEST_INFERENCE_PORT)
                 .functionType(FunctionTypeEnum.LLM)
-                .models(List.of(llmModel("1-M", "not-a-method")))
+                .models(List.of(llmModel("1-M", "pulsar,seed=x")))
                 .build();
         var createEntity = RequestEntity.post(URI.create("/v2/nvcf/functions"))
                 .contentType(MediaType.APPLICATION_JSON)
@@ -615,7 +668,36 @@ class FunctionsWithLlmModelsTest {
         var response = testRestTemplate.exchange(createEntity, String.class);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(response.getBody()).contains("llmConfig.routingMethod");
+        assertThat(response.getBody()).contains(
+                "llmConfig.routingMethod", TEST_LLM_MODEL_NAME, "commas are not allowed");
+    }
+
+    @Test
+    void shouldRejectVersionCreateWithInvalidRoutingMethod() {
+        var functionName = TEST_FUNCTION_NAME + "-" + Instant.now().toEpochMilli();
+        var function = createInitialLlmFunction(functionName, "1-M", "round-robin");
+
+        var createToken = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
+                                                          List.of(SCOPE_REGISTER_FUNCTION), 100);
+        var createRequest = CreateFunctionRequest.builder()
+                .name(functionName)
+                .containerImage(TEST_NGC_CONTAINER_IMAGE)
+                .inferenceUrl(TEST_INFERENCE_URL)
+                .inferencePort(TEST_INFERENCE_PORT)
+                .functionType(FunctionTypeEnum.LLM)
+                .models(List.of(llmModel("1-M", "pulsar;seed=")))
+                .build();
+        var createEntity = RequestEntity.post(URI.create(
+                        "/v2/nvcf/functions/" + function.id() + "/versions"))
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + createToken)
+                .body(createRequest);
+
+        var response = testRestTemplate.exchange(createEntity, String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getBody()).contains(
+                "llmConfig.routingMethod", TEST_LLM_MODEL_NAME, "must be key=value");
     }
 
     @Test
@@ -652,7 +734,7 @@ class FunctionsWithLlmModelsTest {
                 .modelUpdates(List.of(UpdateFunctionRequest.ModelUpdateDto.builder()
                         .modelName(TEST_LLM_MODEL_NAME)
                         .llmConfig(UpdateFunctionRequest.LlmConfigUpdateDto.builder()
-                                .routingMethod("not-a-method")
+                                .routingMethod("pulsar;n=?1")
                                 .build())
                         .build()))
                 .build();
@@ -665,7 +747,8 @@ class FunctionsWithLlmModelsTest {
         var response = testRestTemplate.exchange(updateEntity, String.class);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(response.getBody()).contains("llmConfig.routingMethod");
+        assertThat(response.getBody()).contains(
+                "llmConfig.routingMethod", TEST_LLM_MODEL_NAME, "value for 'n'");
     }
 
     @Test
@@ -693,6 +776,63 @@ class FunctionsWithLlmModelsTest {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody()).contains("llmConfig.tokenRateLimit");
+    }
+
+    static Stream<Arguments> invalidModelUpdates() {
+        var immutableFields =
+                "'llmConfig.uris' and 'llmConfig.tokenizer' cannot be changed after creation";
+        var routingOnly = UpdateFunctionRequest.LlmConfigUpdateDto.builder()
+                .routingMethod("round-robin")
+                .build();
+        return Stream.of(
+                Arguments.of("llmConfig.uris set",
+                             List.of(modelUpdate(UpdateFunctionRequest.LlmConfigUpdateDto.builder()
+                                                         .uris(List.of("/v1/responses"))
+                                                         .build())),
+                             immutableFields),
+                Arguments.of("llmConfig.tokenizer set",
+                             List.of(modelUpdate(UpdateFunctionRequest.LlmConfigUpdateDto.builder()
+                                                         .tokenizer("meta-llama-tokenizer")
+                                                         .build())),
+                             immutableFields),
+                Arguments.of("empty llmConfig",
+                             List.of(modelUpdate(
+                                     UpdateFunctionRequest.LlmConfigUpdateDto.builder().build())),
+                             "at least one of 'tokenRateLimit' or 'routingMethod' must be specified"),
+                Arguments.of("duplicate modelName",
+                             List.of(modelUpdate(routingOnly), modelUpdate(routingOnly)),
+                             "duplicate model names are not allowed in 'modelUpdates'"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("invalidModelUpdates")
+    void shouldRejectInvalidModelUpdatesWithValidatorMessage(
+            String name, List<UpdateFunctionRequest.ModelUpdateDto> modelUpdates,
+            String expectedMessage) {
+        var functionName = TEST_FUNCTION_NAME + "-" + Instant.now().toEpochMilli();
+        var function = createInitialLlmFunction(functionName, "1-M", "round-robin");
+
+        var updateToken = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
+                                                          List.of(SCOPE_UPDATE_FUNCTION), 100);
+        var updateEntity = RequestEntity.put(URI.create("/v2/nvcf/functions/" + function.id()
+                                                        + "/versions/" + function.versionId()))
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Authorization", "Bearer " + updateToken)
+                .body(UpdateFunctionRequest.builder().modelUpdates(modelUpdates).build());
+
+        var response = testRestTemplate.exchange(updateEntity, String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        var detail = JsonMapper.builder().build().readTree(response.getBody()).get("detail");
+        assertThat(detail.asString()).contains(expectedMessage);
+    }
+
+    private static UpdateFunctionRequest.ModelUpdateDto modelUpdate(
+            UpdateFunctionRequest.LlmConfigUpdateDto llmConfig) {
+        return UpdateFunctionRequest.ModelUpdateDto.builder()
+                .modelName(TEST_LLM_MODEL_NAME)
+                .llmConfig(llmConfig)
+                .build();
     }
 
     private void assertLlmConfigPersisted(UUID versionId, String tokenRateLimit,
@@ -725,4 +865,5 @@ class FunctionsWithLlmModelsTest {
                         .build())
                 .build();
     }
+
 }

@@ -21,7 +21,7 @@ go_library(
         "nvcf_metrics.go",
         "progress_tracker.go",
     ],
-    importpath = "github.com/NVIDIA/nvcf/src/libraries/go/worker/metrics/nvcf",
+    importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/metrics/nvcf",
     visibility = ["//visibility:public"],
     deps = [
         "//src/libraries/go/worker/metrics",
@@ -40,6 +40,7 @@ go_test(
     deps = [
         "//src/libraries/go/worker/metrics",
         "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_prometheus_client_golang//prometheus/testutil",
         "@com_github_prometheus_client_model//go",
         "@com_github_stretchr_testify//require",
     ],

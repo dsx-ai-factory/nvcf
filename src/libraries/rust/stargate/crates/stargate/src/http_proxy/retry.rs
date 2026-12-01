@@ -16,13 +16,17 @@
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderName, StatusCode};
-use stargate_protocol::tunnel_contract::{HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE};
+use stargate_protocol::tunnel_contract::{
+    HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
+    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+    RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
+    RETRY_REASON_UPSTREAM_UNAVAILABLE,
+};
 
 mod replay;
 
 pub(super) use replay::{ReplayReadiness, ReplayableRequestBody};
 
-const RETRY_REASON_QUEUE_ESTIMATE_MISMATCH: &str = "queue_estimate_mismatch";
 const RETRY_REASON_RETRYABLE_PROXY_ERROR: &str = "retryable_proxy_error";
 const DEFAULT_RETRY_BUDGET_MS_HEADER: &str = "x-stargate-max-wait-ms";
 const DEFAULT_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -64,6 +68,7 @@ pub(super) enum RetryDecision<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FinalRetryDisposition {
     PassThrough,
+    AmbiguousDelivery,
     Exhausted(String),
     ReplayIncomplete(String),
     PayloadTooLarge(Option<String>),
@@ -73,6 +78,7 @@ impl FinalRetryDisposition {
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::PassThrough => "pass_through",
+            Self::AmbiguousDelivery => "ambiguous_delivery",
             Self::Exhausted(_) => "retry_exhausted",
             Self::ReplayIncomplete(_) => "replay_incomplete",
             Self::PayloadTooLarge(_) => "payload_too_large",
@@ -82,6 +88,7 @@ impl FinalRetryDisposition {
     pub(super) fn retry_reason(&self) -> Option<&str> {
         match self {
             Self::PassThrough => None,
+            Self::AmbiguousDelivery => Some("request_may_have_been_applied"),
             Self::Exhausted(reason) | Self::ReplayIncomplete(reason) => Some(reason),
             Self::PayloadTooLarge(reason) => reason.as_deref(),
         }
@@ -135,6 +142,7 @@ pub(super) fn decide_proxy_error_retry(
     retry: &ProxyRetryConfig,
     retry_budget_remaining: bool,
     connect_retries: u32,
+    request_body_started: bool,
     replay_readiness: ReplayReadiness,
 ) -> RetryDecision<()> {
     if !matches!(
@@ -142,6 +150,9 @@ pub(super) fn decide_proxy_error_retry(
         StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
     ) {
         return RetryDecision::Final(FinalRetryDisposition::PassThrough);
+    }
+    if request_body_started && matches!(replay_readiness, ReplayReadiness::Ready) {
+        return RetryDecision::Final(FinalRetryDisposition::AmbiguousDelivery);
     }
     if !retry_budget_remaining {
         return retry_exhausted("retry_budget_exhausted");
@@ -166,11 +177,38 @@ fn should_retry_upstream_response(
     headers: &HeaderMap,
     retry: &ProxyRetryConfig,
 ) -> bool {
-    retry.retryable_status_codes.contains(&status)
-        && match header_str(headers, HEADER_STARGATE_RETRYABLE) {
-            Some(retryable) => retryable.eq_ignore_ascii_case("true"),
-            None => !retry.require_pylon_retry_signal,
+    match header_str(headers, HEADER_STARGATE_RETRYABLE) {
+        // Pylon decides which model server errors are safe to retry.
+        Some(retryable) => !status.is_success() && retryable.eq_ignore_ascii_case("true"),
+        None => {
+            !headers.contains_key(HEADER_STARGATE_RETRYABLE)
+                && !retry.require_pylon_retry_signal
+                && retry.retryable_status_codes.contains(&status)
         }
+    }
+}
+
+/// Whether Pylon marked a model server error, rather than its own rejection.
+/// The client gets the model server's answer when no other instance is left.
+pub(super) fn is_model_server_error_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        RETRY_REASON_UPSTREAM_OVERLOADED
+            | RETRY_REASON_UPSTREAM_UNAVAILABLE
+            | RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED
+    )
+}
+
+pub(super) fn is_internal_capacity_rejection(status: StatusCode, headers: &HeaderMap) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) && header_str(headers, HEADER_STARGATE_RETRYABLE)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        && matches!(
+            header_str(headers, HEADER_STARGATE_RETRY_REASON),
+            Some(RETRY_REASON_QUEUE_ESTIMATE_MISMATCH | RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED)
+        )
 }
 
 pub(super) fn should_release_queue_mismatch_reservation(
@@ -221,7 +259,9 @@ fn retry_reason_from_headers(headers: &HeaderMap) -> String {
 }
 
 pub(super) fn header_str<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
-    headers.get(name)?.to_str().ok()
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
 fn retry_exhausted<T>(reason: impl Into<String>) -> RetryDecision<T> {
@@ -233,6 +273,7 @@ mod tests {
     use super::*;
 
     use axum::http::HeaderValue;
+    use stargate_protocol::tunnel_contract::RETRY_REASON_UPSTREAM_ADMISSION_REJECTED;
 
     fn retry_headers(retryable: &'static str, reason: Option<&'static str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
@@ -259,6 +300,98 @@ mod tests {
     }
 
     #[test]
+    fn completed_body_does_not_authorize_retry_after_submission() {
+        let retry = ProxyRetryConfig::default();
+        for status in [
+            StatusCode::BAD_GATEWAY,
+            StatusCode::GATEWAY_TIMEOUT,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            for (budget_remaining, connect_retries) in [
+                (true, 0),
+                (false, 0),
+                (true, retry.max_connect_retries),
+                (false, retry.max_connect_retries),
+            ] {
+                assert_eq!(
+                    decide_proxy_error_retry(
+                        status,
+                        &retry,
+                        budget_remaining,
+                        connect_retries,
+                        true,
+                        ReplayReadiness::Ready,
+                    ),
+                    RetryDecision::Final(FinalRetryDisposition::AmbiguousDelivery),
+                    "status={status}, budget_remaining={budget_remaining}, connect_retries={connect_retries}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_rejection_requires_trusted_admission_metadata() {
+        for reason in [
+            RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+            RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
+        ] {
+            let headers = retry_headers("true", Some(reason));
+            for status in [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                assert!(is_internal_capacity_rejection(status, &headers));
+            }
+            assert!(!is_internal_capacity_rejection(StatusCode::OK, &headers));
+        }
+        for headers in [
+            HeaderMap::new(),
+            retry_headers("true", Some(RETRY_REASON_UPSTREAM_ADMISSION_REJECTED)),
+            retry_headers("false", Some(RETRY_REASON_QUEUE_ESTIMATE_MISMATCH)),
+            retry_headers("true", Some("local_connect_failure")),
+            retry_headers("true", Some("model_generation_unavailable")),
+            retry_headers("true", None),
+        ] {
+            for status in [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ] {
+                assert!(!is_internal_capacity_rejection(status, &headers));
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_or_malformed_retry_permission_cannot_authorize_replay() {
+        for require_pylon_retry_signal in [true, false] {
+            let retry = ProxyRetryConfig {
+                require_pylon_retry_signal,
+                ..ProxyRetryConfig::default()
+            };
+            let mut headers = retry_headers("true", Some(RETRY_REASON_QUEUE_ESTIMATE_MISMATCH));
+            headers.append(HEADER_STARGATE_RETRYABLE, HeaderValue::from_static("false"));
+            assert!(!should_retry_upstream_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                &retry
+            ));
+            assert!(!is_internal_capacity_rejection(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers
+            ));
+            headers.insert(
+                HEADER_STARGATE_RETRYABLE,
+                HeaderValue::from_bytes(b"\xff").unwrap(),
+            );
+            assert!(!should_retry_upstream_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                &retry
+            ));
+        }
+    }
+
+    #[test]
     fn retry_requires_explicit_pylon_signal_by_default() {
         let retry = ProxyRetryConfig::default();
         let bare_headers = HeaderMap::new();
@@ -277,12 +410,22 @@ mod tests {
     }
 
     #[test]
-    fn retry_signal_is_ignored_for_non_retryable_status() {
+    fn pylon_retry_signal_decides_for_error_statuses() {
         let retry = ProxyRetryConfig::default();
         let headers = retry_headers("true", None);
 
+        for status in [529, 503, 404] {
+            assert!(
+                should_retry_upstream_response(
+                    StatusCode::from_u16(status).unwrap(),
+                    &headers,
+                    &retry
+                ),
+                "{status}"
+            );
+        }
         assert!(!should_retry_upstream_response(
-            StatusCode::BAD_REQUEST,
+            StatusCode::OK,
             &headers,
             &retry
         ));
@@ -298,6 +441,10 @@ mod tests {
         ));
         assert!(!should_release_queue_mismatch_reservation(
             StatusCode::SERVICE_UNAVAILABLE,
+            &headers
+        ));
+        assert!(!should_release_queue_mismatch_reservation(
+            StatusCode::INTERNAL_SERVER_ERROR,
             &headers
         ));
 
@@ -409,6 +556,7 @@ mod tests {
                 &retry,
                 true,
                 0,
+                false,
                 ReplayReadiness::Ready,
             ),
             RetryDecision::Retry(())
@@ -425,6 +573,7 @@ mod tests {
                 &retry,
                 false,
                 0,
+                false,
                 ReplayReadiness::Ready,
             ),
             RetryDecision::Final(FinalRetryDisposition::Exhausted(
@@ -437,6 +586,7 @@ mod tests {
                 &retry,
                 true,
                 retry.max_connect_retries,
+                false,
                 ReplayReadiness::PayloadTooLarge,
             ),
             RetryDecision::Final(FinalRetryDisposition::Exhausted(
@@ -449,6 +599,7 @@ mod tests {
                 &retry,
                 true,
                 0,
+                false,
                 ReplayReadiness::PayloadTooLarge,
             ),
             RetryDecision::Final(FinalRetryDisposition::PassThrough)
@@ -465,6 +616,7 @@ mod tests {
                 &retry,
                 true,
                 0,
+                false,
                 ReplayReadiness::Incomplete,
             ),
             RetryDecision::Final(FinalRetryDisposition::ReplayIncomplete(

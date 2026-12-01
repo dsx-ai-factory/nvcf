@@ -19,16 +19,47 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/models"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/ratelimit"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
 
 var ErrProxyNotSupported = errors.New("openai proxy endpoints are not supported by this provider")
+
+// ErrStreamIncomplete marks a stream that failed after the upstream answered 200.
+var ErrStreamIncomplete = errors.New("upstream stream incomplete")
+
+// UpstreamStreamError is an error event the upstream sent in a chat, Responses,
+// or Messages stream after it answered 200. It unwraps to ErrStreamIncomplete.
+type UpstreamStreamError struct {
+	// Message is the upstream error message; empty when the event has no string message.
+	Message string
+	// Type, Param and Code are the event's error fields, nil when absent. Code
+	// is text: engines send the HTTP status as a number, OpenAI a string.
+	Type  *string
+	Param *string
+	Code  *string
+	// Status is the HTTP status that Code carries, or 0.
+	Status int
+	// Body is {"error":...} with the event's error object unchanged.
+	Body []byte
+}
+
+func (e *UpstreamStreamError) Error() string {
+	// Like UpstreamError, the log text carries no upstream text: engine error
+	// events can echo request content. The client still gets Message.
+	return fmt.Sprintf("%s: upstream error event", ErrStreamIncomplete)
+}
+
+func (e *UpstreamStreamError) Unwrap() error {
+	return ErrStreamIncomplete
+}
 
 type AdmissionPlan interface {
 	FinalizeTokens(
@@ -41,7 +72,11 @@ type AdmissionPlan interface {
 }
 
 type NormalizedRequest struct {
-	ChatRequest     *models.ChatCompletionRequest
+	ChatRequest *models.ChatCompletionRequest
+	// RawBody is the client's JSON body. When set, it is forwarded upstream with
+	// only gateway-owned fields rewritten, so fields ChatRequest does not model
+	// (for example chat_template_kwargs) still reach the backend.
+	RawBody         []byte
 	InputTokens     int
 	MaxOutputTokens int
 	AdmissionPlan   AdmissionPlan
@@ -49,7 +84,9 @@ type NormalizedRequest struct {
 
 type StreamEvent struct {
 	Chunk *models.ChatCompletionChunk
-	Err   error
+	// Raw is the upstream chunk JSON that Chunk was decoded from.
+	Raw json.RawMessage
+	Err error
 }
 
 type ProxyRequest struct {
@@ -58,6 +95,9 @@ type ProxyRequest struct {
 	RawQuery string
 	Header   http.Header
 	Body     io.ReadCloser
+	// ContentLength is the Body length in bytes. Zero or less leaves the
+	// framing to net/http, which sends a non-empty unknown-length body chunked.
+	ContentLength int64
 	// InputTokens and TokenEstimate are forwarded as Stargate proxy headers when
 	// known. Stargate requires X-Input-Tokens for native /v1/responses and
 	// /v1/embeddings routing metadata.
@@ -77,6 +117,8 @@ type InferenceProvider interface {
 		reqCtx *requestctx.RequestContext,
 		request *NormalizedRequest,
 	) (*models.ChatCompletionResponse, error)
+	// Stream returns events until the upstream stream ends. Callers must read the
+	// channel until it is closed: some sends block, and the upstream body stays open.
 	Stream(
 		ctx context.Context,
 		reqCtx *requestctx.RequestContext,

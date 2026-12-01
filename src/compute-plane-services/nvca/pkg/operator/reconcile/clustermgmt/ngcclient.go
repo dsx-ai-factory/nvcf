@@ -23,6 +23,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -30,16 +31,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	cmnhttp "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/http"
-	cmnsecret "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/secret"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	cmnhttp "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/http"
+	cmnsecret "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/secret"
+	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/utils/ptr"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
 
 // Ensure NGCManagedClient implements Client
@@ -469,6 +471,19 @@ func withMiniServiceMapper() clusterMapper {
 	}
 }
 
+// withFNDServiceMapper maps only the service URL. Enabling the agent's own FnDS
+// publishing stays with the UseFunctionDeploymentStages feature flag.
+func withFNDServiceMapper() clusterMapper {
+	return func(_ context.Context, _ nvidiaiov1.EnvType, src *clusterDTO, dest *Cluster) error {
+		if src.FNDService != nil && src.FNDService.ServiceURL != "" {
+			dest.NVCFBackend.Spec.ClusterConfig.FNDService = &nvidiaiov1.FNDServiceConfig{
+				ServiceURL: src.FNDService.ServiceURL,
+			}
+		}
+		return nil
+	}
+}
+
 func withOTelCollectorMapper() clusterMapper {
 	return func(_ context.Context, _ nvidiaiov1.EnvType, src *clusterDTO, dest *Cluster) error {
 		var cfg *nvidiaiov1.OTelCollectorConfig
@@ -484,7 +499,7 @@ func withOTelCollectorMapper() clusterMapper {
 }
 
 func withAgentConfigMapper() clusterMapper {
-	return func(_ context.Context, _ nvidiaiov1.EnvType, src *clusterDTO, dest *Cluster) error {
+	return func(ctx context.Context, _ nvidiaiov1.EnvType, src *clusterDTO, dest *Cluster) error {
 		if src.ClusterConfigurations == nil {
 			src.ClusterConfigurations = make(CaseInsensitiveClusterConfigMap)
 		}
@@ -543,11 +558,55 @@ func withAgentConfigMapper() clusterMapper {
 			workerDegradationPeriod = time.Duration(minutes) * time.Minute
 		}
 
+		var workerContainerRestartCountToFailInstance int32
+		if countStr := src.ClusterConfigurations[NVCAWorkerContainerRestartCountToFailInstanceConfig]; countStr != "" {
+			// An invalid value is ignored rather than returned as an error, so it does not block the other cluster
+			// settings from being reconciled.
+			log := core.GetLogger(ctx).WithFields(logrus.Fields{
+				"cluster_id": src.ID,
+				"config_key": NVCAWorkerContainerRestartCountToFailInstanceConfig,
+				"value":      countStr,
+			})
+			count, err := strconv.ParseInt(countStr, 10, 32)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("ignoring invalid cluster configuration override for the worker restart threshold")
+			case count < 0:
+				log.Warn("ignoring negative cluster configuration override for the worker restart threshold")
+			default:
+				workerContainerRestartCountToFailInstance = int32(count)
+			}
+		}
+
+		var workerContainerRestartScoreDecayPeriod time.Duration
+		if minutesStr := src.ClusterConfigurations[NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig]; minutesStr != "" {
+			// An invalid value is ignored rather than returned as an error, so it does not block the other cluster
+			// settings from being reconciled.
+			log := core.GetLogger(ctx).WithFields(logrus.Fields{
+				"cluster_id": src.ID,
+				"config_key": NVCAWorkerContainerRestartScoreDecayPeriodMinutesConfig,
+				"value":      minutesStr,
+			})
+			minutes, err := strconv.ParseInt(minutesStr, 10, 64)
+			switch {
+			case err != nil:
+				log.WithError(err).Warn("ignoring invalid cluster configuration override for the worker restart score decay period")
+			case minutes < 0:
+				log.Warn("ignoring negative cluster configuration override for the worker restart score decay period")
+			case minutes > int64(math.MaxInt64/time.Minute):
+				log.Warn("ignoring out of range cluster configuration override for the worker restart score decay period")
+			default:
+				workerContainerRestartScoreDecayPeriod = time.Duration(minutes) * time.Minute
+			}
+		}
+
 		// Map NVCFWorkerConfig
 		dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig = nvidiaiov1.NVCFWorkerConfig{
-			CacheMountOptionsEnabled: cacheMountOptionsEnabled,
-			CacheMountOptions:        cacheMountOptions,
-			WorkerDegradationPeriod:  workerDegradationPeriod,
+			CacheMountOptionsEnabled:                  cacheMountOptionsEnabled,
+			CacheMountOptions:                         cacheMountOptions,
+			WorkerDegradationPeriod:                   workerDegradationPeriod,
+			WorkerContainerRestartCountToFailInstance: workerContainerRestartCountToFailInstance,
+			WorkerContainerRestartScoreDecayPeriod:    workerContainerRestartScoreDecayPeriod,
 		}
 
 		return nil

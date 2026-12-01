@@ -27,7 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 )
 
 func workloadConfigCM(configYAML string) *corev1.ConfigMap {
@@ -75,6 +75,13 @@ func TestDecodeWorkloadConfig(t *testing.T) {
 			cm:   workloadConfigCM("featureFlags:\n  " + StatusByWorkerReadiness + ": false\n"),
 			want: &v1alpha1.WorkloadConfig{
 				FeatureFlags: map[string]bool{StatusByWorkerReadiness: false},
+			},
+		},
+		{
+			name: "DisableNVLinkComputeDomain flag enabled",
+			cm:   workloadConfigCM("featureFlags:\n  " + DisableNVLinkComputeDomain + ": true\n"),
+			want: &v1alpha1.WorkloadConfig{
+				FeatureFlags: map[string]bool{DisableNVLinkComputeDomain: true},
 			},
 		},
 		{

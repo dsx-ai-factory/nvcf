@@ -22,10 +22,10 @@ package externalversions
 import (
 	fmt "fmt"
 
-	v1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
-	v1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	v2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	nvcfv1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	v1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	v1alpha1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	v2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcfv1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
 	cache "k8s.io/client-go/tools/cache"
 )
@@ -67,6 +67,8 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 		// Group=nvca.nvcf.nvidia.io, Version=v2beta1
 	case v2beta1.SchemeGroupVersion.WithResource("icmsrequests"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Nvca().V2beta1().ICMSRequests().Informer()}, nil
+	case v2beta1.SchemeGroupVersion.WithResource("modelcachebindings"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Nvca().V2beta1().ModelCacheBindings().Informer()}, nil
 	case v2beta1.SchemeGroupVersion.WithResource("storagerequests"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Nvca().V2beta1().StorageRequests().Informer()}, nil
 

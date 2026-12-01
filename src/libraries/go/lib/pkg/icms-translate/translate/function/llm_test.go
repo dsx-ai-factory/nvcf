@@ -25,8 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
 func assertCanonicalPylonBootstrapArgs(t *testing.T, args []string) {
@@ -57,6 +58,17 @@ func healthPathArgs(args []string) []string {
 	return healthPaths
 }
 
+func maxEngineConcurrencyArgs(args []string) []string {
+	var maxEngineConcurrency []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--max-engine-concurrency=") {
+			maxEngineConcurrency = append(maxEngineConcurrency, arg)
+		}
+	}
+	return maxEngineConcurrency
+}
+
+// TestNewLLMRouterClientContainer verifies Pylon configuration and validation.
 func TestNewLLMRouterClientContainer(t *testing.T) {
 	type spec struct {
 		name       string
@@ -71,11 +83,14 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 
 	cases := []spec{
 		{
-			name: "container mode with env-set LLM request router address injects legacy stargate env",
-			ls:   &LaunchSpecification{},
+			name: "deployment concurrency overrides legacy environment value",
+			ls: &LaunchSpecification{
+				MaxRequestConcurrency: 64,
+			},
 			allEnvSet: map[string]string{
 				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
 				"INFERENCE_PORT":             "8080",
+				"MAX_REQUEST_CONCURRENCY":    "11",
 			},
 			tcfg:       TranslateConfig{},
 			instanceID: "inst-123",
@@ -93,6 +108,7 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				assert.Equal(t, "llm-router.example.com:443", envMap["STARGATE_ADDRESS"])
 				assert.Contains(t, c.Args, "--inference-server-id=inst-123")
 				assert.Contains(t, c.Args, "--auth-token-file=/var/run/llm/worker-token")
+				assert.Equal(t, []string{"--max-engine-concurrency=64"}, maxEngineConcurrencyArgs(c.Args))
 				assertCanonicalPylonBootstrapArgs(t, c.Args)
 				assert.NotContains(t, c.Args, "--quic-insecure")
 			},
@@ -128,18 +144,37 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			},
 		},
 		{
-			name: "helm mode without namespace uses service name",
+			name: "environment value alone does not set engine concurrency",
 			ls:   &LaunchSpecification{},
 			allEnvSet: map[string]string{
 				"STARGATE_ADDRESS":                  "stargate.example.com:443",
 				"INFERENCE_PORT":                    "8080",
 				"HELM_CHART_INFERENCE_SERVICE_NAME": "my-inference-svc",
+				"MAX_REQUEST_CONCURRENCY":           "32",
 			},
 			tcfg:       TranslateConfig{},
 			instanceID: "inst-789",
 			isHelm:     true,
 			validate: func(t *testing.T, c corev1.Container) {
 				assert.Contains(t, c.Args, "--upstream-http-base-url=http://my-inference-svc:8080")
+				assert.Empty(t, maxEngineConcurrencyArgs(c.Args))
+			},
+		},
+		{
+			name: "default deployment concurrency of 1 does not set engine concurrency",
+			ls: &LaunchSpecification{
+				MaxRequestConcurrency: 1,
+			},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"INFERENCE_PORT":             "8080",
+				"MAX_REQUEST_CONCURRENCY":    "1",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-default",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				assert.Empty(t, maxEngineConcurrencyArgs(c.Args))
 			},
 		},
 		{
@@ -228,6 +263,7 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				for _, arg := range c.Args {
 					assert.NotContains(t, arg, "--model-name=")
 				}
+				assert.Empty(t, maxEngineConcurrencyArgs(c.Args))
 			},
 		},
 		{
@@ -358,6 +394,32 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			},
 		},
 		{
+			name: "readiness gate probes pylon for a helm function with a sidecar health check",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"INFERENCE_PORT":             "80",
+				"INFERENCE_HEALTH_ENDPOINT":  "/ready",
+				"INFERENCE_HEALTH_PORT":      "8001",
+				"INFERENCE_HEALTH_PROTOCOL":  "HTTP",
+				"PYLON_READINESS_GATE":       "true",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-readiness",
+			isHelm:     true,
+			validate: func(t *testing.T, c corev1.Container) {
+				require.NotNil(t, c.ReadinessProbe)
+				assert.Equal(t, &corev1.HTTPGetAction{
+					Path: "/ready",
+					Port: intstr.FromString(common.WorkerMetricsPortName),
+				}, c.ReadinessProbe.HTTPGet)
+				assert.Contains(t, c.Args, "--readiness-gate")
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+				assert.Equal(t, "8001", envMap["INFERENCE_HEALTH_PORT"])
+			},
+		},
+		{
 			name: "no declared health endpoint leaves the pylon defaults in place",
 			ls:   &LaunchSpecification{},
 			allEnvSet: map[string]string{
@@ -369,6 +431,8 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			isHelm:     false,
 			validate: func(t *testing.T, c corev1.Container) {
 				assert.Empty(t, healthPathArgs(c.Args))
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
 			},
 		},
 	}
@@ -381,7 +445,53 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
+			assert.Equal(t, []corev1.ContainerPort{{
+				Name:          common.WorkerMetricsPortName,
+				ContainerPort: llmMetricsPort,
+				Protocol:      corev1.ProtocolTCP,
+			}}, c.Ports)
 			tt.validate(t, c)
+		})
+	}
+}
+
+func TestLLMWorkerReadinessProbe(t *testing.T) {
+	cases := []struct {
+		name         string
+		gate         string
+		protocol     string
+		hasReadiness bool
+	}{
+		{name: "switch unset", gate: "", protocol: "HTTP", hasReadiness: false},
+		{name: "switch off", gate: "false", protocol: "HTTP", hasReadiness: false},
+		{name: "switch not a boolean", gate: "yes", protocol: "HTTP", hasReadiness: false},
+		{name: "Go boolean that Pylon rejects", gate: "1", protocol: "HTTP", hasReadiness: false},
+		{name: "upper case that Pylon rejects", gate: "TRUE", protocol: "HTTP", hasReadiness: false},
+		{name: "switch on", gate: "true", protocol: "HTTP", hasReadiness: true},
+		{name: "switch on, protocol unset", gate: "true", protocol: "", hasReadiness: true},
+		{name: "switch on, gRPC health check", gate: "true", protocol: "gRPC", hasReadiness: false},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			probe := llmWorkerReadinessProbe(map[string]string{
+				"PYLON_READINESS_GATE":      tt.gate,
+				"INFERENCE_HEALTH_PROTOCOL": tt.protocol,
+			})
+
+			if !tt.hasReadiness {
+				assert.Nil(t, probe)
+				return
+			}
+			// Pylon's /ready replaces the utils readiness probe, timings included.
+			var utils corev1.Container
+			common.MutateUtilsProbes(&utils)
+			expected := *utils.ReadinessProbe
+			expected.HTTPGet = &corev1.HTTPGetAction{
+				Path: "/ready",
+				Port: intstr.FromString(common.WorkerMetricsPortName),
+			}
+			assert.Equal(t, &expected, probe)
 		})
 	}
 }

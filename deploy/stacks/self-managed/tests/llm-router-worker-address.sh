@@ -62,37 +62,43 @@ read_remote_config_address() {
 
     /^[^[:space:]]/ {
       in_api = ($0 == "api:")
-      in_remote_config = in_config_data = in_nvcf = in_router = 0
+      in_remote_config = in_config_data = in_nvcf = in_llm = in_router = 0
       next
     }
 
     in_api && /^  [^[:space:]]/ {
       in_remote_config = ($0 == "  remoteConfig:")
-      in_config_data = in_nvcf = in_router = 0
+      in_config_data = in_nvcf = in_llm = in_router = 0
       next
     }
 
     in_remote_config && /^    [^[:space:]]/ {
       in_config_data = ($0 == "    configData:")
-      in_nvcf = in_router = 0
+      in_nvcf = in_llm = in_router = 0
       next
     }
 
     in_config_data && /^      [^[:space:]]/ {
       in_nvcf = ($0 == "      nvcf:")
-      in_router = 0
+      in_llm = in_router = 0
       next
     }
 
     in_nvcf && /^        [^[:space:]]/ {
-      in_router = ($0 == "        llm-request-router:")
+      in_llm = ($0 == "        llm:")
+      in_router = 0
       next
     }
 
-    in_router && /^          [^[:space:]]/ {
-      if ($0 ~ /^          worker-address:[[:space:]]*/) {
+    in_llm && /^          [^[:space:]]/ {
+      in_router = ($0 == "          request-router:")
+      next
+    }
+
+    in_router && /^            [^[:space:]]/ {
+      if ($0 ~ /^            worker-address:[[:space:]]*/) {
         address = $0
-        sub(/^          worker-address:[[:space:]]*/, "", address)
+        sub(/^            worker-address:[[:space:]]*/, "", address)
         first = substr(address, 1, 1)
         last = substr(address, length(address), 1)
         if ((first == "\"" && last == "\"") ||
@@ -160,6 +166,14 @@ assert_llm_request_router_grpc_port() {
   test "$actual_port" = "$expected_port"
 }
 
+assert_backend_router_grpc_port() {
+  local values_file="$1"
+  local expected_port="$2"
+
+  test "$(yq -r '.llmRequestRouter.backendRouter.service.grpcPort' "$values_file")" = \
+    "$expected_port"
+}
+
 invalid_worker_address_error='global.workerEndpoints.llmRequestRouterAddress must use optional http:// or https:// followed by DNS-or-IPv4:port or [IPv6]:port with port 1-65535'
 
 assert_worker_address_rejected() {
@@ -205,8 +219,9 @@ printf '%s\n' \
   '  remoteConfig:' \
   '    configData:' \
   '      nvcf:' \
-  '        llm-request-router:' \
-  "          worker-address: $wrong_owner_address" \
+   '        llm:' \
+   '          request-router:' \
+   "            worker-address: $wrong_owner_address" \
   >"$work_dir/wrong-owner-values.yaml"
 if assert_remote_config_address "$work_dir/wrong-owner-values.yaml" \
   "$wrong_owner_address"; then
@@ -218,6 +233,9 @@ printf '%s\n' \
   'addons:' \
   '  llm:' \
   '    enabled: true' \
+  '    requestRouter:' \
+  '      backendRouter:' \
+  '        enabled: false' \
   >"$environment_file"
 render_api_values "$work_dir/local-api-values.yaml" >/dev/null
 assert_remote_config_address "$work_dir/local-api-values.yaml" \
@@ -230,11 +248,6 @@ fi
 
 custom_router_grpc_port='51071'
 custom_port_worker_address="llm-request-router.nvcf.svc.cluster.local:$custom_router_grpc_port"
-printf '%s\n' \
-  'addons:' \
-  '  llm:' \
-  '    enabled: true' \
-  >"$environment_file"
 render_api_values \
   "$work_dir/custom-port-api-values.yaml" \
   --state-values-set \
@@ -242,10 +255,37 @@ render_api_values \
   >/dev/null
 assert_remote_config_address "$work_dir/custom-port-api-values.yaml" \
   "$custom_port_worker_address" ||
-  fail "enabled local LLM did not use the configured request-router gRPC port"
+  fail "disabled backend routing did not use the configured request-router gRPC port"
 assert_llm_request_router_grpc_port "$work_dir/custom-port-api-values.yaml" \
   "$custom_router_grpc_port" ||
   fail "enabled LLM did not pass the configured gRPC port to the request-router chart"
+
+backend_router_address='llm-request-router-backend-router.nvcf.svc.cluster.local:50071'
+printf '%s\n' \
+  'addons:' \
+  '  llm:' \
+  '    enabled: true' \
+  >"$environment_file"
+render_api_values "$work_dir/backend-api-values.yaml" >/dev/null
+assert_remote_config_address "$work_dir/backend-api-values.yaml" \
+  "$backend_router_address" ||
+  fail "enabled backend routing did not use the backend-router address"
+assert_backend_router_grpc_port "$work_dir/backend-api-values.yaml" 50071 ||
+  fail "enabled backend routing did not pass the default gRPC port to the chart"
+
+custom_backend_router_grpc_port='51072'
+custom_backend_router_address="llm-request-router-backend-router.nvcf.svc.cluster.local:$custom_backend_router_grpc_port"
+render_api_values \
+  "$work_dir/backend-custom-port-api-values.yaml" \
+  --state-values-set \
+  "addons.llm.requestRouter.backendRouter.service.grpcPort=$custom_backend_router_grpc_port" \
+  >/dev/null
+assert_remote_config_address "$work_dir/backend-custom-port-api-values.yaml" \
+  "$custom_backend_router_address" ||
+  fail "enabled backend routing did not use the configured backend-router gRPC port"
+assert_backend_router_grpc_port "$work_dir/backend-custom-port-api-values.yaml" \
+  "$custom_backend_router_grpc_port" ||
+  fail "enabled LLM did not pass the configured backend-router gRPC port to the chart"
 
 external_worker_address='router.example.com:443'
 render_api_values \
@@ -317,8 +357,8 @@ assert_remote_config_address "$work_dir/maximum-port-api-values.yaml" \
 write_environment true ''
 render_api_values "$work_dir/default-api-values.yaml" >/dev/null
 assert_remote_config_address "$work_dir/default-api-values.yaml" \
-  "$local_worker_address" ||
-  fail "enabled LLM did not default the worker address to the cluster-local service"
+  "$backend_router_address" ||
+  fail "enabled LLM did not default the worker address to the backend-router service"
 
 invalid_address_cases=(
   'missing-port|router'

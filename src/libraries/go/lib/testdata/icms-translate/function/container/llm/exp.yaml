@@ -156,6 +156,12 @@ spec:
           fieldPath: metadata.annotations['nvcf.nvidia.io/region']
     image: nvcr.io/myorg/custom-dynamo-container:1.0.0
     imagePullPolicy: IfNotPresent
+    lifecycle:
+      preStop:
+        exec:
+          command:
+          - sleep
+          - "60"
     name: inference
     resources:
       limits:
@@ -187,6 +193,7 @@ spec:
     - --auth-token-file=/var/run/llm/worker-token
     - --backend-connectivity=reverse
     - --initial-input-tps=100
+    - --max-engine-concurrency=37
     - --upstream-health-path=/v1/health/ready
     - --quic-insecure
     - --model-name=model-gamma
@@ -255,6 +262,8 @@ spec:
       value: nvcr.io/nvcf-core/opentelemetry-collector:0.74.0
     - name: OTEL_EXPORTER_OTLP_ENDPOINT
       value: https://prod.otel.example.com:8282
+    - name: PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS
+      value: "55000"
     - name: SHARED_CONFIG_DIR
       value: /config/shared
     - name: SIDECAR_REGISTRY_CREDENTIAL
@@ -270,6 +279,10 @@ spec:
     image: nvcr.io/0651155215864979/ncp-dev/stargate-client:0.4.0
     imagePullPolicy: IfNotPresent
     name: llm-worker
+    ports:
+    - containerPort: 9089
+      name: worker-metrics
+      protocol: TCP
     resources:
       limits:
         cpu: "1"

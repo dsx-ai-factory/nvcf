@@ -24,11 +24,18 @@ mismatched combination is rejected at startup.
 
 Pylon model membership is either an explicit repeatable `--model-name` set or,
 when that flag is omitted, a continuously discovered Dynamo `GET /v1/models`
-set. Every Pylon must also select exactly one local stats initialization source:
+set. Every Pylon must also select a local stats initialization source:
 `--do-calibration` for a sole Pylon in its cluster or a per-Pylon
-`--initial-input-tps` value for shared-hardware clusters. See
+`--initial-input-tps` value for shared-hardware clusters. A sole Pylon can set
+both: it calibrates each model and falls back to `--initial-input-tps` for a
+model whose calibration fails. See
 [Pylon onboarding](docs/operations/pylon-onboarding.md) for the complete
 lifecycle and calibration contract.
+
+Pulsar weights clusters by generation maximum input TPS by default. Upgrade
+Pylons and registration relays before Stargates; see
+[load-balancer configuration](docs/load-balancer-configuration.md#pulsar) for
+the rollout order and the mean-weighting option.
 
 Pylon gates startup on an upstream health probe. It tries `/health` and then
 `/v1/health/ready`, reuses whichever path answers first, and forwards Stargate's
@@ -36,7 +43,25 @@ Pylon gates startup on an upstream health probe. It tries `/health` and then
 OpenAI-style ready endpoint work without extra configuration. The repeatable
 `--upstream-health-path` puts your own paths ahead of those defaults, which stay
 in place as a fallback, and `--upstream-health-wait-ms` bounds how long startup
-retries the probe (default 60000; `0` probes once and exits).
+retries the probe (`0` probes once and exits). Without the flag, Pylon uses the
+Go duration in `INFERENCE_READY_TIMEOUT` (for example `2h0m0s`) when it is set
+to a positive Go duration, and 60000 otherwise.
+
+`--readiness-gate` (`PYLON_READINESS_GATE`) replaces that startup probe with the
+function's declared HTTP check from `INFERENCE_HEALTH_ENDPOINT`,
+`INFERENCE_HEALTH_PORT`, `INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE`, and
+`INFERENCE_HEALTH_TIMEOUT` (ISO-8601, such as `PT10S`). Only the expected status
+passes. For the NVCF default check, `/v2/health/ready` on the upstream port, a
+401, 403, 404, or 405 falls back to the upstream health paths. With bringup
+canaries or calibration on, a model discovered after startup also waits for the
+check. `GET /ready` on the metrics listener returns 503 until a router
+acknowledges the registration and the reverse tunnel, if used, connects. It then
+returns 200 for the life of the process.
+
+For engines without a stats endpoint, set `pylon --max-engine-concurrency N`
+to provide a positive concurrency fallback for routing and local queue
+admission. Engine-reported limits take precedence. See the
+[runtime stats interface](docs/runtime-stats-interface.md#concurrency-fallback).
 
 Use [docs/README.md](docs/README.md) as the docs entrypoint.
 Use [local quickstart](docs/getting-started/local-quickstart.md) to run the local stack.
@@ -67,6 +92,19 @@ enable peer relay. The built-in backend peer relay is a default-off,
 development-only CLI option and must not be used in production. Use
 [`stargate-k8s-router`](docs/operations/deployment-shape.md) or a supported
 load-balancer topology for production backend traffic.
+
+## Load balancing
+
+Use `wait-and-widen` with `cache_affinity_wait_ms` to keep requests in their
+cache-affinity group before opening global TTFT buckets. The setting defaults
+to `0`. A positive value works without a request SLO header. Optional
+`cache_affinity_input_tokens_scale` discounts request prefill during affinity
+selection. Global buckets include every candidate, including the affinity
+group, at full prefill cost. Queued work and the expected queue header sent to
+Pylon are not discounted.
+
+See [Load balancer configuration](docs/load-balancer-configuration.md) for
+examples, defaults, routing deadlines, and retry behavior.
 
 ## Read First
 

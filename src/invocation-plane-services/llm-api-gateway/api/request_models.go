@@ -28,6 +28,8 @@ import (
 	"net/textproto"
 
 	echo "github.com/labstack/echo/v4"
+
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 )
 
 func requestRoutingKey(req *http.Request) string {
@@ -48,7 +50,7 @@ func requestModelID(req *http.Request) string {
 		return ""
 	}
 
-	mediaType, params, err := mime.ParseMediaType(req.Header.Get(echo.HeaderContentType))
+	mediaType, params, err := mime.ParseMediaType(requestContentType(req))
 	if err != nil {
 		return ""
 	}
@@ -61,6 +63,16 @@ func requestModelID(req *http.Request) string {
 	default:
 		return ""
 	}
+}
+
+// requestContentType returns the request's Content-Type, reading a missing
+// header as JSON. Clients and gateways in front of this service send JSON
+// bodies without the header, and the OpenAI routes accept them.
+func requestContentType(req *http.Request) string {
+	if contentType := req.Header.Get(echo.HeaderContentType); contentType != "" {
+		return contentType
+	}
+	return echo.MIMEApplicationJSON
 }
 
 func requestModelIDFromJSON(body []byte) string {
@@ -111,6 +123,19 @@ func requestModelIDFromMultipart(body []byte, boundary string) string {
 			return requestModelIDFromJSON(value)
 		}
 	}
+}
+
+// rejectAmbiguousMembers refuses bodies that spell a field the gateway binds
+// with more than one letter case. The gateway would validate and meter one
+// value while the backend reads the other from the forwarded body.
+func rejectAmbiguousMembers(body []byte, model any) error {
+	if path := models.AmbiguousMemberPath(body, model); path != "" {
+		return echo.NewHTTPError(
+			http.StatusBadRequest,
+			fmt.Sprintf("field %q is sent more than once with different letter case", path),
+		)
+	}
+	return nil
 }
 
 func rewriteJSONModel(body []byte, model string) ([]byte, bool, error) {

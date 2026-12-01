@@ -27,7 +27,9 @@ use serde::{Deserialize, Deserializer};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
-use super::collector::{RequestCounterUpdate, StatsAggregatorUpdate, StatsUpdateSource};
+use super::collector::{
+    EngineConcurrencyUpdate, RequestCounterUpdate, StatsAggregatorUpdate, StatsUpdateSource,
+};
 use super::metrics::PylonMetrics;
 use crate::PylonRuntimeState;
 use crate::generated_request_id::generated_request_generation;
@@ -122,7 +124,7 @@ pub fn start_engine_stats_stream(
 #[derive(Debug)]
 pub(crate) enum ParsedEngineStatsEvent {
     Stats(RequestCounterUpdate),
-    Ping,
+    Ping(Option<EngineConcurrencyUpdate>),
 }
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EngineStatsParseError {
@@ -154,9 +156,26 @@ pub(crate) fn parse_engine_stats_line(
     let event_type = engine_stats_event_type(&mut raw)?;
     match event_type {
         "stats" => parse_stats_event(raw, observed_at),
-        "ping" => Ok(ParsedEngineStatsEvent::Ping),
+        "ping" => parse_ping_event(raw),
         other => Err(EngineStatsParseError::UnknownType(other.to_string())),
     }
+}
+fn parse_ping_event(
+    raw: RawEngineStatsEvent<'_>,
+) -> Result<ParsedEngineStatsEvent, EngineStatsParseError> {
+    let Some(max_engine_concurrency) =
+        optional_u64(raw.max_engine_concurrency, "max_engine_concurrency")?
+    else {
+        return Ok(ParsedEngineStatsEvent::Ping(None));
+    };
+    let model_id = required_nonempty_string(raw.model, "model")?;
+    Ok(ParsedEngineStatsEvent::Ping(Some(
+        EngineConcurrencyUpdate {
+            model_id,
+            generation: None,
+            max_engine_concurrency: (max_engine_concurrency > 0).then_some(max_engine_concurrency),
+        },
+    )))
 }
 fn engine_stats_event_type<'a>(
     raw: &'a mut RawEngineStatsEvent<'_>,
@@ -213,6 +232,7 @@ struct RawEngineStatsEvent<'a> {
     tokens_processed: Option<JsonScalar<'a>>,
     tokens_generated: Option<JsonScalar<'a>>,
     finished: Option<JsonScalar<'a>>,
+    max_engine_concurrency: Option<JsonScalar<'a>>,
 }
 
 impl<'de> Deserialize<'de> for RawEngineStatsEvent<'de> {
@@ -247,6 +267,7 @@ impl<'de> Visitor<'de> for RawEngineStatsEventVisitor {
                 "tokens_processed" => event.tokens_processed = Some(map.next_value()?),
                 "tokens_generated" => event.tokens_generated = Some(map.next_value()?),
                 "finished" => event.finished = Some(map.next_value()?),
+                "max_engine_concurrency" => event.max_engine_concurrency = Some(map.next_value()?),
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -363,6 +384,7 @@ async fn run_engine_stats_stream(
     let client = reqwest::Client::new();
     let mut backoff = config.initial_reconnect_backoff;
     let mut valid_event_seen = false;
+    let mut connect_failure_reported = false;
     loop {
         if stop.is_cancelled() {
             return;
@@ -373,6 +395,7 @@ async fn run_engine_stats_stream(
             &stats_update_tx,
             &stop,
             &mut valid_event_seen,
+            &mut connect_failure_reported,
         )
         .await
         {
@@ -423,11 +446,13 @@ async fn read_stream_once(
     stats_update_tx: &flume::Sender<StatsAggregatorUpdate>,
     stop: &CancellationToken,
     valid_event_seen: &mut bool,
+    connect_failure_reported: &mut bool,
 ) -> StreamReadOutcome {
-    let response = match open_engine_stats_response(config, client, stop).await {
-        Ok(response) => response,
-        Err(outcome) => return outcome,
-    };
+    let response =
+        match open_engine_stats_response(config, client, stop, connect_failure_reported).await {
+            Ok(response) => response,
+            Err(outcome) => return outcome,
+        };
     observe_connected(config, true);
     let outcome =
         drain_engine_stats_response(config, response, stats_update_tx, stop, valid_event_seen)
@@ -469,6 +494,7 @@ async fn open_engine_stats_response(
     config: &EngineStatsStreamConfig,
     client: &reqwest::Client,
     stop: &CancellationToken,
+    connect_failure_reported: &mut bool,
 ) -> Result<reqwest::Response, StreamReadOutcome> {
     let response = tokio::select! {
         _ = stop.cancelled() => return Err(StreamReadOutcome::Stopped),
@@ -480,7 +506,12 @@ async fn open_engine_stats_response(
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            tracing::warn!(url = config.url, error = %error, "engine stats stream connect failed");
+            if *connect_failure_reported {
+                tracing::debug!(url = config.url, error = %error, "engine stats stream connect failed");
+            } else {
+                *connect_failure_reported = true;
+                tracing::warn!(url = config.url, error = %error, "engine stats stream connect failed");
+            }
             return Err(StreamReadOutcome::Retry("connect_error"));
         }
     };
@@ -503,6 +534,7 @@ async fn open_engine_stats_response(
         );
         return Err(StreamReadOutcome::Retry("http_status"));
     }
+    *connect_failure_reported = false;
     Ok(response)
 }
 
@@ -589,15 +621,15 @@ async fn emit_engine_stats_event(
         }
     };
     *valid_event_seen = true;
-    let (event_type, update) = match event {
-        ParsedEngineStatsEvent::Stats(update) => ("stats", Some(update)),
-        ParsedEngineStatsEvent::Ping => ("ping", None),
+    let event_type = match &event {
+        ParsedEngineStatsEvent::Stats(_) => "stats",
+        ParsedEngineStatsEvent::Ping(_) => "ping",
     };
     if let Some(metrics) = &config.metrics {
         metrics.observe_engine_stats_stream_event(event_type);
     }
-    match update {
-        Some(mut update) => {
+    match event {
+        ParsedEngineStatsEvent::Stats(mut update) => {
             update.generation = generated_request_generation(&update.request_id, &update.model_id)
                 .or_else(|| {
                     config.runtime_state.as_ref().and_then(|runtime_state| {
@@ -611,7 +643,22 @@ async fn emit_engine_stats_event(
             )
             .await
         }
-        None => true,
+        ParsedEngineStatsEvent::Ping(Some(mut update)) => {
+            update.generation = config
+                .runtime_state
+                .as_ref()
+                .and_then(|runtime_state| runtime_state.current_generation(&update.model_id));
+            if config.runtime_state.is_some() && update.generation.is_none() {
+                return true;
+            }
+            send_stats_update(
+                stats_update_tx,
+                StatsAggregatorUpdate::EngineConcurrency(update),
+                stop,
+            )
+            .await
+        }
+        ParsedEngineStatsEvent::Ping(None) => true,
     }
 }
 
@@ -679,9 +726,12 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tracing::instrument::WithSubscriber;
 
     use crate::generated_request_id::{GeneratedRequestKind, next_generated_request_id};
+    use crate::test_support::RecordingTracingSubscriber;
 
     fn parse(line: &[u8]) -> Result<ParsedEngineStatsEvent, EngineStatsParseError> {
         parse_engine_stats_line(line, TokioInstant::now())
@@ -792,8 +842,55 @@ mod tests {
 
         assert!(matches!(
             parse(br#"{"v":1,"type":"ping"}"#).expect("ping should parse"),
-            ParsedEngineStatsEvent::Ping
+            ParsedEngineStatsEvent::Ping(None)
         ));
+
+        let ParsedEngineStatsEvent::Ping(Some(concurrency)) =
+            parse(br#"{"v":1,"type":"ping","model":"llama","max_engine_concurrency":25}"#)
+                .expect("model concurrency should parse")
+        else {
+            panic!("expected engine concurrency");
+        };
+        assert_eq!(concurrency.model_id, "llama");
+        assert_eq!(concurrency.max_engine_concurrency, Some(25));
+    }
+
+    #[tokio::test]
+    async fn concurrency_pings_preserve_generation_and_zero_withdraws_the_limit() {
+        let runtime_state = PylonRuntimeState::new(
+            stargate_proto::pb::InferenceServerStatus::Active,
+            &["model-a".to_string()],
+        );
+        let generation = runtime_state.current_generation("model-a").unwrap();
+        let config = EngineStatsStreamConfig {
+            runtime_state: Some(runtime_state),
+            ..EngineStatsStreamConfig::default()
+        };
+        let processed = process_lines(&config, [
+            "{\"v\":1,\"type\":\"ping\",\"model\":\"model-a\",\"max_engine_concurrency\":25}\n".to_string(),
+            "{\"v\":1,\"type\":\"ping\",\"model\":\"model-a\",\"max_engine_concurrency\":0}\n".to_string(),
+            "{\"v\":1,\"type\":\"ping\",\"model\":\"unknown-model\",\"max_engine_concurrency\":25}\n".to_string(),
+        ]).await;
+        for expected in [Some(25), None] {
+            let StatsAggregatorUpdate::EngineConcurrency(update) =
+                processed.updates.try_recv().unwrap()
+            else {
+                panic!("expected concurrency update");
+            };
+            assert_eq!(update.model_id, "model-a");
+            assert_eq!(update.generation, Some(generation.clone()));
+            assert_eq!(update.max_engine_concurrency, expected);
+        }
+        assert!(processed.updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn concurrency_ping_requires_a_model_and_unsigned_limit() {
+        assert!(parse(br#"{"v":1,"type":"ping","max_engine_concurrency":25}"#).is_err());
+        assert!(
+            parse(br#"{"v":1,"type":"ping","model":"model-a","max_engine_concurrency":-1}"#)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -891,12 +988,12 @@ mod tests {
         assert!(matches!(
             parse(br#"{"v":1,"type":"ping","ignored":{"nested":true}}"#)
                 .expect("unknown fields should remain forward-compatible"),
-            ParsedEngineStatsEvent::Ping
+            ParsedEngineStatsEvent::Ping(None)
         ));
         assert!(matches!(
             parse(br#"{"v":2,"v":1,"type":"unknown","type":"ping"}"#)
                 .expect("recognized duplicate fields should retain last-value-wins behavior"),
-            ParsedEngineStatsEvent::Ping
+            ParsedEngineStatsEvent::Ping(None)
         ));
 
         let event = parse(
@@ -1259,5 +1356,127 @@ mod tests {
             );
         }
         assert!(body.contains(r#"pylon_engine_stats_stream_events_total{type="stats"} 1"#));
+    }
+
+    fn connect_failure_levels(subscriber: &RecordingTracingSubscriber) -> Vec<tracing::Level> {
+        subscriber
+            .events()
+            .into_iter()
+            .filter(|event| {
+                event.fields.get("message").map(String::as_str)
+                    == Some("engine stats stream connect failed")
+            })
+            .map(|event| event.level)
+            .collect()
+    }
+
+    async fn run_until_connect_failures(base_url: &str, failures: usize) -> Vec<tracing::Level> {
+        let subscriber = RecordingTracingSubscriber::default();
+        let (stats_tx, _stats_rx) = flume::unbounded();
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(
+            run_engine_stats_stream(
+                reconnecting_config(base_url, EngineStatsStreamMode::Required),
+                stats_tx,
+                stop.clone(),
+            )
+            .with_subscriber(tracing::Dispatch::new(subscriber.clone())),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connect_failure_levels(&subscriber).len() < failures {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("stats stream should keep reconnecting");
+        stop.cancel();
+        task.await.expect("stats stream task should finish");
+        connect_failure_levels(&subscriber)
+    }
+
+    #[tokio::test]
+    async fn repeated_connect_failures_warn_once() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let base_url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener should have addr")
+        );
+        drop(listener);
+
+        let levels = run_until_connect_failures(&base_url, 4).await;
+        assert_eq!(levels[0], tracing::Level::WARN);
+        assert!(
+            levels[1..]
+                .iter()
+                .all(|level| *level == tracing::Level::DEBUG),
+            "{levels:?}"
+        );
+    }
+
+    async fn connect_failure_levels_around_one_response(
+        response: &'static [u8],
+    ) -> Vec<tracing::Level> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener should bind");
+        let base_url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener should have addr")
+        );
+        let server = tokio::spawn(async move {
+            let (dropped, _) = listener
+                .accept()
+                .await
+                .expect("stats client should connect");
+            drop(dropped);
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .expect("stats client should reconnect");
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(response)
+                .await
+                .expect("response should be written");
+        });
+
+        let levels = run_until_connect_failures(&base_url, 4).await;
+        server.await.expect("server task should finish");
+        levels
+    }
+
+    #[tokio::test]
+    async fn connect_failure_warns_again_after_a_successful_connection() {
+        let levels = connect_failure_levels_around_one_response(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            levels[..3],
+            [
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::DEBUG
+            ],
+            "{levels:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_status_does_not_reset_connect_failure_warning() {
+        let levels = connect_failure_levels_around_one_response(
+            b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(levels[0], tracing::Level::WARN);
+        assert!(
+            levels[1..]
+                .iter()
+                .all(|level| *level == tracing::Level::DEBUG),
+            "{levels:?}"
+        );
     }
 }

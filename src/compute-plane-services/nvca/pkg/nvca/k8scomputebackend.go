@@ -30,11 +30,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	translateutil "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/imagecredential"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/imagecredential"
 	"github.com/sirupsen/logrus"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -53,24 +53,25 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcak8sutil "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcainternaltranslate "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/translate"
-	nvcav1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
-	nvcaerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/nvsnap"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
+	helmutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/helm"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcak8sutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcainternaltranslate "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/translate"
+	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
+	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/nvsnap"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -304,6 +305,7 @@ func (c K8sComputeBackend) translateFunctionLaunchSpecification(
 		},
 		DefaultStargateAddress: c.bk8s.cfg.Workload.DefaultStargateAddress,
 		StargateQUICInsecure:   c.bk8s.cfg.Workload.StargateQUICInsecure,
+		LLMInferenceStopPause:  metav1.Duration{Duration: c.bk8s.cfg.Workload.LLMInferenceStopPause},
 	}
 
 	if reqType == ftContainer {
@@ -472,6 +474,9 @@ func (c K8sComputeBackend) applyFunctionCreationMessage(ctx context.Context, req
 
 	// if requested instances are already created, return
 	if int(instCount) == len(activeInstances) {
+		if err := c.retryFunctionModelCacheCleanup(ctx, req, bdCreate, initCacheJob); err != nil {
+			log.WithError(err).Warn("failed to retry model cache cleanup")
+		}
 		return c.bk8s.ApplyICMSRequestStatusChange(ctx, req)
 	}
 
@@ -670,8 +675,38 @@ func (c K8sComputeBackend) setupContainerModelCaching(ctx context.Context,
 	cachemf mutateFunc,
 ) (mf func(*corev1.Pod), roPVCName string, err error) {
 	log := core.GetLogger(ctx)
-	// setup init cache Job writer and RWMany PVC
-	mc, roPVCName := c.SetupModelCachingForRequest(ctx, rwPVC, initJob, req, cachemf)
+	var mc ModelCachingState
+	// A request whose caching already failed stays on non-cached workers. Without this,
+	// a later pass finds no Job and no volume and starts the cache writer again. The check also
+	// covers a pass that starts from an informer copy that does not show the annotation yet.
+	if c.bk8s.modelCachingFailed(req) {
+		log.Infof("model caching already failed for request %v/%v, creating non-cached workers",
+			req.Namespace, req.Name)
+		if err := c.retryFailedModelCacheCleanup(ctx, req, rwPVC, initJob); err != nil {
+			log.WithError(err).Warn("failed to retry model cache cleanup")
+		}
+		c.clearCacheReference(ctx, req)
+		return func(*corev1.Pod) {}, "", nil
+	}
+	// The selection persisted at request creation decides the flow, mirroring
+	// HelmCacheBackendFromSelection. A request without one predates selections
+	// and takes the legacy path unchanged.
+	selection, present, err := regularModelCacheSelection(req)
+	switch {
+	case err != nil:
+		log.WithError(err).Errorf("invalid persisted model cache selection on request %v/%v, model caching will be disabled",
+			req.Namespace, req.Name)
+		mc = ModelCachingFailed
+	case present && selection.Mode != nvcastorage.ModelCacheSelectionDurable:
+		log.Infof("persisted model cache selection is %q for request %v/%v, skipping durable caching",
+			selection.Mode, req.Namespace, req.Name)
+		return func(*corev1.Pod) {}, "", nil
+	case present && selection.Transition == nvcastorage.ModelCacheTransitionRWXReadOnly:
+		mc, roPVCName = c.setupRWXReadOnlyModelCachingForRequest(ctx, req, rwPVC, initJob, selection)
+	default:
+		// setup init cache Job writer and RWMany PVC
+		mc, roPVCName = c.SetupModelCachingForRequest(ctx, rwPVC, initJob, req, cachemf)
+	}
 	switch mc {
 	case ModelCachingCompleted:
 		log.Infof("model caching completed, starting worker creation")
@@ -685,6 +720,15 @@ func (c K8sComputeBackend) setupContainerModelCaching(ctx context.Context,
 							ClaimName: roPVCName,
 							ReadOnly:  true,
 						},
+					}
+				}
+			}
+			// The claim may be shared by every reader in the namespace, so the
+			// mount is read-only too, not only the volume source.
+			for ci := range pod.Spec.Containers {
+				for mi := range pod.Spec.Containers[ci].VolumeMounts {
+					if pod.Spec.Containers[ci].VolumeMounts[mi].Name == ModelVolumeName {
+						pod.Spec.Containers[ci].VolumeMounts[mi].ReadOnly = true
 					}
 				}
 			}
@@ -703,6 +747,10 @@ func (c K8sComputeBackend) setupContainerModelCaching(ctx context.Context,
 		}
 		return nil, "", fmt.Errorf("model caching is still in progress")
 	case ModelCachingFailed:
+		if err := c.bk8s.markModelCachingFailed(ctx, req); err != nil {
+			return nil, "", fmt.Errorf("record model caching failure on request %v/%v: %w", req.Namespace, req.Name, err)
+		}
+		c.clearLiveCacheReference(ctx, req)
 		c.bk8s.EmitICMSEvent(req, corev1.EventTypeWarning,
 			string(types.EventCategoryModelCaching), "Caching setup failed, resort to non-cached workers", nil)
 		log.Warnf("model caching failed, NVCA will create non-cached workers")
@@ -1112,6 +1160,47 @@ func (c K8sComputeBackend) CreatePodArtifact(ctx context.Context, podArt functio
 	return nil
 }
 
+// podInstanceExists reports whether the Pod backing instance id is still present, using the
+// same lister-backed check AllInstancesTerminatedAndReported relies on so both agree on what
+// "gone" means. A lookup error other than NotFound is treated as "still present" (fail-safe)
+// and logged, since it otherwise looks identical to the pod genuinely being there.
+func (c K8sComputeBackend) podInstanceExists(ctx context.Context, id string) bool {
+	_, err := c.bk8s.podSpecLister.Get(id)
+	if err != nil && !apierrors.IsNotFound(err) {
+		core.GetLogger(ctx).WithError(err).WithField("instance_id", id).
+			Warn("Failed to look up Pod, treating instance as still present")
+	}
+	return err == nil || !apierrors.IsNotFound(err)
+}
+
+// miniServiceInstanceExists reports whether the MiniService backing instance id is still
+// present. A lookup error other than NotFound is treated as "still present" (fail-safe) and
+// logged, since it otherwise looks identical to the MiniService genuinely being there.
+func (c K8sComputeBackend) miniServiceInstanceExists(ctx context.Context, id string) bool {
+	ms := &v1alpha1.MiniService{}
+	ms.Name = id
+	err := c.clients.HelmV2.Get(ctx, client.ObjectKeyFromObject(ms), ms)
+	if err != nil && !apierrors.IsNotFound(err) {
+		core.GetLogger(ctx).WithError(err).WithField("instance_id", id).
+			Warn("Failed to look up MiniService, treating instance as still present")
+	}
+	return err == nil || !apierrors.IsNotFound(err)
+}
+
+// instanceObjectExists reports whether the underlying object for inst (a Pod or MiniService)
+// still exists in the cluster. Used to confirm an instance is actually gone, not just that a
+// delete has been issued/accepted, before it is treated as terminated.
+func (c K8sComputeBackend) instanceObjectExists(ctx context.Context, inst nvcav2beta1.InstanceStatus) bool {
+	switch inst.Type {
+	case nvcav2beta1.InstanceTypePod:
+		return c.podInstanceExists(ctx, inst.ID)
+	case nvcav2beta1.InstanceTypeMiniService:
+		return c.miniServiceInstanceExists(ctx, inst.ID)
+	default:
+		return false
+	}
+}
+
 func (c K8sComputeBackend) purgeInstanceID(ctx context.Context, req *nvcav2beta1.ICMSRequest,
 	terminatedInstances map[string]nvcav2beta1.InstanceStatus, id string) bool {
 	log := core.GetLogger(ctx).WithField("instance_id", id)
@@ -1147,6 +1236,14 @@ func (c K8sComputeBackend) purgeInstanceID(ctx context.Context, req *nvcav2beta1
 			}
 		}
 
+		// A successful Delete only initiates removal; the MiniService object (and the
+		// resources it owns) can remain present until its own finalizer is released.
+		// Do not report the instance as terminated until it is actually gone.
+		if c.miniServiceInstanceExists(ctx, id) {
+			log.Debug("Miniservice delete requested but instance still present, will retry")
+			return false
+		}
+
 		if _, ok := terminatedInstances[id]; !ok {
 			terminatedInstances[id] = nvcav2beta1.InstanceStatus{
 				ID:                    id,
@@ -1167,6 +1264,13 @@ func (c K8sComputeBackend) purgeInstanceID(ctx context.Context, req *nvcav2beta1
 		} else if err != nil && apierrors.IsNotFound(err) {
 			log.Debug("Pod not found, report as terminated")
 		} else {
+			// A successful Delete only initiates removal (sets DeletionTimestamp); the pod
+			// can remain present indefinitely if a finalizer is blocking it. Do not report
+			// the instance as terminated until it is actually gone.
+			if c.podInstanceExists(ctx, id) {
+				log.Debug("Pod delete requested but pod still present, will retry")
+				return false
+			}
 			log.Debug("Terminated Pod")
 			c.bk8s.EmitICMSEventf(req, corev1.EventTypeNormal,
 				string(types.EventCategoryInstanceTermination), "Stopped instance %v/%v", instanceUpdate(id), c.bk8s.podInstanceNamespace, id)
@@ -1346,15 +1450,13 @@ func IsPodStuckInitializing(pod *corev1.Pod, k8sTimeConfig *k8sutil.TimeConfig) 
 	}
 	if initConditionTrue {
 		for _, containerStatus := range podStatus.ContainerStatuses {
-			if containerStatus.RestartCount >= k8sutil.RestartCountToFailInstance &&
-				k8sutil.IsTimeSincePodLaunchedLaterThan(pod, k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts) {
+			if k8sutil.IsContainerInRestartLoop(pod, containerStatus, k8sTimeConfig) {
 				return true, types.ICMSInstanceFailedContainerRestartLoop
 			}
 		}
 	} else {
 		for _, containerStatus := range podStatus.InitContainerStatuses {
-			if containerStatus.RestartCount >= k8sutil.RestartCountToFailInstance &&
-				k8sutil.IsTimeSincePodLaunchedLaterThan(pod, k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts) {
+			if k8sutil.IsContainerInRestartLoop(pod, containerStatus, k8sTimeConfig) {
 				return true, types.ICMSInstanceFailedInitContainerRestartLoop
 			}
 		}
@@ -1533,6 +1635,10 @@ var badICMSInstanceStates = map[types.ICMSInstanceState]struct{}{
 func (c K8sComputeBackend) GetICMSRequestUpdatesForCreateRequest(ctx context.Context, req *nvcav2beta1.ICMSRequest) []types.ICMSRequestUpdateInfo {
 	log := core.GetLogger(ctx)
 
+	if reason := GetCreationRejectionReason(req); reason != "" {
+		return c.getICMSRequestUpdatesForRejectedCreateRequest(ctx, req, reason)
+	}
+
 	var icmsRequestUpdates []types.ICMSRequestUpdateInfo
 	for id, st := range req.Status.Instances {
 		switch st.Type {
@@ -1558,6 +1664,46 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreateRequest(ctx context.Con
 	}
 	log.Debugf("ICMSRequestStatusUpdate: %v updates for CreationRequest", len(icmsRequestUpdates))
 	return icmsRequestUpdates
+}
+
+// getICMSRequestUpdatesForRejectedCreateRequest reports every instance of a
+// request whose creation message NVCA rejected as terminated, with the
+// rejection reason as the error log.
+func (c K8sComputeBackend) getICMSRequestUpdatesForRejectedCreateRequest(ctx context.Context,
+	req *nvcav2beta1.ICMSRequest, reason string,
+) []types.ICMSRequestUpdateInfo {
+	workloadType := workloadtypes.WorkloadTypeContainer
+	if helmutil.IsMiniServiceCreateRequest(req) {
+		workloadType = workloadtypes.WorkloadTypeHelm
+	}
+	failureCategory := nvcametrics.ICMSInstanceStateToFailureCategory(types.ICMSInstanceTerminatedTerminalError)
+
+	var updates []types.ICMSRequestUpdateInfo
+	for _, st := range req.Status.Instances {
+		if !c.bk8s.shouldReportInstanceStatusHeartbeat(ctx, req, st.ID,
+			string(types.ICMSInstanceTerminated), st.LastReportedStatus, st.LastReportedTimestamp) {
+			continue
+		}
+		updates = append(updates, types.ICMSRequestUpdateInfo{
+			RequestID:  req.Spec.RequestID,
+			InstanceID: st.ID,
+			Payload: types.ICMSInstanceStatusUpdateRequest{
+				Status:           types.ICMSRequestInstanceTerminatedByService,
+				InstanceState:    types.ICMSInstanceTerminated,
+				Action:           common.TerminationAction,
+				RequestState:     types.ICMSInstanceRequestClosed,
+				TerminationCause: types.ICMSInstanceTerminatedTerminalError,
+				SystemFailure:    string(types.ICMSInstanceTerminatedTerminalError),
+				HealthInfo:       types.HealthInfo{ErrorLog: reason},
+				FailureCategory:  string(failureCategory),
+			},
+		})
+		if m := nvcametrics.FromContext(ctx); m != nil {
+			m.RecordWorkloadStatus(workloadType, nvcametrics.ActionToWorkloadKind(req.Spec.Action),
+				workloadtypes.WorkloadStatusFailure, failureCategory)
+		}
+	}
+	return updates
 }
 
 func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.Context, st nvcav2beta1.InstanceStatus,
@@ -2296,22 +2442,11 @@ func (c K8sComputeBackend) AllInstancesTerminatedAndReported(ctx context.Context
 		return false
 	}
 	for _, inst := range req.Status.Instances {
-		switch inst.Type {
-		case nvcav2beta1.InstanceTypePod:
-			_, err := c.bk8s.podSpecLister.Get(inst.ID)
-			if err == nil || !apierrors.IsNotFound(err) {
-				// if pod is found or any other error, consider not terminated
-				return false
-			}
-			log.Debugf("Pod %s not running", inst.ID)
-		case nvcav2beta1.InstanceTypeMiniService:
-			msKey := client.ObjectKey{Name: inst.ID}
-			err := c.clients.HelmV2.Get(ctx, msKey, &v1alpha1.MiniService{})
-			if err == nil || !apierrors.IsNotFound(err) {
-				return false
-			}
-			log.Debugf("Miniservice %s does not exist", inst.ID)
+		// if the object is found (or any other error occurs looking it up), consider not terminated
+		if c.instanceObjectExists(ctx, inst) {
+			return false
 		}
+		log.Debugf("Instance %s (%s) no longer exists", inst.ID, inst.Type)
 		// if the termination was reported to ICMS
 		if inst.LastReportedStatus != string(types.ICMSInstanceTerminated) {
 			return false
