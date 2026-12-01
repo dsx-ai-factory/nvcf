@@ -301,7 +301,7 @@ the capture before anything is frozen, each finding naming the process:
   A disaggregated vLLM pod that opts in to `nvsnap.io/nixl-pause`, on a cluster that enables it, is handled the same
   way for its NIXL KV connector (design/NIXL-PAUSE.md).
 - MPTCP sockets (`IPPROTO_MPTCP`, 262): CRIU cannot dump them (`inet: Unsupported proto 262`). Go 1.24 and later
-  open MPTCP listeners by default, so a recent Go service such as a NATS server or NVCF's grafana-alloy holds them
+  open MPTCP listeners by default, so a recent Go service such as a NATS server or a function's grafana-alloy collector holds them
   without asking. The webhook sets `GODEBUG=multipathtcp=0` on every pod a capture may freeze, unless the pod sets
   `multipathtcp` itself (`internal/webhook/mptcp.go`); a program that opens MPTCP explicitly is still refused, and
   its instance falls back to the cachedir. Support is tracked in

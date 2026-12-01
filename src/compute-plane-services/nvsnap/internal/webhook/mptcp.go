@@ -24,8 +24,9 @@ const noMPTCP = "multipathtcp=0"
 // capture may freeze: a GPU pod, or a pod without GPUs that
 // CaptureCandidate admits as a companion of an instance opted into
 // capture (the pods livenessBudgetPatches widens). The companions of an
-// NVCF function include pods nvsnap does not deploy (NVCF's grafana-alloy
-// telemetry collector, a NATS server), and one Go 1.24 program among them
+// NVCF function include pods nvsnap does not deploy (a grafana-alloy
+// telemetry collector the function runs, a NATS server), and one Go 1.24
+// program among them
 // kept the whole instance from being captured.
 //
 // The workload keeps its own choice: a container that sets multipathtcp in
