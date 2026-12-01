@@ -144,8 +144,7 @@ pub(crate) async fn run_calibration(
 }
 
 /// Sends one request that the stats observer does not see, so a slow first
-/// request on a new engine does not end the first measured step. Its
-/// calibration request ID also keeps it out of the engine-stats path.
+/// request on a new engine does not end the first measured step.
 async fn send_warmup_request(
     http_client: &reqwest::Client,
     upstream_http_base_url: &str,

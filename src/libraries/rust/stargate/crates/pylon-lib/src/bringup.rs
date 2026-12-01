@@ -50,8 +50,8 @@ pub struct CalibrationConfig {
     pub calibration_prompt_units: usize,
     pub calibration_max_concurrency: usize,
     pub calibration_timeout: Duration,
-    /// Limit for the unmeasured request sent before each model's ramp. It
-    /// absorbs a slow first request, such as a kernel compile on a new engine.
+    /// Limit for the unmeasured request sent before each model's ramp, so a
+    /// slow first request on a new engine does not end the first step.
     pub warmup_timeout: Duration,
     /// Makes calibration best effort: a 429, 503, or 529 ends the ramp, input
     /// counts come from response usage, and a model whose calibration fails
@@ -1122,9 +1122,8 @@ mod tests {
         .await
     }
 
-    /// Answers the first request after `first_delay`, like an engine that
-    /// compiles kernels on its first request, then `completions` more at once,
-    /// then never answers.
+    /// Answers the first request after `first_delay`, like a cold engine, then
+    /// `completions` more at once, then never answers.
     async fn spawn_cold_server(first_delay: Duration, completions: usize) -> TestHttpServer {
         let requests = Arc::new(AtomicUsize::new(0));
         TestHttpServer::spawn(Router::new().route(
@@ -1269,6 +1268,7 @@ mod tests {
             );
             let (_, stats) = test_stats_collector();
 
+            // Only the requests matter here, not whether the ramp measured a rate.
             let _ = run_calibration(
                 &reqwest::Client::new(),
                 &base_url,

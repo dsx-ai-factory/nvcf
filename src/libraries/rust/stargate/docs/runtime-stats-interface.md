@@ -278,9 +278,8 @@ Later valid runtime samples continue updating either unpinned distribution.
 
 Before each model's ramp, Pylon sends one warm-up request with the shape of the
 first ramp step. The observer does not see it, so it does not feed the
-distribution. It absorbs a slow first request on a new engine, such as a GPU
-kernel compile, that would otherwise end the first load step before any request
-completes. The warm-up has its own time limit (`--bringup-warmup-timeout-ms`,
+distribution. A slow first request on a new engine, such as a GPU kernel
+compile, then does not end the first load step before any request completes. The warm-up has its own time limit (`--bringup-warmup-timeout-ms`,
 60 seconds by default). Pylon logs its duration, or logs a warning when it
 fails or times out, and then runs the ramp.
 

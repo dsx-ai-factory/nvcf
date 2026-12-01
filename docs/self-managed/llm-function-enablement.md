@@ -84,8 +84,9 @@ To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. To change the time limit for
 the warm-up request, 60 seconds by default, set
 `PYLON_BRINGUP_WARMUP_TIMEOUT_MS`. `PYLON_DO_CALIBRATION` must be `true` or
-`false`, and the two time limits must be positive numbers of milliseconds. The overrides apply to every LLM function on
-the cluster, so an invalid value stops `pylon` on every new LLM worker there.
+`false`, and the two time limits must be positive numbers of milliseconds. The
+overrides apply to every LLM function on the cluster, so an invalid value stops
+`pylon` on every new LLM worker there.
 These variables apply to worker pods created after NVCA picks up the new values.
 
 By default an LLM worker pod is Ready as soon as `pylon` starts, so a version
