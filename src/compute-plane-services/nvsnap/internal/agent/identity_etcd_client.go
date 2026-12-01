@@ -351,31 +351,52 @@ func (g *etcdGateway) Revoke(ctx context.Context, id int64) error {
 	return err
 }
 
-// PutOwned is two transactions, each atomic: put when the key is absent;
-// else, when the key is under lease, succeed without writing.
+// PutOwned is one transaction: put when the key is absent; otherwise read
+// the key in the same transaction, so whether the lease holds it is
+// decided at that one revision. (Two transactions could see the key held
+// by another lease at the first and gone at the second, and refuse a key
+// that nothing owns.) A key reported absent by the failure branch cannot
+// be, since the comparison found it; that answer is tried again.
 func (g *etcdGateway) PutOwned(ctx context.Context, key, value []byte, lease int64) (bool, error) {
-	put := map[string]any{"requestPut": map[string]string{
-		"key":   base64.StdEncoding.EncodeToString(key),
-		"value": base64.StdEncoding.EncodeToString(value),
-		"lease": strconv.FormatInt(lease, 10),
-	}}
 	k := base64.StdEncoding.EncodeToString(key)
-	for _, step := range []struct {
-		cmp     map[string]string
-		success []any
-	}{
-		{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}, []any{put}},
-		{map[string]string{"key": k, "result": "EQUAL", "target": "LEASE", "lease": strconv.FormatInt(lease, 10)}, []any{}},
-	} {
+	body := map[string]any{
+		"compare": []any{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}},
+		"success": []any{map[string]any{"requestPut": map[string]string{
+			"key":   k,
+			"value": base64.StdEncoding.EncodeToString(value),
+			"lease": strconv.FormatInt(lease, 10),
+		}}},
+		"failure": []any{map[string]any{"requestRange": map[string]string{"key": k}}},
+	}
+	type rangeResp struct {
+		Kvs []gatewayKV `json:"kvs"`
+	}
+	for range 3 {
 		var out struct {
 			Succeeded bool `json:"succeeded"`
+			Responses []struct {
+				// The gateway names fields as the protobuf does; the
+				// camel-case form is accepted too.
+				Range      *rangeResp `json:"response_range"`
+				RangeCamel *rangeResp `json:"responseRange"`
+			} `json:"responses"`
 		}
-		if err := g.post(ctx, "/v3/kv/txn", map[string]any{"compare": []any{step.cmp}, "success": step.success}, &out); err != nil {
+		if err := g.post(ctx, "/v3/kv/txn", body, &out); err != nil {
 			return false, err
 		}
 		if out.Succeeded {
 			return true, nil
 		}
+		for _, r := range out.Responses {
+			rr := r.Range
+			if rr == nil {
+				rr = r.RangeCamel
+			}
+			if rr == nil || len(rr.Kvs) == 0 {
+				continue
+			}
+			return int64(rr.Kvs[0].Lease) == lease, nil
+		}
 	}
-	return false, nil
+	return false, errors.New("etcd txn: the key was found by the comparison but not by the read of the same transaction")
 }

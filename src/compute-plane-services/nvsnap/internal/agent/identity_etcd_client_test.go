@@ -28,18 +28,22 @@ func gatewayContract(t *testing.T, e identityEtcd, id int64) {
 	if err := e.Grant(ctx, id, 30); !errors.Is(err, errLeaseExists) {
 		t.Fatalf("grant of a live lease: %v", err)
 	}
-	if err := e.Put(ctx, []byte("v1/instances/x/y/z/1"), []byte(`{"a":1}`), id); err != nil {
+	// Keys under a prefix of the test's own lease ID: a shared etcd may
+	// hold other registrations under v1/, or another run's.
+	prefix := "v1/gwtest/" + strconv.FormatInt(id, 16) + "/"
+	key := prefix + "instances/x/y/z/1"
+	if err := e.Put(ctx, []byte(key), []byte(`{"a":1}`), id); err != nil {
 		t.Fatal(err)
 	}
 	info, err := e.TimeToLive(ctx, id, true)
-	if err != nil || info.GrantedTTL != 30 || info.TTL <= 0 || len(info.Keys) != 1 || string(info.Keys[0]) != "v1/instances/x/y/z/1" {
+	if err != nil || info.GrantedTTL != 30 || info.TTL <= 0 || len(info.Keys) != 1 || string(info.Keys[0]) != key {
 		t.Fatalf("timetolive: %+v %v", info, err)
 	}
-	kvs, err := e.RangePrefix(ctx, []byte("v1/"))
+	kvs, err := e.RangePrefix(ctx, []byte(prefix))
 	if err != nil || len(kvs) != 1 || kvs[0].Lease != id || string(kvs[0].Value) != `{"a":1}` {
 		t.Fatalf("range: %+v %v", kvs, err)
 	}
-	if kv, err := e.Get(ctx, []byte("v1/instances/x/y/z/1")); err != nil || kv == nil {
+	if kv, err := e.Get(ctx, []byte(key)); err != nil || kv == nil {
 		t.Fatalf("get: %v %v", kv, err)
 	}
 	if kv, err := e.Get(ctx, []byte("nope")); err != nil || kv != nil {
@@ -51,8 +55,8 @@ func gatewayContract(t *testing.T, e identityEtcd, id int64) {
 	if err := e.Revoke(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if kvs, _ := e.RangePrefix(ctx, []byte("v1/")); len(kvs) != 0 {
-		t.Fatal("revoke left the lease's keys")
+	if kvs, err := e.RangePrefix(ctx, []byte(prefix)); err != nil || len(kvs) != 0 {
+		t.Fatalf("revoke left the lease's keys: %+v %v", kvs, err)
 	}
 	if err := e.Revoke(ctx, id); err != nil {
 		t.Fatalf("revoke of a gone lease: %v", err)
@@ -198,7 +202,51 @@ func TestPutOwned_KeepsTheWorkersNewerValue(t *testing.T) {
 	}
 	f.grant(idLease+1, 30)
 	f.put("v1/instances/other", "theirs", idLease+1)
-	if owned, _ := e.PutOwned(context.Background(), []byte("v1/instances/other"), []byte("x"), idLease); owned {
-		t.Error("another lease's key reported owned")
+	if owned, err := e.PutOwned(context.Background(), []byte("v1/instances/other"), []byte("x"), idLease); owned || err != nil {
+		t.Errorf("another lease's key: owned %v, err %v; want a refusal without error", owned, err)
+	}
+}
+
+// PutOwned decides at one revision: a key under the lease that is deleted
+// right after the write's transaction is still reported owned, never
+// refused as another lease's (a second read could find it gone and refuse
+// a key nothing else owns).
+func TestPutOwned_OneRevision(t *testing.T) {
+	f := newFakeEtcd(t)
+	f.grant(idLease, 30)
+	f.put("v1/instances/w", "mine", idLease)
+	f.onTxnReply = func() { delete(f.kvs, "v1/instances/w") }
+	owned, err := f.client().PutOwned(context.Background(), []byte("v1/instances/w"), []byte("x"), idLease)
+	if err != nil || !owned {
+		t.Fatalf("PutOwned = %v, %v; want owned (the lease held it at the write)", owned, err)
+	}
+	if n := f.calls["/v3/kv/txn"]; n != 1 {
+		t.Errorf("%d transactions; want one", n)
+	}
+}
+
+// The fake refuses a comparison it does not evaluate, so a client that
+// sent one would fail its tests instead of passing on equality.
+func TestFakeEtcd_RefusesUnsupportedComparison(t *testing.T) {
+	f := newFakeEtcd(t)
+	g := f.client().(*etcdGateway)
+	k := b64([]byte("k"))
+	for _, cmp := range []map[string]string{
+		{"key": k, "result": "NOT_EQUAL", "target": "VERSION", "version": "0"},
+		{"key": k, "target": "VERSION", "version": "0"},
+		{"key": k, "result": "EQUAL", "target": "VALUE", "value": k},
+	} {
+		var out struct{}
+		err := g.post(context.Background(), "/v3/kv/txn", map[string]any{"compare": []any{cmp}}, &out)
+		var ge *gatewayError
+		if !errors.As(err, &ge) || ge.Status != http.StatusBadRequest {
+			t.Errorf("comparison %v: %v; want refused", cmp, err)
+		}
+	}
+	var out struct {
+		Succeeded bool `json:"succeeded"`
+	}
+	if err := g.post(context.Background(), "/v3/kv/txn", map[string]any{"compare": []any{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}}}, &out); err != nil || !out.Succeeded {
+		t.Errorf("EQUAL on an absent key's version: %+v %v", out, err)
 	}
 }
