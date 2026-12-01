@@ -1105,7 +1105,11 @@ func awaitLeaseFree(ctx context.Context, e identityEtcd, id, ttl int64) error {
 }
 
 // grantLease grants lease id of identity id again with its recorded TTL.
-// etcd refuses a live ID: another process holds the identity.
+// etcd refuses a live ID: another process holds the identity. A refusal
+// that may answer this grant's own earlier attempt (errLeaseGrantAmbiguous)
+// is refused as an error, not as a live holder, and the lease is left
+// alone: an unkept grant of ours expires within its TTL, and a later
+// restore of the identity waits for that (awaitLeaseFree) before it grants.
 func grantLease(ctx context.Context, e identityEtcd, id *capturedIdentity) error {
 	if err := e.Grant(ctx, id.Lease, id.TTL); err != nil {
 		if errors.Is(err, errLeaseExists) {

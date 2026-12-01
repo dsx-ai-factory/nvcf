@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
@@ -248,5 +249,49 @@ func TestFakeEtcd_RefusesUnsupportedComparison(t *testing.T) {
 	}
 	if err := g.post(context.Background(), "/v3/kv/txn", map[string]any{"compare": []any{map[string]string{"key": k, "result": "EQUAL", "target": "VERSION", "version": "0"}}}, &out); err != nil || !out.Succeeded {
 		t.Errorf("EQUAL on an absent key's version: %+v %v", out, err)
+	}
+}
+
+// A grant whose request reached one endpoint and whose answer was lost is
+// retried at the next, which finds the ID live, perhaps from that very
+// grant: reported as ambiguous, not as a live holder, and refused as an
+// error with the lease left alone. A first endpoint that refuses the
+// connection never received the grant: a live ID there is a live holder.
+func TestEtcdGateway_GrantAmbiguousAcrossFailover(t *testing.T) {
+	f := newFakeEtcd(t)
+	// lost applies each request at the fake and drops the answer.
+	lost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, _ := http.NewRequest(r.Method, f.srv.URL+r.URL.Path, r.Body)
+		if resp, err := f.srv.Client().Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	t.Cleanup(lost.Close)
+	ctx := context.Background()
+	g := &etcdGateway{bases: []string{lost.URL, f.srv.URL}, client: f.srv.Client()}
+	err := g.Grant(ctx, idLease, 30)
+	if !errors.Is(err, errLeaseGrantAmbiguous) || errors.Is(err, errLeaseExists) {
+		t.Fatalf("grant after a lost answer: %v; want ambiguous", err)
+	}
+	if !f.live(idLease) {
+		t.Fatal("the first endpoint's grant was not applied (test setup)")
+	}
+	id := &capturedIdentity{Lease: idLease, TTL: 30}
+	if d := identityDecision(grantLease(ctx, g, id)); d != identityRefusedError {
+		t.Errorf("decision %q; want %q", d, identityRefusedError)
+	}
+	if !f.live(idLease) {
+		t.Error("a lease of unconfirmed ownership was revoked")
+	}
+	refused := &etcdGateway{bases: []string{"http://127.0.0.1:1", f.srv.URL}, client: f.srv.Client()}
+	if err := refused.Grant(ctx, idLease, 30); !errors.Is(err, errLeaseExists) {
+		t.Fatalf("grant of a live lease after a refused connection: %v; want it live", err)
+	}
+	if d := identityDecision(grantLease(ctx, refused, id)); d != identityRefusedLiveLease {
+		t.Errorf("decision %q; want %q", d, identityRefusedLiveLease)
 	}
 }
