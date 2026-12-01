@@ -22,6 +22,8 @@ socket. It checks that
     copy's plugin passes it on, and only then stops counting it;
   * a create while launches are held waits for "resume", so the list it
     makes is never live through a checkpoint;
+  * a create already inside UCX counts before its list exists, so a
+    "quiesce" meanwhile refuses;
   * a call from outside any copy's scope with two copies loaded is not
     guessed: it fails, and nothing is counted.
 
@@ -43,11 +45,24 @@ sys.path.insert(0, HERE)
 from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
 
 # ucs_status_t is a one-byte packed enum.
+# A local create stays inside UCX while the file STUB_BLOCK names exists,
+# after creating the file STUB_IN names.
 UCP = r"""
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <unistd.h>
 int stub_live;  /* lists this UCX copy has handed out and not released */
-int8_t ucp_device_local_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
+int8_t ucp_device_local_mem_list_create(const void *params, void **h)
+{
+    const char *in = getenv("STUB_IN"), *block = getenv("STUB_BLOCK");
+    (void)params;
+    if (in) close(open(in, O_CREAT | O_WRONLY, 0600));
+    while (block && access(block, F_OK) == 0) usleep(1000);
+    *h = malloc(1);
+    stub_live++;
+    return 0;
+}
 int8_t ucp_device_remote_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
 void ucp_device_mem_list_release(void *h) { free(h); stub_live--; }
 """
@@ -103,6 +118,17 @@ int main(int argc, char **argv)
 }
 """
 
+# The calling thread's current syscall, from /proc/PID/syscall: futex is
+# where a create waits at the launch gate, read where the worker waits for
+# its next command.
+FUTEX = {"x86_64": 202, "aarch64": 98}.get(os.uname().machine)
+
+
+def blocked_in_futex(pid):
+    with open("/proc/%d/syscall" % pid) as f:
+        return f.read().split()[0] == str(FUTEX)
+
+
 REFUSED = ("err UCX's GPU-device API is in use (2 device memory list(s)): GPU kernels hold NIC handles that no "
            "release can take back")
 
@@ -134,7 +160,11 @@ class UcxDevice(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp,
+        self.block, self.entered = os.path.join(self.tmp, "block"), os.path.join(self.tmp, "in")
+        for f in (self.block, self.entered):
+            if os.path.exists(f):
+                os.unlink(f)
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_BLOCK=self.block, STUB_IN=self.entered,
                    LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
         self.w = subprocess.Popen([os.path.join(self.tmp, "worker"), os.path.join(self.tmp, "plugin-a.so"),
                                    os.path.join(self.tmp, "plugin-b.so")], env=env,
@@ -145,10 +175,20 @@ class UcxDevice(unittest.TestCase):
         self.addCleanup(self.w.stdout.close)
         self.assertEqual(self.w.stdout.readline().strip(), "ready")
 
-    def worker(self, c):
+    def send(self, c):
         self.w.stdin.write(c + "\n")
         self.w.stdin.flush()
+
+    def worker(self, c):
+        self.send(c)
         return self.w.stdout.readline().strip()
+
+    def wait_for(self, cond, what):
+        for _ in range(1000):
+            if cond():
+                return
+            time.sleep(0.01)
+        self.fail("timed out waiting for " + what)
 
     def ctl(self, cmd):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -178,16 +218,33 @@ class UcxDevice(unittest.TestCase):
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_create_waits_while_launches_are_held(self):
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
         self.assertEqual(self.worker("c"), "r=0 a=2 b=0")  # starts the control socket
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
+        os.unlink(self.entered)
         self.assertEqual(self.ctl("hold"), "ok held")
-        self.w.stdin.write("c\n")
-        self.w.stdin.flush()
-        time.sleep(0.5)  # the create is waiting at the launch gate
+        self.send("c")
+        self.wait_for(lambda: blocked_in_futex(self.w.pid), "the create to wait at the launch gate")
+        self.assertFalse(os.path.exists(self.entered))  # UCX not reached
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.w.stdout.readline().strip(), "r=0 a=2 b=0")  # made only after "resume"
         self.assertEqual(self.ctl("quiesce"), REFUSED)
+
+    def test_a_create_inside_ucx_refuses_quiesce(self):
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
+        open(self.block, "w").close()
+        self.send("c")
+        self.wait_for(lambda: os.path.exists(self.entered), "the create to reach UCX")
+        # Past the gate, no list yet: counted all the same.
+        self.assertEqual(self.ctl("quiesce"), REFUSED.replace("(2 ", "(1 "))
+        os.unlink(self.block)
+        self.assertEqual(self.w.stdout.readline().strip(), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_call_outside_any_copy_is_not_guessed(self):
         # UCS_ERR_NO_ELEM; neither copy reached, nothing counted.

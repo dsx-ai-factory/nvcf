@@ -67,15 +67,16 @@ static void logf_(const char *fmt, ...)
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
 static void *(*real_dlsym)(void *, const char *);
-static int ucx_dev_lists;    /* see ucp_device_local_mem_list_create */
-static int ucx_dev_pending;  /* creates under way (counted as live until they return) */
+/* Device memory lists live, plus creates under way: one count, so one load
+ * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
+static int ucx_dev_live;
 
 /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
  * hold NIC handles that no release can take back. 1 (reply set) while a
  * device memory list is live. */
 static int ucx_dev_refused(char *reply, size_t n)
 {
-    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_SEQ_CST) + __atomic_load_n(&ucx_dev_pending, __ATOMIC_SEQ_CST);
+    int dl = __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST);
     if (dl <= 0) return 0;
     snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
              "handles that no release can take back", dl);
@@ -3344,9 +3345,9 @@ static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
 static void ucx_dev_enter(void)
 {
     for (;;) {
-        __atomic_add_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) return;
-        __atomic_sub_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_lock(&gate_mu);
         while (lgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
         pthread_mutex_unlock(&gate_mu);
@@ -3368,10 +3369,9 @@ static void ucx_dev_enter(void)
             pthread_mutex_lock(&ucx_dev_mu);                                                      \
             PUSH(ucx_dev_tab, ((struct ucx_dev_list){ *(void **)mem_list_h,                       \
                  (void (*)(void *))ucx_dev_owner_release((void *)real) }));                       \
-            __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_SEQ_CST);                    \
             pthread_mutex_unlock(&ucx_dev_mu);                                                    \
-        }                                                                                         \
-        __atomic_sub_fetch(&ucx_dev_pending, 1, __ATOMIC_SEQ_CST);                                \
+        } else                                                                                    \
+            __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST); /* no list: not live */      \
         return r;                                                                                 \
     }
 UCX_DEV_CREATE(ucp_device_local_mem_list_create)
@@ -3399,11 +3399,12 @@ void ucp_device_mem_list_release(void *mem_list_h)
                                                           (void *)ucp_device_mem_list_release);
     if (owner) owner(mem_list_h);
     if (!counted) return;
+    int gone = 0;
     pthread_mutex_lock(&ucx_dev_mu);
-    for (int i = 0; i < n_ucx_dev_tab; i++)
-        if (ucx_dev_tab[i].h == mem_list_h) { DEL(ucx_dev_tab, i); break; }
-    __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_SEQ_CST);
+    for (int i = 0; !gone && i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == mem_list_h) DEL(ucx_dev_tab, i), gone = 1;
     pthread_mutex_unlock(&ucx_dev_mu);
+    if (gone) __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
