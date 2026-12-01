@@ -1028,6 +1028,7 @@ fn model_initialization_from_args(args: &Args) -> Result<ModelInitialization> {
             calibration_prompt_units: args.calibration_prompt_units,
             calibration_max_concurrency: args.calibration_max_concurrency,
             calibration_timeout: Duration::from_millis(calibration_timeout_ms),
+            warmup_timeout: Duration::from_millis(args.bringup_warmup_timeout_ms),
             fallback_input_tps: args.initial_input_tps,
         }));
     }

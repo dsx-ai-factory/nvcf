@@ -1228,6 +1228,7 @@ mod tests {
                 calibration_prompt_units: 256,
                 calibration_max_concurrency: 1,
                 calibration_timeout,
+                warmup_timeout: Duration::from_secs(1),
                 fallback_input_tps: None,
             }),
             ..discovery_config(base_url)
@@ -1591,6 +1592,7 @@ mod tests {
                         calibration_prompt_units: 1024,
                         calibration_max_concurrency: 1,
                         calibration_timeout: Duration::from_secs(30),
+                        warmup_timeout: Duration::from_secs(1),
                         fallback_input_tps: None,
                     }),
                     bringup: BringupConfig {
@@ -1702,6 +1704,7 @@ mod tests {
                 calibration_prompt_units: 256,
                 calibration_max_concurrency: 1,
                 calibration_timeout,
+                warmup_timeout: Duration::from_secs(1),
                 fallback_input_tps: Some(FALLBACK_INPUT_TPS),
             }),
             ..discovery_config(base_url)

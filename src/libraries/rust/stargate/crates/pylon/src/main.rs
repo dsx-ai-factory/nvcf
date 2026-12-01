@@ -151,6 +151,15 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
+    /// Time limit in milliseconds for the unmeasured warm-up request sent before each model's calibration ramp. A slow first request on a new engine then does not end the first measured step. A warm-up that fails or times out is logged and the ramp runs
+    #[arg(
+        long,
+        env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+        default_value_t = 60_000,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "MS"
+    )]
+    bringup_warmup_timeout_ms: u64,
     /// Upstream HTTP path to poll for KV-cache stats. Omit to disable KV metric polling
     #[arg(long, value_name = "PATH")]
     kv_cache_stats_path: Option<String>,
@@ -578,6 +587,10 @@ mod tests {
                 "bringup_calibration_timeout_ms",
                 "PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS",
             ),
+            (
+                "bringup_warmup_timeout_ms",
+                "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+            ),
         ] {
             let argument = command
                 .get_arguments()
@@ -618,7 +631,9 @@ mod tests {
 
         assert!(!args.do_calibration);
         assert_eq!(args.bringup_calibration_timeout_ms, None);
+        assert_eq!(args.bringup_warmup_timeout_ms, 60_000);
         assert!(try_parse_argv(&["--bringup-calibration-timeout-ms", "0"]).is_err());
+        assert!(try_parse_argv(&["--bringup-warmup-timeout-ms", "0"]).is_err());
     }
 
     #[test]

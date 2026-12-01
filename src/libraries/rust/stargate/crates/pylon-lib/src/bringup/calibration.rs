@@ -44,6 +44,14 @@ pub(crate) async fn run_calibration(
         ));
     }
 
+    send_warmup_request(
+        http_client,
+        upstream_http_base_url,
+        generation,
+        config.warmup_timeout,
+    )
+    .await;
+
     let started_at = Instant::now();
     let mut last_completed = None;
     let mut completed_prompt_units = Vec::new();
@@ -135,6 +143,54 @@ pub(crate) async fn run_calibration(
     unreachable!("calibration ramp is unbounded and exits only on timeout or error")
 }
 
+/// Sends one request that the stats observer does not see, so a slow first
+/// request on a new engine does not end the first measured step. Its
+/// calibration request ID also keeps it out of the engine-stats path.
+async fn send_warmup_request(
+    http_client: &reqwest::Client,
+    upstream_http_base_url: &str,
+    generation: &ModelGeneration,
+    timeout: Duration,
+) {
+    let model_id = generation.model_id();
+    let started_at = Instant::now();
+    let result = send_completion_request(
+        http_client,
+        upstream_http_base_url,
+        Some(timeout),
+        &calibration_request(generation, CALIBRATION_PROMPT_UNITS_FLOOR),
+        GeneratedRequestKind::Calibration,
+        generation,
+        None,
+        false,
+    )
+    .await;
+    let duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+    match result {
+        Ok(_) => tracing::info!(
+            model_id,
+            duration_ms,
+            "calibration warm-up request completed"
+        ),
+        Err(error) => tracing::warn!(
+            model_id,
+            duration_ms,
+            error = %error,
+            "calibration warm-up request failed; starting the ramp"
+        ),
+    }
+}
+
+fn calibration_request(generation: &ModelGeneration, prompt_units: usize) -> serde_json::Value {
+    serde_json::json!({
+        "model": generation.model_id(),
+        "messages": [{"role": "user", "content": calibration_prompt(prompt_units)}],
+        "max_tokens": 1,
+        "seed": 33,
+        "stream": false,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CalibrationBatch {
     pub(super) prompt_units: usize,
@@ -213,13 +269,7 @@ pub(super) async fn send_calibration_batch(
     } = batch;
     let input_tokens_from_usage = prompt_tokens_missing.is_some();
     let step = stream::iter((0..request_count).map(|_| {
-        let request = serde_json::json!({
-            "model": generation.model_id(),
-            "messages": [{"role": "user", "content": calibration_prompt(prompt_units)}],
-            "max_tokens": 1,
-            "seed": 33,
-            "stream": false,
-        });
+        let request = calibration_request(generation, prompt_units);
         async move {
             send_completion_request(
                 http_client,

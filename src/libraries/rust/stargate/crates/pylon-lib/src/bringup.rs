@@ -33,6 +33,7 @@ const DEFAULT_CALIBRATION_REQUESTS: usize = 5;
 const DEFAULT_CALIBRATION_PROMPT_UNITS: usize = 4096;
 const DEFAULT_CALIBRATION_MAX_CONCURRENCY: usize = 4;
 const DEFAULT_CALIBRATION_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CALIBRATION_WARMUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct BringupConfig {
@@ -49,6 +50,9 @@ pub struct CalibrationConfig {
     pub calibration_prompt_units: usize,
     pub calibration_max_concurrency: usize,
     pub calibration_timeout: Duration,
+    /// Limit for the unmeasured request sent before each model's ramp. It
+    /// absorbs a slow first request, such as a kernel compile on a new engine.
+    pub warmup_timeout: Duration,
     /// Makes calibration best effort: a 429, 503, or 529 ends the ramp, input
     /// counts come from response usage, and a model whose calibration fails
     /// starts at this rate.
@@ -74,6 +78,7 @@ impl Default for CalibrationConfig {
             calibration_prompt_units: DEFAULT_CALIBRATION_PROMPT_UNITS,
             calibration_max_concurrency: DEFAULT_CALIBRATION_MAX_CONCURRENCY,
             calibration_timeout: DEFAULT_CALIBRATION_TIMEOUT,
+            warmup_timeout: DEFAULT_CALIBRATION_WARMUP_TIMEOUT,
             fallback_input_tps: None,
         }
     }
@@ -1117,10 +1122,51 @@ mod tests {
         .await
     }
 
+    /// Answers the first request after `first_delay`, like an engine that
+    /// compiles kernels on its first request, then `completions` more at once,
+    /// then never answers.
+    async fn spawn_cold_server(first_delay: Duration, completions: usize) -> TestHttpServer {
+        let requests = Arc::new(AtomicUsize::new(0));
+        TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let requests = requests.clone();
+                async move {
+                    let request = requests.fetch_add(1, Ordering::SeqCst);
+                    if request == 0 {
+                        tokio::time::sleep(first_delay).await;
+                    } else if request > completions {
+                        std::future::pending::<()>().await;
+                    }
+                    Json(
+                        serde_json::json!({"usage": {"prompt_tokens": 64, "completion_tokens": 1}}),
+                    )
+                }
+            }),
+        ))
+        .await
+    }
+
     /// Returns the calibration result and the input TPS it left in the stats.
     async fn run_test_calibration(
         base_url: &str,
         fallback_input_tps: Option<f64>,
+    ) -> (Result<(), BringupError>, f64) {
+        run_test_calibration_with(
+            base_url,
+            CalibrationConfig {
+                calibration_requests: 1,
+                calibration_max_concurrency: 1,
+                fallback_input_tps,
+                ..CalibrationConfig::default()
+            },
+        )
+        .await
+    }
+
+    async fn run_test_calibration_with(
+        base_url: &str,
+        config: CalibrationConfig,
     ) -> (Result<(), BringupError>, f64) {
         let (runtime_state, stats) = test_stats_collector();
         let generation = test_generation();
@@ -1130,12 +1176,7 @@ mod tests {
                 &reqwest::Client::new(),
                 base_url,
                 &generation,
-                &CalibrationConfig {
-                    calibration_requests: 1,
-                    calibration_max_concurrency: 1,
-                    fallback_input_tps,
-                    ..CalibrationConfig::default()
-                },
+                &config,
                 &stats.control(),
                 &runtime_state,
             ),
@@ -1175,6 +1216,92 @@ mod tests {
                 );
             }
             server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_first_request_does_not_end_the_measured_ramp() {
+        for (label, fallback_input_tps, warmup_timeout) in [
+            ("with a seed", Some(100.0), Duration::from_secs(60)),
+            ("without a seed", None, Duration::from_secs(60)),
+            // The warm-up gives up first, and the ramp still runs.
+            ("warm-up times out", Some(100.0), Duration::from_millis(100)),
+        ] {
+            let server = spawn_cold_server(Duration::from_millis(300), 3).await;
+
+            let (result, input_tps) = run_test_calibration_with(
+                server.as_str(),
+                CalibrationConfig {
+                    calibration_requests: 1,
+                    calibration_max_concurrency: 1,
+                    calibration_timeout: Duration::from_millis(200),
+                    warmup_timeout,
+                    fallback_input_tps,
+                    ..CalibrationConfig::default()
+                },
+            )
+            .await;
+
+            result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert!(input_tps > 0.0, "{label}");
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn calibration_sends_one_unobserved_warmup_request_first() {
+        for (label, fallback_input_tps) in [("with a seed", Some(100.0)), ("without a seed", None)]
+        {
+            let request_ids = Arc::new(Mutex::new(Vec::new()));
+            let base_url = spawn_test_server(TestServerState {
+                completions_before_block: Some(Arc::new(AtomicUsize::new(4))),
+                request_ids: Some(request_ids.clone()),
+                ..TestServerState::default()
+            })
+            .await;
+            // Observations go to a raw channel the test reads; the collector only
+            // answers the snapshot at saturation.
+            let (runtime_state, observations) = PylonRuntimeState::observed(
+                InferenceServerStatus::Active,
+                &["test-model".to_string()],
+                64,
+                None,
+            );
+            let (_, stats) = test_stats_collector();
+
+            let _ = run_calibration(
+                &reqwest::Client::new(),
+                &base_url,
+                &test_generation(),
+                &CalibrationConfig {
+                    calibration_requests: 1,
+                    calibration_max_concurrency: 1,
+                    calibration_timeout: Duration::from_millis(200),
+                    fallback_input_tps,
+                    ..CalibrationConfig::default()
+                },
+                &stats.control(),
+                &runtime_state,
+            )
+            .await;
+
+            let request_ids = request_ids.lock().await.clone();
+            let observed = observations
+                .try_iter()
+                .map(|event| event.into_observation().request_id)
+                .collect::<std::collections::BTreeSet<_>>();
+            let unobserved = request_ids
+                .iter()
+                .filter(|request_id| !observed.contains(*request_id))
+                .collect::<Vec<_>>();
+            assert_eq!(unobserved, [&request_ids[0]], "{label}: {request_ids:?}");
+            assert_eq!(
+                parse_pylon_generated_request_id(&request_ids[0]).kind,
+                "calibration",
+                "{label}"
+            );
+            assert!(request_ids.len() > 1, "{label}: the ramp should follow");
+            stats.shutdown().await;
         }
     }
 

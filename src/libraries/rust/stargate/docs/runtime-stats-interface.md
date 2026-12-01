@@ -276,6 +276,14 @@ it cannot hit the prefix cache. Duplicate engine events for calibration IDs are
 ignored. Pylon logs the current stats at timeout without reinjecting them.
 Later valid runtime samples continue updating either unpinned distribution.
 
+Before each model's ramp, Pylon sends one warm-up request with the shape of the
+first ramp step. The observer does not see it, so it does not feed the
+distribution. It absorbs a slow first request on a new engine, such as a GPU
+kernel compile, that would otherwise end the first load step before any request
+completes. The warm-up has its own time limit (`--bringup-warmup-timeout-ms`,
+60 seconds by default). Pylon logs its duration, or logs a warning when it
+fails or times out, and then runs the ramp.
+
 With both `--do-calibration` and `--initial-input-tps`, Pylon calibrates each
 model, one at a time, including models discovered later. A 429, 503, or 529
 response ends a model's ramp like a load-step timeout, and ramp requests count
@@ -286,9 +294,10 @@ Pylon. If those responses have no `usage.prompt_tokens`, Pylon
 logs a warning and counts prompt characters instead, as calibration alone does.
 If a model's calibration fails or measures no input rate,
 Pylon logs a warning and starts that model at the `--initial-input-tps` value.
-An unhealthy upstream still fails startup. `PYLON_DO_CALIBRATION` and
-`PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` set the two calibration flags from the
-environment; a command-line flag takes precedence.
+An unhealthy upstream still fails startup. `PYLON_DO_CALIBRATION`,
+`PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS`, and `PYLON_BRINGUP_WARMUP_TIMEOUT_MS`
+set the three calibration flags from the environment; a command-line flag takes
+precedence.
 
 Labels:
 

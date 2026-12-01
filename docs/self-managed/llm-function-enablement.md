@@ -75,12 +75,18 @@ Calibration adds about 5 to 15 seconds per model name to worker startup. Unless
 the function has no other registered worker, a request then gets `404` with
 `no_eligible_candidates`.
 
+Before each model's measurement, `pylon` sends one warm-up request that it does
+not measure. The first request on a new engine can be slow, for example while
+the GPU compiles kernels, and the warm-up keeps that time out of the
+measurement. Startup takes longer by that first-request time, once per model.
+
 To change the time limit for each calibration load step, 5 seconds by default,
-set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. `PYLON_DO_CALIBRATION` must
-be `true` or `false`, and `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` must be a
-positive number of milliseconds. The overrides apply to every LLM function on
+set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. To change the time limit for
+the warm-up request, 60 seconds by default, set
+`PYLON_BRINGUP_WARMUP_TIMEOUT_MS`. `PYLON_DO_CALIBRATION` must be `true` or
+`false`, and the two time limits must be positive numbers of milliseconds. The overrides apply to every LLM function on
 the cluster, so an invalid value stops `pylon` on every new LLM worker there.
-Both variables apply to worker pods created after NVCA picks up the new values.
+These variables apply to worker pods created after NVCA picks up the new values.
 
 By default an LLM worker pod is Ready as soon as `pylon` starts, so a version
 can become `ACTIVE` before its model workers load. To hold readiness until the
