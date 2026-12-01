@@ -149,11 +149,23 @@ type capturedIdentity struct {
 	Keys      []identityKey
 }
 
-// write stores the identity in group record data d.
+// identityRecordBudget bounds the room an identity takes in its group
+// record, a ConfigMap of at most 1 MiB that also holds the members'
+// process configurations (processConfigRecordBudget), failures
+// (groupReasonMax) and refusal lists. The keys are stored as JSON, their
+// bytes base64: a Dynamo worker's registration is a few KiB.
+const identityRecordBudget = 256 << 10
+
+// write stores the identity in group record data d. An identity past
+// identityRecordBudget is an error, and d is left as it was: captureIdentity
+// checks it before the freeze, so such a worker is not captured with it.
 func (i *capturedIdentity) write(d map[string]string) error {
 	b, err := json.Marshal(i.Keys)
 	if err != nil {
 		return err
+	}
+	if n := len(b) + len(i.Endpoints) + len(i.PodIP) + 64; n > identityRecordBudget {
+		return fmt.Errorf("the identity takes %d bytes in the group record, past its %d-byte budget", n, identityRecordBudget)
 	}
 	d[identityBackendKey] = identityBackendEtcd
 	d[identityLeaseKey] = strconv.FormatInt(i.Lease, 10)

@@ -3289,3 +3289,40 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 		})
 	}
 }
+
+// An identity too large for its group record is refused before the
+// freeze, while the worker still runs (captureIdentity), never after a
+// dump that stopped it: a value of a few hundred KiB, base64 in the
+// record, would take the ConfigMap past its 1 MiB limit.
+func TestCaptureIdentity_RecordBudget(t *testing.T) {
+	ctx := context.Background()
+	for _, big := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large value %v", big), func(t *testing.T) {
+			f := newFakeEtcd(t)
+			f.grant(idLease, 30)
+			f.dynamoWorkerKeys(idLease, idOldIP)
+			size := 1 << 10
+			if big {
+				size = 200 << 10 // 200 KiB, about 267 KiB as base64
+			}
+			f.put("v1/kv_cache/idpool/blob", strings.Repeat("x", size), idLease)
+			useFakeEtcd(t, f)
+			w := idWorker("w-a", idOldIP)
+			c := idAgent(fake.NewSimpleClientset(w), true).criuRestorer()
+			id, why := c.captureIdentity(ctx, w, []*corev1.Pod{w})
+			if big {
+				if id != nil || !strings.Contains(why, "budget") {
+					t.Fatalf("identity %v, why %q; want it refused for its size", id != nil, why)
+				}
+				d := map[string]string{"state": "x"}
+				if err := (&capturedIdentity{Keys: []identityKey{{Key: []byte("k"), Value: []byte(strings.Repeat("x", size))}}}).write(d); err == nil || len(d) != 1 {
+					t.Fatalf("write: %v, record %d keys; want an error and the record untouched", err, len(d))
+				}
+				return
+			}
+			if id == nil {
+				t.Fatalf("a worker whose identity fits was refused: %s", why)
+			}
+		})
+	}
+}
