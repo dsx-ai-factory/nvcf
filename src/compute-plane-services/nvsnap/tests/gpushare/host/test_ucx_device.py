@@ -6,16 +6,22 @@
 ucp_device_{local,remote}_mem_list_create hand GPU kernels NIC handles; no
 release can take those back, so a capture must refuse while a list is live.
 NIXL calls them from its UCX plugin, which it loads RTLD_LOCAL with its own
-UCX copy: the library counts the lists and passes each call on to the
-caller's UCX.
+UCX copy: the library counts the lists, passes a create on to the caller's
+UCX and a release to the copy that made the list.
 
-No GPU and no UCX: a stub libucp defines the three calls, a plugin linked
-against it is dlopen'ed RTLD_LOCAL by a worker with the library preloaded,
-and the test talks to the worker's control socket. It checks that
+No GPU and no UCX: two stub libucp copies (A and B) define the three calls,
+a plugin linked against each is dlopen'ed RTLD_LOCAL by a worker with the
+library preloaded (B first), and the test talks to the worker's control
+socket. It checks that
 
-  * with a device memory list live, "quiesce" is refused with the reason;
+  * with a device memory list live, "quiesce" is refused with the reason,
+    before it closes the launch gates;
   * once every list is released, "quiesce" passes;
-  * the calls reach the plugin's own UCX (the stub counts them).
+  * a create reaches the caller's own UCX copy;
+  * a release reaches the copy that made the list, even when another
+    copy's plugin passes it on, and only then stops counting it;
+  * a call from outside any copy's scope with two copies loaded is not
+    guessed: it fails, and nothing is counted.
 
 Run: python3 -I tests/gpushare/host/test_ucx_device.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -33,50 +39,69 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
 
+# ucs_status_t is a one-byte packed enum.
 UCP = r"""
+#include <stdint.h>
 #include <stdlib.h>
-int stub_live;  /* lists this UCX has handed out and not released */
-int ucp_device_local_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
-int ucp_device_remote_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
+int stub_live;  /* lists this UCX copy has handed out and not released */
+int8_t ucp_device_local_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
+int8_t ucp_device_remote_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
 void ucp_device_mem_list_release(void *h) { free(h); stub_live--; }
 """
 
 PLUGIN = r"""
-int ucp_device_local_mem_list_create(const void *params, void **h);
-int ucp_device_remote_mem_list_create(const void *params, void **h);
+#include <stdint.h>
+int8_t ucp_device_local_mem_list_create(const void *params, void **h);
+int8_t ucp_device_remote_mem_list_create(const void *params, void **h);
 void ucp_device_mem_list_release(void *h);
 static void *lists[2];
 int plugin_create(void) { return ucp_device_local_mem_list_create(0, &lists[0]) | ucp_device_remote_mem_list_create(0, &lists[1]); }
-void plugin_release(void) { ucp_device_mem_list_release(lists[0]); ucp_device_mem_list_release(lists[1]); }
+void *plugin_list(int i) { return lists[i]; }
+/* A tail call: the library sees the plugin's caller. */
+void plugin_release_one(void *h) { ucp_device_mem_list_release(h); }
 """
 
-# Loads the plugin RTLD_LOCAL, as NIXL loads its UCX plugin; "c" creates two
-# lists, "r" releases them; each answers with the stub UCX's live count.
+# Loads plugin B, then plugin A, RTLD_LOCAL, as NIXL loads its UCX plugin:
+#   c  A creates two lists          r  A releases them
+#   x  B passes A's lists on to its release
+#   d  a create called from here, outside both copies' scope
+# Each answers with the status and both copies' live counts.
 WORKER = r"""
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 int main(int argc, char **argv)
 {
     (void)argc;
-    void *pl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    if (!pl) { printf("no plugin: %s\n", dlerror()); return 1; }
-    int (*create)(void) = (int (*)(void))dlsym(pl, "plugin_create");
-    void (*release)(void) = (void (*)(void))dlsym(pl, "plugin_release");
-    void *ucp = dlopen("libucp-stub.so", RTLD_NOW | RTLD_NOLOAD);
-    int *live = ucp ? (int *)dlsym(ucp, "stub_live") : NULL;
+    void *pb = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL), *pa = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!pa || !pb) { printf("no plugin: %s\n", dlerror()); return 1; }
+    int (*create)(void) = (int (*)(void))dlsym(pa, "plugin_create");
+    void *(*list)(int) = (void *(*)(int))dlsym(pa, "plugin_list");
+    void (*rel_a)(void *) = (void (*)(void *))dlsym(pa, "plugin_release_one");
+    void (*rel_b)(void *) = (void (*)(void *))dlsym(pb, "plugin_release_one");
+    int8_t (*direct)(const void *, void **) =
+        (int8_t (*)(const void *, void **))dlsym(RTLD_DEFAULT, "ucp_device_local_mem_list_create");
+    void *ua = dlopen("libucp-a.so", RTLD_NOW | RTLD_NOLOAD), *ub = dlopen("libucp-b.so", RTLD_NOW | RTLD_NOLOAD);
+    int *la = (int *)dlsym(ua, "stub_live"), *lb = (int *)dlsym(ub, "stub_live");
     printf("ready\n");
     fflush(stdout);
     char c;
     while (scanf(" %c", &c) == 1) {
         int r = 0;
+        void *h = 0;
         if (c == 'c') r = create();
-        else if (c == 'r') release();
-        printf("r=%d live=%d\n", r, live ? *live : -1);
+        else if (c == 'r') rel_a(list(0)), rel_a(list(1));
+        else if (c == 'x') rel_b(list(0)), rel_b(list(1));
+        else if (c == 'd') r = direct ? direct(0, &h) : 99;
+        printf("r=%d a=%d b=%d\n", r, *la, *lb);
         fflush(stdout);
     }
     return 0;
 }
 """
+
+REFUSED = ("err UCX's GPU-device API is in use (2 device memory list(s)): GPU kernels hold NIC handles that no "
+           "release can take back")
 
 
 class UcxDevice(unittest.TestCase):
@@ -92,10 +117,11 @@ class UcxDevice(unittest.TestCase):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
-        cc("-shared", "-fPIC", "-Wl,-soname,libucp-stub.so", "-o", os.path.join(t, "libucp-stub.so"),
-           os.path.join(t, "ucp.c"))
-        cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin.so"), os.path.join(t, "plugin.c"),
-           "-L" + t, "-l:libucp-stub.so", "-Wl,-rpath," + t)
+        for x in ("a", "b"):
+            cc("-shared", "-fPIC", "-Wl,-soname,libucp-%s.so" % x, "-o", os.path.join(t, "libucp-%s.so" % x),
+               os.path.join(t, "ucp.c"))
+            cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin-%s.so" % x), os.path.join(t, "plugin.c"),
+               "-L" + t, "-l:libucp-%s.so" % x, "-Wl,-rpath," + t)
         cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-o", os.path.join(t, "libnvsnap_gpushare.so"),
            os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
@@ -107,7 +133,8 @@ class UcxDevice(unittest.TestCase):
     def setUp(self):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp,
                    LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
-        self.w = subprocess.Popen([os.path.join(self.tmp, "worker"), os.path.join(self.tmp, "plugin.so")], env=env,
+        self.w = subprocess.Popen([os.path.join(self.tmp, "worker"), os.path.join(self.tmp, "plugin-a.so"),
+                                   os.path.join(self.tmp, "plugin-b.so")], env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.w.wait)
         self.addCleanup(self.w.kill)
@@ -130,16 +157,26 @@ class UcxDevice(unittest.TestCase):
         return rep
 
     def test_a_live_device_list_refuses_quiesce(self):
-        self.assertEqual(self.worker("c"), "r=0 live=2")  # reached the plugin's own UCX
-        rep = self.ctl("quiesce")
-        self.assertEqual(rep, "err UCX's GPU-device API is in use (2 device memory list(s)): GPU kernels hold NIC "
-                              "handles that no release can take back")
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")  # the caller's own copy
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.ctl("quiesce"), REFUSED)
+        self.assertEqual(self.ctl("poll").split()[:2], ["ok", "idle"])  # gates as "hold" left them
 
     def test_released_lists_let_quiesce_pass(self):
-        self.assertEqual(self.worker("c"), "r=0 live=2")
-        self.assertEqual(self.worker("r"), "r=0 live=0")
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_release_reaches_the_copy_that_made_the_list(self):
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("x"), "r=0 a=0 b=0")  # B passed A's lists on: A released them
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_call_outside_any_copy_is_not_guessed(self):
+        # UCS_ERR_NO_ELEM; neither copy reached, nothing counted.
+        self.assertEqual(self.worker("d"), "r=-12 a=0 b=0")
 
 
 if __name__ == "__main__":

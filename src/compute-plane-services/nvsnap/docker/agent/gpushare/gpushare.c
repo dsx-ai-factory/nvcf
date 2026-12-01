@@ -69,6 +69,18 @@ static void logf_(const char *fmt, ...)
 static void *(*real_dlsym)(void *, const char *);
 static int ucx_dev_lists;  /* see ucp_device_local_mem_list_create */
 
+/* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
+ * hold NIC handles that no release can take back. 1 (reply set) while a
+ * device memory list is live. */
+static int ucx_dev_refused(char *reply, size_t n)
+{
+    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED);
+    if (dl <= 0) return 0;
+    snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
+             "handles that no release can take back", dl);
+    return 1;
+}
+
 static void init_real_dlsym(void)
 {
     real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
@@ -1436,6 +1448,13 @@ static void do_quiesce(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
+    /* A permanent refusal first, before the gates change: a drain that
+     * timed out would otherwise report "busy" instead (checked again below,
+     * for a list made meanwhile). */
+    if (ucx_dev_refused(reply, n)) {
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
@@ -1492,12 +1511,7 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
-    /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU
-     * kernels hold NIC handles that no release can take back. */
-    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED);
-    if (!reply[0] && dl > 0)
-        snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
-                 "handles that no release can take back", dl);
+    if (!reply[0]) ucx_dev_refused(reply, n);  /* a list made since the check above */
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -3253,11 +3267,38 @@ static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev)
  * kernels that may run, so a process with a list live is refused at
  * "quiesce", with this reason. (Its RDMA files would fail the RDMA check
  * there anyway, but not say why.) vLLM uses the API with
- * --all2all-backend nixl_ep. The lists are counted, not wrapped: the
- * calls go on to the caller's own UCX, which NIXL bundles and loads
- * RTLD_LOCAL: looked up in the caller's scope, else as the loaded libucp
- * (ucx_sym, as for the route functions). Prototypes as in
+ * --all2all-backend nixl_ep. The lists are counted, not wrapped: a create
+ * goes on to the caller's own UCX (NIXL bundles one and loads it
+ * RTLD_LOCAL; see ucx_dev_real), and a release to the copy that made the
+ * list. Prototypes as in
  * UCX's ucp/api/device/ucp_host.h, with the handle types opaque. */
+/* Every loaded libucp that exports name, but this library: how many
+ * (up to 2), the first in *one. */
+struct ucx_copies { const char *name; void *self, *one; int n; };
+
+static int ucx_copies_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ucx_copies *c = arg;
+    const char *b = strrchr(info->dlpi_name, '/');
+    void *h, *p;
+    (void)size;
+    b = b ? b + 1 : info->dlpi_name;
+    if (strncmp(b, "libucp", 6) || (b[6] != '-' && b[6] != '.')) return 0;
+    if (!(h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD))) return 0;
+    p = real_dlsym(h, c->name);
+    dlclose(h);
+    if (p && p != c->self && p != c->one) {
+        if (!c->n) c->one = p;
+        c->n++;
+    }
+    return c->n > 1;
+}
+
+/* The UCX function name that a call from caller means: in the caller's
+ * scope (NIXL's UCX plugin, which loads its own UCX copy RTLD_LOCAL), else
+ * the loaded libucp's when only one copy exports it. A tail call shows the
+ * plugin's caller instead; with two copies loaded that cannot be told, and
+ * no copy is guessed (NULL). */
 static void *ucx_dev_real(void *caller, const char *name, void *self)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -3268,23 +3309,47 @@ static void *ucx_dev_real(void *caller, const char *name, void *self)
         p = real_dlsym(h, name);
         dlclose(h);
     }
-    /* A tail call from the plugin shows its caller instead; NIXL's UCX
-     * then is not in that scope: find the loaded libucp by name. */
-    if (!p || p == self) p = ucx_sym("libucp", name);
-    if (!p || p == self) p = real_dlsym(RTLD_NEXT, name);
-    return p == self ? NULL : p;
+    if (p && p != self) return p;
+    struct ucx_copies c = { name, self, NULL, 0 };
+    dl_iterate_phdr(ucx_copies_cb, &c);
+    if (c.n == 1) return c.one;
+    if (c.n > 1) logf_("%s: called from outside any UCX copy's scope with %d+ loaded: not guessing which", name, c.n);
+    return NULL;
 }
 
+/* The release of the UCX copy that defines fn (one of its functions). */
+static void *ucx_dev_owner_release(void *fn)
+{
+    Dl_info di;
+    void *h, *p = NULL;
+    if (dladdr(fn, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym(h, "ucp_device_mem_list_release");
+        dlclose(h);
+    }
+    return p;
+}
+
+/* The lists counted: each handle with the release of the copy that made
+ * it, so that its release reaches that copy and only then counts. */
+struct ucx_dev_list { void *h; void (*release)(void *); };
+VEC(struct ucx_dev_list, ucx_dev_tab);
+static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
 #define UCX_DEV_CREATE(fn)                                                                        \
-    int fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));          \
-    int fn(const void *params, void *mem_list_h)                                                  \
+    int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
+    int8_t fn(const void *params, void *mem_list_h)                                               \
     {                                                                                             \
-        int (*real)(const void *, void *) =                                                       \
-            (int (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
-        if (!real) return -1; /* UCS_ERR_NO_MESSAGE: no UCX behind it */                        \
-        int r = real(params, mem_list_h);                                                         \
-        if (r == 0) {                                                                             \
-            __atomic_add_fetch(&ucx_dev_lists, 1, __ATOMIC_RELAXED);                              \
+        int8_t (*real)(const void *, void *) =                                                    \
+            (int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
+        if (!real) return -12;                                                                    \
+        int8_t r = real(params, mem_list_h);                                                      \
+        if (r == 0 && mem_list_h) {                                                               \
+            pthread_mutex_lock(&ucx_dev_mu);                                                      \
+            PUSH(ucx_dev_tab, ((struct ucx_dev_list){ *(void **)mem_list_h,                       \
+                 (void (*)(void *))ucx_dev_owner_release((void *)real) }));                       \
+            __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_RELAXED);                    \
+            pthread_mutex_unlock(&ucx_dev_mu);                                                    \
             start_ctl(); /* "quiesce" must reach it to refuse */                                  \
         }                                                                                         \
         return r;                                                                                 \
@@ -3292,14 +3357,27 @@ static void *ucx_dev_real(void *caller, const char *name, void *self)
 UCX_DEV_CREATE(ucp_device_local_mem_list_create)
 UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
 
+/* A counted list goes to the copy that made it and is then no longer
+ * counted; one whose copy is unknown stays counted (the capture keeps being
+ * refused). Any other goes to the caller's copy, as without this library. */
 void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
 void ucp_device_mem_list_release(void *mem_list_h)
 {
-    void (*real)(void *) = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
-                                                          (void *)ucp_device_mem_list_release);
-    if (real) real(mem_list_h);
-    if (mem_list_h && __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED) > 0)
-        __atomic_sub_fetch(&ucx_dev_lists, 1, __ATOMIC_RELAXED);
+    void (*owner)(void *) = NULL;
+    int counted = 0;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; mem_list_h && !counted && i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == mem_list_h) {
+            counted = 1;
+            if ((owner = ucx_dev_tab[i].release)) {
+                DEL(ucx_dev_tab, i);
+                __atomic_store_n(&ucx_dev_lists, n_ucx_dev_tab, __ATOMIC_RELAXED);
+            }
+        }
+    pthread_mutex_unlock(&ucx_dev_mu);
+    if (!owner) owner = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                        (void *)ucp_device_mem_list_release);
+    if (owner) owner(mem_list_h);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
