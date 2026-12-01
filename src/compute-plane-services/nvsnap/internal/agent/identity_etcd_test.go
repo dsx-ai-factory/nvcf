@@ -3326,3 +3326,53 @@ func TestCaptureIdentity_RecordBudget(t *testing.T) {
 		})
 	}
 }
+
+// A keeper that hands its lease off after an adoption read the record,
+// and drops its marker before the adoption checks it, is not followed by
+// a second keeper: the adoption reads the record again and finds the
+// handoff.
+func TestConsider_AdoptionSeesALateHandoff(t *testing.T) {
+	fastIdentity(t)
+	ctx := context.Background()
+	f := newFakeEtcd(t)
+	keys := f.dynamoWorkerKeys(idLease, idOldIP)
+	rec := idRecord(t, keys, f)
+	f.grant(idLease, 30)
+	pod := idPlaceholder("w-new", idNewIP)
+	pod.Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	rec.Data[identityHolderKey], rec.Data[identityGrantedKey] = holderOf(pod), holderOf(pod)
+	useFakeEtcd(t, f)
+	kc := fake.NewSimpleClientset(rec, pod)
+	// The adoption reads the holder pod after the record: the keeper
+	// hands off right then.
+	var once sync.Once
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		once.Do(func() {
+			obj, _ := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", rec.Name)
+			cm := obj.(*corev1.ConfigMap).DeepCopy()
+			cm.Data[identityHandoffKey] = holderOf(pod)
+			_ = kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), cm, "nvsnap-system")
+		})
+		return false, nil, nil
+	})
+	c := idAgent(kc, true).criuRestorer()
+	c.considerRestoredIdentity(ctx, pod)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, busy := c.attempted.Load("identity-adopt/" + idKey); !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the adoption did not end")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	f.mu.Lock()
+	calls := f.calls["/v3/lease/timetolive"] + f.calls["/v3/lease/keepalive"] + f.calls["/v3/kv/txn"]
+	f.mu.Unlock()
+	if _, running := c.attempted.Load("identity-keeper/" + idKey); running || calls != 0 {
+		t.Fatalf("keeper running %v, %d lease calls; want no second keeper after the handoff", running, calls)
+	}
+}

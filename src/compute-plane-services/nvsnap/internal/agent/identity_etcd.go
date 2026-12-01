@@ -1664,6 +1664,15 @@ func (c *criuAutoRestorer) considerRestoredIdentity(ctx context.Context, pod *co
 			closeFn()
 			return
 		}
+		// A keeper records the handoff before it drops its marker: one
+		// that ended since the record was read above passed the marker
+		// check, and only the record tells that its process keeps the
+		// lease now. Read again, after the marker check.
+		if now, _, rerr := c.a.identityRecord(ctx, key); rerr != nil || now[identityHolderKey] != h ||
+			now[identityGrantedKey] != h || now[identityHandoffKey] == h {
+			closeFn()
+			return
+		}
 		log.Info("identity restore: adopting the lease of a restored pod no agent keeps")
 		k := c.identityKeeper(ctx, key, id, e, closeFn, holder, holder.Status.PodIP, log)
 		go k.run(ctx)
