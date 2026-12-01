@@ -615,8 +615,9 @@ missing and could-not-check ones, with their requirement and stacks.
 
 Invalid input fails in both modes: an unknown mode, a missing key, a missing
 or changed inventory, or an NVCF chart in an OCI repository, which the check
-does not support yet. Publish Umbrella Release will run this command before
-promotion (#3776).
+does not support yet. Publish Umbrella Release runs this command in every
+mode: `report` for validate and draft, and `enforce` before a promotion writes
+anything (see [the release procedure](../../docs/dev/umbrella-releases.md)).
 
 ## Compare release sets
 
