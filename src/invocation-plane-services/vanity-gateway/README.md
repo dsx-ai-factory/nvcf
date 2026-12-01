@@ -308,7 +308,8 @@ target function in `function_id`, and the replay handler's final status in
 `http_response_status_code`. That status is the upstream status or a local
 one: `504` when the shadow timeout expires, `503` or `410` when the target is
 offline or past end of life, `502` when the proxy fails, and `499` when
-`cancelOnClientDisconnect` cancels the copy. A target model missing from the
+`cancelOnClientDisconnect` cancels the copy before the upstream response
+headers arrive. A target model missing from the
 mapping section gives a local `404` without the target labels.
 
 Investigate `401`, `403`, and `404`: they usually mean that callers cannot
