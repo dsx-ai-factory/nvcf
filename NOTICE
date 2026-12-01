@@ -9,7 +9,8 @@ regenerate this file by running:
 The following third-party licenses are included in this repository:
 
     deploy/helm/container-cache/NOTICE
-    deploy/helm/llm-routing/dev-artifacts/charts/NOTICE
+    deploy/helm/llm-routing/recipes/charts/gguf-backend/NOTICE
+    deploy/helm/llm-routing/recipes/charts/sglang/NOTICE
     deploy/helm/llm-routing/recipes/glm-5.3/NOTICE
     deploy/helm/llm-routing/recipes/NOTICE
     deploy/helm/nats/NOTICE
@@ -488,5 +489,6 @@ The following third-party licenses are included in this repository:
     src/libraries/go/lib/vendor/sigs.k8s.io/yaml/LICENSE
     src/libraries/java/nv-boot-parent/NOTICE
     src/libraries/rust/stargate/crates/stargate-bench/NOTICE
+    src/uis/nvcf-spark-ui/ui/vendor/kui-foundations/fonts/LICENSE.txt
     src/uis/nvcf-ui/NOTICE
     tools/ci/NOTICE
