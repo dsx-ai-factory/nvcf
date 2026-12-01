@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { useParams, useSearchParams, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowLeftIcon, ArrowPathIcon, FolderIcon } from '@heroicons/react/24/outline';
+import { ArrowLeftIcon, ArrowPathIcon, DocumentIcon, DocumentTextIcon, FolderIcon } from '@heroicons/react/24/outline';
 import { useCheckpoint } from '../api/hooks';
+import { CheckpointFiles, isPreviewable, joinPath, parentPath, parseCheckpointFiles } from '../api/checkpointFiles';
 import axios from 'axios';
 
 function formatSize(bytes: number | undefined): string {
@@ -14,33 +15,40 @@ function formatSize(bytes: number | undefined): string {
   return `${bytes} B`;
 }
 
-// Matches GET /api/v1/checkpoints/{id}/files: a flat list of capture
-// sources (the rootfs tree + any per-volume emptyDirs), each with its
-// type and aggregate size/file count. Not a navigable file tree.
-interface FileEntry {
-  path: string;
-  type: string;
-  sizeBytes: number;
-  fileCount: number;
-}
-
 export function CheckpointDetail() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const namespace = searchParams.get('namespace') || undefined;
   const { data: checkpoint, isLoading, error } = useCheckpoint(id!, namespace);
-  const [files, setFiles] = useState<FileEntry[] | null>(null);
+  const [files, setFiles] = useState<CheckpointFiles | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
+  const [currentPath, setCurrentPath] = useState('');
+  const [preview, setPreview] = useState<{ name: string; content: string } | null>(null);
 
-  const loadFiles = async () => {
+  const loadFiles = async (path = '') => {
     setFilesLoading(true);
     try {
-      const { data } = await axios.get(`/api/v1/checkpoints/${id}/files`);
-      setFiles(data.files || []);
+      const { data } = await axios.get(`/api/v1/checkpoints/${id}/files`, { params: path ? { path } : {} });
+      setFiles(parseCheckpointFiles(data));
+      setCurrentPath(path);
+      setPreview(null);
     } catch {
-      setFiles([]);
+      setFiles({ kind: 'criu', entries: [] });
     }
     setFilesLoading(false);
+  };
+
+  const previewFile = async (name: string) => {
+    try {
+      const { data } = await axios.get(`/api/v1/checkpoints/${id}/file`, {
+        params: { path: joinPath(currentPath, name) },
+        responseType: 'text',
+        transformResponse: [(raw) => raw],
+      });
+      setPreview({ name, content: typeof data === 'string' ? data : JSON.stringify(data, null, 2) });
+    } catch {
+      setPreview({ name, content: 'Failed to load file' });
+    }
   };
 
   if (isLoading) {
@@ -121,11 +129,22 @@ export function CheckpointDetail() {
       {/* File Browser */}
       <div className="rounded-xl bg-terminal-surface border border-terminal-border overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-terminal-border">
-          <h3 className="text-lg font-semibold text-terminal-text">Captured Sources</h3>
-          {files === null && (
+          <h3 className="text-lg font-semibold text-terminal-text">
+            {files?.kind === 'sources' ? 'Captured Sources' : 'Checkpoint Files'}
+          </h3>
+          {files === null ? (
             <button onClick={() => loadFiles()} className="px-3 py-1.5 text-xs bg-gpu-600 hover:bg-gpu-500 text-white rounded-lg transition">
               Browse
             </button>
+          ) : files.kind === 'criu' && (
+            <div className="flex items-center gap-2 text-xs text-terminal-muted">
+              {currentPath && (
+                <button onClick={() => loadFiles(parentPath(currentPath))} className="text-gpu-400 hover:text-gpu-300">
+                  &larr; Back
+                </button>
+              )}
+              <span>/{currentPath}</span>
+            </div>
           )}
         </div>
 
@@ -133,20 +152,54 @@ export function CheckpointDetail() {
 
         {files !== null && !filesLoading && (
           <div className="divide-y divide-terminal-border/50">
-            {files.length === 0 ? (
-              <div className="px-6 py-4 text-terminal-muted text-sm">No sources</div>
-            ) : files.map((file) => (
-              <div key={file.path} className="flex items-center px-6 py-2 hover:bg-terminal-bg/50 transition">
+            {files.entries.length === 0 ? (
+              <div className="px-6 py-4 text-terminal-muted text-sm">
+                {files.kind === 'sources' ? 'No sources' : 'No files'}
+              </div>
+            ) : files.kind === 'sources' ? files.entries.map((src) => (
+              <div key={src.path} className="flex items-center px-6 py-2 hover:bg-terminal-bg/50 transition">
                 <span className="flex items-center gap-2 text-sm text-terminal-text">
                   <FolderIcon className="h-4 w-4 text-gpu-400" />
-                  <code className="text-xs">{file.path}</code>
-                  <span className="text-xs text-terminal-muted">({file.type})</span>
+                  <code className="text-xs">{src.path}</code>
+                  <span className="text-xs text-terminal-muted">({src.type})</span>
                 </span>
                 <span className="ml-auto text-xs text-terminal-muted">
-                  {file.fileCount} files · {formatSize(file.sizeBytes)}
+                  {src.fileCount} files &middot; {formatSize(src.sizeBytes)}
                 </span>
               </div>
+            )) : files.entries.map((file) => (
+              <div key={file.name} className="flex items-center px-6 py-2 hover:bg-terminal-bg/50 transition">
+                {file.isDir ? (
+                  <button onClick={() => loadFiles(joinPath(currentPath, file.name))} className="flex items-center gap-2 text-sm text-gpu-400 hover:text-gpu-300">
+                    <FolderIcon className="h-4 w-4" />
+                    {file.name}/
+                  </button>
+                ) : isPreviewable(file.name) ? (
+                  <button onClick={() => previewFile(file.name)} className="flex items-center gap-2 text-sm text-terminal-text hover:text-gpu-400">
+                    <DocumentTextIcon className="h-4 w-4 text-gpu-400" />
+                    {file.name}
+                  </button>
+                ) : (
+                  <span className="flex items-center gap-2 text-sm text-terminal-muted">
+                    <DocumentIcon className="h-4 w-4" />
+                    {file.name}
+                  </span>
+                )}
+                <span className="ml-auto text-xs text-terminal-muted">{formatSize(file.size)}</span>
+              </div>
             ))}
+          </div>
+        )}
+
+        {preview && (
+          <div className="border-t border-terminal-border">
+            <div className="flex items-center justify-between px-6 py-2 bg-terminal-bg">
+              <span className="text-xs text-gpu-400 font-mono">{preview.name}</span>
+              <button onClick={() => setPreview(null)} className="text-xs text-terminal-muted hover:text-terminal-text">
+                Close
+              </button>
+            </div>
+            <pre className="px-6 py-4 text-xs text-terminal-text overflow-auto max-h-96 font-mono whitespace-pre-wrap">{preview.content}</pre>
           </div>
         )}
       </div>
