@@ -15,7 +15,7 @@ library preloaded (B first), and the test talks to the worker's control
 socket. It checks that
 
   * with a device memory list live, "quiesce" is refused with the reason,
-    before it closes the launch gates;
+    and leaves the launch gates as it found them;
   * once every list is released, "quiesce" passes;
   * a create reaches the caller's own UCX copy;
   * a release reaches the copy that made the list, even when another
@@ -32,6 +32,7 @@ Run: python3 -I tests/gpushare/host/test_ucx_device.py
 """
 
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -179,9 +180,15 @@ class UcxDevice(unittest.TestCase):
         self.w.stdin.write(c + "\n")
         self.w.stdin.flush()
 
+    def reply(self):
+        # Bounded: a create the gate never wakes fails the test.
+        if not select.select([self.w.stdout], [], [], 10)[0]:
+            self.fail("no reply from the worker in 10 s")
+        return self.w.stdout.readline().strip()
+
     def worker(self, c):
         self.send(c)
-        return self.w.stdout.readline().strip()
+        return self.reply()
 
     def wait_for(self, cond, what):
         for _ in range(1000):
@@ -229,7 +236,7 @@ class UcxDevice(unittest.TestCase):
         self.assertFalse(os.path.exists(self.entered))  # UCX not reached
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("resume").startswith("ok"))
-        self.assertEqual(self.w.stdout.readline().strip(), "r=0 a=2 b=0")  # made only after "resume"
+        self.assertEqual(self.reply(), "r=0 a=2 b=0")  # made only after "resume"
         self.assertEqual(self.ctl("quiesce"), REFUSED)
 
     def test_a_create_inside_ucx_refuses_quiesce(self):
@@ -242,7 +249,7 @@ class UcxDevice(unittest.TestCase):
         # Past the gate, no list yet: counted all the same.
         self.assertEqual(self.ctl("quiesce"), REFUSED.replace("(2 ", "(1 "))
         os.unlink(self.block)
-        self.assertEqual(self.w.stdout.readline().strip(), "r=0 a=2 b=0")
+        self.assertEqual(self.reply(), "r=0 a=2 b=0")
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("resume").startswith("ok"))

@@ -1453,10 +1453,6 @@ static void do_quiesce(char *reply, size_t n)
     /* A permanent refusal first, before the gates change: a drain that
      * timed out would otherwise report "busy" instead (checked again below,
      * for a list made meanwhile). */
-    if (ucx_dev_refused(reply, n)) {
-        pthread_mutex_unlock(&mu);
-        return;
-    }
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
@@ -1469,9 +1465,18 @@ static void do_quiesce(char *reply, size_t n)
      * once quiesce has drained (one already let through counts as
      * inflight, and gate_close waits for it). */
     pthread_mutex_lock(&gate_mu);
-    lgate.closed = 1;
+    __atomic_store_n(&lgate.closed, 1, __ATOMIC_SEQ_CST); /* pairs with ucx_dev_enter */
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
+    /* UCX device lists: checked once the launch gate is closed, which is
+     * also what holds new creates (ucx_dev_enter), so a create counts
+     * either here or after "resume". */
+    if (ucx_dev_refused(reply, n)) {
+        if (holding) hold_launches();
+        else gate_open();
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     if (gate_close(&lgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0 ||
         gate_close(&mgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0) {
         if (holding) hold_launches();
@@ -1513,7 +1518,6 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
-    int ucx_late = !reply[0] && ucx_dev_refused(reply, n);  /* a list made since the check above */
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1528,8 +1532,7 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
-    if (ucx_late && holding) hold_launches();  /* held by "hold": stay level with the held peers */
-    else if (reply[0]) gate_open();
+    if (reply[0]) gate_open();
     else {
         verify_log("quiesce");
         snprintf(reply, n, "ok quiesced");
