@@ -1790,9 +1790,11 @@ func (c *criuAutoRestorer) finishRefused(ctx context.Context, key, checkpoint, r
 // settled; identityRefusedPodsKey lists the refusals a stall was counted
 // for (chargeRefusal), each until its pods are settled or its restore runs.
 //
-// Neither list drops an entry to make room. A refusal that would take
-// identityRefusingKey past identityRefusalListMax is not recorded, and so
-// not acted on, until entries settle (markRefusing); one that would take
+// Neither list drops a live entry to make room. A refusal that would take
+// identityRefusingKey past identityRefusalListMax first drops the entries
+// of pods that no longer exist (goneRefusing); past it still, it is not
+// recorded, and so not acted on, until entries settle (markRefusing); one
+// that would take
 // identityRefusedPodsKey past it is not counted, and its pods not
 // deleted, until entries go: settled, restored (clearRefusal), or dead
 // (deadRefusals).
@@ -1843,9 +1845,20 @@ func (c *criuAutoRestorer) markRefusing(ctx context.Context, key, rid string, po
 	if key == "" || len(pods) == 0 {
 		return nil
 	}
+	gone := c.goneRefusing(ctx, key, len(pods))
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		l, in := listed(d[identityRefusingKey]), refusing(d)
 		n := len(l)
+		if len(gone) > 0 {
+			l = slices.DeleteFunc(l, func(e string) bool {
+				uid, _, _ := strings.Cut(e, "=")
+				return gone[uid]
+			})
+			for uid := range gone {
+				delete(in, uid)
+			}
+			n = -1 // changed, whatever is added
+		}
 		for _, p := range pods {
 			if _, ok := in[string(p.UID)]; !ok {
 				l = append(l, string(p.UID)+"="+rid)
@@ -1875,6 +1888,50 @@ func (c *criuAutoRestorer) markRefusing(ctx context.Context, key, rid string, po
 		return nil
 	}
 	return err
+}
+
+// goneRefusing returns, when adding n entries would take record key's
+// refusals in progress past identityRefusalListMax, the pod UIDs listed
+// there whose pods no longer exist: a pod deleted before its own agent
+// settled it (its node lost, its agent stopped) gets no event that would
+// clear its entry, and must not hold room a new refusal needs. A pod is
+// known gone when its namespace (from its refusal's ID) lists no pod with
+// its UID; an entry whose namespace cannot be told or listed is kept. Nil
+// below the bound, or when the record cannot be read.
+func (c *criuAutoRestorer) goneRefusing(ctx context.Context, key string, n int) map[string]bool {
+	d, _, err := c.a.identityRecord(ctx, key)
+	if err != nil {
+		return nil
+	}
+	l := listed(d[identityRefusingKey])
+	if len(l)+n <= identityRefusalListMax {
+		return nil
+	}
+	live := map[string]map[types.UID]bool{} // by namespace; nil: not listed
+	gone := map[string]bool{}
+	for _, e := range l {
+		uid, rid, _ := strings.Cut(e, "=")
+		parts := strings.SplitN(rid, "/", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		ns := parts[0]
+		uids, seen := live[ns]
+		if !seen {
+			pods, lerr := c.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+			if lerr == nil {
+				uids = map[types.UID]bool{}
+				for i := range pods.Items {
+					uids[pods.Items[i].UID] = true
+				}
+			}
+			live[ns] = uids
+		}
+		if uids != nil && !uids[types.UID(uid)] {
+			gone[uid] = true
+		}
+	}
+	return gone
 }
 
 // unmarkRefusing drops pods from record key's refusals in progress. Once

@@ -3376,3 +3376,46 @@ func TestConsider_AdoptionSeesALateHandoff(t *testing.T) {
 		t.Fatalf("keeper running %v, %d lease calls; want no second keeper after the handoff", running, calls)
 	}
 }
+
+// A full list of refusals in progress drops the entries of pods that no
+// longer exist (deleted before their own agents settled them) to record a
+// new refusal; entries of pods that still exist are kept, and the list
+// stays full.
+func TestMarkRefusing_GonePodsMakeRoom(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeEtcd(t)
+	for _, alive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listed pods exist %v", alive), func(t *testing.T) {
+			rec := idRecord(t, f.dynamoWorkerKeys(idLease, idOldIP), f)
+			objs := []runtime.Object{rec}
+			var l []string
+			for i := range identityRefusalListMax {
+				uid := fmt.Sprintf("u%d", i)
+				l = append(l, uid+"=shared/old-"+uid+"/"+uid)
+				if alive {
+					p := idPlaceholder("old-"+uid, "10.0.9.1")
+					p.UID = types.UID(uid)
+					objs = append(objs, p)
+				}
+			}
+			rec.Data[identityRefusingKey] = strings.Join(l, ",")
+			pod := idPlaceholder("w-new", idNewIP)
+			kc := fake.NewSimpleClientset(append(objs, pod)...)
+			c := idAgent(kc, true).criuRestorer()
+			err := c.markRefusing(ctx, idKey, holderOf(pod), []*corev1.Pod{pod})
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
+			if alive {
+				if !errors.Is(err, errRefusalListFull) || len(listed(cm.Data[identityRefusingKey])) != identityRefusalListMax {
+					t.Fatalf("live entries: %v, %d entries; want the list kept full", err, len(listed(cm.Data[identityRefusingKey])))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("gone entries: %v; want them dropped and the refusal recorded", err)
+			}
+			if got := refusing(cm.Data); len(got) != 1 || got[string(pod.UID)] != holderOf(pod) {
+				t.Fatalf("refusals in progress %v; want only the new one", got)
+			}
+		})
+	}
+}
