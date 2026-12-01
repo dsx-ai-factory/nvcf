@@ -67,6 +67,7 @@ static void logf_(const char *fmt, ...)
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
 static void *(*real_dlsym)(void *, const char *);
+static int ucx_dev_lists;  /* see ucp_device_local_mem_list_create */
 
 static void init_real_dlsym(void)
 {
@@ -1491,6 +1492,12 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU
+     * kernels hold NIC handles that no release can take back. */
+    int dl = __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED);
+    if (!reply[0] && dl > 0)
+        snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
+                 "handles that no release can take back", dl);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -3237,6 +3244,62 @@ static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev)
     if (k < 0) return -1;
     if (q.best >= 0) *dev = q.dev;
     return q.best;
+}
+
+/* ── UCX's GPU-device API ──────────────────────────────────────────────
+ *
+ * ucp_device_{local,remote}_mem_list_create hand GPU kernels NIC handles:
+ * the GPU posts work to the NIC itself. No release can take those back from
+ * kernels that may run, so a process with a list live is refused at
+ * "quiesce", with this reason. (Its RDMA files would fail the RDMA check
+ * there anyway, but not say why.) vLLM uses the API with
+ * --all2all-backend nixl_ep. The lists are counted, not wrapped: the
+ * calls go on to the caller's own UCX, which NIXL bundles and loads
+ * RTLD_LOCAL: looked up in the caller's scope, else as the loaded libucp
+ * (ucx_sym, as for the route functions). Prototypes as in
+ * UCX's ucp/api/device/ucp_host.h, with the handle types opaque. */
+static void *ucx_dev_real(void *caller, const char *name, void *self)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    Dl_info di;
+    void *h, *p = NULL;
+    pthread_once(&once, init_real_dlsym);
+    if (dladdr(caller, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym(h, name);
+        dlclose(h);
+    }
+    /* A tail call from the plugin shows its caller instead; NIXL's UCX
+     * then is not in that scope: find the loaded libucp by name. */
+    if (!p || p == self) p = ucx_sym("libucp", name);
+    if (!p || p == self) p = real_dlsym(RTLD_NEXT, name);
+    return p == self ? NULL : p;
+}
+
+#define UCX_DEV_CREATE(fn)                                                                        \
+    int fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));          \
+    int fn(const void *params, void *mem_list_h)                                                  \
+    {                                                                                             \
+        int (*real)(const void *, void *) =                                                       \
+            (int (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
+        if (!real) return -1; /* UCS_ERR_NO_MESSAGE: no UCX behind it */                        \
+        int r = real(params, mem_list_h);                                                         \
+        if (r == 0) {                                                                             \
+            __atomic_add_fetch(&ucx_dev_lists, 1, __ATOMIC_RELAXED);                              \
+            start_ctl(); /* "quiesce" must reach it to refuse */                                  \
+        }                                                                                         \
+        return r;                                                                                 \
+    }
+UCX_DEV_CREATE(ucp_device_local_mem_list_create)
+UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
+
+void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
+void ucp_device_mem_list_release(void *mem_list_h)
+{
+    void (*real)(void *) = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                          (void *)ucp_device_mem_list_release);
+    if (real) real(mem_list_h);
+    if (mem_list_h && __atomic_load_n(&ucx_dev_lists, __ATOMIC_RELAXED) > 0)
+        __atomic_sub_fetch(&ucx_dev_lists, 1, __ATOMIC_RELAXED);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
