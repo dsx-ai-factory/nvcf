@@ -31,6 +31,8 @@ The test checks that
     be removed;
   * a failed rollback prints the line the agent reads as a source left
     suspended;
+  * a verdict left in DIR/md by a previous suspend is removed first, also
+    under a long directory path;
   * usage over the limit (cgroup v2 allows it for a while) is no headroom,
     not "no limit";
   * --memory-vote goes only with --fabric-map and suspend.
@@ -375,6 +377,27 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
+
+    def test_a_verdict_left_from_a_previous_suspend_is_removed(self):
+        """A fabric directory with a long path (253 characters: DIR/md is
+        256 with its NUL) holding a previous suspend's "0 go": a node that
+        refuses must not read it as its verdict."""
+        pid, log, fabric = self.node()
+        deep = fabric + "/" + "x" * (253 - len(fabric) - 1)
+        self.assertEqual(len(deep), 253)
+        os.mkdir(deep)
+        for name in ("md", "mc"):
+            write_atomic(os.path.join(deep, name), "0 go\n")
+        a = (pid, log, deep)
+        self.drive([a], memory=False)  # answers the quiesce vote only
+        (r, out, err), = self.finish([self.suspend(a, 10240, timeout_ms=2000)])
+        if r == 0:
+            self.resume(a)  # (let the rank go before failing)
+        self.assertNotEqual(r, 0, out)
+        self.assertNotIn("checkpoint=", out)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
+        self.assertFalse(os.path.exists(os.path.join(deep, "md")))
+        self.assertFalse(os.path.exists(os.path.join(deep, "mc")))
 
     def test_usage_over_the_limit_is_no_headroom(self):
         a = self.node(current=9 * GIB)

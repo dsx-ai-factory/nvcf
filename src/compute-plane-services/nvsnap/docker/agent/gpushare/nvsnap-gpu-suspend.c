@@ -1935,17 +1935,20 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
      * library without "hold" quiesces one process at a time: busy reopens
      * and retries. */
     int shared = 0;
-    if (fabric_dir) {  /* a previous suspend's votes */
-        snprintf(path, sizeof(path), "%s/q", fabric_dir);
-        unlink(path);
-        snprintf(path, sizeof(path), "%s/d", fabric_dir);
-        unlink(path);
-        snprintf(path, sizeof(path), "%s/m", fabric_dir);
-        unlink(path);
-        snprintf(path, sizeof(path), "%s/md", fabric_dir);
-        unlink(path);
-        snprintf(path, sizeof(path), "%s/mc", fabric_dir);
-        unlink(path);
+    if (fabric_dir) {  /* a previous suspend's votes, relative to DIR: a path of any length */
+        static const char *const stale[] = { "q", "d", "m", "md", "mc" };
+        int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0) { fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno)); goto out; }
+        for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+            /* A memory verdict left over would be read as this suspend's
+             * (attempts start at 0 again): no vote without removing it. */
+            if (unlinkat(dfd, stale[i], 0) != 0 && errno != ENOENT && memory_vote_ms && !strcmp(stale[i], "md")) {
+                fprintf(stderr, "%s/md: %s: a previous verdict cannot be removed\n", fabric_dir, strerror(errno));
+                close(dfd);
+                goto out;
+            }
+        }
+        close(dfd);
     }
     /* The deadline is wall-clock time: an attempt takes far longer than its
      * 250 ms pause (a busy pid waits up to 2 s to drain, a catch-up up to
