@@ -83,9 +83,23 @@ impl Default for CassandraSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct SslSettings {
     pub enabled: bool,
+    /// Verify the Cassandra server certificate chain against the configured CA.
+    /// Disable only for test clusters whose server certificates are not issued
+    /// by that CA.
+    pub verify_peer: bool,
+}
+
+impl Default for SslSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            verify_peer: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
