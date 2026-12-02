@@ -64,16 +64,17 @@ served during the pause is still sent. They use the Kubernetes `sleep`
 lifecycle action, which is stable since Kubernetes 1.34. The function
 container's own shutdown output after the pause may not be sent.
 
-A new worker registers with `llm-request-router` at a fixed 100 input tokens
-per second. To start it at a measured rate instead, set
-`PYLON_DO_CALIBRATION: "true"` in `agent.functionEnvOverrides` of the
-`nvca-operator` chart values. `pylon` then measures each model's input rate
-before it registers. Older `pylon` versions ignore this variable and start at
-100. A model whose calibration fails starts at 100 and logs a warning.
-Calibration adds about 5 to 15 seconds per model name to worker startup. Unless
-`PYLON_READINESS_GATE` is on, the worker pod can be Ready during that time. If
-the function has no other registered worker, a request then gets `404` with
-`no_eligible_candidates`.
+A new worker registers with `llm-request-router` at a measured input rate.
+NVCA sets `PYLON_DO_CALIBRATION: "true"` for `pylon` unless
+`agent.functionEnvOverrides` of the `nvca-operator` chart values sets it, and
+`pylon` then measures each model's input rate before it registers. To start
+every worker at a fixed 100 input tokens per second instead, set
+`PYLON_DO_CALIBRATION: "false"` there. Older `pylon` versions ignore this
+variable and start at 100. A model whose calibration fails starts at 100 and
+logs a warning. Calibration adds about 5 to 20 seconds per model name to worker
+startup. When the readiness gate is off, the worker pod can be Ready during
+that time. If the function has no other registered worker, a request then gets
+`404` with `no_eligible_candidates`.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. `PYLON_DO_CALIBRATION` must
@@ -82,22 +83,28 @@ positive number of milliseconds. The overrides apply to every LLM function on
 the cluster, so an invalid value stops `pylon` on every new LLM worker there.
 Both variables apply to worker pods created after NVCA picks up the new values.
 
-By default an LLM worker pod is Ready as soon as `pylon` starts, so a version
-can become `ACTIVE` before its model workers load. To hold readiness until the
-function's health check passes, set `PYLON_READINESS_GATE: "true"` in
-`agent.functionEnvOverrides`. Any value other than `true` or `false` stops
-`pylon`. `pylon` then waits for the declared check, with its path, port,
-expected status, and timeout, before it calibrates and registers. NVCA adds a
+Without a readiness gate, an LLM worker pod is Ready as soon as `pylon` starts,
+so a version can become `ACTIVE` before its model workers load. The gate holds
+readiness until the function's health check passes. NVCA turns it on for a
+`pylon` image tagged 0.33.0 or later, the first release with `/ready`, unless
+`agent.functionEnvOverrides` sets `PYLON_READINESS_GATE`. For an older release,
+or for a tag that is not a version, such as `latest` or a git SHA, NVCA leaves
+the gate off. To turn the gate off, set `PYLON_READINESS_GATE: "false"` there.
+To turn it on for any image, set `"true"`. Any value other than `true` or
+`false` stops `pylon`. With the gate on, `pylon` waits for the declared check,
+with its path, port, expected status, and timeout, before it calibrates and
+registers. NVCA adds a
 readiness probe on `pylon`'s `/ready`. It returns `200` after
 `llm-request-router` accepts the registration. NVCA runs `pylon` with a reverse
 tunnel, so `/ready` also waits until the tunnel connects.
 
-Before you enable the switch:
+Before the gate applies to your LLM functions:
 
-- Make sure every LLM worker runs a `pylon` that serves `/ready`. The control
-  plane sets the image with `nvcf.sidecars.llm-router-client-image`. If it is
-  empty, NVCA uses a built-in image without `/ready`. An older `pylon` exits at
-  startup with an `unexpected argument` error.
+- If you set `PYLON_READINESS_GATE: "true"`, make sure every LLM worker runs a
+  `pylon` that serves `/ready`. The control plane sets the image with
+  `nvcf.sidecars.llm-router-client-image`. If it is empty, NVCA uses a built-in
+  image without `/ready`. An older `pylon` exits at startup with an
+  `unexpected argument` error.
 - Verify the health check of each LLM function: path, port, expected status,
   and timeout. For a Helm function, the `pylon` pod must reach the health port.
   If the check never passes, NVCA removes the worker when

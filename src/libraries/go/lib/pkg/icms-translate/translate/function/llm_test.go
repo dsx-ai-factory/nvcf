@@ -435,6 +435,66 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				assert.Nil(t, c.ReadinessProbe)
 			},
 		},
+		{
+			name: "container function with a Pylon that has /ready gets calibration and the readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.33.1",
+				"INFERENCE_PORT":             "8080",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
+				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+				assert.Contains(t, c.Args, "--readiness-gate")
+				require.NotNil(t, c.ReadinessProbe)
+			},
+		},
+		{
+			name: "helm function with a Pylon that has /ready gets calibration and the readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":           "registry.example.com/nvcf/pylon:0.33.1",
+				"INFERENCE_PORT":                    "80",
+				"HELM_CHART_INFERENCE_SERVICE_NAME": "frontend",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults-helm",
+			isHelm:     true,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
+				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+				assert.Contains(t, c.Args, "--readiness-gate")
+				require.NotNil(t, c.ReadinessProbe)
+			},
+		},
+		{
+			name: "cluster overrides turn both switches off",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.33.1",
+				"INFERENCE_PORT":             "8080",
+				"PYLON_DO_CALIBRATION":       "false",
+				"PYLON_READINESS_GATE":       "false",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-overrides-off",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "false", envMap["PYLON_DO_CALIBRATION"])
+				assert.Equal(t, "false", envMap["PYLON_READINESS_GATE"])
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
+			},
+		},
 	}
 
 	for _, tt := range cases {
@@ -451,6 +511,65 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				Protocol:      corev1.ProtocolTCP,
 			}}, c.Ports)
 			tt.validate(t, c)
+		})
+	}
+}
+
+func TestSetPylonSwitchDefaults(t *testing.T) {
+	const unset = "<unset>"
+	cases := []struct {
+		name            string
+		image           string
+		calibration     string
+		gate            string
+		wantCalibration string
+		wantGate        string
+	}{
+		{name: "release with /ready", image: "nvcf/pylon:0.33.0", calibration: unset, gate: unset,
+			wantCalibration: "true", wantGate: "true"},
+		{name: "later release with digest", image: "nvcf/pylon:0.33.1@sha256:0be1b80d", calibration: unset, gate: unset,
+			wantCalibration: "true", wantGate: "true"},
+		{name: "prerelease of the first release with /ready", image: "nvcf/pylon:0.33.0-rc.1",
+			calibration: unset, gate: unset, wantCalibration: "true", wantGate: "true"},
+		{name: "registry with a port", image: "registry.example.com:5000/nvcf/pylon:0.34.0",
+			calibration: unset, gate: unset, wantCalibration: "true", wantGate: "true"},
+		{name: "release without /ready", image: "nvcf/pylon:0.32.1", calibration: unset, gate: unset,
+			wantCalibration: "true", wantGate: unset},
+		{name: "non-semver tag", image: "nvcf/pylon:latest", calibration: unset, gate: unset,
+			wantCalibration: "true", wantGate: unset},
+		{name: "digest only", image: "nvcf/pylon@sha256:0be1b80d", calibration: unset, gate: unset,
+			wantCalibration: "true", wantGate: unset},
+		{name: "overrides turn both off", image: "nvcf/pylon:0.33.0", calibration: "false", gate: "false",
+			wantCalibration: "false", wantGate: "false"},
+		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1", calibration: "true",
+			gate: "true", wantCalibration: "true", wantGate: "true"},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			envSet := map[string]string{}
+			for key, value := range map[string]string{
+				"PYLON_DO_CALIBRATION": tt.calibration,
+				"PYLON_READINESS_GATE": tt.gate,
+			} {
+				if value != unset {
+					envSet[key] = value
+				}
+			}
+
+			setPylonSwitchDefaults(envSet, tt.image)
+
+			for key, want := range map[string]string{
+				"PYLON_DO_CALIBRATION": tt.wantCalibration,
+				"PYLON_READINESS_GATE": tt.wantGate,
+			} {
+				got, set := envSet[key]
+				if want == unset {
+					assert.False(t, set, "%s should stay unset, got %q", key, got)
+					continue
+				}
+				assert.Equal(t, want, got, key)
+			}
 		})
 	}
 }

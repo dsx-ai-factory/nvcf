@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -62,10 +63,14 @@ const (
 	llmWorkerShutdownAllowance   = 5 * time.Second
 	llmInferenceExitAllowance    = 60 * time.Second
 
-	// Set per cluster through functionEnvOverrides. A Pylon without /ready
-	// answers 404, so its worker never becomes Ready.
+	// On unless the function or cluster environment sets them; operators turn
+	// them off per cluster through functionEnvOverrides.
+	llmCalibrationEnv   = "PYLON_DO_CALIBRATION"
 	llmReadinessGateEnv = "PYLON_READINESS_GATE"
 	llmReadinessPath    = "/ready"
+	// The first Pylon release with /ready. An older Pylon answers 404 there, so
+	// its worker never becomes Ready, and it rejects --readiness-gate.
+	pylonReadinessGateMinVersion = "0.33.0"
 )
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
@@ -156,6 +161,34 @@ func upstreamHealthPath(allEnvSet map[string]string) string {
 	return path
 }
 
+// setPylonSwitchDefaults turns on calibration and, for a Pylon with /ready,
+// the readiness gate, unless the function or cluster environment sets them.
+func setPylonSwitchDefaults(envSet map[string]string, pylonImage string) {
+	if _, set := envSet[llmCalibrationEnv]; !set {
+		envSet[llmCalibrationEnv] = "true"
+	}
+	if _, set := envSet[llmReadinessGateEnv]; !set && hasPylonReadyRoute(pylonImage) {
+		envSet[llmReadinessGateEnv] = "true"
+	}
+}
+
+// hasPylonReadyRoute reports whether the image tag, with any digest removed, is
+// a semver release at or above pylonReadinessGateMinVersion, or a prerelease of
+// one. Other tags, such as a git SHA or latest, report false.
+func hasPylonReadyRoute(image string) bool {
+	reference, _, _ := strings.Cut(image, "@")
+	_, tag, _ := strings.Cut(reference[strings.LastIndex(reference, "/")+1:], ":")
+	version, err := semver.StrictNewVersion(tag)
+	if err != nil {
+		return false
+	}
+	release, err := version.SetPrerelease("")
+	if err != nil {
+		return false
+	}
+	return !release.LessThan(semver.MustParse(pylonReadinessGateMinVersion))
+}
+
 // llmWorkerReadinessProbe gates the llm-worker container, and so the function
 // status, on Pylon's /ready. Pylon has no gRPC prober, so a gRPC health check
 // gets no probe.
@@ -225,6 +258,7 @@ func newLLMRouterClientContainer(
 		drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
 		llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
 	}
+	setPylonSwitchDefaults(llmEnvSet, llmRouterClientImage)
 
 	envs := common.MapToEnv(llmEnvSet)
 	envs = append(envs,
@@ -275,7 +309,7 @@ func newLLMRouterClientContainer(
 	if tcfg.StargateQUICInsecure {
 		args = append(args, "--quic-insecure")
 	}
-	readinessProbe := llmWorkerReadinessProbe(allEnvSet)
+	readinessProbe := llmWorkerReadinessProbe(llmEnvSet)
 	if readinessProbe != nil {
 		// A Pylon without /ready rejects the flag and exits at startup, instead
 		// of staying NotReady until INFERENCE_READY_TIMEOUT.
