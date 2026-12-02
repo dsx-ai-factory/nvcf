@@ -202,6 +202,7 @@ NVCF_CORE_TEST_DEPS = [
     "@nv_third_party_deps//:io_micrometer_micrometer_observation",
     "@nv_third_party_deps//:io_micrometer_micrometer_tracing",
     "@nv_third_party_deps//:io_nats_jnats",
+    "@nv_third_party_deps//:io_nats_jwt_java",
     "@nv_third_party_deps//:io_opentelemetry_opentelemetry_api",
     "@nv_third_party_deps//:io_opentelemetry_opentelemetry_sdk_testing",
     "@nv_third_party_deps//:io_opentelemetry_opentelemetry_sdk_trace",

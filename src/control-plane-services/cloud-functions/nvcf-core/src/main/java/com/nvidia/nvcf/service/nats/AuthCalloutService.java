@@ -20,12 +20,16 @@ import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvcf.configuration.nats.NatsConfiguration.NatsProperties;
 import com.nvidia.nvcf.service.token.GrpcTokenService;
 import com.nvidia.nvcf.service.token.GrpcTokenService.NvcfIssuedToken.TokenType;
+import com.nvidia.nvcf.service.worker.WorkerNatsService;
 import io.nats.jwt.Permission;
 import io.nats.jwt.ResponsePermission;
 import io.nats.jwt.UserClaim;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.SneakyThrows;
 import lombok.extern.slf4j.Slf4j;
@@ -75,8 +79,8 @@ public class AuthCalloutService {
         );
     }
 
-    private static UserClaim createWorkerUserClaim(
-            GrpcTokenService.NvcfIssuedToken nvcfIssuedToken) {
+    private UserClaim createWorkerUserClaim(GrpcTokenService.NvcfIssuedToken nvcfIssuedToken) {
+        var functionVersionId = nvcfIssuedToken.functionVersionId();
         // rq.${region}.${function_version}.${request_id}
         // stateful_session.lookup.${region}.${function_version}.${request_id}
         // stateful_session.reconnect.${request_id}
@@ -84,23 +88,58 @@ public class AuthCalloutService {
         // rq_polling.${request_id}
         // nvcf.cancel.${function_version} (invocation service broadcasts client
         //   disconnects/cancellations so workers can tear down in-flight inference)
-        var allowedSubjects = List.of(
-                "rq.*.%s.>".formatted(nvcfIssuedToken.functionVersionId()),
-                "stateful_session.lookup.*.%s.>".formatted(nvcfIssuedToken.functionVersionId()),
+        var allowedSubjects = new ArrayList<>(List.of(
+                "rq.*.%s.>".formatted(functionVersionId),
+                "stateful_session.lookup.*.%s.>".formatted(functionVersionId),
                 "stateful_session.reconnect.>",
-                "llsrq.*.%s.>".formatted(nvcfIssuedToken.functionVersionId()),
-                "nvcf.cancel.%s".formatted(nvcfIssuedToken.functionVersionId()),
-                "$JS.API.STREAM.INFO.*",
-                "rq_polling.*",
-                // for workers to purge their registration in stateful_session.lookup
-                "$JS.API.STREAM.PURGE.*",
-                "$JS.API.CONSUMER.INFO.>",
-                "$JS.API.CONSUMER.MSG.NEXT.*.*",
-                "$JS.ACK.>",
-                "_INBOX.>");
+                "llsrq.*.%s.>".formatted(functionVersionId),
+                "nvcf.cancel.%s".formatted(functionVersionId)));
+        if (natsProperties.isAuthCalloutScopedWorkerPermissions()) {
+            allowedSubjects.addAll(scopedJetStreamSubjects(functionVersionId));
+            allowedSubjects.add("rq_polling.*");
+        } else {
+            allowedSubjects.addAll(List.of(
+                    "$JS.API.STREAM.INFO.*",
+                    "rq_polling.*",
+                    // for workers to purge their registration in stateful_session.lookup
+                    "$JS.API.STREAM.PURGE.*",
+                    "$JS.API.CONSUMER.INFO.>",
+                    "$JS.API.CONSUMER.MSG.NEXT.*.*",
+                    "$JS.ACK.>"));
+        }
+        allowedSubjects.add("_INBOX.>");
         var permission = new Permission().allow(allowedSubjects);
         return new UserClaim().pub(permission).sub(permission)
                 .resp(new ResponsePermission().max(1));
+    }
+
+    /**
+     * JetStream API subjects for the request queues of one function version. Stream and consumer
+     * names are single subject tokens, so they are listed per configured region.
+     */
+    private List<String> scopedJetStreamSubjects(UUID functionVersionId) {
+        var regions = new LinkedHashSet<String>();
+        regions.add(natsProperties.getRegion());
+        if (natsProperties.getSecondaryRegions() != null) {
+            regions.addAll(natsProperties.getSecondaryRegions());
+        }
+        var subjects = new ArrayList<String>();
+        for (var region : regions) {
+            var stream = WorkerNatsService.getRegionalStreamName(region, functionVersionId);
+            var consumer = stream + "_workers";
+            var lookupStream = "stateful_session_lookup_" + region;
+            subjects.add("$JS.API.STREAM.INFO." + stream);
+            subjects.add("$JS.API.STREAM.INFO." + lookupStream);
+            // for workers to purge their registration in stateful_session.lookup
+            subjects.add("$JS.API.STREAM.PURGE." + lookupStream);
+            subjects.add("$JS.API.CONSUMER.INFO." + stream + "." + consumer);
+            subjects.add("$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer);
+            // Acks use $JS.ACK.<stream>.<consumer>... or, with the v2 format,
+            // $JS.ACK.<domain>.<account hash>.<stream>.<consumer>...
+            subjects.add("$JS.ACK." + stream + "." + consumer + ".>");
+            subjects.add("$JS.ACK.*.*." + stream + "." + consumer + ".>");
+        }
+        return subjects;
     }
 
     public record WebhookValidationResult(String userId, String account, UserClaim userClaim) {
