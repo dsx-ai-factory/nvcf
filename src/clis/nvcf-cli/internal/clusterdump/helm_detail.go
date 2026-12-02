@@ -88,39 +88,63 @@ func (pc *PlaneCollector) collectHelmDetails(ctx context.Context) ([]HelmRelease
 	return out, warns
 }
 
-// redactValues recursively masks values whose key looks sensitive.
+// redactValues recursively masks values whose key looks sensitive. Everything
+// beneath a sensitive key is masked, and so is the "value" of an entry whose
+// "name" or "key" looks sensitive (the env-var and secret-list shape).
 func redactValues(v map[string]interface{}, opts DumpOptions) map[string]interface{} {
 	if v == nil || !opts.redactSecrets() {
 		return v
 	}
-	if m, ok := redactValueTree("", v).(map[string]interface{}); ok {
+	if m, ok := redactValueTree(v, false).(map[string]interface{}); ok {
 		return m
 	}
 	return v
 }
 
-func redactValueTree(key string, val interface{}) interface{} {
+func redactValueTree(val interface{}, sensitive bool) interface{} {
 	switch t := val.(type) {
 	case map[string]interface{}:
+		namedSensitive := namesSensitiveEntry(t)
 		m := make(map[string]interface{}, len(t))
 		for k, v := range t {
-			m[k] = redactValueTree(k, v)
+			childSensitive := sensitive || sensitiveKeyRe.MatchString(k) ||
+				(namedSensitive && k == "value")
+			m[k] = redactValueTree(v, childSensitive)
 		}
 		return m
 	case []interface{}:
 		s := make([]interface{}, len(t))
 		for i, v := range t {
-			s[i] = redactValueTree(key, v)
+			s[i] = redactValueTree(v, sensitive)
 		}
 		return s
 	case string:
-		if sensitiveKeyRe.MatchString(key) {
+		if sensitive {
 			return maskValue(t)
 		}
 		return t
+	case bool, nil:
+		return val
 	default:
+		if sensitive {
+			return maskValue(fmt.Sprint(t))
+		}
 		return val
 	}
+}
+
+// namesSensitiveEntry reports whether a map is a name/value entry, such as an
+// environment variable, whose name looks sensitive.
+func namesSensitiveEntry(m map[string]interface{}) bool {
+	if _, ok := m["value"]; !ok {
+		return false
+	}
+	for _, k := range []string{"name", "key"} {
+		if n, ok := m[k].(string); ok && sensitiveKeyRe.MatchString(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // redactManifest masks Secret data inside a rendered multi-document manifest by

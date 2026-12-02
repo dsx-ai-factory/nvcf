@@ -32,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/yaml"
 )
 
 func icmsListKinds() map[schema.GroupVersionResource]string {
@@ -220,6 +221,36 @@ func TestRedactValues(t *testing.T) {
 	// redact=none leaves values intact.
 	none := redactValues(in, DumpOptions{Redact: RedactNone})
 	assert.Equal(t, "hunter2-very-long-secret-value", none["password"])
+}
+
+func TestRedactValuesMasksNestedSecretValues(t *testing.T) {
+	in := map[string]interface{}{
+		"secret": map[string]interface{}{
+			"value": "nested-secret-marker-value",
+			"port":  5432,
+		},
+		"env": []interface{}{
+			map[string]interface{}{"name": "DEFAULT_CASSANDRA_PASSWORD", "value": "env-secret-marker-value"},
+			map[string]interface{}{"name": "LOG_LEVEL", "value": "debug"},
+		},
+		"registry": map[string]interface{}{
+			"credentials": []interface{}{"list-secret-marker-value"},
+			"host":        "registry.example.com",
+		},
+		"enabled": true,
+	}
+	out := redactValues(in, DumpOptions{Redact: RedactSecrets})
+
+	b, err := yaml.Marshal(out)
+	require.NoError(t, err)
+	text := string(b)
+	for _, marker := range []string{"nested-secret-marker-value", "env-secret-marker-value", "list-secret-marker-value", "5432"} {
+		assert.NotContains(t, text, marker)
+	}
+	assert.Contains(t, text, "LOG_LEVEL")
+	assert.Contains(t, text, "debug", "values of non-sensitive env entries stay readable")
+	assert.Contains(t, text, "registry.example.com")
+	assert.Equal(t, true, out["enabled"])
 }
 
 func TestRedactManifest(t *testing.T) {
