@@ -66,7 +66,7 @@ container's own shutdown output after the pause may not be sent.
 
 A new worker registers with `llm-request-router` at a measured input rate.
 NVCA sets `PYLON_DO_CALIBRATION: "true"` for `pylon` unless
-`agent.functionEnvOverrides` of the `nvca-operator` chart values sets it, and
+`agent.functionEnvOverrides` of the `nvca-operator` chart values sets it.
 `pylon` then measures each model's input rate before it registers. To start
 every worker at a fixed 100 input tokens per second instead, set
 `PYLON_DO_CALIBRATION: "false"` there. Older `pylon` versions ignore this
@@ -93,10 +93,9 @@ the gate off. To turn the gate off, set `PYLON_READINESS_GATE: "false"` there.
 To turn it on for any image, set `"true"`. Any value other than `true` or
 `false` stops `pylon`. With the gate on, `pylon` waits for the declared check,
 with its path, port, expected status, and timeout, before it calibrates and
-registers. NVCA adds a
-readiness probe on `pylon`'s `/ready`. It returns `200` after
-`llm-request-router` accepts the registration. NVCA runs `pylon` with a reverse
-tunnel, so `/ready` also waits until the tunnel connects.
+registers. NVCA adds a readiness probe on `pylon`'s `/ready`. It returns `200`
+after `llm-request-router` accepts the registration. NVCA runs `pylon` with a
+reverse tunnel, so `/ready` also waits until the tunnel connects.
 
 Before the gate applies to your LLM functions:
 

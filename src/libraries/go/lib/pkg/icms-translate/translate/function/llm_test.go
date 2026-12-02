@@ -18,6 +18,7 @@ limitations under the License.
 package function
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -446,13 +447,7 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			tcfg:       TranslateConfig{},
 			instanceID: "inst-defaults",
 			isHelm:     false,
-			validate: func(t *testing.T, c corev1.Container) {
-				envMap := envSliceToMap(c.Env)
-				assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
-				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
-				assert.Contains(t, c.Args, "--readiness-gate")
-				require.NotNil(t, c.ReadinessProbe)
-			},
+			validate:   assertPylonSwitchesOn,
 		},
 		{
 			name: "helm function with a Pylon that has /ready gets calibration and the readiness gate",
@@ -466,13 +461,7 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			tcfg:       TranslateConfig{},
 			instanceID: "inst-defaults-helm",
 			isHelm:     true,
-			validate: func(t *testing.T, c corev1.Container) {
-				envMap := envSliceToMap(c.Env)
-				assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
-				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
-				assert.Contains(t, c.Args, "--readiness-gate")
-				require.NotNil(t, c.ReadinessProbe)
-			},
+			validate:   assertPylonSwitchesOn,
 		},
 		{
 			name: "cluster overrides turn both switches off",
@@ -515,61 +504,45 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 	}
 }
 
+func assertPylonSwitchesOn(t *testing.T, c corev1.Container) {
+	envMap := envSliceToMap(c.Env)
+	assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
+	assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+	assert.Contains(t, c.Args, "--readiness-gate")
+	require.NotNil(t, c.ReadinessProbe)
+}
+
 func TestSetPylonSwitchDefaults(t *testing.T) {
-	const unset = "<unset>"
+	bothOn := map[string]string{"PYLON_DO_CALIBRATION": "true", "PYLON_READINESS_GATE": "true"}
+	calibrationOnly := map[string]string{"PYLON_DO_CALIBRATION": "true"}
+	bothOff := map[string]string{"PYLON_DO_CALIBRATION": "false", "PYLON_READINESS_GATE": "false"}
 	cases := []struct {
-		name            string
-		image           string
-		calibration     string
-		gate            string
-		wantCalibration string
-		wantGate        string
+		name  string
+		image string
+		env   map[string]string
+		want  map[string]string
 	}{
-		{name: "release with /ready", image: "nvcf/pylon:0.33.0", calibration: unset, gate: unset,
-			wantCalibration: "true", wantGate: "true"},
-		{name: "later release with digest", image: "nvcf/pylon:0.33.1@sha256:0be1b80d", calibration: unset, gate: unset,
-			wantCalibration: "true", wantGate: "true"},
-		{name: "prerelease of the first release with /ready", image: "nvcf/pylon:0.33.0-rc.1",
-			calibration: unset, gate: unset, wantCalibration: "true", wantGate: "true"},
-		{name: "registry with a port", image: "registry.example.com:5000/nvcf/pylon:0.34.0",
-			calibration: unset, gate: unset, wantCalibration: "true", wantGate: "true"},
-		{name: "release without /ready", image: "nvcf/pylon:0.32.1", calibration: unset, gate: unset,
-			wantCalibration: "true", wantGate: unset},
-		{name: "non-semver tag", image: "nvcf/pylon:latest", calibration: unset, gate: unset,
-			wantCalibration: "true", wantGate: unset},
-		{name: "digest only", image: "nvcf/pylon@sha256:0be1b80d", calibration: unset, gate: unset,
-			wantCalibration: "true", wantGate: unset},
-		{name: "overrides turn both off", image: "nvcf/pylon:0.33.0", calibration: "false", gate: "false",
-			wantCalibration: "false", wantGate: "false"},
-		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1", calibration: "true",
-			gate: "true", wantCalibration: "true", wantGate: "true"},
+		{name: "release with /ready", image: "nvcf/pylon:0.33.0", want: bothOn},
+		{name: "later release with digest", image: "nvcf/pylon:0.33.1@sha256:0be1b80d", want: bothOn},
+		{name: "prerelease of the first release with /ready", image: "nvcf/pylon:0.33.0-rc.1", want: bothOn},
+		{name: "registry with a port", image: "registry.example.com:5000/nvcf/pylon:0.34.0", want: bothOn},
+		{name: "release without /ready", image: "nvcf/pylon:0.32.1", want: calibrationOnly},
+		{name: "non-semver tag", image: "nvcf/pylon:latest", want: calibrationOnly},
+		{name: "digest only", image: "nvcf/pylon@sha256:0be1b80d", want: calibrationOnly},
+		{name: "overrides turn both off", image: "nvcf/pylon:0.33.0", env: bothOff, want: bothOff},
+		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1", env: bothOn, want: bothOn},
 	}
 
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
-			envSet := map[string]string{}
-			for key, value := range map[string]string{
-				"PYLON_DO_CALIBRATION": tt.calibration,
-				"PYLON_READINESS_GATE": tt.gate,
-			} {
-				if value != unset {
-					envSet[key] = value
-				}
+			envSet := maps.Clone(tt.env)
+			if envSet == nil {
+				envSet = map[string]string{}
 			}
 
 			setPylonSwitchDefaults(envSet, tt.image)
 
-			for key, want := range map[string]string{
-				"PYLON_DO_CALIBRATION": tt.wantCalibration,
-				"PYLON_READINESS_GATE": tt.wantGate,
-			} {
-				got, set := envSet[key]
-				if want == unset {
-					assert.False(t, set, "%s should stay unset, got %q", key, got)
-					continue
-				}
-				assert.Equal(t, want, got, key)
-			}
+			assert.Equal(t, tt.want, envSet)
 		})
 	}
 }

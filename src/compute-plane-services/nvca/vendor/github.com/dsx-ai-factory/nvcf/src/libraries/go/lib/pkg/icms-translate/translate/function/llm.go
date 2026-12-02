@@ -68,10 +68,11 @@ const (
 	llmCalibrationEnv   = "PYLON_DO_CALIBRATION"
 	llmReadinessGateEnv = "PYLON_READINESS_GATE"
 	llmReadinessPath    = "/ready"
-	// The first Pylon release with /ready. An older Pylon answers 404 there, so
-	// its worker never becomes Ready, and it rejects --readiness-gate.
-	pylonReadinessGateMinVersion = "0.33.0"
 )
+
+// The first Pylon release with /ready. An older Pylon answers 404 there, so its
+// worker never becomes Ready, and it rejects --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.33.0")
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
 // derived from the inference stop pause.
@@ -167,17 +168,20 @@ func setPylonSwitchDefaults(envSet map[string]string, pylonImage string) {
 	if _, set := envSet[llmCalibrationEnv]; !set {
 		envSet[llmCalibrationEnv] = "true"
 	}
-	if _, set := envSet[llmReadinessGateEnv]; !set && hasPylonReadyRoute(pylonImage) {
+	if _, set := envSet[llmReadinessGateEnv]; !set && canPylonImageServeReady(pylonImage) {
 		envSet[llmReadinessGateEnv] = "true"
 	}
 }
 
-// hasPylonReadyRoute reports whether the image tag, with any digest removed, is
-// a semver release at or above pylonReadinessGateMinVersion, or a prerelease of
-// one. Other tags, such as a git SHA or latest, report false.
-func hasPylonReadyRoute(image string) bool {
+// canPylonImageServeReady reports whether the image tag, with any digest
+// removed, is a semver release at or above pylonReadinessGateMinVersion, or a
+// prerelease of one. Other tags, such as a git SHA or latest, report false.
+func canPylonImageServeReady(image string) bool {
 	reference, _, _ := strings.Cut(image, "@")
-	_, tag, _ := strings.Cut(reference[strings.LastIndex(reference, "/")+1:], ":")
+	// The repository path can hold a registry port, so the tag follows the
+	// last "/".
+	name := reference[strings.LastIndex(reference, "/")+1:]
+	_, tag, _ := strings.Cut(name, ":")
 	version, err := semver.StrictNewVersion(tag)
 	if err != nil {
 		return false
@@ -186,7 +190,7 @@ func hasPylonReadyRoute(image string) bool {
 	if err != nil {
 		return false
 	}
-	return !release.LessThan(semver.MustParse(pylonReadinessGateMinVersion))
+	return !release.LessThan(pylonReadinessGateMinVersion)
 }
 
 // llmWorkerReadinessProbe gates the llm-worker container, and so the function
