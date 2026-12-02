@@ -61,15 +61,19 @@ def comparisons(running, target):
 
     Repositories present on both sides are compared one by one. When the
     sides share no repository but each has exactly one, they are compared to
-    each other, so a mirror registry cannot hide a backward move. Anything
-    else cannot be paired safely and is returned as None.
+    each other, so a mirror registry cannot hide a backward move. A running
+    repository the render does not pull, while the render pulls the same name
+    from elsewhere, could be moving to any of those, so that and every other
+    case that cannot be paired safely is returned as None.
     """
     common = sorted(running.keys() & target.keys())
-    if common:
-        return [(repo, running[repo], target[repo]) for repo in common]
-    if len(running) == 1 and len(target) == 1:
-        return [(None, next(iter(running.values())), next(iter(target.values())))]
-    return None
+    if not common:
+        if len(running) == 1 and len(target) == 1:
+            return [(None, next(iter(running.values())), next(iter(target.values())))]
+        return None
+    if running.keys() - target.keys():
+        return None
+    return [(repo, running[repo], target[repo]) for repo in common]
 
 
 def record(kubeconfig, output):

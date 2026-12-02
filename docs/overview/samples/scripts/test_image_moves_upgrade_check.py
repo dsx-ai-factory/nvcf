@@ -82,16 +82,33 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
         self.assertEqual(self.run_script("compare", str(self.before), str(self.render)).returncode, 1)
 
-    def test_an_unrelated_workload_with_the_same_image_name_is_ignored(self):
-        # The render pulls the same repository the platform runs, so another
-        # repository with the same image name is not part of the comparison.
+    def test_a_running_repository_the_render_does_not_pull_stops_the_check(self):
+        # b.example/foo:9 has no rendered counterpart while the render pulls
+        # foo from c.example as well: it may be moving there, so stop.
+        self.before.write_text("ns/a/c\ta.example/foo:1\nns/b/c\tb.example/foo:9\n")
+        self.write_render("a.example/foo:1", "c.example/foo:1")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS foo", result.stdout)
+        self.assertIn("ns/a/c, ns/b/c", result.stdout)
+
+    def test_an_unrelated_workload_with_the_same_image_name_is_named(self):
+        # Another repository with the same image name stops the check with the
+        # workload named, rather than being compared or silently dropped.
         self.before.write_text(
             "nats-system/nats/c\tdocker.io/synadia/nats-server:2.14.6-alpine3.22\n"
             "team-a/other/c\tregistry.example/other/nats-server:99.0.0\n")
         self.write_render("docker.io/synadia/nats-server:2.14.6-alpine3.22")
         result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS nats-server", result.stdout)
+        self.assertIn("team-a/other/c", result.stdout)
+
+    def test_a_new_repository_in_the_render_is_not_a_move(self):
+        self.write_before(("api", "registry.example/a/api:2.0.0"))
+        self.write_render("registry.example/a/api:2.1.0", "registry.example/b/api:1.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("(1 compared)", result.stdout)
 
     def test_a_colliding_name_does_not_hide_a_backward_move(self):
         # The newest tag across two repositories (b/api:99.0.0) must not mask
