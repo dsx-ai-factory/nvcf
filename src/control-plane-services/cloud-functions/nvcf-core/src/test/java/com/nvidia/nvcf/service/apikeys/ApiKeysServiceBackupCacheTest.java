@@ -24,7 +24,9 @@ import static org.mockito.Mockito.when;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.Policy;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class ApiKeysServiceBackupCacheTest {
@@ -64,5 +66,35 @@ class ApiKeysServiceBackupCacheTest {
 
         assertThatThrownBy(() -> apiKeysService.resolveNCAIdFromApiKey(API_KEY))
                 .isInstanceOf(UpstreamException.class);
+    }
+
+    @Test
+    void stopsServingTheLastGrantOnceTheConfiguredFallbackAgePasses() {
+        var nanos = new AtomicLong();
+        var service = new ApiKeysService(apiKeysClient, Duration.ofMinutes(10), nanos::get);
+        when(apiKeysClient.fetchApiKeyValidationResult(API_KEY))
+                .thenReturn(VALID_RESULT)
+                .thenThrow(new UpstreamException("unavailable"));
+
+        service.resolveNCAIdFromApiKey(API_KEY);
+        nanos.addAndGet(Duration.ofMinutes(11).toNanos());
+
+        assertThatThrownBy(() -> service.resolveNCAIdFromApiKey(API_KEY))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    @Test
+    void defaultFallbackAgeKeepsServingTheLastGrantForAnHour() {
+        var nanos = new AtomicLong();
+        var service = new ApiKeysService(
+                apiKeysClient, ApiKeysService.DEFAULT_OUTAGE_FALLBACK_MAX_AGE, nanos::get);
+        when(apiKeysClient.fetchApiKeyValidationResult(API_KEY))
+                .thenReturn(VALID_RESULT)
+                .thenThrow(new UpstreamException("unavailable"));
+
+        service.resolveNCAIdFromApiKey(API_KEY);
+        nanos.addAndGet(Duration.ofMinutes(59).toNanos());
+
+        assertThat(service.resolveNCAIdFromApiKey(API_KEY)).isEqualTo(VALID_RESULT);
     }
 }
