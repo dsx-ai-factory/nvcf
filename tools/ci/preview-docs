@@ -61,7 +61,19 @@ fi
 preview_workspace="$(mktemp -d)"
 git clone --quiet --shared --no-checkout "$repo_root" "$preview_workspace/source"
 git -C "$preview_workspace/source" remote set-url origin "$(git remote get-url origin)"
-cp -R docs fern "$preview_workspace/source/"
+# The docs tree may come from a pull request. Copy file contents, not links,
+# and only links that resolve inside the source checkout, so nothing outside
+# it (runner files, credentials) can be pulled into a preview.
+source_real="$(pwd -P)"
+while IFS= read -r -d '' link; do
+  target="$(realpath "$link" 2>/dev/null || true)"
+  case "$target" in
+    "$source_real"/*) [ -e "$target" ] && continue ;;
+  esac
+  echo "Symlink $link points outside the source checkout or nowhere; refusing to preview." >&2
+  exit 1
+done < <(find docs fern -type l -print0)
+cp -RL docs fern "$preview_workspace/source/"
 if [ -n "${DOCS_PREVIEW_CONFIG:-}" ]; then
   cp "$DOCS_PREVIEW_CONFIG" "$preview_workspace/source/fern/docs.yml"
 else

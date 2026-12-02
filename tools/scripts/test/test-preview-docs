@@ -118,6 +118,20 @@ grep -q invoked "$workdir/trusted-calls"
 grep -q '^Preview URL: https://' "$workdir/split.txt"
 cp "$workdir/run-fern.orig" tools/ci/run-fern
 cp "$workdir/preview-docs.orig" tools/ci/preview-docs
+# Links in the docs tree are copied as content, and only when they resolve
+# inside the source checkout: a link to a file outside it stops the preview.
+printf 'outside file\n' > "$workdir/outside.txt"
+ln -s "$workdir/outside.txt" docs/outside.md
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/symlink.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a symlink out of the source checkout'; exit 1; }
+grep -q 'points outside the source checkout' "$workdir/symlink.txt"
+rm docs/outside.md
+ln -s ../fern/candidate.yml docs/inside.md
+(cd "$workdir" && TOOL_ROOT="$workdir/trusted" DOCS_PREVIEW_SOURCE="$SOURCE_REPO" DOCS_PREVIEW_SKIP_COMMENT=1 \
+  "$workdir/trusted/tools/ci/preview-docs" > "$workdir/inside.txt" 2>&1) \
+  || { echo 'a symlink inside the source checkout was refused'; cat "$workdir/inside.txt"; exit 1; }
+rm docs/inside.md
 printf 'fixture registry\n' > fern/editions.yml
 for failure in failed unknown; do
   if [[ "$failure" == failed ]]; then

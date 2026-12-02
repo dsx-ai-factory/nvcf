@@ -3,7 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
-version="$(node -p 'require("./fern/fern.config.json").version')"
+# fern/fern.config.json can come from a pull request, so read it as data:
+# require() would follow a symlink and run a .js/.cjs file it points at.
+# shellcheck disable=SC2016 # JavaScript source
+version="$(node -e '
+  const fs = require("fs");
+  const path = "fern/fern.config.json";
+  if (!fs.lstatSync(path).isFile()) {
+    console.error(path + " must be a regular file");
+    process.exit(1);
+  }
+  const version = JSON.parse(fs.readFileSync(path, "utf8")).version;
+  process.stdout.write(typeof version === "string" ? version : "");
+')"
 if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
   echo "Invalid Fern version in fern/fern.config.json: $version" >&2
   exit 1
@@ -11,9 +23,12 @@ fi
 cache="${FERN_CLI_CACHE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nvcf-fern-cli}"
 package="$cache/$version/node_modules/fern-api"
 if [ ! -f "$package/package.json" ] || [ ! -f "$package/cli.cjs" ]; then
-  npm install --prefix "$cache/$version" --no-package-lock --no-audit --no-fund "fern-api@$version" >&2
+  # From the cache directory, so no .npmrc or package.json in the docs tree
+  # takes part in the install.
+  mkdir -p "$cache/$version"
+  (cd "$cache/$version" && npm install --prefix "$cache/$version" --no-package-lock --no-audit --no-fund "fern-api@$version" >&2)
 fi
-installed="$(node -p 'require(process.argv[1]).version' "$package/package.json")"
+installed="$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version))' "$package/package.json")"
 if [ "$installed" != "$version" ]; then
   echo "Fern cache version mismatch: expected $version, found $installed in $package" >&2
   exit 1
