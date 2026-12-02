@@ -20,11 +20,20 @@ package reval
 import (
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
 )
 
-// urlQueryRe matches the query string of an http or https URL in error text.
-var urlQueryRe = regexp.MustCompile(`(?i)(https?://[^\s"'?#]*)\?[^\s"'#]*`)
+// urlSchemeRe finds the start of an http or https URL in error text.
+var urlSchemeRe = regexp.MustCompile(`(?i)https?://`)
+
+// unquotedURLTrailer holds punctuation that is left after an unquoted URL
+// when it ends the URL's whitespace-delimited run, such as the closing
+// parenthesis or the colon before an error cause.
+const unquotedURLTrailer = `.,:;!)]}>'"`
 
 // redactedError keeps the error chain for errors.Is and errors.As while its
 // text has URL query strings removed.
@@ -43,11 +52,97 @@ func redactURLQueries(err error) error {
 		return nil
 	}
 	msg := err.Error()
-	redacted := urlQueryRe.ReplaceAllString(msg, "${1}?REDACTED")
+	redacted := redactURLQueryText(redactURLErrorQueries(msg, err))
 	if redacted == msg {
 		return err
 	}
 	return &redactedError{msg: redacted, err: err}
+}
+
+// redactURLErrorQueries replaces the query of each *url.Error URL in the
+// chain of err where msg quotes it. When a CheckRedirect function fails,
+// net/http reports the raw Location header, which can be relative and so
+// lack the scheme that redactURLQueryText looks for.
+func redactURLErrorQueries(msg string, err error) string {
+	if err == nil {
+		return msg
+	}
+	if uerr, ok := err.(*url.Error); ok {
+		if i := strings.IndexByte(uerr.URL, '?'); i >= 0 {
+			msg = strings.ReplaceAll(msg, strconv.Quote(uerr.URL), strconv.Quote(uerr.URL[:i]+"?REDACTED"))
+		}
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		msg = redactURLErrorQueries(msg, e.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			msg = redactURLErrorQueries(msg, inner)
+		}
+	}
+	return msg
+}
+
+// redactURLQueryText replaces everything from the first "?" of each http or
+// https URL in s to the end of that URL with "?REDACTED". The fragment goes
+// with the query. The end of a URL depends on the character before it, so a
+// query that holds quotes or apostrophes is never cut short:
+//
+//   - After a double quote, as in a *url.Error or an ORAS error, which both
+//     quote with %q, the URL ends at the next double quote that is not
+//     escaped with a backslash.
+//   - Otherwise the URL ends at the next whitespace, less any trailing
+//     punctuation from unquotedURLTrailer.
+//
+// A URL without an end runs to the end of s.
+func redactURLQueryText(s string) string {
+	var b strings.Builder
+	pos := 0
+	for pos < len(s) {
+		loc := urlSchemeRe.FindStringIndex(s[pos:])
+		if loc == nil {
+			break
+		}
+		start := pos + loc[0]
+		end := urlEnd(s, start, pos+loc[1])
+		q := strings.IndexByte(s[start:end], '?')
+		if q < 0 {
+			b.WriteString(s[pos:end])
+		} else {
+			b.WriteString(s[pos : start+q])
+			b.WriteString("?REDACTED")
+		}
+		pos = end
+	}
+	if pos == 0 {
+		return s
+	}
+	b.WriteString(s[pos:])
+	return b.String()
+}
+
+// urlEnd returns the index just past the URL that starts at start in s. The
+// scheme ends at from.
+func urlEnd(s string, start, from int) int {
+	if start > 0 && s[start-1] == '"' {
+		for i := from; i < len(s); i++ {
+			switch s[i] {
+			case '\\':
+				i++
+			case '"':
+				return i
+			}
+		}
+		return len(s)
+	}
+	end := len(s)
+	if i := strings.IndexFunc(s[from:], unicode.IsSpace); i >= 0 {
+		end = from + i
+	}
+	for end > from && strings.IndexByte(unquotedURLTrailer, s[end-1]) >= 0 {
+		end--
+	}
+	return end
 }
 
 // redactingTransport removes URL query strings from the errors that a

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -47,11 +48,145 @@ func TestRedactURLQueries(t *testing.T) {
 	wrapped := fmt.Errorf(`failed to perform "Fetch" on source: %w; also see HTTPS://other.example.com/x?token=%s#frag`, inner, presignedSecret)
 	got := redactURLQueries(wrapped)
 	assert.Equal(t,
-		`failed to perform "Fetch" on source: Get "https://objects.example.com/bucket/layer?REDACTED": OCI chart content exceeds the size limit; also see HTTPS://other.example.com/x?REDACTED#frag`,
+		`failed to perform "Fetch" on source: Get "https://objects.example.com/bucket/layer?REDACTED": OCI chart content exceeds the size limit; also see HTTPS://other.example.com/x?REDACTED`,
 		got.Error())
 	assert.ErrorIs(t, got, chartlimit.ErrTooLarge, "the error chain is kept")
 	var uerr *url.Error
 	assert.ErrorAs(t, got, &uerr)
+}
+
+func TestRedactURLQueryText(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "no URL",
+			in:   `open /tmp/chart.tgz: no such file or directory; token=abc?x`,
+			want: `open /tmp/chart.tgz: no such file or directory; token=abc?x`,
+		},
+		{
+			name: "URL without query",
+			in:   `GET "https://registry.example.com/v2/x/blobs/sha256:abc": 500 (see https://docs.example.com/a#b)`,
+			want: `GET "https://registry.example.com/v2/x/blobs/sha256:abc": 500 (see https://docs.example.com/a#b)`,
+		},
+		{
+			name: "double-quoted query with apostrophes",
+			in:   `Get "https://objects.example.com/layer?name='chart'&token=secret": EOF`,
+			want: `Get "https://objects.example.com/layer?REDACTED": EOF`,
+		},
+		{
+			name: "double-quoted query with escaped double quotes",
+			in:   `Get "https://objects.example.com/layer?q=\"x\"&token=secret": EOF`,
+			want: `Get "https://objects.example.com/layer?REDACTED": EOF`,
+		},
+		{
+			name: "double-quoted query with a space",
+			in:   `Get "https://objects.example.com/layer?q=a b&token=secret": EOF`,
+			want: `Get "https://objects.example.com/layer?REDACTED": EOF`,
+		},
+		{
+			name: "unterminated double quote",
+			in:   `Get "https://objects.example.com/layer?name='chart'&token=secret`,
+			want: `Get "https://objects.example.com/layer?REDACTED`,
+		},
+		{
+			name: "single-quoted query with apostrophes",
+			in:   `fetch 'https://objects.example.com/layer?name='chart'&token=secret': EOF`,
+			want: `fetch 'https://objects.example.com/layer?REDACTED': EOF`,
+		},
+		{
+			name: "unquoted URL at end of text",
+			in:   `redirected to https://objects.example.com/layer?name='chart'&token=secret`,
+			want: `redirected to https://objects.example.com/layer?REDACTED`,
+		},
+		{
+			name: "unquoted URL followed by colon",
+			in:   `Get https://objects.example.com/layer?token=secret: EOF`,
+			want: `Get https://objects.example.com/layer?REDACTED: EOF`,
+		},
+		{
+			name: "unquoted URL followed by parenthesis",
+			in:   `blob moved (to https://objects.example.com/layer?name='chart'&token=secret)`,
+			want: `blob moved (to https://objects.example.com/layer?REDACTED)`,
+		},
+		{
+			name: "unquoted URL followed by whitespace",
+			in:   "GET https://objects.example.com/layer?token=secret\tfailed",
+			want: "GET https://objects.example.com/layer?REDACTED\tfailed",
+		},
+		{
+			name: "fragment after query",
+			in:   `Get "https://objects.example.com/layer?token=secret#sig=more": EOF; HTTP://b.example.com/?t=secret#frag x`,
+			want: `Get "https://objects.example.com/layer?REDACTED": EOF; HTTP://b.example.com/?REDACTED x`,
+		},
+		{
+			name: "several URLs",
+			in:   `a "https://a.example.com/x?token=secret" b 'http://b.example.com?token=secret' c https://c.example.com/?token=secret`,
+			want: `a "https://a.example.com/x?REDACTED" b 'http://b.example.com?REDACTED' c https://c.example.com/?REDACTED`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := redactURLQueryText(tt.in)
+			assert.Equal(t, tt.want, got)
+			assert.NotContains(t, got, "secret")
+		})
+	}
+}
+
+// TestRedactURLQueriesHTTPClientError checks the *url.Error that net/http
+// returns when checkRedirect rejects a redirect whose query holds apostrophes
+// and double quotes. net/http reports the raw Location header, which can be
+// relative.
+func TestRedactURLQueriesHTTPClientError(t *testing.T) {
+	const query = `?name='chart'&q="x"&token=` + presignedSecret + `#frag`
+	tests := []struct {
+		name     string
+		location func(srvURL string) string
+		wantURL  func(srvURL string) string
+	}{
+		{
+			name:     "absolute location",
+			location: func(srvURL string) string { return srvURL + "/layer" + query },
+			wantURL:  func(srvURL string) string { return srvURL + "/layer?REDACTED" },
+		},
+		{
+			name:     "relative location",
+			location: func(string) string { return "/layer" + query },
+			wantURL:  func(string) string { return "/layer?REDACTED" },
+		},
+		{
+			name:     "scheme-relative location",
+			location: func(srvURL string) string { return strings.TrimPrefix(srvURL, "http:") + "/layer" + query },
+			wantURL:  func(srvURL string) string { return strings.TrimPrefix(srvURL, "http:") + "/layer?REDACTED" },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tt.location(srv.URL))
+				w.WriteHeader(http.StatusFound)
+			}))
+			t.Cleanup(srv.Close)
+
+			client := &http.Client{CheckRedirect: checkRedirect}
+			resp, err := client.Get(srv.URL + "/v2/charts/test/blobs/sha256:abc")
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			var uerr *url.Error
+			require.ErrorAs(t, err, &uerr)
+			require.Contains(t, err.Error(), presignedSecret, "net/http keeps the raw query in the error text")
+
+			got := redactURLQueries(err)
+			assert.Equal(t, `Get "`+tt.wantURL(srv.URL)+`": redirected requests must use HTTPS, got "http"`, got.Error())
+			assert.ErrorAs(t, got, &uerr, "the error chain is kept")
+			assert.Same(t, err, errors.Unwrap(got))
+		})
+	}
 }
 
 type errBody struct{ err error }
