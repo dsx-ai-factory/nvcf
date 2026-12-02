@@ -167,3 +167,13 @@ profile values where old override files used them.
 {{- end -}}
 {{- toYaml $profile -}}
 {{- end }}
+
+{{/*
+One SSH private key per render, shared by the Secret and the pod checksum.
+*/}}
+{{- define "multi-node-test.sshPrivateKey" -}}
+{{- if not (hasKey .Values "_sshPrivateKey") -}}
+{{- $_ := set .Values "_sshPrivateKey" (genPrivateKey "ecdsa") -}}
+{{- end -}}
+{{- .Values._sshPrivateKey -}}
+{{- end -}}

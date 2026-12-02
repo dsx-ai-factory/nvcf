@@ -37,13 +37,15 @@ RUN apt-get update && \
 
 # RUN mkdir /var/run/sshd
 
-RUN sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config && \
-    sed -i 's/#PermitEmptyPasswords no/PermitEmptyPasswords yes/' /etc/ssh/sshd_config && \
+# Root may log in with a key only. run.sh installs the per-release key the
+# chart mounts; there is no password, so password login stays off.
+RUN sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config && \
+    sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config && \
+    sed -i 's/#KbdInteractiveAuthentication yes/KbdInteractiveAuthentication no/' /etc/ssh/sshd_config && \
     sed -i 's/#PermitUserEnvironment no/PermitUserEnvironment yes/' /etc/ssh/sshd_config && \
     sed -i 's/#Banner \/etc\/issue.net/Banner \/dev\/null/' /etc/ssh/sshd_config
 
 # Set the root password to an empty password
-RUN passwd -d root
 
 # build nccl tests
 # RUN git clone --depth 1 --branch v2.17.5 https://github.com/NVIDIA/nccl-tests.git
