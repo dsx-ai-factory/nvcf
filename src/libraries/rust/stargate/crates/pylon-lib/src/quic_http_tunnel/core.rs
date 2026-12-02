@@ -178,7 +178,7 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: upstream_http_client(),
             inference_server_id,
             upstream_http_base_url,
             max_request_body_bytes: forwarding.max_request_body_bytes,
@@ -1479,6 +1479,33 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
     .to_string()
 }
 
+/// Maximum number of same-origin redirects followed for one upstream request.
+const MAX_UPSTREAM_REDIRECTS: usize = 10;
+
+/// Builds the upstream HTTP client. Redirects are followed only while they stay
+/// on the origin of the original request, so an upstream response cannot send
+/// a tunnel request to another host. A cross-origin redirect is returned to the
+/// caller unchanged.
+pub(super) fn upstream_http_client() -> Client {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|original| original.origin() == attempt.url().origin());
+        if !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > MAX_UPSTREAM_REDIRECTS {
+            attempt.error("too many upstream redirects")
+        } else {
+            attempt.follow()
+        }
+    });
+    Client::builder()
+        .redirect(policy)
+        .build()
+        .expect("upstream HTTP client configuration is valid")
+}
+
 pub(super) fn join_base_path(base: &str, path_and_query: &str) -> Result<url::Url> {
     let base = url::Url::parse(base).context("invalid upstream_http_base_url")?;
     let joined = if path_and_query.starts_with('/') {
@@ -1576,6 +1603,106 @@ mod tests {
                 "path {path:?} produced unexpected error: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn join_base_path_keeps_encoded_and_backslash_inputs_on_the_upstream() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "/%5C%5C192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%5C%5C192.0.2.10/v1/models",
+            ),
+            (
+                "/v1/models?next=//192.0.2.10/x",
+                "http://127.0.0.1:8000/v1/models?next=//192.0.2.10/x",
+            ),
+        ] {
+            let joined = join_base_path(base, path).unwrap();
+            assert_eq!(joined.as_str(), expected, "path {path:?}");
+        }
+        // Backslashes count as slashes in http(s) URLs. Every variant must
+        // either fail or stay on the upstream origin.
+        for path in [
+            "/\\192.0.2.10/v1/models",
+            "\\\\192.0.2.10/v1/models",
+            "\\/192.0.2.10/v1/models",
+            "/\\\\192.0.2.10/v1/models",
+            "\t//192.0.2.10/v1/models",
+            "//%31%39%32.0.2.10/v1/models",
+        ] {
+            if let Ok(joined) = join_base_path(base, path) {
+                assert_eq!(joined.host_str(), Some("127.0.0.1"), "path {path:?}");
+                assert_eq!(joined.port(), Some(8000), "path {path:?}");
+            }
+        }
+        assert!(join_base_path(base, "/\\192.0.2.10/v1/models").is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_client_does_not_follow_cross_origin_redirects() {
+        let other = TestHttpServer::spawn(
+            Router::new().route("/target", axum::routing::get(|| async { "other origin" })),
+        )
+        .await;
+        let target = format!("{}/target", other.as_str());
+        let upstream = TestHttpServer::spawn(
+            Router::new()
+                .route(
+                    "/cross",
+                    axum::routing::get(move || {
+                        let target = target.clone();
+                        async move { axum::response::Redirect::temporary(&target) }
+                    }),
+                )
+                .route(
+                    "/same",
+                    axum::routing::get(|| async { axum::response::Redirect::temporary("/final") }),
+                )
+                .route("/final", axum::routing::get(|| async { "same origin" })),
+        )
+        .await;
+        let app = TunnelServerApp::new(
+            "redirect-test".to_string(),
+            upstream.as_str().to_string(),
+            TunnelForwardingConfig::default(),
+        );
+        let headers = HeaderMap::new();
+        let send = |path: &'static str| {
+            send_upstream_request(
+                &app,
+                None,
+                UpstreamRequestParts {
+                    method: Method::GET,
+                    path_and_query: path,
+                    headers: &headers,
+                    body: Vec::new(),
+                    health_request: true,
+                    priority: None,
+                },
+            )
+        };
+
+        let cross = send("/cross")
+            .await
+            .expect("cross-origin redirect response");
+        assert_eq!(cross.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(cross.url().as_str(), format!("{}/cross", upstream.as_str()));
+
+        let same = send("/same").await.expect("same-origin redirect response");
+        assert_eq!(same.status(), StatusCode::OK);
+        assert_eq!(same.text().await.unwrap(), "same origin");
+
+        upstream.shutdown().await;
+        other.shutdown().await;
     }
 
     fn force_chat_usage(body: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
