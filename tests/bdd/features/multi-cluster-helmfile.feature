@@ -505,6 +505,94 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
       # Keep the simulated GPU capacity available for the LLM scenario.
       And I successfully undeploy the function selected by NVCF CLI
 
+    # A gRPC caller can wait longer than the proxy's default 30 seconds for a
+    # worker. One instance with request concurrency 1 is held busy for 45
+    # seconds, then a second call asks for up to 120 seconds through
+    # --poll-duration, which nvcf-cli sends as nvcf-poll-seconds metadata.
+    # Without the requested wait that call fails after 30 seconds with
+    # DEADLINE_EXCEEDED "failed to establish link to worker".
+    # The scenario is opt-in through BDD_GRPC_ACQUISITION_WAIT because it
+    # needs a gRPC proxy that reads nvcf-poll-seconds, which the stack-pinned
+    # release may not.
+    @function-lifecycle @grpc @grpc-acquisition-wait
+    Scenario: A gRPC call waits past the default for a busy worker when it requests a longer wait
+      Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
+
+      When I successfully create function "bdd-grpc-acquisition-wait" from image "nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/load_tester_supreme:0.0.8" with CLI options:
+        | option            | value   |
+        | --inference-url   | /grpc   |
+        | --inference-port  | 8001    |
+        | --health-protocol | GRPC    |
+        | --health-uri      | /       |
+        | --health-port     | 8001    |
+        | --health-timeout  | PT30S   |
+
+      # Undeploy returns before ICMS receives released capacity in a heartbeat.
+      And I successfully run command:
+        """
+        python3 tests/bdd/scripts/wait-icms-capacity.py --url http://sis.localhost:8080/v1/accounts/nvcf-default/clusters --state-file "${HOME}/.nvcf-cli.nvcf-cli-local.state" --cluster ncp-local-compute-1 --gpu H100 --region us-west-1 --instance-type NCP.GPU.H100_1x --minimum-available 1 --timeout 600 --interval 5
+        """
+
+      And I successfully deploy the function selected by NVCF CLI with options:
+        | option                    | value               |
+        | --gpu                     | H100                |
+        | --instance-type           | NCP.GPU.H100_1x     |
+        | --backend                 | ncp-local-compute-1 |
+        | --regions                 | us-west-1           |
+        | --min-instances           | 1                   |
+        | --max-instances           | 1                   |
+        | --max-request-concurrency | 1                   |
+        | --timeout                 | 900                 |
+
+      And I successfully generate a function API key with CLI options:
+        | option        | value                                                               |
+        | --description | bdd-grpc-acquisition-wait                                           |
+        | --scopes      | invoke_function,list_functions,queue_details,list_functions_details |
+
+      And I export the function selected by NVCF CLI to environment variables "BDD_GRPC_WAIT_FUNCTION_ID" and "BDD_GRPC_WAIT_FUNCTION_VERSION_ID"
+
+      # Occupy the only worker slot for 60 seconds. The holder runs in the
+      # background and writes its result to a log read back below.
+      When I successfully run command:
+        """
+        /bin/bash -c 'bash tests/bdd/scripts/grpc-echo-delay-call.sh "${HOME}/.nvcf-cli.nvcf-cli-local.state" grpc.localhost:10081 "${BDD_GRPC_WAIT_FUNCTION_ID}" "${BDD_GRPC_WAIT_FUNCTION_VERSION_ID}" 60 bdd-grpc-worker-holder > tests/bdd/out/grpc-acquisition-wait-holder.log 2>&1 &'
+        """
+      And I successfully run command:
+        """
+        /bin/bash -c 'sleep 5; date +%s > tests/bdd/out/grpc-acquisition-wait-waiter-start'
+        """
+
+      When I successfully invoke the function selected by NVCF CLI over plaintext gRPC service "Echo" method "EchoMessage" with timeout "180" seconds and poll duration "120" seconds:
+        """
+        {"message":"bdd-grpc-acquisition-wait"}
+        """
+      Then the command output should contain "bdd-grpc-acquisition-wait"
+
+      # The default wait is 30 seconds, so a call that returns 40 or more
+      # seconds after it started waited past it. The holder releases the slot
+      # about 55 seconds after the call starts.
+      When I successfully run command:
+        """
+        /bin/bash -c 'waited=$(( $(date +%s) - $(cat tests/bdd/out/grpc-acquisition-wait-waiter-start) )); echo "waiter-waited=$waited"; test "$waited" -ge 40'
+        """
+      Then the command output should contain "waiter-waited="
+
+      # The holder must already have finished, or be finishing, when the call
+      # above returns: it was served only once the holder released the slot,
+      # about 55 seconds after it started waiting. A call that took the slot
+      # first would return while the holder still had about 55 seconds left,
+      # and this short window would fail.
+      When I successfully run command:
+        """
+        /bin/bash -c 'for attempt in $(seq 1 15); do if grep -q "^holder-finished " tests/bdd/out/grpc-acquisition-wait-holder.log; then cat tests/bdd/out/grpc-acquisition-wait-holder.log; exit 0; fi; sleep 1; done; cat tests/bdd/out/grpc-acquisition-wait-holder.log >&2; exit 1'
+        """
+      Then the command output should contain all:
+        | text                           |
+        | bdd-grpc-worker-holder         |
+        | holder-finished delay=60       |
+
+      And I successfully undeploy the function selected by NVCF CLI
+
     # This fixed-response sample proves the multi-cluster LLM routing and
     # request/response contract. It is not a token-generation capacity test.
     # The compute fixture consumes the exported profile bundle with secure

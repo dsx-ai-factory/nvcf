@@ -83,6 +83,11 @@ type WorkerConnection struct {
 	AttachmentId uuid.UUID
 	// CallerNcaId is set before the connection enters the cache and never after.
 	CallerNcaId string
+	// AcquisitionWait is how long the RPC that opened this connection asked
+	// to wait for a worker, when that is longer than consts.Timeout. Zero
+	// means consts.Timeout. Reported in logs and spans; the cache TTL enforces
+	// it. Set before the connection enters the cache and never after.
+	AcquisitionWait time.Duration
 	// attachment is decided once: established when the attachment is reported,
 	// or ended when the connection leaves the cache, whichever happens first.
 	attachment atomic.Int32
@@ -121,6 +126,58 @@ type WorkerConnection struct {
 	closeWorkerConn io.Closer
 	onActive        func() // call this function to indicate the connection is active
 	onInactive      func() // call this function to indicate the connection is idle
+	// waiters counts RPCs blocked in WaitForConnection, and abandoned
+	// records that it reached zero before a worker attached. See
+	// RemoveWaiter. The hooks run holding waitersMu, so they apply in the
+	// order the count changed.
+	waitersMu   sync.Mutex
+	waiters     int
+	abandoned   bool
+	onAbandoned func()
+	onRejoined  func()
+}
+
+// SetWaiterHooks sets what runs when every RPC waiting on this connection has
+// left before a worker attached, and when an RPC waits on it again after
+// that. Call it before the connection is shared.
+func (w *WorkerConnection) SetWaiterHooks(onAbandoned, onRejoined func()) {
+	w.onAbandoned = onAbandoned
+	w.onRejoined = onRejoined
+}
+
+// AddWaiter records an RPC about to block in WaitForConnection. Pair it with
+// RemoveWaiter. An RPC that joins an abandoned connection runs onRejoined, so
+// one that found the connection just before the last waiter left is not cut
+// short.
+func (w *WorkerConnection) AddWaiter() {
+	w.waitersMu.Lock()
+	defer w.waitersMu.Unlock()
+	w.waiters++
+	if w.waiters == 1 && w.abandoned {
+		w.abandoned = false
+		if w.onRejoined != nil {
+			w.onRejoined()
+		}
+	}
+}
+
+// RemoveWaiter records an RPC that stopped waiting, whether or not a worker
+// attached. When it was the last waiter and no worker ever attached, nobody
+// on the client connection is waiting any more, so onAbandoned runs.
+//
+// A session is shared by every RPC on one client connection with the same
+// function routing, so no single RPC ending says the session is abandoned;
+// only the count reaching zero does.
+func (w *WorkerConnection) RemoveWaiter() {
+	w.waitersMu.Lock()
+	defer w.waitersMu.Unlock()
+	w.waiters--
+	if w.waiters == 0 && !w.EverConnected() {
+		w.abandoned = true
+		if w.onAbandoned != nil {
+			w.onAbandoned()
+		}
+	}
 }
 
 // SetCloseError records the transport error that ended this tunnel. First

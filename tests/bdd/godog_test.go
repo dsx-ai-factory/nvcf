@@ -1489,6 +1489,19 @@ func observabilityAllHelmListJSON() string {
 ]`
 }
 
+// grpcAcquisitionWaitHolderLogCommand reads back the background worker holder
+// in the multi-cluster gRPC acquisition wait scenario.
+const (
+	grpcAcquisitionWaitHolderLog        = "tests/bdd/out/grpc-acquisition-wait-holder.log"
+	grpcAcquisitionWaitWaiterStart      = "tests/bdd/out/grpc-acquisition-wait-waiter-start"
+	grpcAcquisitionWaitDurationCommand  = `/bin/bash -c 'waited=$(( $(date +%s) - $(cat ` + grpcAcquisitionWaitWaiterStart + `) )); ` +
+		`echo "waiter-waited=$waited"; test "$waited" -ge 40'`
+	grpcAcquisitionWaitHolderLogCommand = `/bin/bash -c 'for attempt in $(seq 1 15); do ` +
+		`if grep -q "^holder-finished " ` + grpcAcquisitionWaitHolderLog + `; ` +
+		`then cat ` + grpcAcquisitionWaitHolderLog + `; exit 0; fi; sleep 1; done; ` +
+		`cat ` + grpcAcquisitionWaitHolderLog + ` >&2; exit 1'`
+)
+
 // TestMultiClusterHelmfileFeatureFileWiresToSteps runs
 // multi-cluster-helmfile.feature against a fake runner. The same
 // fixture seeds and canned helm-list outputs cover the scenarios;
@@ -1563,6 +1576,20 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			" --request-body '{\"message\":\"bdd-grpc-echo\"}' --timeout 120 --poll-duration 5": {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-echo\"}\n",
+		},
+		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
+			" --grpc --grpc-plaintext --grpc-service Echo --grpc-method EchoMessage" +
+			" --request-body '{\"message\":\"bdd-grpc-acquisition-wait\"}' --timeout 180 --poll-duration 120": {
+			ExitCode: 0,
+			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-acquisition-wait\"}\n",
+		},
+		grpcAcquisitionWaitDurationCommand: {
+			ExitCode: 0,
+			Stdout:   "waiter-waited=55\n",
+		},
+		grpcAcquisitionWaitHolderLogCommand: {
+			ExitCode: 0,
+			Stdout:   "{\n  \"message\": \"bdd-grpc-worker-holder\"\n}\nholder-finished delay=60 elapsed=60\n",
 		},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
 			" --inference-url /v1/chat/completions --model-name openai-compatible-sample" +
@@ -1739,8 +1766,21 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			cleanupCount++
 		}
 	}
-	if cleanupCount != 5 {
-		t.Fatalf("function deployment cleanup commands = %d, want 5", cleanupCount)
+	if cleanupCount != 6 {
+		t.Fatalf("function deployment cleanup commands = %d, want 6", cleanupCount)
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"bash tests/bdd/scripts/grpc-echo-delay-call.sh",
+		`"function-1" "version-1" 60 bdd-grpc-worker-holder`) {
+		t.Fatal("gRPC acquisition wait scenario did not hold the worker for the selected function")
+	}
+	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "date +%s > "+grpcAcquisitionWaitWaiterStart) ||
+		!commandRanExactly(suite.Runner.(*fakeRunner).runs, grpcAcquisitionWaitDurationCommand) {
+		t.Fatal("gRPC acquisition wait scenario did not check that the call waited past the default")
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"function deploy create", "--max-request-concurrency 1") {
+		t.Fatal("gRPC acquisition wait scenario did not limit the worker to one request")
 	}
 	const multiLocalConfig = "/repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml"
 	assertTaskLifecycle(t, suite.Runner.(*fakeRunner).runs, taskLifecycleExpectation{
@@ -1769,7 +1809,7 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			"--instance-type NCP.GPU.H100_1x", "--backend ncp-local-compute-1",
 		},
 	})
-	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 5)
+	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 6)
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregionFeatureFileWiresToSteps
@@ -3502,7 +3542,43 @@ func TestMultiClusterHelmfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live run skipped under -short")
 	}
-	runLiveFeature(t, "multi-cluster-helmfile.feature")
+	tags := multiClusterHelmfileTags()
+	if tags == "" {
+		// The gRPC acquisition wait scenario holds a worker with grpcurl.
+		if err := harness.CheckExternalTools([]string{"grpcurl"}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Logf("%s is not set, so the @grpc-acquisition-wait scenario is skipped", grpcAcquisitionWaitEnv)
+	}
+	runLiveFeatureTags(t, "multi-cluster-helmfile.feature", tags)
+}
+
+// grpcAcquisitionWaitEnv opts in to the gRPC acquisition wait scenario. It
+// needs a gRPC proxy that reads nvcf-poll-seconds, which the stack-pinned
+// release may not, so it runs only when an operator sets this variable.
+const grpcAcquisitionWaitEnv = "BDD_GRPC_ACQUISITION_WAIT"
+
+// multiClusterHelmfileTags excludes the gRPC acquisition wait scenario unless
+// BDD_GRPC_ACQUISITION_WAIT is set.
+func multiClusterHelmfileTags() string {
+	if os.Getenv(grpcAcquisitionWaitEnv) == "" {
+		return "~@grpc-acquisition-wait"
+	}
+	return ""
+}
+
+// TestGrpcAcquisitionWaitScenarioIsOptIn keeps the scenario away from a
+// default live run against the stack-pinned proxy.
+func TestGrpcAcquisitionWaitScenarioIsOptIn(t *testing.T) {
+	t.Setenv(grpcAcquisitionWaitEnv, "")
+	if got := multiClusterHelmfileTags(); got != "~@grpc-acquisition-wait" {
+		t.Fatalf("tags without %s = %q, want the scenario excluded", grpcAcquisitionWaitEnv, got)
+	}
+	t.Setenv(grpcAcquisitionWaitEnv, "1")
+	if got := multiClusterHelmfileTags(); got != "" {
+		t.Fatalf("tags with %s set = %q, want every scenario", grpcAcquisitionWaitEnv, got)
+	}
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregion is the live entry point
