@@ -485,7 +485,11 @@ func TestNewClientOAuth2UsesConfiguredTLSConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("HTTP transport = %T, want *oauth2.Transport", client.httpClient.Transport)
 	}
-	baseTransport, ok := oauthTransport.Base.(*http.Transport)
+	guard, ok := oauthTransport.Base.(*crossOriginRedirectGuard)
+	if !ok {
+		t.Fatalf("OAuth2 base transport = %T, want *crossOriginRedirectGuard", oauthTransport.Base)
+	}
+	baseTransport, ok := guard.base.(*http.Transport)
 	if !ok {
 		t.Fatalf("OAuth2 base transport = %T, want *http.Transport", oauthTransport.Base)
 	}

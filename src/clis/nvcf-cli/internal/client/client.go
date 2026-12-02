@@ -572,7 +572,9 @@ func NewClient(config *Config) (*Client, error) {
 		// Set up transport chain: Debug -> Auth -> HTTP
 		// This way auth transport adds headers first, then debug transport sees them
 
-		var finalTransport http.RoundTripper = baseTransport
+		// Credential headers are stripped below the auth layer so a redirect
+		// to another origin never receives a token.
+		var finalTransport http.RoundTripper = newCrossOriginRedirectGuard(baseTransport)
 
 		// Add authentication transport layer (this adds the Authorization header)
 		if config.Token != "" {
@@ -597,12 +599,13 @@ func NewClient(config *Config) (*Client, error) {
 		// Add debug transport layer INSIDE the auth layer (so it sees auth headers)
 		if config.Debug {
 			// Replace the base transport in the auth layer with debug transport
+			debugBase := newCrossOriginRedirectGuard(newDebugTransport(baseTransport))
 			if config.Token != "" {
-				finalTransport = newMultiTokenTransport(config.APIKey, config.Token, newDebugTransport(baseTransport))
+				finalTransport = newMultiTokenTransport(config.APIKey, config.Token, debugBase)
 			} else {
 				finalTransport = &BearerTokenTransport{
 					Token: config.APIKey,
-					Base:  newDebugTransport(baseTransport),
+					Base:  debugBase,
 				}
 			}
 		}
@@ -640,7 +643,7 @@ func NewClient(config *Config) (*Client, error) {
 		// Create HTTP client with OAuth2 transport. The context client is used
 		// by oauth2 for both token acquisition and the returned transport base.
 		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{
-			Transport: baseTransport,
+			Transport: newCrossOriginRedirectGuard(baseTransport),
 			Timeout:   config.DefaultTimeout,
 		})
 		httpClient = oauth2Config.Client(ctx)
@@ -673,8 +676,11 @@ func NewClient(config *Config) (*Client, error) {
 	var nvctHTTPClient *http.Client
 	if config.NVCTAPIKey != "" {
 		nvctHTTPClient = &http.Client{
-			Transport: &BearerTokenTransport{Token: config.NVCTAPIKey},
-			Timeout:   config.DefaultTimeout,
+			Transport: &BearerTokenTransport{
+				Token: config.NVCTAPIKey,
+				Base:  newCrossOriginRedirectGuard(http.DefaultTransport),
+			},
+			Timeout: config.DefaultTimeout,
 		}
 	}
 

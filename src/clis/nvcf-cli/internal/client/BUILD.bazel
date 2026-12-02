@@ -50,6 +50,7 @@ go_test(
         "host_header_transport_test.go",
         "llm_config_test.go",
         "multi_token_transport_test.go",
+        "redirect_guard_test.go",
         "tasks_test.go",
         "telemetries_test.go",
     ],
