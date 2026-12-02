@@ -35,13 +35,41 @@ def newest(tags):
     return max(keyed) if keyed else None
 
 
+def repository(reference):
+    """Return the registry and repository path of a reference, normalized."""
+    name = reference.split("@", 1)[0].rpartition(":")[0]
+    first, _, rest = name.partition("/")
+    if not rest:
+        return "docker.io/library/" + name
+    if "." not in first and ":" not in first and first != "localhost":
+        return "docker.io/" + name
+    return name
+
+
 def collect(references):
+    """Map image name -> repository -> tags."""
     found = {}
     for reference in references:
         parts = split_image(reference)
         if parts:
-            found.setdefault(parts[0], set()).add(parts[1])
+            found.setdefault(parts[0], {}).setdefault(repository(reference), set()).add(parts[1])
     return found
+
+
+def comparisons(running, target):
+    """Pair running and rendered tags for one image name.
+
+    Repositories present on both sides are compared one by one. When the
+    sides share no repository but each has exactly one, they are compared to
+    each other, so a mirror registry cannot hide a backward move. Anything
+    else cannot be paired safely and is returned as None.
+    """
+    common = sorted(running.keys() & target.keys())
+    if common:
+        return [(repo, running[repo], target[repo]) for repo in common]
+    if len(running) == 1 and len(target) == 1:
+        return [(None, next(iter(running.values())), next(iter(target.values())))]
+    return None
 
 
 def record(kubeconfig, output):
@@ -69,26 +97,39 @@ def compare(before_file, render_dir):
         if path.is_file() and path.suffix in {".yaml", ".yml"}:
             references += IMAGE.findall(path.read_text(encoding="utf-8", errors="replace"))
     target = collect(references)
-    backward, compared = [], 0
+
+    def holders(name, repo, tag=None):
+        found = sorted(where for where, image in recorded
+                       if split_image(image) is not None
+                       and split_image(image)[0] == name
+                       and (repo is None or repository(image) == repo)
+                       and (tag is None or split_image(image)[1] == tag))
+        return ", ".join(found[:5]) + (f", and {len(found) - 5} more" if len(found) > 5 else "")
+
+    backward, ambiguous, compared = [], [], 0
     for name in sorted(running.keys() & target.keys()):
-        current, planned = newest(running[name]), newest(target[name])
-        if current is None or planned is None:
+        pairs = comparisons(running[name], target[name])
+        if pairs is None:
+            ambiguous.append(name)
             continue
-        compared += 1
-        if planned[0] < current[0]:
-            backward.append((name, current[1], planned[1]))
-    for name, current, planned in backward:
-        # Images are matched by name alone, so a mirror registry cannot hide a
-        # backward move. Name the workloads running the newer version, so a
-        # stop caused by an unrelated workload with the same image name is
-        # visible as such.
-        holders = sorted(where for where, image in recorded
-                         if split_image(image) == (name, current))
-        shown = ", ".join(holders[:5]) + (f", and {len(holders) - 5} more" if len(holders) > 5 else "")
-        print(f"BACKWARD {name}: running {current}, the render pulls {planned} (running in {shown})")
-    if backward:
-        print(f"{len(backward)} image(s) would move to an older version; stop and read "
-              "'Releases not covered yet' and Step 3", file=sys.stderr)
+        for repo, running_tags, target_tags in pairs:
+            current, planned = newest(running_tags), newest(target_tags)
+            if current is None or planned is None:
+                continue
+            compared += 1
+            if planned[0] < current[0]:
+                backward.append((name, repo, current[1], planned[1]))
+    for name, repo, current, planned in backward:
+        print(f"BACKWARD {name}: running {current}, the render pulls {planned} "
+              f"(running in {holders(name, repo, current)})")
+    for name in ambiguous:
+        print(f"AMBIGUOUS {name}: running from {', '.join(sorted(running[name]))}; "
+              f"the render pulls from {', '.join(sorted(target[name]))} "
+              f"(running in {holders(name, None)}); compare these by hand")
+    if backward or ambiguous:
+        print(f"{len(backward)} image(s) would move to an older version and {len(ambiguous)} "
+              "could not be matched; stop and read 'Releases not covered yet' and Step 3",
+              file=sys.stderr)
         return 1
     print(f"No image moves to an older version ({compared} compared)")
     return 0

@@ -82,18 +82,38 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
         self.assertEqual(self.run_script("compare", str(self.before), str(self.render)).returncode, 1)
 
-    def test_a_backward_move_names_the_workloads_running_the_newer_image(self):
-        # Matching by name lets any workload with the same image name stop the
-        # check; the report must say which workloads did, so the operator can
-        # tell a platform image from an unrelated one.
+    def test_an_unrelated_workload_with_the_same_image_name_is_ignored(self):
+        # The render pulls the same repository the platform runs, so another
+        # repository with the same image name is not part of the comparison.
         self.before.write_text(
             "nats-system/nats/c\tdocker.io/synadia/nats-server:2.14.6-alpine3.22\n"
             "team-a/other/c\tregistry.example/other/nats-server:99.0.0\n")
         self.write_render("docker.io/synadia/nats-server:2.14.6-alpine3.22")
         result = self.run_script("compare", str(self.before), str(self.render))
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("BACKWARD nats-server: running 99.0.0, the render pulls 2.14.6-alpine3.22 "
-                      "(running in team-a/other/c)", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("(1 compared)", result.stdout)
+
+    def test_a_colliding_name_does_not_hide_a_backward_move(self):
+        # The newest tag across two repositories (b/api:99.0.0) must not mask
+        # a/api moving from 2.0.0 to 1.0.0.
+        self.write_before(("api", "registry.example/a/api:2.0.0"))
+        self.write_render("registry.example/a/api:1.0.0", "registry.example/b/api:99.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("BACKWARD api: running 2.0.0, the render pulls 1.0.0 (running in ns/api/c)",
+                      result.stdout)
+
+    def test_names_that_cannot_be_paired_stop_the_check(self):
+        # Two running repositories and a rendered one matching neither: no
+        # safe pairing, so stop and name the workloads.
+        self.before.write_text(
+            "nvcf/api/c\tmirror.example/team/nvcf-service-oss:1.28.4\n"
+            "team-a/x/c\tregistry.example/x/nvcf-service-oss:99.0.0\n")
+        self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.6")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS nvcf-service-oss", result.stdout)
+        self.assertIn("nvcf/api/c, team-a/x/c", result.stdout)
 
     def test_before_records_every_container_including_init(self):
         items = {"items": [deployment("nvcf", "api", "nvcr.io/x/api:1.0.0")]}
