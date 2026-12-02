@@ -88,56 +88,41 @@ func currentEventLedgerKeyBinding(c *Config) (string, bool) {
 // boundStateCredentials returns a copy of s without the saved credentials
 // that were issued for a different route than route.
 //
-// Credentials saved before bindings were recorded are kept only when the
-// endpoints init recorded with them (account, API URL, invoke URL) match the
-// current configuration and no Host override is configured, because the
-// override they were used with is unknown. Otherwise the user must run init
-// or api-key generate again. Task and Event Ledger keys had no recorded
-// endpoint, so unbound ones are dropped.
+// Credentials saved without a binding, by an older CLI version or rewritten
+// by one, are dropped: the route and Host override they were issued for
+// cannot be established. The user runs init or api-key generate again.
 func boundStateCredentials(s *state.State, route *Config) *state.State {
 	if s == nil {
 		return &state.State{}
 	}
 	out := *s
-	legacyOK := legacyRouteMatches(s, route)
-	if mismatchedBinding(s.APIKey, s.APIKeyBinding, FunctionKeyBinding(route), legacyOK) {
+	if mismatchedBinding(s.APIKey, s.APIKeyBinding, FunctionKeyBinding(route)) {
 		logDroppedStateCredential(route, "function API key")
 		out.APIKey = ""
 	}
-	if mismatchedBinding(s.NVCTAPIKey, s.NVCTAPIKeyBinding, TaskKeyBinding(route), false) {
+	if mismatchedBinding(s.NVCTAPIKey, s.NVCTAPIKeyBinding, TaskKeyBinding(route)) {
 		logDroppedStateCredential(route, "task API key")
 		out.NVCTAPIKey = ""
 	}
 	if current, ok := currentEventLedgerKeyBinding(route); ok &&
-		mismatchedBinding(s.EventLedgerAPIKey, s.EventLedgerAPIKeyBinding, current, false) {
+		mismatchedBinding(s.EventLedgerAPIKey, s.EventLedgerAPIKeyBinding, current) {
 		logDroppedStateCredential(route, "Event Ledger API key")
 		out.EventLedgerAPIKey = ""
 	}
-	if mismatchedBinding(s.Token, s.TokenBinding, AdminTokenBinding(route), legacyOK) {
+	if mismatchedBinding(s.Token, s.TokenBinding, AdminTokenBinding(route)) {
 		logDroppedStateCredential(route, "admin token")
 		out.Token = ""
 	}
 	return &out
 }
 
-// legacyRouteMatches reports whether the endpoints init recorded match route
-// closely enough to keep a credential saved without a binding.
-func legacyRouteMatches(s *state.State, route *Config) bool {
-	if s.LastBaseURL == "" || route.APIHost != "" || route.InvokeHost != "" {
-		return false
-	}
-	return KeyBinding(s.LastAccount, s.LastBaseURL, s.LastInvokeURL) ==
-		KeyBinding(route.ClientID, route.BaseHTTPURL, route.BaseInvokeURL)
-}
-
-func mismatchedBinding(key, saved, current string, legacyOK bool) bool {
+// mismatchedBinding reports whether a saved key must not be used for the
+// current route: it has no recorded binding, or a different one.
+func mismatchedBinding(key, saved, current string) bool {
 	if key == "" {
 		return false
 	}
-	if saved == "" {
-		return !legacyOK
-	}
-	return saved != current
+	return saved == "" || saved != current
 }
 
 func logDroppedStateCredential(route *Config, what string) {

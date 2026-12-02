@@ -633,16 +633,16 @@ A `.nvcf-cli.yaml` found in the working directory uses its own state file,
 not reuse tokens saved for `~/.nvcf-cli.yaml`.
 
 Saved API keys and admin tokens are bound to the endpoints they were generated
-for. If you change the API, invoke, or task URLs, Host overrides, or account,
-the CLI ignores the saved credentials. Run `nvcf-cli init` and
-`nvcf-cli api-key generate` again for the new endpoints.
+for. If you change the account, the API, invoke, task, ICMS, or API Keys
+service URLs, or their Host overrides, the CLI ignores the saved credentials.
+Run `nvcf-cli init` and `nvcf-cli api-key generate` again for the new
+endpoints.
 
-Credentials saved by older CLI versions have no recorded binding. They keep
-working only while the account, API URL, and invoke URL match the ones `init`
-recorded and no Host override is set. Saved task and Event Ledger keys from
-older versions are not reused. Run `nvcf-cli init` and
-`nvcf-cli api-key generate` once after upgrading if commands report missing
-credentials.
+Credentials saved by older CLI versions, or rewritten by one, have no recorded
+binding, so the CLI cannot tell which endpoint they were issued for and does
+not reuse them. Run `nvcf-cli init` and `nvcf-cli api-key generate` once after
+upgrading. Credentials provided through environment variables or the config
+file are not affected.
 
 #### Example Configuration Setup
 
