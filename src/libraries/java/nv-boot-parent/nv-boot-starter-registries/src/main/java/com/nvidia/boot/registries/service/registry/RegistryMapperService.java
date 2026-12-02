@@ -35,6 +35,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
@@ -128,12 +129,24 @@ public class RegistryMapperService {
 
         // Map dynamic azure container registry hostname to a generic hostname
         // used in the recognized registry configuration.
-        if (StringUtils.isNotBlank(hostname)
-                && hostname.contains(AZURE_REGISTRY_GLOBAL_HOSTNAME)) {
+        if (isAzureRegistryHostname(hostname)) {
             return AZURE_REGISTRY_GLOBAL_HOSTNAME;
         }
 
         return hostname;
+    }
+
+    /**
+     * Returns true only for the Azure Container Registry domain itself or a hostname that
+     * ends with it on a DNS label boundary, such as {@code myregistry.azurecr.io}.
+     */
+    public static boolean isAzureRegistryHostname(String hostname) {
+        if (StringUtils.isBlank(hostname)) {
+            return false;
+        }
+        var host = hostname.toLowerCase(Locale.ROOT);
+        return host.equals(AZURE_REGISTRY_GLOBAL_HOSTNAME)
+                || host.endsWith("." + AZURE_REGISTRY_GLOBAL_HOSTNAME);
     }
 
     public String toCanaryHostname(String hostname) {

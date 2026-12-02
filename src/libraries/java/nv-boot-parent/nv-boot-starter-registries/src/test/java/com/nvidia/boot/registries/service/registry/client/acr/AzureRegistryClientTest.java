@@ -138,6 +138,35 @@ class AzureRegistryClientTest {
         assertEquals("https://testregistry-2.azurecr.io", baseUrl);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "myregistry.azurecr.io.example.com",
+            "example.com",
+            "myregistry.azurecr.io@example.com",
+            "example.com#.azurecr.io"
+    })
+    void getRegistryBaseUrl_WithNonAzureHost_ThrowsBadRequest(String registryHost) {
+        var client =
+                new AzureRegistryClient(WebClientUtils.builder(),
+                                        TEST_ACR_HOSTNAME,
+                                        MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
+                                        TEST_ACR_REGISTRY_BASE_URL);
+        assertThrows(BadRequestException.class, () -> client.getRegistryBaseUrl(registryHost));
+    }
+
+    @Test
+    void validateArtifact_WithNonAzureHostInArtifact_DoesNotSendCredentials() {
+        var client =
+                new AzureRegistryClient(WebClientUtils.builder(),
+                                        "azurecr.io",
+                                        MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
+                                        null);
+        assertThrows(BadRequestException.class,
+                     () -> client.validateArtifact(
+                             "myregistry.azurecr.io.example.com/repo/image:1.0",
+                             MOCK_ACR_CREDENTIALS));
+    }
+
     @Test
     void azureRegistryGlobalHostname_HasCorrectValue() {
         assertEquals("azurecr.io", AzureRegistryClient.AZURE_REGISTRY_GLOBAL_HOSTNAME);
