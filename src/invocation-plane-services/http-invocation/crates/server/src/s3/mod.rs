@@ -68,6 +68,22 @@ impl Default for S3Properties {
 // extra 4 minutes for buffer.
 const PRESIGNED_URL_EXPIRY: Duration = Duration::from_secs(34 * 60);
 
+const ENV_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
+const ENV_ROLE_ARN: &str = "AWS_ROLE_ARN";
+
+/// Rejects a web identity token file without a role ARN. The aws-config
+/// default chain skips that provider and falls back to container or instance
+/// metadata credentials, so a misconfigured pod would sign with the node role.
+fn check_web_identity_env(token_file_set: bool, role_arn_set: bool) -> anyhow::Result<()> {
+    if token_file_set && !role_arn_set {
+        anyhow::bail!(
+            "invalid AWS credential configuration: {ENV_WEB_IDENTITY_TOKEN_FILE} is set \
+             but {ENV_ROLE_ARN} is not; set both to use web identity credentials"
+        );
+    }
+    Ok(())
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
     /// Error from the underlying s3 response
@@ -175,6 +191,10 @@ impl S3Service {
         let credentials_provider = if test {
             SharedCredentialsProvider::new(Credentials::for_tests())
         } else {
+            check_web_identity_env(
+                std::env::var_os(ENV_WEB_IDENTITY_TOKEN_FILE).is_some(),
+                std::env::var_os(ENV_ROLE_ARN).is_some(),
+            )?;
             aws_config::load_from_env()
                 .await
                 .credentials_provider()
@@ -315,5 +335,24 @@ impl S3Service {
             .await
             .context("failed to get presigned upload url")?;
         Ok(request.uri().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_web_identity_env;
+
+    #[test]
+    fn web_identity_token_file_without_role_arn_is_rejected() {
+        let err = check_web_identity_env(true, false).unwrap_err().to_string();
+        assert!(err.contains("AWS_WEB_IDENTITY_TOKEN_FILE"), "{err}");
+        assert!(err.contains("AWS_ROLE_ARN"), "{err}");
+    }
+
+    #[test]
+    fn complete_or_absent_web_identity_configuration_is_accepted() {
+        assert!(check_web_identity_env(true, true).is_ok());
+        assert!(check_web_identity_env(false, false).is_ok());
+        assert!(check_web_identity_env(false, true).is_ok());
     }
 }
