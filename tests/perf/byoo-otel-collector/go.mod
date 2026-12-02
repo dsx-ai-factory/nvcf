@@ -1,6 +1,6 @@
 module github.com/dsx-ai-factory/nvcf/tests/perf/byoo-otel-collector
 
-go 1.25.0
+go 1.26.0
 
 require (
 	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0
