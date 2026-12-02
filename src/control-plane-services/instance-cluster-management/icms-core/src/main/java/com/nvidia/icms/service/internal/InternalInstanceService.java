@@ -137,6 +137,7 @@ public class InternalInstanceService {
         logIncomingRequest(requestId, clientId, updateRequest, "Initial request");
 
         validateCapacityType(updateRequest);
+        validateInstanceCount(updateRequest);
 
         // 1. "requestId" must be valid
         // 2. Existing request in DB must be in "open" state else error
@@ -607,7 +608,8 @@ public class InternalInstanceService {
         int alreadyAllocated = getAlreadyAllocated(sqsMessageEntities);
         int instanceCountInUpdateRequest = updateRequest.getInstanceCount() != null
                 ? updateRequest.getInstanceCount() : 0;
-        int totalWithIncomingAckInstances = alreadyAllocated + instanceCountInUpdateRequest;
+        // Saturate instead of wrapping so an oversized count cannot slip under the capacity.
+        long totalWithIncomingAckInstances = (long) alreadyAllocated + instanceCountInUpdateRequest;
         log.debug("Request update for pending fulfilment with {} id, {} message batchId, "
                           + "{} totalWithIncomingAckInstances, {} totalRequestedCapacity",
                   instanceRequestEntity.getRequestId(), updateRequest.getMessageBatchId(),
@@ -632,14 +634,15 @@ public class InternalInstanceService {
         // is preserved on the row (so we can surface TERMINATED placeholders) but
         // they no longer hold allocated capacity, so a retry from another batch
         // must be allowed through.
-        return sqsMessageEntities
+        long allocated = sqsMessageEntities
                 .stream()
                 .filter(e -> e.getStatus() != SpotRequestStatusCode.CANNOT_FULFILL
                         && e.getStatus() != SpotRequestStatusCode.SCHEDULE_EXPIRED)
                 .map(SqsMessageEntity::getAcknowledgedInstances)
                 .filter(Objects::nonNull)
-                .mapToInt(i -> i)
+                .mapToLong(i -> i)
                 .sum();
+        return (int) Math.min(Integer.MAX_VALUE, allocated);
     }
 
     private void updateStateInDbAndSendEvent(
@@ -887,6 +890,15 @@ public class InternalInstanceService {
                 && updateRequest.getReservationId() == null) {
 
             String errMsg = "ReservationId must be provided for capacityType: [RESERVED, RESERVED_BACKUP]";
+            log.error(errMsg);
+            throw new IcmsBadRequestException(errMsg);
+        }
+    }
+
+    private void validateInstanceCount(SpotInstanceRequestStatusUpdateRequest updateRequest) {
+        Integer instanceCount = updateRequest.getInstanceCount();
+        if (instanceCount != null && instanceCount < 0) {
+            String errMsg = "'instanceCount' must not be negative";
             log.error(errMsg);
             throw new IcmsBadRequestException(errMsg);
         }

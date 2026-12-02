@@ -283,6 +283,24 @@ class ReservationCapacityValidationHelperTest {
     }
 
     @Test
+    void testValidateReservationBackupCapacityForRequestStateUpdate_OverflowingGpuCount_ThrowsException() {
+        // Given - Integer.MAX_VALUE instances * 2 GPUs each must not wrap to a negative GPU count
+        testInstanceRequest.setGpuCountPerInstance(2);
+        Integer incomingInstanceCount = Integer.MAX_VALUE;
+        when(cloudHealthRepository.findAllInMap()).thenReturn(cloudHealthMap);
+        when(reservationProcessor.calculateAvailableCapacityForUnhealthyZone(testReservation)).thenReturn(4.0);
+
+        // When & Then
+        PreConditionFailedException exception = assertThrows(
+                PreConditionFailedException.class,
+                () -> reservationCapacityValidationHelper.validateReservationBackupCapacityForRequestStateUpdate(
+                        testReservation, testInstanceRequest, incomingInstanceCount)
+        );
+
+        assertTrue(exception.getMessage().contains("Insufficient reserved capacity"));
+    }
+
+    @Test
     void testValidateReservationBackupCapacityForRequestStateUpdate_InsufficientCapacityMultipleInstances_ThrowsException() {
         // Given - Request 3 instances * 2 GPUs each = 6 GPUs, but only 4 available
         testInstanceRequest.setGpuCountPerInstance(2);
