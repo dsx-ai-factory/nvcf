@@ -2662,6 +2662,8 @@ mod tests {
                 "1",
                 "--calibration-prompt-units",
                 "256",
+                "--calibration-max-concurrency",
+                "1",
             ],
         );
         let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)

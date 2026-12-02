@@ -1306,6 +1306,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calibration_sends_its_warmup_requests_at_once() {
+        // Each request waits until three are in flight, so only a batch sent at
+        // once gets through.
+        let request_ids = Arc::new(Mutex::new(Vec::new()));
+        let base_url = spawn_test_server(TestServerState {
+            calibration_barrier: Some(Arc::new(Barrier::new(3))),
+            request_ids: Some(request_ids.clone()),
+            ..TestServerState::default()
+        })
+        .await;
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &["test-model".to_string()],
+            64,
+            None,
+        );
+        let (_, stats) = test_stats_collector();
+
+        // Only the requests matter here, not whether the ramp measured a rate.
+        let _ = run_calibration(
+            &reqwest::Client::new(),
+            &base_url,
+            &test_generation(),
+            &CalibrationConfig {
+                calibration_requests: 1,
+                calibration_max_concurrency: 3,
+                calibration_timeout: Duration::from_millis(200),
+                warmup_timeout: Duration::from_secs(2),
+                fallback_input_tps: Some(100.0),
+                ..CalibrationConfig::default()
+            },
+            &stats.control(),
+            &runtime_state,
+        )
+        .await;
+
+        let request_ids = request_ids.lock().await.clone();
+        let observed = observations
+            .try_iter()
+            .map(|event| event.into_observation().request_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let unobserved = request_ids
+            .iter()
+            .filter(|request_id| !observed.contains(*request_id))
+            .count();
+        assert_eq!(unobserved, 3, "{request_ids:?}");
+        assert!(
+            request_ids.len() > 3,
+            "the ramp should follow: {request_ids:?}"
+        );
+        stats.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn overload_still_fails_a_calibration_without_a_fallback() {
         let server = spawn_overloading_server(3, 529).await;
 

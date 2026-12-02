@@ -75,9 +75,10 @@ Calibration adds about 5 to 15 seconds per model name to worker startup. Unless
 the function has no other registered worker, a request then gets `404` with
 `no_eligible_candidates`.
 
-Before each model's measurement, `pylon` sends one unmeasured warm-up request,
-so a slow first request on a new engine does not cut the measurement short.
-This adds the first-request time to startup, once per model.
+Before each model's measurement, `pylon` sends up to 4 unmeasured warm-up
+requests at once, one for each model worker the frontend spreads them to, so a
+slow first request on a new engine does not cut the measurement short. This adds
+the first-request time to startup, once per model.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. For the warm-up, 60 seconds

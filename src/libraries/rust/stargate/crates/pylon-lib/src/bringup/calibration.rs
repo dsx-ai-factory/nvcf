@@ -44,10 +44,11 @@ pub(crate) async fn run_calibration(
         ));
     }
 
-    send_warmup_request(
+    send_warmup_requests(
         http_client,
         upstream_http_base_url,
         generation,
+        config.calibration_max_concurrency.max(1),
         config.warmup_timeout,
     )
     .await;
@@ -143,41 +144,51 @@ pub(crate) async fn run_calibration(
     unreachable!("calibration ramp is unbounded and exits only on timeout or error")
 }
 
-/// Sends one request that the stats observer does not see, so a slow first
-/// request on a new engine does not end the first measured step.
-async fn send_warmup_request(
+/// Sends `count` unobserved requests at once; the frontend spreads them across
+/// workers, so a slow first request on each engine does not end the first step.
+async fn send_warmup_requests(
     http_client: &reqwest::Client,
     upstream_http_base_url: &str,
     generation: &ModelGeneration,
+    count: usize,
     timeout: Duration,
 ) {
     let model_id = generation.model_id();
     let started_at = Instant::now();
-    let result = send_completion_request(
-        http_client,
-        upstream_http_base_url,
-        Some(timeout),
-        &calibration_request(generation, CALIBRATION_PROMPT_UNITS_FLOOR),
-        GeneratedRequestKind::Calibration,
-        generation,
-        None,
-        false,
-    )
+    let requests = (0..count)
+        .map(|_| calibration_request(generation, CALIBRATION_PROMPT_UNITS_FLOOR))
+        .collect::<Vec<_>>();
+    let results = futures::future::join_all(requests.iter().map(|request| {
+        send_completion_request(
+            http_client,
+            upstream_http_base_url,
+            Some(timeout),
+            request,
+            GeneratedRequestKind::Calibration,
+            generation,
+            None,
+            false,
+        )
+    }))
     .await;
     let duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
-    match result {
-        Ok(_) => tracing::info!(
+    let mut errors = results.iter().filter_map(|result| result.as_ref().err());
+    match errors.next() {
+        None => tracing::info!(
             model_id,
+            requests = count,
             duration_ms,
-            "calibration warm-up request completed"
+            "calibration warm-up requests completed"
         ),
-        Err(error) => tracing::warn!(
+        Some(error) => tracing::warn!(
             model_id,
+            requests = count,
+            failed = 1 + errors.count(),
             duration_ms,
             timed_out = error.is_timeout(),
             timeout_ms = timeout.as_millis() as u64,
             error = %error,
-            "calibration warm-up request failed; starting the ramp"
+            "calibration warm-up requests failed; starting the ramp"
         ),
     }
 }
