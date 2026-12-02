@@ -12,7 +12,16 @@ if [ "$#" -gt 0 ]; then
   check_only=1
 fi
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# tool_root supplies the scripts and Go tools that run; repo_root supplies the
+# docs content and Git history. They are the same checkout unless
+# DOCS_PREVIEW_SOURCE names another one, which lets a privileged preview job run
+# the default branch's tooling over a pull request's content without running
+# any script from that pull request.
+tool_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo_root="$tool_root"
+if [ -n "${DOCS_PREVIEW_SOURCE:-}" ]; then
+  repo_root="$(cd "$DOCS_PREVIEW_SOURCE" && pwd)"
+fi
 cd "$repo_root"
 
 require_cmd() {
@@ -57,20 +66,20 @@ if [ -n "${DOCS_PREVIEW_CONFIG:-}" ]; then
   cp "$DOCS_PREVIEW_CONFIG" "$preview_workspace/source/fern/docs.yml"
 else
   require_cmd go
-  go run -C "$repo_root/tools/docs-version-sync" . edition preview --repo "$preview_workspace/source"
+  go run -C "$tool_root/tools/docs-version-sync" . edition preview --repo "$preview_workspace/source"
 fi
 # Maintained refs are always materialized from the approved registry commits.
 if [ -f "$preview_workspace/source/fern/editions.yml" ]; then
   require_cmd go
-  docs_mode="$(go run -C "$repo_root/tools/docs-version-sync" . umbrella docs-mode --repo "$preview_workspace/source")"
+  docs_mode="$(go run -C "$tool_root/tools/docs-version-sync" . umbrella docs-mode --repo "$preview_workspace/source")"
   case "$docs_mode" in
     umbrella|legacy) ;;
     *) echo "Unknown docs mode: $docs_mode" >&2; exit 1 ;;
   esac
   if [[ "$docs_mode" == umbrella ]]; then
     mkdir -p "$preview_workspace/source/tools/ci"
-    cp "$repo_root/tools/ci/run-fern" "$preview_workspace/source/tools/ci/run-fern"
-    go run -C "$repo_root/tools/docs-version-sync" . umbrella docs-stage \
+    cp "$tool_root/tools/ci/run-fern" "$preview_workspace/source/tools/ci/run-fern"
+    go run -C "$tool_root/tools/docs-version-sync" . umbrella docs-stage \
       --repo "$preview_workspace/source" --out "$preview_workspace/approved"
     cd "$preview_workspace/approved"
   else
@@ -81,7 +90,7 @@ else
 fi
 
 if [ "$check_only" -eq 1 ]; then
-  "$repo_root/tools/ci/run-fern" check
+  "$tool_root/tools/ci/run-fern" check
   exit 0
 fi
 
@@ -98,7 +107,7 @@ if [ -z "${preview_id}" ]; then
   preview_id="${project_name}-mr-${mr_iid}"
 fi
 
-"$repo_root/tools/ci/run-fern" generate --docs --preview --id "${preview_id}" --force --strict-broken-links 2>&1 | tee "$preview_log"
+"$tool_root/tools/ci/run-fern" generate --docs --preview --id "${preview_id}" --force --strict-broken-links 2>&1 | tee "$preview_log"
 preview_url="$(grep -oE -m1 '(https://[^[:space:]]+-preview-[^[:space:]]+)' "$preview_log" | sed 's/[[:space:]()]$//' || true)"
 echo "Preview URL: ${preview_url}"
 
