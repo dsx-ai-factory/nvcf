@@ -4,6 +4,16 @@ Helm chart that runs a multi-node NCCL and GPU bandwidth test as an NVCT task. U
 
 Tests come from [NVIDIA/nccl-tests](https://github.com/NVIDIA/nccl-tests/tree/v2.13.9). Kubernetes 1.28 or newer is required.
 
+## SSH between pods
+
+The pods reach each other over SSH as root with key-only login. The chart
+generates an ECDSA private key on every render, stores it in the
+`<release>-ssh-key` Kubernetes Secret in the release namespace, and mounts it
+read-only at `/etc/ssh-key`. Anyone who can read Secrets in that namespace can
+read the key. Each release has its own key, and pods restart when it changes.
+Password and empty-password login are disabled. The container exits if no key
+is mounted.
+
 ## Prerequisites
 
 Build and push the runner container, then package and upload the Helm chart. Register pull credentials for both artifacts with `nvcf-cli registry add`.

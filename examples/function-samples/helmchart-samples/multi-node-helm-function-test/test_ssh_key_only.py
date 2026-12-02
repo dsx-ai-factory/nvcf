@@ -31,6 +31,12 @@ class SshKeyOnlyTest(unittest.TestCase):
         self.assertIn('ssh-keygen -y -f "$HOME/.ssh/id_ecdsa" > "$HOME/.ssh/authorized_keys"', run)
         self.assertLess(run.index("authorized_keys"), run.index("/usr/sbin/sshd"))
 
+    def test_readme_says_where_the_key_lives(self):
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("## SSH between pods", readme)
+        self.assertIn("-ssh-key` Kubernetes Secret", readme)
+        self.assertIn("generates an ECDSA private key on every render", readme)
+
     @unittest.skipUnless(shutil.which("helm"), "helm not installed")
     def test_chart_mounts_a_generated_key(self):
         out = subprocess.run(["helm", "template", "r", str(CHART)], check=True,
