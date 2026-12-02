@@ -298,6 +298,9 @@ func (h *MountHolder) Create(ctx context.Context) error {
 		if getErr != nil {
 			return fmt.Errorf("mount-holder %s/%s exists but cannot Get: %w", h.namespace, h.name, getErr)
 		}
+		if why := h.foreign(existing); why != "" {
+			return fmt.Errorf("mount-holder %s/%s exists but is not this capture's holder (%s); refusing to copy through it", h.namespace, h.name, why)
+		}
 		h.podUID = string(existing.UID)
 		if h.log != nil {
 			h.log.WithFields(logrus.Fields{
@@ -420,3 +423,35 @@ func (h *MountHolder) PodUID() string { return h.podUID }
 
 // PVName returns the bound PV name, populated by WaitRunning.
 func (h *MountHolder) PVName() string { return h.pvName }
+
+// foreign returns why pod, found under this holder's name, is not the
+// holder Spec makes, or "". The agent copies into whatever volume the
+// holder mounts, and the capture's namespace is its tenant's to write: a
+// pod there under the holder's name must hold this capture's writer PVC,
+// on this node, and belong to that PVC.
+func (h *MountHolder) foreign(pod *corev1.Pod) string {
+	want := h.Spec()
+	switch {
+	case pod.Labels["nvsnap.io/mount-holder"] != h.rwxPVCName || pod.Labels["app.kubernetes.io/managed-by"] != "nvsnap-agent":
+		return "not labelled as this capture's holder"
+	case pod.Spec.NodeSelector["kubernetes.io/hostname"] != h.nodeName:
+		return "not pinned to this node"
+	}
+	owned := false
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind == "PersistentVolumeClaim" && ref.Name == h.rwxPVCName && ref.UID == h.rwxPVCUID {
+			owned = true
+		}
+	}
+	if !owned {
+		return "not owned by the writer PVC"
+	}
+	if len(pod.Spec.Volumes) != len(want.Spec.Volumes) || len(pod.Spec.Containers) != 1 {
+		return "not the holder's volumes and container"
+	}
+	v := pod.Spec.Volumes[0].PersistentVolumeClaim
+	if v == nil || v.ClaimName != h.rwxPVCName {
+		return "does not mount the writer PVC"
+	}
+	return ""
+}

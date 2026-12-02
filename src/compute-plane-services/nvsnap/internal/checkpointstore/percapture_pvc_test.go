@@ -402,7 +402,7 @@ func TestPerCapturePVCBackend_ReleaseLease_OnlyOwnerCanDelete(t *testing.T) {
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 	b := newTestBackend(t)
-	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", 96*1024*1024*1024)
+	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -434,17 +434,40 @@ func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 func TestPerCapturePVCBackend_CreateRWXPVC_Idempotent(t *testing.T) {
 	b := newTestBackend(t)
 	ctx := context.Background()
-	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", 96*1024*1024*1024); err != nil {
+	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// Second call must succeed AND return the existing PVC so callers
 	// can use its UID for OwnerReference on retried Puts.
-	pvc, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", 96*1024*1024*1024)
+	pvc, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Errorf("second create should be idempotent, got %v", err)
 	}
 	if pvc == nil {
 		t.Errorf("idempotent re-create must return the existing PVC, not nil")
+	}
+}
+
+// A PVC under the writer name that this backend did not make for the
+// capture is not copied into.
+func TestPerCapturePVCBackend_CreateRWXPVC_RefusesAForeignPVC(t *testing.T) {
+	for name, pvc := range map[string]*corev1.PersistentVolumeClaim{
+		"unlabelled": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc"}},
+		"other capture": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc",
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "writer"},
+			Annotations: map[string]string{writerHashAnnotation: "other"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newTestBackend(t)
+			ctx := context.Background()
+			pvc.Namespace = b.Namespace
+			if _, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 1<<30); err == nil {
+				t.Fatal("createRWXPVC must refuse a PVC it did not make for this capture")
+			}
+		})
 	}
 }
 

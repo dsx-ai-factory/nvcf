@@ -77,6 +77,12 @@ type Copier struct {
 	workers     int
 	faithful    bool // see faithful.go
 	log         logrus.FieldLogger
+	// root and base name the destination of the running Copy: base is a
+	// directory beneath root. Every destination entry is reached through
+	// root (destination.go), so nothing at the destination, a symlink
+	// included, can send a write outside it.
+	root *os.Root
+	base string
 }
 
 // TrustedOverlayXattrPrefix is the prefix tar's spike uses with
@@ -161,6 +167,22 @@ type fileJob struct {
 // denied on a single file, unsupported file type) log a warning and
 // continue — the source pod is alive and writing, which is normal.
 func (c *Copier) Copy(ctx context.Context, src, dst string) (bytesCopied, entriesCopied int64, retErr error) {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return 0, 0, fmt.Errorf("mkdir dst: %w", err)
+	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open dst: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	return c.CopyInRoot(ctx, src, root, ".")
+}
+
+// CopyInRoot copies src into directory dst beneath root, creating dst.
+// No destination path is resolved outside root: a symlink already at
+// the destination cannot redirect a write.
+func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst string) (bytesCopied, entriesCopied int64, retErr error) {
+	c.root, c.base = root, filepath.Clean(dst)
 	ctx, span := tracing.Tracer().Start(ctx, "treecopy.copy")
 	span.SetAttributes(attribute.Int("nvsnap.workers", c.workers))
 	defer func() {
@@ -170,7 +192,7 @@ func (c *Copier) Copy(ctx context.Context, src, dst string) (bytesCopied, entrie
 		)
 		span.End()
 	}()
-	if err := os.MkdirAll(dst, 0o755); err != nil {
+	if err := root.MkdirAll(c.base, 0o755); err != nil {
 		return 0, 0, fmt.Errorf("mkdir dst: %w", err)
 	}
 	srcInfo, err := os.Lstat(src)
@@ -183,9 +205,9 @@ func (c *Copier) Copy(ctx context.Context, src, dst string) (bytesCopied, entrie
 	// Apply src's mode to the dst root (best effort; ignore if dst
 	// already exists with different perms), and in faithful mode its
 	// owner and full mode as for every other entry.
-	_ = os.Chmod(dst, srcInfo.Mode().Perm())
+	_ = root.Chmod(c.base, srcInfo.Mode().Perm())
 	if c.faithful {
-		if err := keepOwnerAndMode(dst, srcInfo); err != nil {
+		if err := c.inDst(".", func(p string) error { return keepOwnerAndMode(p, srcInfo) }); err != nil {
 			return 0, 0, fmt.Errorf("keep owner and mode of dst: %w", err)
 		}
 	}
@@ -269,8 +291,7 @@ func (c *Copier) Copy(ctx context.Context, src, dst string) (bytesCopied, entrie
 			}
 			return nil
 		}
-		dstPath := filepath.Join(dst, rel)
-		return c.dispatch(poolCtx, jobs, path, dstPath, info)
+		return c.dispatch(poolCtx, jobs, path, rel, info)
 	})
 
 	// Producer done — no more jobs. Close channel so workers can
@@ -304,16 +325,18 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 	switch {
 	case mode.IsDir():
 		c.filesCopied.Add(1)
-		if err := os.MkdirAll(dstPath, mode.Perm()); err != nil {
+		if err := c.root.MkdirAll(filepath.Join(c.base, dstPath), mode.Perm()); err != nil {
 			return err
 		}
-		if err := c.copyXattrs(srcPath, dstPath); err != nil {
-			return err
-		}
-		if c.faithful {
-			return keepOwnerAndMode(dstPath, info)
-		}
-		return nil
+		return c.inDst(dstPath, func(p string) error {
+			if err := c.copyXattrs(srcPath, p); err != nil {
+				return err
+			}
+			if c.faithful {
+				return keepOwnerAndMode(p, info)
+			}
+			return nil
+		})
 	case mode&os.ModeSymlink != 0:
 		return c.copySymlink(srcPath, dstPath, info)
 	case mode.IsRegular():
@@ -330,7 +353,7 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 		//   3. nlink==1 (the common case): dispatch to the pool.
 		hardlinkSrc, isLink, isFirstLink := c.classifyHardlink(dstPath, info)
 		if isLink {
-			if err := os.Link(hardlinkSrc, dstPath); err != nil {
+			if err := c.linkInDst(hardlinkSrc, dstPath); err != nil {
 				// Fall through to copy if Link fails (cross-device, ENOSYS).
 				c.log.WithError(err).WithField("path", dstPath).Debug("hardlink failed; falling back to copy")
 			} else {
@@ -354,14 +377,16 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 			return ctx.Err()
 		}
 	case c.faithful && (mode&os.ModeDevice != 0 || mode&os.ModeNamedPipe != 0):
-		if err := makeSpecial(dstPath, info); err != nil {
-			return err
-		}
-		c.filesCopied.Add(1)
-		if err := keepOwnerAndMode(dstPath, info); err != nil {
-			return err
-		}
-		return preserveTimes(dstPath, info, false)
+		return c.inDst(dstPath, func(p string) error {
+			if err := makeSpecial(p, info); err != nil {
+				return err
+			}
+			c.filesCopied.Add(1)
+			if err := keepOwnerAndMode(p, info); err != nil {
+				return err
+			}
+			return preserveTimes(p, info, false)
+		})
 	case mode&os.ModeDevice != 0:
 		// Char/block device. Whiteouts (overlayfs deletion markers) are
 		// char-dev 0:0; everything else (real /dev/* mounts) is excluded
@@ -407,7 +432,12 @@ func (c *Copier) isExcluded(rel string) bool {
 // Fallback: if sendfile fails with EINVAL or ENOSYS (kernel too old,
 // or one of the FDs is a special file type that sendfile can't
 // handle), we drop to io.CopyBuffer with a 1 MiB pooled buffer.
-func (c *Copier) copyRegular(srcPath, dstPath string, info os.FileInfo, directBuf []byte) error {
+func (c *Copier) copyRegular(srcPath, dstRel string, info os.FileInfo, directBuf []byte) error {
+	return c.inDst(dstRel, func(dstPath string) error { return c.copyRegularTo(srcPath, dstPath, info, directBuf) })
+}
+
+// copyRegularTo copies srcPath to dstPath, a destination path from inDst.
+func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, directBuf []byte) error {
 	in, err := os.Open(srcPath)
 	if err != nil {
 		if IsTransientErr(err) {
@@ -417,7 +447,7 @@ func (c *Copier) copyRegular(srcPath, dstPath string, info os.FileInfo, directBu
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, info.Mode().Perm())
 	if err != nil {
 		return fmt.Errorf("create dst: %w", err)
 	}
@@ -473,11 +503,10 @@ func preserveTimes(dstPath string, info os.FileInfo, symlink bool) error {
 		unix.NsecToTimespec(st.Atim.Nano()),
 		unix.NsecToTimespec(st.Mtim.Nano()),
 	}
-	flags := 0
-	if symlink {
-		flags = unix.AT_SYMLINK_NOFOLLOW
-	}
-	return unix.UtimesNanoAt(unix.AT_FDCWD, dstPath, times, flags)
+	// Never follow the destination entry: one the copy did not make
+	// could point anywhere.
+	_ = symlink
+	return unix.UtimesNanoAt(unix.AT_FDCWD, dstPath, times, unix.AT_SYMLINK_NOFOLLOW)
 }
 
 // streamCopy moves bytes from in → out via sendfile(2). Loops on
@@ -565,7 +594,7 @@ func (c *Copier) classifyHardlink(dstPath string, info os.FileInfo) (hardlinkSrc
 // stays a literal string; if it points outside src, the destination
 // link will be broken — that's correct for capture semantics (we
 // preserve what was there, not what it resolved to in the source pod).
-func (c *Copier) copySymlink(srcPath, dstPath string, info os.FileInfo) error {
+func (c *Copier) copySymlink(srcPath, dstRel string, info os.FileInfo) error {
 	target, err := os.Readlink(srcPath)
 	if err != nil {
 		if IsTransientErr(err) {
@@ -573,6 +602,10 @@ func (c *Copier) copySymlink(srcPath, dstPath string, info os.FileInfo) error {
 		}
 		return err
 	}
+	return c.inDst(dstRel, func(dstPath string) error { return c.makeSymlink(target, dstPath, info) })
+}
+
+func (c *Copier) makeSymlink(target, dstPath string, info os.FileInfo) error {
 	_ = os.Remove(dstPath) // tolerate prior file at dst
 	if err := os.Symlink(target, dstPath); err != nil {
 		return err
@@ -669,5 +702,5 @@ func xattrGet(path, name string) ([]byte, error) {
 }
 
 func xattrSet(path, name string, val []byte) error {
-	return unix.Setxattr(path, name, val, 0)
+	return unix.Lsetxattr(path, name, val, 0)
 }
