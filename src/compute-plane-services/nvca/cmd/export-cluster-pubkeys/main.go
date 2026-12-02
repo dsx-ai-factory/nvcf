@@ -35,6 +35,7 @@ import (
 	"syscall"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/oauth"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/urfave/cli/v2"
@@ -357,7 +358,7 @@ func decodeJWKS(in io.Reader) ([]jose.JSONWebKey, error) {
 				KeyType string `json:"kty"`
 			}
 			_ = json.Unmarshal(rawKey, &meta)
-			log.Printf("skipping unusable JWK at index %d (kid %q, kty %q): %v", i, meta.KeyID, meta.KeyType, err)
+			log.Printf("skipping unusable JWK at index %d (kid %q, kty %q): %s", i, meta.KeyID, meta.KeyType, oauth.JWKRejectionReason(err))
 			continue
 		}
 		keys = append(keys, jwk)

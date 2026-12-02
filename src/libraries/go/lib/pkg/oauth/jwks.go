@@ -27,9 +27,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -222,6 +224,21 @@ func (jc *JWKSCache) refresh(log *logrus.Entry) error {
 	return nil
 }
 
+// JWKRejectionReason returns a fixed description of why go-jose rejected a
+// JWK. It never returns the error text, because that text can embed values
+// from the key set, such as an x5u URL that carries credentials.
+func JWKRejectionReason(err error) string {
+	var urlErr *url.Error
+	switch {
+	case errors.Is(err, jose.ErrUnsupportedKeyType):
+		return "unsupported key type, curve, or key size"
+	case errors.As(err, &urlErr):
+		return "invalid x5u URL"
+	default:
+		return "invalid key"
+	}
+}
+
 // decodeJWKS decodes a JWK Set one key at a time. A key that go-jose rejects,
 // such as an RSA key above jose.MaxRSAModulusBits or an unsupported curve, is
 // skipped so it does not invalidate the other keys in the set. It fails only
@@ -244,10 +261,11 @@ func decodeJWKS(data []byte, log *logrus.Entry) ([]jose.JSONWebKey, error) {
 			}
 			_ = json.Unmarshal(rawKey, &meta)
 			log.WithFields(logrus.Fields{
-				"kid":   meta.KeyID,
-				"kty":   meta.KeyType,
-				"index": i,
-			}).WithError(err).Warn("skipping unusable key in JWKS")
+				"kid":    meta.KeyID,
+				"kty":    meta.KeyType,
+				"index":  i,
+				"reason": JWKRejectionReason(err),
+			}).Warn("skipping unusable key in JWKS")
 			continue
 		}
 		keys = append(keys, jwk)

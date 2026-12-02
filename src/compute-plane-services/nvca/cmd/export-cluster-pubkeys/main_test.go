@@ -177,6 +177,29 @@ func TestJWKSToPEMStrs_SkipsUnusableKeys(t *testing.T) {
 	assert.Contains(t, logs.String(), `kid "unsupported-curve"`)
 	assert.NotContains(t, logs.String(), base64.RawURLEncoding.EncodeToString(oversizedN.Bytes()))
 
+	assert.Contains(t, logs.String(), "unsupported key type, curve, or key size")
+
+	const sentinel = "SENTINEL-SECRET-7f3c9a"
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	otherJWK, err := json.Marshal(jose.JSONWebKey{Key: &otherKey.PublicKey, KeyID: "bad-x5u", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(otherJWK, &fields))
+	fields["x5u"] = "https://svc:" + sentinel + "@keys.example.invalid/%zz?sig=" + sentinel
+	badX5U, err := json.Marshal(fields)
+	require.NoError(t, err)
+
+	logs.Reset()
+	withX5U, err := json.Marshal(map[string][]json.RawMessage{"keys": {badX5U, goodJWK}})
+	require.NoError(t, err)
+	pemStrs, err = jwksToPEMStrs(bytes.NewReader(withX5U))
+	require.NoError(t, err)
+	require.Len(t, pemStrs, 1)
+	assert.Contains(t, logs.String(), `kid "bad-x5u"`)
+	assert.Contains(t, logs.String(), "invalid x5u URL")
+	assert.NotContains(t, logs.String(), sentinel)
+
 	allBad, err := json.Marshal(map[string][]json.RawMessage{"keys": {oversizedJWK, badCurveJWK}})
 	require.NoError(t, err)
 	_, err = jwksToPEMStrs(bytes.NewReader(allBad))

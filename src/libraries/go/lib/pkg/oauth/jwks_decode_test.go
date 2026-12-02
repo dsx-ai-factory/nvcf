@@ -139,11 +139,54 @@ func TestJWKSVerifier_SkipsUnusableKeysDuringRefresh(t *testing.T) {
 			continue
 		}
 		kid, _ := entry.Data["kid"].(string)
-		skipped[kid] = fmt.Sprint(entry.Data["kty"])
-		assert.Contains(t, entry.Data, logrus.ErrorKey)
+		skipped[kid] = fmt.Sprint(entry.Data["kty"], " ", entry.Data["reason"])
+		assert.NotContains(t, entry.Data, logrus.ErrorKey)
 		assert.NotContains(t, entry.Data, "n")
 	}
-	assert.Equal(t, map[string]string{"rollover-too-big": "RSA", "unsupported-curve": "EC"}, skipped)
+	assert.Equal(t, map[string]string{
+		"rollover-too-big":  "RSA unsupported key type, curve, or key size",
+		"unsupported-curve": "EC unsupported key type, curve, or key size",
+	}, skipped)
+}
+
+func TestJWKSCache_SkipWarningDoesNotLogX5UContents(t *testing.T) {
+	const sentinel = "SENTINEL-SECRET-7f3c9a"
+
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	otherKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(publicJWK(t, otherKey, "bad-x5u"), &fields))
+	fields["x5u"] = "https://svc:" + sentinel + "@keys.example.invalid/%zz?sig=" + sentinel
+	badX5U, err := json.Marshal(fields)
+	require.NoError(t, err)
+
+	// The raw go-jose error embeds the URL, which is why it must not be logged.
+	var probe jose.JSONWebKey
+	probeErr := probe.UnmarshalJSON(badX5U)
+	require.Error(t, probeErr)
+	require.Contains(t, probeErr.Error(), sentinel)
+
+	s := serveJWKS(t, jwksBody(t, badX5U, publicJWK(t, goodKey, "good")))
+	ctx, hook := core.WithTestingLogger(context.Background())
+	jc := NewJWKSCache(s.URL)
+	require.NoError(t, jc.RefreshWithContext(ctx))
+	require.Len(t, jc.GetJSONWebKeySet().Keys, 1)
+
+	var warnings int
+	for _, entry := range hook.AllEntries() {
+		line, err := entry.String()
+		require.NoError(t, err)
+		assert.NotContains(t, line, sentinel)
+		if entry.Level == logrus.WarnLevel {
+			warnings++
+			assert.Equal(t, "bad-x5u", entry.Data["kid"])
+			assert.Equal(t, "invalid x5u URL", entry.Data["reason"])
+		}
+	}
+	assert.Equal(t, 1, warnings)
 }
 
 func TestJWKSCache_RefreshFailsWhenNoKeyIsUsable(t *testing.T) {
