@@ -23,6 +23,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -234,20 +236,36 @@ func TestResolveGit_ClonesShallowToCache(t *testing.T) {
 }
 
 // TestResolveStack_GitURI_DispatchesToGitResolver verifies that git@ URIs
-// dispatch to resolveGit (not resolveLocal or resolveOCI). The clone will
-// fail (nonexistent repo), but the error must come from the git path.
+// dispatch to resolveGit (not resolveLocal or resolveOCI).
+//
+// A fake git on PATH stands in for the real one. Real git would open an SSH
+// connection to the host in the URI, and on a machine without that host in
+// known_hosts ssh asks the host-key question on the terminal and blocks go
+// test until answered. Git config from the environment can also rewrite the
+// URL to HTTPS and reach the network another way. The fake records its
+// arguments and fails, so no git config, git version, or network is involved.
 func TestResolveStack_GitURI_DispatchesToGitResolver(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not on PATH")
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake git")
 	}
-	_, err := ResolveStack(context.Background(), StackOptions{
-		Source: "git@github.com:nonexistent/nonexistent.git",
-	})
-	// Test expects the resolver to be called and to fail at the git clone
-	// stage (since the URL doesn't exist). The point is to verify dispatch,
-	// not network reachability.
-	assert.Error(t, err)
-	// A sentinel substring from the resolveGit error format so we know it
-	// went through the git path, not local-path Stat or OCI.
-	assert.Contains(t, err.Error(), "git ")
+	bin := t.TempDir()
+	argsFile := filepath.Join(bin, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexit 128\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", bin)
+
+	const uri = "git@github.com:nonexistent/nonexistent.git"
+	cache := t.TempDir()
+	_, err := ResolveStack(context.Background(), StackOptions{Source: uri, CacheDir: cache})
+	require.Error(t, err)
+	// The resolveGit clone error names the git command, so the call went
+	// through the git path, not local-path Stat or OCI.
+	assert.Contains(t, err.Error(), "git [clone ")
+
+	recorded, err := os.ReadFile(argsFile)
+	require.NoError(t, err, "fake git was not run")
+	args := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
+	require.Len(t, args, 4, "git %q", args)
+	assert.Equal(t, []string{"clone", "--depth=1", uri}, args[:3])
+	assert.Equal(t, cache, filepath.Dir(args[3]))
 }

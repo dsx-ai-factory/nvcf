@@ -509,3 +509,34 @@ func TestAnHTTPSEndpointUsesTLSWhateverTheCaseOfItsScheme(t *testing.T) {
 		}
 	}
 }
+
+func TestOTLPDeliversRecordsUploaded(t *testing.T) {
+	for protocol, start := range map[Protocol]func(*testing.T) (*receiver, string){
+		ProtocolHTTP: httpReceiver,
+		ProtocolGRPC: grpcReceiver,
+	} {
+		t.Run(string(protocol), func(t *testing.T) {
+			r, endpoint := start(t)
+			exporter := newOTLP(t, endpoint, protocol)
+			for _, want := range []float64{0, 134} {
+				if want > 0 {
+					exporter.Add("records_uploaded", want, nil)
+				}
+				flush(t, exporter)
+				metric := r.metric("dynamo.request_trace.records_uploaded")
+				if metric == nil || metric.GetUnit() != "1" || !metric.GetSum().GetIsMonotonic() || len(metric.GetSum().GetDataPoints()) != 1 {
+					t.Fatalf("records_uploaded = %v, want one monotonic counter with unit 1", metric)
+				}
+				point := metric.GetSum().GetDataPoints()[0]
+				if point.GetAsDouble() != want || attributes(point)[telemetry.BackendLabel] != "fake" {
+					t.Errorf("records_uploaded point = %v, want %v with backend=fake", point, want)
+				}
+				for key := range attributes(point) {
+					if key != telemetry.BackendLabel && key != telemetry.PodLabel {
+						t.Errorf("unexpected records_uploaded attribute %q", key)
+					}
+				}
+			}
+		})
+	}
+}
