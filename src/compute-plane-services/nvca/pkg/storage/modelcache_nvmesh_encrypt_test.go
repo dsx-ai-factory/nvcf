@@ -20,7 +20,10 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
@@ -40,8 +43,30 @@ import (
 )
 
 func Test_generateToken(t *testing.T) {
-	ctx := context.Background()
-	assert.NotEmpty(t, generateToken(ctx, rand.Reader, "random"))
+	token, err := generateToken(rand.Reader)
+	require.NoError(t, err)
+	assert.NotEmpty(t, token)
+
+	_, err = generateToken(iotest.ErrReader(errors.New("no entropy")))
+	require.Error(t, err)
+
+	_, err = generateToken(strings.NewReader("short"))
+	require.Error(t, err, "a short read must not produce a key")
+}
+
+func TestEnsureNVMeshEncryptionSecret_EntropyFailure(t *testing.T) {
+	k8sClient := fake.NewFakeClient()
+	r := &Reconciler{
+		Client:     k8sClient,
+		randReader: iotest.ErrReader(errors.New("no entropy")),
+	}
+	st := &nvcav1.StorageRequest{}
+	_, err := r.ensureNVMeshEncryptionSecret(context.Background(), st, "nca-id")
+	require.Error(t, err)
+
+	secrets := &corev1.SecretList{}
+	require.NoError(t, k8sClient.List(context.Background(), secrets))
+	assert.Empty(t, secrets.Items, "no secret may be created without a random key")
 }
 
 func TestSecretSetupHelpers(t *testing.T) {

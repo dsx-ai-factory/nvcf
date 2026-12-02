@@ -23,6 +23,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"io"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/sirupsen/logrus"
@@ -133,14 +135,16 @@ func ensureNVMeshEncryptionSecret(ctx context.Context, clients *kubeclients.Kube
 			"namespace": namespace,
 		}).Debugf("Creating secret")
 
-		//Secret not found. Create it.
-		// Metadata for creating secret
+		token, tokenErr := generateToken(rand.Reader)
+		if tokenErr != nil {
+			return tokenErr
+		}
 		secretRequest := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name,
 			},
 			Data: map[string][]byte{
-				"dmcryptKey": []byte(generateToken(ctx, name)),
+				"dmcryptKey": []byte(token),
 			},
 		}
 		_, err = clients.K8s.CoreV1().Secrets(namespace).Create(ctx, secretRequest, metav1.CreateOptions{})
@@ -148,18 +152,15 @@ func ensureNVMeshEncryptionSecret(ctx context.Context, clients *kubeclients.Kube
 	return err
 }
 
-// Generate the Random KEY_BYTES byte token
-func generateToken(ctx context.Context, name string) string {
-	logger := core.GetLogger(ctx)
+// generateToken returns a base64-encoded random key of KEY_BYTES bytes read
+// from randReader. It fails instead of returning a weaker key when the
+// reader cannot supply enough entropy.
+func generateToken(randReader io.Reader) (string, error) {
 	token := make([]byte, KEY_BYTES)
-	_, err := rand.Read(token)
-	if err != nil {
-		logger.Errorf("Found error while generating the secret token - %v", err)
-		//should we fail? For now I am going to base64 encode name and use that
-		return base64.StdEncoding.EncodeToString([]byte(name))
+	if _, err := io.ReadFull(randReader, token); err != nil {
+		return "", fmt.Errorf("generate encryption key: %w", err)
 	}
-	base64EncodedToken := base64.StdEncoding.EncodeToString(token)
-	return base64EncodedToken
+	return base64.StdEncoding.EncodeToString(token), nil
 }
 
 func BuildMD5Hash(text string) string {
