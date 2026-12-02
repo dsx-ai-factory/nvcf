@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -67,44 +68,73 @@ func TestLogRequestId(t *testing.T) {
 }
 
 func TestRedirectCredentialForwarding(t *testing.T) {
-	var mu sync.Mutex
-	var gotToken, gotMFA string
-	var targetHits int
-	target := func(w http.ResponseWriter, req *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		targetHits++
-		gotToken = req.Header.Get(consts.AuthHeaderName)
-		gotMFA = req.Header.Get("X-ESS-MFA")
-		w.Write([]byte("ok"))
+	type capture struct {
+		mu    sync.Mutex
+		hits  int
+		token string
+		mfa   string
 	}
-	targetConfig, targetLn := testHTTPServer(t, http.HandlerFunc(target))
-	defer targetLn.Close()
+	record := func(c *capture) http.HandlerFunc {
+		return func(w http.ResponseWriter, req *http.Request) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.hits++
+			c.token = req.Header.Get(consts.AuthHeaderName)
+			c.mfa = req.Header.Get("X-ESS-MFA")
+			w.Write([]byte("ok"))
+		}
+	}
 
-	// The target listens on 127.0.0.1; "localhost" names a different host.
-	otherHostAddr := strings.Replace(targetConfig.Address, "127.0.0.1", "localhost", 1)
+	// A separate listener on the same host name but a different port is a
+	// different origin.
+	other := &capture{}
+	otherConfig, otherLn := testHTTPServer(t, record(other))
+	defer otherLn.Close()
+	otherPort := otherConfig.Address
+	// The same listener reached through a different host name.
+	otherHost := strings.Replace(otherConfig.Address, "127.0.0.1", "localhost", 1)
 
 	tests := map[string]struct {
-		location  string
+		location  func(self string) string
+		target    *capture
 		wantToken string
 	}{
-		"same host keeps credentials":      {location: targetConfig.Address, wantToken: "secret-token"},
-		"different host drops credentials": {location: otherHostAddr, wantToken: ""},
+		"same origin keeps credentials": {
+			location:  func(self string) string { return self },
+			wantToken: "secret-token",
+		},
+		"different port drops credentials": {
+			location: func(string) string { return otherPort },
+			target:   other,
+		},
+		"different host drops credentials": {
+			location: func(string) string { return otherHost },
+			target:   other,
+		},
 	}
 
 	for name, tc := range tests {
 		for _, mode := range []string{"retryable", "http"} {
 			t.Run(name+"/"+mode, func(t *testing.T) {
-				mu.Lock()
-				gotToken, gotMFA, targetHits = "unset", "unset", 0
-				mu.Unlock()
-
-				redirector := func(w http.ResponseWriter, req *http.Request) {
-					w.Header().Set("Location", tc.location+"/v1/secret/data")
+				self := &capture{}
+				var selfAddr string
+				mux := http.NewServeMux()
+				mux.HandleFunc("/v1/secret/data", func(w http.ResponseWriter, req *http.Request) {
+					w.Header().Set("Location", tc.location(selfAddr)+"/v1/target")
 					w.WriteHeader(http.StatusTemporaryRedirect)
-				}
-				config, ln := testHTTPServer(t, http.HandlerFunc(redirector))
+				})
+				mux.HandleFunc("/v1/target", record(self))
+				config, ln := testHTTPServer(t, mux)
 				defer ln.Close()
+				selfAddr = config.Address
+
+				target := tc.target
+				if target == nil {
+					target = self
+				}
+				target.mu.Lock()
+				target.hits, target.token, target.mfa = 0, "unset", "unset"
+				target.mu.Unlock()
 
 				client, err := NewClient(config)
 				require.NoError(t, err)
@@ -124,14 +154,40 @@ func TestRedirectCredentialForwarding(t *testing.T) {
 					resp.Body.Close()
 				}
 
-				mu.Lock()
-				defer mu.Unlock()
-				require.Equal(t, 1, targetHits)
-				require.Equal(t, tc.wantToken, gotToken)
+				target.mu.Lock()
+				defer target.mu.Unlock()
+				require.Equal(t, 1, target.hits)
+				require.Equal(t, tc.wantToken, target.token)
 				if tc.wantToken == "" {
-					require.Empty(t, gotMFA)
+					require.Empty(t, target.mfa)
 				}
 			})
 		}
+	}
+}
+
+func TestSameRedirectHost(t *testing.T) {
+	cases := []struct {
+		from, to string
+		want     bool
+	}{
+		{"https://ess.example:8200/v1/a", "https://ess.example:8200/v1/b", true},
+		{"https://ESS.example:8200/v1/a", "https://ess.EXAMPLE:8200/v1/b", true},
+		{"https://ess.example/v1/a", "https://ess.example:443/v1/b", true},
+		{"http://ess.example/v1/a", "http://ess.example:80/v1/b", true},
+		{"https://ess.example:8200/v1/a", "https://ess.example:8443/v1/b", false},
+		{"https://ess.example/v1/a", "https://ess.example:8443/v1/b", false},
+		{"http://ess.example/v1/a", "https://ess.example/v1/b", false},
+		{"https://ess.example/v1/a", "https://other.example/v1/b", false},
+		// Distinct Unicode letters must not be folded together.
+		{"https://\u03c3.example/v1/a", "https://\u03c2.example/v1/b", false},
+		{"https://\u03c3.example/v1/a", "https://\u03a3.example/v1/b", false},
+	}
+	for _, tc := range cases {
+		from, err := url.Parse(tc.from)
+		require.NoError(t, err)
+		to, err := url.Parse(tc.to)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, sameRedirectHost(from, to), "%s -> %s", tc.from, tc.to)
 	}
 }
