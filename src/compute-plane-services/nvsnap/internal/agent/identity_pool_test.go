@@ -261,3 +261,68 @@ func TestPoolSlotForRestoreMultiRankIsNoPool(t *testing.T) {
 		t.Errorf("rank 1 of a two-rank record: %q, want cfg (checked per ordinal downstream)", got)
 	}
 }
+
+// A slot whose restore is admitted but has not run yet is not free. The
+// restore claims the slot's instance IDs only when it runs (claimInstanceID),
+// seconds after admission; a second replica that became warm in between
+// read the slot as free, was taken for one that started cold for another
+// reason, and was released into service uncaptured, so the pool never got
+// its second slot. Admission had the same gap: a second pod admitted then
+// was given the same slot, and its restore failed on the claim.
+func TestPoolSlotRestoreInFlight(t *testing.T) {
+	ctx := context.Background()
+	verifying := func() *corev1.ConfigMap {
+		r := poolRecord("cfg", "10.0.0.1", 111)
+		r.Data["state"], r.Data["sourceNamespace"] = criuGroupStateVerifying, "fn"
+		return r
+	}
+	placeholder := func(ns, key string, edit func(*corev1.Pod)) *corev1.Pod {
+		p := livePod(ns, "prefill-a", "ua")
+		p.Labels = map[string]string{webhook.CRIUGroupLabel: key}
+		p.Annotations = map[string]string{webhook.CRIUGroupAnnotation: key}
+		if edit != nil {
+			edit(p)
+		}
+		return p
+	}
+	cold := livePod("fn", "prefill-b", "ub")
+	free := func(objs ...runtime.Object) bool {
+		a := &Agent{kubeClient: k8sfake.NewSimpleClientset(append([]runtime.Object{verifying(), cold}, objs...)...), dynClient: fakeDyn()}
+		return a.poolHasFreeSlot(ctx, "fn", "cfg", cold)
+	}
+
+	if !free() {
+		t.Fatal("verifying slot with no restore admitted: want free")
+	}
+	if free(placeholder("fn", "cfg", nil)) {
+		t.Fatal("the slot's restore is admitted but has not claimed its instance yet: counted free, so the second replica is released uncaptured")
+	}
+	now := metav1.Now()
+	for name, p := range map[string]*corev1.Pod{
+		"terminating":     placeholder("fn", "cfg", func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
+		"failed":          placeholder("fn", "cfg", func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }),
+		"succeeded":       placeholder("fn", "cfg", func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }),
+		"started cold":    placeholder("fn", "cfg", func(p *corev1.Pod) { p.Annotations[webhook.ColdStartedAnnotation] = "x" }),
+		"restored":        placeholder("fn", "cfg", func(p *corev1.Pod) { p.Annotations[webhook.CRIURestoredAnnotation] = "2026-11-29T19:51:48Z" }),
+		"companion":       placeholder("fn", "cfg", func(p *corev1.Pod) { p.Annotations[webhook.CRIUGroupCompanionAnnotation] = "true" }),
+		"other namespace": placeholder("other", "cfg", nil),
+		"other slot":      placeholder("fn", "cfg-s1", nil),
+	} {
+		if !free(p) {
+			t.Errorf("%s placeholder: holds the slot, so a replica that started cold for another reason fills the pool", name)
+		}
+	}
+
+	// Admission: slot 0's restore is admitted and has not run; the next pod
+	// gets slot 1, not slot 0 a second time.
+	s1 := poolRecord("cfg-s1", "10.0.0.2", 222)
+	s1.Data["sourceNamespace"] = "fn"
+	a := &Agent{kubeClient: k8sfake.NewSimpleClientset(verifying(), s1, placeholder("fn", "cfg", nil)), dynClient: fakeDyn()}
+	if got := a.poolSlotForRestore(ctx, "fn", "cfg", ""); got != "cfg-s1" {
+		t.Errorf("admission with slot 0's restore in flight: %q, want cfg-s1", got)
+	}
+	a = &Agent{kubeClient: k8sfake.NewSimpleClientset(verifying(), s1), dynClient: fakeDyn()}
+	if got := a.poolSlotForRestore(ctx, "fn", "cfg", ""); got != "cfg" {
+		t.Errorf("admission with no restore in flight: %q, want cfg", got)
+	}
+}

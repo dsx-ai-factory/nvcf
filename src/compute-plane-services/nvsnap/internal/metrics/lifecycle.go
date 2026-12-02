@@ -355,6 +355,12 @@ const (
 	// capture (the GPU tool's mx-pause refuses it). Not captured until
 	// the workload updates ModelExpress.
 	ModelExpressVersionText = "needs modelexpress >= 0.7"
+	// HostMemoryText: the GPU tool refused the suspend before the driver
+	// checkpoint, because the checkpoint would copy more GPU memory into
+	// host memory than the container's memory limit leaves room for (it
+	// would be OOM-killed). The tool rolled back: the workload runs as
+	// before, uncaptured.
+	HostMemoryText = "refused: the checkpoint would copy"
 )
 
 // The texts Reason classes as a capture that broke the workload it left
@@ -396,6 +402,8 @@ func Reason(text string) string {
 		return "no_gpu_process"
 	case strings.Contains(t, ModelExpressVersionText):
 		return "modelexpress_version"
+	case strings.Contains(t, HostMemoryText):
+		return "host_memory"
 	case strings.Contains(t, ResumeStalledText):
 		return "resume_stalled"
 	case strings.Contains(t, "mptcp"):
