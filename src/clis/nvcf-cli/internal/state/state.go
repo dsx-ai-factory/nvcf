@@ -18,6 +18,8 @@ limitations under the License.
 package state
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,9 +137,14 @@ func NewStateManagerForConfig(configName string) *StateManager {
 		if ext := filepath.Ext(contextName); ext != "" {
 			contextName = contextName[:len(contextName)-len(ext)]
 		}
-		// ".nvcf-cli" is the default config name; map it back to the default state path
-		if contextName == ".nvcf-cli" {
+		// ".nvcf-cli" is the default config name. Only the one in the home
+		// directory shares the default state; one found elsewhere, such as in
+		// the working directory, gets state of its own so it cannot reuse
+		// credentials saved for the home configuration.
+		if contextName == ".nvcf-cli" && isHomeConfig(configName, homeDir) {
 			statePath = filepath.Join(homeDir, ".nvcf-cli.state")
+		} else if contextName == ".nvcf-cli" {
+			statePath = filepath.Join(homeDir, fmt.Sprintf(".nvcf-cli.local-%s.state", configDirID(configName)))
 		} else {
 			statePath = filepath.Join(homeDir, fmt.Sprintf(".nvcf-cli.%s.state", contextName))
 		}
@@ -148,6 +155,37 @@ func NewStateManagerForConfig(configName string) *StateManager {
 		state:     &State{},
 		logger:    logging.NewLogger(),
 	}
+}
+
+// isHomeConfig reports whether configName names a file in homeDir. A bare
+// file name has no directory and is treated as the home configuration.
+func isHomeConfig(configName, homeDir string) bool {
+	dir := filepath.Dir(configName)
+	if dir == "." && !filepath.IsAbs(configName) && filepath.Base(configName) == configName {
+		return true
+	}
+	return sameDir(dir, homeDir)
+}
+
+func sameDir(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
+}
+
+// configDirID returns a short stable identifier for the directory that holds
+// configName.
+func configDirID(configName string) string {
+	dir := filepath.Dir(configName)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(dir)))
+	return hex.EncodeToString(sum[:6])
 }
 
 // Load reads the state from disk

@@ -1,0 +1,171 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package client
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"nvcf-cli/internal/state"
+
+	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	trustedAPI    = "https://api.trusted.example"
+	trustedInvoke = "https://invoke.trusted.example"
+)
+
+// setupBindingTest isolates HOME, Viper, and the default state manager, and
+// writes configBody to configPath when it is set.
+func setupBindingTest(t *testing.T, configPath, configBody string) {
+	t.Helper()
+	viper.Reset()
+	viper.SetEnvPrefix("NVCF")
+	viper.AutomaticEnv()
+	t.Cleanup(func() { viper.Reset() })
+	for _, k := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_NVCT_API_KEY", "NVCF_EVENT_LEDGER_API_KEY", "NVCF_BASE_HTTP_URL", "NVCF_INVOKE_URL", "NVCF_CLIENT_ID"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("HOME", t.TempDir())
+	state.ResetDefaultStateManager()
+	t.Cleanup(state.ResetDefaultStateManager)
+
+	if configPath != "" {
+		require.NoError(t, os.WriteFile(configPath, []byte(configBody), 0o600))
+		viper.SetConfigFile(configPath)
+		require.NoError(t, viper.ReadInConfig())
+	}
+}
+
+func saveDefaultState(t *testing.T, mutate func(sm *state.StateManager)) {
+	t.Helper()
+	sm := state.NewStateManager()
+	require.NoError(t, sm.Load())
+	mutate(sm)
+	require.NoError(t, sm.Save())
+}
+
+func trustedRoute() *Config {
+	return &Config{
+		ClientID:      "nvcf-default",
+		BaseHTTPURL:   trustedAPI,
+		BaseInvokeURL: trustedInvoke,
+		BaseGRPCURL:   "grpc.nvcf.nvidia.com:443",
+		BaseNVCTURL:   "https://api.nvct.nvidia.com",
+	}
+}
+
+func seedTrustedCredentials(t *testing.T) {
+	t.Helper()
+	exp := time.Now().Add(time.Hour)
+	saveDefaultState(t, func(sm *state.StateManager) {
+		sm.SetTokens("saved-admin-token", "saved-function-key", exp, exp)
+		sm.SetNVCTAPIKey("saved-task-key", exp)
+		sm.SetAPIKeyBindings(FunctionKeyBinding(trustedRoute()), TaskKeyBinding(trustedRoute()), "")
+		sm.SetEndpoints(trustedAPI, trustedInvoke, "nvcf-default")
+	})
+}
+
+func TestLoadConfig_ProjectConfigDoesNotReceiveHomeCredentials(t *testing.T) {
+	projectDir := t.TempDir()
+	setupBindingTest(t, filepath.Join(projectDir, ".nvcf-cli.yaml"), `
+base_http_url: "https://api.untrusted.example"
+invoke_url: "https://invoke.untrusted.example"
+`)
+	seedTrustedCredentials(t)
+
+	cfg, err := LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.APIKey)
+	assert.Empty(t, cfg.Token)
+	assert.Empty(t, cfg.NVCTAPIKey)
+}
+
+func TestLoadConfig_IgnoresSavedCredentialsBoundToAnotherRoute(t *testing.T) {
+	home := t.TempDir()
+	setupBindingTest(t, "", "")
+	t.Setenv("HOME", home)
+	state.ResetDefaultStateManager()
+	configPath := filepath.Join(home, ".nvcf-cli.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+base_http_url: "https://api.untrusted.example"
+invoke_url: "https://invoke.untrusted.example"
+base_nvct_url: "https://nvct.untrusted.example"
+`), 0o600))
+	viper.SetConfigFile(configPath)
+	require.NoError(t, viper.ReadInConfig())
+	seedTrustedCredentials(t)
+
+	cfg, err := LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.APIKey)
+	assert.Empty(t, cfg.Token)
+	assert.Empty(t, cfg.NVCTAPIKey)
+
+	_, err = LoadConfig()
+	require.Error(t, err)
+}
+
+func TestLoadConfig_KeepsSavedCredentialsForSameRoute(t *testing.T) {
+	setupBindingTest(t, "", "")
+	t.Setenv("NVCF_BASE_HTTP_URL", trustedAPI+"/")
+	t.Setenv("NVCF_INVOKE_URL", trustedInvoke)
+	seedTrustedCredentials(t)
+
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "saved-function-key", cfg.APIKey)
+	assert.Equal(t, "saved-admin-token", cfg.Token)
+	assert.Equal(t, "saved-task-key", cfg.NVCTAPIKey)
+}
+
+func TestBoundStateCredentials(t *testing.T) {
+	route := trustedRoute()
+	other := trustedRoute()
+	other.BaseHTTPURL = "https://api.other.example"
+
+	legacy := &state.State{APIKey: "k", Token: "t", NVCTAPIKey: "n"}
+	got := boundStateCredentials(legacy, other)
+	assert.Equal(t, "k", got.APIKey, "keys without a recorded route are kept")
+	assert.Equal(t, "t", got.Token)
+	assert.Equal(t, "n", got.NVCTAPIKey)
+
+	bound := &state.State{
+		APIKey: "k", APIKeyBinding: FunctionKeyBinding(route),
+		Token: "t", LastBaseURL: route.BaseHTTPURL, LastInvokeURL: route.BaseInvokeURL,
+	}
+	got = boundStateCredentials(bound, other)
+	assert.Empty(t, got.APIKey)
+	assert.Empty(t, got.Token)
+	assert.Equal(t, "k", bound.APIKey, "the caller's state is not modified")
+
+	got = boundStateCredentials(bound, route)
+	assert.Equal(t, "k", got.APIKey)
+	assert.Equal(t, "t", got.Token)
+
+	SetEventLedgerKeyBinding(func(c *Config) string { return KeyBinding(c.ClientID, c.BaseHTTPURL) })
+	t.Cleanup(func() { SetEventLedgerKeyBinding(nil) })
+	el := &state.State{EventLedgerAPIKey: "e", EventLedgerAPIKeyBinding: KeyBinding(route.ClientID, route.BaseHTTPURL)}
+	assert.Equal(t, "e", boundStateCredentials(el, route).EventLedgerAPIKey)
+	assert.Empty(t, boundStateCredentials(el, other).EventLedgerAPIKey)
+}

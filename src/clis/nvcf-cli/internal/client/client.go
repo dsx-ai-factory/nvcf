@@ -187,6 +187,22 @@ func loadStateForActiveConfig() (*state.State, error) {
 	return state.GetState(), err
 }
 
+// loadRouteConfig reads the account, URLs, and Host overrides that decide where
+// requests, and therefore credentials, are sent.
+func loadRouteConfig() *Config {
+	return &Config{
+		ClientID:      getConfigValueWithDefault("client_id", "nvcf-default"),
+		BaseHTTPURL:   getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
+		BaseGRPCURL:   getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
+		BaseInvokeURL: getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
+		BaseNVCTURL:   getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
+		APIHost:       getConfigValue("api_host"),
+		InvokeHost:    getConfigValue("invoke_host"),
+		NVCTHost:      getConfigValue("nvct_host"),
+		Debug:         viper.GetBool("debug"),
+	}
+}
+
 // Environment variables take precedence over config file values, with state file fallback
 func LoadConfig() (*Config, error) {
 	// Load state first to get potential token fallbacks
@@ -197,6 +213,8 @@ func LoadConfig() (*Config, error) {
 			log.Printf("DEBUG: Could not load state file (not an error): %v", err)
 		}
 	}
+	route := loadRouteConfig()
+	currentState = boundStateCredentials(currentState, route)
 	config := &Config{
 		// OAuth2 configuration (Viper maps: oauth2_client_id → NVCF_OAUTH2_CLIENT_ID)
 		OAuth2ClientID:      getConfigValue("oauth2_client_id"),
@@ -210,23 +228,23 @@ func LoadConfig() (*Config, error) {
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
-		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
+		ClientID: route.ClientID,
 
 		// Common configuration (Viper maps: base_http_url → NVCF_BASE_HTTP_URL, etc.)
-		BaseHTTPURL:    getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
-		BaseGRPCURL:    getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
-		BaseInvokeURL:  getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
-		BaseNVCTURL:    getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
+		BaseHTTPURL:    route.BaseHTTPURL,
+		BaseGRPCURL:    route.BaseGRPCURL,
+		BaseInvokeURL:  route.BaseInvokeURL,
+		BaseNVCTURL:    route.BaseNVCTURL,
 		ICMSURL:        getConfigValue("icms_url"),
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
 
 		// Host header overrides for self-hosted deployments
-		APIHost:    getConfigValue("api_host"),
-		InvokeHost: getConfigValue("invoke_host"),
+		APIHost:    route.APIHost,
+		InvokeHost: route.InvokeHost,
 		ICMSHost:   getConfigValue("icms_host"),
-		NVCTHost:   getConfigValue("nvct_host"),
+		NVCTHost:   route.NVCTHost,
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,
@@ -357,6 +375,8 @@ func LoadConfigWithoutAuth() (*Config, error) {
 			log.Printf("DEBUG: Could not load state file (not an error): %v", err)
 		}
 	}
+	route := loadRouteConfig()
+	currentState = boundStateCredentials(currentState, route)
 	config := &Config{
 		// OAuth2 configuration (Viper maps: oauth2_client_id → NVCF_OAUTH2_CLIENT_ID)
 		OAuth2ClientID:      getConfigValue("oauth2_client_id"),
@@ -370,23 +390,23 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
-		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
+		ClientID: route.ClientID,
 
 		// Common configuration (Viper maps: base_http_url → NVCF_BASE_HTTP_URL, etc.)
-		BaseHTTPURL:    getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
-		BaseGRPCURL:    getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
-		BaseInvokeURL:  getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
-		BaseNVCTURL:    getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
+		BaseHTTPURL:    route.BaseHTTPURL,
+		BaseGRPCURL:    route.BaseGRPCURL,
+		BaseInvokeURL:  route.BaseInvokeURL,
+		BaseNVCTURL:    route.BaseNVCTURL,
 		ICMSURL:        getConfigValue("icms_url"),
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
 
 		// Host header overrides for self-hosted deployments
-		APIHost:    getConfigValue("api_host"),
-		InvokeHost: getConfigValue("invoke_host"),
+		APIHost:    route.APIHost,
+		InvokeHost: route.InvokeHost,
 		ICMSHost:   getConfigValue("icms_host"),
-		NVCTHost:   getConfigValue("nvct_host"),
+		NVCTHost:   route.NVCTHost,
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,

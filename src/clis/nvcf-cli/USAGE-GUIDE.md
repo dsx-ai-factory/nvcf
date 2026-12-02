@@ -628,6 +628,15 @@ Each configuration context automatically maintains its own state file:
 ./nvcf-cli --config prod.yaml status
 ```
 
+A `.nvcf-cli.yaml` found in the working directory uses its own state file,
+`~/.nvcf-cli.local-<id>.state`, where `<id>` identifies its directory. It does
+not reuse tokens saved for `~/.nvcf-cli.yaml`.
+
+Saved API keys and admin tokens are bound to the endpoints they were generated
+for. If you change the API, invoke, or task URLs, Host overrides, or account,
+the CLI ignores the saved credentials. Run `nvcf-cli init` and
+`nvcf-cli api-key generate` again for the new endpoints.
+
 #### Example Configuration Setup
 
 **1. Create environment-specific config files:**

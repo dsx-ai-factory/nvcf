@@ -181,9 +181,8 @@ func TestInit_DropsKeysGeneratedForAnotherDeployment(t *testing.T) {
 		with("base_nvct_url", "http://nvct.b.test.local:9999").
 		with("event_ledger_url", "http://events.b.test.local:9999")
 
-	applyRouteConfig(t, a)
-	require.NoError(t, runInit(nil, nil))
 	applyRouteConfig(t, b)
+	require.NoError(t, runInit(nil, nil))
 	generateAllKeys(t)
 	applyRouteConfig(t, a)
 
@@ -492,4 +491,19 @@ func TestGenerateAdminTokenViaAPI_DebugOutputRedactsToken(t *testing.T) {
 
 	assert.Equal(t, "new-admin-token", token)
 	assert.NotContains(t, out, "new-admin-token")
+}
+
+func TestAPIKeyGenerate_DoesNotSendAdminTokenToAnotherDeployment(t *testing.T) {
+	setupInitTest(t, nil)
+	a := baseRouteConfig()
+	b := a.with("base_http_url", "http://api.b.test.local:9999").
+		with("invoke_url", "http://invoke.b.test.local:9999")
+
+	applyRouteConfig(t, a)
+	require.NoError(t, runInit(nil, nil))
+	applyRouteConfig(t, b)
+
+	cfg, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Token)
 }
