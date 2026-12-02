@@ -26,6 +26,8 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"path"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -125,17 +127,9 @@ func (u *NgcUploader) UploadResult(ctx context.Context, resultPath, version stri
 	eg.SetLimit(maxFileUploadConcurrency)
 
 	// Walk through the result folder and upload each regular file to NGC while maintaining the dir structure
-	walkErr := fs.WalkDir(root.FS(), ".", func(relPath string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-
+	walkErr := walkResultTree(root, ".", func(relPath string, d fs.DirEntry) error {
 		if egCtx.Err() != nil {
 			return egCtx.Err()
-		}
-
-		if d.IsDir() {
-			return nil
 		}
 
 		if !d.Type().IsRegular() {
@@ -305,7 +299,7 @@ func openResultRoot(resultPath string) (*os.Root, error) {
 		return nil, fmt.Errorf("result path %q is not a directory", resultPath)
 	}
 
-	root, err := os.OpenRoot(resultPath)
+	root, err := openDirectoryRoot(resultPath)
 	if err != nil {
 		return nil, err
 	}
@@ -322,6 +316,68 @@ func openResultRoot(resultPath string) (*os.Root, error) {
 	}
 
 	return root, nil
+}
+
+// openDirectoryRoot opens dir as an os.Root. Opening "<dir>/." fails with
+// ENOTDIR if dir was swapped for a FIFO or other file, where opening dir
+// itself would block until a writer appeared.
+func openDirectoryRoot(dir string) (*os.Root, error) {
+	return os.OpenRoot(dir + string(os.PathSeparator) + ".")
+}
+
+// walkResultTree calls fn for every entry below dir that is not a
+// directory, in lexical order. Each directory is opened inside root with
+// O_DIRECTORY and O_NONBLOCK, so an entry swapped for a FIFO after it was
+// listed fails instead of blocking, and it must be the same directory that
+// was listed, not a symlink swapped in for it.
+func walkResultTree(root *os.Root, dir string, fn func(relPath string, d fs.DirEntry) error) error {
+	entries, err := readResultDir(root, dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		relPath := path.Join(dir, entry.Name())
+		if entry.IsDir() {
+			if err := walkResultTree(root, relPath, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fn(relPath, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readResultDir lists dir inside root, sorted by name.
+func readResultDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
+	f, err := root.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if dir != "." {
+		listed, err := root.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !listed.IsDir() || !os.SameFile(listed, opened) {
+			return nil, fmt.Errorf("result directory %q changed while opening", dir)
+		}
+	}
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
 }
 
 // openRegularFile opens name inside root and returns it with its size. The

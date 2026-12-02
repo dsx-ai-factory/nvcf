@@ -637,3 +637,62 @@ func TestNewUploader(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid results upload location")
 	})
 }
+
+// A directory entry can be replaced after it is listed. Opening a FIFO with
+// ordinary read flags blocks until a writer appears, which would hang the
+// uploader, so the walk must fail fast instead.
+func TestReadResultDirDoesNotBlockOnFifoSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "sub"), 0o600))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := readResultDir(root, "sub")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		// Unblock the stuck open so the test process can exit.
+		if w, err := os.OpenFile(filepath.Join(dir, "sub"), os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = w.Close()
+		}
+		t.Fatal("listing a FIFO in place of a directory blocked")
+	}
+}
+
+func TestReadResultDirRejectsSymlinkSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0o755))
+	require.NoError(t, os.Symlink("real", filepath.Join(dir, "link")))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	_, err = readResultDir(root, "link")
+	require.Error(t, err)
+}
+
+func TestOpenResultRootDoesNotBlockOnFifo(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "result")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		root, err := openDirectoryRoot(fifo)
+		if root != nil {
+			_ = root.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO as the result root blocked")
+	}
+}
