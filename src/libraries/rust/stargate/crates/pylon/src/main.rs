@@ -137,7 +137,7 @@ struct Args {
     /// Maximum approximate prompt units used by the calibration load ramp
     #[arg(long, default_value_t = 4096, value_name = "N")]
     calibration_prompt_units: usize,
-    /// Maximum concurrent requests used during calibration
+    /// Maximum concurrent requests used during calibration, and the number of warm-up requests sent at once before each model's ramp
     #[arg(long, default_value_t = 4, value_name = "N")]
     calibration_max_concurrency: usize,
     /// Timeout for canary requests in milliseconds. A canary that times out or gets an overload reply while requests for any model name on this Pylon make progress does not mark the model unavailable; this assumes the names share workers, as aliases do
@@ -151,7 +151,7 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
-    /// Time limit in milliseconds for the unmeasured warm-up request sent before each model's calibration ramp. A slow first request on a new engine then does not end the first measured step. A warm-up that fails or times out is logged and the ramp runs
+    /// Time limit in milliseconds for each unmeasured warm-up request sent before a model's calibration ramp. A slow first request on a new engine then does not end the first measured step. A warm-up that fails or times out is logged and the ramp runs
     #[arg(
         long,
         env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",

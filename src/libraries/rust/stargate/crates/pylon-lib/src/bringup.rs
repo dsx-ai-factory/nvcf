@@ -50,7 +50,7 @@ pub struct CalibrationConfig {
     pub calibration_prompt_units: usize,
     pub calibration_max_concurrency: usize,
     pub calibration_timeout: Duration,
-    /// Limit for the unmeasured request sent before each model's ramp, so a
+    /// Limit for each unmeasured warm-up request sent before a model's ramp, so a
     /// slow first request on a new engine does not end the first step.
     pub warmup_timeout: Duration,
     /// Makes calibration best effort: a 429, 503, or 529 ends the ramp, input
@@ -1307,8 +1307,8 @@ mod tests {
 
     #[tokio::test]
     async fn calibration_sends_its_warmup_requests_at_once() {
-        // Each request waits until three are in flight, so only a batch sent at
-        // once gets through.
+        // Each request waits until three are in flight. One after another, two
+        // would time out at 2 s each, past the 3 s bound below.
         let request_ids = Arc::new(Mutex::new(Vec::new()));
         let base_url = spawn_test_server(TestServerState {
             calibration_barrier: Some(Arc::new(Barrier::new(3))),
@@ -1325,22 +1325,26 @@ mod tests {
         let (_, stats) = test_stats_collector();
 
         // Only the requests matter here, not whether the ramp measured a rate.
-        let _ = run_calibration(
-            &reqwest::Client::new(),
-            &base_url,
-            &test_generation(),
-            &CalibrationConfig {
-                calibration_requests: 1,
-                calibration_max_concurrency: 3,
-                calibration_timeout: Duration::from_millis(200),
-                warmup_timeout: Duration::from_secs(2),
-                fallback_input_tps: Some(100.0),
-                ..CalibrationConfig::default()
-            },
-            &stats.control(),
-            &runtime_state,
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_calibration(
+                &reqwest::Client::new(),
+                &base_url,
+                &test_generation(),
+                &CalibrationConfig {
+                    calibration_requests: 1,
+                    calibration_max_concurrency: 3,
+                    calibration_timeout: Duration::from_millis(200),
+                    warmup_timeout: Duration::from_secs(2),
+                    fallback_input_tps: Some(100.0),
+                    ..CalibrationConfig::default()
+                },
+                &stats.control(),
+                &runtime_state,
+            ),
         )
-        .await;
+        .await
+        .expect("a batch sent at once should pass the barrier");
 
         let request_ids = request_ids.lock().await.clone();
         let observed = observations
@@ -1436,6 +1440,9 @@ mod tests {
             32,
             None,
         );
+        // With one registered dispatcher, tracing-core caches a callsite's interest
+        // from the default of the thread that hits it first, possibly another test's.
+        let _second_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let subscriber = crate::test_support::RecordingTracingSubscriber::default();
         let dispatch = tracing::Dispatch::new(subscriber.clone());
         let default_guard = tracing::dispatcher::set_default(&dispatch);

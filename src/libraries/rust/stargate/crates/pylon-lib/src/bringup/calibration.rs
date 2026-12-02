@@ -172,8 +172,11 @@ async fn send_warmup_requests(
     }))
     .await;
     let duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
-    let mut errors = results.iter().filter_map(|result| result.as_ref().err());
-    match errors.next() {
+    let errors = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect::<Vec<_>>();
+    match errors.first() {
         None => tracing::info!(
             model_id,
             requests = count,
@@ -183,9 +186,9 @@ async fn send_warmup_requests(
         Some(error) => tracing::warn!(
             model_id,
             requests = count,
-            failed = 1 + errors.count(),
+            failed = errors.len(),
             duration_ms,
-            timed_out = error.is_timeout(),
+            timed_out = errors.iter().any(|error| error.is_timeout()),
             timeout_ms = timeout.as_millis() as u64,
             error = %error,
             "calibration warm-up requests failed; starting the ramp"

@@ -277,10 +277,11 @@ ignored. Pylon logs the current stats at timeout without reinjecting them.
 Later valid runtime samples continue updating either unpinned distribution.
 
 Before each model's ramp, Pylon sends `--calibration-max-concurrency`
-unobserved warm-up requests at once, at the first step's prompt size. The
-frontend spreads them across its workers, so a slow first request on each new
-engine does not end the first load step. Its limit is `--bringup-warmup-timeout-ms` (60 seconds by
-default). On failure or timeout Pylon logs a warning and runs the ramp.
+unobserved warm-up requests at once, at the first step's prompt size, so a slow
+first request on a new engine does not end the first load step. A frontend that
+spreads requests in flight across its workers warms that many workers. Each
+request's limit is `--bringup-warmup-timeout-ms` (60 seconds by default). On
+failure or timeout Pylon logs a warning and runs the ramp.
 `pylon_model_calibration_duration_ms` includes the warm-up.
 
 With both `--do-calibration` and `--initial-input-tps`, Pylon calibrates each
