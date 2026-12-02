@@ -19,6 +19,8 @@ package com.nvidia.nvct.service.token;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.nvct.service.token.client.NotaryAudiencesConfiguration;
+import com.nvidia.nvct.service.token.client.NotaryClient.Audience;
 import com.nvidia.nvct.service.token.client.NotaryStubService.WorkerAccessAssertion;
 import java.time.Clock;
 import java.time.Duration;
@@ -62,7 +64,7 @@ public class WorkerAssertionValidator {
     private final Clock clock;
     private final String issuer;
     private final String subject;
-    private final String audience;
+    private final NotaryAudiencesConfiguration audiences;
 
     public WorkerAssertionValidator(
             @Qualifier("notaryJwtDecoder") JwtDecoder jwtDecoder,
@@ -71,17 +73,14 @@ public class WorkerAssertionValidator {
             @Value("${nvct.notary.jwt.issuer-uri}") String issuer,
             @Value("${spring.security.oauth2.client.registration.notary.client-id}")
             String subject,
-            // Worker assertions are requested with this audience (NotaryClient Audience.NVCT).
-            @Value("${nvct.notary.audiences.nvct:}") String audience) {
+            // Refresh-scoped; worker assertions are requested with its NVCT audience.
+            NotaryAudiencesConfiguration audiences) {
         this.jwtDecoder = jwtDecoder;
         this.jsonMapper = jsonMapper;
         this.clock = clock;
         this.issuer = issuer;
         this.subject = subject;
-        this.audience = audience;
-        if (StringUtils.isBlank(audience)) {
-            log.warn("No NVCT Notary audience configured; worker assertion audience is not checked");
-        }
+        this.audiences = audiences;
     }
 
     public void validate(String token, String ncaId, UUID taskId) {
@@ -138,11 +137,11 @@ public class WorkerAssertionValidator {
     }
 
     private void validateAudience(Jwt jwt, UUID taskId) {
-        if (StringUtils.isBlank(audience)) {
-            return;
-        }
-        var audiences = jwt.getAudience();
-        if (audiences == null || !audiences.contains(audience)) {
+        var configured = audiences.getAudiences();
+        var expected = configured == null ? null : configured.get(Audience.NVCT);
+        var tokenAudiences = jwt.getAudience();
+        if (StringUtils.isBlank(expected) || tokenAudiences == null
+                || !tokenAudiences.contains(expected)) {
             var mesg = MESG_INVALID_AUDIENCE.formatted(taskId);
             log.error(mesg);
             throw new ForbiddenException(mesg);

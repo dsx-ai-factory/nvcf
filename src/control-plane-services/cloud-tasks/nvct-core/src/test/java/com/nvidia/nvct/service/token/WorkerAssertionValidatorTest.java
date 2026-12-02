@@ -27,6 +27,8 @@ import com.nimbusds.jwt.PlainJWT;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvct.IntegrationTestConfiguration;
 import com.nvidia.nvct.NvctTestApp;
+import com.nvidia.nvct.service.token.client.NotaryAudiencesConfiguration;
+import com.nvidia.nvct.service.token.client.NotaryClient;
 import com.nvidia.nvct.util.MockNotaryServer;
 import com.nvidia.nvct.util.MockNvcfServer;
 import java.net.URL;
@@ -63,6 +65,9 @@ class WorkerAssertionValidatorTest {
 
     @Autowired
     private Clock clock;
+
+    @Autowired
+    private NotaryAudiencesConfiguration notaryAudiences;
 
     @Value("${nvct.notary.base-url}")
     private String notaryBaseUrl;
@@ -125,6 +130,38 @@ class WorkerAssertionValidatorTest {
         assertThatThrownBy(() -> workerAssertionValidator.validate(token, TEST_NCA_ID, TEST_TASK_ID_1))
                 .isInstanceOf(ForbiddenException.class)
                 .hasMessageContaining("audience");
+    }
+
+    @Test
+    void shouldRejectWorkerAssertionWhenNoAudienceIsConfigured() {
+        var token = tokenService.issueWorkerAccessAssertion(TEST_NCA_ID, TEST_TASK_ID_1);
+        var original = notaryAudiences.getAudiences();
+        try {
+            notaryAudiences.setAudiences(Map.of(NotaryClient.Audience.ESS, "ess"));
+
+            assertThatThrownBy(() -> workerAssertionValidator.validate(
+                    token, TEST_NCA_ID, TEST_TASK_ID_1))
+                    .isInstanceOf(ForbiddenException.class)
+                    .hasMessageContaining("audience");
+        } finally {
+            notaryAudiences.setAudiences(original);
+        }
+    }
+
+    @Test
+    void shouldUseTheCurrentAudienceConfiguration() {
+        var token = tokenService.issueWorkerAccessAssertion(TEST_NCA_ID, TEST_TASK_ID_1);
+        var original = notaryAudiences.getAudiences();
+        try {
+            notaryAudiences.setAudiences(Map.of(NotaryClient.Audience.NVCT, "changed-audience"));
+
+            assertThatThrownBy(() -> workerAssertionValidator.validate(
+                    token, TEST_NCA_ID, TEST_TASK_ID_1))
+                    .isInstanceOf(ForbiddenException.class)
+                    .hasMessageContaining("audience");
+        } finally {
+            notaryAudiences.setAudiences(original);
+        }
     }
 
     @Test
