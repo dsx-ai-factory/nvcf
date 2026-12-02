@@ -782,6 +782,37 @@ snapshot. Metadata advertises configured values only; it adds no upstream
 lookup or limit enforcement. Anthropic-shaped discovery keeps its existing
 schema, including for aliases shared with OpenAI sections.
 
+Some catalogs that poll `/v1/models` validate each entry against a strict
+schema and reject the OpenAI-specific keys. For such a host, set
+`modelDiscoveryFormat: minimal` under `openai`:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    modelDiscoveryFormat: minimal
+```
+
+| `modelDiscoveryFormat` | `/v1/models` and `/v1/models/{model}` |
+| --- | --- |
+| `openai` (default) | OpenAI shape: `object`, `owned_by` and, for native-protocol aliases, `supported_endpoints`, plus `modelInfoFields`. The list has `"object": "list"`. |
+| `minimal` | Each entry has only `id`, `created` and its `modelInfoFields`. The list has only `data`. |
+
+Anthropic-shaped discovery is the same in both formats.
+
+The `minimal` format applies to every client of `openai.host`, and OpenAI
+client libraries that require `object` and `owned_by` can fail to read the
+model list. A mapping config has one `openai.host`, so serve catalog feeds from
+a separate gateway deployment. Without `supported_endpoints`, a model served
+only on a native protocol (Messages, decisions or System One) looks like a chat
+model, so that deployment should list only models that accept chat
+completions. `created` keeps its fixed value and stays reserved.
+
+A gateway image without this setting ignores the key and keeps the OpenAI
+shape, while the chart still accepts it. The chart's default image is its
+`appVersion`. If that version predates the setting, set
+`vanityGateway.image.tag` to a gateway version that has it.
+
 ### Private Models
 
 `GET /v1/models` lists public model names. When the request carries an NVCF
