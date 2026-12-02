@@ -19,6 +19,7 @@ package com.nvidia.nvcf.rest.function.deployment;
 import static com.nvidia.nvcf.service.function.FunctionPredicateUtils.privateFunctionMatch;
 
 import com.nvidia.boot.audit.event.AuditEventPayload;
+import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.rest.function.deployment.dto.DeploymentResponse;
 import com.nvidia.nvcf.rest.function.deployment.dto.FunctionDeploymentRequest;
@@ -42,6 +43,9 @@ import org.springframework.stereotype.Service;
 @Service
 @RequiredArgsConstructor
 public class FunctionDeploymentFacade {
+
+    private static final String MESG_DEPLOYMENT_NOT_FOUND_FOR_ACCOUNT =
+            "Deployment '%s' not found for account '%s'";
 
     private final FunctionAuditService functionAuditService;
     private final FunctionDeploymentService functionDeploymentService;
@@ -135,13 +139,18 @@ public class FunctionDeploymentFacade {
     }
 
     public UpdateGpuSpecificationResponse updateGpuSpecification(
+            String ncaId,
             FunctionDeploymentEntity deploymentEntity,
             UUID gpuSpecificationId,
             UpdateGpuSpecificationRequest updateGpuSpecRequest,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
+        if (!ncaId.equals(deploymentEntity.getNcaId())) {
+            throw new NotFoundException(MESG_DEPLOYMENT_NOT_FOUND_FOR_ACCOUNT
+                                                .formatted(deploymentEntity.getDeploymentId(),
+                                                           ncaId));
+        }
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
-        var ncaId = deploymentEntity.getNcaId();
         var dto = gpuSpecificationService.updateGpuSpecification(
                 deploymentEntity,
                 gpuSpecificationId,
