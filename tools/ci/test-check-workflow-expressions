@@ -33,7 +33,7 @@ expect() {
 
 # shellcheck disable=SC2016 # workflow text; ${{ }} and ${VAR} stay literal
 {
-expect fail release-tag-block "${work_dir}/release-tag-block.yml:7:" <<'EOF'
+expect fail release-tag-block 'release-tag-block.yml: jobs.bump.steps.0.run: ${{ github.event.inputs.tag || github.event.release.tag_name }}' <<'EOF'
 jobs:
   bump:
     steps:
@@ -91,7 +91,7 @@ jobs:
       - run: echo "${{ inputs['tag'] }}"
 EOF
 
-expect fail multiline-expression "${work_dir}/multiline-expression.yml:6:" <<'EOF'
+expect fail multiline-expression 'jobs.a.steps.0.run: ${{ github.event.release.tag_name }}' <<'EOF'
 jobs:
   a:
     steps:
@@ -135,7 +135,55 @@ runs:
       run: echo "${{ inputs.tag }}"
 EOF
 out="$("${check}" "${work_dir}/actions" 2>&1)" && fail "composite action: expected failure: ${out}"
-grep -Fq 'actions/composite/action.yml:5:' <<<"${out}" || fail "composite action: report lacks location: ${out}"
+grep -Fq 'actions/composite/action.yml: runs.steps.0.run:' <<<"${out}" || fail "composite action: report lacks location: ${out}"
+
+expect fail format-argument "format('{0}', inputs.tag)" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ format('{0}', inputs.tag) }}"
+EOF
+
+expect fail braces-in-string-literal "inputs.tag" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ format('}}{0}', inputs.tag) }}"
+EOF
+
+expect fail uppercase-context 'INPUTS.tag' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ INPUTS.tag }}"
+EOF
+
+expect fail mixed-case-event 'GitHub.Event.release.tag_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ GitHub.Event.release.tag_name }}"
+EOF
+
+expect fail quoted-run-key 'jobs.a.steps.0.run' <<'EOF'
+jobs:
+  a:
+    steps:
+      - "run": echo "${{ github.event.release.tag_name }}"
+EOF
+
+expect fail flow-style-step 'jobs.a.steps.0.run' <<'EOF'
+jobs:
+  a:
+    steps: [{run: "echo ${{ github.head_ref }}"}]
+EOF
+
+expect pass literal-mentions-only <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ 'inputs.tag is not read here' }} ${{ github.event_name }}"
+EOF
 
 expect pass through-env <<'EOF'
 jobs:
