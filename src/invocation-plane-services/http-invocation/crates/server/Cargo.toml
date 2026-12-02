@@ -31,6 +31,7 @@ anyhow = "1"
 async-nats = "0.47"
 async-trait = "0.1"
 aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-credential-types = "1"
 # aws-sdk-s3 default features without `rustls`. With the latest behavior
 # version the SDK already uses the hyper 1.x client from
 # `default-https-client`; `rustls` only compiled in the unused legacy

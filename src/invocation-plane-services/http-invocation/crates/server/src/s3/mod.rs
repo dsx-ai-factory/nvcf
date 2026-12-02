@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod credentials;
 mod non_jitter_cache;
 
 use crate::metrics::record_aws_request_status;
@@ -67,22 +68,6 @@ impl Default for S3Properties {
 // since workers will not attempt to refresh credentials before then.
 // extra 4 minutes for buffer.
 const PRESIGNED_URL_EXPIRY: Duration = Duration::from_secs(34 * 60);
-
-const ENV_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
-const ENV_ROLE_ARN: &str = "AWS_ROLE_ARN";
-
-/// Rejects a web identity token file without a role ARN. The aws-config
-/// default chain skips that provider and falls back to container or instance
-/// metadata credentials, so a misconfigured pod would sign with the node role.
-fn check_web_identity_env(token_file_set: bool, role_arn_set: bool) -> anyhow::Result<()> {
-    if token_file_set && !role_arn_set {
-        anyhow::bail!(
-            "invalid AWS credential configuration: {ENV_WEB_IDENTITY_TOKEN_FILE} is set \
-             but {ENV_ROLE_ARN} is not; set both to use web identity credentials"
-        );
-    }
-    Ok(())
-}
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -187,33 +172,27 @@ impl Intercept for MetricsInterceptor {
 
 impl S3Service {
     pub async fn new(s3_properties: &S3Properties) -> anyhow::Result<Self> {
-        let test = s3_properties.endpoint_override.is_some();
-        let credentials_provider = if test {
-            SharedCredentialsProvider::new(Credentials::for_tests())
-        } else {
-            check_web_identity_env(
-                std::env::var_os(ENV_WEB_IDENTITY_TOKEN_FILE).is_some(),
-                std::env::var_os(ENV_ROLE_ARN).is_some(),
-            )?;
-            aws_config::load_from_env()
-                .await
-                .credentials_provider()
-                .context("Failed to load credentials")?
-        };
-        let sdk_config = if let Some(endpoint_override) = &s3_properties.endpoint_override {
-            SdkConfig::builder()
-                .behavior_version(BehaviorVersion::latest())
-                .endpoint_url(endpoint_override.clone())
-        } else {
-            aws_config::load_from_env().await.into_builder()
-        }
-        .region(Some(Region::new(s3_properties.provisioned_region.clone())))
-        .credentials_provider(credentials_provider)
-        .identity_cache(
-            // keep a buffer for the max time that the credentials must be valid for signing any given request
-            NonJitterTTLIdentityCache::new(PRESIGNED_URL_EXPIRY),
-        )
-        .build();
+        let (sdk_config, credentials_provider) =
+            if let Some(endpoint_override) = &s3_properties.endpoint_override {
+                (
+                    SdkConfig::builder()
+                        .behavior_version(BehaviorVersion::latest())
+                        .endpoint_url(endpoint_override.clone()),
+                    SharedCredentialsProvider::new(Credentials::for_tests()),
+                )
+            } else {
+                let base = aws_config::load_from_env().await;
+                let credentials_provider = credentials::credentials_provider(&base).await?;
+                (base.into_builder(), credentials_provider)
+            };
+        let sdk_config = sdk_config
+            .region(Some(Region::new(s3_properties.provisioned_region.clone())))
+            .credentials_provider(credentials_provider)
+            .identity_cache(
+                // keep a buffer for the max time that the credentials must be valid for signing any given request
+                NonJitterTTLIdentityCache::new(PRESIGNED_URL_EXPIRY),
+            )
+            .build();
         // A custom endpoint cannot be combined with S3 Accelerate
         let config = if s3_properties.endpoint_override.is_none() {
             aws_sdk_s3::Config::new(&sdk_config)
@@ -335,24 +314,5 @@ impl S3Service {
             .await
             .context("failed to get presigned upload url")?;
         Ok(request.uri().to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::check_web_identity_env;
-
-    #[test]
-    fn web_identity_token_file_without_role_arn_is_rejected() {
-        let err = check_web_identity_env(true, false).unwrap_err().to_string();
-        assert!(err.contains("AWS_WEB_IDENTITY_TOKEN_FILE"), "{err}");
-        assert!(err.contains("AWS_ROLE_ARN"), "{err}");
-    }
-
-    #[test]
-    fn complete_or_absent_web_identity_configuration_is_accepted() {
-        assert!(check_web_identity_env(true, true).is_ok());
-        assert!(check_web_identity_env(false, false).is_ok());
-        assert!(check_web_identity_env(false, true).is_ok());
     }
 }
