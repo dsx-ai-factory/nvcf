@@ -22,12 +22,18 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"log"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -124,6 +130,58 @@ func TestJWKSToPEMStrs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJWKSToPEMStrs_SkipsUnusableKeys(t *testing.T) {
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	goodJWK, err := json.Marshal(jose.JSONWebKey{Key: &goodKey.PublicKey, KeyID: "good", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+
+	oversizedN := new(big.Int).Lsh(big.NewInt(1), uint(jose.MaxRSAModulusBits))
+	oversizedN.Add(oversizedN, big.NewInt(1))
+	oversizedJWK, err := json.Marshal(map[string]string{
+		"kty": "RSA",
+		"kid": "rollover-too-big",
+		"n":   base64.RawURLEncoding.EncodeToString(oversizedN.Bytes()),
+		"e":   "AQAB",
+	})
+	require.NoError(t, err)
+
+	coord := base64.RawURLEncoding.EncodeToString(make([]byte, 24))
+	badCurveJWK, err := json.Marshal(map[string]string{"kty": "EC", "kid": "unsupported-curve", "crv": "P-192", "x": coord, "y": coord})
+	require.NoError(t, err)
+
+	var logs bytes.Buffer
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(prevOut)
+		log.SetFlags(prevFlags)
+	})
+
+	body, err := json.Marshal(map[string][]json.RawMessage{"keys": {oversizedJWK, goodJWK, badCurveJWK}})
+	require.NoError(t, err)
+	pemStrs, err := jwksToPEMStrs(bytes.NewReader(body))
+	require.NoError(t, err)
+	require.Len(t, pemStrs, 1)
+
+	block, _ := pem.Decode([]byte(pemStrs[0]))
+	require.NotNil(t, block)
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	require.NoError(t, err)
+	assert.True(t, goodKey.PublicKey.Equal(pub))
+
+	assert.Contains(t, logs.String(), `kid "rollover-too-big"`)
+	assert.Contains(t, logs.String(), `kid "unsupported-curve"`)
+	assert.NotContains(t, logs.String(), base64.RawURLEncoding.EncodeToString(oversizedN.Bytes()))
+
+	allBad, err := json.Marshal(map[string][]json.RawMessage{"keys": {oversizedJWK, badCurveJWK}})
+	require.NoError(t, err)
+	_, err = jwksToPEMStrs(bytes.NewReader(allBad))
+	require.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "none of the 2 keys are usable"), err.Error())
 }
 
 func TestRunWithMockStreamer(t *testing.T) {

@@ -336,14 +336,47 @@ func run(ctx context.Context, s streamer, opts options, k8sServerHost string) (e
 	return nil
 }
 
-func jwksToPEMStrs(in io.Reader) ([]string, error) {
-	var jwks jose.JSONWebKeySet
-	if err := decodeJSON(in, &jwks); err != nil {
+// decodeJWKS decodes a JWK Set one key at a time. A key that go-jose rejects,
+// such as an RSA key above jose.MaxRSAModulusBits or an unsupported curve, is
+// skipped with a warning so it does not invalidate the other keys in the set.
+// It fails only when the set has keys and none of them are usable.
+func decodeJWKS(in io.Reader) ([]jose.JSONWebKey, error) {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := decodeJSON(in, &raw); err != nil {
 		return nil, fmt.Errorf("decode JWKS: %v", err)
 	}
 
+	keys := make([]jose.JSONWebKey, 0, len(raw.Keys))
+	for i, rawKey := range raw.Keys {
+		var jwk jose.JSONWebKey
+		if err := jwk.UnmarshalJSON(rawKey); err != nil {
+			var meta struct {
+				KeyID   string `json:"kid"`
+				KeyType string `json:"kty"`
+			}
+			_ = json.Unmarshal(rawKey, &meta)
+			log.Printf("skipping unusable JWK at index %d (kid %q, kty %q): %v", i, meta.KeyID, meta.KeyType, err)
+			continue
+		}
+		keys = append(keys, jwk)
+	}
+
+	if len(raw.Keys) > 0 && len(keys) == 0 {
+		return nil, fmt.Errorf("decode JWKS: none of the %d keys are usable", len(raw.Keys))
+	}
+	return keys, nil
+}
+
+func jwksToPEMStrs(in io.Reader) ([]string, error) {
+	keys, err := decodeJWKS(in)
+	if err != nil {
+		return nil, err
+	}
+
 	var pemStrs []string
-	for _, jwk := range jwks.Keys {
+	for _, jwk := range keys {
 		if !jwk.IsPublic() {
 			log.Println("JWK is not public:", jwk.KeyID)
 			continue
