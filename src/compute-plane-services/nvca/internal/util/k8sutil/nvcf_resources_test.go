@@ -36,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
@@ -1138,7 +1137,6 @@ func TestEnsureResourceQuotas(t *testing.T) {
 				"configmaps":              resource.MustParse("20"),
 				"secrets":                 resource.MustParse("20"),
 				"services":                resource.MustParse("20"),
-				"persistentvolumeclaims":  resource.MustParse("20"),
 				"pods":                    resource.MustParse("100"),
 				"count/jobs.batch":        resource.MustParse("10"),
 				"count/cronjobs.batch":    resource.MustParse("10"),
@@ -2151,44 +2149,6 @@ func TestEnsureResourceQuotas_GPUAlwaysBoundedWhenEnforced(t *testing.T) {
 					assert.True(t, compute["requests.nvidia.com/gpu"].Equal(resource.MustParse("1")))
 				}
 			}
-		})
-	}
-}
-
-func TestEnsureResourceQuotas_BoundsPersistentVolumeClaims(t *testing.T) {
-	computeReqs := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}
-	tests := []struct {
-		name   string
-		flags  []*featureflag.FeatureFlag
-		action common.MessageAction
-	}{
-		{
-			name:   "function enforcement",
-			flags:  []*featureflag.FeatureFlag{featureflag.EnforceHelmFunctionResourceLimits},
-			action: common.FunctionCreationAction,
-		},
-		{
-			name:   "task enforcement",
-			flags:  []*featureflag.FeatureFlag{featureflag.EnforceHelmTaskResourceLimits},
-			action: common.TaskCreationAction,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := core.WithDefaultLogger(t.Context())
-			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-pvc"}}
-			crClient := clientfake.NewClientBuilder().WithObjects(namespace).Build()
-			fff := &featureflagmock.Fetcher{EnabledFFs: tt.flags}
-
-			err := EnsureResourceQuotas(ctx, fff, NewControllerRuntimeClientShim(crClient), tt.action,
-				namespace.Name, computeReqs, computeReqs.DeepCopy())
-			require.NoError(t, err)
-
-			rq := &corev1.ResourceQuota{}
-			require.NoError(t, crClient.Get(ctx, client.ObjectKey{Namespace: namespace.Name, Name: "max-objects"}, rq))
-			pvcs, ok := rq.Spec.Hard[corev1.ResourcePersistentVolumeClaims]
-			require.True(t, ok, "max-objects must bound persistentvolumeclaims")
-			assert.True(t, pvcs.Equal(resource.MustParse("20")))
 		})
 	}
 }

@@ -555,9 +555,6 @@ func EnsureResourceQuotas(
 						// failure handling logic being used and an indicative message should be returned.
 						"count/replicasets.apps":  *resource.NewQuantity(11, resource.DecimalSI),
 						"count/statefulsets.apps": *resource.NewQuantity(11, resource.DecimalSI),
-						// Charts may create claims directly or through volumeClaimTemplates,
-						// and claims outlive their pods, so bound them separately.
-						"persistentvolumeclaims": *resource.NewQuantity(20, resource.DecimalSI),
 					},
 				},
 			},
