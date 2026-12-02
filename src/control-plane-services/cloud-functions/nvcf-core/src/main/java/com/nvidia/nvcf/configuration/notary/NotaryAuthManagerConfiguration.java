@@ -72,10 +72,14 @@ public class NotaryAuthManagerConfiguration {
                 .withJwkSetUri(notaryConfiguration.getJwkSetUri())
                 .jwsAlgorithm(notaryConfiguration.getJwsAlgorithms())
                 .build();
-        jwtDecoder.setJwtValidator(new CustomJwtValidator());
+        jwtDecoder.setJwtValidator(notaryTokenValidator());
         var provider = new JwtAuthenticationProvider(jwtDecoder);
         provider.setJwtAuthenticationConverter(notaryJwtAuthConverter());
         return new ProviderManager(provider);
+    }
+
+    OAuth2TokenValidator<Jwt> notaryTokenValidator() {
+        return new CustomJwtValidator();
     }
 
     private static Converter<Jwt, AbstractAuthenticationToken> notaryJwtAuthConverter() {
@@ -110,8 +114,8 @@ public class NotaryAuthManagerConfiguration {
                 return OAuth2TokenValidatorResult.failure(new OAuth2Error(INVALID_TOKEN));
             }
             // verify aud is correct
-            var aud = token.getAudience().getFirst();
-            if (aud == null || !aud.equals(nvcfAudience)) {
+            var aud = token.getAudience();
+            if (aud == null || !aud.contains(nvcfAudience)) {
                 log.debug("Notary Service token has invalid audience '{}'", aud);
                 return OAuth2TokenValidatorResult.failure(new OAuth2Error(INVALID_TOKEN));
             }
