@@ -376,3 +376,30 @@ func mustWrite(t *testing.T, path, content string) {
 		t.Fatal(err)
 	}
 }
+
+// A symlink already in the staging tree, even one whose target does not
+// exist yet, is not followed when an object lands at its name.
+func TestDownloadOneObject_DoesNotFollowStagingSymlinks(t *testing.T) {
+	staging, outside := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(staging, "tree"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "new"), filepath.Join(staging, "tree", "x")); err != nil {
+		t.Fatal(err)
+	}
+	home := newFakeBucket("home")
+	_ = home.Put(context.Background(), "h/tree/x", bytes.NewReader([]byte("payload")), 7)
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	a := testAgent(t, staging)
+	if err := a.downloadOneObject(context.Background(), home, "h/tree/x", root, filepath.Join("tree", "x")); err == nil {
+		t.Fatal("download must not write through a symlink in staging")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "new")); err == nil {
+		t.Fatal("the object was written outside staging")
+	}
+}
