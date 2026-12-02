@@ -53,6 +53,7 @@ import (
 	orascredentials "oras.land/oras-go/v2/registry/remote/credentials"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/pkg/telemetry/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/chartlimit"
 )
 
 func (h *Handler) runHelmTemplate(
@@ -71,7 +72,8 @@ func (h *Handler) runHelmTemplate(
 	logger := logFromContext(ctx)
 
 	helmCredsStore := credhelper.NewCredentialStore()
-	helmImageClient := newORASClient(h.chartRegistryHTTPClient, helmCredsStore)
+	chartHTTPClient, chartLimiter := h.newChartRegistryClient()
+	helmImageClient := newORASClient(chartHTTPClient, helmCredsStore)
 	// The resettable cache lets this code save an API call to re-auth after each API call
 	// while getting around invalid cache entries for the same host.
 	helmImageClientCache := newAuthCache()
@@ -107,6 +109,7 @@ func (h *Handler) runHelmTemplate(
 		helmImageClientCache: helmImageClientCache,
 		safeGetters:          safeGetters,
 		helmRegistryClient:   helmRegistryClient,
+		chartLimiter:         chartLimiter,
 		workingDir:           workingDir,
 	}
 
@@ -166,6 +169,8 @@ type helmInstallClient struct {
 	safeGetters          getter.Providers // HTTP getter backed by the SSRF-safe transport
 	helmRegistryClient   *registry.Client // stored separately for the LocateChart override
 	workingDir           string           // request-scoped directory cleaned up by Handler.Run
+	// chartLimiter bounds OCI blob bytes per chart pull; LocateChart resets it.
+	chartLimiter *chartlimit.Transport
 }
 
 // LocateChart shadows action.Install.LocateChart for HTTPS chart URLs so that
@@ -175,8 +180,11 @@ type helmInstallClient struct {
 // per-request TLS and plain-HTTP overrides unset so they cannot replace the
 // handler's transport policy.
 func (c helmInstallClient) LocateChart(name string, env *cli.EnvSettings) (string, error) {
+	if c.chartLimiter != nil {
+		c.chartLimiter.Reset()
+	}
 	if registry.IsOCI(name) {
-		// OCI path uses the registry client that wraps h.httpClient; safe dialer already applied.
+		// OCI path uses the registry client built on the chart pull client; safe dialer and size limiter already applied.
 		return c.Install.LocateChart(name, env)
 	}
 	if err := os.MkdirAll(c.workingDir, 0700); err != nil {
@@ -609,6 +617,11 @@ func (h *Handler) tryLocateChart(
 
 	for _, f := range checkFuncs {
 		if err := f(); err != nil {
+			// The size limit does not depend on credentials, so stop here
+			// and keep the typed error instead of retrying with other ones.
+			if chartlimit.LogRejection(logger, err) {
+				return "", err
+			}
 			dlErrs[err.Error()] = struct{}{}
 			continue
 		}

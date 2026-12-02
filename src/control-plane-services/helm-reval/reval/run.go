@@ -69,6 +69,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/pkg/telemetry/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/cache"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/chartlimit"
 )
 
 type Handler struct {
@@ -78,7 +79,6 @@ type Handler struct {
 	ServiceName string
 
 	httpClient                *http.Client
-	chartRegistryHTTPClient   *http.Client    // h.httpClient plus the OCI chart blob size limit
 	safeTransport             *http.Transport // underlying transport for h.httpClient (ORAS / image checks)
 	helmGetterTransport       *http.Transport // Helm requires a concrete transport (DisableCompression: true)
 	helmInstrumentedTransport http.RoundTripper
@@ -100,8 +100,11 @@ type HandlerOptions struct {
 	// Configured annotations to preserve
 	PreserveAnnotations []string
 	// Largest OCI blob accepted while pulling a chart. Zero uses
-	// DefaultMaxOCIChartBlobBytes.
+	// chartlimit.DefaultMaxBlobBytes.
 	MaxOCIChartBlobBytes int64
+	// Largest total of OCI blobs accepted for one chart pull. Zero uses
+	// MaxOCIChartBlobBytes plus chartlimit.PullAllowanceBytes.
+	MaxOCIChartPullBytes int64
 }
 
 type Config struct {
@@ -188,6 +191,20 @@ func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper 
 	)
 }
 
+// newChartRegistryClient returns an HTTP client for Helm chart pulls. It
+// matches h.httpClient and adds a size limiter that the caller resets before
+// each pull, since Helm offers no per-pull hook.
+func (h *Handler) newChartRegistryClient() (*http.Client, *chartlimit.Transport) {
+	limiter := chartlimit.NewTransport(retry.NewTransport(h.safeTransport), chartlimit.Limits{
+		MaxBlobBytes: h.MaxOCIChartBlobBytes,
+		MaxPullBytes: h.MaxOCIChartPullBytes,
+	})
+	return &http.Client{
+		Transport:     newInstrumentedOutboundTransport(limiter),
+		CheckRedirect: checkRedirect,
+	}, limiter
+}
+
 func logIntoContext(ctx context.Context, l *zap.Logger) context.Context {
 	return context.WithValue(ctx, logContextValue{}, l)
 }
@@ -243,12 +260,6 @@ func NewHandler(
 
 	h.httpClient = &http.Client{
 		Transport:     newInstrumentedOutboundTransport(retry.NewTransport(trpt)),
-		CheckRedirect: checkRedirect,
-	}
-	h.chartRegistryHTTPClient = &http.Client{
-		Transport: newInstrumentedOutboundTransport(
-			newChartBlobLimitTransport(retry.NewTransport(trpt), opts.MaxOCIChartBlobBytes),
-		),
 		CheckRedirect: checkRedirect,
 	}
 	h.imageCache = cache.NewImageCache(h.Logger)

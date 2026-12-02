@@ -110,6 +110,7 @@ func runServer(cfg *config.RevalConfig, v *viper.Viper, factory AuthorizerFactor
 		PreserveLabels:             cfg.PreserveLabels,
 		PreserveAnnotations:        cfg.PreserveAnnotations,
 		MaxOCIChartBlobBytes:       cfg.MaxOCIChartBlobBytes,
+		MaxOCIChartPullBytes:       cfg.MaxOCIChartPullBytes,
 	}
 	handler, err := reval.NewHandler(logger, config.ApiSvcName, hopts)
 	if err != nil {
