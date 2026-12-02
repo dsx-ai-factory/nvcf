@@ -56,7 +56,7 @@
     "orval": "^8.49.0",
     "rollup-plugin-visualizer": "^7.0.1",
     "typescript": "^5.7.2",
-    "vite": "^8.0.0",
+    "vite": "^8.1.7",
     "vitest": "^4.1.12"
   },
   "kui": {
