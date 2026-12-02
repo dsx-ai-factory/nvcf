@@ -52,8 +52,7 @@ func natsHostOverrideOptions(natsURL, host string) []natsgo.Option {
 // in plaintext to a host outside the cluster. tls:// and wss:// URLs are
 // always accepted. nats:// and ws:// URLs are accepted only for loopback
 // names (localhost, *.localhost and loopback IPs) and in-cluster service names
-// (single-label names, *.svc and *.svc.cluster.local), unless allowPlaintext is
-// set.
+// (*.svc and *.svc.cluster.local), unless allowPlaintext is set.
 func checkTokenTransport(natsURL string, allowPlaintext bool) error {
 	if allowPlaintext {
 		return nil
@@ -87,11 +86,13 @@ func checkTokenTransport(natsURL string, allowPlaintext bool) error {
 	return nil
 }
 
-// isClusterLocalHost reports whether host is a loopback address or an
-// in-cluster Kubernetes service name.
+// isClusterLocalHost reports whether host is a loopback address or a
+// fully qualified in-cluster Kubernetes service name. Single-label names are
+// not accepted because resolver search domains can send them off-cluster,
+// and zoned or unparseable addresses are treated as remote.
 func isClusterLocalHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "" {
+	if host == "" || strings.Contains(host, "%") {
 		return false
 	}
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
@@ -100,8 +101,8 @@ func isClusterLocalHost(host string) bool {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.IsLoopback()
 	}
-	if !strings.Contains(host, ".") {
-		return true
+	if strings.Contains(host, ":") {
+		return false
 	}
 	return strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
 }
