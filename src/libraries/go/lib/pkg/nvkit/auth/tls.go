@@ -33,6 +33,13 @@ type TLSConfigOptions struct {
 	RootCAFile         string   `mapstructure:"root-ca-file,omitempty"`
 	InsecureSkipVerify bool     `mapstructure:"insecure-skip-verify"`
 
+	// InternalClientCertFile and InternalClientKeyFile name the client
+	// certificate a server presents when it calls its own gRPC listener (health
+	// checks and the HTTP gateway) while client certificates are required. When
+	// unset, the server certificate is used and must be valid for client auth.
+	InternalClientCertFile string `mapstructure:"internal-client-cert-file,omitempty"`
+	InternalClientKeyFile  string `mapstructure:"internal-client-key-file,omitempty"`
+
 	ClientCAPool *x509.CertPool   `json:"-"`
 	RootCAPool   *x509.CertPool   `json:"-"`
 	Cert         *tls.Certificate `json:"-"`

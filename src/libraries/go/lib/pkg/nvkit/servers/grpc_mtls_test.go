@@ -27,35 +27,56 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/go-kit/kit/log" //nolint:staticcheck
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
 )
 
-type testPKI struct {
-	caPool     *x509.CertPool
-	caFile     string
-	serverCert tls.Certificate
-	clientCert tls.Certificate
-	otherCert  tls.Certificate
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
 }
 
-func newTestCA(t *testing.T, name string) (*x509.Certificate, *ecdsa.PrivateKey) {
+type testKeyPair struct {
+	tls      tls.Certificate
+	certFile string
+	keyFile  string
+}
+
+// testPKI uses separate server and client CAs. The server certificate is valid
+// for server auth only and the client certificates for client auth only.
+type testPKI struct {
+	serverCAPool *x509.CertPool
+	clientCAFile string
+	server       testKeyPair
+	client       testKeyPair
+	other        testKeyPair
+}
+
+var testSerial int64 = 1
+
+func newTestCA(t *testing.T, name string) testCA {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
+	testSerial++
 	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
+		SerialNumber:          big.NewInt(testSerial),
 		Subject:               pkix.Name{CommonName: name},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
@@ -67,45 +88,70 @@ func newTestCA(t *testing.T, name string) (*x509.Certificate, *ecdsa.PrivateKey)
 	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
-	return cert, key
+	return testCA{cert: cert, key: key}
 }
 
-func newLeafCert(t *testing.T, ca *x509.Certificate, caKey *ecdsa.PrivateKey, serial int64, name string) tls.Certificate {
+func newKeyPair(t *testing.T, ca testCA, name string, usage x509.ExtKeyUsage) testKeyPair {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
+	testSerial++
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(serial),
+		SerialNumber: big.NewInt(testSerial),
 		Subject:      pkix.Name{CommonName: name},
-		DNSNames:     []string{"localhost"},
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
 	require.NoError(t, err)
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, name+".crt")
+	keyFile := filepath.Join(dir, name+".key")
+	require.NoError(t, os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600))
+	require.NoError(t, os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600))
+	return testKeyPair{
+		tls:      tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+		certFile: certFile,
+		keyFile:  keyFile,
+	}
 }
 
 func newTestPKI(t *testing.T) testPKI {
 	t.Helper()
-	ca, caKey := newTestCA(t, "test-ca")
-	otherCA, otherKey := newTestCA(t, "other-ca")
+	serverCA := newTestCA(t, "server-ca")
+	clientCA := newTestCA(t, "client-ca")
+	otherCA := newTestCA(t, "other-ca")
 
-	caFile := filepath.Join(t.TempDir(), "client-ca.pem")
-	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}), 0o600))
+	clientCAFile := filepath.Join(t.TempDir(), "client-ca.pem")
+	require.NoError(t, os.WriteFile(clientCAFile,
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: clientCA.cert.Raw}), 0o600))
 
-	pool := x509.NewCertPool()
-	pool.AddCert(ca)
+	serverCAPool := x509.NewCertPool()
+	serverCAPool.AddCert(serverCA.cert)
 	return testPKI{
-		caPool:     pool,
-		caFile:     caFile,
-		serverCert: newLeafCert(t, ca, caKey, 2, "server"),
-		clientCert: newLeafCert(t, ca, caKey, 3, "client"),
-		otherCert:  newLeafCert(t, otherCA, otherKey, 4, "other"),
+		serverCAPool: serverCAPool,
+		clientCAFile: clientCAFile,
+		server:       newKeyPair(t, serverCA, "server", x509.ExtKeyUsageServerAuth),
+		client:       newKeyPair(t, clientCA, "client", x509.ExtKeyUsageClientAuth),
+		other:        newKeyPair(t, otherCA, "other", x509.ExtKeyUsageClientAuth),
 	}
+}
+
+func (pki testPKI) mtlsConfig() *BaseServerConfig {
+	return &BaseServerConfig{TLS: auth.TLSConfigOptions{
+		Enabled:                true,
+		CertFile:               pki.server.certFile,
+		KeyFile:                pki.server.keyFile,
+		ClientCACertFiles:      []string{pki.clientCAFile},
+		InternalClientCertFile: pki.client.certFile,
+		InternalClientKeyFile:  pki.client.keyFile,
+	}}
 }
 
 func startTLSHealthServer(t *testing.T, tlsConfig *tls.Config) string {
@@ -131,38 +177,121 @@ func checkHealth(t *testing.T, addr string, tlsConfig *tls.Config) error {
 }
 
 func clientTLS(pki testPKI, certs ...tls.Certificate) *tls.Config {
-	return &tls.Config{RootCAs: pki.caPool, ServerName: "localhost", Certificates: certs, MinVersion: tls.VersionTLS12}
+	return &tls.Config{RootCAs: pki.serverCAPool, Certificates: certs, MinVersion: tls.VersionTLS12}
 }
 
 func TestListenerTLSConfig_ClientCARequiresVerifiedClientCert(t *testing.T) {
 	pki := newTestPKI(t)
-	cfg := &BaseServerConfig{TLS: auth.TLSConfigOptions{Enabled: true, ClientCACertFiles: []string{pki.caFile}}}
+	cfg := pki.mtlsConfig()
 
-	listenerTLS, err := cfg.listenerTLSConfig(pki.serverCert)
+	listenerTLS, err := cfg.listenerTLSConfig(pki.server.tls)
 	require.NoError(t, err)
 	assert.Equal(t, tls.RequireAndVerifyClientCert, listenerTLS.ClientAuth)
 	addr := startTLSHealthServer(t, listenerTLS)
 
 	assert.Error(t, checkHealth(t, addr, clientTLS(pki)), "client without a certificate must be rejected")
-	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.otherCert)), "client certificate from another CA must be rejected")
-	assert.NoError(t, checkHealth(t, addr, clientTLS(pki, pki.clientCert)))
+	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.other.tls)), "client certificate from another CA must be rejected")
+	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.server.tls)), "server-auth-only certificate must be rejected")
+	assert.NoError(t, checkHealth(t, addr, clientTLS(pki, pki.client.tls)))
+}
 
-	gatewayTLS := cfg.gatewayDialTLSConfig(pki.serverCert, pki.caPool)
-	gatewayTLS.ServerName = "localhost"
-	assert.NoError(t, checkHealth(t, addr, gatewayTLS), "the HTTP gateway must still reach the gRPC listener")
+func TestGatewayDial_UsesInternalClientCertWithSeparateCAs(t *testing.T) {
+	pki := newTestPKI(t)
+	cfg := pki.mtlsConfig()
+
+	tlsCert, serverCertPool, err := cfg.SetupTLSConfig()
+	require.NoError(t, err)
+	listenerTLS, err := cfg.listenerTLSConfig(tlsCert)
+	require.NoError(t, err)
+	addr := startTLSHealthServer(t, listenerTLS)
+
+	internalCert, err := cfg.internalClientCertificate()
+	require.NoError(t, err)
+	require.NotNil(t, internalCert)
+	assert.NoError(t, checkHealth(t, addr, gatewayDialTLSConfig(internalCert, serverCertPool)))
+}
+
+func TestInternalClientCertificate_ServerAuthOnlyCertFailsClearly(t *testing.T) {
+	pki := newTestPKI(t)
+	cfg := pki.mtlsConfig()
+	cfg.TLS.InternalClientCertFile = ""
+	cfg.TLS.InternalClientKeyFile = ""
+
+	_, err := cfg.internalClientCertificate()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tls.internal-client-cert-file")
+
+	cfg.TLS.InternalClientCertFile = pki.client.certFile
+	_, err = cfg.internalClientCertificate()
+	require.Error(t, err, "a cert file without a key file must be rejected")
+}
+
+func TestInternalClientCertificate_NotNeededWithoutClientCA(t *testing.T) {
+	pki := newTestPKI(t)
+	cfg := pki.mtlsConfig()
+	cfg.TLS.ClientCACertFiles = nil
+
+	cert, err := cfg.internalClientCertificate()
+	require.NoError(t, err)
+	assert.Nil(t, cert)
+	assert.Empty(t, gatewayDialTLSConfig(cert, pki.serverCAPool).Certificates)
+}
+
+func TestGrpcServer_PingWorksWithClientCA(t *testing.T) {
+	previousMux := http.DefaultServeMux
+	http.DefaultServeMux = http.NewServeMux()
+	t.Cleanup(func() { http.DefaultServeMux = previousMux })
+
+	pki := newTestPKI(t)
+	cfg := pki.mtlsConfig()
+	listenerTLS, err := cfg.listenerTLSConfig(pki.server.tls)
+	require.NoError(t, err)
+	addr := startTLSHealthServer(t, listenerTLS)
+
+	cfg.Tracing = tracing.OTELConfig{Enabled: false}
+	svr := NewGRPCServer(
+		&GRPCConfig{BaseServerConfig: cfg, GRPCAddr: addr, HTTPAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"},
+		WithLogger(log.NewNopLogger()),
+		WithTracer(noop.NewTracerProvider()),
+	).(*grpcServer)
+	require.NoError(t, svr.Setup())
+
+	resp := httptest.NewRecorder()
+	http.DefaultServeMux.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	assert.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "OK", resp.Body.String())
+}
+
+func TestGrpcServer_SetupFailsWhenServerCertCannotBeInternalClient(t *testing.T) {
+	previousMux := http.DefaultServeMux
+	http.DefaultServeMux = http.NewServeMux()
+	t.Cleanup(func() { http.DefaultServeMux = previousMux })
+
+	pki := newTestPKI(t)
+	cfg := pki.mtlsConfig()
+	cfg.TLS.InternalClientCertFile = ""
+	cfg.TLS.InternalClientKeyFile = ""
+	cfg.Tracing = tracing.OTELConfig{Enabled: false}
+	svr := NewGRPCServer(
+		&GRPCConfig{BaseServerConfig: cfg, GRPCAddr: "127.0.0.1:0", HTTPAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"},
+		WithLogger(log.NewNopLogger()),
+		WithTracer(noop.NewTracerProvider()),
+	)
+	err := svr.Setup()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a valid client certificate")
 }
 
 func TestListenerTLSConfig_WithoutClientCAAllowsClientsWithoutCert(t *testing.T) {
 	pki := newTestPKI(t)
 	cfg := &BaseServerConfig{TLS: auth.TLSConfigOptions{Enabled: true}}
 
-	listenerTLS, err := cfg.listenerTLSConfig(pki.serverCert)
+	listenerTLS, err := cfg.listenerTLSConfig(pki.server.tls)
 	require.NoError(t, err)
 	assert.Equal(t, tls.NoClientCert, listenerTLS.ClientAuth)
 	addr := startTLSHealthServer(t, listenerTLS)
 
 	assert.NoError(t, checkHealth(t, addr, clientTLS(pki)))
-	assert.Empty(t, cfg.gatewayDialTLSConfig(pki.serverCert, pki.caPool).Certificates)
 }
 
 func TestListenerTLSConfig_InvalidClientCAFile(t *testing.T) {
@@ -171,10 +300,10 @@ func TestListenerTLSConfig_InvalidClientCAFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(badFile, []byte("not a certificate"), 0o600))
 
 	cfg := &BaseServerConfig{TLS: auth.TLSConfigOptions{Enabled: true, ClientCACertFiles: []string{badFile}}}
-	_, err := cfg.listenerTLSConfig(pki.serverCert)
+	_, err := cfg.listenerTLSConfig(pki.server.tls)
 	assert.Error(t, err)
 
 	cfg.TLS.ClientCACertFiles = []string{filepath.Join(t.TempDir(), "missing.pem")}
-	_, err = cfg.listenerTLSConfig(pki.serverCert)
+	_, err = cfg.listenerTLSConfig(pki.server.tls)
 	assert.Error(t, err)
 }
