@@ -326,6 +326,9 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// peerURLCheck replaces peerURLMismatch (peer_verify.go) in tests
+	// whose peers are local test servers. Nil in production.
+	peerURLCheck func(ctx context.Context, nodeName, agentURL string) string
 	// drivers is the cluster's GPU drivers as the agents report them
 	// (driver_gate.go).
 	drivers driverView
