@@ -40,6 +40,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
@@ -583,17 +584,6 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		}
 		return false
 	}
-	nsg, err := c.a.namespaceGroupOf(ctx, pod, nil)
-	if err != nil {
-		c.namespaceGroupLogOnce(pod, err)
-		return true // tried again on the pod's next event; bounded by holdExpired
-	}
-	if nsg != nil && nsg.leader.UID != pod.UID {
-		// The namespace is one instance (criu_namespace_group.go): its
-		// leader decides for it and releases this pod with itself. It
-		// starts no capture of its own, so no one-pod record.
-		return true
-	}
 	if !rootfsonly.IsPodReady(pod) {
 		return true // not warm yet: nothing is decided
 	}
@@ -605,7 +595,7 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		return false
 	}
 	uri, size, ok := criuGroupCaptureLeader(pod)
-	if !ok || ((size > 1 || nsg != nil) && !c.a.captureOptedIn(pod)) {
+	if !ok {
 		return false
 	}
 	if _, done := c.captureDecided.Load(pod.UID); done {
@@ -615,6 +605,20 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		// Its capture runs: the record it claimed says "capturing", which
 		// below would read as captured by another.
 		return true
+	}
+	nsg, err := c.a.namespaceGroupCached(ctx, pod)
+	if err != nil {
+		c.namespaceGroupLogOnce(pod, err)
+		return true // tried again on the pod's next event; bounded by holdExpired
+	}
+	if nsg != nil && nsg.leader.UID != pod.UID {
+		// The namespace is one instance (criu_namespace_group.go): its
+		// leader decides for it and releases this pod with itself. It
+		// starts no capture of its own, so no one-pod record.
+		return true
+	}
+	if (size > 1 || nsg != nil) && !c.a.captureOptedIn(pod) {
+		return false
 	}
 	if holdExpired(pod) {
 		// Held longer than any capture takes, it is released into service
@@ -628,6 +632,12 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 	if err != nil {
 		c.a.log.WithError(err).WithField("namespace", pod.Namespace).Warn("CRIU group capture: cannot read the namespace's scope")
 		return true // tried again on the pod's next event
+	}
+	if nsg != nil && c.namespaceGroupCaptured(ctx, nsg, scope) {
+		// As for one pod below: a configuration captured, being captured
+		// or out of attempts is not waited on again, so the namespace is
+		// not held for it.
+		return false
 	}
 	if size == 1 && nsg == nil {
 		// One pod: its record is known now, so a captured configuration
@@ -757,6 +767,16 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	} else {
 		ranks, err = instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, keep)
 	}
+	if err != nil && nsg != nil {
+		// A namespace group holds every engine of the instance while it
+		// waits for the rest: not for long (namespaceGroupCompleteWait).
+		if since, warm := capturehold.WarmSince(leader); warm && time.Since(since) > namespaceGroupCompleteWait {
+			why := fmt.Sprintf("the namespace did not become whole within %s of its leader warming: %v", namespaceGroupCompleteWait, err)
+			log.WithError(err).Warn("CRIU group capture: skipped; " + why + "; its pods serve, from the caches")
+			c.releaseInstanceHold(context.WithoutCancel(ctx), leader, "NamespaceIncomplete", why)
+			return false
+		}
+	}
 	if err == nil {
 		err = ranksAgreePerTemplate(ranks)
 	}
@@ -841,15 +861,24 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		uris = append(uris, u)
 	}
 	key := criuGroupKeyDriver(instanceConfigURIOf(uris), scope, drv)
+	if nsg != nil {
+		key = namespaceGroupRecordKey(nsg, scope, drv)
+	}
 	// A record of another process configuration (a redeploy gave the
 	// workers a new DYN_NAMESPACE_WORKER_SUFFIX, which the key leaves out)
 	// is one admission never restores this instance from: it is replaced,
 	// or the configuration would start cold for good.
 	members0 := append(append([]*corev1.Pod{}, ranks...), companions...)
-	reconfigured := func(data map[string]string) bool {
-		return len(processConfigChanged(data, members0, len(ranks), companionContainers)) > 0
+	changedConfig := func(data map[string]string) []string {
+		if nsg != nil && namespaceGroupCompanionsChanged(data, uris[len(ranks):]) {
+			return []string{"the namespace's companions"}
+		}
+		return processConfigChanged(data, members0, len(ranks), companionContainers)
 	}
-	pooled := nsg == nil && len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
+	reconfigured := func(data map[string]string) bool {
+		return len(changedConfig(data)) > 0
+	}
+	pooled := len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
 	if pooled {
 		// Into the identity pool's next slot (identity_pool.go).
 		slot, ok := c.poolSlotForCapture(ctx, key, func(d map[string]string) bool {
@@ -863,11 +892,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	log = log.WithField("criuGroup", key)
 	if prev, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); gerr == nil && !c.groupRecaptures(ctx, prev.Data) {
-		if changed := processConfigChanged(prev.Data, members0, len(ranks), companionContainers); len(changed) > 0 && replaceableRecord(prev.Data, time.Now()) {
+		if changed := changedConfig(prev.Data); len(changed) > 0 && replaceableRecord(prev.Data, time.Now()) {
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "changed": changed[0]}).
 				Info("CRIU group capture: the configuration's record is of another process configuration, which no pod of this one restores from; capturing again")
 		} else {
-			c.writeGroupAliases(ctx, key, scope, drv, uris, len(ranks), log)
+			if nsg == nil {
+				// TODO(namespace group restore): a namespace group's aliases
+				// come with its restore (criu_namespace_group.go).
+				c.writeGroupAliases(ctx, key, scope, drv, uris, len(ranks), log)
+			}
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "captures": prev.Data["captures"], "source": prev.Data["source"]}).
 				Info("CRIU group capture: skipped; the configuration's record says it is captured, being captured, or out of attempts")
 			return false
@@ -918,7 +951,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		log.WithField("blocking", len(b)).Warn("CRIU group capture: skipped; the preflight found what would fail it")
 		if why := configurationRefusal(b); why != "" {
-			c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, why, log)
+			c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), nsg == nil, leader, why, log)
 		}
 		return false
 	}
@@ -944,6 +977,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		why = ""
 	} else {
+		// A namespace that became one group since (its other roles came
+		// up) is captured as one, by its leader, not as this instance.
+		if g, err := a.namespaceGroupOf(ctx, leader, nil); err != nil {
+			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+			return true
+		} else if g != nil {
+			log.WithField("leader", g.leader.Name).Info("CRIU group capture: the namespace became one group; this instance is not captured alone")
+			return true
+		}
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
 			return again
 		}
@@ -1042,31 +1084,37 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		recordCaptured(data, captureOutcome{
 			ranks: ranks, members: members, results: results, entrypoints: entrypoints,
 			companionContainers: companionContainers, gpushare: c.a.gpushareEnabledFor(ranks[0]),
-			serviceAddrs: aliases, registrations: registrations, namespaceGroup: nsg,
+			serviceAddrs: aliases, registrations: registrations, namespaceGroup: nsg, companionURIs: uris[len(ranks):],
 		}, log)
 		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
 	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
-	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
-		if nsg != nil {
-			// Before the aliases: an alias is not written over a real record.
-			rankKeys := make([]string, len(ranks))
-			for i := range ranks {
-				rankKeys[i] = criuGroupKeyDriver(uris[i], scope, drv)
-			}
-			c.retirePooledRecords(context.WithoutCancel(ctx), key, rankKeys, log)
+	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped,
+		c.capturePublished(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), nsg != nil, results, members, log), log)
+	return false
+}
+
+// capturePublished is what a capture does once its record is published:
+// the aliases that lead each member's configuration to the record, and the
+// spread of its small checkpoints. A namespace group writes no alias:
+// TODO(namespace group restore): its aliases come with its restore
+// (criu_namespace_group.go), since an alias of a rank's configuration, per
+// function version, would send every other instance of it to a record it
+// cannot restore yet.
+func (c *criuAutoRestorer) capturePublished(ctx context.Context, key, scope string, drv int, uris []string, ranks int, namespaceGroup bool, results []*CheckpointResult, members []*corev1.Pod, log *logrus.Entry) func() {
+	return func() {
+		if !namespaceGroup {
+			c.writeGroupAliases(ctx, key, scope, drv, uris, ranks, log)
 		}
-		c.writeGroupAliases(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), log)
 		nodes := make([]string, len(members))
 		for i, m := range members {
 			nodes[i] = m.Spec.NodeName
 		}
 		// Off the capture's path: the replacements' restore starts now.
-		go c.a.spreadSmallCheckpoints(context.WithoutCancel(ctx), results, nodes, log)
-	}, log)
-	return false
+		go c.a.spreadSmallCheckpoints(ctx, results, nodes, log)
+	}
 }
 
 // captureOutcome is what a capture that dumped its instance keeps in
@@ -1080,6 +1128,7 @@ type captureOutcome struct {
 	serviceAddrs        string
 	registrations       map[string]string
 	namespaceGroup      *namespaceGroup // nil but for a namespace's group
+	companionURIs       []string        // the companions' configurations, for a namespace group
 }
 
 // recordCaptured writes the outcome of a capture that dumped every member
@@ -1111,6 +1160,7 @@ func recordCaptured(data map[string]string, ci captureOutcome, log *logrus.Entry
 	}
 	if ci.namespaceGroup != nil {
 		recordNamespaceGroup(data, ci.namespaceGroup)
+		data[namespaceGroupCompanionsKey] = strings.Join(ci.companionURIs, ",")
 	}
 }
 
@@ -1578,7 +1628,7 @@ func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks i
 // capture's record, it gets the aliases admission looks it up by: an
 // instance with companions is keyed by all its members, its pods by their
 // own configuration.
-func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, why string, log *logrus.Entry) {
+func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, aliases bool, leader *corev1.Pod, why string, log *logrus.Entry) {
 	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris))
 	if err != nil {
 		log.WithError(err).Warn("CRIU group capture: cannot record the preflight's refusal")
@@ -1597,7 +1647,9 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 		log.WithError(err).Warn("CRIU group capture: cannot record the preflight's refusal")
 		return
 	}
-	c.writeGroupAliases(ctx, key, scope, drv, uris, ranks, log)
+	if aliases {
+		c.writeGroupAliases(ctx, key, scope, drv, uris, ranks, log)
+	}
 	log.Warn("CRIU group capture: recorded as failed; the preflight refuses every capture of this configuration under this agent version")
 	c.observeRefusal(ctx, key, leader, ranks, why, log)
 }

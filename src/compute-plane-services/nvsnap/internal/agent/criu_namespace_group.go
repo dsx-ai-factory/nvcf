@@ -28,9 +28,25 @@ package agent
 // Grove PodClique pods, at least two of them use NIXL, and they run more
 // than one role. Anything else keeps today's rules.
 //
-// The group record says so (namespaceGroup "true") and names each GPU
-// rank's slot (rankSlot.<i>: "<PodClique>/<index>"), from which a group
-// restore can place the replacement pods. The restore is not built yet.
+// A namespace counts its GPU pods being deleted, but not ended, as long as
+// no pod has taken their slot: while a captured instance is torn down (its
+// decode pods first, say) it stays one group, and no prefill pod falls
+// back to the rules of a lone pod.
+//
+// The group record is keyed by its GPU ranks' configurations alone
+// (namespaceGroupRecordKey), so its leader finds it before discovering
+// companions: an instance of a configuration already captured is not held
+// again. It says namespaceGroup "true", names each GPU rank's slot
+// (rankSlot.<i>: "<PodClique>/<index>"), and keeps its companions'
+// configurations (namespaceGroupCompanions), a change of which is a new
+// configuration.
+//
+// TODO(namespace group restore, PR4 of
+// DESIGN-namespace-instance-group-2026-12-02): this change writes the group
+// record only. It writes no alias from a rank's configuration to it and
+// retires no one-pod (identity-pool) record of a prefill pod: both are per
+// function version, so with no group restore yet they would send every
+// other instance of the version cold. The restore change adds both.
 
 import (
 	"context"
@@ -38,11 +54,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -61,10 +76,26 @@ const (
 	namespaceGroupKey = "namespaceGroup"
 	// rankSlotKey holds GPU rank i's slot in a namespace group record.
 	rankSlotKey = "rankSlot.%d"
+	// namespaceGroupCompanionsKey holds a namespace group's companions'
+	// configurations, comma-separated, in slot order.
+	namespaceGroupCompanionsKey = "namespaceGroupCompanions"
 
-	// retireNamespaceGroup is the reason a one-pod identity-pool record is
-	// retired once a namespace group of its configuration is captured.
-	retireNamespaceGroup = "namespace-group"
+	// namespaceGroupCompleteWait bounds how long a namespace group's leader,
+	// warm, waits for the rest of the namespace (every pod of every
+	// PodClique with GPUs, Ready) before the capture is given up and every
+	// pod of the group released into service. A namespace group holds the
+	// whole instance, every GPU pod and so every engine, out of service
+	// while it waits, so the wait is far shorter than captureHoldLimit.
+	// Grove schedules a PodCliqueSet's pods together (one PodGang), and the
+	// engines load the same weights, so a healthy instance's GPU pods warm
+	// within minutes of each other (unmeasured on DeepSeek); a pod missing
+	// or unready 10 minutes after the leader is unschedulable or failing,
+	// and the instance serves cold rather than waits on it.
+	namespaceGroupCompleteWait = 10 * time.Minute
+
+	// namespaceGroupCacheTTL bounds how long a namespace's group, read for
+	// a pod's event, is reused for the events of its other pods.
+	namespaceGroupCacheTTL = 10 * time.Second
 )
 
 // grovePodCliques is the Grove PodClique resource.
@@ -119,13 +150,13 @@ func (g *namespaceGroup) sameAs(o *namespaceGroup) bool {
 	return true
 }
 
-// liveGPUPods returns the pods of pods that request GPUs and have not ended
-// or begun to end.
-func liveGPUPods(pods []corev1.Pod) []*corev1.Pod {
+// presentGPUPods returns the pods of pods that request GPUs and have not
+// ended, those being deleted included.
+func presentGPUPods(pods []corev1.Pod) []*corev1.Pod {
 	var out []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !hasGPU(p) {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !hasGPU(p) {
 			continue
 		}
 		out = append(out, p)
@@ -145,7 +176,7 @@ func podCliqueSlot(p *corev1.Pod) (groupSlot, bool) {
 }
 
 // namespaceGroupWanted reports whether namespace ns, labelled nsLabels,
-// with live GPU pods gpu, is captured as one group: an NVCF function
+// with GPU pods gpu (presentGPUPods), is captured as one group: an NVCF function
 // namespace (sr-*, with the platform's function label that scopes its
 // records) whose GPU pods are all Grove PodClique pods, at least two of
 // which use NIXL, of more than one role (rootfsonly.PodRole; a pod that
@@ -168,11 +199,13 @@ func namespaceGroupWanted(ns string, nsLabels map[string]string, gpu []*corev1.P
 	return nixl >= 2 && len(roles) > 1
 }
 
-// namespaceInstanceGroup orders gpu, the namespace's live GPU pods, by
-// PodClique and index, and picks the leader: decode rank 0 (pod 0 of
-// replica 0 of a scaling group, a prefill one last), else the first pod.
-// err when two pods claim one slot (a replacement beside the pod it
-// replaces) or a pod has none.
+// namespaceInstanceGroup orders gpu, the namespace's GPU pods
+// (presentGPUPods), by PodClique and index, and picks the leader: decode
+// rank 0 (pod 0 of replica 0 of a scaling group, a prefill one last), else
+// the first pod. A pod being deleted keeps its slot until another takes it:
+// the leader stays decode rank 0 while it is deleted, and never passes to a
+// pod that cannot lead. err when two pods not being deleted (or two being
+// deleted) claim one slot, or a pod has none.
 func namespaceInstanceGroup(gpu []*corev1.Pod) (*namespaceGroup, error) {
 	if len(gpu) == 0 {
 		return nil, fmt.Errorf("no GPU pod")
@@ -181,17 +214,24 @@ func namespaceInstanceGroup(gpu []*corev1.Pod) (*namespaceGroup, error) {
 		p    *corev1.Pod
 		slot groupSlot
 	}
-	ms := make([]member, 0, len(gpu))
-	seen := map[groupSlot]string{}
+	bySlot := map[groupSlot]*corev1.Pod{}
 	for _, p := range gpu {
 		s, ok := podCliqueSlot(p)
 		if !ok {
 			return nil, fmt.Errorf("GPU pod %s has no PodClique index", p.Name)
 		}
-		if other, dup := seen[s]; dup {
-			return nil, fmt.Errorf("GPU pods %s and %s both hold slot %s", other, p.Name, s)
+		other, dup := bySlot[s]
+		switch {
+		case !dup:
+			bySlot[s] = p
+		case (other.DeletionTimestamp == nil) == (p.DeletionTimestamp == nil):
+			return nil, fmt.Errorf("GPU pods %s and %s both hold slot %s", other.Name, p.Name, s)
+		case p.DeletionTimestamp == nil:
+			bySlot[s] = p // the replacement takes the slot of the pod it replaces
 		}
-		seen[s] = p.Name
+	}
+	ms := make([]member, 0, len(bySlot))
+	for s, p := range bySlot {
 		ms = append(ms, member{p, s})
 	}
 	sort.Slice(ms, func(i, j int) bool {
@@ -227,7 +267,8 @@ func (a *Agent) namespaceGroupCandidate(pod *corev1.Pod) bool {
 }
 
 // namespaceGroupOf returns the namespace group pod is a GPU member of, or
-// nil when none applies (namespaceGroupWanted). pods are the namespace's
+// nil when none applies (namespaceGroupWanted, or pod lost its slot to its
+// replacement). pods are the namespace's
 // pods, listed now when nil. err when the namespace or its pods cannot be
 // read, or its group cannot be told yet: the caller does not decide.
 func (a *Agent) namespaceGroupOf(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod) (*namespaceGroup, error) {
@@ -245,7 +286,7 @@ func (a *Agent) namespaceGroupOf(ctx context.Context, pod *corev1.Pod, pods []co
 		}
 		pods = list.Items
 	}
-	gpu := liveGPUPods(pods)
+	gpu := presentGPUPods(pods)
 	if !namespaceGroupWanted(pod.Namespace, labels, gpu) {
 		return nil, nil
 	}
@@ -316,6 +357,9 @@ func (a *Agent) namespaceGroupRanks(ctx context.Context, g *namespaceGroup, keep
 		}
 	}
 	for _, m := range g.members {
+		if m.DeletionTimestamp != nil {
+			return nil, fmt.Errorf("GPU pod %s is being deleted", m.Name)
+		}
 		if !keep(m) {
 			return nil, fmt.Errorf("GPU pod %s is not ready", m.Name)
 		}
@@ -332,54 +376,92 @@ func recordNamespaceGroup(data map[string]string, g *namespaceGroup) {
 	}
 }
 
-// pooledRecord reports a record of one GPU pod without companions: an
-// identity-pool slot (identity_pool.go) of a prefill pod captured alone,
-// whose capture, verification or restore is not under way.
-func pooledRecord(d map[string]string) bool {
-	return d["state"] != criuGroupStateAlias && d[namespaceGroupKey] != "true" && recordGPURanks(d) == 1 &&
-		!recordHasCompanions(d) && recordFinal(d)
+// namespaceGroupRecordKey is the group record key of namespace group g in
+// a tenant scope under driver major drv: its GPU ranks' configurations in
+// slot order, so that its leader finds it before it knows the companions
+// (whose configurations the record keeps, namespaceGroupCompanionsKey).
+// Marked, so that it is never the key of another kind of group.
+func namespaceGroupRecordKey(g *namespaceGroup, scope string, drv int) string {
+	uris := make([]string, len(g.members))
+	for i, m := range g.members {
+		uris[i] = criuURI(m)
+	}
+	return criuGroupKeyDriver("namespace-group:"+instanceConfigURIOf(uris), scope, drv)
 }
 
-// retirePooledRecords retires the one-pod records under the configuration
-// keys of a namespace group's GPU ranks (group, the group's own key, is
-// never one): an admission finds a pod's real record before the alias to
-// its namespace group, and writeGroupAliases leaves a real record alone,
-// so such a record would shadow the group for good. A configuration's
-// identity pool is retired whole, from its top slot (retireUnit); one with
-// a record that is not a finished one-pod record is left alone.
-func (c *criuAutoRestorer) retirePooledRecords(ctx context.Context, group string, keys []string, log *logrus.Entry) {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	done := map[string]bool{group: true}
-	for _, base := range keys {
-		if done[base] {
-			continue
-		}
-		done[base] = true
-		var unit recordUnit
-		ok := true
-		for k := 0; k < identityPoolSlots && ok; k++ {
-			cm, err := cms.Get(ctx, criuGroupConfigMapName(poolSlotKey(base, k)), metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				break
-			}
-			if err != nil {
-				log.WithError(err).WithField("record", base).Warn("CRIU group capture: cannot read a rank's one-pod records; left as they are")
-				ok = false
-				break
-			}
-			if !pooledRecord(cm.Data) {
-				ok = false
-				break
-			}
-			unit = append(recordUnit{cm}, unit...) // highest slot first
-		}
-		if !ok || len(unit) == 0 {
-			continue
-		}
-		n := c.a.retireUnit(ctx, unit, retireNamespaceGroup, map[string]any{"namespaceGroup": group})
-		log.WithFields(logrus.Fields{"record": base, "retired": n, "of": len(unit)}).
-			Info("CRIU group capture: retired the one-pod records of a rank's configuration; its pods restore with the namespace group")
+// namespaceGroupCompanionsChanged reports whether record d, a namespace
+// group's, kept other companion configurations than uris. A record that
+// keeps none (claimed, not yet captured) has not changed.
+func namespaceGroupCompanionsChanged(d map[string]string, uris []string) bool {
+	prev, ok := d[namespaceGroupCompanionsKey]
+	return ok && prev != strings.Join(uris, ",")
+}
+
+// namespaceGroupCaptured reports whether the namespace group g has a record
+// to leave alone (captured, being captured, or out of attempts), as a lone
+// pod's is (considerGroupCapture): then its pods are not held for a
+// capture. The companions are not known yet, so only the ranks' process
+// configurations are compared; captureGroup compares the companions'.
+func (c *criuAutoRestorer) namespaceGroupCaptured(ctx context.Context, g *namespaceGroup, scope string) bool {
+	key := namespaceGroupRecordKey(g, scope, c.a.keyDriver(ctx))
+	prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		return false
 	}
+	return !c.groupRecaptures(ctx, prev.Data) &&
+		!(replaceableRecord(prev.Data, time.Now()) && len(processConfigChanged(prev.Data, g.members, len(g.members), nil)) > 0)
+}
+
+// namespaceGroupEntry is a namespace's group as read for one pod's event:
+// the group (nil for none) and the GPU pods it was told from.
+type namespaceGroupEntry struct {
+	g   *namespaceGroup
+	gpu map[string]bool // UIDs
+	at  time.Time
+}
+
+var namespaceGroupCache sync.Map // namespace -> namespaceGroupEntry
+
+// namespaceGroupCached is namespaceGroupOf for a pod's event, reusing for
+// namespaceGroupCacheTTL what an event of another pod of the namespace
+// read. A pod the read did not see (created since) reads again. Callers
+// that act on the group once for good (a capture, its release) read it
+// afresh.
+func (a *Agent) namespaceGroupCached(ctx context.Context, pod *corev1.Pod) (*namespaceGroup, error) {
+	if !a.namespaceGroupCandidate(pod) || pod.DeletionTimestamp != nil {
+		return nil, nil
+	}
+	if e, ok := namespaceGroupCache.Load(pod.Namespace); ok {
+		e := e.(namespaceGroupEntry)
+		if time.Since(e.at) < namespaceGroupCacheTTL && e.gpu[string(pod.UID)] {
+			if e.g.has(pod) {
+				return e.g, nil
+			}
+			return nil, nil
+		}
+	}
+	list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list the namespace's pods: %w", err)
+	}
+	g, err := a.namespaceGroupOf(ctx, pod, list.Items)
+	if err != nil {
+		return nil, err
+	}
+	e := namespaceGroupEntry{gpu: map[string]bool{}, at: time.Now()}
+	for _, p := range presentGPUPods(list.Items) {
+		e.gpu[string(p.UID)] = true
+	}
+	if g != nil {
+		// The group pod belongs to is the namespace's, whichever pod asks.
+		e.g = g
+	} else if labels, lerr := a.namespaceLabels(ctx, pod.Namespace); lerr == nil && !namespaceGroupWanted(pod.Namespace, labels, presentGPUPods(list.Items)) {
+		e.g = nil
+	} else {
+		return nil, nil // pod alone lost its slot: not cached
+	}
+	namespaceGroupCache.Store(pod.Namespace, e)
+	return g, nil
 }
 
 // namespaceGroupLogOnce logs, once per pod and a minute, why its namespace

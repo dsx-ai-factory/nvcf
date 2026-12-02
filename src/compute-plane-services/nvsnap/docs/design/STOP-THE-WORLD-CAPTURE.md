@@ -137,19 +137,24 @@ use NIXL, and they run more than one role (prefill and decode):
 - Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group), else
   the first pod in that order. Only the leader captures. The other GPU pods
   stay held until it decides and start no capture of their own.
-- The capture waits until every PodClique with GPUs runs all its pods, and
-  checks again just before the hold that the namespace's GPU pods are the
-  same.
-- The record says `namespaceGroup: "true"` and names each GPU rank's slot
-  (`rankSlot.<i>`: `<PodClique>/<index>`). Once it is published, the
-  finished one-pod records of the ranks' configurations (a prefill pod's
-  identity-pool slots) are retired, so the pods find the group's alias.
+- The capture waits until every PodClique with GPUs runs all its pods, Ready,
+  for at most 10 minutes after the leader is warm; then every pod of the group
+  is released and serves cold. It checks again just before the hold that the
+  namespace's GPU pods are the same.
+- Pods being deleted still count, so a namespace torn down after its capture
+  stays one group, and a prefill pod never falls back to the rules of a lone
+  pod.
+- The record is keyed by the GPU ranks' configurations, so a new instance of
+  a configuration already captured (or being captured) is not held again. It
+  says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
+  `<PodClique>/<index>`) and keeps the companions' configurations.
 
 Restoring such a group is not built yet, so the switch stays off outside test
-clusters. Until it is, admission finds the record's rank count differs from a
-replacement GPU pod's group size and starts the pod cold, and a companion
-placeholder is released once a GPU pod of its rollout starts cold
-(`considerCompanionPlaceholder`).
+clusters. Until it is, the capture writes its own record only: no alias from a
+rank's configuration to it, and no retirement of a prefill pod's one-pod
+records. Aliases and retirement are per function version, so without a group
+restore they would send the version's other instances cold. Admission does not
+find the group record, and a replacement pod is admitted as it is today.
 
 ## Not covered
 

@@ -84,7 +84,7 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 		c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
 		return
 	}
-	nsg, err := c.a.namespaceGroupOf(ctx, pod, nil)
+	nsg, err := c.a.namespaceGroupCached(ctx, pod)
 	if err != nil {
 		c.namespaceGroupLogOnce(pod, err)
 		return // held; tried again on the pod's next event
@@ -92,9 +92,11 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 	if nsg != nil {
 		// The namespace is one instance (criu_namespace_group.go): its
 		// leader decides and releases its GPU pods with itself. A pod whose
-		// leader is not held has nothing to wait for.
+		// leader is not held has nothing to wait for. The leader is read
+		// now: the group may be a few seconds old.
 		if nsg.leader.UID != pod.UID {
-			if !capturehold.Held(nsg.leader) {
+			cur, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, nsg.leader.Name, metav1.GetOptions{})
+			if err == nil && cur.UID == nsg.leader.UID && !capturehold.Held(cur) {
 				c.releaseCaptureHold(ctx, pod, "LeaderSettled", "the namespace's leader is not held for a capture")
 			}
 			return

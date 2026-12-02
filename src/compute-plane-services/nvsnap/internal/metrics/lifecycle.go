@@ -282,13 +282,11 @@ var (
 	}, []string{"op", "result"})
 
 	// RecordsRetired counts the group records the agents retired, by
-	// reason: idle (unused a week), disk (a node's checkpoint disk short) or
-	// namespace-group (a one-pod record its namespace's group capture
-	// replaces).
+	// reason: idle (unused a week) or disk (a node's checkpoint disk short).
 	RecordsRetired = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "records_retired_total",
-		Help:      "Group records retired, by reason (idle, disk, namespace-group); the reaper then reclaims their checkpoints.",
+		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
 	}, []string{"reason"})
 
 	// ModelCacheBytes counts the bytes harvests and fetches wrote.
