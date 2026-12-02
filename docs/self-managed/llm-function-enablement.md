@@ -77,10 +77,12 @@ the function has no other registered worker, a request then gets `404` with
 
 Before each model's measurement, `pylon` sends rounds of 4 unmeasured warm-up
 requests at once until one round is fast, at most 4 rounds. A slow first request
-on each new model worker then does not cut the measurement short. This adds the
-first-request time to startup, once per model. If the rounds or the warm-up time
-run out first, for example with many workers behind one round-robin frontend, a
-cold worker can still end the first step, and that model starts at 100.
+on each new model worker then does not cut the measurement short. Each round
+that reaches a cold worker adds the first-request time to startup, so the
+warm-up time must cover that time for each round. If the rounds or the warm-up
+time run out first, for example with many workers behind one round-robin
+frontend, a cold worker can still end the first step, and that model starts at
+100.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` in `agent.functionEnvOverrides`. To

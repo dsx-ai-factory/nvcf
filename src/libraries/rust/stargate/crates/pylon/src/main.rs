@@ -151,7 +151,7 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
-    /// Total time in milliseconds for the unmeasured warm-up rounds sent before a model's calibration ramp. Rounds repeat, at most 4, until one completes within the calibration step limit, so a slow first request on a new engine does not end the first measured step. A warm-up that does not finish in time is logged and the ramp runs
+    /// Total time in milliseconds for the unmeasured warm-up rounds sent before a model's calibration ramp. Slow rounds repeat, at most 4, until one completes within one request's share of the first calibration step's limit, so a slow first request on a new engine does not end the first measured step. A warm-up that gets an error or does not finish in time is logged and the ramp runs
     #[arg(
         long,
         env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",

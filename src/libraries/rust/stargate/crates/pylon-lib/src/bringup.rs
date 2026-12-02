@@ -1185,14 +1185,15 @@ mod tests {
         workers: usize,
         first_delay: Duration,
         completions: usize,
-    ) -> TestHttpServer {
+    ) -> (TestHttpServer, Arc<Vec<AtomicBool>>) {
         let requests = Arc::new(AtomicUsize::new(0));
         let warm = Arc::new(
             (0..workers)
                 .map(|_| AtomicBool::new(false))
                 .collect::<Vec<_>>(),
         );
-        TestHttpServer::spawn(Router::new().route(
+        let served = warm.clone();
+        let server = TestHttpServer::spawn(Router::new().route(
             "/v1/chat/completions",
             post(move || {
                 let requests = requests.clone();
@@ -1211,7 +1212,8 @@ mod tests {
                 }
             }),
         ))
-        .await
+        .await;
+        (server, served)
     }
 
     async fn run_test_calibration_with(
@@ -1400,7 +1402,7 @@ mod tests {
     async fn warmup_reaches_every_worker_behind_round_robin() {
         // Each round sends 4 requests; the round that finds no cold worker ends it.
         for workers in [4, 5, 8] {
-            let server = spawn_round_robin_server(workers, Duration::from_secs(1), 40).await;
+            let (server, _) = spawn_round_robin_server(workers, Duration::from_secs(1), 40).await;
 
             let (result, input_tps) = run_test_warmup_and_calibration(
                 server.as_str(),
@@ -1419,6 +1421,63 @@ mod tests {
             assert!(input_tps > 0.0, "{workers} workers");
             server.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn warmup_repeats_a_cold_round_that_fits_in_the_step_limit() {
+        // Step 1 sends 5 requests one after another in 1 s, so an 800 ms cold
+        // request would still end it although one such round fits in the limit.
+        let (server, served) = spawn_round_robin_server(6, Duration::from_millis(800), 40).await;
+
+        let warmed_up = warm_up_for_calibration(
+            &reqwest::Client::new(),
+            server.as_str(),
+            &test_generation(),
+            &CalibrationConfig {
+                calibration_requests: 5,
+                calibration_max_concurrency: 4,
+                calibration_timeout: Duration::from_secs(1),
+                warmup_timeout: Duration::from_secs(10),
+                ..CalibrationConfig::default()
+            },
+        )
+        .await;
+
+        assert!(warmed_up);
+        assert!(served.iter().all(|worker| worker.load(Ordering::SeqCst)));
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warmup_stops_after_a_round_with_an_error_reply() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let requests = server_requests.clone();
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        ))
+        .await;
+
+        let warmed_up = warm_up_for_calibration(
+            &reqwest::Client::new(),
+            server.as_str(),
+            &test_generation(),
+            &CalibrationConfig {
+                calibration_max_concurrency: 2,
+                ..CalibrationConfig::default()
+            },
+        )
+        .await;
+
+        assert!(!warmed_up);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.shutdown().await;
     }
 
     #[tokio::test]

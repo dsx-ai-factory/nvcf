@@ -661,18 +661,26 @@ impl ModelLifecycleSupervisor {
     }
 }
 
+/// Records one calibration phase, the warm-up or the ramp, once: with its outcome
+/// when it ends, or as cancelled when the attempt is dropped first.
 struct CalibrationAttemptTimer {
     metrics: Option<Arc<PylonMetrics>>,
     model_id: String,
     started_at: Instant,
+    observe: fn(&PylonMetrics, &str, Duration, CalibrationOutcome),
 }
 
 impl CalibrationAttemptTimer {
-    fn start(metrics: Option<Arc<PylonMetrics>>, model_id: &str) -> Self {
+    fn start(
+        metrics: Option<Arc<PylonMetrics>>,
+        model_id: &str,
+        observe: fn(&PylonMetrics, &str, Duration, CalibrationOutcome),
+    ) -> Self {
         Self {
             metrics,
             model_id: model_id.to_string(),
             started_at: Instant::now(),
+            observe,
         }
     }
 
@@ -688,11 +696,7 @@ impl CalibrationAttemptTimer {
         let Some(metrics) = self.metrics.take() else {
             return;
         };
-        metrics.observe_model_calibration_duration(
-            &self.model_id,
-            self.started_at.elapsed(),
-            outcome,
-        );
+        (self.observe)(&metrics, &self.model_id, self.started_at.elapsed(), outcome);
     }
 }
 
@@ -716,7 +720,11 @@ async fn initialization_attempt(
         return Err(BringupError::UnhealthyUpstream.into());
     }
     if let ModelInitialization::Calibration(calibration) = &config.initialization {
-        let warmup_started_at = Instant::now();
+        let mut warmup_timer = CalibrationAttemptTimer::start(
+            metrics.clone(),
+            generation.model_id(),
+            PylonMetrics::observe_model_calibration_warmup_duration,
+        );
         let warmed_up = warm_up_for_calibration(
             &http_client,
             &config.upstream_http_base_url,
@@ -724,18 +732,16 @@ async fn initialization_attempt(
             calibration,
         )
         .await;
-        if let Some(metrics) = &metrics {
-            metrics.observe_model_calibration_warmup_duration(
-                generation.model_id(),
-                warmup_started_at.elapsed(),
-                if warmed_up {
-                    CalibrationOutcome::Completed
-                } else {
-                    CalibrationOutcome::Error
-                },
-            );
-        }
-        let mut timer = CalibrationAttemptTimer::start(metrics, generation.model_id());
+        warmup_timer.record(if warmed_up {
+            CalibrationOutcome::Completed
+        } else {
+            CalibrationOutcome::Error
+        });
+        let mut timer = CalibrationAttemptTimer::start(
+            metrics,
+            generation.model_id(),
+            PylonMetrics::observe_model_calibration_duration,
+        );
         let result = run_calibration(
             &http_client,
             &config.upstream_http_base_url,
@@ -2447,6 +2453,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_during_the_warmup_records_a_cancelled_warmup() {
+        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let metrics = PylonMetrics::new().expect("metrics should initialize");
+        let stats_config = StatsCollectorConfig::default();
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &[],
+            stats_config.observation_channel_capacity,
+            None,
+        );
+        let stats = start_stats_collector(stats_config, observations, runtime_state.clone());
+        let mut config = calibration_discovery_config(&upstream.base_url, Duration::from_secs(60));
+        if let ModelInitialization::Calibration(calibration) = &mut config.initialization {
+            calibration.warmup_timeout = Duration::from_secs(60);
+        }
+        let lifecycle =
+            start_model_lifecycle(config, runtime_state.clone(), &stats, Some(metrics.clone()))
+                .await
+                .expect("empty initial discovery should start");
+
+        upstream.set_models(&["model-a"]).await;
+        upstream.next_calibration().await;
+        upstream.set_models(&[]).await;
+        wait_for_generation_retirement(&runtime_state, "model-a").await;
+
+        wait_for("the cancelled warm-up should be recorded", || {
+            metrics.gather_text().expect("metrics should encode").contains(
+                r#"pylon_model_calibration_warmup_duration_ms_count{model="model-a",outcome="cancelled"} 1"#,
+            )
+        })
+        .await;
+        assert!(
+            !metrics
+                .gather_text()
+                .expect("metrics should encode")
+                .contains(r#"pylon_model_calibration_duration_ms_count{model="model-a""#)
+        );
+
+        lifecycle.shutdown().await;
+        stats.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn dynamic_calibration_errors_retry_without_withdrawing_siblings() {
         let failing = Arc::new(AtomicBool::new(false));
         let metrics = PylonMetrics::new().expect("metrics should initialize");
@@ -2493,12 +2543,15 @@ mod tests {
         assert_eq!(first_attempt.model_id(), "model-b");
         wait_for_calibration_count(&metrics, "model-b", "error", 1).await;
         assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
-        // Later requests, from this attempt's warm-up or from the retry, keep the generation.
-        let second_attempt = upstream.next_calibration().await;
-        assert_eq!(second_attempt.model_id(), "model-b");
-        assert_eq!(first_attempt, second_attempt);
-        assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
         wait_for_calibration_count(&metrics, "model-b", "error", 2).await;
+        assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
+        // Both attempts, warm-ups included, used the same generation.
+        let mut retried_generations = 0;
+        while let Ok(generation) = upstream.calibrations.try_recv() {
+            assert_eq!(generation, first_attempt);
+            retried_generations += 1;
+        }
+        assert!(retried_generations >= 2, "the retry should send requests");
 
         failing.store(false, Ordering::SeqCst);
         wait_for_model_ids(&runtime_state, &["model-a", "model-b"]).await;
