@@ -20,7 +20,6 @@ package client
 import (
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 )
 
@@ -246,72 +245,4 @@ func newMultiTokenTransport(apiKey, functionToken string, base http.RoundTripper
 		functionToken: functionToken,
 		base:          base,
 	}
-}
-
-// credentialHeaders are request headers that carry caller credentials and must
-// not follow a redirect to a different origin.
-var credentialHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "Cookie2", "Www-Authenticate"}
-
-// crossOriginRedirectGuard removes credential headers from requests that a
-// redirect sent to a different origin (scheme, host, or port) than the request
-// that started the chain. It sits below the authentication transports, which
-// attach a token to every request they see, so a server cannot redirect the
-// CLI to another origin and collect the token.
-type crossOriginRedirectGuard struct {
-	base http.RoundTripper
-}
-
-func newCrossOriginRedirectGuard(base http.RoundTripper) http.RoundTripper {
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	return &crossOriginRedirectGuard{base: base}
-}
-
-func (g *crossOriginRedirectGuard) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !isCrossOriginRedirect(req) {
-		return g.base.RoundTrip(req)
-	}
-	stripped := req.Clone(req.Context())
-	for _, name := range credentialHeaders {
-		stripped.Header.Del(name)
-	}
-	log.Printf("DEBUG: Not forwarding credentials on redirect from %s to %s", originOf(initialRequest(req).URL), originOf(req.URL))
-	return g.base.RoundTrip(stripped)
-}
-
-// initialRequest walks a redirect chain back to the request the caller sent.
-func initialRequest(req *http.Request) *http.Request {
-	for req.Response != nil && req.Response.Request != nil {
-		req = req.Response.Request
-	}
-	return req
-}
-
-func isCrossOriginRedirect(req *http.Request) bool {
-	if req.Response == nil {
-		return false
-	}
-	first := initialRequest(req)
-	if first.URL == nil || req.URL == nil {
-		return true
-	}
-	return originOf(first.URL) != originOf(req.URL)
-}
-
-func originOf(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	scheme := strings.ToLower(u.Scheme)
-	port := u.Port()
-	if port == "" {
-		switch scheme {
-		case "http":
-			port = "80"
-		case "https":
-			port = "443"
-		}
-	}
-	return scheme + "://" + strings.ToLower(u.Hostname()) + ":" + port
 }

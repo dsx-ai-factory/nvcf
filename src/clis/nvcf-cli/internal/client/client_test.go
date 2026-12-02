@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/viper"
@@ -254,7 +255,7 @@ func TestWaitForFunctionDeployment(t *testing.T) {
 			client := &Client{
 				httpClient: server.Client(),
 				baseURL:    server.URL,
-				config:    &Config{BaseHTTPURL: server.URL},
+				config:     &Config{BaseHTTPURL: server.URL},
 			}
 			err := client.WaitForFunctionDeployment(context.Background(), "function-id", "version-id", 1)
 			if len(tt.wantError) == 0 {
@@ -283,7 +284,7 @@ func TestWaitForFunctionDeployment(t *testing.T) {
 		client := &Client{
 			httpClient: server.Client(),
 			baseURL:    server.URL,
-			config:    &Config{BaseHTTPURL: server.URL},
+			config:     &Config{BaseHTTPURL: server.URL},
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -485,11 +486,11 @@ func TestNewClientOAuth2UsesConfiguredTLSConfig(t *testing.T) {
 	if !ok {
 		t.Fatalf("HTTP transport = %T, want *oauth2.Transport", client.httpClient.Transport)
 	}
-	guard, ok := oauthTransport.Base.(*crossOriginRedirectGuard)
+	guarded, ok := httpsafe.Unwrap(oauthTransport.Base)
 	if !ok {
-		t.Fatalf("OAuth2 base transport = %T, want *crossOriginRedirectGuard", oauthTransport.Base)
+		t.Fatalf("OAuth2 base transport = %T, want a redirect guard", oauthTransport.Base)
 	}
-	baseTransport, ok := guard.base.(*http.Transport)
+	baseTransport, ok := guarded.(*http.Transport)
 	if !ok {
 		t.Fatalf("OAuth2 base transport = %T, want *http.Transport", oauthTransport.Base)
 	}
@@ -2131,9 +2132,9 @@ func TestLoadConfigAuthCredentials(t *testing.T) {
 
 func TestLoadConfigWithoutAuthAuthSelection(t *testing.T) {
 	tests := []struct {
-		name    string
-		env     map[string]string
-		debug   bool
+		name     string
+		env      map[string]string
+		debug    bool
 		wantAuth AuthType
 	}{
 		{

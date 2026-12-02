@@ -26,6 +26,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 type CheckRequest struct {
@@ -72,7 +74,7 @@ func Check(ctx context.Context, req CheckRequest) error {
 	if len(problems) == 0 && req.ProbeHTTP {
 		client := req.HTTPClient
 		if client == nil {
-			client = &http.Client{Timeout: 10 * time.Second}
+			client = httpsafe.NewClient(10 * time.Second)
 		}
 		probeClient := *client
 		probeClient.CheckRedirect = func(*http.Request, []*http.Request) error {

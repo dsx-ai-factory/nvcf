@@ -33,6 +33,8 @@ import (
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/cobra"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 // initCmd represents the init command
@@ -212,9 +214,7 @@ func generateAdminTokenViaAPI(config *client.Config) (string, time.Time, error) 
 	}
 
 	// Make the request
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-	}
+	httpClient := httpsafe.NewClient(30 * time.Second)
 
 	if config.Debug {
 		logging.Debug("Sending POST request to generate admin token...")

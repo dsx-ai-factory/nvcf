@@ -29,6 +29,8 @@ import (
 	"nvcf-cli/internal/k8s"
 
 	"github.com/spf13/cobra"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 const (
@@ -101,7 +103,7 @@ func loadAgentValidator(cmd *cobra.Command) (clusteragent.AgentValidator, error)
 	// tells the validator to fall back to CR-derived state for the HTTP checks.
 	var httpCli *http.Client
 	if nvcaURL, _ := cmd.Flags().GetString(flagNVCAURL); nvcaURL != "" {
-		httpCli = &http.Client{Timeout: validationHTTPTimeout}
+		httpCli = httpsafe.NewClient(validationHTTPTimeout)
 	}
 	return clusteragent.NewK8sValidator(kc.Clientset(), kc.Dynamic(), httpCli), nil
 }

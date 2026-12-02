@@ -137,3 +137,23 @@ func TestGetReportsHTTPErrors(t *testing.T) {
 	require.ErrorContains(t, err, "returned 403")
 	require.ErrorContains(t, err, "Forbidden")
 }
+
+// Go keeps Authorization on a redirect to the same host on another port, so
+// the client must strip it itself.
+func TestGetStats_DoesNotSendKeyOnCrossOriginRedirect(t *testing.T) {
+	var gotAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer target.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer src.Close()
+
+	c, err := NewClient(Config{ServiceURL: src.URL, APIKey: "nvapi-test"})
+	require.NoError(t, err)
+	_, _ = c.GetStats(context.Background(), "ns", StatsOptions{})
+	assert.Empty(t, gotAuth, "API key was forwarded to another origin")
+}

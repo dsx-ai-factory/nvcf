@@ -291,3 +291,22 @@ func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
 	out := RedactKeyValues([]byte("value=nvapi-secret"))
 	assert.NotContains(t, out, "nvapi-secret")
 }
+
+// Go keeps Authorization on a redirect to the same host on another port, so
+// the client must strip it itself.
+func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
+	var gotAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer target.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer src.Close()
+
+	c := NewClient(&Config{ServiceURL: src.URL, JWTToken: "admin-jwt"})
+	_, _ = c.ListAPIKeys(context.Background())
+	assert.Empty(t, gotAuth, "admin token was forwarded to another origin")
+}

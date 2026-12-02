@@ -36,6 +36,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/selfhosted/progress"
 	"nvcf-cli/internal/selfhosted/severity"
 )
@@ -1509,7 +1510,7 @@ func sisReachabilityCheck(sisURL string) binaryCheckSpec {
 		ID:         "sis-reachability",
 		HumanLabel: "probing SIS reachability…",
 		Run: func(ctx context.Context) CheckResult {
-			cli := &http.Client{Timeout: 5 * time.Second}
+			cli := httpsafe.NewClient(5 * time.Second)
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(sisURL, "/")+"/v1/health", nil)
 			if err != nil {
 				return CheckResult{

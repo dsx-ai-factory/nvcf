@@ -35,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/viper"
@@ -594,7 +595,7 @@ func NewClient(config *Config) (*Client, error) {
 
 		// Credential headers are stripped below the auth layer so a redirect
 		// to another origin never receives a token.
-		var finalTransport http.RoundTripper = newCrossOriginRedirectGuard(baseTransport)
+		finalTransport := httpsafe.NewTransport(baseTransport)
 
 		// Add authentication transport layer (this adds the Authorization header)
 		if config.Token != "" {
@@ -619,7 +620,7 @@ func NewClient(config *Config) (*Client, error) {
 		// Add debug transport layer INSIDE the auth layer (so it sees auth headers)
 		if config.Debug {
 			// Replace the base transport in the auth layer with debug transport
-			debugBase := newCrossOriginRedirectGuard(newDebugTransport(baseTransport))
+			debugBase := httpsafe.NewTransport(newDebugTransport(baseTransport))
 			if config.Token != "" {
 				finalTransport = newMultiTokenTransport(config.APIKey, config.Token, debugBase)
 			} else {
@@ -663,7 +664,7 @@ func NewClient(config *Config) (*Client, error) {
 		// Create HTTP client with OAuth2 transport. The context client is used
 		// by oauth2 for both token acquisition and the returned transport base.
 		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{
-			Transport: newCrossOriginRedirectGuard(baseTransport),
+			Transport: httpsafe.NewTransport(baseTransport),
 			Timeout:   config.DefaultTimeout,
 		})
 		httpClient = oauth2Config.Client(ctx)
@@ -698,7 +699,7 @@ func NewClient(config *Config) (*Client, error) {
 		nvctHTTPClient = &http.Client{
 			Transport: &BearerTokenTransport{
 				Token: config.NVCTAPIKey,
-				Base:  newCrossOriginRedirectGuard(http.DefaultTransport),
+				Base:  httpsafe.NewTransport(http.DefaultTransport),
 			},
 			Timeout: config.DefaultTimeout,
 		}

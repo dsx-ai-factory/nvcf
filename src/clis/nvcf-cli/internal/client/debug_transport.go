@@ -25,6 +25,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"strings"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 const redactedValue = "[REDACTED]"
@@ -262,7 +264,7 @@ type hostHeaderTransport struct {
 //  3. Request targets apiURLHost and req.Host differs from req.URL.Host →
 //     caller explicitly set req.Host (e.g. invoke_host) → preserve.
 func (t *hostHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if t.apiURLHost == "" || req.URL == nil || req.URL.Host != t.apiURLHost {
+	if t.apiURLHost == "" || req.URL == nil || !httpsafe.SameHost(req.URL.Scheme, req.URL.Host, t.apiURLHost) {
 		if t.debug {
 			urlHost := ""
 			if req.URL != nil {
@@ -273,7 +275,7 @@ func (t *hostHeaderTransport) RoundTrip(req *http.Request) (*http.Response, erro
 		return t.base.RoundTrip(req)
 	}
 
-	if req.Host != "" && req.Host != req.URL.Host {
+	if req.Host != "" && !httpsafe.SameHost(req.URL.Scheme, req.Host, req.URL.Host) {
 		if t.debug {
 			log.Printf("DEBUG: Host header explicitly overridden by caller to %q (skipping api_host override %q)", req.Host, t.hostHeader)
 		}

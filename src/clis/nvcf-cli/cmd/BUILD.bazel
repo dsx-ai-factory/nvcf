@@ -59,6 +59,7 @@ go_library(
     importpath = "nvcf-cli/cmd",
     visibility = ["//visibility:public"],
     deps = [
+        "//src/clis/nvcf-cli/internal/httpsafe",
         "//src/clis/nvcf-cli/internal/agentskill",
         "//src/clis/nvcf-cli/internal/apikeys",
         "//src/clis/nvcf-cli/internal/client",

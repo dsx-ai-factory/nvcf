@@ -20,6 +20,7 @@ go_library(
     srcs = ["fingerprint.go"],
     importpath = "nvcf-cli/internal/selfhosted/auth",
     visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = ["//src/clis/nvcf-cli/internal/httpsafe"],
 )
 
 go_test(
