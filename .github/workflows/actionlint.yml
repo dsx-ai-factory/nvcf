@@ -13,6 +13,7 @@ on:
     branches: [main, 'release-**', 'release/**']
     paths:
       - ".github/workflows/**"
+      - ".github/actions/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
       - "tools/ci/test-codeql-fork-metadata"
@@ -20,6 +21,7 @@ on:
     branches: [main, 'release-**', 'release/**']
     paths:
       - ".github/workflows/**"
+      - ".github/actions/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
       - "tools/ci/test-codeql-fork-metadata"

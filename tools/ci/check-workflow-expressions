@@ -2,20 +2,24 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Fail when a workflow expands caller-chosen text into a run: script.
+# Fail when a workflow or composite action expands caller-chosen text into a
+# script.
 #
-# GitHub substitutes ${{ }} expressions into a run: block before the shell
-# parses it, so quoting in the script does not help: a tag name, branch name,
-# or dispatch input containing $(...) or a closing quote becomes shell code.
-# Such values must reach the script through env: and be read as "${VAR}".
+# GitHub substitutes ${{ }} expressions into a run: block, or into the script:
+# input of actions/github-script, before the shell or JavaScript parses it, so
+# quoting in the script does not help: a tag name, branch name, or dispatch
+# input containing $(...) or a closing quote becomes code. Such values must
+# reach the script through env: and be read as "${VAR}" (or process.env.VAR).
 #
 # actionlint flags the well-known untrusted fields (issue titles, pull request
-# bodies, head_ref) but not release tag names or workflow_dispatch inputs, so
-# this check covers every github.event field, github.head_ref, and inputs.
-# Numeric ids are allowed: GitHub sets them and they cannot hold shell syntax.
+# bodies, head_ref) but not release tag names, ref names or workflow_dispatch
+# inputs. This check treats every github.event field, ref and ref name,
+# head_ref, base_ref, and every input as caller-chosen, in dot or bracket
+# notation, including expressions that span lines. The only exceptions are the
+# numeric ids listed below, which GitHub sets.
 #
-# Usage: check-workflow-expressions [workflow-dir-or-file ...]
-# Default: .github/workflows under the repository root.
+# Usage: check-workflow-expressions [dir-or-file ...]
+# Default: .github/workflows and .github/actions under the repository root.
 
 set -euo pipefail
 
@@ -24,6 +28,9 @@ repo_root="$(cd "${script_dir}/../.." && pwd)"
 
 if [ "$#" -eq 0 ]; then
   set -- "${repo_root}/.github/workflows"
+  if [ -d "${repo_root}/.github/actions" ]; then
+    set -- "$@" "${repo_root}/.github/actions"
+  fi
 fi
 
 files=()
@@ -31,7 +38,7 @@ for target in "$@"; do
   if [ -d "${target}" ]; then
     while IFS= read -r f; do
       files+=("${f}")
-    done < <(find "${target}" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+    done < <(find "${target}" -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
   elif [ -f "${target}" ]; then
     files+=("${target}")
   else
@@ -45,59 +52,83 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 2
 fi
 
-# Prints file:line: expression for every untrusted reference inside a run:
-# script. A run: script is either a block scalar (run: | or run: >), which
-# continues while lines are indented deeper than the run: key, or the rest of
-# an inline run: line.
+# Prints file:line: expression for every untrusted reference inside a script.
+# A script is the value of a run: or script: key: either a block scalar, which
+# continues while lines are indented deeper than the key, or the rest of the
+# key's line. Each script is scanned as one string, so an expression that
+# spans lines is still seen.
 findings="$(awk '
   function indent(s) { match(s, /^ */); return RLENGTH }
-  function untrusted(ref) {
-    if (ref ~ /^github\.event\./) {
-      return ref !~ /\.(number|id|run_number|run_attempt)$/
-    }
-    return ref ~ /^github\.head_ref$/ || ref ~ /^inputs\./
+  function trusted_numeric(ref) {
+    return ref == "github.event.number" ||
+           ref == "github.event.pull_request.number" ||
+           ref == "github.event.issue.number" ||
+           ref == "github.event.workflow_run.id" ||
+           ref == "github.event.workflow_run.run_number" ||
+           ref == "github.event.workflow_run.run_attempt"
   }
-  function scan(text,    rest, expr, refs, ref) {
+  function untrusted(ref) {
+    if (ref ~ /^github\.event[.[]/) return !trusted_numeric(ref)
+    if (ref ~ /^github\[/) return 1
+    if (ref ~ /^inputs[.[]/) return 1
+    return ref == "github.head_ref" || ref == "github.base_ref" ||
+           ref == "github.ref" || ref == "github.ref_name"
+  }
+  function report(text, start,    rest, expr, refs, ref, offset, line, pre) {
     rest = text
+    offset = 0
     while (match(rest, /\$\{\{[^}]*\}\}/)) {
       expr = substr(rest, RSTART, RLENGTH)
+      pre = substr(text, 1, offset + RSTART - 1)
+      offset += RSTART + RLENGTH - 1
       rest = substr(rest, RSTART + RLENGTH)
+      line = start + gsub(/\n/, "\n", pre)
       refs = expr
-      while (match(refs, /[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_*-]+)+/)) {
+      while (match(refs, /[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_*-]+|\[[^]]*\])+/)) {
         ref = substr(refs, RSTART, RLENGTH)
         refs = substr(refs, RSTART + RLENGTH)
         if (untrusted(ref)) {
-          printf "%s:%d: %s\n", FILENAME, FNR, expr
+          gsub(/\n[ \t]*/, " ", expr)
+          printf "%s:%d: %s\n", FILENAME, line, expr
           break
         }
       }
     }
   }
-  FNR == 1 { inrun = 0 }
+  function flush() {
+    if (inscript) report(buf, bufline)
+    inscript = 0; buf = ""
+  }
+  FNR == 1 { flush() }
   {
-    if (inrun) {
-      if ($0 ~ /^[[:space:]]*$/) next
-      if (indent($0) > runind) { scan($0); next }
-      inrun = 0
+    if (inscript) {
+      if ($0 ~ /^[[:space:]]*$/ || indent($0) > keyind) { buf = buf "\n" $0; next }
+      flush()
     }
-    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$/) {
-      inrun = 1
+    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?(run|script):[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$/) {
       line = $0
-      sub(/-[[:space:]]+run:/, "  run:", line)
-      runind = indent(line)
+      sub(/-[[:space:]]+/, "  ", line)
+      keyind = indent(line)
+      inscript = 1; buf = ""; bufline = FNR
       next
     }
-    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[^[:space:]]/) {
-      scan($0)
+    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?(run|script):[[:space:]]*[^[:space:]]/) {
+      # An inline value may continue on deeper-indented lines (a plain or
+      # quoted multi-line scalar), so collect those too.
+      line = $0
+      sub(/-[[:space:]]+/, "  ", line)
+      keyind = indent(line)
+      inscript = 1; buf = $0; bufline = FNR
     }
   }
+  END { flush() }
 ' "${files[@]}")"
 
 if [ -n "${findings}" ]; then
-  echo "check-workflow-expressions: caller-chosen values expanded into run: scripts:" >&2
+  echo "check-workflow-expressions: caller-chosen values expanded into scripts:" >&2
   printf '%s\n' "${findings}" | sed "s#^${repo_root}/##" >&2
   echo "Pass each value through the step's env: and read it as \"\${VAR}\" in the script." >&2
   exit 1
 fi
 
-echo "check-workflow-expressions: ${#files[@]} workflow file(s) clean"
+echo "check-workflow-expressions: ${#files[@]} file(s) clean"

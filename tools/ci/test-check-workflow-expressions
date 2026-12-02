@@ -69,6 +69,74 @@ jobs:
           echo "${{ github.event.pull_request.title }}"
 EOF
 
+expect fail input-named-number 'github.event.inputs.number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event.inputs.number }}"
+EOF
+
+expect fail bracket-notation "github.event['release']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event['release']['tag_name'] }}"
+EOF
+
+expect fail bracket-input "inputs['tag']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ inputs['tag'] }}"
+EOF
+
+expect fail multiline-expression "${work_dir}/multiline-expression.yml:6:" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          set -eu
+          tag="${{
+            github.event.release.tag_name
+          }}"
+EOF
+
+expect fail ref-name 'github.ref_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./tools/ci/github-release tag "${{ github.ref_name }}"
+EOF
+
+expect fail base-ref 'github.base_ref' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: git fetch origin "${{ github.base_ref }}"
+EOF
+
+expect fail github-script 'github.event.pull_request.title' <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const title = "${{ github.event.pull_request.title }}";
+EOF
+
+mkdir -p "${work_dir}/actions/composite"
+cat > "${work_dir}/actions/composite/action.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: echo "${{ inputs.tag }}"
+EOF
+out="$("${check}" "${work_dir}/actions" 2>&1)" && fail "composite action: expected failure: ${out}"
+grep -Fq 'actions/composite/action.yml:5:' <<<"${out}" || fail "composite action: report lacks location: ${out}"
+
 expect pass through-env <<'EOF'
 jobs:
   bump:
