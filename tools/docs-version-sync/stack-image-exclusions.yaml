@@ -24,7 +24,6 @@
 # and URLs out of it.
 
 # pending-fix
-deploy/stacks/nvcf-compute-plane: {reason: pending-fix}
 deploy/stacks/self-managed: {reason: pending-fix}
 
 # dev-only

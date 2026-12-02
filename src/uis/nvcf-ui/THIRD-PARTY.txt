@@ -492,7 +492,7 @@ msw
   Notice:   Copyright (c) 2018-present Artem Zakharchenko
 
 orval
-  Version:  ^8.9.0
+  Version:  ^8.49.0
   License:  MIT
   Homepage: https://orval.dev
 
