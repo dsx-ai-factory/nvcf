@@ -270,7 +270,8 @@ func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []Pa
 func (m *Mutator) ownModelEnv(pod *corev1.Pod, main *corev1.Container) map[string]bool {
 	var own map[string]bool
 	for _, e := range m.cacheEnvVars(m.CacheDir) {
-		if classifyCacheEnv(e, m.CacheDir) != envModelPath {
+		// A root given with a trailing slash classifies as its clean form.
+		if classifyCacheEnv(e, path.Clean(m.CacheDir)) != envModelPath {
 			continue
 		}
 		var last *corev1.EnvVar

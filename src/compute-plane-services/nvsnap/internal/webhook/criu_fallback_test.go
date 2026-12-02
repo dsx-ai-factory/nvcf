@@ -264,6 +264,26 @@ func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
 	}
 }
 
+// A cachedir root configured with a trailing slash keeps the workload's
+// model path all the same.
+func TestCRIUFallbackKeepsTheModelPathWithASlashedRoot(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap/", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
+		CheckpointHostRoot: fbCheckpoints,
+		CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
+			return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+		}}
+	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
+	pod.Spec.Volumes = []corev1.Volume{{Name: "models", VolumeSource: corev1.VolumeSource{
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "model-cache"}}}}
+	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "models", MountPath: "/opt/models"}}
+	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/models"}}
+	got := admit(t, m, pod)
+	if v := fbEnv(got.Spec.Containers[0])["HF_HOME"]; v != "/opt/models" {
+		t.Errorf("HF_HOME %q with CacheDir %q, want the chart's /opt/models", v, m.CacheDir)
+	}
+}
+
 // A mount below the claim, or the cachedir's own over it, decides: the
 // path is not on the claim then.
 func TestCRIUFallbackModelPathUnderAnotherMount(t *testing.T) {
