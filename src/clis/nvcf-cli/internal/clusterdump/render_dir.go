@@ -24,13 +24,25 @@ import (
 
 // RenderDirectory writes the deep dump as a directory tree rooted at dir. Files
 // are written 0600 because a dump may contain sensitive material even after
-// redaction.
+// redaction. Every write is resolved beneath dir, so neither object names
+// from the cluster nor symlinks inside dir can place files outside it.
 func RenderDirectory(dir string, d Dump) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	return writeDumpTree(d, func(rel string, body []byte) error {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
+		name := filepath.FromSlash(rel)
+		if parent := filepath.Dir(name); parent != "." {
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
 		}
-		return os.WriteFile(full, body, 0o600)
+		return root.WriteFile(name, body, 0o600)
 	})
 }

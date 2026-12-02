@@ -79,17 +79,17 @@ func writeDumpTree(d Dump, sink fileSink) error {
 
 	for _, pl := range planes {
 		for _, r := range pl.p.Resources {
-			rel := path.Join(pl.dir, "namespaces", r.Namespace, r.Resource, r.Name+".yaml")
+			rel := path.Join(pl.dir, "namespaces", pathSegment(r.Namespace), pathSegment(r.Resource), pathSegment(r.Name)+".yaml")
 			if err := sink(rel, r.YAML); err != nil {
 				return err
 			}
 		}
 		for _, lg := range pl.p.PodLogs {
-			name := lg.Container + ".log"
+			name := pathSegment(lg.Container) + ".log"
 			if lg.Previous {
-				name = lg.Container + ".previous.log"
+				name = pathSegment(lg.Container) + ".previous.log"
 			}
-			rel := path.Join(pl.dir, "namespaces", lg.Namespace, "pods", lg.Pod, name)
+			rel := path.Join(pl.dir, "namespaces", pathSegment(lg.Namespace), "pods", pathSegment(lg.Pod), name)
 			body := lg.Body
 			if lg.Truncated {
 				body = append(append([]byte{}, body...), []byte(truncationNotice)...)
@@ -114,12 +114,12 @@ func writeDumpTree(d Dump, sink fileSink) error {
 			}
 		}
 		for _, sn := range pl.p.StuckNamespaces {
-			if err := sink(path.Join(pl.dir, "stuck-namespaces", sn.Name+".txt"), []byte(renderStuckNamespace(sn))); err != nil {
+			if err := sink(path.Join(pl.dir, "stuck-namespaces", pathSegment(sn.Name)+".txt"), []byte(renderStuckNamespace(sn))); err != nil {
 				return err
 			}
 		}
 		for _, h := range pl.p.HelmDetails {
-			base := path.Join(pl.dir, "helm", h.Namespace, h.Name)
+			base := path.Join(pl.dir, "helm", pathSegment(h.Namespace), pathSegment(h.Name))
 			if h.Manifest != "" {
 				if err := sink(path.Join(base, "manifest.yaml"), []byte(h.Manifest)); err != nil {
 					return err
@@ -162,6 +162,25 @@ func writeDumpTree(d Dump, sink fileSink) error {
 		}
 	}
 	return sink("upload.txt", []byte(up.String()))
+}
+
+// pathSegment turns a name reported by the cluster into a single safe path
+// component. Separators and NUL become "_", and the empty, "." and ".."
+// names are replaced so a component can never address a parent directory.
+func pathSegment(name string) string {
+	switch name {
+	case "", ".":
+		return "_"
+	case "..":
+		return "__"
+	}
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', 0:
+			return '_'
+		}
+		return r
+	}, name)
 }
 
 // renderICMSSummary formats the ICMSRequest triage table.
