@@ -583,6 +583,17 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		}
 		return false
 	}
+	nsg, err := c.a.namespaceGroupOf(ctx, pod, nil)
+	if err != nil {
+		c.namespaceGroupLogOnce(pod, err)
+		return true // tried again on the pod's next event; bounded by holdExpired
+	}
+	if nsg != nil && nsg.leader.UID != pod.UID {
+		// The namespace is one instance (criu_namespace_group.go): its
+		// leader decides for it and releases this pod with itself. It
+		// starts no capture of its own, so no one-pod record.
+		return true
+	}
 	if !rootfsonly.IsPodReady(pod) {
 		return true // not warm yet: nothing is decided
 	}
@@ -594,7 +605,7 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		return false
 	}
 	uri, size, ok := criuGroupCaptureLeader(pod)
-	if !ok || (size > 1 && !c.a.captureOptedIn(pod)) {
+	if !ok || ((size > 1 || nsg != nil) && !c.a.captureOptedIn(pod)) {
 		return false
 	}
 	if _, done := c.captureDecided.Load(pod.UID); done {
@@ -618,7 +629,7 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 		c.a.log.WithError(err).WithField("namespace", pod.Namespace).Warn("CRIU group capture: cannot read the namespace's scope")
 		return true // tried again on the pod's next event
 	}
-	if size == 1 {
+	if size == 1 && nsg == nil {
 		// One pod: its record is known now, so a captured configuration
 		// is not waited on again.
 		// Not when the record is an alias (a rank with companions: the
@@ -703,14 +714,28 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithError(err).Warn("CRIU group capture: cannot list the instance's pods")
 		return true
 	}
-	if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, pods.Items, log); skip {
-		return again
+	// A namespace captured as one group (criu_namespace_group.go) is every
+	// replica: the guards that keep one replica's capture from stopping
+	// what the others use do not apply to it.
+	nsg, err := a.namespaceGroupOf(ctx, leader, pods.Items)
+	if err != nil {
+		log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+		return true
+	}
+	if nsg != nil && nsg.leader.UID != leader.UID {
+		log.WithField("leader", nsg.leader.Name).Info("CRIU group capture: the namespace is one group, which another pod leads")
+		return true
+	}
+	if nsg == nil {
+		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, pods.Items, log); skip {
+			return again
+		}
 	}
 	// A rank the webhook never mutated is never one of the instance's ranks
 	// below: say so once, rather than wait for it as "not ready"
 	// (missed_ranks.go). Its replacement is admitted anew, so the capture
 	// is tried again on a later event.
-	if c.considerMissed(pods.Items, leader, size, log) {
+	if c.considerMissedOf(pods.Items, leader, size, nsg, log) {
 		// Not captured while that rank runs, however long: the instance
 		// serves meanwhile. A later attempt finds it serving and is
 		// skipped (holdForCapture).
@@ -719,9 +744,19 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// The ranks need not share one configuration: a Grove leader and its
 	// workers come from different templates. Pods of one template must.
-	ranks, err := instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, func(p *corev1.Pod) bool {
+	keep := func(p *corev1.Pod) bool {
 		return p.Annotations[cacheURIAnnotation] != "" && p.Annotations[webhook.CRIURestoreAnnotation] == "" && rootfsonly.IsPodReady(p)
-	})
+	}
+	var ranks []*corev1.Pod
+	if nsg != nil {
+		ranks, err = a.namespaceGroupRanks(ctx, nsg, keep)
+		if err == nil {
+			log = log.WithField("namespaceGroup", len(ranks))
+			log.WithField("ranks", len(ranks)).Info("CRIU group capture: the namespace is captured as one group of every GPU pod")
+		}
+	} else {
+		ranks, err = instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, keep)
+	}
 	if err == nil {
 		err = ranksAgreePerTemplate(ranks)
 	}
@@ -763,9 +798,12 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return c.companionsUnknown(ctx, criuGroupKeyDriver(instanceConfigURI(ranks), scope, drv), leader, len(ranks), err, log)
 	}
 	c.companionFailures.Delete(leader.UID)
-	why, err := a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0)
-	if err == nil && why == "" {
-		why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
+	var why string
+	if nsg == nil {
+		why, err = a.kubeSharedCompanions(ctx, leader, pods.Items, len(companions) > 0)
+		if err == nil && why == "" {
+			why, err = a.replicasShareCompanions(ctx, leader, pods.Items, lonePod(leader), len(companions) > 0, false)
+		}
 	}
 	if err != nil {
 		// Not read (a controller, the namespace's pods): tried again on the
@@ -811,7 +849,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	reconfigured := func(data map[string]string) bool {
 		return len(processConfigChanged(data, members0, len(ranks), companionContainers)) > 0
 	}
-	pooled := len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
+	pooled := nsg == nil && len(ranks) == 1 && len(companions) == 0 && kubeDiscoveryRank(ranks[0])
 	if pooled {
 		// Into the identity pool's next slot (identity_pool.go).
 		slot, ok := c.poolSlotForCapture(ctx, key, func(d map[string]string) bool {
@@ -892,13 +930,27 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		return false
 	}
 	// Again just before the instance is held: the namespace's scaling
-	// groups may have grown while the instance warmed up.
-	if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
-		return again
-	}
-	why, err = a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0)
-	if err == nil && why == "" {
-		why, err = a.replicasShareCompanions(ctx, leader, nil, lonePod(leader), len(companions) > 0, false)
+	// groups may have grown while the instance warmed up. A namespace
+	// group must still be the same pods.
+	if nsg != nil {
+		again, err := a.namespaceGroupOf(ctx, leader, nil)
+		if err != nil {
+			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+			return true
+		}
+		if !nsg.sameAs(again) {
+			log.Info("CRIU group capture: the namespace's GPU pods changed while it warmed up; tried again")
+			return true
+		}
+		why = ""
+	} else {
+		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
+			return again
+		}
+		why, err = a.kubeSharedCompanions(ctx, leader, nil, len(companions) > 0)
+		if err == nil && why == "" {
+			why, err = a.replicasShareCompanions(ctx, leader, nil, lonePod(leader), len(companions) > 0, false)
+		}
 	}
 	if err != nil {
 		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's pods")
@@ -987,36 +1039,25 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// The dump stopped the instance for good. Its replacements restore
 		// from the capture, which verifies it: until then, only they may.
 		data["state"], data["sourceNamespace"] = criuGroupStateVerifying, leader.Namespace
-		for i, r := range results {
-			data[fmt.Sprintf("checkpoint.%d", i)] = r.CheckpointID
-			data[fmt.Sprintf("node.%d", i)] = members[i].Spec.NodeName
-			if id := webhook.PodBundleID(members[i]); id != "" {
-				data[fmt.Sprintf("bundle.%d", i)] = id
-			}
-			if i >= len(ranks) {
-				data[fmt.Sprintf("companion.%d", i)] = "true"
-				data[fmt.Sprintf("container.%d", i)] = companionContainers[members[i].Name]
-				recordProcessConfig(data, i, members[i], companionContainers[members[i].Name], len(members))
-			} else {
-				recordRank(data, i, members[i], entrypoints[i], len(members))
-			}
-		}
-		if c.a.gpushareEnabledFor(ranks[0]) {
-			data["gpushare"] = "true"
-		}
-		recordUnusedVolumes(data, members, len(ranks), companionContainers, results, log)
-		if aliases != "" {
-			data["serviceAddrs"] = aliases
-		}
-		for k, v := range registrations {
-			data[k] = v
-		}
+		recordCaptured(data, captureOutcome{
+			ranks: ranks, members: members, results: results, entrypoints: entrypoints,
+			companionContainers: companionContainers, gpushare: c.a.gpushareEnabledFor(ranks[0]),
+			serviceAddrs: aliases, registrations: registrations, namespaceGroup: nsg,
+		}, log)
 		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
 	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
 	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
+		if nsg != nil {
+			// Before the aliases: an alias is not written over a real record.
+			rankKeys := make([]string, len(ranks))
+			for i := range ranks {
+				rankKeys[i] = criuGroupKeyDriver(uris[i], scope, drv)
+			}
+			c.retirePooledRecords(context.WithoutCancel(ctx), key, rankKeys, log)
+		}
 		c.writeGroupAliases(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), log)
 		nodes := make([]string, len(members))
 		for i, m := range members {
@@ -1026,6 +1067,51 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		go c.a.spreadSmallCheckpoints(context.WithoutCancel(ctx), results, nodes, log)
 	}, log)
 	return false
+}
+
+// captureOutcome is what a capture that dumped its instance keeps in
+// its group record.
+type captureOutcome struct {
+	ranks, members      []*corev1.Pod // members: the ranks, then the companions
+	results             []*CheckpointResult
+	entrypoints         []string // each rank's, JSON, or ""
+	companionContainers map[string]string
+	gpushare            bool
+	serviceAddrs        string
+	registrations       map[string]string
+	namespaceGroup      *namespaceGroup // nil but for a namespace's group
+}
+
+// recordCaptured writes the outcome of a capture that dumped every member
+// into data, its group record.
+func recordCaptured(data map[string]string, ci captureOutcome, log *logrus.Entry) {
+	for i, r := range ci.results {
+		data[fmt.Sprintf("checkpoint.%d", i)] = r.CheckpointID
+		data[fmt.Sprintf("node.%d", i)] = ci.members[i].Spec.NodeName
+		if id := webhook.PodBundleID(ci.members[i]); id != "" {
+			data[fmt.Sprintf("bundle.%d", i)] = id
+		}
+		if i >= len(ci.ranks) {
+			data[fmt.Sprintf("companion.%d", i)] = "true"
+			data[fmt.Sprintf("container.%d", i)] = ci.companionContainers[ci.members[i].Name]
+			recordProcessConfig(data, i, ci.members[i], ci.companionContainers[ci.members[i].Name], len(ci.members))
+		} else {
+			recordRank(data, i, ci.members[i], ci.entrypoints[i], len(ci.members))
+		}
+	}
+	if ci.gpushare {
+		data["gpushare"] = "true"
+	}
+	recordUnusedVolumes(data, ci.members, len(ci.ranks), ci.companionContainers, ci.results, log)
+	if ci.serviceAddrs != "" {
+		data["serviceAddrs"] = ci.serviceAddrs
+	}
+	for k, v := range ci.registrations {
+		data[k] = v
+	}
+	if ci.namespaceGroup != nil {
+		recordNamespaceGroup(data, ci.namespaceGroup)
+	}
 }
 
 // commitCapture writes data, a capture's outcome, over group record key,

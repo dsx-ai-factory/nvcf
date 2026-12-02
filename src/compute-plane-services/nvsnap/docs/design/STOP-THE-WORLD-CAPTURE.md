@@ -125,8 +125,31 @@ restore those instances as groups:
   live leader claimed alone. A claim left by a leader that is gone is taken
   over.
 
-Capturing every instance of a namespace, with its companions, as one group
-is future work.
+A disaggregated NVCF instance is captured as one group of its whole
+namespace, behind `agent.namespaceGroupCapture` (default off;
+`internal/agent/criu_namespace_group.go`). It applies to an `sr-*` function
+namespace whose GPU pods are all Grove PodClique pods, at least two of them
+use NIXL, and they run more than one role (prefill and decode):
+
+- The group is every GPU pod of the namespace, ordered by PodClique and the
+  pod's index in it, with the companions their connections find. The rules
+  above for several replicas do not apply to it: it is every replica.
+- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group), else
+  the first pod in that order. Only the leader captures. The other GPU pods
+  stay held until it decides and start no capture of their own.
+- The capture waits until every PodClique with GPUs runs all its pods, and
+  checks again just before the hold that the namespace's GPU pods are the
+  same.
+- The record says `namespaceGroup: "true"` and names each GPU rank's slot
+  (`rankSlot.<i>`: `<PodClique>/<index>`). Once it is published, the
+  finished one-pod records of the ranks' configurations (a prefill pod's
+  identity-pool slots) are retired, so the pods find the group's alias.
+
+Restoring such a group is not built yet, so the switch stays off outside test
+clusters. Until it is, admission finds the record's rank count differs from a
+replacement GPU pod's group size and starts the pod cold, and a companion
+placeholder is released once a GPU pod of its rollout starts cold
+(`considerCompanionPlaceholder`).
 
 ## Not covered
 

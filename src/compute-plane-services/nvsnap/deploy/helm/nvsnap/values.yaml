@@ -125,6 +125,15 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
+  # Capture a disaggregated NVCF instance (an sr-* function namespace whose
+  # Grove GPU pods of more than one role, prefill and decode, exchange KV
+  # over NIXL) as one group: every GPU pod of the namespace, led by decode
+  # rank 0, with the companions they use, instead of the decode gang alone
+  # and each prefill pod on its own. Other namespaces are captured as
+  # before. Only the capture side is built: its restore is not, so keep this
+  # off outside test clusters. docs/design/STOP-THE-WORLD-CAPTURE.md.
+  namespaceGroupCapture: false
+
   # Namespace label naming the tenant a namespace belongs to: a label your
   # platform stamps with the account or tenant id, one namespace users
   # cannot edit (NVCF: nca-id). Captures and caches are shared only between

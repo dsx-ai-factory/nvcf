@@ -125,6 +125,11 @@ rules:
   - apiGroups: ["grove.io"]
     resources: ["podcliquescalinggroups"]
     verbs: ["list"]
+  # A namespace captured as one group waits until every PodClique with GPUs
+  # runs all its pods (criu_namespace_group.go, agent.namespaceGroupCapture).
+  - apiGroups: ["grove.io"]
+    resources: ["podcliques"]
+    verbs: ["list"]
   # A Dynamo worker that registers through Kubernetes: its capture keeps
   # its DynamoWorkerMetadata, and its restore writes it again for the pod
   # it restores into; a placeholder that starts cold in place has it

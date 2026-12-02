@@ -15,6 +15,9 @@ package agent
 //     their restored replacements, which are never held, serve;
 //   - any other rank of a multi-pod instance, with its leader
 //     (releaseInstanceHold), since the leader decides for the instance;
+//   - any other GPU pod of a namespace captured as one group
+//     (criu_namespace_group.go), with the namespace's leader, or once that
+//     leader is not held;
 //   - a rank other than 0 whose leader is not held: a replacement of one
 //     rank of a running instance starts cold and is never captured;
 //   - any held pod past its limit (holdExpired), whatever else holds it:
@@ -81,7 +84,22 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 		c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
 		return
 	}
-	if o, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ranked && size > 1 && o > 0 {
+	nsg, err := c.a.namespaceGroupOf(ctx, pod, nil)
+	if err != nil {
+		c.namespaceGroupLogOnce(pod, err)
+		return // held; tried again on the pod's next event
+	}
+	if nsg != nil {
+		// The namespace is one instance (criu_namespace_group.go): its
+		// leader decides and releases its GPU pods with itself. A pod whose
+		// leader is not held has nothing to wait for.
+		if nsg.leader.UID != pod.UID {
+			if !capturehold.Held(nsg.leader) {
+				c.releaseCaptureHold(ctx, pod, "LeaderSettled", "the namespace's leader is not held for a capture")
+			}
+			return
+		}
+	} else if o, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ranked && size > 1 && o > 0 {
 		// Its leader decides for the instance and releases it with
 		// itself (releaseInstanceHold). A rank whose leader is not held
 		// (released, or admitted without the gate) has nothing to wait
@@ -139,7 +157,9 @@ func (c *criuAutoRestorer) releaseInstanceHold(ctx context.Context, leader *core
 		leader = cur
 	}
 	c.releaseCaptureHold(ctx, leader, reason, message)
-	if _, size, ranked := podRank(leader, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); !ranked || size < 2 {
+	_, size, ranked := podRank(leader, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+	multi := ranked && size >= 2
+	if !multi && !c.a.namespaceGroupCandidate(leader) {
 		return
 	}
 	pods, err := c.a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
@@ -148,9 +168,18 @@ func (c *criuAutoRestorer) releaseInstanceHold(ctx context.Context, leader *core
 			Warn("capture hold: cannot list the instance's pods to release them; each is released by its own node's agent")
 		return
 	}
+	// A namespace group's leader releases every GPU pod of it.
+	nsg, err := c.a.namespaceGroupOf(ctx, leader, pods.Items)
+	if err != nil {
+		c.a.log.WithError(err).WithField("pod", leader.Namespace+"/"+leader.Name).
+			Warn("capture hold: cannot tell the namespace's group; its other pods are released by their own nodes' agents")
+	}
+	if nsg != nil && nsg.leader.UID != leader.UID {
+		nsg = nil
+	}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.UID != leader.UID && groupMember(leader, p) && capturehold.Held(p) && p.DeletionTimestamp == nil {
+		if p.UID != leader.UID && ((multi && groupMember(leader, p)) || nsg.has(p)) && capturehold.Held(p) && p.DeletionTimestamp == nil {
 			c.releaseCaptureHold(ctx, p, reason, message)
 		}
 	}
