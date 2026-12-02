@@ -73,9 +73,12 @@ type podReadsRatePass struct {
 	// gets is the Pod GETs the API server received, failed ones included, by Pod name.
 	gets map[string]int
 	// posts is the updates posted to ICMS, accepted or not, and fromCache those not built from a
-	// successful live read: of a running instance, one without the Pod IP the API server holds; of a
-	// terminated instance, one the pass did not read live, or read while the API server was down.
+	// successful live read: of a running instance, one without the Pod IP the API server holds for
+	// that instance; of a terminated instance, one the pass did not read live, or read while the API
+	// server was down.
 	posts, fromCache int
+	// posted is the instances the pass posted, accepted or not.
+	posted []string
 	// terminatedGets is the Pod GETs of the terminated instances.
 	terminatedGets int
 	// staleness is the longest any instance has gone without a successful live read, or since the
@@ -90,17 +93,18 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 	// Refresh slots are aligned to the Unix epoch, so a fixed start makes every run the same.
 	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	passesPerInterval := int(podReadsReportInterval / podReadsPassInterval)
-	// The API server and the informer cache hold different Pod IPs, so a post shows which read built it.
-	const liveIP, cachedIP = "198.51.100.7", "198.51.100.8"
+	// Each Pod has its own IP, and the API server and the informer cache hold different ones, so a
+	// post shows which read of which Pod built it.
 	pods := make([]*corev1.Pod, 0, run.instances)
 	cachedPods := make([]*corev1.Pod, 0, run.instances)
-	running := map[string]bool{}
+	liveIPs := map[string]string{}
 	statuses := make([]nvcav2beta1.InstanceStatus, 0, run.instances)
 	for i := range run.instances {
 		name := fmt.Sprintf("%d-sr-5f0c2a7e-1b2d-4c3e-9f8a-0123456789ab", i)
-		running[name] = true
-		pods = append(pods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", liveIP))
-		cachedPods = append(cachedPods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", cachedIP))
+		liveIPs[name] = fmt.Sprintf("198.51.100.%d", i+1)
+		pods = append(pods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", liveIPs[name]))
+		cachedPods = append(cachedPods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100",
+			fmt.Sprintf("203.0.113.%d", i+1)))
 		// Instances last reported on different passes come due for a periodic report on different passes.
 		reportedAt := metav1.NewTime(start.Add(time.Duration(i%passesPerInterval)*podReadsPassInterval - podReadsReportInterval))
 		statuses = append(statuses, podReadsInstance(name, types.ICMSInstanceRunning, &reportedAt))
@@ -156,7 +160,8 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 		pass := podReadsRatePass{at: at, gets: livePodGets(client), posts: len(updates)}
 		client.ClearActions()
 		for _, upd := range updates {
-			if running[upd.InstanceID] {
+			pass.posted = append(pass.posted, upd.InstanceID)
+			if liveIP, ok := liveIPs[upd.InstanceID]; ok {
 				if !slices.Contains(upd.Payload.InstanceIPs, liveIP) {
 					pass.fromCache++
 				}
@@ -399,6 +404,25 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 						continue
 					}
 					assert.Less(t, p.staleness, instancePodRefreshWindow, "pass at %v: longest without a live read", p.at)
+				}
+			}
+			// Every instance whose post ICMS rejected during its outage is posted again, and accepted,
+			// within the first refresh window after ICMS recovers.
+			if tt.run.icmsDown.to > 0 {
+				rejected, acceptedAfter := map[string]bool{}, map[string]bool{}
+				for _, p := range passes {
+					for _, id := range p.posted {
+						switch {
+						case tt.run.icmsDown.contains(p.at):
+							rejected[id] = true
+						case recovering(tt.run.icmsDown, p.at):
+							acceptedAfter[id] = true
+						}
+					}
+				}
+				require.NotEmpty(t, rejected, "ICMS rejects posts during its outage")
+				for id := range rejected {
+					assert.True(t, acceptedAfter[id], "instance %s is posted again after ICMS recovers", id)
 				}
 			}
 			for _, w := range tt.windows {

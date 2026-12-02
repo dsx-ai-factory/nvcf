@@ -1375,6 +1375,40 @@ type podWatchGate struct {
 	mu      sync.Mutex
 	closed  bool
 	watches []*gatedPodWatch
+	// listHeld, while set, holds every LIST until it is closed, and listEntered receives when a LIST
+	// is held.
+	listHeld    chan struct{}
+	listEntered chan struct{}
+}
+
+// holdLists holds the informer's next LISTs until releaseLists.
+func (g *podWatchGate) holdLists() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.listHeld = make(chan struct{})
+	g.listEntered = make(chan struct{}, 1)
+}
+
+func (g *podWatchGate) releaseLists() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.listHeld != nil {
+		close(g.listHeld)
+		g.listHeld = nil
+	}
+}
+
+// waitForHeldList waits until a LIST is held.
+func (g *podWatchGate) waitForHeldList(t *testing.T) {
+	t.Helper()
+	g.mu.Lock()
+	entered := g.listEntered
+	g.mu.Unlock()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the informer did not LIST")
+	}
 }
 
 func newPodWatchGate(client kubernetes.Interface) *podWatchGate {
@@ -1391,6 +1425,20 @@ func (g *podWatchGate) Watch(options metav1.ListOptions) (watch.Interface, error
 
 // ListWithContext and WatchWithContext let the informer cancel its calls when it stops.
 func (g *podWatchGate) ListWithContext(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+	g.mu.Lock()
+	held, entered := g.listHeld, g.listEntered
+	g.mu.Unlock()
+	if held != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return g.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, options)
 }
 
@@ -1613,9 +1661,14 @@ func TestInstancePodReads_WatchExpiredRelistKeepsStatusCorrect(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, corev1.PodPending, stale.Status.Phase, "the stalled watch keeps the cache stale")
 
-	// The watch ends with an expired error; the informer relists.
+	// The watch ends with an expired error; the informer relists. A pass while the relist is still
+	// pending reads from the same stale cache and must not report existing Pods terminated either.
 	lists := podLists(client)
+	gate.holdLists()
 	gate.expire()
+	gate.waitForHeldList(t)
+	assertNotTerminated(t, runPodReadsPass(ctx, kb, req))
+	gate.releaseLists()
 	gate.waitForWatch(t)
 	assert.Greater(t, podLists(client), lists, "the informer relists after the expired watch")
 	var relistUpdates []map[string]types.ICMSRequestUpdateInfo
@@ -1793,15 +1846,18 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: RequestsNamespace}}, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	// The status loop's client runs beforeDelete, once, just before it sends a Pod DELETE.
+	// The status loop's client runs beforeDelete, once, just before it sends a Pod DELETE, and records
+	// the status code of every Pod DELETE in deleteCodes.
 	var (
 		hookMu       sync.Mutex
 		beforeDelete func()
+		deleteCodes  []int
 	)
 	loopCfg := rest.CopyConfig(cfg)
 	loopCfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
 		return podReadsRoundTripper(func(req *http.Request) (*http.Response, error) {
-			if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/pods/") {
+			isDelete := req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/pods/")
+			if isDelete {
 				hookMu.Lock()
 				hook := beforeDelete
 				beforeDelete = nil
@@ -1810,7 +1866,13 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 					hook()
 				}
 			}
-			return rt.RoundTrip(req)
+			resp, err := rt.RoundTrip(req)
+			if isDelete && err == nil {
+				hookMu.Lock()
+				deleteCodes = append(deleteCodes, resp.StatusCode)
+				hookMu.Unlock()
+			}
+			return resp, err
 		})
 	}
 	loopClient, err := kubernetes.NewForConfig(loopCfg)
@@ -1838,14 +1900,17 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 		name       string
 		change     func(t *testing.T, name string)
 		wantPurged bool
+		// wantDeletes is the status codes of the Pod DELETEs the purge sends, in order.
+		wantDeletes []int
 	}{
-		{name: "the Pod as read is purged", wantPurged: true},
+		{name: "the Pod as read is purged", wantPurged: true, wantDeletes: []int{http.StatusOK}},
 		{
 			name: "a replacement Pod with the same name is kept",
 			change: func(t *testing.T, name string) {
 				require.NoError(t, admin.CoreV1().Pods(RequestsNamespace).Delete(ctx, name, metav1.DeleteOptions{}))
 				createEnvtestPod(ctx, t, admin, name, running)
 			},
+			wantDeletes: []int{http.StatusConflict},
 		},
 		{
 			name: "a Pod that recovered after it was read is kept",
@@ -1856,6 +1921,7 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 				_, err = admin.CoreV1().Pods(RequestsNamespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			},
+			wantDeletes: []int{http.StatusConflict},
 		},
 		{
 			// The API server rejects the delete for the resourceVersion it no longer has, and the
@@ -1867,7 +1933,8 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 					metav1.PatchOptions{})
 				require.NoError(t, err)
 			},
-			wantPurged: true,
+			wantPurged:  true,
+			wantDeletes: []int{http.StatusConflict, http.StatusOK},
 		},
 	}
 	for i, tc := range purgeCases {
@@ -1880,15 +1947,20 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 					assert.Equal(c, pod.ResourceVersion, cached.ResourceVersion)
 				}
 			}, 5*time.Second, 10*time.Millisecond)
+			hookMu.Lock()
+			deleteCodes = nil
 			if tc.change != nil {
-				hookMu.Lock()
 				beforeDelete = func() { tc.change(t, name) }
-				hookMu.Unlock()
 			}
+			hookMu.Unlock()
 			reportedAt := metav1.Now()
 			req := podReadsRequest(podReadsInstance(name, types.ICMSInstanceStarted, &reportedAt))
 
 			updates := runPodReadsPass(ctx, kb, req)
+
+			hookMu.Lock()
+			assert.Equal(t, tc.wantDeletes, deleteCodes, "Pod DELETE status codes")
+			hookMu.Unlock()
 
 			live, err := admin.CoreV1().Pods(RequestsNamespace).Get(ctx, name, metav1.GetOptions{})
 			if tc.wantPurged {
