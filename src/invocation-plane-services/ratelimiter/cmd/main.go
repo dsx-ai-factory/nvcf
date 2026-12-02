@@ -94,6 +94,10 @@ const metricsAddr = "0.0.0.0:7776"
 // kubectl port-forward.
 const olricStatsAddr = "127.0.0.1:6061"
 
+// pprofAddr serves the unauthenticated profiling endpoints. It binds to
+// loopback for the same reason as olricStatsAddr.
+const pprofAddr = "127.0.0.1:6060"
+
 func setupMetrics(addr string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -109,8 +113,8 @@ func setupPprof() {
 	pprofMux := http.NewServeMux()
 	pprofMux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
 	go func() {
-		zap.L().Info("Starting pprof server on :6060")
-		err := http.ListenAndServe("0.0.0.0:6060", pprofMux)
+		zap.L().Info("Starting pprof server", zap.String("addr", pprofAddr))
+		err := http.ListenAndServe(pprofAddr, pprofMux)
 		if err != nil {
 			zap.L().Error("pprof server failed", zap.Error(err))
 		}
