@@ -31,6 +31,7 @@ The GPU tool runs two operations inside the vLLM processes, through the gpushare
   2. The engine restarts its side-channel listener, at `IP` when given, and takes requests again.
 
 Connectors handled:
+
 - **Pull (`NixlPullConnector`, READ)** and **push (`NixlPushConnector`, WRITE)**. In push mode the pause also waits for the writer thread's work (WRITEs in flight, receives a decode engine waits on, a prefill's finished blocks awaiting a decode engine's registration, and the queues that feed the thread, plus the scheduler's `has_pending_push_work()`), then stops the writer thread (5 s limit) before the connector is shut down. Registrations from decode engines that match no finished prefill are dropped, and counted in the tool's reply: vLLM keeps one whose request the prefill engine aborted forever, so waiting on them would never end. The new connector at resume starts its own writer thread, and peers handshake with it afresh.
 - **The connector itself, or the one NIXL child of a `MultiConnector`** (nested ones too). Other children, CPU offload for example, hold no RDMA and are left alone. Two NIXL children are refused.
 - KV in GPU memory only.
