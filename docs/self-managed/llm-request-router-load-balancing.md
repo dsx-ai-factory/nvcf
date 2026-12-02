@@ -357,7 +357,7 @@ filters:
         - x-stargate-max-wait-ms
 ```
 
-When the LLM API Gateway sets `STARGATE_MAX_CLIENT_WAIT`, it caps
+When `STARGATE_MAX_CLIENT_WAIT` is at least `1ms`, the LLM API Gateway caps
 `x-max-wait-ms` on `/v1/chat/completions` before Stargate and asks Stargate to
 skip clusters that cannot start the request in time. To let callers set a wait
 budget there, do not remove `x-max-wait-ms` on that path.
