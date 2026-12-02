@@ -121,13 +121,17 @@ int fake_gid_queries(void) { return gid_queries; }  /* GID table reads, either c
 void fake_move(void) { epoch++; counter[0] = 0; counter[1] = 50; }
 
 /* Knobs for the white-box cases (test_ibv.py PROBE). */
-static int port_block, port_in, fail_marker, fail_init, fail_destroy, err_opcode, async_calls, live_pds;
+static int modify_block, modify_in, gid_fail, port_block, port_in, fail_marker, fail_init, fail_destroy, err_opcode, async_calls, live_pds;
 static uint32_t next_lkey;
 static struct fqp *event_qp;
 /* on: a port query stays in the provider until it is turned off. */
 void fake_port_block(int on) { __atomic_store_n(&port_block, on, __ATOMIC_SEQ_CST); }
 int fake_port_in(void) { return __atomic_load_n(&port_in, __ATOMIC_SEQ_CST); }  /* port queries in the provider */
 void fake_fail_marker(int nth) { fail_marker = nth; }   /* the nth fence write's post fails */
+/* on: a move to RTR stays in the provider until it is turned off. */
+void fake_modify_block(int on) { __atomic_store_n(&modify_block, on, __ATOMIC_SEQ_CST); }
+int fake_modify_in(void) { return __atomic_load_n(&modify_in, __ATOMIC_SEQ_CST); }
+void fake_gid_fail(int n) { gid_fail = n; }             /* the next n ibv_query_gid calls fail */
 void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to INIT fail */
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
@@ -276,7 +280,7 @@ static void gid_at(struct ibv_context *c, int i, union ibv_gid *g)
     if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[14] = di(c); g->raw[15] = i; return; }
     gid_of(epoch, di(c), g);
 }
-int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g) { (void)p; gid_queries++; gid_at(c, i, g); return 0; }
+int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g) { (void)p; gid_queries++; if (gid_fail && gid_fail--) return EIO; gid_at(c, i, g); return 0; }
 /* ibv_query_gid_ex (rdma-core's inline calls this): the entry and its type.
  * Built with NO_GID_EX: a libibverbs older than rdma-core 32, without it. */
 #ifndef NO_GID_EX
@@ -331,6 +335,11 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
     struct fqp *q = (struct fqp *)qp;
+    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_RTR && __atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) usleep(1000);
+        __atomic_sub_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
+    }
     if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_INIT && fail_init) { fail_init--; return EINVAL; }
     /* The state machine's order: RTR only from INIT, RTS only from RTR. */
     if ((mask & IBV_QP_STATE) && ((a->qp_state == IBV_QPS_RTR && q->q.state != IBV_QPS_INIT) ||
@@ -547,6 +556,7 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
+FK(void, fake_modify_block, int); FK(int, fake_modify_in, void); FK(void, fake_gid_fail, int);
 FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
@@ -554,6 +564,7 @@ FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_s
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
+    G(fake_modify_block); G(fake_modify_in); G(fake_gid_fail);
     G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
@@ -747,6 +758,17 @@ static int sus_rc;
 static void *suspend_t(void *a) { (void)a; sus_rc = nvsnap_ibv_suspend(rep, sizeof(rep)); return NULL; }
 static void *open_t(void *a) { (void)a; nvsnap_ibv_open(); return NULL; }
 static int fence_rc;
+static struct ibv_qp *rtr_qp;
+static uint32_t rtr_dest;
+static int rtr_rc;
+static void *rtr_t(void *a)
+{
+    (void)a;
+    struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = rtr_dest,
+                             .ah_attr = { .is_global = 1, .dlid = 1, .port_num = 1, .grh = { .sgid_index = 4 } } };
+    rtr_rc = ibv_modify_qp(rtr_qp, &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+    return NULL;
+}
 static void *fence_t(void *a) { (void)a; __atomic_store_n(&fence_rc, nvsnap_ibv_fence(rep, sizeof(rep)), __ATOMIC_SEQ_CST); return NULL; }
 static struct ibv_async_event ev;
 static int got_event;
@@ -860,6 +882,47 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "rtrfence") || !strcmp(c, "rtrgidfail")) {
+        /* NCCL connects a new queue pair qc to qd with GID index 4, which
+         * nothing has read yet. rtrfence: the move to RTR is in the provider
+         * when a fence starts; once the fence has accepted, the address of
+         * qc must be recorded (the exchange sends it). rtrgidfail: the GID
+         * cannot be read after the move; the fence must refuse. */
+        up(1);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        ibv_modify_qp(qd, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        rtr_qp = qc; rtr_dest = qd->qp_num;
+        struct vctx *vc = (struct vctx *)ctx;
+        if (!strcmp(c, "rtrgidfail")) {
+            fake_gid_fail(1);
+            rtr_t(NULL);
+            int f = nvsnap_ibv_fence(rep, sizeof(rep));
+            printf("modify=%d fence=%d\n", rtr_rc, f);
+            printf("reply: %s\n", rep);
+            nvsnap_ibv_open();
+            return 0;
+        }
+        fake_modify_block(1);
+        pthread_create(&t, NULL, rtr_t, NULL);
+        for (int i = 0; i < 5000 && !fake_modify_in(); i++) usleep(1000);
+        fence_rc = 99;
+        pthread_create(&t2, NULL, fence_t, NULL);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        fake_modify_block(0);
+        pthread_join(t2, NULL);
+        int cached = 0;
+        pthread_mutex_lock(&omu);
+        for (int i = 0; i < vc->n_gids; i++) cached |= vc->gids[i].port == 1 && vc->gids[i].index == 4;
+        pthread_mutex_unlock(&omu);
+        printf("fence=%d recorded=%d\n", fence_rc, cached);
+        nvsnap_ibv_open();
+        pthread_join(t, NULL);
         return 0;
     }
     if (!strcmp(c, "failedwc")) {
@@ -1811,6 +1874,17 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["fence"], "0", out)
         self.assertEqual(out["fence_again"], "0", out)
         self.assertEqual(out["markers_to_nccl"], "0", "a fence write's completion went to NCCL")
+
+    def test_address_of_a_queue_pair_connecting_during_the_fence_is_recorded(self):
+        out = self.probe("rtrfence")
+        self.assertEqual(out["fence"], "0", self.probe_stdout)
+        self.assertEqual(out["recorded"], "1", "the fence accepted a queue pair at RTR whose GID was not recorded")
+
+    def test_address_that_cannot_be_read_refuses_the_checkpoint(self):
+        out = self.probe("rtrgidfail")
+        self.assertEqual(out["modify"], "0", self.probe_stdout)
+        self.assertNotEqual(out["fence"], "0", "a queue pair whose GID could not be read was checkpointed")
+        self.assertIn("address", self.probe_stdout)
 
     def test_failed_completion_refuses_the_checkpoint(self):
         out = self.probe("failedwc")
