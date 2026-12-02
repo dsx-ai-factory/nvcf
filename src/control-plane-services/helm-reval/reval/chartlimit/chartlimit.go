@@ -15,20 +15,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package chartlimit bounds the OCI blob bytes that Helm downloads for one
-// chart pull.
+// Package chartlimit bounds the OCI content that Helm downloads for one chart
+// pull.
 //
-// Helm's registry client copies every blob with an allowed media type into an
-// in-memory store and then reads the chart layer out of it again. ORAS grows
-// each buffer by doubling, so a copy can hold up to twice the blob size. The
-// Transport rejects a blob above the per-blob limit and stops a pull whose
-// blobs together exceed the per-pull limit, before Helm buffers the excess.
+// Helm's registry client copies every blob and manifest with an allowed media
+// type into an in-memory store, following manifest successors, and then reads
+// the chart layer out of it again. ORAS grows each buffer by doubling, so a
+// copy can hold up to twice the content size. The Transport rejects a blob
+// above the per-blob limit and stops a pull whose blobs and manifests together
+// exceed the per-pull limit, before Helm buffers the excess.
 package chartlimit
 
 import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -42,7 +44,7 @@ const (
 	// below 128 MiB.
 	DefaultMaxBlobBytes int64 = 32 * 1024 * 1024
 	// PullAllowanceBytes is added to the per-blob limit when no per-pull
-	// limit is set. It covers the chart config and provenance blobs.
+	// limit is set. It covers the manifest, chart config and provenance.
 	PullAllowanceBytes int64 = 1024 * 1024
 )
 
@@ -54,7 +56,7 @@ const (
 // ErrTooLarge matches every *LimitError with errors.Is.
 var ErrTooLarge = errors.New("OCI chart content exceeds the size limit")
 
-// LimitError reports a rejected blob. Bytes is the declared or accumulated
+// LimitError reports rejected content. Bytes is the declared or accumulated
 // size, or -1 when the registry sent no length.
 type LimitError struct {
 	Scope string
@@ -74,7 +76,7 @@ func (e *LimitError) Is(target error) bool { return target == ErrTooLarge }
 
 // Limits configures a Transport. Zero or negative values select defaults:
 // MaxBlobBytes falls back to DefaultMaxBlobBytes and MaxPullBytes to
-// MaxBlobBytes plus PullAllowanceBytes.
+// MaxBlobBytes plus PullAllowanceBytes, saturating at math.MaxInt64.
 type Limits struct {
 	MaxBlobBytes int64
 	MaxPullBytes int64
@@ -85,20 +87,39 @@ func (l Limits) withDefaults() Limits {
 		l.MaxBlobBytes = DefaultMaxBlobBytes
 	}
 	if l.MaxPullBytes <= 0 {
-		l.MaxPullBytes = l.MaxBlobBytes + PullAllowanceBytes
+		l.MaxPullBytes = saturatingAdd(l.MaxBlobBytes, PullAllowanceBytes)
 	}
 	return l
 }
 
-// Transport limits OCI blob downloads, including redirect hops to blob
-// storage. A response whose Content-Length exceeds a limit is closed without
-// being read; a response without a length stops one byte past the limit.
+// saturatingAdd adds two non-negative values, capping at math.MaxInt64.
+func saturatingAdd(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+type route int
+
+const (
+	routeOther route = iota
+	routeBlob
+	routeManifest
+)
+
+// Transport limits the OCI blob and manifest downloads of a chart pull,
+// including redirect hops to blob storage. Blobs count against the per-blob
+// limit; blobs and manifests both count against the per-pull limit. A
+// response whose Content-Length exceeds a limit is closed without being read;
+// a response without a length never hands the caller bytes past the limit.
 // Use one Transport per chart pull, or call Reset before each pull.
 type Transport struct {
 	next   http.RoundTripper
 	limits Limits
 
-	mu   sync.Mutex
+	mu sync.Mutex
+	// used counts reserved bytes and never exceeds limits.MaxPullBytes.
 	used int64
 }
 
@@ -118,80 +139,105 @@ func (t *Transport) Reset() {
 
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
-	if err != nil || resp.StatusCode != http.StatusOK || !isBlobGet(req) {
+	if err != nil || resp.StatusCode != http.StatusOK {
 		return resp, err
+	}
+	var perItem int64
+	switch classify(req) {
+	case routeBlob:
+		perItem = t.limits.MaxBlobBytes
+	case routeManifest:
+		// ORAS applies its own metadata limit per manifest; only the
+		// per-pull budget is enforced here.
+		perItem = math.MaxInt64
+	default:
+		return resp, nil
 	}
 	host := originalRequest(req).URL.Host
 	if size := resp.ContentLength; size >= 0 {
-		if lerr := t.reserve(host, size); lerr != nil {
+		if lerr := t.reserve(host, size, perItem); lerr != nil {
 			_ = resp.Body.Close()
 			return nil, lerr
 		}
 		return resp, nil
 	}
-	resp.Body = &limitedBody{t: t, body: resp.Body, host: host, blobRemaining: t.limits.MaxBlobBytes}
+	resp.Body = &limitedBody{t: t, body: resp.Body, host: host, itemLimit: perItem, itemRemaining: perItem}
 	return resp, nil
 }
 
-// reserve charges a declared blob size against both limits.
-func (t *Transport) reserve(host string, size int64) error {
-	if size > t.limits.MaxBlobBytes {
-		return &LimitError{Scope: ScopeBlob, Host: host, Bytes: size, Limit: t.limits.MaxBlobBytes}
+// reserve charges a declared size against the per-item and per-pull limits.
+func (t *Transport) reserve(host string, size, itemLimit int64) error {
+	if size > itemLimit {
+		return &LimitError{Scope: ScopeBlob, Host: host, Bytes: size, Limit: itemLimit}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.used+size > t.limits.MaxPullBytes {
-		return &LimitError{Scope: ScopePull, Host: host, Bytes: t.used + size, Limit: t.limits.MaxPullBytes}
+	if size > t.limits.MaxPullBytes-t.used {
+		return &LimitError{Scope: ScopePull, Host: host, Bytes: saturatingAdd(t.used, size), Limit: t.limits.MaxPullBytes}
 	}
 	t.used += size
 	return nil
 }
 
-func (t *Transport) pullRemaining() int64 {
+// take reserves up to want bytes of the per-pull budget and returns how many
+// were granted.
+func (t *Transport) take(want int64) int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.limits.MaxPullBytes - t.used
+	granted := min(want, t.limits.MaxPullBytes-t.used)
+	t.used += granted
+	return granted
 }
 
-// charge records n streamed bytes and reports whether the pull limit holds.
-func (t *Transport) charge(n int64) bool {
+// refund returns reserved bytes that were not read.
+func (t *Transport) refund(n int64) {
+	if n <= 0 {
+		return
+	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.used += n
-	return t.used <= t.limits.MaxPullBytes
+	t.used -= n
+	t.mu.Unlock()
 }
 
+// limitedBody reserves budget before each read, so concurrent bodies can
+// never hand their callers more than the per-pull limit in total. A body
+// whose reservation comes back empty while others still hold unread
+// reservations fails closed.
 type limitedBody struct {
 	t             *Transport
 	body          io.ReadCloser
 	host          string
-	blobRemaining int64
+	itemLimit     int64
+	itemRemaining int64
 }
 
 func (b *limitedBody) Read(p []byte) (int, error) {
-	allowed := min(int64(len(p)), b.blobRemaining, b.t.pullRemaining())
-	if allowed <= 0 {
-		// Probe one byte to tell content that ends at the limit from more.
-		var probe [1]byte
-		n, err := b.body.Read(probe[:])
-		if n > 0 {
-			return 0, b.exceeded()
-		}
-		return 0, err
+	if len(p) == 0 {
+		return 0, nil
 	}
-	n, err := b.body.Read(p[:allowed])
-	b.blobRemaining -= int64(n)
-	if !b.t.charge(int64(n)) {
-		return n, &LimitError{Scope: ScopePull, Host: b.host, Bytes: -1, Limit: b.t.limits.MaxPullBytes}
+	want := min(int64(len(p)), b.itemRemaining)
+	if want == 0 {
+		return 0, b.probe(&LimitError{Scope: ScopeBlob, Host: b.host, Bytes: -1, Limit: b.itemLimit})
 	}
+	granted := b.t.take(want)
+	if granted == 0 {
+		return 0, b.probe(&LimitError{Scope: ScopePull, Host: b.host, Bytes: -1, Limit: b.t.limits.MaxPullBytes})
+	}
+	n, err := b.body.Read(p[:granted])
+	b.t.refund(granted - int64(n))
+	b.itemRemaining -= int64(n)
 	return n, err
 }
 
-func (b *limitedBody) exceeded() error {
-	if b.blobRemaining <= 0 {
-		return &LimitError{Scope: ScopeBlob, Host: b.host, Bytes: -1, Limit: b.t.limits.MaxBlobBytes}
+// probe reads one byte to tell content that ends at the limit from more. The
+// byte is discarded: past the limit, the body fails with lerr.
+func (b *limitedBody) probe(lerr *LimitError) error {
+	var one [1]byte
+	n, err := b.body.Read(one[:])
+	if n > 0 {
+		return lerr
 	}
-	return &LimitError{Scope: ScopePull, Host: b.host, Bytes: -1, Limit: b.t.limits.MaxPullBytes}
+	return err
 }
 
 func (b *limitedBody) Close() error { return b.body.Close() }
@@ -199,29 +245,44 @@ func (b *limitedBody) Close() error { return b.body.Close() }
 // digestPattern is the OCI image spec digest grammar.
 var digestPattern = regexp.MustCompile(`^[a-z0-9]+(?:[+._-][a-z0-9]+)*:[a-zA-Z0-9=_-]+$`)
 
-// isBlobGet reports whether the request, or the request that redirected to
-// it, is a GET on the OCI distribution route /v2/<name>/blobs/<digest>.
-// Repository names may themselves contain "blobs" or "uploads" segments, so
-// only the last two path segments are inspected.
-func isBlobGet(req *http.Request) bool {
+// tagPattern is the OCI distribution spec tag grammar.
+var tagPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`)
+
+// classify reports which OCI distribution route a GET targets, following a
+// redirect back to the original request. Only /v2/<name>/blobs/<digest> and
+// /v2/<name>/manifests/<reference> count. Repository names may themselves
+// contain "blobs", "manifests" or "uploads" segments, so only the last two
+// path segments are inspected.
+func classify(req *http.Request) route {
 	orig := originalRequest(req)
 	if orig.Method != http.MethodGet {
-		return false
+		return routeOther
 	}
 	rest, ok := strings.CutPrefix(orig.URL.Path, "/v2/")
 	if !ok {
-		return false
+		return routeOther
 	}
 	segs := strings.Split(rest, "/")
-	if len(segs) < 3 || segs[len(segs)-2] != "blobs" || !digestPattern.MatchString(segs[len(segs)-1]) {
-		return false
+	if len(segs) < 3 {
+		return routeOther
 	}
 	for _, s := range segs[:len(segs)-2] {
 		if s == "" {
-			return false
+			return routeOther
 		}
 	}
-	return true
+	ref := segs[len(segs)-1]
+	switch segs[len(segs)-2] {
+	case "blobs":
+		if digestPattern.MatchString(ref) {
+			return routeBlob
+		}
+	case "manifests":
+		if digestPattern.MatchString(ref) || tagPattern.MatchString(ref) {
+			return routeManifest
+		}
+	}
+	return routeOther
 }
 
 func originalRequest(req *http.Request) *http.Request {

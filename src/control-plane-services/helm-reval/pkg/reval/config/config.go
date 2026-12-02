@@ -40,8 +40,8 @@ type RevalConfig struct {
 	PreserveAnnotations []string `mapstructure:"preserve-annotations"`
 	// Largest OCI blob, such as a chart layer, accepted while pulling a chart.
 	MaxOCIChartBlobBytes int64 `mapstructure:"max-oci-chart-blob-bytes" default:"33554432" usage:"Largest OCI chart blob in bytes that is downloaded; larger chart layers are rejected before they are buffered"`
-	// Largest total of OCI blobs accepted for one chart pull.
-	MaxOCIChartPullBytes int64 `mapstructure:"max-oci-chart-pull-bytes" default:"0" usage:"Largest total in bytes of the OCI blobs downloaded for one chart pull; 0 uses max-oci-chart-blob-bytes plus 1 MiB"`
+	// Largest total of OCI blobs and manifests accepted for one chart pull.
+	MaxOCIChartPullBytes int64 `mapstructure:"max-oci-chart-pull-bytes" default:"0" usage:"Largest total in bytes of the OCI blobs and manifests downloaded for one chart pull; 0 uses max-oci-chart-blob-bytes plus 1 MiB"`
 }
 
 type TracingConfig struct {

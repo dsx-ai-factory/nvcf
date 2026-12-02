@@ -25,11 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -73,32 +76,56 @@ func newRequest(t *testing.T, method, path string) *http.Request {
 
 func blobPath(repo string) string { return "/v2/" + repo + "/blobs/" + testDigest }
 
-func TestIsBlobGet(t *testing.T) {
+// okTransport answers every request with an empty 200 response whose
+// declared length the test sets per request through fetchDeclared.
+func okTransport() http.RoundTripper {
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		size, _ := strconv.ParseInt(req.Header.Get("X-Test-Length"), 10, 64)
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: size, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})
+}
+
+func fetchDeclared(t *testing.T, transport http.RoundTripper, path string, size int64) error {
+	t.Helper()
+	req := newRequest(t, http.MethodGet, path)
+	req.Header.Set("X-Test-Length", strconv.FormatInt(size, 10))
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func TestClassify(t *testing.T) {
 	tests := []struct {
 		name   string
 		method string
 		path   string
-		want   bool
+		want   route
 	}{
-		{"blob download", http.MethodGet, blobPath("charts/test"), true},
-		{"repository named with blobs/uploads segments", http.MethodGet, blobPath("team/blobs/uploads/chart"), true},
-		{"repository named blobs", http.MethodGet, blobPath("blobs"), true},
-		{"digest with registered algorithm separator", http.MethodGet, "/v2/charts/test/blobs/sha256+b64u:YWJj", true},
-		{"manifest", http.MethodGet, "/v2/charts/test/manifests/1.0.0", false},
-		{"manifest in repository containing blobs", http.MethodGet, "/v2/team/blobs/manifests/1.0.0", false},
-		{"manifest by digest in repository containing blobs", http.MethodGet, "/v2/team/blobs/chart/manifests/" + testDigest, false},
-		{"upload session status", http.MethodGet, "/v2/charts/test/blobs/uploads/0f3b7a3c", false},
-		{"upload in repository containing blobs", http.MethodPatch, "/v2/team/blobs/uploads/chart/blobs/uploads/0f3b7a3c", false},
-		{"blob route with another method", http.MethodHead, blobPath("charts/test"), false},
-		{"blob route without a digest", http.MethodGet, "/v2/charts/test/blobs/latest", false},
-		{"blob route without a repository", http.MethodGet, "/v2/blobs/" + testDigest, false},
-		{"empty repository segment", http.MethodGet, "/v2/charts//blobs/" + testDigest, false},
-		{"not the distribution API", http.MethodGet, "/charts/test/blobs/" + testDigest, false},
-		{"tag list", http.MethodGet, "/v2/charts/test/tags/list", false},
+		{"blob download", http.MethodGet, blobPath("charts/test"), routeBlob},
+		{"repository named with blobs/uploads segments", http.MethodGet, blobPath("team/blobs/uploads/chart"), routeBlob},
+		{"repository named blobs", http.MethodGet, blobPath("blobs"), routeBlob},
+		{"repository named with a manifests segment", http.MethodGet, blobPath("team/manifests"), routeBlob},
+		{"digest with registered algorithm separator", http.MethodGet, "/v2/charts/test/blobs/sha256+b64u:YWJj", routeBlob},
+		{"manifest by tag", http.MethodGet, "/v2/charts/test/manifests/1.0.0", routeManifest},
+		{"manifest in repository containing blobs", http.MethodGet, "/v2/team/blobs/manifests/1.0.0", routeManifest},
+		{"manifest by digest in repository containing blobs", http.MethodGet, "/v2/team/blobs/chart/manifests/" + testDigest, routeManifest},
+		{"manifest with an invalid reference", http.MethodGet, "/v2/charts/test/manifests/-bad", routeOther},
+		{"manifest with another method", http.MethodHead, "/v2/charts/test/manifests/1.0.0", routeOther},
+		{"upload session status", http.MethodGet, "/v2/charts/test/blobs/uploads/0f3b7a3c", routeOther},
+		{"upload in repository containing blobs", http.MethodPatch, "/v2/team/blobs/uploads/chart/blobs/uploads/0f3b7a3c", routeOther},
+		{"blob route with another method", http.MethodHead, blobPath("charts/test"), routeOther},
+		{"blob route without a digest", http.MethodGet, "/v2/charts/test/blobs/latest", routeOther},
+		{"blob route without a repository", http.MethodGet, "/v2/blobs/" + testDigest, routeOther},
+		{"empty repository segment", http.MethodGet, "/v2/charts//blobs/" + testDigest, routeOther},
+		{"not the distribution API", http.MethodGet, "/charts/test/blobs/" + testDigest, routeOther},
+		{"tag list", http.MethodGet, "/v2/charts/test/tags/list", routeOther},
+		{"referrers", http.MethodGet, "/v2/charts/test/referrers/" + testDigest, routeOther},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, isBlobGet(newRequest(t, tt.method, tt.path)))
+			assert.Equal(t, tt.want, classify(newRequest(t, tt.method, tt.path)))
 		})
 	}
 }
@@ -158,7 +185,7 @@ func TestTransportPerBlobLimit(t *testing.T) {
 			wantErr:       true,
 		},
 		{
-			name: "manifest in repository containing blobs is not limited",
+			name: "manifest is not subject to the per-blob limit",
 			req: func(t *testing.T) *http.Request {
 				return newRequest(t, http.MethodGet, "/v2/team/blobs/manifests/1.0.0")
 			},
@@ -255,6 +282,87 @@ func TestLimitsDefaults(t *testing.T) {
 		NewTransport(http.DefaultTransport, Limits{MaxBlobBytes: 10, MaxPullBytes: 5}).Limits())
 }
 
+func TestLimitsSaturateAtMaxInt64(t *testing.T) {
+	transport := NewTransport(okTransport(), Limits{MaxBlobBytes: math.MaxInt64})
+	assert.Equal(t, Limits{MaxBlobBytes: math.MaxInt64, MaxPullBytes: math.MaxInt64}, transport.Limits())
+
+	// Declared sizes near the limit must not overflow the accounting.
+	require.NoError(t, fetchDeclared(t, transport, blobPath("charts/test"), math.MaxInt64-5))
+	err := fetchDeclared(t, transport, blobPath("charts/test"), 10)
+	require.ErrorIs(t, err, ErrTooLarge)
+	var lerr *LimitError
+	require.ErrorAs(t, err, &lerr)
+	assert.Equal(t, ScopePull, lerr.Scope)
+	assert.Equal(t, int64(math.MaxInt64), lerr.Bytes)
+}
+
+func TestTransportChargesManifestsToPullBudget(t *testing.T) {
+	const blobLimit, pullLimit = 10, 25
+	transport := NewTransport(okTransport(), Limits{MaxBlobBytes: blobLimit, MaxPullBytes: pullLimit})
+
+	// A manifest may exceed the per-blob limit but counts toward the pull.
+	require.NoError(t, fetchDeclared(t, transport, "/v2/charts/test/manifests/1.0.0", 15))
+	require.NoError(t, fetchDeclared(t, transport, blobPath("charts/test"), 10))
+	err := fetchDeclared(t, transport, "/v2/charts/test/manifests/"+testDigest, 1)
+	require.ErrorIs(t, err, ErrTooLarge)
+	var lerr *LimitError
+	require.ErrorAs(t, err, &lerr)
+	assert.Equal(t, ScopePull, lerr.Scope)
+}
+
+// slowBody returns at most chunk bytes per Read and yields, so concurrent
+// readers interleave.
+type slowBody struct {
+	remaining int
+	chunk     int
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	runtime.Gosched()
+	if b.remaining == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.chunk, b.remaining)
+	b.remaining -= n
+	return n, nil
+}
+
+func (b *slowBody) Close() error { return nil }
+
+func TestTransportConcurrentStreamsNeverExceedPullBudget(t *testing.T) {
+	const readers, bodySize, pullLimit = 16, 1000, 5000
+	next := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: &slowBody{remaining: bodySize, chunk: 7}}, nil
+	})
+	for range 20 {
+		transport := NewTransport(next, Limits{MaxBlobBytes: bodySize, MaxPullBytes: pullLimit})
+		var delivered atomic.Int64
+		var rejected atomic.Int64
+		var wg sync.WaitGroup
+		for range readers {
+			wg.Go(func() {
+				resp, err := transport.RoundTrip(newRequest(t, http.MethodGet, blobPath("charts/test")))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer resp.Body.Close()
+				var buf bytes.Buffer
+				_, err = buf.ReadFrom(resp.Body)
+				delivered.Add(int64(buf.Len()))
+				if errors.Is(err, ErrTooLarge) {
+					rejected.Add(1)
+				} else if err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+		assert.LessOrEqual(t, delivered.Load(), int64(pullLimit), "bytes handed to readers must stay within the pull budget")
+		assert.Positive(t, rejected.Load())
+	}
+}
+
 func TestLogRejection(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	logger := zap.New(core)
@@ -281,6 +389,8 @@ type testRegistry struct {
 	// oversized maps a blob digest to a declared size; the handler then
 	// streams zeros until the client hangs up.
 	oversized map[string]int64
+	// manifests holds additional manifests served by digest.
+	manifests map[string][]byte
 	sent      atomic.Int64
 }
 
@@ -329,6 +439,14 @@ func (r *testRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(r.manifest)))
 		if req.Method == http.MethodGet {
 			_, _ = w.Write(r.manifest)
+		}
+	case strings.HasPrefix(rest, "manifests/") && r.manifests[strings.TrimPrefix(rest, "manifests/")] != nil:
+		m := r.manifests[strings.TrimPrefix(rest, "manifests/")]
+		w.Header().Set("Content-Type", manifestMediaType)
+		w.Header().Set("Docker-Content-Digest", strings.TrimPrefix(rest, "manifests/"))
+		w.Header().Set("Content-Length", strconv.Itoa(len(m)))
+		if req.Method == http.MethodGet {
+			_, _ = w.Write(m)
 		}
 	case strings.HasPrefix(rest, "blobs/"):
 		d := strings.TrimPrefix(rest, "blobs/")
@@ -424,4 +542,52 @@ func TestHelmPullRejectsManyLayersAboveThePullLimit(t *testing.T) {
 	var lerr *LimitError
 	require.ErrorAs(t, err, &lerr)
 	assert.Equal(t, ScopePull, lerr.Scope)
+}
+
+// nestedManifest returns an image manifest whose config media type Helm
+// skips, padded to roughly padding bytes.
+func nestedManifest(t *testing.T, i, padding int) []byte {
+	t.Helper()
+	m, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     manifestMediaType,
+		"config": descriptor{
+			MediaType: "application/vnd.oci.empty.v1+json",
+			Digest:    sha256Digest([]byte("{}")),
+			Size:      2,
+		},
+		"layers":      []descriptor{},
+		"annotations": map[string]string{"pad": fmt.Sprintf("%d-%s", i, strings.Repeat("x", padding))},
+	})
+	require.NoError(t, err)
+	return m
+}
+
+func TestHelmPullRejectsNestedManifestsAboveThePullLimit(t *testing.T) {
+	const blobLimit, pullLimit = 1024, 4096
+	content := bytes.Repeat([]byte("c"), 256)
+	chart := chartLayer(content)
+	layers := []descriptor{chart}
+	manifests := map[string][]byte{}
+	for i := range 12 {
+		m := nestedManifest(t, i, 600)
+		d := descriptor{MediaType: manifestMediaType, Digest: sha256Digest(m), Size: int64(len(m))}
+		layers = append(layers, d)
+		manifests[d.Digest] = m
+	}
+	reg := newTestRegistry(t, layers, map[string][]byte{chart.Digest: content}, nil)
+	reg.manifests = manifests
+
+	// Every blob stays under the per-blob limit; only the manifests push
+	// the pull past its budget.
+	err := pullThroughHelm(t, reg, Limits{MaxBlobBytes: blobLimit, MaxPullBytes: pullLimit})
+	require.ErrorIs(t, err, ErrTooLarge)
+	var lerr *LimitError
+	require.ErrorAs(t, err, &lerr)
+	assert.Equal(t, ScopePull, lerr.Scope)
+
+	// The same chart pulls when the budget covers the manifests.
+	reg2 := newTestRegistry(t, layers, map[string][]byte{chart.Digest: content}, nil)
+	reg2.manifests = manifests
+	require.NoError(t, pullThroughHelm(t, reg2, Limits{MaxBlobBytes: blobLimit, MaxPullBytes: 64 * 1024}))
 }

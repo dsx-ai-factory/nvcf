@@ -102,8 +102,8 @@ type HandlerOptions struct {
 	// Largest OCI blob accepted while pulling a chart. Zero uses
 	// chartlimit.DefaultMaxBlobBytes.
 	MaxOCIChartBlobBytes int64
-	// Largest total of OCI blobs accepted for one chart pull. Zero uses
-	// MaxOCIChartBlobBytes plus chartlimit.PullAllowanceBytes.
+	// Largest total of OCI blobs and manifests accepted for one chart pull.
+	// Zero uses MaxOCIChartBlobBytes plus chartlimit.PullAllowanceBytes.
 	MaxOCIChartPullBytes int64
 }
 
