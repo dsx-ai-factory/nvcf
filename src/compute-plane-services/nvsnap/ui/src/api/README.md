@@ -22,6 +22,9 @@ WebSocket connection, and React hooks that the pages call.
 ## Key files
 
 - `client.ts`: request functions and response types, base URL `/api/v1`.
+- `checkpointFiles.ts`: parses both shapes of
+  `/api/v1/checkpoints/:id/files` (CRIU dump directory or rootfs capture
+  sources). Tested in `checkpointFiles.test.ts`.
 - `hooks.ts`: React Query hooks over `client.ts` (`useNodes`,
   `useAuditLog`, ...).
 - `websocket.ts`: a single WebSocket connection with reconnect and topic

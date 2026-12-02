@@ -13,6 +13,7 @@ go_library(
     deps = [
         "//src/compute-plane-services/nvca/cmd/internal",
         "//src/compute-plane-services/nvca/vendor/github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core",
+        "//src/compute-plane-services/nvca/vendor/github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/oauth",
         "//src/compute-plane-services/nvca/vendor/github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version",
         "//src/compute-plane-services/nvca/vendor/github.com/go-jose/go-jose/v4:go-jose",
         "//src/compute-plane-services/nvca/vendor/github.com/urfave/cli/v2:cli",
