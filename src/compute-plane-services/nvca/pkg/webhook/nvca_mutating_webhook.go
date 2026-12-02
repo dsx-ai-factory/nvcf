@@ -53,9 +53,17 @@ type nvcaMutatingWebhook struct {
 	decoder        runtime.Decoder
 	fff            featureflag.Fetcher
 	utilsResources corev1.ResourceList
+
+	// trustedInfraCreators are the usernames whose pods may keep the
+	// infra-object annotation's exemptions.
+	trustedInfraCreators map[string]struct{}
 }
 
-func getNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.ResourceList) *nvcaMutatingWebhook {
+func getNVCAMutatingWebhook(
+	fff featureflag.Fetcher,
+	utilsResources corev1.ResourceList,
+	trustedInfraCreators ...string,
+) *nvcaMutatingWebhook {
 	scheme := runtime.NewScheme()
 	registerScheme(scheme, corev1.SchemeGroupVersion,
 		&corev1.ConfigMap{},
@@ -75,16 +83,27 @@ func getNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.Resou
 		&batchv1.Job{},
 		&batchv1.CronJob{},
 	)
+	trusted := make(map[string]struct{}, len(trustedInfraCreators))
+	for _, u := range trustedInfraCreators {
+		if u != "" {
+			trusted[u] = struct{}{}
+		}
+	}
 	return &nvcaMutatingWebhook{
-		scheme:         scheme,
-		decoder:        serializer.NewCodecFactory(scheme).UniversalDeserializer(),
-		fff:            fff,
-		utilsResources: utilsResources,
+		scheme:               scheme,
+		decoder:              serializer.NewCodecFactory(scheme).UniversalDeserializer(),
+		fff:                  fff,
+		utilsResources:       utilsResources,
+		trustedInfraCreators: trusted,
 	}
 }
 
-func newNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.ResourceList) admission.Handler {
-	return getNVCAMutatingWebhook(fff, utilsResources)
+func newNVCAMutatingWebhook(
+	fff featureflag.Fetcher,
+	utilsResources corev1.ResourceList,
+	trustedInfraCreators ...string,
+) admission.Handler {
+	return getNVCAMutatingWebhook(fff, utilsResources, trustedInfraCreators...)
 }
 
 // Handle handles admission requests.
@@ -199,8 +218,9 @@ func (v *nvcaMutatingWebhook) mutatePodSpecs(ctx context.Context, obj client.Obj
 		return translatecommon.AddNVIDIAGPUNoScheduleToleration(ps)
 	})
 
-	// Disable automountServiceAccountToken if not an infra object or AllowWorkloadKubernetesAPIAccess is disabled.
-	if !types.IsInfraOwnedObject(obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
+	// Disable automountServiceAccountToken unless NVCA created this infra object or
+	// AllowWorkloadKubernetesAPIAccess is enabled.
+	if !v.isTrustedInfraObject(ctx, obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
 		mutations = append(mutations, func(_ context.Context, ps *corev1.PodSpec) bool {
 			if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
 				b := false

@@ -348,7 +348,8 @@ func (m *webhookManager) startWebhooks(ctx context.Context, cancel context.Cance
 
 	nvcaMutatingWebhook, err := newStandaloneWebhook(ctx,
 		"nvca-mutating-webhook.nvca.nvcf.nvidia.io",
-		newNVCAMutatingWebhook(featureflag.DefaultFetcher, v1.ResourceList(m.cfg.Agent.UtilsResources)))
+		newNVCAMutatingWebhook(featureflag.DefaultFetcher, v1.ResourceList(m.cfg.Agent.UtilsResources),
+			resolveTrustedInfraCreators(ctx, m.k8sClient, m.cfg.Agent.SystemNamespace)...))
 	if err != nil {
 		log.WithError(err).Error("Error creating NVCA mutating webhook")
 		return err

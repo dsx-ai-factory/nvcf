@@ -20,6 +20,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
@@ -28,11 +29,15 @@ import (
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -683,6 +688,7 @@ func TestMutatePodSpecs(t *testing.T) {
 		wantErrs     []error
 		verify       func(*testing.T, client.Object)
 		setup        func()
+		creator      string
 	}{
 		{
 			name: "Pod with env vars annotation",
@@ -1027,7 +1033,8 @@ func TestMutatePodSpecs(t *testing.T) {
 			},
 		},
 		{
-			name: "Infra Pod with AutomountServiceAccountToken true",
+			name:    "Infra Pod with AutomountServiceAccountToken true",
+			creator: testTrustedInfraCreator,
 			obj: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "test-pod",
@@ -1084,8 +1091,12 @@ func TestMutatePodSpecs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.setup()
-			wh := getNVCAMutatingWebhook(fff, limits)
-			ok, warnings, errs := wh.mutatePodSpecs(ctx, tt.obj)
+			wh := getNVCAMutatingWebhook(fff, limits, testTrustedInfraCreator)
+			tctx := ctx
+			if tt.creator != "" {
+				tctx = admissionCtx(ctx, admissionv1.Create, tt.creator)
+			}
+			ok, warnings, errs := wh.mutatePodSpecs(tctx, tt.obj)
 
 			assert.Equal(t, tt.wantOk, ok)
 			assert.Equal(t, tt.wantWarnings, warnings)
@@ -1152,4 +1163,104 @@ func TestNVCAMutatingWebhook_LateManagedNamespaceReplicaSetDoesNotDiverge(t *tes
 	require.False(t, ok, "replicaset mutation after a namespace becomes managed should not diverge from the stored deployment template")
 	require.True(t, apiequality.Semantic.DeepEqual(deployment.Spec.Template.Spec, replicaSet.Spec.Template.Spec))
 	require.Nil(t, replicaSet.Spec.Template.Spec.AutomountServiceAccountToken)
+}
+
+const testTrustedInfraCreator = "system:serviceaccount:nvca-system:nvca"
+
+func admissionCtx(ctx context.Context, op admissionv1.Operation, username string) context.Context {
+	return admission.NewContextWithRequest(ctx, admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: op,
+			UserInfo:  authenticationv1.UserInfo{Username: username},
+		},
+	})
+}
+
+func TestMutatePodSpecs_InfraAnnotationRequiresTrustedCreator(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	newInfraPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-pod",
+				Namespace:   "test-ns",
+				Annotations: map[string]string{types.InfraObjectAnnotationKey: "true"},
+			},
+			Spec: corev1.PodSpec{
+				Containers:                   []corev1.Container{{Name: "c"}},
+				AutomountServiceAccountToken: ptr.To(true),
+			},
+		}
+	}
+
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		wantAutomount bool
+	}{
+		{
+			name:          "created by NVCA keeps the token",
+			ctx:           admissionCtx(ctx, admissionv1.Create, testTrustedInfraCreator),
+			wantAutomount: true,
+		},
+		{
+			name:          "created by a workload controller loses the token",
+			ctx:           admissionCtx(ctx, admissionv1.Create, "system:serviceaccount:grove-system:grove-operator"),
+			wantAutomount: false,
+		},
+		{
+			name:          "created by the workload service account loses the token",
+			ctx:           admissionCtx(ctx, admissionv1.Create, "system:serviceaccount:inst-ns:miniservice-instance-permissions"),
+			wantAutomount: false,
+		},
+		{
+			name:          "no admission request loses the token",
+			ctx:           ctx,
+			wantAutomount: false,
+		},
+		{
+			name:          "update keeps the decision made at create",
+			ctx:           admissionCtx(ctx, admissionv1.Update, "system:node:node-1"),
+			wantAutomount: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wh := getNVCAMutatingWebhook(&featureflagmock.Fetcher{}, corev1.ResourceList{}, testTrustedInfraCreator)
+			pod := newInfraPod()
+			_, _, errs := wh.mutatePodSpecs(tt.ctx, pod)
+			require.Empty(t, errs)
+			require.NotNil(t, pod.Spec.AutomountServiceAccountToken)
+			assert.Equal(t, tt.wantAutomount, *pod.Spec.AutomountServiceAccountToken)
+		})
+	}
+}
+
+func TestResolveTrustedInfraCreators(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+
+	t.Run("uses self identity and agent service account", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("create", "selfsubjectreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, &authenticationv1.SelfSubjectReview{
+				Status: authenticationv1.SelfSubjectReviewStatus{
+					UserInfo: authenticationv1.UserInfo{Username: "system:serviceaccount:custom:agent"},
+				},
+			}, nil
+		})
+		got := resolveTrustedInfraCreators(ctx, cs, "nvca-system")
+		assert.ElementsMatch(t, []string{
+			"system:serviceaccount:nvca-system:nvca",
+			"system:serviceaccount:custom:agent",
+		}, got)
+	})
+
+	t.Run("falls back to agent service account", func(t *testing.T) {
+		cs := fake.NewClientset()
+		cs.PrependReactor("create", "selfsubjectreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("not supported")
+		})
+		got := resolveTrustedInfraCreators(ctx, cs, "nvca-system")
+		assert.Equal(t, []string{"system:serviceaccount:nvca-system:nvca"}, got)
+	})
 }
