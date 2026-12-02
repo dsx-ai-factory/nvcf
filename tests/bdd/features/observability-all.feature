@@ -138,6 +138,12 @@ Feature: Install local Helmfile observability for both planes
                     app.kubernetes.io/instance: collector-system.nvcf-observability
       """
 
+    # Match the actual operator-generated Pod label, including its length limit.
+    When I successfully run command:
+      """
+      bash -c 'set -eo pipefail; instance=$(kubectl --context k3d-ncp-local get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf -o jsonpath="{.spec.ingress[0].from[1].podSelector.matchLabels.app\.kubernetes\.io/instance}"); test -n "$instance"; kubectl --context k3d-ncp-local get pods --namespace collector-system --selector "app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance=$instance" -o json | jq -e ".items | length > 0"'
+      """
+
     Then Kubernetes resource "OpenTelemetryCollector/nvcf-observability" in namespace "collector-system" using context "k3d-ncp-local" should contain:
       """
       spec:

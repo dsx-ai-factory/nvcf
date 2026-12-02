@@ -112,6 +112,35 @@ for profile in control all; do
   yq -e '.spec.ingress[0].from[1].namespaceSelector.matchLabels."kubernetes.io/metadata.name" == "collector-metrics"' "$work_dir/policy.yaml" >/dev/null
   yq -e '.spec.ingress[0].from[1].podSelector.matchLabels."app.kubernetes.io/instance" == "collector-metrics.custom-collector"' "$work_dir/policy.yaml" >/dev/null
 done
+
+assert_instance_label() {
+  local profile="$1" namespace="$2" collector="$3" expected="$4" actual
+  render "$profile" --state-values-set "collector.namespace=$namespace" \
+    --state-values-set "collector.collectorName=$collector"
+  test "$(yq -r '.spec.ingress[0].from[1].namespaceSelector.matchLabels."kubernetes.io/metadata.name"' "$work_dir/policy.yaml")" = "$namespace" ||
+    fail "$profile changed the namespace selector"
+  actual="$(yq -r '.spec.ingress[0].from[1].podSelector.matchLabels."app.kubernetes.io/instance"' "$work_dir/policy.yaml")"
+  test "$actual" = "$expected" || fail "$profile instance label: expected $expected, got $actual"
+  test "${#actual}" -le 63 || fail "$profile instance label exceeds 63 characters"
+  [[ "$actual" =~ ^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$ ]] ||
+    fail "$profile instance label has invalid characters or endpoints"
+}
+
+# Frozen outputs of the operator's namespace-first Truncate("%s.%s", 63, ...) rule.
+namespace_44="$(printf 'n%.0s' {1..44})"
+namespace_45="${namespace_44}n"
+namespace_63="$(printf 'n%.0s' {1..63})"
+collector_61="$(printf 'c%.0s' {1..61})"
+collector_62="${collector_61}c"
+for profile in control all; do
+  assert_instance_label "$profile" "$namespace_44" nvcf-observability "$namespace_44.nvcf-observability"
+  assert_instance_label "$profile" "$namespace_45" nvcf-observability "$namespace_44.nvcf-observability"
+  assert_instance_label "$profile" "$namespace_63" nvcf-observability "$namespace_44.nvcf-observability"
+  assert_instance_label "$profile" "$namespace_63" "$collector_61" "n.$collector_61"
+  assert_instance_label "$profile" monitoring "$collector_62" "$collector_62"
+  assert_instance_label "$profile" monitoring "${collector_61}-b" "$collector_61"
+  assert_instance_label "$profile" monitoring "${collector_61}.b" "$collector_61"
+done
 cat >"$test_stack_dir/environments/custom.yaml" <<'YAML'
 stateMetrics:
   networkPolicy:

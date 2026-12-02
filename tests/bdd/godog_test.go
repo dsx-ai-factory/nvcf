@@ -1283,7 +1283,13 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		podMonitorCommand         = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
 		collectorValuesCommand    = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
 		collectorYAMLCommand      = "kubectl get opentelemetrycollector/nvcf-observability --namespace collector-system --context k3d-ncp-local -o yaml"
-		serviceKeyCommand         = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
+		collectorPeerPodsCommand  = `bash -c 'set -eo pipefail; instance=$(kubectl --context k3d-ncp-local` +
+			` get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf` +
+			` -o jsonpath="{.spec.ingress[0].from[1].podSelector.matchLabels.app\.kubernetes\.io/instance}");` +
+			` test -n "$instance"; kubectl --context k3d-ncp-local get pods --namespace collector-system` +
+			` --selector "app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance=$instance"` +
+			` -o json | jq -e ".items | length > 0"'`
+		serviceKeyCommand = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
 			` kubectl --context k3d-ncp-local create secret generic ngc-service-api-key` +
 			` --namespace nvca-system --from-file=ngc-service-api-key=/dev/stdin --dry-run=client -o yaml |` +
 			` kubectl --context k3d-ncp-local apply -f -'`
@@ -1309,6 +1315,7 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand:          {ExitCode: 0},
 		podMonitorCommand:              {ExitCode: 0},
 		collectorValuesCommand:         {ExitCode: 0, Stdout: "selfManaged:\n  otelCollector:\n    enabled: true\n    imageRepository: nvcr.io/test-org/test-team/nvcf-otel-collector\n"},
+		collectorPeerPodsCommand:       {ExitCode: 0},
 		stateMetricsPolicyCommand: {ExitCode: 0, Stdout: `spec:
   ingress:
     - from:
@@ -1385,6 +1392,7 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand,
 		podMonitorCommand,
 		collectorValuesCommand,
+		collectorPeerPodsCommand,
 		serviceKeyCommand,
 		restartNVCACommand,
 	} {

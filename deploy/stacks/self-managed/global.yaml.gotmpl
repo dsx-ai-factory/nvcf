@@ -1899,7 +1899,10 @@ stateMetrics:
   {{- if and (has $stateMetricsProfile (list "control" "all")) (dig "enabled" true $stateMetricsNetworkPolicy) }}
   {{- $namespace := dig "collector" "namespace" (dig "observability" "namespace" "monitoring" .Values) .Values }}
   {{- $collector := dig "collector" "collectorName" "nvcf-observability" .Values }}
-  {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/component" "opentelemetry-collector" "app.kubernetes.io/instance" (printf "%s.%s" $namespace $collector))) }}
+  {{- /* Match the operator: shorten the namespace first and reserve one separator character. */}}
+  {{- $instanceNamespace := trunc (int (max 0 (sub 62 (len $collector)))) $namespace }}
+  {{- $instance := regexReplaceAll "^[^A-Za-z0-9]+|[^A-Za-z0-9]+$" (printf "%s.%s" $instanceNamespace $collector | trunc 63) "" }}
+  {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/component" "opentelemetry-collector" "app.kubernetes.io/instance" $instance)) }}
   {{- $_ := set $stateMetricsNetworkPolicy "additionalIngressPeers" (concat (dig "additionalIngressPeers" list $stateMetricsNetworkPolicy) (list $peer)) }}
   {{- end }}
   {{- with $stateMetricsNetworkPolicy }}
