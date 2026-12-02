@@ -4496,6 +4496,72 @@ func TestSyncICMSRequest_TaskCompletesOnlyOnceAcknowledged(t *testing.T) {
 	}
 }
 
+// A task request whose instances all succeeded and that waits for its acknowledgement is held in
+// InstancesInProgress by one status write, decided again on the stored request:
+//   - a request already held is not written again, since each write queues another reconcile of
+//     the unchanged request;
+//   - a request that another writer moved on since it was listed, here to an acknowledged failure,
+//     keeps that state, so the acknowledgement worker does not acknowledge a failed task.
+func TestApplyICMSRequestStatusChange_TaskAwaitingAcknowledgement(t *testing.T) {
+	reportedAt := metav1.NewTime(time.Now().Add(-time.Minute))
+	tests := []struct {
+		name string
+		rs   nvcav2beta1.RequestStatus
+		// changeStored is a write that lands after the request was listed.
+		changeStored func(*nvcav2beta1.ICMSRequest)
+		want         nvcav2beta1.RequestStatus
+		wantWrites   int
+	}{
+		{
+			// The status write and the write that records its span transition.
+			name:       "held once",
+			rs:         nvcav2beta1.ICMSRequestStatusInProgress,
+			want:       nvcav2beta1.ICMSRequestStatusInstancesInProgress,
+			wantWrites: 2,
+		},
+		{
+			name: "already held",
+			rs:   nvcav2beta1.ICMSRequestStatusInstancesInProgress,
+			want: nvcav2beta1.ICMSRequestStatusInstancesInProgress,
+		},
+		{
+			name: "failed since it was listed",
+			rs:   nvcav2beta1.ICMSRequestStatusInProgress,
+			changeStored: func(sr *nvcav2beta1.ICMSRequest) {
+				sr.Status.RequestStatus = nvcav2beta1.ICMSRequestStatusFailureAcknowledged
+			},
+			want:       nvcav2beta1.ICMSRequestStatusFailureAcknowledged,
+			wantWrites: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			req := instanceStatusRequest(tt.rs, instanceStatusInstance("0-sr", types.ICMSInstanceRunning, &reportedAt))
+			req.Spec.Action = common.TaskCreationAction
+			req.Spec.CreationMsgInfo.InstanceCount = 1
+			req.Spec.CreationMsgInfo.TaskLaunchSpecification = &task.LaunchSpecification{
+				MaxRuntimeDuration: "PT1H",
+				MaxQueuedDuration:  "PT1H",
+			}
+			loop := newInstanceStatusLoop(t, &instanceStatusICMSClient{}, req, instanceStatusPod("0-sr"))
+			loop.ff.EnabledFFs = append(loop.ff.EnabledFFs, featureflag.AckTaskRequestAfterPodsScheduled)
+			listed := loop.stored(t)
+			changed := func() error { return nil }
+			if tt.changeStored != nil {
+				changed = changeBeforeStatusWrite(loop.bart, tt.changeStored)
+			}
+			loop.bart.ClearActions()
+
+			require.NoError(t, loop.ag.backendk8scache.ApplyICMSRequestStatusChange(ctx, listed))
+
+			require.NoError(t, changed())
+			assert.Equal(t, tt.want, loop.stored(t).Status.RequestStatus)
+			assert.Len(t, requestStatusWrites(loop.bart), tt.wantWrites, "status writes")
+		})
+	}
+}
+
 // A request sync completes at once a request whose instances all succeeded and that does not wait
 // for an acknowledgement: a task while tasks are acknowledged when created, a task already
 // acknowledged during model caching, a function, and a task reconciled out of an acknowledged

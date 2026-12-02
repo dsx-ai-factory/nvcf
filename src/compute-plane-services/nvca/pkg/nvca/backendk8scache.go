@@ -3254,12 +3254,20 @@ func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req 
 	log := core.GetLogger(ctx)
 
 	var newReqStatus *nvcav2beta1new.RequestStatus
+	// awaitingAck is set when the request is held in InstancesInProgress until it is acknowledged.
+	awaitingAck := false
 
 	switch c.icmsRequestHelper.AggregateInstanceStatuses(ctx, req) {
 	case AggregatedInstanceStatusSucceeded:
 		if c.awaitsTaskAcknowledgement(req) {
 			// Completes once acknowledged, which the acknowledgement worker does only in InstancesInProgress.
+			if req.Status.RequestStatus == nvcav2beta1new.ICMSRequestStatusInstancesInProgress {
+				// Already held. Writing it again would queue another reconcile of the unchanged request;
+				// the acknowledgement's own status write queues the one that completes it.
+				return nil
+			}
 			newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusInstancesInProgress)
+			awaitingAck = true
 			break
 		}
 		newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusCompleted)
@@ -3298,6 +3306,12 @@ func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req 
 		ss.LastStatusUpdated = &metav1.Time{Time: core.GetCurrentTime(ctx)}
 
 		modify := func(_ context.Context, sr *nvcav2beta1new.ICMSRequest) {
+			if awaitingAck && !c.awaitsTaskAcknowledgement(sr) {
+				// Since req was listed, the request was acknowledged or another writer moved it on, for
+				// example to a failure. Holding it would undo that, and a failed task in InstancesInProgress
+				// would be acknowledged. The next reconcile decides from the stored state.
+				return
+			}
 			sr.Status.RequestStatus = ss.RequestStatus
 			sr.Status.LastStatusUpdated = ss.LastStatusUpdated
 		}
