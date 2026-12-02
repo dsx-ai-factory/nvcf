@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -24,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 func kubeRank(ns, name, uid, ip, discovery string) *corev1.Pod {
@@ -198,7 +201,7 @@ func TestWriteRegistrations(t *testing.T) {
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset()}
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
-	if err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
+	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "w-new", metav1.GetOptions{})
@@ -214,7 +217,7 @@ func TestWriteRegistrations(t *testing.T) {
 		t.Errorf("transports not moved to the placeholder's address: %s", b)
 	}
 	// Driven again: the placeholder's own object is overwritten.
-	if err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
+	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
 		t.Errorf("second write: %v", err)
 	}
 }
@@ -229,20 +232,20 @@ func TestWriteRegistrationsFailsClosed(t *testing.T) {
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	// Another pod's object of that name.
 	taken := &Agent{dynClient: fakeDyn(workerCR("b", "w-new", "w-new", "u-other", true, workerSpec("10.0.0.3"))), kubeClient: k8sfake.NewSimpleClientset()}
-	if err := taken.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := taken.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("overwrote another pod's registration")
 	}
 	// A Kubernetes rank whose capture kept nothing.
-	if err := (&Agent{dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("restored a Kubernetes rank without its registration")
 	}
 	// An etcd rank needs nothing.
-	if err := (&Agent{}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
+	if _, err := (&Agent{}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
 		t.Errorf("etcd rank: %v", err)
 	}
 	// No address yet.
 	noIP := kubeRank("b", "w-new", "u-new", "", "kubernetes")
-	if err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, record, []*corev1.Pod{noIP}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, record, []*corev1.Pod{noIP}); err == nil {
 		t.Error("wrote a registration without the placeholder's address")
 	}
 }
@@ -259,26 +262,26 @@ func TestWriteRegistrationsRefusesASecondReplica(t *testing.T) {
 	other := kubeRank("c", "w-3", "u-3", "10.0.0.4", "kubernetes")
 	kc := k8sfake.NewSimpleClientset(first, second, other)
 	a := &Agent{dynClient: fakeDyn(), kubeClient: kc}
-	if err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
 		t.Fatal(err)
 	}
 	// Its own again: fine.
-	if err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
 		t.Errorf("rewrite of its own: %v", err)
 	}
 	// Another replica of the same capture in the namespace: refused.
-	if err := a.writeRegistrations(ctx, record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
 		t.Errorf("err = %v, want the shared instance ID refused", err)
 	}
 	// In another namespace the IDs are free: a frontend lists its own.
-	if err := a.writeRegistrations(ctx, record, []*corev1.Pod{other}); err != nil {
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{other}); err != nil {
 		t.Errorf("another namespace: %v", err)
 	}
 	// The first replica gone: its claim is taken over.
 	if err := kc.CoreV1().Pods("b").Delete(ctx, "w-1", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, record, []*corev1.Pod{second}); err != nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, record, []*corev1.Pod{second}); err != nil {
 		t.Errorf("after the holder went: %v", err)
 	}
 }
@@ -316,13 +319,13 @@ func TestWriteRegistrationsIgnoresTheTerminatingSource(t *testing.T) {
 	}
 	ph := kubeRank("a", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	a := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if err := a.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err != nil {
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err != nil {
 		t.Errorf("refused by the terminating source's registration: %v", err)
 	}
 	// The source still running (not terminating): refused.
 	srcPod.DeletionTimestamp = nil
 	b := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if err := b.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err == nil {
+	if _, err := b.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err == nil {
 		t.Error("restored beside the running pod that registers the same IDs")
 	}
 }
@@ -444,5 +447,225 @@ func TestForeignAddressURLHostWithoutPort(t *testing.T) {
 	raw, _ = json.Marshal(spec)
 	if got := foreignAddress(raw, "10.0.0.1"); got != "" {
 		t.Errorf("own address without a port flagged: %s", got)
+	}
+}
+
+// containerModeRank is a rank in container discovery mode whose GPU
+// container has no readiness probe: ready while it is a placeholder.
+func containerModeRank(ns, name, uid, ip string) *corev1.Pod {
+	p := kubeRank(ns, name, uid, ip, "kubernetes")
+	p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"})
+	return p
+}
+
+// A container-mode rank without a readiness probe is captured (it used to
+// be refused), its registration kept under the after-restore key; one
+// with a probe, and a pod-mode rank, keep the key written before.
+func TestRecordRegistrationsKeysByReadiness(t *testing.T) {
+	ctx := context.Background()
+	a := &Agent{dynClient: fakeDyn(
+		workerCR("a", "w0", "w0", "u0", true, workerSpec("10.0.0.1")),
+		workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.2")),
+		workerCR("a", "w2", "w2", "u2", true, workerSpec("10.0.0.3")),
+	)}
+	probed := containerModeRank("a", "w1", "u1", "10.0.0.2")
+	probed.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	data, err := a.recordRegistrations(ctx, []*corev1.Pod{
+		kubeRank("a", "w0", "u0", "10.0.0.1", "kubernetes"),
+		probed,
+		containerModeRank("a", "w2", "u2", "10.0.0.3"),
+	})
+	if err != nil {
+		t.Fatalf("a container-mode rank without a readiness probe refused: %v", err)
+	}
+	for k, want := range map[string]bool{
+		fmt.Sprintf(kubeRegistrationKey, 0): true, fmt.Sprintf(kubeRegistrationKey, 1): true,
+		fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2): true,
+		fmt.Sprintf(kubeRegistrationKey, 2):             false,
+		fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): false, fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1): false,
+	} {
+		if got := data[k] != ""; got != want {
+			t.Errorf("key %s present = %v, want %v (keys %v)", k, got, want, data)
+		}
+	}
+	// Both keys name the record's instance IDs (identity pool).
+	if ids := recordInstanceIDs(map[string]string{fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2): data[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2)]}); len(ids) != 1 {
+		t.Errorf("instance IDs of an after-restore registration: %v", ids)
+	}
+}
+
+// Nothing routes to a container-mode placeholder without a readiness
+// probe: its registration is not written before the restore, only checked
+// and its instance IDs claimed; it is written once the restore succeeded.
+func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
+	ctx := context.Background()
+	src := &Agent{dynClient: fakeDyn(
+		workerCR("a", "lead-old", "lead-old", "u-l", true, workerSpec("10.0.0.1")),
+		workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")),
+	)}
+	leader := containerModeRank("a", "lead-old", "u-l", "10.0.0.1")
+	leader.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{leader, containerModeRank("a", "wkr-old", "u-w", "10.0.0.5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rank 1 is another instance ID, as each pod of a gang is.
+	var r1 rankRegistrations
+	_ = json.Unmarshal([]byte(record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1)]), &r1)
+	r1.Objects[0].Spec = json.RawMessage(strings.Replace(string(r1.Objects[0].Spec), "7965170713353809", "1111", 1))
+	b, _ := json.Marshal(r1)
+	record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1)] = string(b)
+
+	dyn := fakeDyn()
+	kc := k8sfake.NewSimpleClientset()
+	dst := &Agent{dynClient: dyn, kubeClient: kc, log: logrus.New()}
+	ph := []*corev1.Pod{containerModeRank("b", "lead-new", "u-L", "10.0.1.1"), containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")}
+	later, err := dst.writeRegistrations(ctx, record, ph)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "lead-new", metav1.GetOptions{}); err != nil {
+		t.Errorf("the probed rank's registration is not written before the restore: %v", err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the unprobed rank's registration exists before its restore (err %v): a frontend routes to its placeholder", err)
+	}
+	if len(later) != 1 || later[0].name != "wkr-new" {
+		t.Fatalf("left for after the restore: %+v", later)
+	}
+	// Its instance ID is claimed already: a second replica is refused
+	// before it restores.
+	if _, err := kc.CoreV1().ConfigMaps("b").Get(ctx, instanceClaimPrefix+"1111", metav1.GetOptions{}); err != nil {
+		t.Errorf("the unprobed rank's instance ID is not claimed before the restore: %v", err)
+	}
+	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("not written after the restore: %v", err)
+	}
+	if refs := got.GetOwnerReferences(); len(refs) != 1 || refs[0].UID != "u-W" {
+		t.Errorf("owner %+v, want the placeholder", refs)
+	}
+	sb, _ := json.Marshal(got.Object["spec"])
+	if !strings.Contains(string(sb), "10.0.1.5:44325") || strings.Contains(string(sb), "10.0.0.5") {
+		t.Errorf("not moved to the placeholder's address: %s", sb)
+	}
+}
+
+// An agent that knows only the key written before the restore finds no
+// registration for such a rank, and starts it cold: as if it ran
+// writeRegistrations with the after-restore key unknown.
+func TestWriteRegistrationsAfterRestoreKeyOnly(t *testing.T) {
+	ctx := context.Background()
+	record := map[string]string{fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): `{"podIP":"10.0.0.5","objects":[]}`}
+	legacy := map[string]string{}
+	for k, v := range record {
+		if strings.HasPrefix(k, "kubeRegistrations.") {
+			legacy[k] = v
+		}
+	}
+	ph := containerModeRank("b", "w", "u", "10.0.1.5")
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, legacy, []*corev1.Pod{ph}); err == nil {
+		t.Error("a record read without the after-restore key restores the rank")
+	}
+	// Both keys for one rank: malformed.
+	both := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): "x", fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): "y"}
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, both, []*corev1.Pod{ph}); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Errorf("both keys: %v", err)
+	}
+}
+
+// A write after the restore that keeps failing is an error, and what it
+// wrote is removed so no frontend routes to part of the instance.
+func TestWriteRestoredRegistrationsFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	old := registrationRetry
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Millisecond, time.Millisecond, 5*time.Millisecond
+	defer func() { registrationRetry = old }()
+	dyn := fakeDyn()
+	creates := 0
+	dyn.PrependReactor("create", "dynamoworkermetadatas", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		creates++
+		if act.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).GetName() == "w-b" {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	ph := containerModeRank("b", "w", "u", "10.0.1.5")
+	spec := workerSpec("10.0.1.5")
+	regs := []pendingRegistration{{pod: ph, name: "w", controller: true, spec: spec}, {pod: ph, name: "w-b", spec: spec}}
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs)
+	if err == nil {
+		t.Fatal("a failed write after the restore passed")
+	}
+	if creates < 3 {
+		t.Errorf("creates = %d, want the failing write retried", creates)
+	}
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d registrations left after the failure; want none", len(l.Items))
+	}
+}
+
+// A restored pod whose engine died loses its registration before the pod
+// is deleted; a rank that does not register through Kubernetes is left.
+func TestUnregisterRestored(t *testing.T) {
+	ctx := context.Background()
+	dyn := fakeDyn(workerCR("b", "w", "w", "u", true, workerSpec("10.0.1.5")))
+	a := &Agent{dynClient: dyn, log: logrus.New()}
+	a.unregisterRestored(ctx, kubeRank("b", "w", "u", "10.0.1.5", "etcd"))
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{}); len(l.Items) != 1 {
+		t.Fatalf("etcd rank: %d registrations, want 1", len(l.Items))
+	}
+	a.unregisterRestored(ctx, containerModeRank("b", "w", "u", "10.0.1.5"))
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d registrations left, want none", len(l.Items))
+	}
+}
+
+// A lone restore of a container-mode rank without a readiness probe: no
+// registration while the restore runs, its registration once it
+// succeeded, none when it failed.
+func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restore error
+		want    bool
+	}{{"restored", nil, true}, {"failed", errors.New("criu restore: boom"), false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+			data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data["state"], data["size"] = "complete", "1"
+			pod := containerModeRank("sr-1", "fn-0", "u1", "10.0.1.5")
+			pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
+			pod.Status.Phase = corev1.PodRunning
+			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+			dyn := fakeDyn()
+			a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
+			registeredDuring := true
+			prev := restoreForRequest
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				_, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+				registeredDuring = !apierrors.IsNotFound(gerr)
+				return &RestoreResult{}, tc.restore
+			}
+			t.Cleanup(func() { restoreForRequest = prev })
+
+			a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", true)
+
+			if registeredDuring {
+				t.Error("the placeholder was registered while its restore ran: a frontend routes to it")
+			}
+			_, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+			if got := gerr == nil; got != tc.want {
+				t.Errorf("registered after the restore = %v (err %v), want %v", got, gerr, tc.want)
+			}
+		})
 	}
 }

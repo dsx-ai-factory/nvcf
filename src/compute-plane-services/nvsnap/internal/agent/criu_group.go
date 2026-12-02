@@ -1807,19 +1807,29 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Before the restore: a rank that registers through Kubernetes is
 	// routed to only once its registration names its placeholder. Not
 	// written, the instance starts cold rather than restore unreachable.
-	if err := c.writeGroupRegistrations(ctx, key, ranks); err != nil {
+	// A rank whose container is ready while it is a placeholder gets its
+	// registration only after the restore (kube_discovery.go).
+	later, err := c.writeGroupRegistrations(ctx, key, ranks)
+	if err != nil {
 		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
-	_, err := a.groupRestore(rctx, req, log)
+	_, err = a.groupRestore(rctx, req, log)
 	if ac := new(addressCollision); errors.As(err, &ac) {
 		c.replaceColliding(ctx, leader, key, ac, log)
 		return
 	}
 	if err == nil {
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
+			// Restored, with no route to it: its pods are deleted and
+			// their replacements restore again; the capture is not at
+			// fault.
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
+			return
+		}
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
@@ -2049,6 +2059,9 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		log.WithError(cause).Error("CRIU group restore failed; its capture was verified, so it is kept and the replacements restore from it again")
 	}
 	for _, p := range members {
+		if includeRestored {
+			c.a.unregisterRestored(ctx, p) // as failRestored's
+		}
 		var del error
 		if isCompanion(p) {
 			// Another leader may claim it between the list above and the
