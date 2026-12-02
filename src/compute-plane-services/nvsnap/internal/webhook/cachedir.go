@@ -258,45 +258,65 @@ func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []Pa
 }
 
 // ownModelEnv names the model-path variables of the cachedir env (HF_HOME,
-// NIM_CACHE_PATH by default) that main sets itself, by value, to a path on
-// a persistent volume of the pod (a claim or a host path) it mounts. A path
-// in the image's own filesystem, an emptyDir, or a value from a reference
-// (which admission cannot read) is not kept: the cachedir holds the model
-// then, as before.
+// NIM_CACHE_PATH by default) whose value in main, the one the container
+// gets (the last entry of the name), is a literal path on a persistent
+// volume of the pod (a claim or a host path) mounted there and not under
+// the cachedir. Any other value is not kept, and the cachedir holds the
+// model then, as before:
+//   - a path in the image's own filesystem, or on an emptyDir;
+//   - a value from a reference, or with $(VAR) expansion, which admission
+//     cannot resolve;
+//   - a path the cachedir's own mount would hide.
 func (m *Mutator) ownModelEnv(pod *corev1.Pod, main *corev1.Container) map[string]bool {
 	var own map[string]bool
 	for _, e := range m.cacheEnvVars(m.CacheDir) {
 		if classifyCacheEnv(e, m.CacheDir) != envModelPath {
 			continue
 		}
-		for _, w := range main.Env {
-			if w.Name == e.Name && w.ValueFrom == nil && onPersistentMount(pod, main, w.Value) {
-				if own == nil {
-					own = map[string]bool{}
-				}
-				own[e.Name] = true
+		var last *corev1.EnvVar
+		for i := range main.Env {
+			if main.Env[i].Name == e.Name {
+				last = &main.Env[i]
 			}
 		}
+		if last == nil || last.ValueFrom != nil || strings.Contains(last.Value, "$(") ||
+			pathUnder(path.Clean(last.Value), path.Clean(m.CacheDir)) || !onPersistentMount(pod, main, last.Value) {
+			continue
+		}
+		if own == nil {
+			own = map[string]bool{}
+		}
+		own[e.Name] = true
 	}
 	return own
 }
 
-// onPersistentMount reports whether absolute path p is at or under a mount
-// of c whose volume is a persistent volume claim or a host path.
+// pathUnder reports whether clean path p is base or inside it.
+func pathUnder(p, base string) bool {
+	return p == base || strings.HasPrefix(p, strings.TrimSuffix(base, "/")+"/")
+}
+
+// onPersistentMount reports whether absolute path p is on a persistent
+// volume claim or a host path of c: the deepest of c's mounts that holds p
+// decides, as a nested mount hides its parent's storage.
 func onPersistentMount(pod *corev1.Pod, c *corev1.Container, p string) bool {
 	if !path.IsAbs(p) {
 		return false
 	}
 	p = path.Clean(p)
-	for _, vm := range c.VolumeMounts {
-		mp := path.Clean(vm.MountPath)
-		if p != mp && !strings.HasPrefix(p, strings.TrimSuffix(mp, "/")+"/") {
-			continue
+	var deepest *corev1.VolumeMount
+	for i := range c.VolumeMounts {
+		vm := &c.VolumeMounts[i]
+		if pathUnder(p, path.Clean(vm.MountPath)) && (deepest == nil || len(path.Clean(vm.MountPath)) > len(path.Clean(deepest.MountPath))) {
+			deepest = vm
 		}
-		for _, v := range pod.Spec.Volumes {
-			if v.Name == vm.Name && (v.PersistentVolumeClaim != nil || v.HostPath != nil) {
-				return true
-			}
+	}
+	if deepest == nil {
+		return false
+	}
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == deepest.Name {
+			return v.PersistentVolumeClaim != nil || v.HostPath != nil
 		}
 	}
 	return false

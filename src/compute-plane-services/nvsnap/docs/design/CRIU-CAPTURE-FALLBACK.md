@@ -81,8 +81,9 @@ For a GPU pod of a configuration that falls back, the webhook, in place of the C
 1. does not inject the gpushare library when the reason is `gpushare-failed`; otherwise keeps it, as a later CRIU
    attempt needs it;
 2. gives the pod the cachedir: an emptyDir at `CacheDir` and the cache environment (`cacheDirCapturePatchesFor`;
-   for a pod whose model comes from a model volume, the cache entries only; a model path the pod sets itself, by value, to a
-   claim or host path it mounts (`HF_HOME` on its chart's model-cache claim, say) is kept, so the pod reads and downloads
+   for a pod whose model comes from a model volume, the cache entries only; a model path the pod sets itself, by value (its last entry of the name, no `$(VAR)`), on a
+   claim or host path it mounts (the deepest mount that holds the path, not under the cachedir; `HF_HOME` on its chart's
+   model-cache claim, say) is kept, so the pod reads and downloads
    its model where it would without nvsnap, and the cachedir holds its other caches only). No `nvsnap.io/capture` label is needed;
 3. annotates the pod `nvsnap.io/capture-method: cachedir` and `nvsnap.io/fallback-reason: <state>`, and, when its
    rank has a complete capture and the checkpoint root is configured, `nvsnap.io/fallback-capture: <capture>`

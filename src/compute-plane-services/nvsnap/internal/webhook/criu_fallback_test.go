@@ -228,6 +228,12 @@ func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
 			"/opt/nvsnap/model", "/opt/nvsnap/model", 2},
 		{"HF_HOME from a reference", &pvc, []corev1.EnvVar{{Name: "HF_HOME", ValueFrom: ref}},
 			"/opt/nvsnap/model", "/opt/nvsnap/model", 2},
+		{"a later HF_HOME off the claim wins", &pvc, []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/models"}, {Name: "HF_HOME", Value: "/tmp/hf"}},
+			"/opt/nvsnap/model", "/opt/nvsnap/model", 3},
+		{"a later HF_HOME on the claim wins", &pvc, []corev1.EnvVar{{Name: "HF_HOME", Value: "/tmp/hf"}, {Name: "HF_HOME", Value: "/opt/models"}},
+			"/opt/models", "/opt/nvsnap/model", 2},
+		{"HF_HOME with $(VAR) expansion", &pvc, []corev1.EnvVar{{Name: "SUB", Value: "../../tmp"}, {Name: "HF_HOME", Value: "/opt/models/$(SUB)"}},
+			"/opt/nvsnap/model", "/opt/nvsnap/model", 2},
 	} {
 		m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 			CheckpointHostRoot: fbCheckpoints,
@@ -254,6 +260,42 @@ func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
 		}
 		if env["HOME"] != "/opt/nvsnap/cache" || volumeNamed(got, cacheDirVolumeName) == nil || initNamed(got, fallbackSeedInit) == nil {
 			t.Errorf("%s: the other caches left the cachedir: %v", c.name, env)
+		}
+	}
+}
+
+// A mount below the claim, or the cachedir's own over it, decides: the
+// path is not on the claim then.
+func TestCRIUFallbackModelPathUnderAnotherMount(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	pvc := func(name string) corev1.Volume {
+		return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: name}}}
+	}
+	for _, c := range []struct {
+		name   string
+		vols   []corev1.Volume
+		mounts []corev1.VolumeMount
+		hf     string
+		want   string
+	}{
+		{"an emptyDir mounted inside the claim", []corev1.Volume{pvc("models"), {Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+			[]corev1.VolumeMount{{Name: "models", MountPath: "/models"}, {Name: "scratch", MountPath: "/models/hf"}}, "/models/hf", "/opt/nvsnap/model"},
+		{"a claim mounted inside an emptyDir", []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}, pvc("models")},
+			[]corev1.VolumeMount{{Name: "scratch", MountPath: "/data"}, {Name: "models", MountPath: "/data/models"}}, "/data/models/hf", "/data/models/hf"},
+		{"a claim over the cachedir's mount point", []corev1.Volume{pvc("opt")},
+			[]corev1.VolumeMount{{Name: "opt", MountPath: "/opt"}}, "/opt/nvsnap/model/hf", "/opt/nvsnap/model"},
+	} {
+		m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
+			CheckpointHostRoot: fbCheckpoints,
+			CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
+				return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+			}}
+		pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
+		pod.Spec.Volumes, pod.Spec.Containers[0].VolumeMounts = c.vols, c.mounts
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "HF_HOME", Value: c.hf}}
+		got := admit(t, m, pod)
+		if v := fbEnv(got.Spec.Containers[0])["HF_HOME"]; v != c.want {
+			t.Errorf("%s: HF_HOME %q, want %q", c.name, v, c.want)
 		}
 	}
 }
