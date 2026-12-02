@@ -53,6 +53,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -238,21 +239,78 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 // decoration a labelled pod gets without CRIU, with the model under the
 // cachedir, and the fallback's capture and seed. The configuration is
 // opted in already, so no label is needed.
+//
+// A model path the workload points at storage of its own (HF_HOME on its
+// model-cache claim, say) is kept: the fallback pod then reads and
+// downloads its model where it would without nvsnap, as a pod under CRIU
+// does. Only the model is left out of the cachedir then; its other caches
+// still go there.
 func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []PatchOp {
-	if m.CacheDir == "" {
-		return nil
-	}
-	patches := m.cacheDirPatches(pod)
-	if patches == nil {
+	if m.CacheDir == "" || m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
 		return nil
 	}
 	main := pod.Spec.Containers[m.MainContainer]
+	patches := m.cacheDirPatchesKeeping(pod, m.ownModelEnv(pod, &main))
+	if patches == nil {
+		return nil
+	}
 	return append(patches, m.fallbackPatches(pod, &main, fb)...)
+}
+
+// ownModelEnv names the model-path variables of the cachedir env (HF_HOME,
+// NIM_CACHE_PATH by default) that main sets itself, by value, to a path on
+// a persistent volume of the pod (a claim or a host path) it mounts. A path
+// in the image's own filesystem, an emptyDir, or a value from a reference
+// (which admission cannot read) is not kept: the cachedir holds the model
+// then, as before.
+func (m *Mutator) ownModelEnv(pod *corev1.Pod, main *corev1.Container) map[string]bool {
+	var own map[string]bool
+	for _, e := range m.cacheEnvVars(m.CacheDir) {
+		if classifyCacheEnv(e, m.CacheDir) != envModelPath {
+			continue
+		}
+		for _, w := range main.Env {
+			if w.Name == e.Name && w.ValueFrom == nil && onPersistentMount(pod, main, w.Value) {
+				if own == nil {
+					own = map[string]bool{}
+				}
+				own[e.Name] = true
+			}
+		}
+	}
+	return own
+}
+
+// onPersistentMount reports whether absolute path p is at or under a mount
+// of c whose volume is a persistent volume claim or a host path.
+func onPersistentMount(pod *corev1.Pod, c *corev1.Container, p string) bool {
+	if !path.IsAbs(p) {
+		return false
+	}
+	p = path.Clean(p)
+	for _, vm := range c.VolumeMounts {
+		mp := path.Clean(vm.MountPath)
+		if p != mp && !strings.HasPrefix(p, strings.TrimSuffix(mp, "/")+"/") {
+			continue
+		}
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == vm.Name && (v.PersistentVolumeClaim != nil || v.HostPath != nil) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cacheDirPatches injects the cache/model env vars and an emptyDir at
 // m.CacheDir into the main container; nil when it cannot or need not.
 func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
+	return m.cacheDirPatchesKeeping(pod, nil)
+}
+
+// cacheDirPatchesKeeping is cacheDirPatches without the variables in keep,
+// which the main container keeps as it sets them.
+func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) []PatchOp {
 	if m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
 		return nil
 	}
@@ -307,6 +365,9 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
+		if keep[e.Name] {
+			continue
+		}
 		patches = append(patches, appendEnv(m.MainContainer, e))
 	}
 	patches = append(patches, m.cacheDirSubdirMounts(&main)...)
