@@ -259,27 +259,25 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 		return directionResult{Reason: fmt.Sprintf("failed to get namespace %q: %v", dstNS, err)}
 	}
 
-	srcPodIPs := getPodIPs(ctx, client, srcNS)
-	dstPodIPs := getPodIPs(ctx, client, dstNS)
 	srcPods := endpointPodLabels(ctx, client, srcNS, srcSelector)
 	dstPods := endpointPodLabels(ctx, client, dstNS, dstSelector)
 
 	egressOK := egressAllowsTraffic(ctx, client,
-		srcNS, srcPods, dstNSObj.Labels, dstPods, dstPodIPs, port, proto)
+		srcNS, srcPods, dstNSObj.Labels, dstPods, port, proto)
 	ingressOK := ingressAllowsTraffic(ctx, client,
-		dstNS, dstPods, srcNSObj.Labels, srcPods, srcPodIPs, port, proto)
+		dstNS, dstPods, srcNSObj.Labels, srcPods, port, proto)
 
 	if egressOK && ingressOK {
 		return directionResult{Allowed: true, EgressAllowed: true, IngressAllowed: true, Evaluated: true}
 	}
 
-	// Only flag HasIPBlock when IPBlock rules exist AND the target namespace
-	// has no running pods (so we couldn't evaluate the CIDR). If pods exist,
-	// the IPBlock was already evaluated against real IPs — no ambiguity.
-	// Order matters: the cheap len() check short-circuits the additional
-	// NetworkPolicy List call when pods are present.
-	ipBlock := (len(dstPodIPs) == 0 && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
-		(len(srcPodIPs) == 0 && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
+	// Only flag HasIPBlock when IPBlock rules exist AND some remote endpoint
+	// pod has no known IP (so the CIDR could not be evaluated for it). When
+	// every remote pod has IPs, IPBlock rules were evaluated per pod.
+	// Order matters: the cheap IP check short-circuits the additional
+	// NetworkPolicy List call when all pods have IPs.
+	ipBlock := (!allPodsHaveIPs(dstPods) && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
+		(!allPodsHaveIPs(srcPods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
 
 	var reason string
 	if !egressOK && !ingressOK {
@@ -307,18 +305,17 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 // allowed. Once any egress policy selects the pod, only explicitly allowed
 // destinations are reachable.
 //
-// dstPodIPs are the actual pod IPs in the destination namespace, used to
-// evaluate IPBlock (CIDR) rules that cannot be resolved by namespace labels.
+// IPBlock (CIDR) rules are evaluated against the IPs of each destination pod.
 func egressAllowsTraffic(
 	ctx context.Context, client kubernetes.Interface,
 	srcNS string, srcPods []podLabels,
-	dstNSLabels map[string]string, dstPods []podLabels, dstPodIPs []string,
+	dstNSLabels map[string]string, dstPods []podLabels,
 	port int, proto corev1.Protocol,
 ) bool {
 	return policiesAllowTraffic(ctx, client, srcNS, srcPods, dstPods,
 		networkingv1.PolicyTypeEgress, func(np *networkingv1.NetworkPolicy, remote podLabels) bool {
 			for _, rule := range np.Spec.Egress {
-				if peersMatch(rule.To, srcNS, dstNSLabels, remote, dstPodIPs) &&
+				if peersMatch(rule.To, srcNS, dstNSLabels, remote) &&
 					portsMatch(rule.Ports, port, proto) {
 					return true
 				}
@@ -334,18 +331,17 @@ func egressAllowsTraffic(
 // allowed. Once any ingress policy selects the pod, only explicitly allowed
 // sources are accepted.
 //
-// srcPodIPs are the actual pod IPs in the source namespace, used to
-// evaluate IPBlock (CIDR) rules.
+// IPBlock (CIDR) rules are evaluated against the IPs of each source pod.
 func ingressAllowsTraffic(
 	ctx context.Context, client kubernetes.Interface,
 	dstNS string, dstPods []podLabels,
-	srcNSLabels map[string]string, srcPods []podLabels, srcPodIPs []string,
+	srcNSLabels map[string]string, srcPods []podLabels,
 	port int, proto corev1.Protocol,
 ) bool {
 	return policiesAllowTraffic(ctx, client, dstNS, dstPods, srcPods,
 		networkingv1.PolicyTypeIngress, func(np *networkingv1.NetworkPolicy, remote podLabels) bool {
 			for _, rule := range np.Spec.Ingress {
-				if peersMatch(rule.From, dstNS, srcNSLabels, remote, srcPodIPs) &&
+				if peersMatch(rule.From, dstNS, srcNSLabels, remote) &&
 					portsMatch(rule.Ports, port, proto) {
 					return true
 				}
@@ -425,17 +421,16 @@ func anyPolicyAllows(
 // peersMatch checks whether at least one peer in the list matches the
 // remote pod. An empty/nil list matches everything (K8s semantics: empty
 // "to"/"from" means all destinations/sources).
-// targetPodIPs are the actual pod IPs in the target namespace for IPBlock evaluation.
 func peersMatch(
 	peers []networkingv1.NetworkPolicyPeer,
 	policyNS string, targetNSLabels map[string]string,
-	remote podLabels, targetPodIPs []string,
+	remote podLabels,
 ) bool {
 	if len(peers) == 0 {
 		return true
 	}
 	for i := range peers {
-		if peerMatches(&peers[i], policyNS, targetNSLabels, remote, targetPodIPs) {
+		if peerMatches(&peers[i], policyNS, targetNSLabels, remote) {
 			return true
 		}
 	}
@@ -446,9 +441,9 @@ func peersMatch(
 // traffic to/from the remote pod in the namespace identified by
 // targetNSLabels.
 //
-//   - IPBlock peers are evaluated against targetPodIPs when available.
-//     If no pods exist in the target namespace, IPBlock cannot be evaluated
-//     and returns false.
+//   - IPBlock peers are evaluated against the remote pod's own IPs. When
+//     the remote pod's IPs are unknown, IPBlock cannot be evaluated and
+//     returns false.
 //   - A peer with only a PodSelector (no NamespaceSelector) applies to the
 //     policy's own namespace only.
 //   - A peer with a NamespaceSelector is matched against targetNSLabels.
@@ -457,10 +452,10 @@ func peersMatch(
 func peerMatches(
 	peer *networkingv1.NetworkPolicyPeer,
 	policyNS string, targetNSLabels map[string]string,
-	remote podLabels, targetPodIPs []string,
+	remote podLabels,
 ) bool {
 	if peer.IPBlock != nil {
-		return ipBlockMatchesAnyPod(peer.IPBlock, targetPodIPs)
+		return ipBlockMatchesAnyIP(peer.IPBlock, remote.IPs)
 	}
 
 	if peer.NamespaceSelector == nil {
@@ -477,10 +472,10 @@ func peerMatches(
 	return selectorMatch(peer.PodSelector, remote) == matchDefinite
 }
 
-// ipBlockMatchesAnyPod checks whether at least one pod IP is allowed by the
-// IPBlock rule (within CIDR and not in any except range). Returns false when
-// no pod IPs are available (namespace is empty).
-func ipBlockMatchesAnyPod(ipBlock *networkingv1.IPBlock, podIPs []string) bool {
+// ipBlockMatchesAnyIP checks whether at least one of one pod's IPs is allowed
+// by the IPBlock rule (within CIDR and not in any except range). Returns false
+// when the pod has no known IPs.
+func ipBlockMatchesAnyIP(ipBlock *networkingv1.IPBlock, podIPs []string) bool {
 	if len(podIPs) == 0 {
 		return false
 	}
@@ -521,27 +516,30 @@ func ipBlockMatchesAnyPod(ipBlock *networkingv1.IPBlock, podIPs []string) bool {
 	return false
 }
 
-// getPodIPs returns the IPs of all running pods in the given namespace.
-// Reads Status.PodIPs to capture all addresses (IPv4 and IPv6 in dual-stack
-// clusters) rather than just the primary Status.PodIP.
-func getPodIPs(ctx context.Context, client kubernetes.Interface, ns string) []string {
-	pods, err := client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
-	if err != nil {
+// podIPs returns the IPs of a running pod. Reads Status.PodIPs to capture all
+// addresses (IPv4 and IPv6 in dual-stack clusters) rather than just the
+// primary Status.PodIP. Pods that are not running have no usable IPs.
+func podIPs(pod *corev1.Pod) []string {
+	if pod.Status.Phase != corev1.PodRunning {
 		return nil
 	}
 	var ips []string
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if pod.Status.Phase != corev1.PodRunning {
-			continue
-		}
-		for _, podIP := range pod.Status.PodIPs {
-			if podIP.IP != "" {
-				ips = append(ips, podIP.IP)
-			}
+	for _, podIP := range pod.Status.PodIPs {
+		if podIP.IP != "" {
+			ips = append(ips, podIP.IP)
 		}
 	}
 	return ips
+}
+
+// allPodsHaveIPs reports whether every endpoint pod has at least one known IP.
+func allPodsHaveIPs(pods []podLabels) bool {
+	for _, p := range pods {
+		if len(p.IPs) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 const k8sNameLabel = "kubernetes.io/metadata.name"
@@ -604,12 +602,14 @@ func matchExpression(expr metav1.LabelSelectorRequirement, labels map[string]str
 // Pod selector matching
 // ---------------------------------------------------------------------------
 
-// podLabels is the label set of one endpoint pod. When Partial is true the
-// set is the configured endpoint selector rather than a live pod's labels, so
-// the real pod may carry additional labels that are not known here.
+// podLabels is the label set and IPs of one endpoint pod. When Partial is true
+// the set is the configured endpoint selector rather than a live pod's labels,
+// so the real pod may carry additional labels that are not known here, and its
+// IPs are unknown.
 type podLabels struct {
 	Labels  map[string]string
 	Partial bool
+	IPs     []string
 }
 
 // selectorMatchResult is the outcome of evaluating a label selector against
@@ -642,12 +642,13 @@ func endpointPodLabels(
 			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 				continue
 			}
-			key := labels.Set(pod.Labels).String()
+			ips := podIPs(pod)
+			key := labels.Set(pod.Labels).String() + "|" + strings.Join(ips, ",")
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			out = append(out, podLabels{Labels: pod.Labels})
+			out = append(out, podLabels{Labels: pod.Labels, IPs: ips})
 		}
 		if len(out) > 0 {
 			return out
