@@ -15,11 +15,21 @@
  * limitations under the License.
  */
 
-import { Anchor, PageHeader, Tag } from "@nvidia/foundations-react-core";
+import {
+	Anchor,
+	Flex,
+	PageHeader,
+	Panel,
+	SegmentedControl,
+	Skeleton,
+	Spinner,
+	Tag,
+} from "@nvidia/foundations-react-core";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { createColumnHelper } from "@tanstack/react-table";
 import { uniq } from "lodash-es";
 import { Boxes } from "lucide-react";
+import { z } from "zod";
 import { DataTable } from "~/components/DataTable";
 import { baseTableSearchSchema } from "~/components/DataTable/utils/tableSearchSchema";
 import { OverflowGroup } from "~/components/OverflowGroup";
@@ -28,6 +38,7 @@ import {
 	getStatusLabel,
 	StatusBadge,
 } from "~/features/clusters/components/StatusBadge";
+import { ClusterTopology } from "~/features/clusters/components/topology/ClusterTopology";
 import {
 	clusterIssueStatuses,
 	clusterStatuses,
@@ -36,13 +47,17 @@ import {
 	getGetClustersQueryOptions,
 	useGetClustersSuspense,
 } from "~/generated/api/clusters/clusters";
+import { getGetControlPlaneStatusQueryOptions } from "~/generated/api/control-plane/control-plane";
 import type { GetClusterResponse } from "~/generated/model/getClusterResponse";
 import { GetClusterResponseStatus } from "~/generated/model/getClusterResponseStatus";
 import { useTableUrlSync } from "~/hooks/useTableUrlSync";
 import { LIST_REFETCH_INTERVAL } from "~/lib/queryClient";
 import { formatDateTime } from "~/utils/formatters";
 
+const viewSchema = z.enum(["list", "topology"]);
+
 const clustersSearchSchema = baseTableSearchSchema.extend({
+	view: viewSchema.default("topology").catch("topology"),
 	sort: baseTableSearchSchema.shape.sort.default([
 		{ id: "lastUpdated", desc: true },
 	]),
@@ -52,12 +67,20 @@ export const Route = createFileRoute("/clusters/")({
 	head: () => ({ meta: [{ title: "Compute Clusters · NVCF" }] }),
 	validateSearch: clustersSearchSchema,
 	pendingComponent: ClustersListPending,
-	loader: async ({ context: { queryClient } }) => {
+	loaderDeps: ({ search: { view } }) => ({ view }),
+	loader: async ({ context: { queryClient }, deps: { view } }) => {
 		const ncaId = await getActiveNcaId(queryClient);
-		await queryClient.ensureQueryData({
-			...getGetClustersQueryOptions(ncaId),
-			revalidateIfStale: true,
-		});
+		await Promise.all([
+			queryClient.ensureQueryData({
+				...getGetClustersQueryOptions(ncaId),
+				revalidateIfStale: true,
+			}),
+			view === "topology" &&
+				queryClient.ensureQueryData({
+					...getGetControlPlaneStatusQueryOptions(),
+					revalidateIfStale: true,
+				}),
+		]);
 		return { ncaId };
 	},
 	component: ClustersList,
@@ -78,10 +101,35 @@ function ClustersPageHeading() {
 }
 
 function ClustersListPending() {
+	const { view } = Route.useSearch();
+
 	return (
 		<div className="flex flex-col gap-4">
 			<ClustersPageHeading />
-			<DataTable.Skeleton />
+			<DataTable.Toolbar>
+				<div className="flex items-center gap-6">
+					<Skeleton className="h-10 w-64" />
+					<Skeleton className="h-10 w-36" kind="pill" />
+				</div>
+				<Skeleton className="h-10 w-64" kind="pill" />
+			</DataTable.Toolbar>
+			<DataTable.Toolbar>
+				<div className="flex items-center gap-4">
+					<Skeleton className="h-10 w-28" kind="pill" />
+					<Skeleton className="h-10 w-28" kind="pill" />
+					<Skeleton className="h-10 w-28" kind="pill" />
+				</div>
+				<Skeleton className="h-4 w-24" />
+			</DataTable.Toolbar>
+			{view === "topology" ? (
+				<Panel className="h-[70dvh] min-h-96">
+					<Flex align="center" className="h-full" justify="center">
+						<Spinner slotDescription="Loading clusters..." />
+					</Flex>
+				</Panel>
+			) : (
+				<DataTable.SkeletonContent />
+			)}
 		</div>
 	);
 }
@@ -147,7 +195,7 @@ const columns = [
 		cell: ({ getValue }) => (
 			<OverflowGroup kind="popover">
 				{getValue().map((gpu) => (
-					<Tag color="gray" key={gpu} kind="solid" readOnly>
+					<Tag color="gray" key={gpu} kind="outline" readOnly>
 						{gpu}
 					</Tag>
 				))}
@@ -174,13 +222,14 @@ function ClustersList() {
 	const search = Route.useSearch();
 	const navigate = Route.useNavigate();
 	const tableUrlState = useTableUrlSync(search, navigate);
+	const isTopology = search.view === "topology";
 	return (
 		<div className="flex flex-col gap-4">
 			<ClustersPageHeading />
 			<DataTable
 				columns={columns}
 				data={clusters ?? []}
-				reactTableOptions={tableUrlState}
+				reactTableOptions={{ ...tableUrlState, manualPagination: isTopology }}
 			>
 				<DataTable.Toolbar>
 					<div className="flex items-center gap-6">
@@ -190,6 +239,19 @@ function ClustersList() {
 						/>
 						<DataTable.GroupFilter />
 					</div>
+					<SegmentedControl
+						aria-label="View"
+						items={[
+							{ value: "topology", children: "Topology View" },
+							{ value: "list", children: "List View" },
+						]}
+						onValueChange={(value) =>
+							navigate({
+								search: (old) => ({ ...old, view: viewSchema.parse(value) }),
+							})
+						}
+						value={search.view}
+					/>
 				</DataTable.Toolbar>
 				<DataTable.Toolbar>
 					<div className="flex items-center gap-4">
@@ -197,12 +259,28 @@ function ClustersList() {
 					</div>
 					<div className="flex items-center gap-4">
 						<DataTable.ItemCount label="Cluster" />
-						<DataTable.ColumnVisibility />
+						{!isTopology && <DataTable.ColumnVisibility />}
 					</div>
 				</DataTable.Toolbar>
 				<DataTable.ActiveFilters />
-				<DataTable.Content />
-				<DataTable.Pagination />
+				{isTopology ? (
+					<DataTable.Content<GetClusterResponse>
+						renderContent={({ data }) => (
+							<Panel className="h-[70dvh] min-h-96">
+								<ClusterTopology
+									clusters={data}
+									key={JSON.stringify([search.search, search.filters])}
+									ncaId={ncaId}
+								/>
+							</Panel>
+						)}
+					/>
+				) : (
+					<>
+						<DataTable.Content />
+						<DataTable.Pagination />
+					</>
+				)}
 			</DataTable>
 		</div>
 	);
