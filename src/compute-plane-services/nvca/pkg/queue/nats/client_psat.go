@@ -134,6 +134,12 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 		nats.Name(fmt.Sprintf("nvca-queue-client/%s", clusterID)),
 	}
 	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
+	if hasPlaintextURL(natsURL) {
+		// Servers advertised by the cluster were not checked above and could
+		// receive a fresh token over plaintext on reconnect, so only the
+		// configured URLs are used.
+		opts = append(opts, nats.IgnoreDiscoveredServers())
+	}
 
 	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
 	if err != nil {

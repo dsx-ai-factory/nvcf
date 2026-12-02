@@ -86,6 +86,30 @@ func checkTokenTransport(natsURL string, allowPlaintext bool) error {
 	return nil
 }
 
+// hasPlaintextURL reports whether any configured NATS server URL uses a
+// plaintext scheme (nats:// or ws://, including scheme-less host:port).
+func hasPlaintextURL(natsURL string) bool {
+	for _, raw := range strings.Split(natsURLOrDefault(natsURL), ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			return true
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return true
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "tls", "wss":
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // isClusterLocalHost reports whether host is a loopback address or a
 // fully qualified in-cluster Kubernetes service name. Single-label names are
 // not accepted because resolver search domains can send them off-cluster,
