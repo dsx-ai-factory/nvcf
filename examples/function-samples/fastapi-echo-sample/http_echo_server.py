@@ -16,10 +16,19 @@
 import os
 import time
 import uvicorn
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from fastapi import FastAPI, status
 from fastapi.responses import StreamingResponse
 
+
+# Upper bounds on what one request may ask for. Without them a tiny request
+# body can make the server build an arbitrarily large response or stream for
+# an arbitrarily long time. Raise them through the environment for load tests
+# that need bigger responses.
+MAX_REPEATS = int(os.getenv("ECHO_MAX_REPEATS", "100000"))
+MAX_DELAY_SECONDS = float(os.getenv("ECHO_MAX_DELAY_SECONDS", "60"))
+MAX_RESPONSE_BYTES = int(os.getenv("ECHO_MAX_RESPONSE_BYTES", str(64 * 1024 * 1024)))
+MAX_DURATION_SECONDS = float(os.getenv("ECHO_MAX_DURATION_SECONDS", "600"))
 
 app = FastAPI()
 
@@ -32,9 +41,18 @@ def get_health() -> HealthCheck:
 
 class Echo(BaseModel):
     message: str
-    delay: float = 0.000001
-    repeats: int = 1
+    delay: float = Field(0.000001, ge=0, le=MAX_DELAY_SECONDS)
+    repeats: int = Field(1, ge=0, le=MAX_REPEATS)
     stream: bool = False
+
+    @model_validator(mode="after")
+    def check_limits(self):
+        # Streamed or not, the response carries the message once per repeat.
+        if len(self.message.encode()) * self.repeats > MAX_RESPONSE_BYTES:
+            raise ValueError(f"message size times repeats exceeds {MAX_RESPONSE_BYTES} bytes")
+        if self.stream and self.delay * self.repeats > MAX_DURATION_SECONDS:
+            raise ValueError(f"delay times repeats exceeds {MAX_DURATION_SECONDS} seconds")
+        return self
 
 
 @app.post("/echo")

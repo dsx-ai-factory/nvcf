@@ -61,10 +61,30 @@ def _configure_health_server(server: grpc.Server):
     toggle_health_status_thread.start()
 
 
+# Upper bounds on what one request may ask for. Without them a short message
+# with a large repeats value makes the server build a reply of many gigabytes
+# before gRPC's message size limit is ever checked. Raise them through the
+# environment for load tests that need bigger replies.
+MAX_REPEATS = int(os.getenv("ECHO_MAX_REPEATS", "100000"))
+MAX_DELAY_SECONDS = float(os.getenv("ECHO_MAX_DELAY_SECONDS", "60"))
+MAX_RESPONSE_BYTES = int(os.getenv("ECHO_MAX_RESPONSE_BYTES", str(64 * 1024 * 1024)))
+
+
+def _limits(request, context):
+    delay = float(0.000001 if not request.HasField("delay") else request.delay)
+    repeats = int(1 if not request.HasField("repeats") else request.repeats)
+    if not 0 <= repeats <= MAX_REPEATS:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"repeats must be between 0 and {MAX_REPEATS}")
+    if not 0 <= delay <= MAX_DELAY_SECONDS:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"delay must be between 0 and {MAX_DELAY_SECONDS} seconds")
+    if len(request.message.encode()) * repeats > MAX_RESPONSE_BYTES:
+        context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"message size times repeats exceeds {MAX_RESPONSE_BYTES} bytes")
+    return delay, repeats
+
+
 class Echo(echo_pb2_grpc.EchoServicer):
     def EchoMessage(self, request, context):
-        delay = float(0.000001 if not request.HasField("delay") else request.delay)
-        repeats = int(1 if not request.HasField("repeats") else request.repeats)
+        delay, repeats = _limits(request, context)
 
         time.sleep(delay)
         return echo_pb2.EchoReply(message=f"{request.message * repeats}")
@@ -72,8 +92,7 @@ class Echo(echo_pb2_grpc.EchoServicer):
 
     def EchoMessageStreaming(self, request_iterator, context):
         for request in request_iterator:
-            delay = float(0.000001 if not request.HasField("delay") else request.delay)
-            repeats = int(1 if not request.HasField("repeats") else request.repeats)
+            delay, repeats = _limits(request, context)
 
             for _ in range(repeats):
                 time.sleep(delay)
