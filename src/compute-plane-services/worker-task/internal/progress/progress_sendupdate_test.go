@@ -597,6 +597,8 @@ func TestIsValidProgressName_InvalidBranches(t *testing.T) {
 		{"too long", string(make([]byte, 191)), types.ErrInvalidLength},
 		{"current dir prefix", "./foo", types.ErrInvalidPrefix},
 		{"parent dir prefix", "../foo", types.ErrInvalidPrefix},
+		{"current dir", ".", types.ErrInvalidPrefix},
+		{"parent dir", "..", types.ErrInvalidPrefix},
 		{"bad characters", "bad name", types.ErrInvalidCharacters},
 	}
 	for _, tc := range tests {
