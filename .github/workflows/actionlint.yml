@@ -17,6 +17,8 @@ on:
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
       - "tools/ci/test-codeql-fork-metadata"
+      - "tools/ci/check-service-path"
+      - "tools/ci/test-check-service-path"
   pull_request:
     branches: [main, 'release-**', 'release/**']
     paths:
@@ -25,6 +27,8 @@ on:
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
       - "tools/ci/test-codeql-fork-metadata"
+      - "tools/ci/check-service-path"
+      - "tools/ci/test-check-service-path"
 
 concurrency:
   group: actionlint-${{ github.ref }}
@@ -72,3 +76,6 @@ jobs:
 
       - name: Check CodeQL fork comment routing
         run: bash tools/ci/test-codeql-fork-metadata
+
+      - name: Check the image push service path validator
+        run: bash tools/ci/test-check-service-path
