@@ -25,10 +25,14 @@ const sharedOutput: OutputOptions = {
 		type: "typescript",
 	},
 	mock: {
-		baseUrl: "",
-		type: "msw",
-		locale: "en",
-		useExamples: true,
+		generators: [
+			{
+				baseUrl: "",
+				type: "msw",
+				locale: "en",
+				useExamples: true,
+			},
+		],
 	},
 	client: "react-query",
 	httpClient: "fetch",
