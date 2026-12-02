@@ -102,8 +102,12 @@ type HandlerOptions struct {
 	// Largest OCI blob accepted while pulling a chart. Zero uses
 	// chartlimit.DefaultMaxBlobBytes.
 	MaxOCIChartBlobBytes int64
+	// Largest Helm chart config blob accepted while pulling a chart. Zero
+	// uses chartlimit.DefaultMaxConfigBytes.
+	MaxOCIChartConfigBytes int64
 	// Largest total of OCI blobs and manifests accepted for one chart pull.
-	// Zero uses MaxOCIChartBlobBytes plus chartlimit.PullAllowanceBytes.
+	// Zero uses MaxOCIChartBlobBytes plus MaxOCIChartConfigBytes plus
+	// chartlimit.PullAllowanceBytes.
 	MaxOCIChartPullBytes int64
 }
 
@@ -196,8 +200,9 @@ func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper 
 // each pull, since Helm offers no per-pull hook.
 func (h *Handler) newChartRegistryClient() (*http.Client, *chartlimit.Transport) {
 	limiter := chartlimit.NewTransport(retry.NewTransport(h.safeTransport), chartlimit.Limits{
-		MaxBlobBytes: h.MaxOCIChartBlobBytes,
-		MaxPullBytes: h.MaxOCIChartPullBytes,
+		MaxBlobBytes:   h.MaxOCIChartBlobBytes,
+		MaxConfigBytes: h.MaxOCIChartConfigBytes,
+		MaxPullBytes:   h.MaxOCIChartPullBytes,
 	})
 	return &http.Client{
 		Transport:     newInstrumentedOutboundTransport(limiter),

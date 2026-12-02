@@ -129,3 +129,14 @@ func TestRunHelmTemplateRejectsOversizedOCIChart(t *testing.T) {
 	assert.Equal(t, layerDesc.Size, fields["size_bytes"])
 	assert.Equal(t, int64(1024), fields["limit_bytes"])
 }
+
+func TestNewChartRegistryClientUsesConfiguredLimits(t *testing.T) {
+	h, err := NewHandler(zap.NewNop(), "reval", HandlerOptions{
+		MaxOCIChartBlobBytes:   4096,
+		MaxOCIChartConfigBytes: 512,
+		MaxOCIChartPullBytes:   8192,
+	})
+	require.NoError(t, err)
+	_, limiter := h.newChartRegistryClient()
+	assert.Equal(t, chartlimit.Limits{MaxBlobBytes: 4096, MaxConfigBytes: 512, MaxPullBytes: 8192}, limiter.Limits())
+}
