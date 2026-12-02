@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/user"
@@ -177,7 +178,7 @@ func fileFunc(b *Brain, used, missing *dep.Set, sandboxPath string) func(string)
 		if err != nil {
 			return "", err
 		}
-		d, err := dep.NewFileQuery(s)
+		d, err := dep.NewSandboxedFileQuery(s, sandboxPath)
 		if err != nil {
 			return "", err
 		}
@@ -1732,18 +1733,23 @@ func denied(...string) (string, error) {
 // pathInSandbox returns an error if the provided path doesn't fall within the
 // sandbox or if the file can't be evaluated (missing, invalid symlink, etc.)
 func pathInSandbox(sandbox, path string) error {
-	if sandbox != "" {
-		s, err := filepath.EvalSymlinks(path)
-		if err != nil {
+	if sandbox == "" {
+		return nil
+	}
+	root, rel, err := dep.SandboxRelPath(sandbox, path)
+	if err != nil {
+		return err
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if _, err := r.Stat(rel); err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 			return err
 		}
-		s, err = filepath.Rel(sandbox, s)
-		if err != nil {
-			return err
-		}
-		if strings.HasPrefix(s, "..") {
-			return fmt.Errorf("'%s' is outside of sandbox", path)
-		}
+		return fmt.Errorf("'%s' is outside of sandbox", path)
 	}
 	return nil
 }

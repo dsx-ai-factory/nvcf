@@ -115,6 +115,112 @@ func TestFileFuncValidatesTrimmedPath(t *testing.T) {
 	}
 }
 
+func TestSandboxedFileQueryRejectsSymlinkSwappedAfterValidation(t *testing.T) {
+	sandbox := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(sandbox, "input")
+	if err := os.WriteFile(inside, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pathInSandbox(sandbox, inside); err != nil {
+		t.Fatal(err)
+	}
+	d, err := dep.NewSandboxedFileQuery(inside, sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	// Swap the validated file for a symlink that leaves the sandbox before
+	// the first read.
+	if err := os.Remove(inside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, inside); err != nil {
+		t.Fatal(err)
+	}
+
+	act, _, err := d.Fetch(nil, nil)
+	if err == nil {
+		t.Fatalf("expected read through escaping symlink to fail, got %q", act)
+	}
+	if act == "outside" {
+		t.Fatal("read returned content from outside the sandbox")
+	}
+}
+
+func TestSandboxedFileQueryFollowsSymlinkInsideSandbox(t *testing.T) {
+	sandbox := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sandbox, "target"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(sandbox, "link")
+	if err := os.Symlink("target", link); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := dep.NewSandboxedFileQuery(link, sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	act, _, err := d.Fetch(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act != "data" {
+		t.Fatalf("expected %q, got %q", "data", act)
+	}
+}
+
+func TestSandboxRelPath(t *testing.T) {
+	sandbox := t.TempDir()
+	cases := []struct {
+		name string
+		path string
+		rel  string
+		err  bool
+	}{
+		{"inside", filepath.Join(sandbox, "a", "b"), filepath.Join("a", "b"), false},
+		{"root", sandbox, ".", false},
+		{"dot_dot_prefixed_name", filepath.Join(sandbox, "..data"), "..data", false},
+		{"lexical_escape", filepath.Join(sandbox, "a", "..", "..", "x"), "", true},
+		{"sibling_prefix", sandbox + "-other", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, rel, err := dep.SandboxRelPath(sandbox, tc.path)
+			if (err != nil) != tc.err {
+				t.Fatalf("unexpected error state: %v", err)
+			}
+			if rel != tc.rel {
+				t.Fatalf("expected rel %q, got %q", tc.rel, rel)
+			}
+		})
+	}
+}
+
+func TestSandboxedFileQueryStringIncludesSandbox(t *testing.T) {
+	sandbox := t.TempDir()
+	path := filepath.Join(sandbox, "f")
+	plain, err := dep.NewFileQuery(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxed, err := dep.NewSandboxedFileQuery(path, sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.String() == boxed.String() {
+		t.Fatalf("sandboxed and unsandboxed queries must not share a key: %s", plain.String())
+	}
+}
+
 func Test_byMeta(t *testing.T) {
 	svcA := &dep.HealthService{
 		ServiceMeta: map[string]string{

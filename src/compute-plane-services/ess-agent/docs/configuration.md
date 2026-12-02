@@ -599,7 +599,9 @@ template {
 
   # If a sandbox path is provided, any path provided to the `file` function is
   # checked that it falls within the sandbox path. Relative paths that try to
-  # traverse outside the sandbox path will exit with an error.
+  # traverse outside the sandbox path will exit with an error. Every read is
+  # resolved beneath the sandbox directory, so symlinks inside the sandbox
+  # must be relative and must not point outside it.
   sandbox_path = ""
 
   # This is the `minimum(:maximum)` to wait before rendering a new template to
