@@ -68,6 +68,8 @@ def _configure_health_server(server: grpc.Server):
 MAX_REPEATS = int(os.getenv("ECHO_MAX_REPEATS", "100000"))
 MAX_DELAY_SECONDS = float(os.getenv("ECHO_MAX_DELAY_SECONDS", "60"))
 MAX_RESPONSE_BYTES = int(os.getenv("ECHO_MAX_RESPONSE_BYTES", str(64 * 1024 * 1024)))
+# Budget for one streaming call, summed over every request in the stream.
+MAX_DURATION_SECONDS = float(os.getenv("ECHO_MAX_DURATION_SECONDS", "600"))
 
 
 def _limits(request, context):
@@ -91,8 +93,18 @@ class Echo(echo_pb2_grpc.EchoServicer):
 
 
     def EchoMessageStreaming(self, request_iterator, context):
+        total_bytes = 0
+        total_seconds = 0.0
         for request in request_iterator:
             delay, repeats = _limits(request, context)
+            total_bytes += len(request.message.encode()) * repeats
+            total_seconds += delay * repeats
+            if total_bytes > MAX_RESPONSE_BYTES:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                              f"stream would send more than {MAX_RESPONSE_BYTES} bytes")
+            if total_seconds > MAX_DURATION_SECONDS:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                              f"stream would run longer than {MAX_DURATION_SECONDS} seconds")
 
             for _ in range(repeats):
                 time.sleep(delay)

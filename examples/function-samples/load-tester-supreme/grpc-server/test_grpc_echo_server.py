@@ -63,3 +63,30 @@ def test_oversized_streaming_request_rejected(stub):
     with pytest.raises(grpc.RpcError) as err:
         list(stub.EchoMessageStreaming(iter([echo_pb2.EchoRequest(message="x", repeats=2147483647, delay=0)])))
     assert err.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+
+def _stream_code(stub, requests):
+    with pytest.raises(grpc.RpcError) as err:
+        list(stub.EchoMessageStreaming(iter(requests)))
+    return err.value.code()
+
+
+def test_stream_duration_budget(stub):
+    # Each request is within the per-request limits; together they would
+    # sleep for days.
+    request = echo_pb2.EchoRequest(message="x", repeats=server.MAX_REPEATS, delay=server.MAX_DELAY_SECONDS)
+    assert _stream_code(stub, [request]) == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+
+def test_stream_aggregate_bytes_budget(stub):
+    # Many requests each under the reply-size limit add up past it. The
+    # budget stops the stream before the first oversized batch is sent.
+    message = "x" * (1024 * 1024)
+    per_request = server.MAX_RESPONSE_BYTES // len(message)
+    requests = [echo_pb2.EchoRequest(message=message, repeats=per_request, delay=0)] * 3
+    replies = []
+    with pytest.raises(grpc.RpcError) as err:
+        for reply in stub.EchoMessageStreaming(iter(requests)):
+            replies.append(len(reply.message))
+    assert err.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+    assert sum(replies) <= server.MAX_RESPONSE_BYTES
