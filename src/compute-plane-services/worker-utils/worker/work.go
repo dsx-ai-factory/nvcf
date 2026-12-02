@@ -715,9 +715,21 @@ func scanForArtifacts(responseDir string) ([]string, error) {
 			return err
 		}
 
-		if !d.IsDir() && filepath.Base(path) != "progress" {
-			foundArtifacts = append(foundArtifacts, path)
+		if d.IsDir() || filepath.Base(path) == "progress" {
+			return nil
 		}
+
+		// The response directory is writable by the function, so only
+		// regular files are returned. Symlinks are never followed.
+		if !d.Type().IsRegular() {
+			zap.L().Warn("skipping response artifact that is not a regular file",
+				zap.String("artifact", path),
+				zap.String("file mode", d.Type().String()),
+			)
+			return nil
+		}
+
+		foundArtifacts = append(foundArtifacts, path)
 
 		return nil
 	})

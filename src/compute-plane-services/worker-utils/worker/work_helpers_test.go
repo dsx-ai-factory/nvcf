@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -140,6 +141,23 @@ func TestScanForArtifacts(t *testing.T) {
 			filepath.Join(root, "a.txt"),
 			filepath.Join(sub, "b.bin"),
 		}, artifacts)
+	})
+
+	t.Run("skips symlinks and other non-regular files", func(t *testing.T) {
+		outside := t.TempDir()
+		secretFile := filepath.Join(outside, "secret")
+		require.NoError(t, os.WriteFile(secretFile, []byte("secret"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(outside, "other"), []byte("other"), 0600))
+
+		root := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(root, "a.txt"), []byte("a"), 0644))
+		require.NoError(t, os.Symlink(secretFile, filepath.Join(root, "file-link")))
+		require.NoError(t, os.Symlink(outside, filepath.Join(root, "dir-link")))
+		require.NoError(t, syscall.Mkfifo(filepath.Join(root, "pipe"), 0600))
+
+		artifacts, err := scanForArtifacts(root)
+		require.NoError(t, err)
+		assert.Equal(t, []string{filepath.Join(root, "a.txt")}, artifacts)
 	})
 
 	t.Run("empty dir returns no artifacts", func(t *testing.T) {
