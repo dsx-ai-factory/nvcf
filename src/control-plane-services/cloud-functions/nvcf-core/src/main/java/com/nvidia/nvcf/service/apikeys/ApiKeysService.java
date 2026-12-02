@@ -64,6 +64,11 @@ public class ApiKeysService {
             // reachable. NVCF should use the backup cache only when NAK is not reachable. For
             // other exceptions, backup cache should not be used.
             return fetchApiKeyValidationResultFromBackupCache(apiKey, ex);
+        } catch (RuntimeException ex) {
+            // NAK answered and rejected the key (revoked, invalid, or no longer allowed).
+            // Drop the backup entry so a later outage cannot revive the old grant.
+            apiKeysBackupCache.invalidate(apiKey);
+            throw ex;
         }
     }
 
