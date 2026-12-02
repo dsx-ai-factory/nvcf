@@ -152,9 +152,8 @@ pub(crate) async fn warm_up_for_calibration(
     let count = config.calibration_max_concurrency.max(1);
     // The first step sends its requests one after another within the step limit,
     // so a round is warm only when it fits in one request's share of that limit.
-    let warm_round_time = config
-        .calibration_timeout
-        .div_f64(config.calibration_requests.max(1) as f64);
+    let warm_round_time = config.calibration_timeout
+        / u32::try_from(config.calibration_requests.max(1)).unwrap_or(u32::MAX);
     let started_at = Instant::now();
     let deadline = started_at + config.warmup_timeout;
     let mut rounds = 0;
@@ -197,9 +196,9 @@ pub(crate) async fn warm_up_for_calibration(
             return true;
         }
         // Another round does not change an error reply, only a cold worker.
-        let is_error_round = errors.iter().any(|error| !error.is_timeout());
-        last_error = errors.into_iter().next();
-        if is_error_round {
+        let reply_error = errors.iter().position(|error| !error.is_timeout());
+        last_error = errors.into_iter().nth(reply_error.unwrap_or(0));
+        if reply_error.is_some() {
             break;
         }
     }

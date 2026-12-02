@@ -76,8 +76,11 @@ the function has no other registered worker, a request then gets `404` with
 `no_eligible_candidates`.
 
 Before each model's measurement, `pylon` sends rounds of 4 unmeasured warm-up
-requests at once until one round is fast, at most 4 rounds. A slow first request
-on each new model worker then does not cut the measurement short. Each round
+requests at once until one round is fast, at most 4 rounds. A round is fast when
+it takes at most the load-step time limit divided by 5, 1 second by default. A
+slow first request on each new model worker then does not cut the measurement
+short. An error reply ends the warm-up, and an engine that is slow even when
+warm uses all 4 rounds. Each round
 that reaches a cold worker adds the first-request time to startup, so the
 warm-up time must cover that time for each round. If the rounds or the warm-up
 time run out first, for example with many workers behind one round-robin

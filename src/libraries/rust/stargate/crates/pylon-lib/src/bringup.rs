@@ -1425,7 +1425,7 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_repeats_a_cold_round_that_fits_in_the_step_limit() {
-        // Step 1 sends 5 requests one after another in 1 s, so an 800 ms cold
+        // Step 1 sends 2 requests one after another in 1 s, so an 800 ms cold
         // request would still end it although one such round fits in the limit.
         let (server, served) = spawn_round_robin_server(6, Duration::from_millis(800), 40).await;
 
@@ -1434,7 +1434,7 @@ mod tests {
             server.as_str(),
             &test_generation(),
             &CalibrationConfig {
-                calibration_requests: 5,
+                calibration_requests: 2,
                 calibration_max_concurrency: 4,
                 calibration_timeout: Duration::from_secs(1),
                 warmup_timeout: Duration::from_secs(10),
