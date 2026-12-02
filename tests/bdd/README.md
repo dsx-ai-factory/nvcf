@@ -279,8 +279,11 @@ cleanup. The test verifies JWT signatures, retained public keys, and recovery
 when migrations have not created their first JWT mount. It uses new disposable
 Docker containers without installing a Kubernetes stack. It starts the
 published legacy server binary, upgrades to the bridge server binary, and tests
-legacy, bridge, and target-only plugin layouts with retained storage. The test
-does not qualify Helm hooks, HA failover, or multi-architecture release images.
+legacy, bridge, and target-only plugin layouts with retained storage. A
+separate container starts the previous published release with a mount on the
+previous target, upgrades it, rolls back to the previous target, and retires
+that entry with the target-only layout. The test does not qualify Helm hooks,
+HA failover, or multi-architecture release images.
 
 Follow the root local QA rules before running. Use a fresh worktree containing
 the candidate changes, inventory existing Docker and cluster state, and choose
@@ -297,17 +300,22 @@ OPENBAO_JWT_BRIDGE_IMAGE="nvcf-openbao:jwt-bridge-$OPENBAO_JWT_TEST_ID"
 OPENBAO_JWT_TEST_IMAGE="nvcf-openbao:jwt-test-$OPENBAO_JWT_TEST_ID"
 export OPENBAO_JWT_TEST_CONTAINER="nvcf-jwt-test-$OPENBAO_JWT_TEST_ID"
 export OPENBAO_JWT_RECOVERY_CONTAINER="nvcf-jwt-recovery-$OPENBAO_JWT_TEST_ID"
+export OPENBAO_JWT_PREVIOUS_CONTAINER="nvcf-jwt-previous-$OPENBAO_JWT_TEST_ID"
 GO_IMAGE=$(sed -n 's/^ARG GO_IMAGE=//p' infra/openbao/Dockerfile)
 JWT_LEGACY_IMAGE=$(sed -n 's/^ARG JWT_LEGACY_IMAGE=//p' infra/openbao/Dockerfile)
+JWT_PREVIOUS_IMAGE=$(sed -n 's/^ARG JWT_PREVIOUS_IMAGE=//p' infra/openbao/Dockerfile)
 docker buildx build --load -t "$OPENBAO_JWT_BRIDGE_IMAGE" infra/openbao
 docker buildx build --load -f infra/openbao/tests/Dockerfile \
   --build-arg "OPENBAO_IMAGE=$OPENBAO_JWT_BRIDGE_IMAGE" \
   --build-arg "GO_IMAGE=$GO_IMAGE" \
   --build-arg "JWT_LEGACY_IMAGE=$JWT_LEGACY_IMAGE" \
+  --build-arg "JWT_PREVIOUS_IMAGE=$JWT_PREVIOUS_IMAGE" \
   -t "$OPENBAO_JWT_TEST_IMAGE" infra/openbao
 docker run -d --name "$OPENBAO_JWT_TEST_CONTAINER" \
   --network none "$OPENBAO_JWT_TEST_IMAGE"
 docker run -d --name "$OPENBAO_JWT_RECOVERY_CONTAINER" \
+  --network none "$OPENBAO_JWT_TEST_IMAGE"
+docker run -d --name "$OPENBAO_JWT_PREVIOUS_CONTAINER" \
   --network none "$OPENBAO_JWT_TEST_IMAGE"
 cd tests/bdd
 go test -run '^TestOpenBaoJWTPluginLifecycle$' -timeout 15m -v
