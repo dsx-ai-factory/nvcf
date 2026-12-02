@@ -16,20 +16,18 @@
  */
 package com.nvidia.icms.service.scheduled.cleanup;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.datastax.oss.driver.api.core.cql.ResultSet;
-import com.datastax.oss.driver.api.core.cql.Row;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.inbound.rest.model.TerminateInstancesResponse;
 import com.nvidia.icms.inbound.rest.model.TerminateInstancesResponse.TerminatingInstance;
@@ -45,12 +43,17 @@ import com.nvidia.icms.service.LockProviderService;
 import com.nvidia.icms.service.ExpiredInstanceTerminateService;
 import com.nvidia.icms.service.TerminateInstanceService;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
+import java.nio.ByteBuffer;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.data.cassandra.core.query.CassandraPageRequest;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.SliceImpl;
 
 class DatabaseCleanupMainTableTest {
 
@@ -101,9 +104,9 @@ class DatabaseCleanupMainTableTest {
         var second = mock(InstanceRequestV2Entity.class);
         when(repository.getInstanceRequestV2Repo()).thenReturn(mainRepo);
         when(repository.getInstanceRequestV2ByDayRepo()).thenReturn(byDayRepo);
-        var matchingRows = requestRows("first", "second");
-        var emptyRows = requestRows();
-        when(mainRepo.findRequestIdsByCreationBucket(day)).thenReturn(matchingRows, emptyRows);
+        when(mainRepo.findRequestsByCreationBucketPaged(eq(day), any(Pageable.class)))
+                .thenReturn(new SliceImpl<>(List.of(first), nextPage(1), true),
+                        new SliceImpl<>(List.of(second), nextPage(1), false));
         when(first.getRequestId()).thenReturn("first");
         when(first.getCustomer()).thenReturn("customer");
         when(second.getRequestId()).thenReturn("second");
@@ -114,8 +117,9 @@ class DatabaseCleanupMainTableTest {
         when(response.getTerminatingInstances()).thenReturn(List.of());
         when(termination.terminateInstanceRequests(any(), any(), any()))
                 .thenReturn(response);
-        var executor = new RequestsByDayCleanupExecutor(repository, termination,
-                mock(IcmsConfigurationProperties.class));
+        var properties = mock(IcmsConfigurationProperties.class);
+        when(properties.getDatabaseCleanupDbPageSize()).thenReturn(1);
+        var executor = new RequestsByDayCleanupExecutor(repository, termination, properties);
 
         executor.cleanupRecordsFromMainTable(day);
 
@@ -123,6 +127,12 @@ class DatabaseCleanupMainTableTest {
         verify(repository).delete(second);
         verify(termination).terminateInstanceRequests(any(), eq(Set.of("first")), any());
         verify(termination).terminateInstanceRequests(any(), eq(Set.of("second")), any());
+        var pages = ArgumentCaptor.forClass(Pageable.class);
+        verify(mainRepo, times(2)).findRequestsByCreationBucketPaged(eq(day), pages.capture());
+        assertEquals(1, pages.getAllValues().get(0).getPageSize());
+        assertEquals(1, pages.getAllValues().get(1).getPageSize());
+        assertEquals(ByteBuffer.wrap(new byte[]{1}),
+                ((CassandraPageRequest) pages.getAllValues().get(1)).getPagingState());
         executor.deleteRecordsByDay(day);
         verify(byDayRepo).deleteByKeyTruncatedTsByDay(day);
     }
@@ -137,16 +147,18 @@ class DatabaseCleanupMainTableTest {
         when(request.getRequestId()).thenReturn("pending");
         when(request.getCustomer()).thenReturn("customer");
         when(repository.getInstanceRequestV2Repo()).thenReturn(mainRepo);
-        var matchingRows = requestRows("pending");
-        when(mainRepo.findRequestIdsByCreationBucket(day)).thenReturn(matchingRows);
+        when(mainRepo.findRequestsByCreationBucketPaged(eq(day), any(Pageable.class)))
+                .thenReturn(new SliceImpl<>(List.of(request), nextPage(1), false));
         when(repository.findRequestById("pending")).thenReturn(Optional.of(request));
         var response = mock(TerminateInstancesResponse.class);
         var terminating = mock(TerminatingInstance.class);
         when(response.getTerminatingInstances()).thenReturn(List.of(terminating));
         when(termination.terminateInstanceRequests(any(), any(), any())).thenReturn(response);
 
-        new RequestsByDayCleanupExecutor(repository, termination,
-                mock(IcmsConfigurationProperties.class)).cleanupRecordsFromMainTable(day);
+        var properties = mock(IcmsConfigurationProperties.class);
+        when(properties.getDatabaseCleanupDbPageSize()).thenReturn(1);
+        new RequestsByDayCleanupExecutor(repository, termination, properties)
+                .cleanupRecordsFromMainTable(day);
 
         verify(termination, times(1))
                 .terminateInstanceRequests(any(), eq(Set.of("pending")), any());
@@ -163,9 +175,6 @@ class DatabaseCleanupMainTableTest {
         var day = Instant.parse("2026-01-01T00:00:00Z");
         when(repository.getInstanceV2Repo()).thenReturn(mainRepo);
         when(repository.getInstanceByDayRepo()).thenReturn(byDayRepo);
-        var matchingRows = instanceRows("first", "second");
-        var emptyRows = instanceRows();
-        when(mainRepo.findInstanceIdsByCreationBucket(day)).thenReturn(matchingRows, emptyRows);
         var first = mock(InstanceV2Entity.class);
         when(first.getInstanceId()).thenReturn("first");
         when(first.getRequestId()).thenReturn("request");
@@ -174,37 +183,32 @@ class DatabaseCleanupMainTableTest {
         when(second.getInstanceId()).thenReturn("second");
         when(second.getRequestId()).thenReturn("request");
         when(repository.findInstanceById("second")).thenReturn(Optional.of(second));
+        when(mainRepo.findInstancesByCreationBucketPaged(eq(day), any(Pageable.class)))
+                .thenReturn(new SliceImpl<>(List.of(first), nextPage(1), true),
+                        new SliceImpl<>(List.of(second), nextPage(1), false));
         when(requests.findRequestById("request"))
                 .thenReturn(Optional.of(mock(InstanceRequestV2Entity.class)), Optional.empty());
+        var properties = mock(IcmsConfigurationProperties.class);
+        when(properties.getDatabaseCleanupDbPageSize()).thenReturn(1);
         var executor = new InstancesByDayCleanupExecutor(repository, requests, termination,
-                mock(IcmsConfigurationProperties.class));
+                properties);
 
         executor.cleanupRecordsFromMainTable(day);
 
         verify(termination).terminateExpiredInstances(List.of(first));
         verify(repository).delete(second, true);
+        var pages = ArgumentCaptor.forClass(Pageable.class);
+        verify(mainRepo, times(2)).findInstancesByCreationBucketPaged(eq(day), pages.capture());
+        assertEquals(1, pages.getAllValues().get(0).getPageSize());
+        assertEquals(1, pages.getAllValues().get(1).getPageSize());
+        assertEquals(ByteBuffer.wrap(new byte[]{1}),
+                ((CassandraPageRequest) pages.getAllValues().get(1)).getPagingState());
         executor.deleteRecordsByDay(day);
         verify(byDayRepo).deleteByKeyTruncatedTsByDay(day);
     }
 
-    private ResultSet requestRows(String... ids) {
-        return rows(InstanceRequestV2Entity.COLUMN_REQUEST_ID, ids);
-    }
-
-    private ResultSet instanceRows(String... ids) {
-        return rows(InstanceV2Entity.COLUMN_INSTANCE_ID, ids);
-    }
-
-    private ResultSet rows(String column, String... ids) {
-        var result = mock(ResultSet.class);
-        var data = new ArrayList<Row>();
-        for (String id : ids) {
-            var row = mock(Row.class);
-            when(row.getString(column)).thenReturn(id);
-            data.add(row);
-        }
-        doReturn(data.iterator()).when(result).iterator();
-        return result;
+    private CassandraPageRequest nextPage(int size) {
+        return CassandraPageRequest.of(PageRequest.of(0, size), ByteBuffer.wrap(new byte[]{1}));
     }
 
     private <T> void runCleanup(DatabaseCleanupExecutor<T> executor, boolean mainReads) {

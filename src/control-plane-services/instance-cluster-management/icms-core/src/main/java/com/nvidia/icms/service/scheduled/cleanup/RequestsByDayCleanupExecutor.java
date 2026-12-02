@@ -80,14 +80,14 @@ public class RequestsByDayCleanupExecutor implements
 
     @Override
     public void cleanupRecordsFromMainTable(Instant day) {
-        var rows = instanceRequestV2Repository.getInstanceRequestV2Repo()
-                .findRequestIdsByCreationBucket(day);
-        for (var row : rows) {
-            String requestId = row.getString(InstanceRequestV2Entity.COLUMN_REQUEST_ID);
-            if (requestId != null) {
-                cleanupRequest(requestId);
-            }
-        }
+        var page = new SliceResult<InstanceRequestV2Entity>(null,
+                icmsConfigurationProperties.getDatabaseCleanupDbPageSize());
+        do {
+            page = new SliceResult<>(instanceRequestV2Repository.getInstanceRequestV2Repo()
+                    .findRequestsByCreationBucketPaged(day, page.generateCassandraPageRequest()),
+                    page.getLimit());
+            page.getResult().forEach(row -> cleanupRequest(row.getRequestId()));
+        } while (page.hasNextData());
     }
 
     private void cleanupRequest(String requestId) {
