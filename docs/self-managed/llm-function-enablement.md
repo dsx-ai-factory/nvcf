@@ -65,16 +65,13 @@ lifecycle action, which is stable since Kubernetes 1.34. The function
 container's own shutdown output after the pause may not be sent.
 
 A new worker registers with `llm-request-router` at a measured input rate. NVCA
-sets `PYLON_DO_CALIBRATION: "true"` for `pylon` unless
-`agent.functionEnvOverrides` of the `nvca-operator` chart values sets it.
-`pylon` then measures each model's input rate before it registers. To start
-every worker at a fixed 100 input tokens per second instead, set
-`PYLON_DO_CALIBRATION: "false"` there. `pylon` versions before 0.31.0 ignore
-this variable and start at 100. A model whose calibration fails starts at 100
-and logs a warning. Calibration adds about 5 to 20 seconds per model name to
-worker startup. When the readiness gate is off, the worker pod can be Ready
-during that time. If the function has no other registered worker, a request then
-gets `404` with `no_eligible_candidates`.
+sets `PYLON_DO_CALIBRATION: "true"` unless `agent.functionEnvOverrides` of the
+`nvca-operator` chart values sets it; set `"false"` to start every worker at a
+fixed 100 input tokens per second. `pylon` before 0.31.0 ignores it. A model
+whose calibration fails starts at 100 and logs a warning. Calibration adds about
+5 to 20 seconds per model name to worker startup. Without the readiness gate,
+the pod can be Ready during that time, and a request to a function with no
+other registered worker gets `404` with `no_eligible_candidates`.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. `PYLON_DO_CALIBRATION` must
@@ -83,40 +80,29 @@ positive number of milliseconds. The overrides apply to every LLM function on
 the cluster, so an invalid value stops `pylon` on every new LLM worker there.
 Both variables apply to worker pods created after NVCA picks up the new values.
 
-Without a readiness gate, an LLM worker pod is Ready as soon as `pylon` starts,
-so a version can become `ACTIVE` before its model workers load. The gate holds
-readiness until the function's health check passes. NVCA turns it on for a
-`pylon` image tagged 0.33.0 or later, the first release with `/ready`, unless
-`agent.functionEnvOverrides` sets `PYLON_READINESS_GATE`, so the gate starts
-when both this NVCA release and such a `pylon` run on the cluster. For an older
-release, for a digest without a tag, or for a tag that is not a plain version,
-such as `latest`, `v0.33.0`, or a git SHA, NVCA leaves the gate off. A
-prerelease tag of 0.33.0 or later, such as `0.33.0-rc.1`, gets the gate. A
-function with a gRPC health check gets no gate, because `pylon` has no gRPC
-prober. To turn the gate off, set `PYLON_READINESS_GATE: "false"` there. To turn
-it on for any image, set `"true"`. Any value other than `true` or `false` stops
-`pylon`. With the gate on, `pylon` waits for the declared check, with its path,
-port, expected status, and timeout, before it calibrates and registers. NVCA
-adds a readiness probe on `pylon`'s `/ready`. It returns `200` after
-`llm-request-router` accepts the registration. NVCA runs `pylon` with a reverse
-tunnel, so `/ready` also waits until the tunnel connects.
+NVCA also sets `PYLON_READINESS_GATE: "true"` when `agent.functionEnvOverrides`
+does not set it, the health check is HTTP, and the `pylon` image tag is version
+0.33.0 or later, prereleases included. Other tags, such as `latest`, `v0.33.0`,
+or a digest, keep the gate off. Set `"false"` to turn it off, or `"true"` to
+turn it on for any image; any other value stops `pylon`. With the gate on,
+`pylon` waits for the function's declared health check before it calibrates and
+registers, and NVCA adds a readiness probe on `pylon`'s `/ready`. It returns
+`200` after `llm-request-router` accepts the registration and the reverse tunnel
+connects, so a version becomes `ACTIVE` only after its model workers are ready.
 
 Before the gate applies to your LLM functions:
 
-- If you set `PYLON_READINESS_GATE: "true"`, or run a mirrored or custom `pylon`
-  image whose tag is 0.33.0 or later, make sure every LLM worker runs a `pylon`
-  that serves `/ready`. The control plane sets the image with
-  `nvcf.sidecars.llm-router-client-image`. If it is empty, NVCA uses a built-in
-  image without `/ready`. An older `pylon` exits at startup with an
+- With `"true"` or a custom image tagged 0.33.0 or later, make sure every LLM
+  worker runs a `pylon` that serves `/ready`. The control plane sets the image
+  with `nvcf.sidecars.llm-router-client-image`; if it is empty, NVCA uses a
+  built-in image without `/ready`. An older `pylon` exits at startup with an
   `unexpected argument` error.
-- Verify the health check of each LLM function: path, port, expected status, and
-  timeout. Without the gate, nothing requires this check to pass for an LLM
-  function, so a wrong value can go unnoticed. For a Helm function, the `pylon`
-  pod must reach the health port. If the check never passes, new workers of that
-  function stay NotReady, and NVCA removes them when `INFERENCE_READY_TIMEOUT`
-  ends. Workers that already run are not affected. To recover, fix the
-  function's health check, or set `PYLON_READINESS_GATE: "false"` for the
-  cluster.
+- Verify the health check of each LLM function: path, port, expected status,
+  and timeout. Before the gate, nothing required it to pass. For a Helm
+  function, the `pylon` pod must reach the health port. If the check never
+  passes, new workers stay NotReady and NVCA removes them when
+  `INFERENCE_READY_TIMEOUT` ends; running workers are not affected. Fix the
+  check, or set `PYLON_READINESS_GATE: "false"` for the cluster.
 - If you override `INFERENCE_HEALTH_TIMEOUT`, use an ISO-8601 value such as
   `PT10S`. `pylon` stops at startup on a Go duration such as `1m30s`.
 
@@ -124,8 +110,8 @@ Declare a check that waits for the model workers, for example a sidecar that
 returns `200` only when enough workers are ready. Without a declared check, the
 NVCF default `/v2/health/ready` applies. If the backend answers it with `401`,
 `403`, `404`, or `405`, `pylon` uses its usual health paths, and readiness does
-not wait for the workers. If it answers with another status that never changes
-to `200`, the gate does not pass.
+not wait for the workers. Another status that never turns to `200` keeps the
+gate closed.
 
 ## Enable on an Existing Installation
 
