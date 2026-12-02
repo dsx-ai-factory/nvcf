@@ -70,9 +70,10 @@ per second. To start it at a measured rate instead, set
 `nvca-operator` chart values. `pylon` then measures each model's input rate
 before it registers. Older `pylon` versions ignore this variable and start at
 100. A model whose calibration fails starts at 100 and logs a warning.
-Calibration adds about 5 to 15 seconds per model name to worker startup. Unless
-`PYLON_READINESS_GATE` is on, the worker pod can be Ready during that time. If
-the function has no other registered worker, a request then gets `404` with
+The measurement adds about 5 to 15 seconds per model name to worker startup,
+and the warm-up below adds more on a new engine. Unless `PYLON_READINESS_GATE`
+is on, the worker pod can be Ready during that time. If the function has no
+other registered worker, a request then gets `404` with
 `no_eligible_candidates`.
 
 Before each model's measurement, `pylon` sends rounds of 4 unmeasured warm-up
@@ -80,12 +81,11 @@ requests at once until one round is fast, at most 4 rounds. A round is fast when
 it takes at most the load-step time limit divided by 5, 1 second by default. A
 slow first request on each new model worker then does not cut the measurement
 short. An error reply ends the warm-up, and an engine that is slow even when
-warm uses all 4 rounds. Each round
-that reaches a cold worker adds the first-request time to startup, so the
-warm-up time must cover that time for each round. If the rounds or the warm-up
-time run out first, for example with many workers behind one round-robin
-frontend, a cold worker can still end the first step, and that model starts at
-100.
+warm uses all 4 rounds. Each round that reaches a cold worker adds the
+first-request time to startup, so the warm-up time must cover that time for each
+round. If the rounds or the warm-up time run out first, for example with many
+workers behind one round-robin frontend, a cold worker can still end the first
+step, and that model starts at 100.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` in `agent.functionEnvOverrides`. To
