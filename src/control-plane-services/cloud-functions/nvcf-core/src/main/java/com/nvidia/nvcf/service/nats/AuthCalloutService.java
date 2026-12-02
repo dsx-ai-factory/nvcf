@@ -125,12 +125,16 @@ public class AuthCalloutService {
         }
         var subjects = new ArrayList<String>();
         for (var region : regions) {
+            requireSubjectToken(region);
             var stream = WorkerNatsService.getRegionalStreamName(region, functionVersionId);
             var consumer = stream + "_workers";
             var lookupStream = "stateful_session_lookup_" + region;
             subjects.add("$JS.API.STREAM.INFO." + stream);
             subjects.add("$JS.API.STREAM.INFO." + lookupStream);
-            // for workers to purge their registration in stateful_session.lookup
+            // Workers purge their own registration with a subject filter in the request body.
+            // NATS permissions cannot constrain that body, so this grant still allows purging
+            // the whole shared lookup stream. Narrowing it needs a protocol change, such as
+            // per-subject rollup publishes on the worker's own lookup subjects.
             subjects.add("$JS.API.STREAM.PURGE." + lookupStream);
             subjects.add("$JS.API.CONSUMER.INFO." + stream + "." + consumer);
             subjects.add("$JS.API.CONSUMER.MSG.NEXT." + stream + "." + consumer);
@@ -140,6 +144,16 @@ public class AuthCalloutService {
             subjects.add("$JS.ACK.*.*." + stream + "." + consumer + ".>");
         }
         return subjects;
+    }
+
+    // Regions become part of stream names and subject tokens, so they must be single tokens.
+    private static void requireSubjectToken(String region) {
+        if (region == null || region.isEmpty()
+                || region.chars().anyMatch(c -> c == '.' || c == '*' || c == '>'
+                        || Character.isWhitespace(c))) {
+            throw new IllegalStateException(
+                    "NATS region '%s' is not a valid subject token".formatted(region));
+        }
     }
 
     public record WebhookValidationResult(String userId, String account, UserClaim userClaim) {

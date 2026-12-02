@@ -36,6 +36,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.databind.json.JsonMapper;
@@ -186,6 +188,31 @@ class AuthCalloutServiceTest {
         assertThat(allowed(claim, "rq.us-east." + TEST_VERSION_ID_1 + ".request")).isTrue();
         assertThat(allowed(claim, "rq.us-east." + OTHER_VERSION_ID + ".request")).isFalse();
         assertThat(allowed(claim, "_INBOX.reply")).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"us.east", "us-*", "us>", "us east", ""})
+    void scopedWorkerPermissionsRejectRegionsThatAreNotSingleSubjectTokens(String region) {
+        natsProperties.setAuthCalloutScopedWorkerPermissions(true);
+        natsProperties.setRegion("us-east");
+        natsProperties.setSecondaryRegions(List.of(region));
+        when(grpcTokenService.validateToken(VALID_PAYLOAD, TokenType.WORKER)).thenReturn(
+                workerToken());
+
+        assertThatThrownBy(() -> authCalloutService.validateWebhookPlugin(
+                API_USER_ACCOUNT, "webhook", VALID_PAYLOAD))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void subjectMatcherFollowsNatsWildcardRules() {
+        // jnats has no public subject matcher, so the test helper mirrors nats-server rules.
+        assertThat(matches("a.*.c", "a.b.c")).isTrue();
+        assertThat(matches("a.*", "a.b.c")).isFalse();
+        assertThat(matches("a.>", "a.b.c")).isTrue();
+        assertThat(matches("a.>", "a")).isFalse();
+        assertThat(matches("a.b", "a.b.c")).isFalse();
+        assertThat(matches("rq_*_x", "rq_us_x")).isFalse();
     }
 
     @Test
