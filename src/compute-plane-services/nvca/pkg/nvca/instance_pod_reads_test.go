@@ -1107,70 +1107,89 @@ func TestInstancePodReads_PurgeOutlastsUnrelatedPodWrites(t *testing.T) {
 		p.Annotations = map[string]string{"example.com/touched": p.ResourceVersion}
 		require.NoError(t, tracker.Update(podsGVR, p, RequestsNamespace))
 	}
+	tests := []struct {
+		name string
+		pod  *corev1.Pod
+		// write installs, on the API server, the Pod write and when it lands.
+		write func(t *testing.T, client *fakek8sclient.Clientset)
+		// wantPurged is whether the Pod is deleted and reported terminated, with wantCause.
+		wantPurged bool
+		wantCause  types.ICMSInstanceState
+		// wantDeletes is the number of DELETEs sent, and wantFirstDeleteRV the resourceVersion
+		// precondition of the first one, when set.
+		wantDeletes       int
+		wantFirstDeleteRV string
+	}{
+		{
+			name: "written while its events are collected",
+			pod:  podReadsCreateContainerErrorPod(name, "uid-1", "100"),
+			write: func(t *testing.T, client *fakek8sclient.Clientset) {
+				enforceDeletePreconditions(client, nil)
+				client.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
+					touch(t, client.Tracker())
+					return false, nil, nil
+				})
+			},
+			wantPurged:        true,
+			wantCause:         types.ICMSInstanceFailedCreateContainerError,
+			wantDeletes:       1,
+			wantFirstDeleteRV: "101",
+		},
+		{
+			name: "written before the first delete",
+			pod:  podReadsPullBackOffPod(name, "uid-1", "100"),
+			write: func(t *testing.T, client *fakek8sclient.Clientset) {
+				var once sync.Once
+				enforceDeletePreconditions(client, func(tracker ktesting.ObjectTracker) {
+					once.Do(func() { touch(t, tracker) })
+				})
+			},
+			wantPurged:  true,
+			wantCause:   types.ICMSInstanceFailedImagePullIssues,
+			wantDeletes: 2,
+		},
+		{
+			name: "written before every delete",
+			pod:  podReadsPullBackOffPod(name, "uid-1", "100"),
+			write: func(t *testing.T, client *fakek8sclient.Clientset) {
+				enforceDeletePreconditions(client, func(tracker ktesting.ObjectTracker) { touch(t, tracker) })
+			},
+			wantDeletes: instancePodPurgeAttempts,
+		},
+	}
 	for _, cacheReads := range []bool{true, false} {
 		var flags []*featureflag.FeatureFlag
 		if cacheReads {
 			flags = append(flags, featureflag.InstancePodCacheReads)
 		}
-		t.Run(fmt.Sprintf("cache reads %v, written while its events are collected", cacheReads), func(t *testing.T) {
-			ctx := newTestContext()
-			pod := podReadsCreateContainerErrorPod(name, "uid-1", "100")
-			clients, client := podReadsAPIServer(pod)
-			enforceDeletePreconditions(client, nil)
-			client.PrependReactor("list", "events", func(ktesting.Action) (bool, runtime.Object, error) {
-				touch(t, client.Tracker())
-				return false, nil, nil
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("cache reads %v, %s", cacheReads, tt.name), func(t *testing.T) {
+				ctx := newTestContext()
+				clients, client := podReadsAPIServer(tt.pod)
+				tt.write(t, client)
+				kb, _ := newPodReadsBackend(clients, podReadsCache(t, tt.pod), flags...)
+				reportedAt := metav1.Now()
+				req := podReadsRequest(podReadsInstance(name, types.ICMSInstanceStarted, &reportedAt))
+
+				updates := runPodReadsPass(ctx, kb, req)
+
+				_, exists := livePodExists(t, client, name)
+				deletes := podDeletes(client)
+				require.Len(t, deletes, tt.wantDeletes, "the delete is retried a bounded number of times")
+				if tt.wantFirstDeleteRV != "" {
+					assert.Equal(t, tt.wantFirstDeleteRV, *deletes[0].GetDeleteOptions().Preconditions.ResourceVersion,
+						"the delete carries the resourceVersion of the read just before it")
+				}
+				if !tt.wantPurged {
+					assert.True(t, exists, "a Pod that changes before every delete is left to the next pass")
+					assert.Empty(t, updates, "nothing is reported for a Pod that was not purged")
+					return
+				}
+				assert.False(t, exists, "the Pod is purged in the pass that decided it")
+				assert.Equal(t, types.ICMSInstanceTerminated, updates[name].Payload.InstanceState)
+				assert.Equal(t, tt.wantCause, updates[name].Payload.TerminationCause)
 			})
-			kb, _ := newPodReadsBackend(clients, podReadsCache(t, pod), flags...)
-			reportedAt := metav1.Now()
-			req := podReadsRequest(podReadsInstance(name, types.ICMSInstanceStarted, &reportedAt))
-
-			updates := runPodReadsPass(ctx, kb, req)
-
-			_, exists := livePodExists(t, client, name)
-			assert.False(t, exists, "the Pod is purged in the pass that decided it")
-			assert.Equal(t, types.ICMSInstanceTerminated, updates[name].Payload.InstanceState)
-			assert.Equal(t, types.ICMSInstanceFailedCreateContainerError, updates[name].Payload.TerminationCause)
-			deletes := podDeletes(client)
-			require.Len(t, deletes, 1)
-			assert.Equal(t, "101", *deletes[0].GetDeleteOptions().Preconditions.ResourceVersion,
-				"the delete carries the resourceVersion of the read just before it")
-		})
-		t.Run(fmt.Sprintf("cache reads %v, written before the first delete", cacheReads), func(t *testing.T) {
-			ctx := newTestContext()
-			pod := podReadsPullBackOffPod(name, "uid-1", "100")
-			clients, client := podReadsAPIServer(pod)
-			var once sync.Once
-			enforceDeletePreconditions(client, func(tracker ktesting.ObjectTracker) {
-				once.Do(func() { touch(t, tracker) })
-			})
-			kb, _ := newPodReadsBackend(clients, podReadsCache(t, pod), flags...)
-			reportedAt := metav1.Now()
-			req := podReadsRequest(podReadsInstance(name, types.ICMSInstanceStarted, &reportedAt))
-
-			updates := runPodReadsPass(ctx, kb, req)
-
-			_, exists := livePodExists(t, client, name)
-			assert.False(t, exists, "the Pod is purged in the pass that decided it")
-			assert.Equal(t, types.ICMSInstanceTerminated, updates[name].Payload.InstanceState)
-			assert.Len(t, podDeletes(client), 2, "the delete is retried once after the conflict")
-		})
-		t.Run(fmt.Sprintf("cache reads %v, written before every delete", cacheReads), func(t *testing.T) {
-			ctx := newTestContext()
-			pod := podReadsPullBackOffPod(name, "uid-1", "100")
-			clients, client := podReadsAPIServer(pod)
-			enforceDeletePreconditions(client, func(tracker ktesting.ObjectTracker) { touch(t, tracker) })
-			kb, _ := newPodReadsBackend(clients, podReadsCache(t, pod), flags...)
-			reportedAt := metav1.Now()
-			req := podReadsRequest(podReadsInstance(name, types.ICMSInstanceStarted, &reportedAt))
-
-			updates := runPodReadsPass(ctx, kb, req)
-
-			_, exists := livePodExists(t, client, name)
-			assert.True(t, exists, "a Pod that changes before every delete is left to the next pass")
-			assert.Empty(t, updates, "nothing is reported for a Pod that was not purged")
-			assert.Len(t, podDeletes(client), instancePodPurgeAttempts, "the delete is tried a bounded number of times")
-		})
+		}
 	}
 }
 

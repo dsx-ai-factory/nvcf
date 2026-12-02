@@ -73,9 +73,9 @@ type podReadsRatePass struct {
 	// gets is the Pod GETs the API server received, failed ones included, by Pod name.
 	gets map[string]int
 	// posts is the updates posted to ICMS, accepted or not, and fromCache those not built from a
-	// successful live read: of a running instance, one without the Pod IP the API server holds for
-	// that instance; of a terminated instance, one the pass did not read live, or read while the API
-	// server was down.
+	// successful live read in the pass: of an instance the pass did not read live, or read while the
+	// API server was down, and of a running instance, one without the Pod IP the API server holds for
+	// that instance.
 	posts, fromCache int
 	// posted is the instances the pass posted, accepted or not.
 	posted []string
@@ -161,11 +161,13 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 		client.ClearActions()
 		for _, upd := range updates {
 			pass.posted = append(pass.posted, upd.InstanceID)
-			if liveIP, ok := liveIPs[upd.InstanceID]; ok {
-				if !slices.Contains(upd.Payload.InstanceIPs, liveIP) {
-					pass.fromCache++
-				}
-			} else if pass.gets[upd.InstanceID] == 0 || run.apiDown.contains(at) {
+			// A post needs a successful live read of its instance in this pass; a running instance's
+			// post must also carry that read's Pod IP.
+			liveRead := pass.gets[upd.InstanceID] > 0 && !run.apiDown.contains(at)
+			if liveIP, ok := liveIPs[upd.InstanceID]; ok && !slices.Contains(upd.Payload.InstanceIPs, liveIP) {
+				liveRead = false
+			}
+			if !liveRead {
 				pass.fromCache++
 			}
 		}
@@ -271,6 +273,8 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 		readsAll bool
 		// stale is set when instances may go a refresh window without a successful live read.
 		stale bool
+		// noPosts requires that nothing is posted in the span, as while every live read fails.
+		noPosts bool
 	}
 	tests := []struct {
 		name    string
@@ -314,7 +318,7 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 			name: "API server outage",
 			run:  podReadsRateRun{cacheReads: true, heartbeats: true, apiDown: outage},
 			windows: []window{
-				{name: "outage", span: outage, maxGets: everyPass, stale: true},
+				{name: "outage", span: outage, maxGets: everyPass, stale: true, noPosts: true},
 				{name: "after the outage", span: afterOutage, maxGets: liveReads(5*time.Minute, true, true)},
 			},
 		},
@@ -322,7 +326,7 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 			name: "API server outage with periodic reports disabled",
 			run:  podReadsRateRun{cacheReads: true, apiDown: outage},
 			windows: []window{
-				{name: "outage", span: outage, maxGets: everyPass, stale: true},
+				{name: "outage", span: outage, maxGets: everyPass, stale: true, noPosts: true},
 				{name: "after the outage", span: afterOutage, maxGets: liveReads(5*time.Minute, false, true)},
 			},
 		},
@@ -436,6 +440,9 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 				assert.GreaterOrEqual(t, r.gets, w.minGets-1e-9, "%s: live Pod GETs per minute", w.name)
 				assert.GreaterOrEqual(t, r.posts, w.minPosts-1e-9, "%s: posts per minute", w.name)
 				assert.Zero(t, r.fromCache, "%s: posts not built from a live read", w.name)
+				if w.noPosts {
+					assert.Zero(t, r.posts, "%s: posts while every live read fails", w.name)
+				}
 				if w.readsAll {
 					assert.Len(t, r.read, instances, "%s: instances read live", w.name)
 				}

@@ -4199,7 +4199,8 @@ func TestPostICMSInstanceRequestStatusUpdates_FirstTerminatedReportRecordsEvent(
 }
 
 // A Pod instance whose periodic report is due is read live first. When that read fails, the pass
-// reports the other instances and keeps the unread one as it was, for a later pass to report.
+// reports the other instances and keeps the unread one as it was, and once its read succeeds again
+// a later pass reports it.
 func TestPostICMSInstanceRequestStatusUpdates_HeartbeatReadFailureKeepsInstance(t *testing.T) {
 	clock := &podReadsClock{now: time.Now().UTC()}
 	ctx := core.WithClock(newTestContext(), clock.Now)
@@ -4210,8 +4211,10 @@ func TestPostICMSInstanceRequestStatusUpdates_HeartbeatReadFailureKeepsInstance(
 	)
 	icms := &instanceStatusICMSClient{}
 	loop := newInstanceStatusLoop(t, icms, req, instanceStatusPod("0-sr"), instanceStatusPod("1-sr"))
+	var readFails atomic.Bool
+	readFails.Store(true)
 	loop.k8s.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
-		if action.(ktesting.GetAction).GetName() == "1-sr" {
+		if readFails.Load() && action.(ktesting.GetAction).GetName() == "1-sr" {
 			return true, nil, errors.NewInternalError(fmt.Errorf("request timed out"))
 		}
 		return false, nil, nil
@@ -4223,6 +4226,17 @@ func TestPostICMSInstanceRequestStatusUpdates_HeartbeatReadFailureKeepsInstance(
 	assert.Equal(t, instanceStatusInstance("0-sr", types.ICMSInstanceRunning, &metav1.Time{Time: clock.now}),
 		sr.Status.Instances["0-sr"])
 	assert.Equal(t, req.Status.Instances["1-sr"], sr.Status.Instances["1-sr"], "the unread instance keeps its status")
+
+	// The read recovers. The next pass, before 0-sr is due again, reports only 1-sr.
+	readFails.Store(false)
+	loop.syncCache(t)
+	clock.now = clock.now.Add(15 * time.Second)
+
+	sr = loop.pass(ctx, t)
+
+	assert.Equal(t, []string{"0-sr", "1-sr"}, icms.posted, "only the instance left unread is reported")
+	assert.Equal(t, instanceStatusInstance("1-sr", types.ICMSInstanceRunning, &metav1.Time{Time: clock.now}),
+		sr.Status.Instances["1-sr"], "its report timestamp advances")
 }
 
 // creationMessageDeletes counts the creation message deletes sent to the queue.
