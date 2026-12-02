@@ -1042,7 +1042,7 @@ mod tests {
         let request_ids = Arc::new(Mutex::new(Vec::new()));
         let calibration_blocked = Arc::new(Notify::new());
         let base_url = spawn_test_server(TestServerState {
-            completions_before_block: Some(Arc::new(AtomicUsize::new(4))),
+            completions_before_block: Some(Arc::new(AtomicUsize::new(3))),
             calibration_blocked: Some(calibration_blocked.clone()),
             request_ids: Some(request_ids.clone()),
             ..TestServerState::default()
@@ -1076,7 +1076,7 @@ mod tests {
 
         let request_count = request_ids.lock().await.len();
         assert!(
-            request_count >= 5,
+            request_count >= 4,
             "the ramp must continue beyond its first finite sweep; observed {request_count} requests"
         );
 
@@ -1323,7 +1323,7 @@ mod tests {
             let config = CalibrationConfig {
                 calibration_requests: 1,
                 calibration_max_concurrency: 1,
-                calibration_timeout: Duration::from_millis(200),
+                calibration_timeout: Duration::from_secs(1),
                 fallback_input_tps,
                 ..CalibrationConfig::default()
             };
@@ -1476,13 +1476,12 @@ mod tests {
         .await;
 
         assert!(!warmed_up);
-        // One round at most: the first error reply can arrive before the other request.
-        assert!(requests.load(Ordering::SeqCst) <= 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
         server.shutdown().await;
     }
 
     #[tokio::test]
-    async fn warmup_does_not_wait_for_a_hung_request_after_an_error_reply() {
+    async fn warmup_waits_for_a_hung_request_only_up_to_the_step_limit() {
         let requests = Arc::new(AtomicUsize::new(0));
         let server_requests = requests.clone();
         let server = TestHttpServer::spawn(Router::new().route(
@@ -1507,17 +1506,58 @@ mod tests {
                 &test_generation(),
                 &CalibrationConfig {
                     calibration_max_concurrency: 2,
+                    calibration_timeout: Duration::from_secs(1),
                     warmup_timeout: Duration::from_secs(10),
                     ..CalibrationConfig::default()
                 },
             ),
         )
         .await
-        .expect("an error reply should end the warm-up without waiting for the hung request");
+        .expect("an error reply should end the warm-up within the step limit");
 
         assert!(!warmed_up);
-        // One round at most: the first error reply can arrive before the other request.
-        assert!(requests.load(Ordering::SeqCst) <= 2);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warmup_lets_admitted_requests_finish_after_an_error_reply() {
+        // One slot that rejects a concurrent request instead of queueing it.
+        let busy = Arc::new(AtomicBool::new(false));
+        let server_busy = busy.clone();
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let busy = server_busy.clone();
+                async move {
+                    if busy.swap(true, Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    busy.store(false, Ordering::SeqCst);
+                    Json(serde_json::json!({"usage": {"completion_tokens": 1}})).into_response()
+                }
+            }),
+        ))
+        .await;
+
+        let warmed_up = warm_up_for_calibration(
+            &reqwest::Client::new(),
+            server.as_str(),
+            &test_generation(),
+            &CalibrationConfig {
+                calibration_max_concurrency: 2,
+                calibration_timeout: Duration::from_secs(5),
+                ..CalibrationConfig::default()
+            },
+        )
+        .await;
+
+        assert!(!warmed_up);
+        assert!(
+            !busy.load(Ordering::SeqCst),
+            "the ramp must not start while the engine still runs a warm-up request"
+        );
         server.shutdown().await;
     }
 

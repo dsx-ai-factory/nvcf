@@ -191,10 +191,19 @@ pub(crate) async fn warm_up_for_calibration(
                 Err(error) if error.is_timeout() => {
                     timeout_error.get_or_insert(error);
                 }
-                // Another round does not change an error reply, only a cold worker, so
-                // the requests still in flight are dropped instead of awaited.
+                // Another round does not change an error reply, only a cold worker. The
+                // requests still in flight get up to the first step's limit to finish, so
+                // the ramp does not start on an engine still busy with them.
                 Err(error) => {
                     reply_error = Some(error);
+                    let drain = config
+                        .calibration_timeout
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    // At the limit, the requests still in flight are dropped.
+                    let _ = tokio::time::timeout(drain, async {
+                        while replies.next().await.is_some() {}
+                    })
+                    .await;
                     break;
                 }
             }
