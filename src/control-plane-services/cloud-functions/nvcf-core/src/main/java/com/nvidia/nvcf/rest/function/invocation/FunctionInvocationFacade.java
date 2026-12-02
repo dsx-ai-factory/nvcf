@@ -38,6 +38,7 @@ import com.nvidia.nvcf.service.function.FunctionManagementService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService;
 import com.nvidia.nvcf.service.token.client.NotaryClient;
 import jakarta.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -91,11 +92,14 @@ public class FunctionInvocationFacade {
             @Nullable UUID versionId,
             Authentication authentication) {
         validateAccess(functionId, versionId, UUID.randomUUID(), ncaId, authentication);
+        var functions = authorizeRequestedFunctions(
+                List.of(BasicFunctionDto.builder()
+                                .functionId(functionId)
+                                .functionVersionId(versionId)
+                                .build()),
+                ncaId, authentication);
         var newRequest = MultiFunctionsInvocationTokenRequest.builder()
-                .functions(List.of(BasicFunctionDto.builder()
-                                                   .functionId(functionId)
-                                                   .functionVersionId(versionId)
-                                                   .build()))
+                .functions(functions)
                 .clientId(request.clientId())
                 .build();
         var token = notaryClient.issueFunctionInvocationAssertionToken(newRequest, ncaId);
@@ -106,18 +110,29 @@ public class FunctionInvocationFacade {
             MultiFunctionsInvocationTokenRequest invocationTokenRequest,
             String ncaId,
             Authentication authentication) {
-        validateMultiFunctionsAccess(invocationTokenRequest.functions(), ncaId, authentication);
-        var token = notaryClient.issueFunctionInvocationAssertionToken(invocationTokenRequest, ncaId);
+        var functions = authorizeRequestedFunctions(invocationTokenRequest.functions(), ncaId,
+                                                    authentication);
+        var signedRequest = functions.equals(invocationTokenRequest.functions())
+                ? invocationTokenRequest
+                : MultiFunctionsInvocationTokenRequest.builder()
+                        .functions(functions)
+                        .clientId(invocationTokenRequest.clientId())
+                        .build();
+        var token = notaryClient.issueFunctionInvocationAssertionToken(signedRequest, ncaId);
         return new InvocationTokenResponse(token, (int) VALIDITY.toSeconds());
     }
 
     /**
-     * A JWT caller has no per-function restriction, so its entries are not looked up here; the
+     * Returns the functions to sign into an invocation token.
+     *
+     * <p>A JWT caller has no per-function restriction, so its entries are not looked up here; the
      * invocation path checks account ownership and sharing for every function in the token.
      * An API key restricted by resources, or a Notary invocation token, must not be able to
-     * widen its function set by minting a new token.
+     * widen its function set by minting a new token. An entry without a version means every
+     * version, so it is kept only when the caller may invoke every version; otherwise it is
+     * replaced by the versions the caller is authorized for.
      */
-    private void validateMultiFunctionsAccess(
+    private List<BasicFunctionDto> authorizeRequestedFunctions(
             List<BasicFunctionDto> functions,
             String ncaId,
             Authentication authentication) {
@@ -132,30 +147,45 @@ public class FunctionInvocationFacade {
                     throw new ForbiddenException(mesg);
                 }
             }
-            return;
+            return functions;
         }
         var apiKeyAccess = isApiKeyAuth(authentication);
         if (apiKeyAccess.isEmpty()) {
-            return;
+            return functions;
         }
         var access = apiKeyAccess.get();
         if (access.privateFunctionsAllowed() && access.azpFunctionsAllowed()) {
-            return;
+            return functions;
         }
+        var authorized = new ArrayList<BasicFunctionDto>();
         for (var function : functions) {
-            if (function.functionId() == null) {
-                var mesg = format(MESG_FUNCTION_NOT_IN_INVOCATION_TOKEN, null,
-                                  function.functionVersionId());
+            var functionId = function.functionId();
+            var versionId = function.functionVersionId();
+            if (functionId == null) {
+                var mesg = format(MESG_FUNCTION_NOT_IN_INVOCATION_TOKEN, null, versionId);
                 log.error(mesg);
                 throw new ForbiddenException(mesg);
             }
-            if (access.hasResourcesScopedForFunction(function.functionId(),
-                                                     function.functionVersionId())) {
+            if (access.hasResourcesScopedForFunction(functionId, versionId)) {
+                authorized.add(function);
                 continue;
             }
-            validateAccess(function.functionId(), function.functionVersionId(),
-                           UUID.randomUUID(), ncaId, authentication);
+            var contexts = functionInvocationValidationService.lookupAndValidateAccess(
+                    authentication, ncaId, functionId, versionId);
+            if (versionId != null) {
+                authorized.add(function);
+                continue;
+            }
+            contexts.stream()
+                    .map(context -> context.targetFunction().getFunctionVersionId())
+                    .distinct()
+                    .map(version -> BasicFunctionDto.builder()
+                            .functionId(functionId)
+                            .functionVersionId(version)
+                            .build())
+                    .forEach(authorized::add);
         }
+        return authorized;
     }
 
     public void validateAccess(

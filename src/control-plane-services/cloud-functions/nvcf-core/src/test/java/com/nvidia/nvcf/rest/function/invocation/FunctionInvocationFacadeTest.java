@@ -31,9 +31,13 @@ import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
+import com.nvidia.nvcf.persistence.function.entity.FunctionStatus;
+import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult;
+import com.nvidia.nvcf.service.azp.AuthorizedPartiesService;
+import com.nvidia.nvcf.service.function.FunctionLookupService;
 import com.nvidia.nvcf.service.function.FunctionManagementService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService.FunctionContext;
@@ -41,7 +45,9 @@ import com.nvidia.nvcf.service.token.client.NotaryClient;
 import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
@@ -178,6 +184,83 @@ class FunctionInvocationFacadeTest {
                 request(entry(FUNCTION_A, VERSION_2)), NCA_ID, authentication))
                 .isInstanceOf(ForbiddenException.class);
         verifyNoInteractions(notaryClient);
+    }
+
+    @Test
+    void versionScopedApiKeyMintsOnlyItsVersionWhenVersionIsOmitted() {
+        var facade = facadeWithRealValidator(FUNCTION_A, VERSION_1, VERSION_2);
+        var authentication = apiKey(new ApiKeyValidationResult.Resource(
+                "function", FUNCTION_A + "/" + VERSION_1));
+        var captor = ArgumentCaptor.forClass(MultiFunctionsInvocationTokenRequest.class);
+        when(notaryClient.issueFunctionInvocationAssertionToken(captor.capture(), eq(NCA_ID)))
+                .thenReturn("token");
+
+        facade.issueMultiFunctionsInvocationToken(request(entry(FUNCTION_A, null)), NCA_ID,
+                                                  authentication);
+
+        assertThat(captor.getValue().functions()).containsExactly(entry(FUNCTION_A, VERSION_1));
+    }
+
+    @Test
+    void versionScopedApiKeyGetsOnlyItsVersionFromTheSingleFunctionEndpoint() {
+        var facade = facadeWithRealValidator(FUNCTION_A, VERSION_1, VERSION_2);
+        var authentication = apiKey(new ApiKeyValidationResult.Resource(
+                "function", FUNCTION_A + "/" + VERSION_1));
+        var captor = ArgumentCaptor.forClass(MultiFunctionsInvocationTokenRequest.class);
+        when(notaryClient.issueFunctionInvocationAssertionToken(captor.capture(), eq(NCA_ID)))
+                .thenReturn("token");
+
+        facade.issueFunctionInvocationToken(InvocationTokenRequest.builder().clientId("c").build(),
+                                            NCA_ID, FUNCTION_A, null, authentication);
+
+        assertThat(captor.getValue().functions()).containsExactly(entry(FUNCTION_A, VERSION_1));
+    }
+
+    @Test
+    void allVersionsApiKeyKeepsTheWildcardEntry() {
+        var facade = facadeWithRealValidator(FUNCTION_A, VERSION_1, VERSION_2);
+        var authentication = apiKey(new ApiKeyValidationResult.Resource(
+                "function", FUNCTION_A + "/*"));
+        var captor = ArgumentCaptor.forClass(MultiFunctionsInvocationTokenRequest.class);
+        when(notaryClient.issueFunctionInvocationAssertionToken(captor.capture(), eq(NCA_ID)))
+                .thenReturn("token");
+
+        facade.issueMultiFunctionsInvocationToken(request(entry(FUNCTION_A, null)), NCA_ID,
+                                                  authentication);
+
+        assertThat(captor.getValue().functions()).containsExactly(entry(FUNCTION_A, null));
+    }
+
+    @Test
+    void versionScopedNotaryTokenCannotMintEveryVersionFromTheSingleFunctionEndpoint() {
+        var facade = facadeWithRealValidator(FUNCTION_A, VERSION_1, VERSION_2);
+        var authentication = notaryToken(entry(FUNCTION_A, VERSION_1));
+
+        assertThatThrownBy(() -> facade.issueFunctionInvocationToken(
+                InvocationTokenRequest.builder().clientId("c").build(),
+                NCA_ID, FUNCTION_A, null, authentication))
+                .isInstanceOf(ForbiddenException.class);
+        verifyNoInteractions(notaryClient);
+    }
+
+    private FunctionInvocationFacade facadeWithRealValidator(UUID functionId, UUID... versions) {
+        var functionLookupService = mock(FunctionLookupService.class);
+        when(functionLookupService.lookupUsingAccountIdAndFunctionId(NCA_ID, functionId))
+                .thenAnswer(invocation -> Stream.of(versions)
+                        .map(version -> ownFunction(functionId, version)));
+        var validator = new FunctionInvocationValidationService(
+                mock(AuthorizedPartiesService.class), functionLookupService);
+        return new FunctionInvocationFacade(notaryClient, validator,
+                                            mock(FunctionManagementService.class));
+    }
+
+    private static FunctionEntity ownFunction(UUID functionId, UUID versionId) {
+        var function = mock(FunctionEntity.class);
+        when(function.getNcaId()).thenReturn(NCA_ID);
+        when(function.getFunctionId()).thenReturn(functionId);
+        when(function.getFunctionVersionId()).thenReturn(versionId);
+        when(function.getFunctionStatus()).thenReturn(FunctionStatus.ACTIVE);
+        return function;
     }
 
     private static Authentication apiKey(ApiKeyValidationResult.Resource... resources) {
