@@ -6,6 +6,7 @@ package template
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -85,6 +86,32 @@ func TestFileSandbox(t *testing.T) {
 				t.Fatalf("expected %v got %v", tc.expected, err)
 			}
 		})
+	}
+}
+
+func TestFileFuncValidatesTrimmedPath(t *testing.T) {
+	sandbox := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// "input " is a regular file inside the sandbox, while "input" links
+	// outside it. The function must validate the path it will later read.
+	if err := os.WriteFile(filepath.Join(sandbox, "input "), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(sandbox, "input")); err != nil {
+		t.Fatal(err)
+	}
+
+	used, missing := new(dep.Set), new(dep.Set)
+	fn := fileFunc(NewBrain(), used, missing, sandbox)
+	if _, err := fn(filepath.Join(sandbox, "input ")); err == nil {
+		t.Fatal("expected path that resolves outside the sandbox to be rejected")
+	}
+	if used.Len() != 0 || missing.Len() != 0 {
+		t.Fatalf("rejected path must not register a dependency: used=%d missing=%d",
+			used.Len(), missing.Len())
 	}
 }
 

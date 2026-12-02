@@ -171,6 +171,8 @@ func fileFunc(b *Brain, used, missing *dep.Set, sandboxPath string) func(string)
 		if len(s) == 0 {
 			return "", nil
 		}
+		// Validate the same normalized path that the dependency reads.
+		s = strings.TrimSpace(s)
 		err := pathInSandbox(sandboxPath, s)
 		if err != nil {
 			return "", err
