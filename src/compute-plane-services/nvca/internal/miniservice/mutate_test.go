@@ -32,8 +32,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -784,6 +788,54 @@ func Test_setPerPodInstanceTypeNodeAffinityMutators(t *testing.T) {
 				}
 				assert.True(t, found, "should find anti-preference for instance-type label")
 			}
+		})
+	}
+}
+
+func Test_setGeneralObjectMetadataMutators_infraAnnotation(t *testing.T) {
+	newDeployment := func() *appsv1.Deployment {
+		d := &appsv1.Deployment{}
+		d.Name, d.Namespace = "workload", "ns"
+		d.Annotations = map[string]string{nvcatypes.InfraObjectAnnotationKey: "true", "keep": "me"}
+		d.Spec.Template.Annotations = map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}
+		return d
+	}
+
+	tests := []struct {
+		name      string
+		isInfra   bool
+		wantInfra bool
+	}{
+		{name: "workload objects cannot claim infra ownership", isInfra: false, wantInfra: false},
+		{name: "infra objects keep infra ownership", isInfra: true, wantInfra: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sr := &nvcav2beta1.ICMSRequest{}
+			sr.Name = "sr-1"
+			ms := &v1alpha1.MiniService{}
+			ms.Name = "ms-1"
+			ms.Spec.Namespace = "ns"
+
+			oms := newEmptyObjectMutators()
+			oms.setGeneralObjectMetadataMutators(&featureflagmock.Fetcher{}, ms, sr, "region", "cname", "func", "", tt.isInfra)
+
+			d := newDeployment()
+			for _, m := range oms[deploymentGVK] {
+				require.NoError(t, m.mutate(context.Background(), d))
+			}
+			_, objInfra := d.Annotations[nvcatypes.InfraObjectAnnotationKey]
+			_, tmplInfra := d.Spec.Template.Annotations[nvcatypes.InfraObjectAnnotationKey]
+			assert.Equal(t, tt.wantInfra, objInfra, "object annotation")
+			assert.Equal(t, tt.wantInfra, tmplInfra, "pod template annotation")
+			assert.Equal(t, "me", d.Annotations["keep"])
+
+			generic := newGenericMutator(&featureflagmock.Fetcher{}, ms, sr, "region", "cname", "func", "", tt.isInfra)
+			cm := &corev1.ConfigMap{}
+			cm.Annotations = map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}
+			require.NoError(t, generic.mutate(context.Background(), cm))
+			_, cmInfra := cm.Annotations[nvcatypes.InfraObjectAnnotationKey]
+			assert.Equal(t, tt.wantInfra, cmInfra, "generic mutator annotation")
 		})
 	}
 }
