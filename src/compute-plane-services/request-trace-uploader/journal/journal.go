@@ -221,9 +221,10 @@ func SegmentID(prefix string, index int, size int64, contentSHA256 string) strin
 
 // segmentTransitions is the segment state machine. Upload progress between
 // Submitting and Confirmed is held by the batch record, so a segment only
-// records that it is in flight. Two moves are outside this table, and the
-// store applies them explicitly: eviction, the one loss path, and reopening
-// a segment finished without an export.
+// records that it is in flight. Three moves are outside this table, and the
+// store applies them explicitly: eviction, the one loss path; giving up a
+// destination, which confirms a Prepared segment every other destination
+// confirmed; and reopening a segment finished without an export.
 var segmentTransitions = map[State][]State{
 	StateDiscovered: {StatePreparing},
 	StatePreparing:  {StatePrepared, StateEmpty, StateQuarantined, StateDiscovered},
