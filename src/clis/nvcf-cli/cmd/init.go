@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"time"
 
+	"nvcf-cli/internal/apikeys"
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
@@ -233,7 +234,7 @@ func generateAdminTokenViaAPI(config *client.Config) (string, time.Time, error) 
 
 	if config.Debug {
 		logging.Debug("Response status: %d", resp.StatusCode)
-		logging.Debug("Response body: %s", string(body))
+		logging.Debug("Response body: %s", apikeys.RedactKeyValues(body))
 	}
 
 	// Check status code

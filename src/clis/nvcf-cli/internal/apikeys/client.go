@@ -244,7 +244,7 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 
 	if c.config.Debug {
 		logging.Debug("API key generation response status: %d", resp.StatusCode)
-		logging.Debug("API key generation response: %s", string(body))
+		logging.Debug("API key generation response: %s", RedactKeyValues(body))
 	}
 
 	// Check status code
@@ -279,6 +279,39 @@ func trimAttachWarnings(body []byte) []byte {
 		}
 		body = rest
 	}
+}
+
+// RedactKeyValues returns a loggable form of an API Keys service response with
+// every "value" field masked, because that field carries the plaintext key.
+// Bodies that are not JSON are summarized by length only.
+func RedactKeyValues(body []byte) string {
+	var decoded any
+	if err := json.Unmarshal(trimAttachWarnings(body), &decoded); err != nil {
+		return fmt.Sprintf("[%d bytes, not shown]", len(body))
+	}
+	redacted, err := json.Marshal(maskValueFields(decoded))
+	if err != nil {
+		return fmt.Sprintf("[%d bytes, not shown]", len(body))
+	}
+	return string(redacted)
+}
+
+func maskValueFields(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, child := range t {
+			if strings.EqualFold(k, "value") {
+				t[k] = "[REDACTED]"
+				continue
+			}
+			t[k] = maskValueFields(child)
+		}
+	case []any:
+		for i, child := range t {
+			t[i] = maskValueFields(child)
+		}
+	}
+	return v
 }
 
 func redactBearerToken(value string) string {
@@ -341,7 +374,7 @@ func (c *Client) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 
 	if c.config.Debug {
 		logging.Debug("List API keys response status: %d", resp.StatusCode)
-		logging.Debug("List API keys response: %s", string(body))
+		logging.Debug("List API keys response: %s", RedactKeyValues(body))
 	}
 
 	// Check status code
@@ -408,7 +441,7 @@ func (c *Client) DeleteAPIKey(ctx context.Context, keyID string) error {
 
 	if c.config.Debug {
 		logging.Debug("Delete API key response status: %d", resp.StatusCode)
-		logging.Debug("Delete API key response: %s", string(body))
+		logging.Debug("Delete API key response: %s", RedactKeyValues(body))
 	}
 
 	// Check status code
@@ -481,7 +514,7 @@ func (c *Client) ValidateAPIKey(ctx context.Context, apiKey string) (bool, error
 
 	if c.config.Debug {
 		logging.Debug("API key validation response status: %d", resp.StatusCode)
-		logging.Debug("API key validation response: %s", string(body))
+		logging.Debug("API key validation response: %s", RedactKeyValues(body))
 	}
 
 	// Check if the key is valid based on status code

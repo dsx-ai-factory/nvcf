@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -244,4 +245,49 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		out, _ := io.ReadAll(r)
+		done <- string(out)
+	}()
+	defer func() { os.Stdout = orig }()
+	fn()
+	require.NoError(t, w.Close())
+	return <-done
+}
+
+func TestGenerateAPIKey_DebugOutputRedactsKeyValue(t *testing.T) {
+	const secret = "nvapi-super-secret-generated-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"key-1","value":"` + secret + `","nested":[{"value":"` + secret + `"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	var got string
+	out := captureStdout(t, func() {
+		var err error
+		got, err = NewClient(&Config{ServiceURL: srv.URL, ServiceID: "svc-id", Debug: true}).
+			GenerateAPIKey(context.Background(), "test", time.Now().Add(time.Hour), nil)
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, secret, got)
+	assert.NotContains(t, out, secret)
+	assert.Contains(t, out, "key-1")
+	assert.Contains(t, out, "[REDACTED]")
+}
+
+func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
+	out := RedactKeyValues([]byte("value=nvapi-secret"))
+	assert.NotContains(t, out, "nvapi-secret")
 }

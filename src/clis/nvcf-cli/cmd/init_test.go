@@ -479,3 +479,17 @@ func assertKey(t *testing.T, keep bool, want, got string, exp time.Time) {
 	assert.Empty(t, got)
 	assert.True(t, exp.IsZero(), "expiration must be cleared with the key")
 }
+
+func TestGenerateAdminTokenViaAPI_DebugOutputRedactsToken(t *testing.T) {
+	setupInitTest(t, nil)
+
+	var token string
+	out := captureStdout(t, func() {
+		var err error
+		token, _, err = generateAdminTokenViaAPI(&client.Config{Debug: true})
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, "new-admin-token", token)
+	assert.NotContains(t, out, "new-admin-token")
+}
