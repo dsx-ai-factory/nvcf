@@ -145,10 +145,11 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 		// and aliases stay, unused (criu_namespace_group.go).
 		return webhook.CRIUGroup{}, false
 	}
-	if ok && g.Key == key && !g.NamespaceGroup {
+	if ok && g.Key == key && !g.NamespaceGroup && a.stampAdmitted(ctx, key) {
 		// A record of the pod's own configuration, no alias: a pod admitted
 		// from it keeps it from being retired for a while (stampAdmitted).
-		a.stampAdmitted(key)
+		// Retired meanwhile: the pod starts cold.
+		return webhook.CRIUGroup{}, false
 	}
 	if ok && g.VerifyNamespace != "" && g.VerifyNamespace != ns {
 		// Not verified yet: only its own instance restores from it.

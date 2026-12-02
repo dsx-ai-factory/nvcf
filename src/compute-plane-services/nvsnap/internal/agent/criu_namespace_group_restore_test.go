@@ -50,6 +50,7 @@ func dsPlaceholders(t *testing.T, ns, key string) []*corev1.Pod {
 			p.Annotations[webhook.CRIUGroupCompanionAnnotation] = "true"
 		}
 		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		p.CreationTimestamp = metav1.NewTime(time.Now())
 		out[i] = p
 	}
 	return out
@@ -683,5 +684,190 @@ func TestRecordFailure_NamespaceGroupShapeNotCounted(t *testing.T) {
 	}
 	if !recordFailure(d, "ck", false, fmt.Errorf("placeholders not running")) || d["stalls"] != "1" {
 		t.Errorf("another restore that did not run was not counted: %v", d)
+	}
+}
+
+// A placeholder other than the leader waits for a leader whose restore has
+// started (up to the restore's own bound), for a leader not started within
+// its own wait, and alone for its limit; past the hard bound it waits for
+// nothing.
+func TestNamespaceGroupWaitOver(t *testing.T) {
+	now := time.Now()
+	at := func(ago time.Duration) metav1.Time { return metav1.NewTime(now.Add(-ago)) }
+	pod := func(age time.Duration) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: at(age)}}
+	}
+	leader := func(age, startedAgo time.Duration) *corev1.Pod {
+		p := pod(age)
+		p.Annotations = map[string]string{}
+		if startedAgo >= 0 {
+			p.Annotations[restoreStartedAnnotation] = now.Add(-startedAgo).UTC().Format(time.RFC3339)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name   string
+		pod    *corev1.Pod
+		leader *corev1.Pod
+		over   bool
+	}{
+		{"no leader, young", pod(time.Minute), nil, false},
+		{"no leader, past its limit", pod(namespaceGroupPlaceholderWait + time.Minute), nil, true},
+		{"leader restoring for 20 minutes", pod(30 * time.Minute), leader(30*time.Minute, 20*time.Minute), false},
+		{"leader restoring past its timeout", pod(70 * time.Minute), leader(70*time.Minute, criuAutoRestoreTimeout+6*time.Minute), true},
+		{"leader not started, within its wait", pod(16 * time.Minute), leader(time.Minute, -1), false},
+		{"leader not started past its wait", pod(16 * time.Minute), leader(16*time.Minute, -1), true},
+		{"past the hard bound", pod(namespaceGroupRestoreBound + time.Minute), leader(time.Minute, 0), true},
+	} {
+		if got := namespaceGroupWaitOver(tc.pod, tc.leader, now) != ""; got != tc.over {
+			t.Errorf("%s: over %v, want %v", tc.name, got, tc.over)
+		}
+	}
+}
+
+// Wiring: a placeholder past its own limit does not end a group whose
+// leader's restore has started, and the leader marks the start before it
+// restores.
+func TestNamespaceGroupPlaceholder_LeaderRestoring(t *testing.T) {
+	const ns, key = "sr-ds-restoring", "nsg"
+	ph := dsPlaceholders(t, ns, key)
+	for _, p := range ph {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-20 * time.Minute))
+		var env []corev1.EnvVar
+		for _, e := range p.Spec.Containers[0].Env {
+			if e.Name != "DYN_DISCOVERY_BACKEND" {
+				env = append(env, e)
+			}
+		}
+		p.Spec.Containers[0].Env = env
+	}
+	rec := nsgRecord(key, ns, "s", criuGroupStateComplete, nil)
+	rec.Data["size"] = "16"
+	delete(rec.Data, "companion.3")
+	for i := 0; i < 16; i++ {
+		rec.Data[fmt.Sprintf("checkpoint.%d", i)] = fmt.Sprintf("ck-%d", i)
+		if i >= 14 {
+			rec.Data[fmt.Sprintf("companion.%d", i)] = "true"
+		}
+	}
+	c, kc := nsGroupAgent(t, true, nil, nil, append(objects(functionNamespace(ns), ph), rec)...)
+	for _, p := range ph {
+		c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+key, "") // trusted
+	}
+	// The leader restores (its targets never get addresses here: the
+	// restore runs until the context ends).
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c.restoreGroup(ctx, ph[0], key, len(ph))
+	cur, _ := kc.CoreV1().Pods(ns).Get(context.Background(), ph[0].Name, metav1.GetOptions{})
+	if cur.Annotations[restoreStartedAnnotation] == "" {
+		t.Fatal("the leader did not mark its restore started")
+	}
+	c.considerNamespaceGroupPlaceholder(context.Background(), ph[6])
+	left, _ := kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+	if len(left.Items) != len(ph) {
+		t.Errorf("%d of %d placeholders left: a placeholder ended a restore its leader runs", len(left.Items), len(ph))
+	}
+}
+
+// A restore marks its pods restored one by one: a peer marked first is no
+// stray, and a placeholder its record names as restored (its own mark
+// failed) is not ended at its limit.
+func TestNamespaceGroupPlaceholder_RestoredPeers(t *testing.T) {
+	const ns, key = "sr-ds-marked", "nsg"
+	ph := dsPlaceholders(t, ns, key)
+	ph[3].Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	ph[5].CreationTimestamp = metav1.NewTime(time.Now().Add(-namespaceGroupRestoreBound - time.Minute))
+	ph[5].UID = "uid-5" // as the API server makes them: no slash
+	rec := nsgRecord(key, ns, "s", criuGroupStateComplete, nil)
+	rec.Data["size"] = "16"
+	for i := 0; i < 16; i++ {
+		rec.Data[fmt.Sprintf("checkpoint.%d", i)] = fmt.Sprintf("ck-%d", i)
+	}
+	rec.Data[groupRestoredPodsKey] = string(ph[5].UID) + "/main"
+	c, kc := nsGroupAgent(t, true, nil, nil, append(objects(functionNamespace(ns), ph), rec)...)
+	ctx := context.Background()
+	c.considerNamespaceGroupPlaceholder(ctx, ph[8]) // young, sees ph[3] marked
+	c.considerNamespaceGroupPlaceholder(ctx, ph[5]) // past the bound, but restored
+	left, _ := kc.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if len(left.Items) != len(ph) {
+		t.Errorf("%d of %d left: a restored instance was ended", len(left.Items), len(ph))
+	}
+	// Admission still refuses to join a restored instance.
+	g := webhook.CRIUGroup{Key: key, NamespaceGroup: true}
+	if ok, _ := c.a.criuGroupAdmits(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new", Namespace: ns}}, g); ok {
+		t.Error("a pod was admitted into an instance its restore already restored")
+	}
+}
+
+// A decode gang's own record is kept while a pod restored from it runs
+// (its engines are watched through it); a one-pod record is not.
+func TestNamespaceGroupSettle_KeepsGangWhileItRuns(t *testing.T) {
+	const ns = "sr-ds-gangruns"
+	scope := "function-version/fv-" + ns
+	gangKey := criuGroupKeyDriver("cache://decode", scope, 0)
+	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "gang-0", Namespace: "sr-old",
+		Labels:      map[string]string{webhook.CRIUGroupLabel: gangKey},
+		Annotations: map[string]string{webhook.CRIURestoredAnnotation: "2026-12-01T00:00:00Z"}}}
+	poolRunning := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pa-0", Namespace: "sr-old",
+		Labels:      map[string]string{webhook.CRIUGroupLabel: criuGroupKeyDriver("cache://prefilla/role=prefill", scope, 0)},
+		Annotations: map[string]string{webhook.CRIURestoredAnnotation: "2026-12-01T00:00:00Z"}}}
+	c, _, uris, _ := publishBed(t, ns, criuGroupStateComplete, running, poolRunning)
+	c.settleNamespaceGroup(context.Background(), "nsg", true)
+	if got := c.found(t, "sr-other", uris[0]); got == "nsg" {
+		t.Error("the decode gang's record was retired while a pod restored from it runs")
+	}
+	if got := c.found(t, "sr-other", uris[1]); got != "nsg" {
+		t.Errorf("prefilla found %q: a running lone restore kept its pool", got)
+	}
+}
+
+// Admission from a record idle for nearly the retirement grace stamps it
+// before it returns, and a record retired meanwhile starts the pod cold.
+func TestNamespaceGroupStampAdmitted_Synchronous(t *testing.T) {
+	const ns = "sr-ds-sync"
+	c, kc, uris, base := publishBed(t, ns, criuGroupStateComplete)
+	stampAdmittedInline = false // the asynchronous path, as in production
+	ctx := context.Background()
+	if got := c.found(t, "sr-other", uris[2]); got != base(uris[2]) {
+		t.Fatalf("prefillb admitted from %q, want its pool", got)
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName(base(uris[2])), metav1.GetOptions{})
+	if cm.Data[lastAdmittedKey] == "" {
+		t.Error("an idle record was handed out without a stamp on the admission's path")
+	}
+	if gone := c.a.stampAdmitted(ctx, "no-such-record"); !gone {
+		t.Error("a record retired meanwhile was not reported gone")
+	}
+}
+
+// A placeholder whose group could not be ended (its namespace's pods could
+// not be listed) is tried again on its next event.
+func TestNamespaceGroupPlaceholder_RetriedWhenNotEnded(t *testing.T) {
+	const ns, key = "sr-ds-retryend", "nsg"
+	ph := dsPlaceholders(t, ns, key)[1:] // no leader
+	for _, p := range ph {
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-namespaceGroupPlaceholderWait - time.Minute))
+	}
+	c, kc := nsGroupAgent(t, true, nil, nil, objects(functionNamespace(ns), ph)...)
+	lists := 0
+	kc.PrependReactor("list", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.GetNamespace() != ns {
+			return false, nil, nil
+		}
+		lists++
+		if lists == 2 { // endGroup's
+			return true, nil, fmt.Errorf("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	c.considerNamespaceGroupPlaceholder(context.Background(), ph[4])
+	if _, stuck := c.attempted.Load("nsgroup-wait/" + string(ph[4].UID)); stuck {
+		t.Fatal("a placeholder whose group was not ended is never tried again")
+	}
+	c.considerNamespaceGroupPlaceholder(context.Background(), ph[4])
+	left, _ := kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+	if len(left.Items) != 0 {
+		t.Errorf("%d placeholders left after the retry", len(left.Items))
 	}
 }

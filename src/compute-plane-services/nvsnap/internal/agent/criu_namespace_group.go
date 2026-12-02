@@ -516,7 +516,7 @@ func (a *Agent) namespaceGroupAdmits(ctx context.Context, pod *corev1.Pod, g web
 	if err != nil {
 		return false, fmt.Sprintf("cannot list the instance's pods: %v", err)
 	}
-	if p := gpuPodOutside(pods.Items, g, pod, time.Now(), a.leavingPod); p != nil {
+	if p := gpuPodOutside(pods.Items, g, pod, false, time.Now(), a.leavingPod); p != nil {
 		return false, fmt.Sprintf("GPU pod %s of the namespace already runs outside the namespace's group restore; this pod replaces one rank", p.Name)
 	}
 	return true, ""
@@ -524,15 +524,19 @@ func (a *Agent) namespaceGroupAdmits(ctx context.Context, pod *corev1.Pod, g web
 
 // gpuPodOutside returns a GPU pod of pods, other than self, that is neither
 // a placeholder of g's restore nor leaving for it; nil when there is none.
-func gpuPodOutside(pods []corev1.Pod, g webhook.CRIUGroup, self *corev1.Pod, now time.Time, leaving func(webhook.CRIUGroup, *corev1.Pod, time.Time) bool) *corev1.Pod {
+// restoredInside counts a pod g's restore already restored as inside it: a
+// restore marks its pods restored one by one, and a peer marked first is
+// no stray. Admission does not (restoredInside false): a running restored
+// instance is no restore to join.
+func gpuPodOutside(pods []corev1.Pod, g webhook.CRIUGroup, self *corev1.Pod, restoredInside bool, now time.Time, leaving func(webhook.CRIUGroup, *corev1.Pod, time.Time) bool) *corev1.Pod {
 	for i := range pods {
 		p := &pods[i]
 		if (self != nil && p.Name == self.Name) || p.DeletionTimestamp != nil || !hasGPU(p) ||
 			p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || leaving(g, p, now) {
 			continue
 		}
-		if p.Annotations[webhook.CRIUGroupAnnotation] == g.Key && p.Annotations[webhook.CRIURestoredAnnotation] == "" {
-			continue // a placeholder of this restore
+		if p.Annotations[webhook.CRIUGroupAnnotation] == g.Key && (restoredInside || p.Annotations[webhook.CRIURestoredAnnotation] == "") {
+			continue // a placeholder of this restore, or one it restored
 		}
 		return p
 	}
@@ -547,7 +551,7 @@ func (a *Agent) gpuPodOutsideNamespaceGroup(ctx context.Context, pods []corev1.P
 	if !ok {
 		return nil
 	}
-	if p := gpuPodOutside(pods, g, nil, time.Now(), a.leavingPod); p != nil {
+	if p := gpuPodOutside(pods, g, nil, true, time.Now(), a.leavingPod); p != nil {
 		return fmt.Errorf("%w: GPU pod %s of the namespace runs outside its group restore", errNamespaceGroupShape, p.Name)
 	}
 	return nil
@@ -620,6 +624,13 @@ func shadowingRecord(d map[string]string, created, now time.Time) bool {
 	if d["state"] == criuGroupStateAlias || d[namespaceGroupKey] == "true" || !recordFinal(d) {
 		return false
 	}
+	last := recordLastActive(d, created)
+	return !last.IsZero() && now.Sub(last) >= shadowRetireGrace
+}
+
+// recordLastActive is the last capture, verification, restore or admission
+// of record d, created at created.
+func recordLastActive(d map[string]string, created time.Time) time.Time {
 	last := created
 	for _, k := range []string{"startedAt", "verifiedAt", groupAbandonedKey, lastAdmittedKey} {
 		if t, err := time.Parse(time.RFC3339, d[k]); err == nil && t.After(last) {
@@ -632,7 +643,7 @@ func shadowingRecord(d map[string]string, created, now time.Time) bool {
 			last = t
 		}
 	}
-	return !last.IsZero() && now.Sub(last) >= shadowRetireGrace
+	return last
 }
 
 // retireShadowing retires the records under the configuration keys of a
@@ -645,14 +656,16 @@ func shadowingRecord(d map[string]string, created, now time.Time) bool {
 // A configuration's records (its identity pool) are retired whole, from
 // the top slot (retireUnit), and only when every one may be and no
 // placeholder anywhere waits to restore from one: a pod admitted from it
-// and not restored keeps the whole pool. Each delete names the record's
+// and not restored keeps the whole pool. A record of several members (the
+// decode gang's own) is kept while any live pod restored from it runs: a
+// group restore's engines are watched through its record's restored pods. Each delete names the record's
 // resourceVersion, so one used since it was read is kept. A pool that is
 // kept is tried again by the next settle (settleNamespaceGroup).
 //
-// Pods already restored from a retired record run on: their checkpoints
-// are in use on their nodes, which the reaper never removes, and their
-// engines are watched through their agent's own restore record
-// (restoredRecordOf), not the group record.
+// Pods already restored from a retired one-pod record run on: their
+// checkpoints are in use on their nodes, which the reaper never removes,
+// and a lone restore's engine is watched through its agent's own restore
+// record (restoredRecordOf), not the group record.
 func (c *criuAutoRestorer) retireShadowing(ctx context.Context, group string, keys []string, now time.Time, log *logrus.Entry) (kept map[string]bool) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	kept = map[string]bool{}
@@ -681,10 +694,16 @@ func (c *criuAutoRestorer) retireShadowing(ctx context.Context, group string, ke
 				ok = false
 				break
 			}
+			group := recordGPURanks(cm.Data) > 1 || recordHasCompanions(cm.Data)
 			for i := range pending.Items {
 				p := &pending.Items[i]
-				if p.DeletionTimestamp == nil && p.Annotations[webhook.CRIURestoredAnnotation] == "" {
-					ok = false // a restore from it is admitted and has not run
+				if p.DeletionTimestamp != nil {
+					continue
+				}
+				if p.Annotations[webhook.CRIURestoredAnnotation] == "" || group {
+					// A restore from it is admitted and has not run, or a
+					// group restored from it is watched through it.
+					ok = false
 				}
 			}
 			unit = append(recordUnit{cm}, unit...) // highest slot first
@@ -776,15 +795,29 @@ func (c *criuAutoRestorer) settleNamespaceGroups(ctx context.Context, records []
 }
 
 // stampAdmitted notes on record key that admission handed a pod a record it
-// restores from alone, at most once a minute per record, off the admission's
-// path: retireShadowing leaves such a record for shadowRetireGrace.
-func (a *Agent) stampAdmitted(key string) {
+// restores from alone: retireShadowing leaves such a record for
+// shadowRetireGrace. Off the admission's path, at most once a minute per
+// record, while the record was active recently; on it when the record has
+// been idle for nearly shadowRetireGrace, so that a retirement either sees
+// the stamp, conflicts with it (it deletes at the version it read), or has
+// deleted the record already: then gone is true and the pod starts cold
+// rather than restore from a record that is gone.
+func (a *Agent) stampAdmitted(ctx context.Context, key string) (gone bool) {
 	if !a.config.NamespaceGroupCapture || a.kubeClient == nil {
-		return
+		return false
 	}
 	now := time.Now()
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	if cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); apierrors.IsNotFound(err) {
+		return true
+	} else if err == nil && now.Sub(recordLastActive(cm.Data, cm.CreationTimestamp.Time)) >= shadowRetireGrace-5*time.Minute {
+		admittedStamps.Store(key, now)
+		patch := fmt.Sprintf(`{"data":{%q:%q}}`, lastAdmittedKey, now.UTC().Format(time.RFC3339))
+		_, perr := cms.Patch(ctx, criuGroupConfigMapName(key), types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		return apierrors.IsNotFound(perr)
+	}
 	if at, ok := admittedStamps.Load(key); ok && now.Sub(at.(time.Time)) < time.Minute {
-		return
+		return false
 	}
 	admittedStamps.Store(key, now)
 	stamp := func() {
@@ -798,9 +831,10 @@ func (a *Agent) stampAdmitted(key string) {
 	}
 	if stampAdmittedInline {
 		stamp()
-		return
+		return false
 	}
 	go stamp()
+	return false
 }
 
 var admittedStamps sync.Map // record key -> last stamp
@@ -808,12 +842,69 @@ var admittedStamps sync.Map // record key -> last stamp
 // stampAdmittedInline stamps on the caller's path; for tests.
 var stampAdmittedInline = false
 
+// restoreStartedAnnotation is set on a namespace group's leader placeholder
+// when its restore begins (restoreGroup): the other placeholders wait for
+// it rather than end it (considerNamespaceGroupPlaceholder).
+const restoreStartedAnnotation = "nvsnap.io/criu-group-restore-started"
+
+// namespaceGroupRestoreBound is the longest any namespace group placeholder
+// waits, whatever its leader says: the leader's wait for its placeholders,
+// its restore, and a margin. Nothing waits for ever.
+const namespaceGroupRestoreBound = criuGroupPlaceholderWait + criuAutoRestoreTimeout + 10*time.Minute
+
+// namespaceGroupWaitOver says why pod, a namespace group placeholder other
+// than its leader, waits in vain at now; "" while it may still be restored.
+// leader is the group's live slot-0 placeholder in its namespace, or nil
+// (none, or one that started cold). With a leader whose restore has
+// started, it waits for that restore (up to namespaceGroupRestoreBound
+// from the start); with a leader not started yet, for the leader's own
+// placeholder wait; with none, for namespaceGroupPlaceholderWait from its
+// own admission. Past namespaceGroupRestoreBound from its admission, it
+// is over regardless.
+func namespaceGroupWaitOver(pod, leader *corev1.Pod, now time.Time) string {
+	if now.Sub(pod.CreationTimestamp.Time) >= namespaceGroupRestoreBound {
+		return fmt.Sprintf("namespace group placeholder not restored after %s", namespaceGroupRestoreBound)
+	}
+	if leader == nil {
+		if now.Sub(pod.CreationTimestamp.Time) >= namespaceGroupPlaceholderWait {
+			return fmt.Sprintf("namespace group placeholder not restored after %s, and no leader drives its restore", namespaceGroupPlaceholderWait)
+		}
+		return ""
+	}
+	if at, err := time.Parse(time.RFC3339, leader.Annotations[restoreStartedAnnotation]); err == nil {
+		if now.Sub(at) >= criuAutoRestoreTimeout+5*time.Minute {
+			return fmt.Sprintf("the leader's restore started %s ago and has not ended", now.Sub(at).Round(time.Second))
+		}
+		return ""
+	}
+	if now.Sub(leader.CreationTimestamp.Time) >= namespaceGroupPlaceholderWait {
+		return fmt.Sprintf("the leader's restore has not started %s after its admission", namespaceGroupPlaceholderWait)
+	}
+	return ""
+}
+
+// namespaceGroupLeader returns the live, not cold, slot-0 placeholder of
+// group key among pods, or nil.
+func namespaceGroupLeader(pods []corev1.Pod, key string) *corev1.Pod {
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || p.Annotations[webhook.CRIUGroupAnnotation] != key || !namespaceGroupPlaceholder(p) || coldStarted(p) {
+			continue
+		}
+		if o, _, ok := podRank(p, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation); ok && o == 0 {
+			return p
+		}
+	}
+	return nil
+}
+
 // considerNamespaceGroupPlaceholder ends the restore of a namespace group
-// placeholder other than its leader that waits in vain: past
-// namespaceGroupPlaceholderWait (its leader never drove the restore), at
-// once when a GPU pod of its namespace runs outside the restore, or when
-// the agent's switch is off. Its group's placeholders are deleted, as for a
-// failed restore, and their replacements start cold.
+// placeholder other than its leader that waits in vain
+// (namespaceGroupWaitOver), at once when a GPU pod of its namespace runs
+// outside the restore, or when the agent's switch is off. Its group's
+// placeholders are deleted, as for a failed restore, and their
+// replacements start cold. A placeholder its group record names as
+// restored (its own mark failed) is restored, not waiting.
 func (c *criuAutoRestorer) considerNamespaceGroupPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	if !namespaceGroupPlaceholder(pod) || isCompanion(pod) || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || pod.DeletionTimestamp != nil {
 		return
@@ -823,24 +914,37 @@ func (c *criuAutoRestorer) considerNamespaceGroupPlaceholder(ctx context.Context
 	}
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
 	var cause error
-	switch {
-	case !c.a.config.NamespaceGroupCapture:
+	if !c.a.config.NamespaceGroupCapture {
 		cause = fmt.Errorf("%w: the agent's namespace group switch is off", errNamespaceGroupShape)
-	case time.Since(pod.CreationTimestamp.Time) >= namespaceGroupPlaceholderWait:
-		cause = fmt.Errorf("namespace group placeholder not restored after %s (its leader never drove the restore)", namespaceGroupPlaceholderWait)
-	default:
+	} else {
 		pods, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return
 		}
-		cause = c.a.gpuPodOutsideNamespaceGroup(ctx, pods.Items, key)
+		if why := namespaceGroupWaitOver(pod, namespaceGroupLeader(pods.Items, key), time.Now()); why != "" {
+			cause = errors.New(why)
+		} else {
+			cause = c.a.gpuPodOutsideNamespaceGroup(ctx, pods.Items, key)
+		}
 	}
 	if cause == nil {
 		return
 	}
-	if _, busy := c.attempted.LoadOrStore("nsgroup-wait/"+string(pod.UID), struct{}{}); busy {
+	if cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil {
+		for _, uid := range restoredPodUIDs(cm.Data[groupRestoredPodsKey]) {
+			if uid == pod.UID {
+				return // restored; its mark is set on a later event
+			}
+		}
+	}
+	attempt := "nsgroup-wait/" + string(pod.UID)
+	if _, busy := c.attempted.LoadOrStore(attempt, struct{}{}); busy {
 		return
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key})
 	c.failGroup(ctx, pod, key, false, cause, log)
+	if cur, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{}); err == nil && cur.UID == pod.UID && cur.DeletionTimestamp == nil {
+		// Not ended (its namespace could not be listed): tried again.
+		c.attempted.Delete(attempt)
+	}
 }

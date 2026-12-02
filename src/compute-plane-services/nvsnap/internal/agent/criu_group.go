@@ -1980,6 +1980,17 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
+	if namespaceGroupPlaceholder(leader) {
+		// The other placeholders wait for a restore that has started
+		// (namespaceGroupWaitOver); without the mark they end it at their
+		// own limit.
+		patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, restoreStartedAnnotation, time.Now().UTC().Format(time.RFC3339))
+		if _, err := a.kubeClient.CoreV1().Pods(leader.Namespace).Patch(ctx, leader.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
+			log.WithError(err).Warn("CRIU group restore: cannot mark the restore started; trying again on the leader's next event")
+			c.attempted.Delete("restore/" + string(leader.UID))
+			return
+		}
+	}
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()

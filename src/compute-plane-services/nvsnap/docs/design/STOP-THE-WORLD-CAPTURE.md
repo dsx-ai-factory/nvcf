@@ -161,7 +161,11 @@ namespace's replacements) restores as one group:
   gang's own record. A record is retired only when it is finished, unused
   (no capture, verification, restore or admission) for 30 minutes, and no
   placeholder anywhere waits to restore from it; an identity pool goes
-  whole. A record that is kept is tried again: when a new instance's leader
+  whole. The decode gang's record is also kept while a pod restored from it
+  runs: a group restore's engines are watched through its record. Admission
+  from a record idle for nearly 30 minutes notes the admission before it
+  returns, so a retirement either sees it or has already happened, and then
+  the pod starts cold. A record that is kept is tried again: when a new instance's leader
   finds the capture, and on each node sweep (10 minutes). So is an alias
   whose write failed. Pods already restored from a retired record run on,
   watched through their agent's own restore record.
@@ -176,9 +180,15 @@ namespace's replacements) restores as one group:
   placeholder of the record in the namespace, whatever its controller, and
   waits for all of them as a gang restore does. A GPU pod admitted outside it
   ends the restore at once, as not run, without counting against the
-  capture. Any other placeholder whose restore does not come within 15
-  minutes (its leader admitted cold, or from another record) ends the
-  restore the same way, and its group starts cold.
+  capture. The leader marks its placeholder when the restore itself starts.
+  Any other placeholder waits for a leader whose restore has started (up to
+  the restore's timeout), and for a leader that has not started for 15
+  minutes from the leader's admission. With no leader (admitted cold, or
+  from another record) it waits 15 minutes from its own admission. Past
+  that, or past the leader's wait and restore timeout plus a margin in any
+  case, it ends the restore the same way, and its group starts cold. A
+  placeholder the record names as restored, or a peer already marked
+  restored, is never taken for a stray.
 - The restore is one fabric session over every GPU rank (one vote, one
   `out`→`in` merge) and one address map of every member, which each restored
   pod also DNATs. Any member that fails fails the whole group.
@@ -194,6 +204,16 @@ records and aliases stay in place and are unused; turning the switch on again
 uses them.
 
 ## Not covered
+
+- Two instance shapes of one function version that share a prefill
+  configuration (two PodCliqueSets naming the same prefill engine): each
+  namespace group's settle points that configuration's alias at its own
+  record, and they take turns. The single-instance DeepSeek function has one
+  shape.
+- The load of settling namespace groups on every node's sweep: each agent
+  reads each verified namespace group's records every 10 minutes, at most
+  every 5 minutes per record. Fine for a few functions; a leader for it is
+  not built.
 
 - Skipping all-zero blocks of large shared-memory buffers at dump time (the
   dump currently copies them whole).
