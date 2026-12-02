@@ -395,7 +395,9 @@ func openArtifactRoot(responseDir string) (*os.Root, error) {
 		return nil, fmt.Errorf("response directory %q is not a directory", responseDir)
 	}
 
-	root, err := os.OpenRoot(responseDir)
+	// Opening "<dir>/." fails with ENOTDIR if the directory was swapped for a
+	// FIFO or other file after Lstat, where opening it directly would block.
+	root, err := os.OpenRoot(responseDir + string(os.PathSeparator) + ".")
 	if err != nil {
 		return nil, err
 	}

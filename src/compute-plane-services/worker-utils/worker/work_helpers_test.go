@@ -369,3 +369,60 @@ func TestMapBackwardsCompatibilityHttpResponse_ErrorStatus(t *testing.T) {
 		assert.Contains(t, string(got), "Inference error")
 	})
 }
+
+// A listed directory can be replaced before it is opened. Opening a FIFO with
+// ordinary read flags blocks until a writer appears, which would hang the
+// worker, so the scan must fail fast instead.
+func TestReadArtifactDirDoesNotBlockOnFifoSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "sub"), 0o600))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := readArtifactDir(root, "sub")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("listing a FIFO in place of a directory blocked")
+	}
+}
+
+func TestReadArtifactDirRejectsSymlinkSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0o755))
+	require.NoError(t, os.Symlink("real", filepath.Join(dir, "link")))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	_, err = readArtifactDir(root, "link")
+	require.Error(t, err)
+}
+
+func TestOpenArtifactRootDoesNotBlockOnFifo(t *testing.T) {
+	// openArtifactRoot checks with Lstat first; this exercises the open it
+	// relies on if the directory is swapped for a FIFO after that check.
+	fifo := filepath.Join(t.TempDir(), "response")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		root, err := os.OpenRoot(fifo + string(os.PathSeparator) + ".")
+		if root != nil {
+			_ = root.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO as the response root blocked")
+	}
+}

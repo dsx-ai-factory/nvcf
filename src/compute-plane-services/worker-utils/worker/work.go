@@ -29,10 +29,13 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -709,33 +712,85 @@ func (w *NVCFWorker) shouldHandleBackwardsCompatibility(req *http.Request) bool 
 }
 
 func scanForArtifacts(responseDir string) ([]string, error) {
+	// The response directory is writable by the function, so it is listed
+	// through an os.Root, and only regular files are returned. Symlinks are
+	// never followed.
+	root, err := openArtifactRoot(responseDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+
 	var foundArtifacts []string
-	err := filepath.WalkDir(responseDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	err = walkArtifactTree(root, ".", func(relPath string, d fs.DirEntry) {
+		if path.Base(relPath) == "progress" {
+			return
 		}
-
-		if d.IsDir() || filepath.Base(path) == "progress" {
-			return nil
-		}
-
-		// The response directory is writable by the function, so only
-		// regular files are returned. Symlinks are never followed.
 		if !d.Type().IsRegular() {
 			zap.L().Warn("skipping response artifact that is not a regular file",
-				zap.String("artifact", path),
+				zap.String("artifact", relPath),
 				zap.String("file mode", d.Type().String()),
 			)
-			return nil
+			return
 		}
-
-		foundArtifacts = append(foundArtifacts, path)
-
-		return nil
+		foundArtifacts = append(foundArtifacts, filepath.Join(responseDir, filepath.FromSlash(relPath)))
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return foundArtifacts, nil
+}
+
+// walkArtifactTree calls fn for every entry below dir that is not a
+// directory, in lexical order.
+func walkArtifactTree(root *os.Root, dir string, fn func(relPath string, d fs.DirEntry)) error {
+	entries, err := readArtifactDir(root, dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		relPath := path.Join(dir, entry.Name())
+		if entry.IsDir() {
+			if err := walkArtifactTree(root, relPath, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		fn(relPath, entry)
+	}
+	return nil
+}
+
+// readArtifactDir lists dir inside root, sorted by name. The directory is
+// opened with O_DIRECTORY and O_NONBLOCK, so an entry swapped for a FIFO after
+// it was listed fails instead of blocking, and it must be the same directory
+// that was listed, not a symlink swapped in for it.
+func readArtifactDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
+	f, err := root.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if dir != "." {
+		listed, err := root.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !listed.IsDir() || !os.SameFile(listed, opened) {
+			return nil, fmt.Errorf("response directory entry %q changed while opening", dir)
+		}
+	}
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
 }
