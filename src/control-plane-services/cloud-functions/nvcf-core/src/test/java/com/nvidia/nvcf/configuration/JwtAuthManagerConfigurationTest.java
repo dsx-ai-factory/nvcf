@@ -26,13 +26,19 @@ import com.nimbusds.jose.JWSHeader;
 import com.nimbusds.jose.crypto.ECDSASigner;
 import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.nvidia.nvcf.configuration.TrustedJwtIssuerProperties.TrustedIssuer;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult;
 import com.nvidia.nvcf.service.apikeys.ApiKeysService;
+import com.sun.net.httpserver.HttpServer;
 import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Date;
 import java.util.List;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -57,7 +63,8 @@ class JwtAuthManagerConfigurationTest {
 
     private final ApiKeysService apiKeysService = mock(ApiKeysService.class);
     private final JwtAuthManagerConfiguration jwtAuthManagerConfiguration =
-            new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "ES256");
+            new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "ES256",
+                                            new TrustedJwtIssuerProperties());
 
     @BeforeAll
     static void generateSigningKey() throws Exception {
@@ -129,8 +136,56 @@ class JwtAuthManagerConfigurationTest {
     @Test
     void rejectsAnInvalidSignatureAlgorithm() {
         assertThatThrownBy(() ->
-                new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "NOT_AN_ALGORITHM"))
+                new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "NOT_AN_ALGORITHM",
+                                                new TrustedJwtIssuerProperties()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void acceptsAnyAudienceWhenNoneIsConfigured() throws Exception {
+        try (var jwks = JwksServer.start(signingKey)) {
+            var entry = trustedIssuer(EXTERNAL_ISS, jwks.uri());
+            var resolver = resolver(properties(entry));
+
+            assertThat(authenticate(resolver, EXTERNAL_ISS, "some-other-service").getName())
+                    .isEqualTo("someone");
+        }
+    }
+
+    @Test
+    void trustedIssuerRejectsTokensForAnotherAudience() throws Exception {
+        try (var jwks = JwksServer.start(signingKey)) {
+            var entry = trustedIssuer(EXTERNAL_ISS, jwks.uri());
+            entry.setAudiences(List.of("nvcf-api"));
+            var resolver = resolver(properties(entry));
+
+            assertThatThrownBy(() -> authenticate(resolver, EXTERNAL_ISS, "some-other-service"))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThatThrownBy(() -> authenticate(resolver, EXTERNAL_ISS))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThat(authenticate(resolver, EXTERNAL_ISS, "some-other-service", "nvcf-api")
+                               .getName())
+                    .isEqualTo("someone");
+        }
+    }
+
+    @Test
+    void primaryIssuerRejectsTokensForAnotherAudience() throws Exception {
+        try (var jwks = JwksServer.start(signingKey)) {
+            var properties = properties();
+            properties.setAudiences(List.of("nvcf-api"));
+            var configuration = new JwtAuthManagerConfiguration(
+                    PRIMARY_ISS, jwks.uri(), "ES256", properties);
+            var resolver = new AuthManagerResolverConfiguration(
+                    List.of(configuration.jwtAuthManager()),
+                    apiKeysService, configuration, properties)
+                    .authenticationManagerResolver();
+
+            assertThatThrownBy(() -> authenticate(resolver, PRIMARY_ISS, "some-other-service"))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThat(authenticate(resolver, PRIMARY_ISS, "nvcf-api").getName())
+                    .isEqualTo("someone");
+        }
     }
 
     private AuthenticationManagerResolver<HttpServletRequest> resolver(
@@ -142,18 +197,25 @@ class JwtAuthManagerConfigurationTest {
     }
 
     private static Authentication authenticate(
-            AuthenticationManagerResolver<HttpServletRequest> resolver, String issuer) {
-        var token = signedToken(issuer);
+            AuthenticationManagerResolver<HttpServletRequest> resolver,
+            String issuer,
+            String... audiences) {
+        var token = signedToken(issuer, audiences);
         var request = new MockHttpServletRequest();
         request.addHeader(HttpHeaders.AUTHORIZATION, "Bearer " + token);
         return resolver.resolve(request).authenticate(new BearerTokenAuthenticationToken(token));
     }
 
-    private static String signedToken(String issuer) {
+    private static String signedToken(String issuer, String... audiences) {
         try {
             var jwt = new SignedJWT(
                     new JWSHeader.Builder(JWSAlgorithm.ES256).keyID(signingKey.getKeyID()).build(),
-                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").build());
+                    new JWTClaimsSet.Builder()
+                            .issuer(issuer)
+                            .subject("someone")
+                            .audience(List.of(audiences))
+                            .expirationTime(new Date(System.currentTimeMillis() + 60_000))
+                            .build());
             jwt.sign(new ECDSASigner(signingKey));
             return jwt.serialize();
         } catch (Exception e) {
@@ -172,5 +234,31 @@ class JwtAuthManagerConfigurationTest {
         entry.setIssuerUri(issuerUri);
         entry.setJwkSetUri(jwkSetUri);
         return entry;
+    }
+
+    private record JwksServer(HttpServer server) implements AutoCloseable {
+
+        static JwksServer start(ECKey key) throws IOException {
+            var body = new JWKSet(key.toPublicJWK()).toString().getBytes(StandardCharsets.UTF_8);
+            var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/jwks", exchange -> {
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                try (var out = exchange.getResponseBody()) {
+                    out.write(body);
+                }
+            });
+            server.start();
+            return new JwksServer(server);
+        }
+
+        String uri() {
+            return "http://127.0.0.1:" + server.getAddress().getPort() + "/jwks";
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
     }
 }

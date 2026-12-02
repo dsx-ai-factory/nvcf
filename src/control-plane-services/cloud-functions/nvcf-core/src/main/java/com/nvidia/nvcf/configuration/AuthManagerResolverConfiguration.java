@@ -101,7 +101,7 @@ public class AuthManagerResolverConfiguration {
             managers.putIfAbsent(
                     entry.getIssuerUri(),
                     jwtAuthManagerConfiguration.jwtAuthenticationManager(
-                            entry.getIssuerUri(), entry.getJwkSetUri()));
+                            entry.getIssuerUri(), entry.getJwkSetUri(), entry.getAudiences()));
         }
         return new JwtIssuerAuthenticationManagerResolver(managers::get);
     }
