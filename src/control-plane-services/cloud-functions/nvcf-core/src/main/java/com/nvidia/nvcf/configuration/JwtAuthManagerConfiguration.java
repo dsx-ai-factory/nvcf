@@ -18,9 +18,14 @@ package com.nvidia.nvcf.configuration;
 
 import static org.springframework.security.oauth2.core.OAuth2ErrorCodes.INVALID_TOKEN;
 
+import io.micrometer.core.instrument.Gauge;
+import io.micrometer.core.instrument.Metrics;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
@@ -45,6 +50,11 @@ import org.springframework.util.CollectionUtils;
 @Configuration(proxyBeanMethods = false)
 public class JwtAuthManagerConfiguration {
 
+    static final String METRIC_AUDIENCE_VALIDATION_DISABLED =
+            "nvcf_api_jwt_audience_validation_disabled";
+    private static final Map<String, AtomicInteger> AUDIENCE_VALIDATION_DISABLED =
+            new ConcurrentHashMap<>();
+
     private final String issuerUri;
     private final String jwkSetUri;
     private final SignatureAlgorithm jwsAlgorithm;
@@ -63,8 +73,14 @@ public class JwtAuthManagerConfiguration {
 
     @Bean
     IssuerAuthenticationManagerEntry jwtAuthManager() {
+        return primaryAuthManager(audiences);
+    }
+
+    // Rebuilt by AuthManagerResolverConfiguration on refresh so audience changes apply without
+    // a restart, the same way trusted-issuers[] changes do.
+    IssuerAuthenticationManagerEntry primaryAuthManager(List<String> acceptedAudiences) {
         return new IssuerAuthenticationManagerEntry(
-                issuerUri, jwtAuthenticationManager(issuerUri, jwkSetUri, audiences));
+                issuerUri, jwtAuthenticationManager(issuerUri, jwkSetUri, acceptedAudiences));
     }
 
     // Package-private: reused by AuthManagerResolverConfiguration for each trusted issuer.
@@ -87,7 +103,9 @@ public class JwtAuthManagerConfiguration {
 
     static OAuth2TokenValidator<Jwt> jwtValidator(String issuer, List<String> acceptedAudiences) {
         var issuerValidator = JwtValidators.createDefaultWithIssuer(issuer);
-        if (acceptedAudiences == null || acceptedAudiences.isEmpty()) {
+        var disabled = acceptedAudiences == null || acceptedAudiences.isEmpty();
+        recordAudienceValidationState(issuer, disabled);
+        if (disabled) {
             log.warn("JWT audience validation is off for issuer '{}'; configure accepted "
                              + "audiences to enable it", issuer);
             return issuerValidator;
@@ -102,6 +120,20 @@ public class JwtAuthManagerConfiguration {
                     INVALID_TOKEN, "The token audience is not accepted", null));
         };
         return new DelegatingOAuth2TokenValidator<>(issuerValidator, audienceValidator);
+    }
+
+    // 1 while an issuer accepts tokens for any audience, so the open state shows up in metrics.
+    private static void recordAudienceValidationState(String issuer, boolean disabled) {
+        AUDIENCE_VALIDATION_DISABLED
+                .computeIfAbsent(issuer, key -> {
+                    var state = new AtomicInteger();
+                    Gauge.builder(METRIC_AUDIENCE_VALIDATION_DISABLED, state, AtomicInteger::get)
+                            .description("1 when JWT audience validation is off for the issuer")
+                            .tag("issuer", key)
+                            .register(Metrics.globalRegistry);
+                    return state;
+                })
+                .set(disabled ? 1 : 0);
     }
 
     private JwtAuthenticationConverter jwtAuthenticationConverter() {

@@ -170,6 +170,44 @@ class JwtAuthManagerConfigurationTest {
     }
 
     @Test
+    void primaryIssuerAudiencesSetAfterStartupApplyWhenTheResolverIsRebuilt() throws Exception {
+        try (var jwks = JwksServer.start(signingKey)) {
+            var properties = properties();
+            var configuration = new JwtAuthManagerConfiguration(
+                    PRIMARY_ISS, jwks.uri(), "ES256", properties);
+            var startupEntry = configuration.jwtAuthManager();
+            properties.setAudiences(List.of("nvcf-api"));
+            var resolver = new AuthManagerResolverConfiguration(
+                    List.of(startupEntry), apiKeysService, configuration, properties)
+                    .authenticationManagerResolver();
+
+            assertThatThrownBy(() -> authenticate(resolver, PRIMARY_ISS, "some-other-service"))
+                    .isInstanceOf(InvalidBearerTokenException.class);
+            assertThat(authenticate(resolver, PRIMARY_ISS, "nvcf-api").getName())
+                    .isEqualTo("someone");
+        }
+    }
+
+    @Test
+    void reportsIssuersWithoutAudienceValidation() {
+        io.micrometer.core.instrument.Metrics.addRegistry(
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        JwtAuthManagerConfiguration.jwtValidator("https://open.example.com", List.of());
+        JwtAuthManagerConfiguration.jwtValidator("https://closed.example.com", List.of("aud"));
+
+        assertThat(gauge("https://open.example.com")).isEqualTo(1.0);
+        assertThat(gauge("https://closed.example.com")).isEqualTo(0.0);
+    }
+
+    private static double gauge(String issuer) {
+        return io.micrometer.core.instrument.Metrics.globalRegistry
+                .get(JwtAuthManagerConfiguration.METRIC_AUDIENCE_VALIDATION_DISABLED)
+                .tag("issuer", issuer)
+                .gauge()
+                .value();
+    }
+
+    @Test
     void primaryIssuerRejectsTokensForAnotherAudience() throws Exception {
         try (var jwks = JwksServer.start(signingKey)) {
             var properties = properties();

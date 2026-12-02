@@ -36,7 +36,7 @@ import org.springframework.context.annotation.Configuration;
 @Data
 public class TrustedJwtIssuerProperties {
 
-    /** Accepted audiences for the primary resource-server issuer. Read at startup. */
+    /** Accepted audiences for the primary resource-server issuer. Applied on refresh. */
     private List<String> audiences = new ArrayList<>();
 
     private List<TrustedIssuer> trustedIssuers = new ArrayList<>();

@@ -92,6 +92,9 @@ public class AuthManagerResolverConfiguration {
                 .collect(Collectors.toMap(
                         IssuerAuthenticationManagerEntry::issuer,
                         IssuerAuthenticationManagerEntry::authenticationManager));
+        var primary = jwtAuthManagerConfiguration.primaryAuthManager(
+                trustedIssuerProperties.getAudiences());
+        managers.put(primary.issuer(), primary.authenticationManager());
         for (TrustedJwtIssuerProperties.TrustedIssuer entry
                 : trustedIssuerProperties.getTrustedIssuers()) {
             if (!StringUtils.hasText(entry.getIssuerUri())
