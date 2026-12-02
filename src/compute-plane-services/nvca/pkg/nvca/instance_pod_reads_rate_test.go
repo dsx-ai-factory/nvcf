@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -71,8 +72,9 @@ type podReadsRatePass struct {
 	at time.Duration
 	// gets is the Pod GETs the API server received, failed ones included, by Pod name.
 	gets map[string]int
-	// posts is the updates posted to ICMS, accepted or not, and fromCache those of instances the
-	// pass did not read live.
+	// posts is the updates posted to ICMS, accepted or not, and fromCache those not built from a
+	// successful live read: of a running instance, one without the Pod IP the API server holds; of a
+	// terminated instance, one the pass did not read live, or read while the API server was down.
 	posts, fromCache int
 	// terminatedGets is the Pod GETs of the terminated instances.
 	terminatedGets int
@@ -88,11 +90,17 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 	// Refresh slots are aligned to the Unix epoch, so a fixed start makes every run the same.
 	start := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	passesPerInterval := int(podReadsReportInterval / podReadsPassInterval)
+	// The API server and the informer cache hold different Pod IPs, so a post shows which read built it.
+	const liveIP, cachedIP = "198.51.100.7", "198.51.100.8"
 	pods := make([]*corev1.Pod, 0, run.instances)
+	cachedPods := make([]*corev1.Pod, 0, run.instances)
+	running := map[string]bool{}
 	statuses := make([]nvcav2beta1.InstanceStatus, 0, run.instances)
 	for i := range run.instances {
 		name := fmt.Sprintf("%d-sr-5f0c2a7e-1b2d-4c3e-9f8a-0123456789ab", i)
-		pods = append(pods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", "198.51.100.7"))
+		running[name] = true
+		pods = append(pods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", liveIP))
+		cachedPods = append(cachedPods, podReadsRunningPod(name, fmt.Sprintf("uid-%d", i), "100", cachedIP))
 		// Instances last reported on different passes come due for a periodic report on different passes.
 		reportedAt := metav1.NewTime(start.Add(time.Duration(i%passesPerInterval)*podReadsPassInterval - podReadsReportInterval))
 		statuses = append(statuses, podReadsInstance(name, types.ICMSInstanceRunning, &reportedAt))
@@ -109,7 +117,9 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 	if run.cacheReads {
 		flags = append(flags, featureflag.InstancePodCacheReads)
 	}
-	kb, bc := newPodReadsBackend(clients, podReadsCache(t, pods...), flags...)
+	kb, bc := newPodReadsBackend(clients, podReadsCache(t, cachedPods...), flags...)
+	// Posts carry Pod IPs only with low latency streaming.
+	bc.lowLatencyStreamingEnabled = true
 	bc.enablePeriodicInstanceStatusUpdate = run.heartbeats
 	bc.periodicInstanceStatusUpdateInterval = podReadsReportInterval
 	clock := &podReadsClock{now: start}
@@ -146,7 +156,11 @@ func runPodReadsRate(t *testing.T, run podReadsRateRun) []podReadsRatePass {
 		pass := podReadsRatePass{at: at, gets: livePodGets(client), posts: len(updates)}
 		client.ClearActions()
 		for _, upd := range updates {
-			if pass.gets[upd.InstanceID] == 0 {
+			if running[upd.InstanceID] {
+				if !slices.Contains(upd.Payload.InstanceIPs, liveIP) {
+					pass.fromCache++
+				}
+			} else if pass.gets[upd.InstanceID] == 0 || run.apiDown.contains(at) {
 				pass.fromCache++
 			}
 		}
@@ -373,6 +387,20 @@ func TestInstancePodReads_LiveReadRates(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.run.instances = instances
 			passes := runPodReadsRate(t, tt.run)
+			// Freshness holds on every pass, not only in the windows: while live reads succeed, no
+			// instance goes a refresh window without one, except while the loop recovers from an API
+			// server outage or a pause, or when it revisits instances less often than the window.
+			recovering := func(s podReadsSpan, at time.Duration) bool {
+				return s.to > 0 && at >= s.to && at < s.to+instancePodRefreshWindow
+			}
+			if tt.run.every < instancePodRefreshWindow {
+				for _, p := range passes {
+					if tt.run.apiDown.contains(p.at) || recovering(tt.run.apiDown, p.at) || recovering(tt.run.paused, p.at) {
+						continue
+					}
+					assert.Less(t, p.staleness, instancePodRefreshWindow, "pass at %v: longest without a live read", p.at)
+				}
+			}
 			for _, w := range tt.windows {
 				r := podReadsRatesIn(passes, w.span)
 				t.Logf("%s, %v to %v: %.2f live Pod GETs/min (bound %.2f), %.2f of terminated instances (bound %.2f), "+

@@ -1382,11 +1382,20 @@ func newPodWatchGate(client kubernetes.Interface) *podWatchGate {
 }
 
 func (g *podWatchGate) List(options metav1.ListOptions) (runtime.Object, error) {
-	return g.client.CoreV1().Pods(metav1.NamespaceAll).List(context.Background(), options)
+	return g.ListWithContext(context.Background(), options)
 }
 
 func (g *podWatchGate) Watch(options metav1.ListOptions) (watch.Interface, error) {
-	inner, err := g.client.CoreV1().Pods(metav1.NamespaceAll).Watch(context.Background(), options)
+	return g.WatchWithContext(context.Background(), options)
+}
+
+// ListWithContext and WatchWithContext let the informer cancel its calls when it stops.
+func (g *podWatchGate) ListWithContext(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+	return g.client.CoreV1().Pods(metav1.NamespaceAll).List(ctx, options)
+}
+
+func (g *podWatchGate) WatchWithContext(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+	inner, err := g.client.CoreV1().Pods(metav1.NamespaceAll).Watch(ctx, options)
 	if err != nil {
 		return nil, err
 	}
@@ -1507,7 +1516,10 @@ func startGatedPodInformer(ctx context.Context, t *testing.T, gate *podWatchGate
 	informer := cache.NewSharedIndexInformer(gate, &corev1.Pod{}, 0,
 		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	go informer.RunWithContext(ctx)
-	require.True(t, cache.WaitForCacheSync(ctx.Done(), informer.HasSynced))
+	// Bound only the initial sync, so a failing LIST fails the test instead of hanging it.
+	syncCtx, cancelSync := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelSync()
+	require.True(t, cache.WaitForCacheSync(syncCtx.Done(), informer.HasSynced), "the Pod informer cache did not sync")
 	gate.waitForWatch(t)
 	return listersv1.NewPodLister(informer.GetIndexer()).Pods(RequestsNamespace)
 }
@@ -1762,10 +1774,17 @@ func TestInstancePodReads_Envtest(t *testing.T) {
 	if binAssetsDir == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set")
 	}
-	env := &envtest.Environment{BinaryAssetsDirectory: binAssetsDir}
+	// Never run against an existing cluster, even when USE_EXISTING_CLUSTER is set: the test creates
+	// a namespace and mutates Pods.
+	useExistingCluster := false
+	env := &envtest.Environment{BinaryAssetsDirectory: binAssetsDir, UseExistingCluster: &useExistingCluster}
 	cfg, err := env.Start()
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = env.Stop() })
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Errorf("stopping envtest: %v", err)
+		}
+	})
 	admin, err := kubernetes.NewForConfig(cfg)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(newTestContext())
