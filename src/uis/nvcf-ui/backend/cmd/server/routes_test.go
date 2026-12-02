@@ -77,3 +77,35 @@ func TestRegisterAPIProxiesForwardsOnlySPAReads(t *testing.T) {
 		})
 	}
 }
+
+// TestRegisterAPIProxiesRejectsEncodedTraversal checks that an allowlisted
+// route does not forward an ID that decodes to a path separator or a dot
+// segment, which the upstream could resolve to a different path.
+func TestRegisterAPIProxiesRejectsEncodedTraversal(t *testing.T) {
+	router := http.NewServeMux()
+	registerAPIProxies(router, namedHandler("nvcf"), namedHandler("sis"))
+	router.Handle("/", namedHandler("spa"))
+
+	paths := []string{
+		"/v2/nvcf/accounts/acct%2Fsecrets/functions",
+		"/v2/nvcf/accounts/acct%2fsecrets/functions",
+		"/v2/nvcf/accounts/acct%5Csecrets/functions",
+		"/v2/nvcf/accounts/%2E%2E/functions",
+		"/v2/nvcf/accounts/acct/functions/%2e%2e/versions/ver",
+		"/v2/nvcf/accounts/acct/functions/fn/versions/%2E",
+		"/v1/si/accounts/acct/clusters/..%2F..%2Fsecrets",
+	}
+	for _, p := range paths {
+		t.Run(p, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+
+			if got := rec.Header().Get("X-Handler"); got == "nvcf" || got == "sis" {
+				t.Errorf("forwarded to %s with status %d", got, rec.Code)
+			}
+			if rec.Code == http.StatusOK {
+				t.Errorf("status = %d, want an error", rec.Code)
+			}
+		})
+	}
+}

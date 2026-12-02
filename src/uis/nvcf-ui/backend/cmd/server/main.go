@@ -249,14 +249,31 @@ var (
 // and rejects every other path under the proxied API prefixes.
 func registerAPIProxies(router *http.ServeMux, nvcf, sis http.Handler) {
 	for _, pattern := range nvcfAPIRoutes {
-		router.Handle(pattern, nvcf)
+		router.Handle(pattern, rejectUnsafePath(nvcf))
 	}
 	for _, pattern := range sisAPIRoutes {
-		router.Handle(pattern, sis)
+		router.Handle(pattern, rejectUnsafePath(sis))
 	}
 	for _, prefix := range apiPrefixes {
 		router.Handle(prefix, http.NotFoundHandler())
 	}
+}
+
+// rejectUnsafePath answers 400 for a path with a segment that decodes to a
+// dot segment or contains a path separator. ServeMux matches wildcards against
+// the escaped path, so "%2F" or "%2E%2E" inside an account or function ID
+// would otherwise reach the upstream, which may decode it into another path.
+func rejectUnsafePath(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, segment := range strings.Split(r.URL.EscapedPath(), "/") {
+			decoded, err := url.PathUnescape(segment)
+			if err != nil || decoded == "." || decoded == ".." || strings.ContainsAny(decoded, "/\\") {
+				http.Error(w, "invalid path", http.StatusBadRequest)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // newProxy returns a handler that reverse-proxies requests unchanged to target,
