@@ -122,7 +122,7 @@ void fake_move(void) { epoch++; counter[0] = 0; counter[1] = 50; }
 
 /* Knobs for the white-box cases (test_ibv.py PROBE). */
 static int port_block, port_in, fail_marker, fail_init, fail_destroy, err_opcode, async_calls, live_pds;
-static uint32_t next_lkey;
+static uint32_t next_lkey, next_rkey, next_qpn;
 static struct fqp *event_qp;
 /* on: a port query stays in the provider until it is turned off. */
 void fake_port_block(int on) { __atomic_store_n(&port_block, on, __ATOMIC_SEQ_CST); }
@@ -132,6 +132,8 @@ void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to I
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
+void fake_next_rkey(uint32_t k) { next_rkey = k; }  /* the next registration's rkey */
+void fake_next_qpn(uint32_t n) { next_qpn = n; }    /* the next queue pair's number */
 void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
 int fake_async_calls(void) { return async_calls; }
 int fake_live_pds(void) { return live_pds; }
@@ -306,6 +308,7 @@ struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int acces
     int d = di(pd->context);
     m->m.lkey = 5000 + 1000 * epoch + counter[d]; m->m.rkey = 7000 + 1000 * epoch + counter[d]++;
     if (next_lkey) m->m.lkey = next_lkey, next_lkey = 0;
+    if (next_rkey) m->m.rkey = next_rkey, next_rkey = 0;
     m->live = 1;
     mrs[n_mrs++] = m;
     return &m->m;
@@ -324,6 +327,7 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
     struct fqp *q = calloc(1, sizeof(*q));
     q->q.context = pd->context; q->q.pd = pd; q->q.send_cq = a->send_cq; q->q.recv_cq = a->recv_cq;
     q->q.qp_num = 100 + 1000 * epoch + counter[di(pd->context)]++; q->q.state = IBV_QPS_RESET; q->q.qp_type = a->qp_type;
+    if (next_qpn) q->q.qp_num = next_qpn, next_qpn = 0;
     q->live = 1;
     qps[n_qps++] = q;
     return &q->q;
@@ -547,6 +551,7 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
+FK(void, fake_next_rkey, uint32_t); FK(void, fake_next_qpn, uint32_t);
 FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
@@ -554,6 +559,7 @@ FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_s
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
+    G(fake_next_rkey); G(fake_next_qpn);
     G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
@@ -862,6 +868,91 @@ int main(int argc, char **argv)
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
         return 0;
     }
+    if (!strcmp(c, "lateconnect") || !strcmp(c, "latecollide")) {
+        /* After a restore onto another node, NCCL connects two new queue
+         * pairs itself, with the GID and LID it reads (the ones from before),
+         * and writes into a buffer registered before the restore, with the
+         * rkey it had. latecollide: the provider gives qc the number qa had
+         * before the restore. */
+        up(1);
+        uint32_t old_qa = qa->qp_num;
+        if (cycle()) return 1;
+        if (!strcmp(c, "latecollide")) fake_next_qpn(old_qa);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
+        if (!qc || !qd) return printf("create=0\n"), 0;
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 3, &gid);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        struct ibv_qp *pair[2][2] = { { qc, qd }, { qd, qc } };
+        int mod = 0;
+        for (int i = 0; i < 2; i++) {
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+            mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
+                                     .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                  .grh = { .dgid = gid, .sgid_index = 3 } } };
+            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
+            mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
+        }
+        memcpy(buf, "ping", 4);
+        memset(buf + 32, 0, 4);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_send_wr w = { .wr_id = 9, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                                 .send_flags = IBV_SEND_SIGNALED, .wr = { .rdma = { (uintptr_t)buf + 32, mr->rkey } } }, *b;
+        qc->context->ops.post_send(qc, &w, &b);
+        struct ibv_wc wc[4];
+        int n = cq->context->ops.poll_cq(cq, 4, wc);
+        printf("create=1 modify=%d polled=%d status=%d landed=%d distinct=%d\n", mod, n, n == 1 ? (int)wc[0].status : -1,
+               !memcmp(buf + 32, "ping", 4), qc->qp_num != old_qa && qc->qp_num != qb->qp_num && qc->qp_num != qd->qp_num);
+        return 0;
+    }
+    if (!strcmp(c, "othercollide")) {
+        /* Another process on this port (token 77) had queue pair 4242 and
+         * rkey 424242 before the restore; the exchange says so. After it,
+         * the provider offers this process those numbers: peers would
+         * translate them to that process's objects. */
+        up(1);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        if (nvsnap_ibv_restore(rep, sizeof(rep))) return printf("restore: %s\n", rep), 1;
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 3, &gid);
+        char hex[33], path[] = "/tmp/ibvmapXXXXXX";
+        hex16(&gid, hex);
+        FILE *f = fdopen(mkstemp(path), "w");
+        nvsnap_ibv_map(f);
+        fprintf(f, "ibvn:%s:77 1\nibvk:%s:424242 5\nibvq:%s:4242:77 6\n", hex, hex, hex);
+        fclose(f);
+        int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
+        unlink(path);
+        if (r) return printf("connect: %s\n", rep), 1;
+        nvsnap_ibv_open();
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        fake_next_qpn(4242);
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        fake_next_rkey(424242);
+        static char b3[64];
+        struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        return 0;
+    }
+    if (!strcmp(c, "rkeycollide")) {
+        /* After a restore, the provider gives a new registration the rkey
+         * the old one had before it: peers would take it for the old one. */
+        up(1);
+        uint32_t old = mr->rkey;
+        if (cycle()) return 1;
+        fake_next_rkey(old);
+        static char b2[64];
+        struct ibv_mr *m2 = ibv_reg_mr(pd, b2, sizeof(b2), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        printf("reg=%d distinct=%d real_ok=%d\n", m2 != NULL, m2 && m2->rkey != old, m2 && ((struct vmr *)m2)->real->rkey == m2->rkey);
+        return 0;
+    }
     if (!strcmp(c, "failedwc")) {
         /* A send fails; its completion's opcode is a receive's, and its
          * wr_id that of a receive still outstanding on the queue pair. */
@@ -1070,10 +1161,9 @@ int main(int argc, char **argv)
     if (!strcmp(c, "midconnect")) {
         /* Captured mid-connect: qd is at RTS targeting qc, and qc is still
          * at INIT (NCCL had not connected it yet). qc sends no row, so the
-         * remap refuses (a cold start). The alternative, a row for qc,
-         * reconnects qd, but NCCL then connects qc itself with qd's old
-         * numbers (ibv_modify_qp does not translate them): qc's write fails
-         * after a restore that reported success. */
+         * remap refuses (a cold start). With a row for qc instead, the remap
+         * reconnects qd, and NCCL then connects qc itself with qd's old
+         * numbers, which ibv_modify_qp translates: qc's write lands. */
         up(1);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
@@ -1812,6 +1902,28 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["fence_again"], "0", out)
         self.assertEqual(out["markers_to_nccl"], "0", "a fence write's completion went to NCCL")
 
+    def test_queue_pairs_nccl_connects_after_a_restore_reach_their_peer(self):
+        out = self.probe("lateconnect")
+        self.assertEqual((out["create"], out["modify"]), ("1", "0"), self.probe_stdout)
+        self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
+                         "a connection NCCL made after the restore used the addresses or keys from before it")
+
+    def test_new_queue_pair_never_takes_a_number_peers_translate(self):
+        out = self.probe("latecollide")
+        self.assertEqual(out["create"], "1", self.probe_stdout)
+        self.assertEqual(out["distinct"], "1", "a queue pair created after the restore has a number a peer maps to another")
+        self.assertEqual((out["status"], out["landed"]), ("0", "1"), self.probe_stdout)
+
+    def test_new_objects_avoid_numbers_another_process_on_the_port_had(self):
+        out = self.probe("othercollide")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                         "a queue pair or registration got a number another process on the port had before the restore")
+
+    def test_new_registration_never_takes_an_rkey_peers_translate(self):
+        out = self.probe("rkeycollide")
+        self.assertEqual((out["reg"], out["distinct"], out["real_ok"]), ("1", "1", "1"),
+                         "a registration after the restore has an rkey a peer maps to another buffer")
+
     def test_failed_completion_refuses_the_checkpoint(self):
         out = self.probe("failedwc")
         self.assertEqual((out["polled"], out["status_failed"]), ("1", "1"), out)
@@ -1934,10 +2046,10 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["refused"], "0", out)
         self.assertRegex(self.probe_stdout, r"(?m)^connect: err the verbs exchange has no queue pair row for the peer "
                                             r"of queue pair \d+ \(peer qpn \d+\)$")
-        # Why refuse: with a row for the INIT side, the remap succeeds, and
-        # the connection NCCL then makes itself does not work.
+        # With a row for the INIT side the remap succeeds, and the connection
+        # NCCL then makes itself, with the numbers from before, is translated.
         self.assertEqual(out["alt_connect"], "0", self.probe_stdout)
-        self.assertEqual((out["nccl_connect"], out["alt_completed"]), ("0", "0"), out)
+        self.assertEqual((out["nccl_connect"], out["alt_completed"]), ("0", "1"), out)
 
     def test_retry_checks_queue_pairs_already_at_rts(self):
         out = self.probe("partialkeys")
