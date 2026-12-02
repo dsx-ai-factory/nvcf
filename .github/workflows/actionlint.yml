@@ -15,12 +15,14 @@ on:
       - ".github/workflows/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/test-codeql-fork-metadata"
   pull_request:
     branches: [main, 'release-**', 'release/**']
     paths:
       - ".github/workflows/**"
       - "tools/ci/check-workflow-expressions"
       - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/test-codeql-fork-metadata"
 
 concurrency:
   group: actionlint-${{ github.ref }}
@@ -65,3 +67,6 @@ jobs:
         # actionlint does not treat release tag names or dispatch inputs as
         # untrusted. This also runs the checker's own tests.
         run: bash tools/ci/test-check-workflow-expressions
+
+      - name: Check CodeQL fork comment routing
+        run: bash tools/ci/test-codeql-fork-metadata
