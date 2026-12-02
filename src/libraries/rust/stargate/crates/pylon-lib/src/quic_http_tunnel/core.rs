@@ -1481,12 +1481,19 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
 
 pub(super) fn join_base_path(base: &str, path_and_query: &str) -> Result<url::Url> {
     let base = url::Url::parse(base).context("invalid upstream_http_base_url")?;
-    if path_and_query.starts_with('/') {
+    let joined = if path_and_query.starts_with('/') {
         base.join(path_and_query)
     } else {
         base.join(&format!("/{path_and_query}"))
     }
-    .context("join upstream path failed")
+    .context("join upstream path failed")?;
+    // A scheme-relative path such as `//host/x` (or `/\host/x`) is a URL
+    // reference to another authority. Tunnel paths must stay on the upstream.
+    ensure!(
+        joined.origin() == base.origin(),
+        "upstream path must not change the upstream origin"
+    );
+    Ok(joined)
 }
 
 pub(super) fn should_forward_header(name: &HeaderName) -> bool {
@@ -1536,6 +1543,39 @@ mod tests {
             )),
             ResponseRelayError::Upstream(_)
         ));
+    }
+
+    #[test]
+    fn join_base_path_keeps_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/v1/chat/completions",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            ("v1/models?x=1", "http://127.0.0.1:8000/v1/models?x=1"),
+            ("/v1/../health", "http://127.0.0.1:8000/health"),
+            ("/a//b", "http://127.0.0.1:8000/a//b"),
+        ] {
+            assert_eq!(join_base_path(base, path).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn join_base_path_rejects_paths_that_change_the_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for path in [
+            "//192.0.2.10/v1/models",
+            "//127.0.0.1:9000/v1/chat/completions",
+            "/\\example.com/v1/models",
+            "//user@example.com/",
+        ] {
+            let error = join_base_path(base, path).unwrap_err();
+            assert!(
+                error.to_string().contains("upstream origin"),
+                "path {path:?} produced unexpected error: {error:#}"
+            );
+        }
     }
 
     fn force_chat_usage(body: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
