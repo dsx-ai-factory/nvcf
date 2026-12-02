@@ -20,10 +20,12 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/vault/sdk/helper/consts"
 )
 
 const HttpHeaderNameEssAgentID = "X-ESS-Agent-ID"
@@ -72,5 +74,42 @@ func LogRequestId(ns string, resp *Response, logger hclog.Logger) {
 			resp.StatusCode,
 			resp.Header.Get(HttpHeaderNameEssRequestId)),
 		)
+	}
+}
+
+// credentialHeaders are request headers that carry caller credentials and
+// must not be forwarded to a different host on redirect.
+var credentialHeaders = []string{
+	consts.AuthHeaderName,
+	HttpHeaderVaultToken,
+	"X-ESS-MFA",
+	"Authorization",
+	"Proxy-Authorization",
+	"Cookie",
+}
+
+// sameRedirectHost reports whether a redirect target has the same host name
+// as the original request. Credentials are only forwarded in that case.
+func sameRedirectHost(from, to *url.URL) bool {
+	if from == nil || to == nil {
+		return false
+	}
+	return strings.EqualFold(from.Hostname(), to.Hostname())
+}
+
+// stripCredentialHeaders removes credential headers from h.
+func stripCredentialHeaders(h http.Header) {
+	for _, name := range credentialHeaders {
+		h.Del(name)
+	}
+}
+
+// stripCredentials clears the credentials a Request would attach when it is
+// converted to an HTTP request.
+func (r *Request) stripCredentials() {
+	r.ClientToken = ""
+	r.MFAHeaderVals = nil
+	if r.Headers != nil {
+		stripCredentialHeaders(r.Headers)
 	}
 }
