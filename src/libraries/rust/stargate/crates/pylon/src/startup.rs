@@ -2673,7 +2673,8 @@ mod tests {
             Some("model-a")
         );
         control_plane.assert_no_calls();
-        upstream.calibration_release.add_permits(1);
+        // One permit for the warm-up request and one for the measured ramp request.
+        upstream.calibration_release.add_permits(2);
         let error = match startup.await.expect("pylon startup task should not panic") {
             Ok(runtime) => {
                 runtime.shutdown(ShutdownCause::Signal).await;
@@ -2687,6 +2688,7 @@ mod tests {
                 .to_string()
                 .contains("pylon initial model initialization failed")
         );
+        assert!(format!("{error:#}").contains("500"), "{error:#}");
         control_plane.assert_no_calls();
         upstream.shutdown().await;
         control_plane.shutdown().await;
