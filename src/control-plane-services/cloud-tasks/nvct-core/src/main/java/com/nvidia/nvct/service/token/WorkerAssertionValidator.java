@@ -44,6 +44,8 @@ public class WorkerAssertionValidator {
             "Task id '%s': Invalid or missing issuer in worker assertion token";
     private static final String MESG_EXPIRED_TOKEN =
             "Task id '%s': Expired worker assertion token";
+    private static final String MESG_INVALID_AUDIENCE =
+            "Task id '%s': Invalid or missing audience in worker assertion token";
     private static final String MESG_INVALID_SUBJECT =
             "Task id '%s': Invalid or missing subject in worker assertion token";
     private static final String MESG_INVALID_ASSERTION =
@@ -60,6 +62,7 @@ public class WorkerAssertionValidator {
     private final Clock clock;
     private final String issuer;
     private final String subject;
+    private final String audience;
 
     public WorkerAssertionValidator(
             @Qualifier("notaryJwtDecoder") JwtDecoder jwtDecoder,
@@ -67,12 +70,18 @@ public class WorkerAssertionValidator {
             Clock clock,
             @Value("${nvct.notary.jwt.issuer-uri}") String issuer,
             @Value("${spring.security.oauth2.client.registration.notary.client-id}")
-            String subject) {
+            String subject,
+            // Worker assertions are requested with this audience (NotaryClient Audience.NVCT).
+            @Value("${nvct.notary.audiences.nvct:}") String audience) {
         this.jwtDecoder = jwtDecoder;
         this.jsonMapper = jsonMapper;
         this.clock = clock;
         this.issuer = issuer;
         this.subject = subject;
+        this.audience = audience;
+        if (StringUtils.isBlank(audience)) {
+            log.warn("No NVCT Notary audience configured; worker assertion audience is not checked");
+        }
     }
 
     public void validate(String token, String ncaId, UUID taskId) {
@@ -80,6 +89,7 @@ public class WorkerAssertionValidator {
         validateIssuer(jwt, taskId);
         validateIssuedAt(jwt, taskId);
         validateSubject(jwt, taskId);
+        validateAudience(jwt, taskId);
         var accessAssertion = getAssertion(jwt, taskId);
 
         if (!accessAssertion.ncaId().equals(ncaId)) {
@@ -122,6 +132,18 @@ public class WorkerAssertionValidator {
         }
         if (issuedAt.plus(VALIDITY).isBefore(Instant.now(clock))) {
             var mesg = MESG_EXPIRED_TOKEN.formatted(taskId);
+            log.error(mesg);
+            throw new ForbiddenException(mesg);
+        }
+    }
+
+    private void validateAudience(Jwt jwt, UUID taskId) {
+        if (StringUtils.isBlank(audience)) {
+            return;
+        }
+        var audiences = jwt.getAudience();
+        if (audiences == null || !audiences.contains(audience)) {
+            var mesg = MESG_INVALID_AUDIENCE.formatted(taskId);
             log.error(mesg);
             throw new ForbiddenException(mesg);
         }

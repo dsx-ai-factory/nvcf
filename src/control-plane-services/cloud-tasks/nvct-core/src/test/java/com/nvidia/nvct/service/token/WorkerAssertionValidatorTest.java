@@ -114,6 +114,20 @@ class WorkerAssertionValidatorTest {
     }
 
     @Test
+    void shouldRejectSignedWorkerAssertionForAnotherAudience() {
+        var token = MockNotaryServer.generateSignedWorkerAssertion(
+                notaryBaseUrl,
+                notaryClientId,
+                TEST_NCA_ID,
+                TEST_TASK_ID_1,
+                Instant.now(clock));
+
+        assertThatThrownBy(() -> workerAssertionValidator.validate(token, TEST_NCA_ID, TEST_TASK_ID_1))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining("audience");
+    }
+
+    @Test
     void shouldRejectSignedWorkerAssertionWithWrongIssuer() {
         var token = MockNotaryServer.generateSignedWorkerAssertion(
                 "http://wrong-notary.example:8080",

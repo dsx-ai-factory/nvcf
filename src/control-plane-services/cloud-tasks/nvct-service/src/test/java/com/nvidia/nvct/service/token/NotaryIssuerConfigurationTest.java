@@ -121,7 +121,7 @@ class NotaryIssuerConfigurationTest {
         var decoder = new NotaryJwtConfiguration()
                 .notaryJwtDecoder(MOCK_NOTARY + "/.well-known/jwks.json");
         return new WorkerAssertionValidator(
-                decoder, new JsonMapper(), Clock.systemUTC(), issuerUri, CLIENT_ID);
+                decoder, new JsonMapper(), Clock.systemUTC(), issuerUri, CLIENT_ID, "");
     }
 
     private static String assertion(String issuer) {
