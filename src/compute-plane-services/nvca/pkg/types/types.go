@@ -169,6 +169,21 @@ type ICMSRegistrationResponse struct {
 	Credentials    QueueCredentials `json:"credentials,omitempty"`
 }
 
+// ICMSReasonActiveInstancesOnRemovedInstanceTypes is the ICMSRegistrationError reason
+// for a registration that leaves out instance types that still have active instances.
+const ICMSReasonActiveInstancesOnRemovedInstanceTypes = "ACTIVE_INSTANCES_ON_REMOVED_INSTANCE_TYPES"
+
+// ICMSRegistrationError is the body of an ICMS error response to a registration or a
+// registration validation. Reason, InstanceTypes, and ActiveInstanceIDs are set only by an
+// ICMS that supports registration validation, and only for
+// ICMSReasonActiveInstancesOnRemovedInstanceTypes.
+type ICMSRegistrationError struct {
+	Message           string   `json:"error,omitempty"`
+	Reason            string   `json:"reason,omitempty"`
+	InstanceTypes     []string `json:"instanceTypes,omitempty"`
+	ActiveInstanceIDs []string `json:"activeInstanceIds,omitempty"`
+}
+
 type ICMSServerInstanceState struct {
 	InstanceID    string            `json:"instanceId,omitempty"`
 	RequestID     string            `json:"requestId,omitempty"`
