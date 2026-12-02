@@ -228,6 +228,7 @@ go_test(
         "frozen_clock_test.go",
         "fsstore_test.go",
         "gpu_probe_test.go",
+        "gpu_suspend_vote_test.go",
         "gpushare_evidence_test.go",
         "gpushare_fabric_test.go",
         "gpushare_group_restore_test.go",
