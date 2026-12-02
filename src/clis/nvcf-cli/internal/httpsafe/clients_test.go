@@ -29,9 +29,11 @@ import (
 	"testing"
 )
 
-// TestEveryHTTPClientIsGuarded scans the CLI sources and fails when a
-// function builds an http.Client without the redirect guard, or uses the
-// unguarded package-level helpers of net/http.
+// TestEveryHTTPClientIsGuarded scans the CLI's non-test Go sources, including
+// the e2e helper packages, and fails when a function builds an http.Client
+// without the redirect guard or uses the unguarded package-level helpers of
+// net/http. _test.go files are not scanned: they only talk to local test
+// servers with test credentials.
 func TestEveryHTTPClientIsGuarded(t *testing.T) {
 	if os.Getenv("TEST_SRCDIR") != "" {
 		t.Skip("module sources are not in Bazel runfiles; run with go test")
@@ -51,7 +53,7 @@ func TestEveryHTTPClientIsGuarded(t *testing.T) {
 		rel, _ := filepath.Rel(root, path)
 		if d.IsDir() {
 			switch rel {
-			case "vendor", "testdata", filepath.Join("test", "e2e"), filepath.Join("internal", "httpsafe"):
+			case "vendor", "testdata", filepath.Join("internal", "httpsafe"):
 				return filepath.SkipDir
 			}
 			if d.Name() == "testdata" {
