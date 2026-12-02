@@ -82,6 +82,11 @@ func (a *Agent) prepareRestoreOverlayHandler(w http.ResponseWriter, r *http.Requ
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if why := a.overlayScopeMismatch(r.Context(), req.PodUID, a.overlayCaptureHash(req, lower)); why != "" {
+		a.log.WithFields(logrus.Fields{"pod": req.PodUID, "reason": why}).Warn("restore overlay refused")
+		http.Error(w, "restore overlay refused: "+why, http.StatusForbidden)
+		return
+	}
 	// Peer-routed / init-container restores reach overlay.Prepare here
 	// rather than via the in-process PrepareOverlay, so prewarm must hook
 	// this path too. Idempotent per lowerdir, so a double-call is a no-op.
@@ -316,4 +321,25 @@ func respondJSON(w http.ResponseWriter, code int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// overlayCaptureHash is the capture an overlay request reads from: its
+// hash, or for a lowerDir hint the first directory under the cache root.
+func (a *Agent) overlayCaptureHash(req PrepareOverlayRequest, lower string) string {
+	if req.LowerDirHint == "" {
+		return req.CaptureHash
+	}
+	root := a.config.RootfsCapture.CacheDir
+	if local, ok := a.captureBackend.(interface{ Root() string }); ok {
+		root = local.Root()
+	}
+	rel, err := filepath.Rel(root, lower)
+	if err != nil {
+		return ""
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if first == "." || first == ".." {
+		return ""
+	}
+	return first
 }

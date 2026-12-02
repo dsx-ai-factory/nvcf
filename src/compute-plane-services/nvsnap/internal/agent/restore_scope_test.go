@@ -4,13 +4,20 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 func TestSameRestoreTenant(t *testing.T) {
@@ -60,5 +67,60 @@ func TestSameRestoreTenantFailsClosedOnUnreadableNamespace(t *testing.T) {
 	got, err := a.sameRestoreTenant(context.Background(), "rs-missing-1", "rs-missing-2")
 	if err == nil && got {
 		t.Fatal("unreadable namespaces must not be treated as one tenant")
+	}
+}
+
+// scopedBackend is a capture store whose every capture was taken in
+// namespace ns.
+type scopedBackend struct {
+	checkpointstore.Backend
+	ns string
+}
+
+func (b scopedBackend) Stat(_ context.Context, hash string) (checkpointstore.Manifest, error) {
+	return checkpointstore.Manifest{Hash: hash, SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: b.ns}}, nil
+}
+
+// The overlay and prep APIs take the pod and the capture from their
+// caller, and what they prepare is what that pod's restore mounts: a
+// capture of another tenant is refused, as at admission.
+func TestRestoreOverlayAPIsRefuseAnotherTenantsCapture(t *testing.T) {
+	hash := "abc123def4567890abc123def4567890abc123def4567890abc123def4567890"
+	newAgent := func() *Agent {
+		log := logrus.New()
+		log.SetOutput(io.Discard)
+		a := &Agent{log: log, captureBackend: scopedBackend{ns: "tenant-a"}}
+		a.kubeClient = fake.NewSimpleClientset(
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a"}},
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-b"}},
+			&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "p", UID: "tenant-b-uid"}},
+		)
+		a.config.RootfsCapture.CacheDir = t.TempDir()
+		a.prepJobs = NewPrepJobManager(&fakePreparer{}, nil)
+		return a
+	}
+	for _, tc := range []struct {
+		name, path string
+		body       any
+		handler    func(*Agent) http.HandlerFunc
+	}{
+		{"overlay by UID", "/v1/restore/overlay", PrepareOverlayRequest{PodUID: "tenant-b-uid", CaptureHash: hash,
+			Volume: checkpointstore.VolumeMeta{Name: "v", MountPath: "/v", Type: "emptyDir"}},
+			func(a *Agent) http.HandlerFunc { return a.prepareRestoreOverlayHandler }},
+		{"overlay by admission key", "/v1/restore/overlay", PrepareOverlayRequest{PodUID: "tenant-b_p", CaptureHash: hash,
+			Volume: checkpointstore.VolumeMeta{Name: "v", MountPath: "/v", Type: "emptyDir"}},
+			func(a *Agent) http.HandlerFunc { return a.prepareRestoreOverlayHandler }},
+		{"prep", "/v1/restore/prep", PrepRequest{PodUID: "tenant-b-uid", CaptureHash: hash},
+			func(a *Agent) http.HandlerFunc { return a.startRestorePrepHandler }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAgent()
+			body, _ := json.Marshal(tc.body)
+			rr := httptest.NewRecorder()
+			tc.handler(a)(rr, httptest.NewRequestWithContext(t.Context(), http.MethodPost, tc.path, bytes.NewReader(body)))
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("status %d, want 403: %s", rr.Code, rr.Body.String())
+			}
+		})
 	}
 }
