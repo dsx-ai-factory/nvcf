@@ -866,13 +866,11 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
         --field-selector "spec.nodeName=$POD_NODE" -o jsonpath='{.items[0].metadata.name}')
     [ -n "$AGENT_POD" ] || fail "criu-v2 restore (no agent pod on $POD_NODE)"
     log_info "criu-v2: agent-driven restore via $AGENT_POD (synchronous, up to 21min)..."
-    # curl runs in the pod, but these args are expanded by the local shell
-    # (no sh -c), so the token comes from the Secret rather than the
-    # container's NVSNAP_AGENT_TOKEN. Empty unless auth is enabled.
-    nvsnap_agent_auth_args "$NAMESPACE"
-    RESTORE_RESP=$(kubectl exec -n $NAMESPACE "$AGENT_POD" -c agent -- \
-        curl -s --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
-        "${NVSNAP_AUTH_ARGS[@]}" \
+    # curl runs in the pod and reads the token from the Secret on stdin, so
+    # it is on no command line here or in the pod. Empty unless auth is
+    # enabled.
+    RESTORE_RESP=$(nvsnap_agent_curl_config "$NAMESPACE" | kubectl exec -i -n $NAMESPACE "$AGENT_POD" -c agent -- \
+        curl -s -K - --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
         -H 'Content-Type: application/json' \
         -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") || true
     if ! printf '%s' "$RESTORE_RESP" | grep -q '"newContainerId"'; then
