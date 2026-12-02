@@ -22,8 +22,8 @@ require (
 	github.com/hashicorp/go-metrics v0.5.4
 	github.com/hellofresh/health-go/v5 v5.5.5
 	github.com/jellydator/ttlcache/v3 v3.4.0
-	github.com/nats-io/nats.go v1.43.0
-	github.com/nats-io/nkeys v0.4.11
+	github.com/nats-io/nats.go v1.56.0
+	github.com/nats-io/nkeys v0.4.16
 	github.com/prometheus/client_golang v1.23.2
 	github.com/quic-go/quic-go v0.59.1
 	github.com/samber/lo v1.51.0
