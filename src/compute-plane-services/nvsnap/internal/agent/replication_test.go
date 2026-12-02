@@ -308,6 +308,46 @@ func TestReplicateFromObjectStore_L2IdempotencyCheck(t *testing.T) {
 	})
 }
 
+// A bucket key that climbs out of its capture is refused before anything
+// is written, and nothing lands outside the cache.
+func TestReplicateFromObjectStore_RejectsKeyEscapingCapture(t *testing.T) {
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hash := "f00dcafe"
+	home := newFakeBucket("home")
+	m := checkpointstore.Manifest{Hash: hash, CaptureMethod: "rootfs", CaptureFormatVersion: checkpointstore.CaptureFormatVersion}
+	mj, _ := json.Marshal(m)
+	_ = home.Put(context.Background(), hash+"/manifest.json", bytes.NewReader(mj), int64(len(mj)))
+	_ = home.Put(context.Background(), hash+"/../../../escaped", bytes.NewReader([]byte("x")), 1)
+
+	local, err := checkpointstore.NewLocal(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := testAgent(t, cacheDir)
+	a.objectStoreHome = home
+	a.captureBackend = local
+	if err := a.ReplicateFromObjectStore(context.Background(), hash); err == nil {
+		t.Fatal("replicate must fail on a key that escapes the capture")
+	}
+	found := ""
+	_ = filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
+		if err == nil && info.Name() == "escaped" {
+			found = p
+		}
+		return nil
+	})
+	if found != "" {
+		t.Fatalf("escaping key was written at %s", found)
+	}
+	if _, err := local.Stat(context.Background(), hash); err == nil {
+		t.Fatal("a refused pull must not commit the capture")
+	}
+}
+
 func TestReplicateFromObjectStore_NotFound(t *testing.T) {
 	cacheDir := t.TempDir()
 	local, _ := checkpointstore.NewLocal(cacheDir)

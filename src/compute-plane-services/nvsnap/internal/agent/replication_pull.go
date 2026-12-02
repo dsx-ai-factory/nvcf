@@ -261,9 +261,15 @@ func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, has
 		return 0, checkpointstore.Manifest{}, checkpointstore.ErrNotFound
 	}
 
+	// Every key must name a file inside the staging tree: the bucket is
+	// written by other clusters, and this agent writes as root.
 	var total int64
 	jobs := make(chan objectstore.ObjectInfo, len(objs))
 	for _, o := range objs {
+		rel := strings.TrimPrefix(o.Key, prefix)
+		if rel != "" && !checkpointstore.SafeSubpath(filepath.FromSlash(rel)) {
+			return 0, checkpointstore.Manifest{}, fmt.Errorf("object key %q escapes the capture", o.Key)
+		}
 		jobs <- o
 		total += o.Size
 	}
@@ -285,7 +291,11 @@ func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, has
 				if rel == "" {
 					continue
 				}
-				if dErr := a.downloadOneObject(dctx, src, o.Key, filepath.Join(staging, filepath.FromSlash(rel))); dErr != nil {
+				dst, jErr := joinWithinRoot(staging, filepath.FromSlash(rel))
+				if jErr == nil {
+					jErr = a.downloadOneObject(dctx, src, o.Key, dst)
+				}
+				if dErr := jErr; dErr != nil {
 					select {
 					case errs <- dErr:
 						cancel()
