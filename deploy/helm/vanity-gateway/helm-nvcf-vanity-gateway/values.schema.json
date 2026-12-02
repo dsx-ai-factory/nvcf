@@ -417,6 +417,7 @@
         "modelDiscoveryFormat": {
           "type": "string",
           "enum": [
+            "",
             "openai",
             "minimal"
           ]
