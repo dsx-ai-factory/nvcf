@@ -71,6 +71,8 @@ const (
 	LastSuccessTimestamp = "last_success_timestamp"
 	Uptime               = "uptime"
 
+	// RecordsUploaded counts rows once per segment after all destinations confirm.
+	RecordsUploaded   = "records_uploaded"
 	RecordsReceived   = "records_received"
 	RecordsUnreadable = "records_unreadable"
 	SubmitsAmbiguous  = "submits_ambiguous"
@@ -218,6 +220,7 @@ var catalog = cloneAll([]Instrument{
 	{Name: UploadDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"}, Values: outcome, Buckets: secondsBuckets},
 	{Name: SourceBytes, Kind: Counter, Unit: "By"},
 	{Name: TransportBytes, Kind: Counter, Unit: "By"},
+	{Name: RecordsUploaded, Kind: Counter, Unit: "1"},
 	{Name: ConfirmLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: RecordsDropped, Kind: Counter, Unit: "1", Labels: []string{"record_type", "reason"}},
 	{Name: Deletions, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
