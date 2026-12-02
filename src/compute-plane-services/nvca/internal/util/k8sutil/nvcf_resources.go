@@ -479,32 +479,37 @@ func EnsureResourceQuotas(
 
 	rqs := []*corev1.ResourceQuota{}
 
-	// Parse GPU resources separately, as they should be created for all callers.
-	gpuResName := nodefeatures.GetGPUResourceNameFetcher(fff)
-	gpuRes := corev1.ResourceList{}
-	if gpuReqs, ok := computeReqs[gpuResName]; ok {
-		gpuRes[corev1.ResourceName("requests."+string(gpuResName))] = gpuReqs
-		delete(computeReqs, gpuResName)
-	}
-	if gpuLims, ok := computeLims[gpuResName]; ok {
-		gpuRes[corev1.ResourceName("limits."+string(gpuResName))] = gpuLims
-		delete(computeLims, gpuResName)
-	}
-
 	isTask := requestAction == common.TaskCreationAction || requestAction == common.RequestICMSInstancesForTask
 	isFunction := requestAction == common.FunctionCreationAction || requestAction == common.RequestICMSInstances
-	if len(gpuRes) != 0 && fff.IsFeatureFlagEnabled(featureflag.HelmResourceConstraints) {
-		rqs = append(rqs,
-			&corev1.ResourceQuota{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "max-gpus",
-					Namespace: namespace,
+
+	// GPU limits get their own quota when HelmResourceConstraints is enabled.
+	// Otherwise they stay in max-resources so enforcing compute limits never
+	// leaves GPUs unbounded (HelmAllowCPUNodes requires HelmResourceConstraints
+	// to be off).
+	gpuResName := nodefeatures.GetGPUResourceNameFetcher(fff)
+	if fff.IsFeatureFlagEnabled(featureflag.HelmResourceConstraints) {
+		gpuRes := corev1.ResourceList{}
+		if gpuReqs, ok := computeReqs[gpuResName]; ok {
+			gpuRes[corev1.ResourceName("requests."+string(gpuResName))] = gpuReqs
+			delete(computeReqs, gpuResName)
+		}
+		if gpuLims, ok := computeLims[gpuResName]; ok {
+			gpuRes[corev1.ResourceName("limits."+string(gpuResName))] = gpuLims
+			delete(computeLims, gpuResName)
+		}
+		if len(gpuRes) != 0 {
+			rqs = append(rqs,
+				&corev1.ResourceQuota{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "max-gpus",
+						Namespace: namespace,
+					},
+					Spec: corev1.ResourceQuotaSpec{
+						Hard: gpuRes,
+					},
 				},
-				Spec: corev1.ResourceQuotaSpec{
-					Hard: gpuRes,
-				},
-			},
-		)
+			)
+		}
 	}
 
 	if (isFunction && fff.IsFeatureFlagEnabled(featureflag.EnforceHelmFunctionResourceLimits)) ||
