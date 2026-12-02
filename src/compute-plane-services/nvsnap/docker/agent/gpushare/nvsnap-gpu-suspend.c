@@ -1393,9 +1393,18 @@ static int write_vote(int dfd, int attempt, int quiesced)
     int len = snprintf(line, sizeof(line), "%d %s\n", attempt, quiesced ? "ok" : "busy");
     unlinkat(dfd, "q.tmp", 0);
     int fd = openat(dfd, "q.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    int ok = fd >= 0 && write(fd, line, len) == len;
+    struct stat mine, published;
+    int ok = fd >= 0 && write(fd, line, len) == len && fstat(fd, &mine) == 0;
+    if (ok && renameat(dfd, "q.tmp", dfd, "q") != 0) ok = 0;
+    /* The workload may swap q.tmp between the write and the rename: the
+     * vote counts only if DIR/q is the file written here. */
+    if (ok && (fstatat(dfd, "q", &published, AT_SYMLINK_NOFOLLOW) != 0 ||
+               published.st_dev != mine.st_dev || published.st_ino != mine.st_ino)) {
+        errno = EEXIST;
+        ok = 0;
+    }
     if (fd >= 0 && close(fd) != 0) ok = 0;
-    if (!ok || renameat(dfd, "q.tmp", dfd, "q") != 0) {
+    if (!ok) {
         fprintf(stderr, "%s/q: %s\n", fabric_dir, strerror(errno));
         unlinkat(dfd, "q.tmp", 0);
         return -1;
