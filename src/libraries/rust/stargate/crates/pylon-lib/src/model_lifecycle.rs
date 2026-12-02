@@ -2480,6 +2480,8 @@ mod tests {
             "the first failed attempt should be recorded"
         );
         assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
+        // Each attempt starts with a warm-up; skip the first attempt's ramp request.
+        upstream.next_calibration().await;
         let second_attempt = upstream.next_calibration().await;
         assert_eq!(second_attempt.model_id(), "model-b");
         assert_eq!(first_attempt, second_attempt);

@@ -1076,7 +1076,7 @@ mod tests {
 
         let request_count = request_ids.lock().await.len();
         assert!(
-            request_count >= 4,
+            request_count >= 5,
             "the ramp must continue beyond its first finite sweep; observed {request_count} requests"
         );
 
