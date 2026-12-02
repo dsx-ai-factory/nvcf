@@ -186,6 +186,34 @@ class RegistryMapperServiceTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "azurecr.io",
+            "myregistry.azurecr.io",
+            "MyRegistry.AzureCR.io",
+            "myregistry.eastus.data.azurecr.io"
+    })
+    void toNormalizedRecognizedRegistryHostname_WithAzureHostnames_ReturnsGlobalHostname(
+            String azureHostname) {
+        assertThat(registryMapperService.toNormalizedRecognizedRegistryHostname(azureHostname))
+                .isEqualTo("azurecr.io");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "myregistry.azurecr.io.example.com",
+            "azurecr.io.example.com",
+            "notazurecr.io",
+            "myregistry-azurecr.io",
+            "azurecr.iox"
+    })
+    void toNormalizedRecognizedRegistryHostname_WithAzureLookalikeHostnames_ReturnsSameHostname(
+            String hostname) {
+        assertThat(registryMapperService.toNormalizedRecognizedRegistryHostname(hostname))
+                .isEqualTo(hostname);
+        assertThat(RegistryMapperService.isAzureRegistryHostname(hostname)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
             "ghcr.io",
             "quay.io",
             "unknown.registry.com",

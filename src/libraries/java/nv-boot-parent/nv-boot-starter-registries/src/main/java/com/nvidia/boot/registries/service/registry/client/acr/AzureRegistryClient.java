@@ -17,21 +17,28 @@
 
 package com.nvidia.boot.registries.service.registry.client.acr;
 
+import static com.nvidia.boot.registries.service.registry.RegistryMapperService.isAzureRegistryHostname;
 import static com.nvidia.boot.registries.service.registry.RegistryMapperService.normalizeUrl;
 import static com.nvidia.boot.registries.service.registry.RegistryMapperService.toBaseAuthUrl;
 import static com.nvidia.boot.registries.service.registry.RegistryMapperService.toRegistryBaseUrl;
 
+import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.registries.service.registry.client.oci.OciRegistryClient;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.time.Duration;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.web.reactive.function.client.WebClient;
 
 @Slf4j
 public class AzureRegistryClient extends OciRegistryClient {
 
     public static final String AZURE_REGISTRY_GLOBAL_HOSTNAME = "azurecr.io";
+
+    private static final String MESG_NOT_AN_AZURE_REGISTRY_HOST =
+            "Registry host '%s' is not an Azure Container Registry hostname";
 
     @Getter
     private final String hostname;
@@ -54,6 +61,35 @@ public class AzureRegistryClient extends OciRegistryClient {
 
     @Override
     protected String getRegistryBaseUrl(String registryHost) {
+        requireAzureRegistryHost(registryHost, baseUrl);
         return toRegistryBaseUrl(registryHost, baseUrl);
+    }
+
+    /**
+     * Ensures that a request built from {@code registryHost} can only reach an Azure Container
+     * Registry, so registry credentials are never sent to another host. A localhost override
+     * (used by integration tests) replaces the request host and skips this check, matching
+     * {@code RegistryMapperService.toRegistryBaseUrl}.
+     */
+    static void requireAzureRegistryHost(String registryHost, String overrideBaseUrl) {
+        if (StringUtils.isNotBlank(overrideBaseUrl) && overrideBaseUrl.contains("localhost")) {
+            return;
+        }
+
+        String host = null;
+        try {
+            var uri = new URI("https://" + registryHost);
+            if (uri.getRawUserInfo() == null) {
+                host = uri.getHost();
+            }
+        } catch (URISyntaxException e) {
+            // Leave host unset so the registry host is rejected below.
+        }
+
+        if (!isAzureRegistryHostname(host)) {
+            var mesg = MESG_NOT_AN_AZURE_REGISTRY_HOST.formatted(registryHost);
+            log.error(mesg);
+            throw new BadRequestException(mesg);
+        }
     }
 }
