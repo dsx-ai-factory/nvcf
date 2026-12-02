@@ -1636,7 +1636,12 @@ int nvsnap_ucx_revive(void)
         struct ux_obj *o = ux_objs[k];
         if (o->kind != K_EP || !o->dead || !o->u.e.revivable || !o->parent || !o->parent->real) continue;
         const struct ux_blob *b = ux_rebound_prefix('A', o->u.e.addr, o->u.e.addr_n);
-        if (!b) continue;
+        if (!b) {  /* stays dead: say which peer, for whoever reads why a connection did not come back */
+            char h[49] = "";
+            for (size_t i = 0; i < 24 && i < o->u.e.addr_n; i++) sprintf(h + 2 * i, "%02x", o->u.e.addr[i]);
+            ux_ulog("endpoint to %s... (%zu bytes kept) has no peer map: stays dead", h, o->u.e.addr_n);
+            continue;
+        }
         ucp_ep_params_t p = o->u.e.p;
         p.address = b->cur;
         p.name = o->u.e.name;
