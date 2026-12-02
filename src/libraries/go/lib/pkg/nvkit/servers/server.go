@@ -57,7 +57,8 @@ func (cfg *BaseServerConfig) AddServerFlags(cmd *cobra.Command) bool {
 	cmd.Flags().StringVarP(&cfg.TLS.CertFile, "tls.cert-file", "", "", "Path to the server TLS Cert file")
 	cmd.Flags().StringVarP(&cfg.TLS.KeyFile, "tls.key-file", "", "", "Path to the server TLS Key file")
 	cmd.Flags().StringArrayVarP(&cfg.TLS.ClientCACertFiles, "tls.client-ca-cert-file", "", []string{},
-		"(repeated) path to the client CA TLS cert file used by server to verify client certs; will be used in addition to the system cert pool")
+		"(repeated) path to a client CA TLS cert file. When set, TLS listeners require client certs issued by these CAs. "+
+			"The server cert must also chain to one of them because the HTTP gateway presents it to the gRPC listener")
 	cmd.Flags().BoolVarP(&cfg.Tracing.Enabled, "tracing.enabled", "", false, "Enable Tracing")
 	cmd.Flags().StringVarP(&cfg.Tracing.Endpoint, "tracing.endpoint", "", "",
 		"Tracing OTEL endpoint.")
@@ -95,6 +96,34 @@ func (cfg *BaseServerConfig) SetupTLSConfig() (tls.Certificate, *x509.CertPool, 
 		return tls.Certificate{}, nil, errors.ErrBadCerts
 	}
 	return tlsCert, certPool, nil
+}
+
+// listenerTLSConfig returns the TLS config shared by the gRPC and HTTP
+// listeners. Configured client CA files make both listeners require and verify
+// client certificates.
+func (cfg *BaseServerConfig) listenerTLSConfig(cert tls.Certificate) (*tls.Config, error) {
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	if err := cfg.TLS.ApplyClientCertPolicy(tlsConfig); err != nil {
+		return nil, err
+	}
+	return tlsConfig, nil
+}
+
+// gatewayDialTLSConfig returns the TLS config the HTTP gateway uses to dial the
+// local gRPC listener. It presents the server certificate when the gRPC
+// listener requires client certificates.
+func (cfg *BaseServerConfig) gatewayDialTLSConfig(cert tls.Certificate, serverCertPool *x509.CertPool) *tls.Config {
+	tlsConfig := &tls.Config{
+		RootCAs:    serverCertPool,
+		MinVersion: tls.VersionTLS12,
+	}
+	if cfg.TLS.RequiresClientCert() {
+		tlsConfig.Certificates = []tls.Certificate{cert}
+	}
+	return tlsConfig
 }
 
 // StandardTracer - Setup standard OTEL based tracer

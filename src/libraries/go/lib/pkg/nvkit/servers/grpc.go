@@ -362,6 +362,13 @@ func (g *grpcServer) Run() error {
 	if err != nil {
 		return err
 	}
+	var listenerTLS *tls.Config
+	if g.config.TLS.Enabled {
+		listenerTLS, err = g.config.listenerTLSConfig(tlsCert)
+		if err != nil {
+			return err
+		}
+	}
 
 	var svrGroup group.Group
 	{
@@ -410,7 +417,7 @@ func (g *grpcServer) Run() error {
 			}
 			tlsCreds := insecure.NewCredentials()
 			if g.config.TLS.Enabled {
-				srvOpts = append(srvOpts, grpc.Creds(credentials.NewServerTLSFromCert(&tlsCert)))
+				srvOpts = append(srvOpts, grpc.Creds(credentials.NewTLS(listenerTLS)))
 			} else {
 				srvOpts = append(srvOpts, grpc.Creds(tlsCreds))
 			}
@@ -450,7 +457,7 @@ func (g *grpcServer) Run() error {
 
 			transportCreds := insecure.NewCredentials()
 			if g.config.TLS.Enabled {
-				transportCreds = credentials.NewClientTLSFromCert(certPool, "")
+				transportCreds = credentials.NewTLS(g.config.gatewayDialTLSConfig(tlsCert, certPool))
 			}
 			dOpts := []grpc.DialOption{grpc.WithTransportCredentials(transportCreds)}
 			dOpts = append(dOpts, g.config.ExtraHTTPDialOpts...)
@@ -512,11 +519,7 @@ func (g *grpcServer) Run() error {
 			}
 			g.setHTTPServer(httpSrv)
 			if g.config.TLS.Enabled {
-				//nolint:gosec // G402: InsecureSkipVerify is intentional for development/testing
-				httpSrv.TLSConfig = &tls.Config{
-					Certificates:       []tls.Certificate{tlsCert},
-					InsecureSkipVerify: true,
-				}
+				httpSrv.TLSConfig = listenerTLS.Clone()
 				err = httpSrv.ServeTLS(httpListener, "", "")
 			} else {
 				err = httpSrv.Serve(httpListener)
