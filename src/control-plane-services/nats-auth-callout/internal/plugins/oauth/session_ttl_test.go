@@ -41,8 +41,22 @@ func TestAuthenticate_SessionTTLFollowsTokenExpiry(t *testing.T) {
 	assert.LessOrEqual(t, result.TTL, 10*time.Minute)
 }
 
-func TestSessionTTL_NeverUnbounded(t *testing.T) {
+func TestSessionTTL_NeverOutlivesToken(t *testing.T) {
 	now := time.Now()
-	assert.Equal(t, minSessionTTL, sessionTTL(now.Add(-5*time.Second), now))
+	assert.LessOrEqual(t, sessionTTL(now.Add(-5*time.Second), now), time.Duration(0))
+	assert.Equal(t, time.Duration(0), sessionTTL(now.Add(900*time.Millisecond), now))
 	assert.Equal(t, time.Hour, sessionTTL(now.Add(time.Hour), now))
+}
+
+// The parser accepts a token up to its leeway past exp, but the token must
+// not start a session once it has expired.
+func TestAuthenticate_RejectsTokenExpiredWithinLeeway(t *testing.T) {
+	plugin := newBindingTestPlugin(t, "")
+	token := test_helpers.CreateJWTWithClaims(t, "test-user", []string{"read"}, -5*time.Second, nil)
+
+	result, err := plugin.Authenticate(context.Background(), &types.Request{
+		Account: "test-account", PluginName: "oauth", Payload: token,
+	})
+	require.Error(t, err)
+	assert.Nil(t, result)
 }

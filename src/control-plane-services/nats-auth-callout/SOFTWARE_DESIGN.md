@@ -164,8 +164,9 @@ config:
 
 The plugin manager does not register an OAuth configuration that is enabled for
 more than one account unless `account_claim` is set, because the account comes
-from the client request. NATS sessions end when the OAuth token expires, so
-clients must present a fresh token when they reconnect.
+from the client request. NATS sessions end no later than the OAuth token
+expires, and a token that has already expired is rejected even inside the
+validation leeway, so clients must present a fresh token when they reconnect.
 
 **Key Features**:
 

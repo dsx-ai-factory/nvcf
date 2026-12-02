@@ -44,10 +44,6 @@ type Config struct {
 	AccountClaim string `mapstructure:"account_claim,omitempty" yaml:"account_claim,omitempty"`
 }
 
-// minSessionTTL is the shortest NATS session issued for a token that is still
-// accepted inside the validation leeway.
-const minSessionTTL = time.Second
-
 // OAuthPlugin implements OAuth2 JWT Bearer token authentication.
 type OAuthPlugin struct {
 	config  *Config
@@ -156,11 +152,18 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid claims", 403)
 	}
 
+	// The parser accepts a token up to its leeway past exp. The session must
+	// still end no later than the token, so an already expired token gets none.
+	ttl := sessionTTL(claims.ExpiresAt.Time, time.Now())
+	if ttl <= 0 {
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "token expired", 401)
+	}
+
 	return &types.Result{
 		UserID:      claims.Subject,
 		Account:     request.Account,
 		Permissions: permissions,
-		TTL:         sessionTTL(claims.ExpiresAt.Time, time.Now()),
+		TTL:         ttl,
 	}, nil
 }
 
@@ -170,13 +173,11 @@ func (p *OAuthPlugin) BindsAccount() bool {
 	return p.config.AccountClaim != ""
 }
 
-// sessionTTL bounds the NATS session to the OAuth token lifetime.
+// sessionTTL returns the time left before the OAuth token expires, rounded
+// down to whole seconds because the NATS user JWT records exp in seconds. A
+// session issued with it never outlives the token.
 func sessionTTL(expiresAt, now time.Time) time.Duration {
-	ttl := expiresAt.Sub(now)
-	if ttl < minSessionTTL {
-		return minSessionTTL
-	}
-	return ttl
+	return expiresAt.Sub(now).Truncate(time.Second)
 }
 
 // validateJWT validates the JWT token using keyfunc and parser options.
