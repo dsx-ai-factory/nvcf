@@ -189,7 +189,10 @@ class RegistryMapperServiceTest {
             "azurecr.io",
             "myregistry.azurecr.io",
             "MyRegistry.AzureCR.io",
-            "myregistry.eastus.data.azurecr.io"
+            "myregistry.eastus.data.azurecr.io",
+            "myregistry.azurecr.io.",
+            "myregistry.azurecr.io:443",
+            "MYREGISTRY.AZURECR.IO.:5000"
     })
     void toNormalizedRecognizedRegistryHostname_WithAzureHostnames_ReturnsGlobalHostname(
             String azureHostname) {
@@ -203,7 +206,10 @@ class RegistryMapperServiceTest {
             "azurecr.io.example.com",
             "notazurecr.io",
             "myregistry-azurecr.io",
-            "azurecr.iox"
+            "azurecr.iox",
+            "myregistry.azurecr.io.example.com:443",
+            "user@myregistry.azurecr.io",
+            "myregistry.azurecr.io:443/path"
     })
     void toNormalizedRecognizedRegistryHostname_WithAzureLookalikeHostnames_ReturnsSameHostname(
             String hostname) {
