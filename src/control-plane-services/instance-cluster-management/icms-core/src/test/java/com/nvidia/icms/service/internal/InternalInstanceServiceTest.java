@@ -1097,6 +1097,64 @@ class InternalInstanceServiceTest {
     }
 
     @Test
+    void updateInstanceRequestStatus_withStoredNegativeAck_doesNotLowerAllocatedTotal() {
+        ClientRequestDataModel clientRequestModel =
+                ClientRequestDataModel.builder().sub(DUMMY_CUSTOMER_ID).instanceCount(2)
+                        .requestId(DUMMY_CANCELED_REQUEST_ID)
+                        .spotInstanceRequestAction(SpotInstanceRequestAction.REQUEST_SPOT_INSTANCES)
+                        .launchSpecification(new ClientRequestDataModel.LaunchSpecification(
+                                DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_CONTAINER_IMAGE, DUMMY_GPU,
+                                null, DUMMY_NON_BYOC_NCA_ID, null,
+                                DUMMY_FUNCTION_ID, DUMMY_FUNCTION_VERSION_ID,
+                                null, null, null, null, null, null, DUMMY_FUNCTION_NAME, null,
+                                DUMMY_NCA_ID_ACCOUNT_NAME)).build();
+        InstanceRequestV2Entity instanceRequestEntity =
+                getInstanceRequestEntity(
+                        SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity.setRequest(GsonCompatMapper.toJson(clientRequestModel));
+        instanceRequestEntity.setInstanceCount(2);
+
+        SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID, 1,
+                        getDummyInstancePlacement(), null, null);
+        SpotInstanceRequestStatusUpdateRequest earlierBatch =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID + "_1", 1,
+                        getDummyInstancePlacement(), null, null);
+
+        doReturn(getDummyInstancePlacementValidationResponse(
+                    statusUpdateRequest.getPlacement(), CloudProvider.OCI, ResourceProvider.OCI))
+                .when(internalInstanceServiceHelper)
+                .validateInstancePlacement(
+                        statusUpdateRequest.getPlacement(), DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
+        doReturn(Optional.of(instanceRequestEntity)).when(instanceRequestV2Repository)
+                .findRequestById(DUMMY_REQUEST_ID);
+        doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
+        SqsMessageEntity earlierBatchEntity = getDummySqsMessageEntity(earlierBatch);
+        // requested capacity is 2; a stored -100 must count as 0, not let 2 more through
+        earlierBatchEntity.setAcknowledgedInstances(-100);
+        SqsMessageEntity otherBatchEntity = getDummySqsMessageEntity(
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID + "_2", 2,
+                        getDummyInstancePlacement(), null, null));
+        otherBatchEntity.setAcknowledgedInstances(2);
+        doReturn(List.of(earlierBatchEntity, otherBatchEntity)).when(sqsMessageRepository)
+                .findByRequestId(DUMMY_REQUEST_ID);
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.OCI.toString()).getLaunchSpecification());
+
+        PreConditionFailedException exception = assertThrows(PreConditionFailedException.class,
+                () -> internalInstanceService.updateInstanceRequestStatus(
+                        DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, statusUpdateRequest, auditProps));
+
+        assertEquals("The request is dummy_request_id is already fulfilled.",
+                     exception.getBody().getDetail());
+        verify(instanceRequestV2Repository, never()).update(Mockito.any());
+    }
+
+    @Test
     void updateInstanceRequestStatus_fulfilment_already_complete_throw_exception() {
         // Prepare
         ClientRequestDataModel clientRequestModel =

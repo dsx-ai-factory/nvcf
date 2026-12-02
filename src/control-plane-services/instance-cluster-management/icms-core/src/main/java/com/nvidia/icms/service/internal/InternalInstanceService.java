@@ -640,7 +640,8 @@ public class InternalInstanceService {
                         && e.getStatus() != SpotRequestStatusCode.SCHEDULE_EXPIRED)
                 .map(SqsMessageEntity::getAcknowledgedInstances)
                 .filter(Objects::nonNull)
-                .mapToLong(i -> i)
+                // Rows stored before negative counts were rejected must not lower the total.
+                .mapToLong(i -> Math.max(0, i))
                 .sum();
         return (int) Math.min(Integer.MAX_VALUE, allocated);
     }
