@@ -68,8 +68,10 @@ def _configure_health_server(server: grpc.Server):
 MAX_REPEATS = int(os.getenv("ECHO_MAX_REPEATS", "100000"))
 MAX_DELAY_SECONDS = float(os.getenv("ECHO_MAX_DELAY_SECONDS", "60"))
 MAX_RESPONSE_BYTES = int(os.getenv("ECHO_MAX_RESPONSE_BYTES", str(64 * 1024 * 1024)))
-# Budget for one streaming call, summed over every request in the stream.
+# Budget for one streaming call, summed over every request in the stream:
+# requested sleep, wall-clock time, and messages received plus sent.
 MAX_DURATION_SECONDS = float(os.getenv("ECHO_MAX_DURATION_SECONDS", "600"))
+MAX_STREAM_MESSAGES = int(os.getenv("ECHO_MAX_STREAM_MESSAGES", "200000"))
 
 
 def _limits(request, context):
@@ -95,7 +97,23 @@ class Echo(echo_pb2_grpc.EchoServicer):
     def EchoMessageStreaming(self, request_iterator, context):
         total_bytes = 0
         total_seconds = 0.0
+        messages = 0
+        deadline = time.monotonic() + MAX_DURATION_SECONDS
+
+        def spend_message():
+            # Empty messages with no delay cost nothing above, so the stream
+            # is also bounded by message count and by elapsed time.
+            nonlocal messages
+            messages += 1
+            if messages > MAX_STREAM_MESSAGES:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                              f"stream exceeded {MAX_STREAM_MESSAGES} messages")
+            if time.monotonic() > deadline:
+                context.abort(grpc.StatusCode.DEADLINE_EXCEEDED,
+                              f"stream ran longer than {MAX_DURATION_SECONDS} seconds")
+
         for request in request_iterator:
+            spend_message()
             delay, repeats = _limits(request, context)
             total_bytes += len(request.message.encode()) * repeats
             total_seconds += delay * repeats
@@ -107,6 +125,7 @@ class Echo(echo_pb2_grpc.EchoServicer):
                               f"stream would run longer than {MAX_DURATION_SECONDS} seconds")
 
             for _ in range(repeats):
+                spend_message()
                 time.sleep(delay)
                 yield echo_pb2.EchoReply(message=f"{request.message}")
 

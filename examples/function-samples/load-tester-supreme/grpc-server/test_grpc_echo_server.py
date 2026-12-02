@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+import time
 from concurrent import futures
 
 import grpc
@@ -90,3 +91,26 @@ def test_stream_aggregate_bytes_budget(stub):
             replies.append(len(reply.message))
     assert err.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
     assert sum(replies) <= server.MAX_RESPONSE_BYTES
+
+
+def test_stream_message_count_budget(stub, monkeypatch):
+    # Empty messages with no delay spend no byte or sleep budget.
+    monkeypatch.setattr(server, "MAX_STREAM_MESSAGES", 50)
+    requests = (echo_pb2.EchoRequest(message="", repeats=1, delay=0) for _ in range(10000))
+    with pytest.raises(grpc.RpcError) as err:
+        list(stub.EchoMessageStreaming(requests))
+    assert err.value.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+
+def test_stream_wall_clock_deadline(stub, monkeypatch):
+    # A client that keeps sending slowly spends no requested sleep either.
+    monkeypatch.setattr(server, "MAX_DURATION_SECONDS", 0.5)
+
+    def slow_requests():
+        for _ in range(50):
+            time.sleep(0.1)
+            yield echo_pb2.EchoRequest(message="", repeats=1, delay=0)
+
+    with pytest.raises(grpc.RpcError) as err:
+        list(stub.EchoMessageStreaming(slow_requests()))
+    assert err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
