@@ -160,13 +160,14 @@ struct vcq {
     struct ibv_wc *held; int n_held, cap_held;  /* completions polled at suspend, for NCCL */
 };
 #define RECV_SGE 4  /* a receive with more makes the process uncheckpointable */
-struct recv_rec { uint64_t wr_id; int n; struct ibv_sge sg[RECV_SGE]; };
+struct recv_rec { uint64_t wr_id, seq; int n; struct ibv_sge sg[RECV_SGE]; };
 struct vqp {
     struct ibv_qp v; struct vpd *pd; struct ibv_qp *real;
     struct ibv_qp_init_attr init;
     struct ibv_qp_attr attr[3]; int mask[3];  /* INIT, RTR, RTS, as NCCL set them */
     struct ibv_ece ece; int has_ece;
     struct recv_rec *recvs; int n_recvs, cap_recvs;  /* posted, not completed */
+    uint64_t recv_seq;                              /* numbers the records, for a rejected post */
     pthread_mutex_t rmu;
     int remote;                                     /* index into rports after connect */
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
@@ -852,7 +853,8 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 
 #define MARKER 0x6e76736e61706962ULL  /* wr_id of the suspend's fence writes */
 
-static void recv_add(struct vqp *q, const struct ibv_recv_wr *w)
+/* Returns the record's number, unique on its queue pair. */
+static uint64_t recv_add(struct vqp *q, const struct ibv_recv_wr *w)
 {
     if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
         logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
@@ -864,7 +866,21 @@ static void recv_add(struct vqp *q, const struct ibv_recv_wr *w)
         q->cap_recvs = q->cap_recvs ? 2 * q->cap_recvs : 16;
         q->recvs = realloc(q->recvs, q->cap_recvs * sizeof(*q->recvs));
     }
+    r.seq = q->recv_seq++;
     q->recvs[q->n_recvs++] = r;
+    pthread_mutex_unlock(&q->rmu);
+    return r.seq;
+}
+
+/* A post the provider rejected from bad_wr on: drop exactly the records made
+ * for those receives (by number, not wr_id, which NCCL may reuse while an
+ * older receive with it is still outstanding). */
+static void recv_drop(struct vqp *q, const uint64_t *seq, int n)
+{
+    pthread_mutex_lock(&q->rmu);
+    for (int k = 0; k < n; k++)
+        for (int i = 0; i < q->n_recvs; i++)
+            if (q->recvs[i].seq == seq[k]) { memmove(&q->recvs[i], &q->recvs[i + 1], (--q->n_recvs - i) * sizeof(*q->recvs)); break; }
     pthread_mutex_unlock(&q->rmu);
 }
 
@@ -934,7 +950,11 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
     enter();
     /* Recorded before posting (the completion may come first): receives a
      * suspend finds outstanding are posted again after it. */
-    for (struct ibv_recv_wr *w = wr; w; w = w->next) recv_add(q, w);
+    int nr = 0;
+    for (struct ibv_recv_wr *w = wr; w; w = w->next) nr++;
+    uint64_t *seq = alloca((nr ? nr : 1) * sizeof(*seq));
+    nr = 0;
+    for (struct ibv_recv_wr *w = wr; w; w = w->next) seq[nr++] = recv_add(q, w);
     int r;
     if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
         r = q->real->context->ops.post_recv(q->real, wr, bad);
@@ -954,7 +974,12 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
         r = q->real->context->ops.post_recv(q->real, cw, &cb);
         if (r && cb) { struct ibv_recv_wr *w = wr; for (struct ibv_recv_wr *x = cw; x != cb; x = x->next) w = w->next; *bad = w; }
     }
-    if (r) for (struct ibv_recv_wr *w = *bad; w; w = w->next) recv_done(q, w->wr_id);
+    if (r) {
+        int k = 0;
+        for (struct ibv_recv_wr *w = *bad; w; w = w->next) k++;
+        if (k > nr) k = nr;
+        recv_drop(q, seq + nr - k, k);
+    }
     leave();
     return r;
 }
