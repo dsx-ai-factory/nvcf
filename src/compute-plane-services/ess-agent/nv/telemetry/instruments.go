@@ -19,6 +19,8 @@ package telemetry
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -49,6 +51,10 @@ type Instruments struct {
 	ProcessUptimeInSec metric.Int64Counter
 
 	tags map[string]string
+
+	// labelSecretPaths keeps secret paths as plain label values instead of
+	// hashing them.
+	labelSecretPaths bool
 }
 
 var lastTokenFileRefreshTimestampVal int64
@@ -72,8 +78,9 @@ func SetStoppedTemplatesCount(val int64) {
 }
 
 type instrumentsParams struct {
-	meter metric.Meter
-	tags  map[string]string
+	meter            metric.Meter
+	tags             map[string]string
+	labelSecretPaths bool
 }
 
 // newInstruments returns instrumentations that can be tracked for metrics purpose
@@ -143,7 +150,19 @@ func newInstruments(params instrumentsParams) (*Instruments, error) {
 		MeasureTemplates:                   measureTmpls,
 		ProcessUptimeInSec:                 processUptime,
 		tags:                               params.tags,
+		labelSecretPaths:                   params.labelSecretPaths,
 	}, nil
+}
+
+// SecretLabel returns the metric label value for a secret path. Unless plain
+// secret path labels are enabled, it returns a short stable hash so metrics
+// readers cannot list the secret paths a workload uses.
+func (r *Instruments) SecretLabel(path string) string {
+	if r.labelSecretPaths {
+		return path
+	}
+	sum := sha256.Sum256([]byte(path))
+	return "sha256:" + hex.EncodeToString(sum[:8])
 }
 
 func (r *Instruments) Labels(labels map[string]string) metric.MeasurementOption {

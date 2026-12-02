@@ -183,7 +183,7 @@ func (v *View) poll(viewCh chan<- *View, errCh chan<- error) {
 						v.instruments.Labels(map[string]string{
 							"id":        nvDep.TemplateID(),
 							"operation": operation,
-							"secret":    path,
+							"secret":    v.instruments.SecretLabel(path),
 							"status":    "success",
 						}))
 				}
@@ -237,7 +237,7 @@ func (v *View) poll(viewCh chan<- *View, errCh chan<- error) {
 						v.instruments.Labels(map[string]string{
 							"id":        nvDep.TemplateID(),
 							"operation": operation,
-							"secret":    path,
+							"secret":    v.instruments.SecretLabel(path),
 							"status":    "fail",
 						}))
 				}

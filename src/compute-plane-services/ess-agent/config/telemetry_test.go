@@ -276,3 +276,23 @@ func TestTelemetryConfig_Finalize(t *testing.T) {
 		})
 	}
 }
+
+func TestTelemetryConfig_LabelSecretPaths(t *testing.T) {
+	c, err := Parse(`telemetry {
+  label_secret_paths = true
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := DefaultConfig().Merge(c)
+	merged.Finalize()
+	if !BoolVal(merged.Telemetry.LabelSecretPaths) {
+		t.Fatal("expected label_secret_paths to be enabled")
+	}
+
+	def := DefaultConfig()
+	def.Finalize()
+	if BoolVal(def.Telemetry.LabelSecretPaths) {
+		t.Fatal("expected label_secret_paths to default to false")
+	}
+}
