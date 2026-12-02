@@ -149,12 +149,29 @@ use NIXL, and they run more than one role (prefill and decode):
   says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
   `<PodClique>/<index>`) and keeps the companions' configurations.
 
-Restoring such a group is not built yet, so the switch stays off outside test
-clusters. Until it is, the capture writes its own record only: no alias from a
-rank's configuration to it, and no retirement of a prefill pod's one-pod
-records. Aliases and retirement are per function version, so without a group
-restore they would send the version's other instances cold. Admission does not
-find the group record, and a replacement pod is admitted as it is today.
+A new instance of the configuration (a new `sr-*` namespace, or the captured
+namespace's replacements) restores as one group:
+
+- Once the record is published, every member's configuration finds it (an
+  alias). A prefill pod's one-pod records under its configuration would hide
+  the alias, so they are retired first: a whole identity pool, only when every
+  record of it is finished and no placeholder anywhere waits to restore from
+  it. A pool that is kept keeps its configuration's pods out of the group, and
+  such an instance starts cold (below). Pods already restored from a retired
+  record run on.
+- Admission places each GPU pod in the rank of its own slot (its PodClique and
+  index), claimed on the record as a companion's slot is, whatever its own
+  group's size; companions keep their slots. Every placeholder is marked
+  `nvsnap.io/criu-namespace-group`. A GPU pod of the namespace that already
+  runs outside the restore makes the others start cold; the rules for several
+  replicas do not apply.
+- The placeholder of slot 0, decode rank 0, drives the restore of every
+  placeholder of the record in the namespace, whatever its controller, and
+  waits for all of them as a gang restore does. A GPU pod admitted outside it
+  ends the restore at once, as not run.
+- The restore is one fabric session over every GPU rank (one vote, one
+  `out`→`in` merge) and one address map of every member, which each restored
+  pod also DNATs. Any member that fails fails the whole group.
 
 ## Not covered
 

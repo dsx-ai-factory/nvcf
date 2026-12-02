@@ -241,6 +241,11 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 	if err != nil || g.leader.Name != dsDecodeLdr+"-0" {
 		t.Fatalf("prefill and decode scaling groups: leader %v (err %v), want decode rank 0", g.leader.Name, err)
 	}
+	// The leader holds slot 0, its record's rank 0, which drives the
+	// restore; the others keep their order.
+	if g.members[0] != g.leader || g.slots[0].String() != dsDecodeLdr+"/0" || g.slots[1].String() != "a-prefill-ldr/0" || g.slots[2].String() != dsDecodeWkr+"/0" {
+		t.Errorf("slots %v; want the leader first, then PodClique order", g.slots[:3])
+	}
 	// Two pods in one slot (a replacement beside its predecessor): no
 	// group yet.
 	dup := grovePod(ns, dsPrefillA, 0, "cache://"+dsPrefillA, 0, 1, true)
@@ -984,56 +989,6 @@ func keysOf(m map[string]map[string]string) []string {
 		out = append(out, k)
 	}
 	return out
-}
-
-// A namespace group's published capture writes no alias (they come with
-// its restore); another instance's does, as before.
-func TestCapturePublished_NamespaceGroupWritesNoAlias(t *testing.T) {
-	for _, group := range []bool{true, false} {
-		t.Run(fmt.Sprintf("namespace group %v", group), func(t *testing.T) {
-			c, kc, members := capturedInstance(t)
-			ctx := context.Background()
-			if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
-				d["state"] = criuGroupStateCapturing
-				return true
-			}); err != nil {
-				t.Fatal(err)
-			}
-			uris := []string{"cache://decode", "cache://prefill"}
-			data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn", "size": "2", "startedAt": "t0",
-				"checkpoint.0": "c0", "checkpoint.1": "c1"}
-			log := logrus.NewEntry(c.a.log)
-			c.commitCapture(ctx, "k1", "t0", data, members, false,
-				c.capturePublished(ctx, "k1", "scope", 0, uris, 2, group, nil, members, log), log)
-			var aliases int
-			for _, u := range uris {
-				if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName(criuGroupKeyDriver(u, "scope", 0)), metav1.GetOptions{}); err == nil {
-					aliases++
-				}
-			}
-			if group && aliases != 0 {
-				t.Errorf("a namespace group wrote %d aliases", aliases)
-			}
-			if !group && aliases != 2 {
-				t.Errorf("another instance wrote %d aliases, want 2", aliases)
-			}
-		})
-	}
-}
-
-// A namespace group's refusal is recorded without aliases.
-func TestRecordRefusal_NamespaceGroupWritesNoAlias(t *testing.T) {
-	for _, aliases := range []bool{false, true} {
-		kc := fake.NewSimpleClientset()
-		a := &Agent{kubeClient: kc, log: logrus.New()}
-		c := a.criuRestorer()
-		leader := grovePod("sr-x", dsDecodeLdr, 0, "cache://decode", 0, 4, true)
-		c.recordRefusal(context.Background(), "grp", "scope", 0, []string{"cache://decode", "cache://prefill"}, 2, aliases, leader, "preflight: x", logrus.NewEntry(a.log))
-		cms, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(context.Background(), metav1.ListOptions{})
-		if want := map[bool]int{false: 1, true: 3}[aliases]; len(cms.Items) != want {
-			t.Errorf("aliases %v: %d records, want %d", aliases, len(cms.Items), want)
-		}
-	}
 }
 
 // A namespace whose configuration is already captured is not held for a

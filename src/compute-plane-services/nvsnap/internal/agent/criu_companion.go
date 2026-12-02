@@ -68,6 +68,12 @@ func isCompanion(p *corev1.Pod) bool {
 // instance by its workload labels, or a companion of the same group
 // restore.
 func groupMember(leader, p *corev1.Pod) bool {
+	if key := leader.Annotations[webhook.CRIUGroupAnnotation]; key != "" && namespaceGroupPlaceholder(leader) {
+		// A namespace group's restore (criu_namespace_group.go): every
+		// placeholder of its record in the namespace, whatever its
+		// controller.
+		return p.Namespace == leader.Namespace && p.Annotations[webhook.CRIUGroupAnnotation] == key && namespaceGroupPlaceholder(p)
+	}
 	if sameInstance(leader, p) {
 		return true
 	}
@@ -442,8 +448,12 @@ func (a *Agent) criuCompanionAdmits(ctx context.Context, pod *corev1.Pod, g webh
 	if err != nil {
 		return false, fmt.Sprintf("cannot list the namespace's pods: %v", err)
 	}
-	if why := a.namespaceSharesCompanions(ctx, pod.Namespace, pods.Items); why != "" {
-		return false, why
+	// A namespace group is every instance of its namespace: no other
+	// shares its companions.
+	if !g.NamespaceGroup {
+		if why := a.namespaceSharesCompanions(ctx, pod.Namespace, pods.Items); why != "" {
+			return false, why
+		}
 	}
 	now := time.Now()
 	for i := range pods.Items {

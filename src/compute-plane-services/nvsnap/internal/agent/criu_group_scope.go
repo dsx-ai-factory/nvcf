@@ -155,6 +155,9 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 //
 // A pod that cannot restore as a group starts cold.
 func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup) (bool, string) {
+	if g.NamespaceGroup {
+		return a.namespaceGroupAdmits(ctx, pod, g)
+	}
 	if c := metav1.GetControllerOf(pod); c != nil && c.Kind == "StatefulSet" && groveInstance(pod) == "" && pod.Labels[lwsGroupKeyLabel] == "" {
 		sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, c.Name, metav1.GetOptions{})
 		if err != nil {

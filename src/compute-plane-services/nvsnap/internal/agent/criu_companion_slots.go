@@ -60,9 +60,11 @@ func parseSlots(d map[string]string) []int {
 	return out
 }
 
-// claimCompanionSlot is the webhook's CRIUCompanionSlot: it claims for pod
-// the first of slots that no live placeholder of group g in its namespace
-// holds and no recent admission there claimed.
+// claimCompanionSlot is the webhook's CRIUCompanionSlot and CRIUGroupSlot:
+// it claims for pod the first of slots that no live placeholder of group g
+// in its namespace holds and no recent admission there claimed. A GPU rank
+// of a namespace group claims its own slot so (CRIUGroup.RankSlot): two
+// pods of one PodClique index never both restore it.
 func (a *Agent) claimCompanionSlot(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup, slots []int) (int, error) {
 	pods, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -71,7 +73,7 @@ func (a *Agent) claimCompanionSlot(ctx context.Context, pod *corev1.Pod, g webho
 	held := map[int]bool{}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.DeletionTimestamp != nil || !isCompanion(p) || p.Annotations[webhook.CRIUGroupAnnotation] != g.Key {
+		if p.DeletionTimestamp != nil || p.Annotations[webhook.CRIUGroupAnnotation] != g.Key {
 			continue
 		}
 		if o, aerr := strconv.Atoi(p.Annotations[webhook.CRIUGroupOrdinalAnnotation]); aerr == nil {

@@ -204,6 +204,7 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 |---|---|
 | `idle` | No capture, verification or restore of the configuration for 7 days, and its records are all final. It starts cold once if it comes back |
 | `disk` | A capture's preflight found the node short: least recently used configurations with complete captures there, until enough is free |
+| `namespace-group` | With `agent.namespaceGroupCapture`, a namespace group capture was published: the finished one-pod (identity-pool) records of its ranks' configurations, which would hide the group from those pods, unless a placeholder still waits to restore from one |
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.

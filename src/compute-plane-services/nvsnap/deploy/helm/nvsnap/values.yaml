@@ -129,9 +129,9 @@ agent:
   # Grove GPU pods of more than one role, prefill and decode, exchange KV
   # over NIXL) as one group: every GPU pod of the namespace, led by decode
   # rank 0, with the companions they use, instead of the decode gang alone
-  # and each prefill pod on its own. Other namespaces are captured as
-  # before. Only the capture side is built: its restore is not, so keep this
-  # off outside test clusters. docs/design/STOP-THE-WORLD-CAPTURE.md.
+  # and each prefill pod on its own, and restore a new instance of it as
+  # one group. Other namespaces are captured and restored as before.
+  # docs/design/STOP-THE-WORLD-CAPTURE.md.
   namespaceGroupCapture: false
 
   # Namespace label naming the tenant a namespace belongs to: a label your

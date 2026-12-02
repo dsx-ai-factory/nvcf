@@ -74,6 +74,7 @@ go_test(
         "criu_fallback_test.go",
         "criu_group_test.go",
         "criu_identity_test.go",
+        "criu_namespace_group_test.go",
         "criu_restore_test.go",
         "dynamo_shared_namespace_test.go",
         "dynamo_test.go",
