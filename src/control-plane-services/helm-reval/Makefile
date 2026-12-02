@@ -61,6 +61,11 @@ check-license-headers:
 	fi
 	@echo "PASS: all source files have the required license header."
 
+# Verify the Dockerfile does not persist git credentials in a build layer.
+.PHONY: check-dockerfile-credentials
+check-dockerfile-credentials:
+	./scripts/check_dockerfile_credentials
+
 # Check that dependency licenses are acceptable (go-licenses ratchet).
 .PHONY: check-licenses
 check-licenses:
