@@ -88,8 +88,9 @@ impl Default for CassandraSettings {
 pub struct SslSettings {
     pub enabled: bool,
     /// Verify the Cassandra server certificate chain against the configured CA.
-    /// Disable only for test clusters whose server certificates are not issued
-    /// by that CA.
+    /// The server's host name and IP address are not checked, so the CA must
+    /// issue certificates only to the Cassandra cluster. Disable only for test
+    /// clusters whose server certificates are not issued by that CA.
     pub verify_peer: bool,
 }
 
