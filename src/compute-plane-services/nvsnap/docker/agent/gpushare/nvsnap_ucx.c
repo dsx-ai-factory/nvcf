@@ -1646,7 +1646,11 @@ int nvsnap_ucx_revive(void)
         p.address = b->cur;
         p.name = o->u.e.name;
         ucp_ep_h real;
-        if (o->lib->ep_create(o->parent->real, &p, &real) != UCS_OK) continue;
+        ucs_status_t st = o->lib->ep_create(o->parent->real, &p, &real);
+        if (st != UCS_OK) {
+            ux_ulog("endpoint to a rebound peer could not be made again (status %d): stays dead", (int)st);
+            continue;
+        }
         o->real = real;
         o->dead = 0;
         ne++;
@@ -1656,7 +1660,15 @@ int nvsnap_ucx_revive(void)
         if (o->kind != K_RKEY || !o->dead || !o->parent || o->parent->dead || !o->parent->real) continue;
         const struct ux_blob *b = ux_rebound_prefix('R', o->u.k.buf, o->u.k.buf_n);
         ucp_rkey_h real;
-        if (!b || o->lib->ep_rkey_unpack(o->parent->real, b->cur, &real) != UCS_OK) continue;
+        if (!b) {
+            ux_ulog("rkey on a revived endpoint has no peer map: stays dead");
+            continue;
+        }
+        ucs_status_t st = o->lib->ep_rkey_unpack(o->parent->real, b->cur, &real);
+        if (st != UCS_OK) {
+            ux_ulog("rkey on a revived endpoint could not be unpacked again (status %d): stays dead", (int)st);
+            continue;
+        }
         o->real = real;
         o->dead = 0;
         nk++;
