@@ -769,6 +769,11 @@ only on a native protocol (Messages, decisions or System One) looks like a chat
 model, so that deployment should list only models that accept chat
 completions. `created` keeps its fixed value and stays reserved.
 
+A gateway image without this setting ignores the key and keeps the OpenAI
+shape, while the chart still accepts it. The chart's default image is its
+`appVersion`. If that version predates the setting, set
+`vanityGateway.image.tag` to a gateway version that has it.
+
 ### Private Models
 
 `GET /v1/models` lists public model names. When the request carries an NVCF
