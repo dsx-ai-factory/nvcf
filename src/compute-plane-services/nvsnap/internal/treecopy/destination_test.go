@@ -44,6 +44,34 @@ func TestCopyDoesNotWriteThroughDestinationSymlinks(t *testing.T) {
 	}
 }
 
+// A file already at the destination may be a hard link to a file outside
+// it. The copy replaces the name; it does not write into that inode.
+func TestCopyDoesNotWriteThroughDestinationHardlinks(t *testing.T) {
+	base := t.TempDir()
+	src, dst, outside := filepath.Join(base, "src"), filepath.Join(base, "dst"), filepath.Join(base, "outside")
+	for _, d := range []string{src, dst, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(t, filepath.Join(src, "f"), "captured")
+	target := filepath.Join(outside, "target")
+	mustWrite(t, target, "keep")
+	if err := os.Link(target, filepath.Join(dst, "f")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := NewCopier(nil, nil).Copy(context.Background(), src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "keep" {
+		t.Fatalf("the copy wrote through a destination hard link: %q", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dst, "f")); string(got) != "captured" {
+		t.Fatalf("dst/f = %q, want the captured content", got)
+	}
+}
+
 func mustWrite(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {

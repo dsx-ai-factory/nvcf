@@ -447,7 +447,13 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, info.Mode().Perm())
+	// Never write into an inode already at the destination: it may be a
+	// hard link to a file outside it. Unlink the name and create a new
+	// file in its place.
+	if rmErr := os.Remove(dstPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		return fmt.Errorf("replace dst: %w", rmErr)
+	}
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, info.Mode().Perm())
 	if err != nil {
 		return fmt.Errorf("create dst: %w", err)
 	}
