@@ -60,9 +60,10 @@ def record(kubeconfig, output):
 
 
 def compare(before_file, render_dir):
-    running = collect(line.split("\t", 1)[1]
-                      for line in Path(before_file).read_text(encoding="utf-8").splitlines()
-                      if "\t" in line)
+    recorded = [line.split("\t", 1)
+                for line in Path(before_file).read_text(encoding="utf-8").splitlines()
+                if "\t" in line]
+    running = collect(image for _, image in recorded)
     references = []
     for path in sorted(Path(render_dir).rglob("*")):
         if path.is_file() and path.suffix in {".yaml", ".yml"}:
@@ -77,7 +78,14 @@ def compare(before_file, render_dir):
         if planned[0] < current[0]:
             backward.append((name, current[1], planned[1]))
     for name, current, planned in backward:
-        print(f"BACKWARD {name}: running {current}, the render pulls {planned}")
+        # Images are matched by name alone, so a mirror registry cannot hide a
+        # backward move. Name the workloads running the newer version, so a
+        # stop caused by an unrelated workload with the same image name is
+        # visible as such.
+        holders = sorted(where for where, image in recorded
+                         if split_image(image) == (name, current))
+        shown = ", ".join(holders[:5]) + (f", and {len(holders) - 5} more" if len(holders) > 5 else "")
+        print(f"BACKWARD {name}: running {current}, the render pulls {planned} (running in {shown})")
     if backward:
         print(f"{len(backward)} image(s) would move to an older version; stop and read "
               "'Releases not covered yet' and Step 3", file=sys.stderr)

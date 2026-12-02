@@ -82,6 +82,19 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
         self.assertEqual(self.run_script("compare", str(self.before), str(self.render)).returncode, 1)
 
+    def test_a_backward_move_names_the_workloads_running_the_newer_image(self):
+        # Matching by name lets any workload with the same image name stop the
+        # check; the report must say which workloads did, so the operator can
+        # tell a platform image from an unrelated one.
+        self.before.write_text(
+            "nats-system/nats/c\tdocker.io/synadia/nats-server:2.14.6-alpine3.22\n"
+            "team-a/other/c\tregistry.example/other/nats-server:99.0.0\n")
+        self.write_render("docker.io/synadia/nats-server:2.14.6-alpine3.22")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("BACKWARD nats-server: running 99.0.0, the render pulls 2.14.6-alpine3.22 "
+                      "(running in team-a/other/c)", result.stdout)
+
     def test_before_records_every_container_including_init(self):
         items = {"items": [deployment("nvcf", "api", "nvcr.io/x/api:1.0.0")]}
         items["items"][0]["spec"]["template"]["spec"]["initContainers"] = [
