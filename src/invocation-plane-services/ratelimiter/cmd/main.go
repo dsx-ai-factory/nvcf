@@ -89,6 +89,11 @@ func setupLogger() *logs.ZapLogger {
 
 const metricsAddr = "0.0.0.0:7776"
 
+// olricStatsAddr serves the on-demand DMap scan. It binds to loopback so the
+// scan is reachable only from inside the pod, for example via
+// kubectl port-forward.
+const olricStatsAddr = "127.0.0.1:6061"
+
 func setupMetrics(addr string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
@@ -124,8 +129,8 @@ func setupOlricStats(rateLimiter *ratelimiter.RateLimiter) {
 	olricMux.HandleFunc("/debug/olric/keys", ratelimiter.OlricStatsHandler(store.GetDMap(), "limiter"))
 
 	go func() {
-		zap.L().Info("Starting Olric stats server on :6061")
-		err := http.ListenAndServe("0.0.0.0:6061", olricMux)
+		zap.L().Info("Starting Olric stats server", zap.String("addr", olricStatsAddr))
+		err := http.ListenAndServe(olricStatsAddr, olricMux)
 		if err != nil {
 			zap.L().Error("Olric stats server failed", zap.Error(err))
 		}

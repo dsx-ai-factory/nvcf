@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -80,4 +81,12 @@ func TestNewHealthServeMux_Info_RejectsNonGET(t *testing.T) {
 			assert.Empty(t, w.Body.String())
 		})
 	}
+}
+
+func TestOlricStatsAddrIsLoopback(t *testing.T) {
+	host, _, err := net.SplitHostPort(olricStatsAddr)
+	require.NoError(t, err)
+	ip := net.ParseIP(host)
+	require.NotNil(t, ip, "olric stats address must be a literal IP")
+	assert.True(t, ip.IsLoopback(), "olric stats address %q must be loopback-only", olricStatsAddr)
 }
