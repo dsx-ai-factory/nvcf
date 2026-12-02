@@ -122,6 +122,7 @@ go_test(
         "function_invoke_test.go",
         "function_llm_model_test.go",
         "function_request_priority_test.go",
+        "init_test.go",
         "main_test.go",
         "registry_test.go",
         "root_test.go",
@@ -169,5 +170,6 @@ go_test(
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
         "@io_k8s_client_go//kubernetes",
         "@io_k8s_client_go//kubernetes/fake",
+        "@io_k8s_client_go//rest",
     ],
 )

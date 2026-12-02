@@ -56,7 +56,7 @@ func TestCRIUGroupRestore_CountsAdmissions(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			m, _ := groupMutator(t, tc.g, tc.blocked)
 			if tc.refuse {
-				m.CRIUGroupAdmits = func(context.Context, *corev1.Pod) (bool, string) { return false, "a rank already runs" }
+				m.CRIUGroupAdmits = func(context.Context, *corev1.Pod, CRIUGroup) (bool, string) { return false, "a rank already runs" }
 			}
 			before := admissions(t, tc.decision, tc.reason)
 			m.criuGroupRestorePatches(context.Background(), lwsRank("0"))
@@ -70,7 +70,7 @@ func TestCRIUGroupRestore_CountsAdmissions(t *testing.T) {
 // A pod of no captured configuration is not a decision to count.
 func TestCRIUGroupRestore_NoCaptureNotCounted(t *testing.T) {
 	m, _ := groupMutator(t, CRIUGroup{}, "")
-	m.CRIUGroups = func(context.Context, string, string) (CRIUGroup, bool) { return CRIUGroup{}, false }
+	m.CRIUGroups = func(context.Context, string, string, string) (CRIUGroup, bool) { return CRIUGroup{}, false }
 	before := admissions(t, metrics.AdmitRestore, "") + admissions(t, metrics.AdmitCold, "size-mismatch")
 	m.criuGroupRestorePatches(context.Background(), lwsRank("0"))
 	if admissions(t, metrics.AdmitRestore, "")+admissions(t, metrics.AdmitCold, "size-mismatch") != before {
