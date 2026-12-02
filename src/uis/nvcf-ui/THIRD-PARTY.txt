@@ -334,7 +334,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://biomejs.dev
 
 @faker-js/faker
-  Version:  ^10.4.0
+  Version:  ^10.6.0
   License:  MIT
   Homepage: https://fakerjs.dev
 
@@ -448,7 +448,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://github.com/vitejs/vite-plugin-react
 
 @vitest/coverage-v8
-  Version:  4.1.5
+  Version:  4.1.12
   License:  MIT
   Homepage: https://vitest.dev
 
@@ -465,7 +465,7 @@ dayjs
   Notice:   Copyright (c) 2018-present, iamkun
 
 happy-dom
-  Version:  ^20.9.0
+  Version:  ^20.14.6
   License:  MIT
   Homepage: https://github.com/capricorn86/happy-dom
 
@@ -538,7 +538,7 @@ vite
   Notice:   Copyright (c) 2019-present, VoidZero Inc. and Vite contributors
 
 vitest
-  Version:  ^4.1.5
+  Version:  ^4.1.12
   License:  MIT
   Homepage: https://vitest.dev
   Notice:   Copyright (c) 2021-present Matias Capeletto, Antfu and Vitest
