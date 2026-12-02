@@ -125,3 +125,33 @@ func TestInitializePlugins_OAuthRegisteredWhenSingleAccountOrBound(t *testing.T)
 		}
 	}
 }
+
+func TestMetricLabels_UnknownNamesShareOneLabel(t *testing.T) {
+	cfg := &config.ServiceConfig{
+		AccountConfigs: map[string]config.AccountConfig{
+			"APP": {EnabledPlugins: []config.EnabledPlugin{{ID: "webhook", Alias: "webhook"}}},
+		},
+		PluginConfigs: map[string]config.PluginConfig{
+			"webhook": {PluginType: "webhook", Config: map[string]any{"url": "https://example.com/hook"}},
+		},
+	}
+	pm := NewManager(cfg, zaptest.NewLogger(t))
+
+	cases := []struct {
+		plugin, account         string
+		wantPlugin, wantAccount string
+	}{
+		{"webhook", "APP", "webhook", "APP"},
+		{"webhook", "attacker-chosen-account", "webhook", UnknownLabel},
+		{"attacker-chosen-plugin", "APP", UnknownLabel, "APP"},
+		{"attacker-chosen-plugin", "attacker-chosen-account", UnknownLabel, UnknownLabel},
+		{"", "", UnknownLabel, UnknownLabel},
+	}
+	for _, c := range cases {
+		gotPlugin, gotAccount := pm.MetricLabels(c.plugin, c.account)
+		if gotPlugin != c.wantPlugin || gotAccount != c.wantAccount {
+			t.Errorf("MetricLabels(%q, %q) = (%q, %q), want (%q, %q)",
+				c.plugin, c.account, gotPlugin, gotAccount, c.wantPlugin, c.wantAccount)
+		}
+	}
+}

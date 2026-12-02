@@ -92,6 +92,34 @@ func (pm *Manager) Authenticate(ctx context.Context, request *types.Request) (*t
 	return result, nil
 }
 
+// UnknownLabel replaces a plugin or account name that no configured plugin uses.
+const UnknownLabel = "unknown"
+
+// MetricLabels returns the plugin and account names to record as metric
+// labels. A plugin name that no registered plugin uses, or an account that is
+// not configured, becomes UnknownLabel, so names taken from a client's connect
+// request cannot create new metric series.
+func (pm *Manager) MetricLabels(plugin, account string) (string, string) {
+	knownPlugin, knownAccount := false, false
+	if pm != nil {
+		for key := range pm.plugins {
+			knownPlugin = knownPlugin || key.PluginName == plugin
+			knownAccount = knownAccount || (key.AccountName != "" && key.AccountName == account)
+		}
+		if pm.config != nil && account != "" {
+			_, configured := pm.config.AccountConfigs[account]
+			knownAccount = knownAccount || configured
+		}
+	}
+	if !knownPlugin {
+		plugin = UnknownLabel
+	}
+	if !knownAccount {
+		account = UnknownLabel
+	}
+	return plugin, account
+}
+
 // initializePlugins initializes all plugins based on current configuration.
 func (pm *Manager) initializePlugins() {
 	// Build plugin map
