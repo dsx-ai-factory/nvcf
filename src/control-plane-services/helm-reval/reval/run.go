@@ -185,7 +185,7 @@ func shouldTraceOutboundRequest(req *http.Request) bool {
 
 func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(
-		base,
+		redactingTransport{next: base},
 		// Query parameters commonly contain short-lived registry or object-store
 		// credentials. Skip those spans because otelhttp records url.full.
 		otelhttp.WithFilter(shouldTraceOutboundRequest),
@@ -342,7 +342,7 @@ func (h *Handler) Run(ctx context.Context, cfg Config, out io.Writer) (result Re
 		if _, err := io.Copy(os.Stderr, helmOut); err != nil {
 			logger.Error("Copy error output", zap.Error(err))
 		}
-		span.RecordError(err)
+		recordSpanError(span, err)
 		return Result{
 			ValidationErrors: []error{fmt.Errorf("run helm template: %v", err)},
 		}, nil

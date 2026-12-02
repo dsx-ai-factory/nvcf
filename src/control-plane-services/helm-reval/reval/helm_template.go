@@ -34,6 +34,7 @@ import (
 	credhelper "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/imagecredential"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"helm.sh/helm/v3/pkg/action"
@@ -173,16 +174,31 @@ type helmInstallClient struct {
 	chartLimiter *chartlimit.Transport
 }
 
-// LocateChart shadows action.Install.LocateChart for HTTPS chart URLs so that
+// LocateChart resets the chart size limiter and locates the chart. Download
+// errors can hold the final request URL: net/http wraps transport errors in a
+// *url.Error, and ORAS puts the response URL in its errors. A blob redirected
+// to object storage can carry a presigned query string there, and callers
+// trace, log and report these errors. A size rejection is therefore returned
+// as the bare *chartlimit.LimitError, and any other error with URL query
+// strings removed from its text.
+func (c helmInstallClient) LocateChart(name string, env *cli.EnvSettings) (string, error) {
+	if c.chartLimiter != nil {
+		c.chartLimiter.Reset()
+	}
+	cp, err := c.locateChart(name, env)
+	if lerr, ok := chartlimit.AsLimitError(err); ok {
+		return "", lerr
+	}
+	return cp, redactURLQueries(err)
+}
+
+// locateChart shadows action.Install.LocateChart for HTTPS chart URLs so that
 // the download uses the handler-owned SSRF-safe transport instead of Helm's
 // default uncontrolled transport. RepoURL, credential, verification, and
 // ChartPathOptions getter settings are forwarded; runHelmTemplate leaves the
 // per-request TLS and plain-HTTP overrides unset so they cannot replace the
 // handler's transport policy.
-func (c helmInstallClient) LocateChart(name string, env *cli.EnvSettings) (string, error) {
-	if c.chartLimiter != nil {
-		c.chartLimiter.Reset()
-	}
+func (c helmInstallClient) locateChart(name string, env *cli.EnvSettings) (string, error) {
 	if registry.IsOCI(name) {
 		// OCI path uses the registry client built on the chart pull client; safe dialer and size limiter already applied.
 		return c.Install.LocateChart(name, env)
@@ -375,7 +391,7 @@ func (h *Handler) runDownload(
 
 	cp, err := h.tryLocateChart(ctx, cfg, settings, client)
 	if err != nil {
-		span.RecordError(err)
+		recordSpanError(span, err)
 		return nil, err
 	}
 
@@ -476,7 +492,7 @@ func (h *Handler) tryLocateChart(
 			if cp, err = client.LocateChart(chart, settings); err == nil {
 				logger.Debug("Found chart with legacy API key")
 			} else if !isErrHTTPAuthIssue(err) {
-				span.RecordError(err)
+				recordSpanError(span, err)
 				return err
 			} else {
 				logger.Debug("Locate chart with legacy API key failed", zap.String("error", err.Error()))
@@ -539,6 +555,7 @@ func (h *Handler) tryLocateChart(
 				logger.Debug("Found chart")
 				return nil
 			} else if !isErrHTTPAuthIssue(err) {
+				recordSpanError(span, err)
 				return err
 			} else {
 				logger.Debug("Locate chart failed", zap.String("error", err.Error()))
@@ -581,6 +598,7 @@ func (h *Handler) tryLocateChart(
 			logger.Debug("Found chart")
 			return nil
 		} else if !isErrHTTPAuthIssue(err) {
+			recordSpanError(span, err)
 			return err
 		} else {
 			logger.Debug("Locate chart failed", zap.String("error", err.Error()))
@@ -607,7 +625,7 @@ func (h *Handler) tryLocateChart(
 		if cp, err = client.LocateChart(chart, settings); err == nil {
 			logger.Debug("Found public chart")
 		} else if !isErrHTTPAuthIssue(err) {
-			span.RecordError(err)
+			recordSpanError(span, err)
 			return err
 		} else {
 			logger.Debug("Locate public chart failed", zap.String("error", err.Error()))
@@ -645,6 +663,12 @@ func (h *Handler) tryLocateChart(
 		err = fmt.Errorf("no credential was valid to pull chart %q, manually verify credentials are valid", chart)
 	}
 	return "", err
+}
+
+// recordSpanError records err on span and marks the span failed.
+func recordSpanError(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
 }
 
 // This was mostly copied from https://github.com/helm/helm/blob/b76a950f6835474e0906b96c9ec68a2eff3a6430/pkg/registry/client.go#L279

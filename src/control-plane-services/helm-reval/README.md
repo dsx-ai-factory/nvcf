@@ -206,7 +206,10 @@ not change this. Each manifest is also limited to 4 MiB, the ORAS default.
 
 The defaults keep the copies of one pull at or below about 136 MiB and the
 config decode below about 70 MiB. A rejection is logged once at warn level with
-the registry host, the limit and the size.
+the registry host, the limit and the size. The validation error and the logged
+fields never include the download URL, which can carry presigned credentials
+after a registry redirect. Other chart download errors have URL query strings
+removed before they are traced, logged or returned.
 
 ## Kubernetes
 
