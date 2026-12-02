@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fail when a workflow expands caller-chosen text into a run: script.
+#
+# GitHub substitutes ${{ }} expressions into a run: block before the shell
+# parses it, so quoting in the script does not help: a tag name, branch name,
+# or dispatch input containing $(...) or a closing quote becomes shell code.
+# Such values must reach the script through env: and be read as "${VAR}".
+#
+# actionlint flags the well-known untrusted fields (issue titles, pull request
+# bodies, head_ref) but not release tag names or workflow_dispatch inputs, so
+# this check covers every github.event field, github.head_ref, and inputs.
+# Numeric ids are allowed: GitHub sets them and they cannot hold shell syntax.
+#
+# Usage: check-workflow-expressions [workflow-dir-or-file ...]
+# Default: .github/workflows under the repository root.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "${script_dir}/../.." && pwd)"
+
+if [ "$#" -eq 0 ]; then
+  set -- "${repo_root}/.github/workflows"
+fi
+
+files=()
+for target in "$@"; do
+  if [ -d "${target}" ]; then
+    while IFS= read -r f; do
+      files+=("${f}")
+    done < <(find "${target}" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  elif [ -f "${target}" ]; then
+    files+=("${target}")
+  else
+    echo "check-workflow-expressions: no such file or directory: ${target}" >&2
+    exit 2
+  fi
+done
+
+if [ "${#files[@]}" -eq 0 ]; then
+  echo "check-workflow-expressions: no workflow files found" >&2
+  exit 2
+fi
+
+# Prints file:line: expression for every untrusted reference inside a run:
+# script. A run: script is either a block scalar (run: | or run: >), which
+# continues while lines are indented deeper than the run: key, or the rest of
+# an inline run: line.
+findings="$(awk '
+  function indent(s) { match(s, /^ */); return RLENGTH }
+  function untrusted(ref) {
+    if (ref ~ /^github\.event\./) {
+      return ref !~ /\.(number|id|run_number|run_attempt)$/
+    }
+    return ref ~ /^github\.head_ref$/ || ref ~ /^inputs\./
+  }
+  function scan(text,    rest, expr, refs, ref) {
+    rest = text
+    while (match(rest, /\$\{\{[^}]*\}\}/)) {
+      expr = substr(rest, RSTART, RLENGTH)
+      rest = substr(rest, RSTART + RLENGTH)
+      refs = expr
+      while (match(refs, /[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z0-9_*-]+)+/)) {
+        ref = substr(refs, RSTART, RLENGTH)
+        refs = substr(refs, RSTART + RLENGTH)
+        if (untrusted(ref)) {
+          printf "%s:%d: %s\n", FILENAME, FNR, expr
+          break
+        }
+      }
+    }
+  }
+  FNR == 1 { inrun = 0 }
+  {
+    if (inrun) {
+      if ($0 ~ /^[[:space:]]*$/) next
+      if (indent($0) > runind) { scan($0); next }
+      inrun = 0
+    }
+    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[|>][-+0-9]*[[:space:]]*(#.*)?$/) {
+      inrun = 1
+      line = $0
+      sub(/-[[:space:]]+run:/, "  run:", line)
+      runind = indent(line)
+      next
+    }
+    if ($0 ~ /^[[:space:]]*(-[[:space:]]+)?run:[[:space:]]*[^[:space:]]/) {
+      scan($0)
+    }
+  }
+' "${files[@]}")"
+
+if [ -n "${findings}" ]; then
+  echo "check-workflow-expressions: caller-chosen values expanded into run: scripts:" >&2
+  printf '%s\n' "${findings}" | sed "s#^${repo_root}/##" >&2
+  echo "Pass each value through the step's env: and read it as \"\${VAR}\" in the script." >&2
+  exit 1
+fi
+
+echo "check-workflow-expressions: ${#files[@]} workflow file(s) clean"

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests for tools/ci/check-workflow-expressions, then runs it over the
+# repository's workflows.
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+check="${script_dir}/check-workflow-expressions"
+work_dir="$(mktemp -d)"
+trap 'rm -rf -- "${work_dir}"' EXIT
+
+fail() { echo "test-check-workflow-expressions: $*" >&2; exit 1; }
+
+# expect <pass|fail> <name> [grep pattern for the report]; workflow on stdin.
+expect() {
+  local want=$1 name=$2 pattern=${3:-}
+  local file="${work_dir}/${name}.yml" out rc=0
+  cat > "${file}"
+  out="$("${check}" "${file}" 2>&1)" || rc=$?
+  case "${want}" in
+    pass)
+      [ "${rc}" -eq 0 ] || fail "${name}: expected pass, got ${rc}: ${out}" ;;
+    fail)
+      [ "${rc}" -eq 1 ] || fail "${name}: expected exit 1, got ${rc}: ${out}"
+      if [ -n "${pattern}" ]; then
+        grep -Fq -- "${pattern}" <<<"${out}" || fail "${name}: report lacks '${pattern}': ${out}"
+      fi ;;
+  esac
+}
+
+# shellcheck disable=SC2016 # workflow text; ${{ }} and ${VAR} stay literal
+{
+expect fail release-tag-block "${work_dir}/release-tag-block.yml:7:" <<'EOF'
+jobs:
+  bump:
+    steps:
+      - name: Select the tag
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          echo "${tag}"
+EOF
+
+expect fail dispatch-input-inline 'inputs.service' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: ./tools/ci/github-release --service "${{ inputs.service }}"
+EOF
+
+expect fail head-ref-folded 'github.head_ref' <<'EOF'
+jobs:
+  a:
+    steps:
+      - name: folded
+        run: >-
+          git fetch origin
+          "${{ github.head_ref }}"
+EOF
+
+expect fail pr-title 'github.event.pull_request.title' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event.pull_request.title }}"
+EOF
+
+expect pass through-env <<'EOF'
+jobs:
+  bump:
+    steps:
+      - name: Select the tag
+        if: github.event.release.tag_name != ''
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tag="${INPUT_TAG:-${RELEASE_TAG}}"
+          echo "${tag}"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+EOF
+
+expect pass numeric-and-trusted <<'EOF'
+jobs:
+  a:
+    runs-on: ${{ matrix.os }}
+    steps:
+      - run: |
+          gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files"
+          echo "${{ matrix.subtree.id }} ${{ github.event_name }} ${{ vars.CA }}"
+      - run: echo "${{ github.event.workflow_run.id }}"
+EOF
+
+expect pass block-ends-at-dedent <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo safe
+      - name: next step
+        with:
+          tag: ${{ github.event.release.tag_name }}
+EOF
+}
+
+"${check}" >/dev/null || fail "the repository's workflows expand caller-chosen values into run: scripts"
+
+echo "test-check-workflow-expressions: all checks passed"
