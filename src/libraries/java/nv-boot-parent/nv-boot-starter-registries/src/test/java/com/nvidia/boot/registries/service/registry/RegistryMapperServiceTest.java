@@ -185,6 +185,22 @@ class RegistryMapperServiceTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:8443", "http://[::1]:8443", "http://localhost:8443"})
+    void toRegistryBaseUrl_WithLoopbackOverride_UsesOverride(String override) {
+        assertThat(RegistryMapperService.toRegistryBaseUrl("other.example", override))
+                .isEqualTo(override);
+        assertThat(RegistryMapperService.isLocalOverride(override)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://localhost.example.com", "https://example.com/localhost"})
+    void toRegistryBaseUrl_WithNonLoopbackOverride_UsesRegistryHost(String override) {
+        assertThat(RegistryMapperService.toRegistryBaseUrl("registry.io", override))
+                .isEqualTo("https://registry.io");
+        assertThat(RegistryMapperService.isLocalOverride(override)).isFalse();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {
             "azurecr.io",
             "myregistry.azurecr.io",

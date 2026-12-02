@@ -17,6 +17,7 @@
 
 package com.nvidia.boot.registries.service.registry.client.acr;
 
+import com.nvidia.boot.registries.service.registry.RegistryMapperService;
 import com.nvidia.boot.registries.service.registry.client.WebClientUtils;
 import static com.nvidia.boot.mock.BootTestConstants.TEST_ACR_CONTAINER_IMAGE_NOT_EXISTS;
 import static com.nvidia.boot.mock.BootTestConstants.TEST_ACR_CONTAINER_IMAGE_PERMISSION_DENIED;
@@ -40,6 +41,7 @@ import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.boot.mock.azure.MockAcrAuthServer;
 import com.nvidia.boot.mock.oci.MockOciRegistryServer;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
@@ -188,7 +190,7 @@ class AzureRegistryClientTest {
             "localhost-acr:9106"
     })
     void isLocalOverride_WithLoopbackHosts_ReturnsTrue(String overrideBaseUrl) {
-        assertTrue(AzureRegistryClient.isLocalOverride(overrideBaseUrl));
+        assertTrue(RegistryMapperService.isLocalOverride(overrideBaseUrl));
     }
 
     @ParameterizedTest
@@ -201,7 +203,45 @@ class AzureRegistryClientTest {
             " "
     })
     void isLocalOverride_WithOtherHosts_ReturnsFalse(String overrideBaseUrl) {
-        assertFalse(AzureRegistryClient.isLocalOverride(overrideBaseUrl));
+        assertFalse(RegistryMapperService.isLocalOverride(overrideBaseUrl));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:1", "http://[::1]:1", "http://localhost:1"})
+    void validateCredential_WithLoopbackOverride_NeverContactsArtifactHost(String override) {
+        var requestedHosts = new CopyOnWriteArrayList<String>();
+        var builder = WebClientUtils.builder().filter((request, next) -> {
+            requestedHosts.add(request.url().getHost());
+            return next.exchange(request);
+        });
+        var client = new AzureRegistryClient(builder, "azurecr.io",
+                                             MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT, override);
+
+        assertThrows(Exception.class,
+                     () -> client.getOciRegistryAuthClient().validateCredential(
+                             "other.example", MOCK_ACR_CREDENTIALS));
+        assertThrows(Exception.class,
+                     () -> client.validateArtifact("other.example/repo/image:1.0",
+                                                   MOCK_ACR_CREDENTIALS));
+        assertFalse(requestedHosts.isEmpty());
+        assertTrue(requestedHosts.stream().noneMatch("other.example"::equals),
+                   "requests went to " + requestedHosts);
+    }
+
+    @Test
+    void validateCredential_WithNonLoopbackOverride_DoesNotSendCredentials() {
+        var exchanges = new AtomicInteger();
+        var builder = WebClientUtils.builder().filter((request, next) -> {
+            exchanges.incrementAndGet();
+            return next.exchange(request);
+        });
+        var client = new AzureRegistryClient(builder, "azurecr.io",
+                                             MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
+                                             "https://localhost.example.com");
+        assertThrows(BadRequestException.class,
+                     () -> client.getOciRegistryAuthClient().validateCredential(
+                             "other.example", MOCK_ACR_CREDENTIALS));
+        assertEquals(0, exchanges.get());
     }
 
     @Test
