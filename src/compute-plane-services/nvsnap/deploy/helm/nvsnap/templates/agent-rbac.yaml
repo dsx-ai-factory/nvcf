@@ -113,9 +113,11 @@ rules:
     resources: ["persistentvolumes"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # StatefulSet replicas give the webhook a group's size, so a cache set
-  # is only collected once every rank is ready.
+  # is only collected once every rank is ready. A StatefulSet's or
+  # ReplicaSet's replicas also say whether a one-pod instance shares its
+  # companions with siblings (grove_replicas.go replicasShareCompanions).
   - apiGroups: ["apps"]
-    resources: ["statefulsets"]
+    resources: ["statefulsets", "replicasets"]
     verbs: ["get"]
   # A Grove scaling group's replica count: one of several replicas shares
   # its companions with the others, so it is neither captured nor

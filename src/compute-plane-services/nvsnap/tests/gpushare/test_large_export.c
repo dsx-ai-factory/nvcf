@@ -86,10 +86,10 @@ static void child(int exporter, int dev, int cmd, int rep, int sock)
         char r = 0;
         memcpy(&arg, m + 1, 4);
         if (m[0] == 's') {
-            CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+            CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
             if (exporter) {
                 CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-                    .location = { CU_MEM_LOCATION_TYPE_DEVICE, dev },
+                    .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev },
                     .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
                 int fd;
                 CK(cuMemCreate(&h, SIZE, &p, 0));

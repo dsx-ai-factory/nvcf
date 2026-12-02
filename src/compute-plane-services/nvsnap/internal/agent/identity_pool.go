@@ -142,10 +142,12 @@ func (a *Agent) instanceIDHeld(ctx context.Context, ns string, ids []string) (st
 // poolSlotForRestore returns the record key a pod of the configuration base
 // in ns, of process configuration processConfig, restores from: base itself for a configuration without a pool (its
 // record names no instance ID, or there is none), else the first complete
-// slot whose instance IDs no running pod of ns holds. "" when every slot is
+// slot whose instance IDs no running pod of ns holds and no other admitted
+// restore is about to take (slotRestoresPending). "" when every slot is
 // in use: the pod starts cold, and is captured into a new slot.
 func (a *Agent) poolSlotForRestore(ctx context.Context, ns, base, processConfig string) string {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	var pending map[string]bool // slots a restore of ns is admitted to, listed once
 	for k := 0; k < identityPoolSlots; k++ {
 		key := poolSlotKey(base, k)
 		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -167,6 +169,14 @@ func (a *Agent) poolSlotForRestore(ctx context.Context, ns, base, processConfig 
 		}
 		if !slotRestorableIn(key, cm.Data, ns) || !slotOfConfig(cm.Data, processConfig) {
 			continue
+		}
+		if pending == nil {
+			if pending, err = a.slotRestoresPending(ctx, ns); err != nil {
+				return "" // cannot tell whether a restore already takes it: cold
+			}
+		}
+		if pending[key] {
+			continue // another pod's restore from it is admitted and has not run yet
 		}
 		held, err := a.instanceIDHeld(ctx, ns, ids)
 		if err != nil {
@@ -205,11 +215,13 @@ func slotRestorableIn(key string, d map[string]string, ns string) bool {
 
 // poolHasFreeSlot reports whether the configuration base has a slot pod
 // could restore from in ns (slotRestorableIn, of pod's process
-// configuration) whose instance IDs no running pod of ns holds: a replica
-// that started cold anyway did so for another reason than a full pool, and
-// is not captured into a new slot. False when it has no record at all.
+// configuration) whose instance IDs no running pod of ns holds and that no
+// admitted restore is about to take (slotRestoresPending): a replica that
+// started cold anyway did so for another reason than a full pool, and is not
+// captured into a new slot. False when it has no record at all.
 func (a *Agent) poolHasFreeSlot(ctx context.Context, ns, base string, pod *corev1.Pod) bool {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	var pending map[string]bool // slots a restore of ns is admitted to, listed once
 	for k := 0; k < identityPoolSlots; k++ {
 		cm, err := cms.Get(ctx, criuGroupConfigMapName(poolSlotKey(base, k)), metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
@@ -225,6 +237,15 @@ func (a *Agent) poolHasFreeSlot(ctx context.Context, ns, base string, pod *corev
 			!slotOfConfig(cm.Data, pod.Annotations[webhook.ProcessConfigAnnotation]) {
 			continue
 		}
+		if pending == nil {
+			var err error
+			if pending, err = a.slotRestoresPending(ctx, ns); err != nil {
+				return true // cannot tell: not captured now; a later event tries again
+			}
+		}
+		if pending[poolSlotKey(base, k)] {
+			continue // its restore is admitted: taken
+		}
 		ids := recordInstanceIDs(cm.Data)
 		if len(ids) == 0 {
 			return true
@@ -234,6 +255,32 @@ func (a *Agent) poolHasFreeSlot(ctx context.Context, ns, base string, pod *corev
 		}
 	}
 	return false
+}
+
+// slotRestoresPending returns the record keys that a restore of ns is
+// admitted to but has not run yet. Such a restore takes the slot, but
+// claims its instance IDs only when it runs (claimInstanceID), seconds
+// after admission; until then the slot must not read as free, to capture
+// or to admission. Counted: a live rank placeholder (CRIUGroupLabel set,
+// not a companion) that is neither restored nor started cold and has not
+// ended. Once it has restored, its claim speaks for it.
+func (a *Agent) slotRestoresPending(ctx context.Context, ns string) (map[string]bool, error) {
+	pods, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: webhook.CRIUGroupLabel})
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded ||
+			isCompanion(p) || coldStarted(p) || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+			continue
+		}
+		if key := p.Annotations[webhook.CRIUGroupAnnotation]; key != "" {
+			keys[key] = true
+		}
+	}
+	return keys, nil
 }
 
 // poolSlotForCapture returns the slot key of the configuration base that

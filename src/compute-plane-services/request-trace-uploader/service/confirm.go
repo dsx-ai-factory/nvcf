@@ -179,19 +179,22 @@ func (u *Uploader) confirmed(b journal.Batch, now time.Time) {
 	if !b.SubmittedAt.IsZero() {
 		u.metrics.Observe(telemetry.ConfirmLatency, now.Sub(b.SubmittedAt).Seconds(), nil)
 	}
-	u.observeExportLatency(b)
+	u.observeConfirmedSegments(b)
 	args := append([]any{"batch", shortID(b.ID)}, jobArgs(u.client, jobID(b))...)
 	slog.Info("request trace batch confirmed", append(args, "segments", len(b.Members))...)
 }
 
-// observeExportLatency records, for each member this batch finished, the
-// time from its discovery to its confirmation. A segment with several
-// destinations is confirmed by the last of its batches, so it is observed
-// once. Both times come from the journal's clock.
-func (u *Uploader) observeExportLatency(b journal.Batch) {
+// observeConfirmedSegments counts rows and records export latency once per
+// segment, when the last of its destinations confirms. Both latency times
+// come from the journal's clock.
+func (u *Uploader) observeConfirmedSegments(b journal.Batch) {
 	for _, m := range b.Members {
 		seg, ok := u.store.Segment(m.SegmentID)
-		if !ok || seg.DiscoveredAt.IsZero() || seg.ConfirmedAt.IsZero() {
+		if !ok || seg.ConfirmedAt.IsZero() {
+			continue
+		}
+		u.metrics.Add(telemetry.RecordsUploaded, float64(m.Rows), nil)
+		if seg.DiscoveredAt.IsZero() {
 			continue
 		}
 		if latency := seg.ConfirmedAt.Sub(seg.DiscoveredAt); latency >= 0 {
