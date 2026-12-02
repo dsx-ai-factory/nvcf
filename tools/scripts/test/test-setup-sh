@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Tests for the root setup.sh Bazelisk installer.
+#
+# The installer downloads a binary and then runs it. These cases check that a
+# download whose SHA-256 does not match the pinned value is neither installed
+# nor run, and that a matching one is. The network is stubbed: curl writes a
+# small script in place of the release binary.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+FAILURES=0
+
+pass() { echo "ok: $*"; }
+fail() { echo "FAIL: $*" >&2; FAILURES=$((FAILURES + 1)); }
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "${WORK}"' EXIT
+
+# A PATH holding the stubs plus the system tools setup.sh uses, and no bazel.
+STUB="${WORK}/stub"
+mkdir -p "${STUB}"
+for tool in bash sh cat cut tr uname mkdir mktemp chmod mv rm grep basename dirname env sha256sum shasum; do
+    if path="$(command -v "${tool}" 2>/dev/null)"; then
+        ln -sf "${path}" "${STUB}/${tool}"
+    fi
+done
+
+# curl stub: writes a script that reports itself as Bazelisk, and records that
+# it ran when executed.
+cat >"${STUB}/curl" <<'EOF'
+#!/usr/bin/env bash
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '#!/usr/bin/env bash\ntouch "%s/ran"\necho "bazelisk test-stub"\n' "${MARKER_DIR}" >"${out}"
+EOF
+chmod +x "${STUB}/curl"
+
+# Runs setup.sh in a fresh HOME. Prints its exit status.
+run_setup() {
+    local home="${WORK}/home-$1"
+    rm -rf "${home}"
+    mkdir -p "${home}"
+    local rc=0
+    env -i HOME="${home}" PATH="${STUB}" SHELL=/bin/false MARKER_DIR="${home}" \
+        INSTALL_DIR="${home}/bin" bash "${REPO_ROOT}/setup.sh" \
+        >"${home}/out.log" 2>&1 || rc=$?
+    echo "${rc}"
+}
+
+# Case 1: the download does not match the pinned checksum.
+rc="$(run_setup mismatch)"
+home="${WORK}/home-mismatch"
+if [ "${rc}" -eq 0 ]; then
+    fail "mismatch: setup.sh succeeded with an unverified download"
+elif [ -e "${home}/bin/bazel" ]; then
+    fail "mismatch: setup.sh installed the unverified download"
+elif [ -e "${home}/ran" ]; then
+    fail "mismatch: setup.sh ran the unverified download"
+elif ! grep -q 'Checksum mismatch' "${home}/out.log"; then
+    fail "mismatch: no checksum error reported: $(cat "${home}/out.log")"
+elif compgen -G "${home}/bin/.bazel.*" >/dev/null; then
+    fail "mismatch: the temporary download was left behind"
+else
+    pass "mismatch: download rejected, nothing installed or run"
+fi
+
+# Case 2: the download matches. A sha256sum stub reports the value setup.sh
+# pins for this platform, read from setup.sh itself.
+os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) arch=unknown ;;
+esac
+expected="$(sed -n "s/^ *${os}-${arch}) *expected=\"\([0-9a-f]\{64\}\)\".*/\1/p" "${REPO_ROOT}/setup.sh")"
+if [ -z "${expected}" ]; then
+    fail "match: setup.sh pins no checksum for ${os}-${arch}"
+else
+    rm -f "${STUB}/shasum"
+    # shellcheck disable=SC2016 # $1 belongs to the stub script
+    printf '#!/usr/bin/env bash\necho "%s  $1"\n' "${expected}" >"${STUB}/sha256sum.new"
+    rm -f "${STUB}/sha256sum"
+    mv "${STUB}/sha256sum.new" "${STUB}/sha256sum"
+    chmod +x "${STUB}/sha256sum"
+    rc="$(run_setup match)"
+    home="${WORK}/home-match"
+    if [ "${rc}" -ne 0 ]; then
+        fail "match: setup.sh failed: $(cat "${home}/out.log")"
+    elif [ ! -x "${home}/bin/bazel" ]; then
+        fail "match: bazel was not installed"
+    elif ! grep -q 'sha256 verified' "${home}/out.log"; then
+        fail "match: install did not report verification: $(cat "${home}/out.log")"
+    else
+        pass "match: verified download installed"
+    fi
+fi
+
+if [ "${FAILURES}" -ne 0 ]; then
+    echo "${FAILURES} test(s) failed" >&2
+    exit 1
+fi
+echo "test-setup-sh: all checks passed"
