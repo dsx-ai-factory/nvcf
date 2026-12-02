@@ -97,6 +97,10 @@ type State struct {
 	NVCTAPIKeyBinding        string `json:"nvctApiKeyBinding,omitempty"`
 	EventLedgerAPIKeyBinding string `json:"eventLedgerApiKeyBinding,omitempty"`
 
+	// Route the admin token was minted for: the account plus the API and
+	// invoke URLs and their Host overrides.
+	TokenBinding string `json:"tokenBinding,omitempty"`
+
 	// Self-hosted auth cache: admin token + control-plane fingerprint.
 	// nil when no self-hosted installation has been run, or when the
 	// state file was written by an older CLI that didn't have this field.
@@ -291,6 +295,7 @@ func (sm *StateManager) ClearTokens() {
 	sm.state.APIKeyBinding = ""
 	sm.state.NVCTAPIKeyBinding = ""
 	sm.state.EventLedgerAPIKeyBinding = ""
+	sm.state.TokenBinding = ""
 }
 
 // SetConfig updates configuration settings
@@ -305,6 +310,11 @@ func (sm *StateManager) SetEndpoints(baseURL, invokeURL, account string) {
 	sm.state.LastBaseURL = baseURL
 	sm.state.LastInvokeURL = invokeURL
 	sm.state.LastAccount = account
+}
+
+// SetTokenBinding records the route the admin token was minted for.
+func (sm *StateManager) SetTokenBinding(binding string) {
+	sm.state.TokenBinding = binding
 }
 
 // SetAPIKeyBindings records the route each saved API key was generated for.

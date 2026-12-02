@@ -637,6 +637,13 @@ for. If you change the API, invoke, or task URLs, Host overrides, or account,
 the CLI ignores the saved credentials. Run `nvcf-cli init` and
 `nvcf-cli api-key generate` again for the new endpoints.
 
+Credentials saved by older CLI versions have no recorded binding. They keep
+working only while the account, API URL, and invoke URL match the ones `init`
+recorded and no Host override is set. Saved task and Event Ledger keys from
+older versions are not reused. Run `nvcf-cli init` and
+`nvcf-cli api-key generate` once after upgrading if commands report missing
+credentials.
+
 #### Example Configuration Setup
 
 **1. Create environment-specific config files:**

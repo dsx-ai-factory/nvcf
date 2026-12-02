@@ -144,17 +144,11 @@ func TestBoundStateCredentials(t *testing.T) {
 	other := trustedRoute()
 	other.BaseHTTPURL = "https://api.other.example"
 
-	legacy := &state.State{APIKey: "k", Token: "t", NVCTAPIKey: "n"}
-	got := boundStateCredentials(legacy, other)
-	assert.Equal(t, "k", got.APIKey, "keys without a recorded route are kept")
-	assert.Equal(t, "t", got.Token)
-	assert.Equal(t, "n", got.NVCTAPIKey)
-
 	bound := &state.State{
 		APIKey: "k", APIKeyBinding: FunctionKeyBinding(route),
-		Token: "t", LastBaseURL: route.BaseHTTPURL, LastInvokeURL: route.BaseInvokeURL,
+		Token: "t", TokenBinding: AdminTokenBinding(route),
 	}
-	got = boundStateCredentials(bound, other)
+	got := boundStateCredentials(bound, other)
 	assert.Empty(t, got.APIKey)
 	assert.Empty(t, got.Token)
 	assert.Equal(t, "k", bound.APIKey, "the caller's state is not modified")
@@ -168,4 +162,55 @@ func TestBoundStateCredentials(t *testing.T) {
 	el := &state.State{EventLedgerAPIKey: "e", EventLedgerAPIKeyBinding: KeyBinding(route.ClientID, route.BaseHTTPURL)}
 	assert.Equal(t, "e", boundStateCredentials(el, route).EventLedgerAPIKey)
 	assert.Empty(t, boundStateCredentials(el, other).EventLedgerAPIKey)
+}
+
+func TestBoundStateCredentials_LegacyCredentials(t *testing.T) {
+	route := &Config{ClientID: "acct", BaseHTTPURL: "https://api.example", BaseInvokeURL: "https://invoke.example"}
+	legacy := func() *state.State {
+		return &state.State{
+			APIKey: "k", Token: "t", NVCTAPIKey: "n",
+			LastAccount: "acct", LastBaseURL: "https://api.example", LastInvokeURL: "https://invoke.example",
+		}
+	}
+
+	got := boundStateCredentials(legacy(), route)
+	assert.Equal(t, "k", got.APIKey, "legacy key is kept at the endpoint init recorded")
+	assert.Equal(t, "t", got.Token)
+	assert.Empty(t, got.NVCTAPIKey, "legacy task key has no recorded endpoint")
+
+	moved := *route
+	moved.BaseHTTPURL = "https://api.other.example"
+	got = boundStateCredentials(legacy(), &moved)
+	assert.Empty(t, got.APIKey, "legacy key is not sent to a new endpoint")
+	assert.Empty(t, got.Token)
+
+	withHost := *route
+	withHost.APIHost = "api.tenant.example"
+	got = boundStateCredentials(legacy(), &withHost)
+	assert.Empty(t, got.APIKey, "legacy key is not sent with an unverified Host override")
+	assert.Empty(t, got.Token)
+
+	otherAccount := *route
+	otherAccount.ClientID = "other"
+	assert.Empty(t, boundStateCredentials(legacy(), &otherAccount).APIKey)
+
+	unrecorded := legacy()
+	unrecorded.LastBaseURL = ""
+	got = boundStateCredentials(unrecorded, route)
+	assert.Empty(t, got.APIKey, "legacy key without a recorded endpoint is dropped")
+	assert.Empty(t, got.Token)
+}
+
+func TestBoundStateCredentials_AdminTokenBindsHostOverrideAndAccount(t *testing.T) {
+	route := &Config{ClientID: "acct", BaseHTTPURL: "https://gw.example", APIHost: "api.a.example", BaseInvokeURL: "https://gw.example"}
+	s := &state.State{Token: "t", TokenBinding: AdminTokenBinding(route)}
+	assert.Equal(t, "t", boundStateCredentials(s, route).Token)
+
+	otherHost := *route
+	otherHost.APIHost = "api.b.example"
+	assert.Empty(t, boundStateCredentials(s, &otherHost).Token, "Host override change drops the admin token")
+
+	otherAccount := *route
+	otherAccount.ClientID = "other"
+	assert.Empty(t, boundStateCredentials(s, &otherAccount).Token, "account change drops the admin token")
 }

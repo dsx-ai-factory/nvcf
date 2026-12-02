@@ -2022,6 +2022,11 @@ client_id: "nvcf-default"
 		t.Fatalf("load config state: %v", err)
 	}
 	configState.SetTokens("config-token", "", time.Now().Add(time.Hour), time.Time{})
+	configState.SetTokenBinding(AdminTokenBinding(&Config{
+		ClientID:      "nvcf-default",
+		BaseHTTPURL:   "http://api.localhost:8080",
+		BaseInvokeURL: "http://invocation.localhost:8080",
+	}))
 	if err := configState.Save(); err != nil {
 		t.Fatalf("save config state: %v", err)
 	}

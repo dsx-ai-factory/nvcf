@@ -145,6 +145,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// Set endpoints - use configured account or default
 	account := getConfigValueWithDefault("client_id", "nvcf-default")
 	sm.SetEndpoints(config.BaseHTTPURL, config.BaseInvokeURL, account)
+	sm.SetTokenBinding(client.AdminTokenBinding(config))
 
 	if err := SaveStateForCurrentCommand(); err != nil {
 		return fmt.Errorf("failed to save state: %w", err)

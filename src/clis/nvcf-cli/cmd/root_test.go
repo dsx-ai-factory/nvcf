@@ -199,6 +199,11 @@ client_id: "nvcf-default"
 		t.Fatalf("load state: %v", err)
 	}
 	SetCurrentTokens("admin-token", "", time.Now().Add(time.Hour), time.Time{})
+	GetStateManagerForCurrentCommand().SetTokenBinding(client.AdminTokenBinding(&client.Config{
+		ClientID:      "nvcf-default",
+		BaseHTTPURL:   "http://api.localhost:8080",
+		BaseInvokeURL: "http://invocation.localhost:8080",
+	}))
 	if err := SaveStateForCurrentCommand(); err != nil {
 		t.Fatalf("save state: %v", err)
 	}
