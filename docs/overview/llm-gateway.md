@@ -704,8 +704,9 @@ The gateway chooses the sticky routing key in this order:
 
 For Responses API follow-up calls, `previous_response_id` does not override the sticky routing key. Continue sending `prompt_cache_key`, `conversation.id`, or the returned `x-multi-turn-session-id` header when the next request needs the same backend affinity.
 
-The gateway trims leading and trailing whitespace from `prompt_cache_key`,
-`conversation.id`, `x-multi-turn-session-id`, and `x-claude-code-session-id`.
+The gateway trims leading and trailing Unicode whitespace from
+`prompt_cache_key`, `conversation.id`, `x-multi-turn-session-id`, and
+`x-claude-code-session-id`.
 A value that is empty after the trim is ignored. The gateway accepts a
 session ID of up to 256 bytes without control characters. The gateway
 preserves the raw value in the upstream request body and returns the trimmed
