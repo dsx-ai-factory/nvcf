@@ -72,6 +72,19 @@ local function contains(s, k)
 end
 
 -- Returns true if content caching is disabled (Cache-Control: no-cache).
+-- Identity of an authorization decision: the upstream it was made against
+-- (scheme and host), the full request URI including any presigned query, and
+-- the Authorization header. A decision for one bucket or credential must never
+-- answer for another, so all of them are part of the key.
+local function auth_decision_key()
+    local auth = ngx.var.http_authorization or ""
+    local auth_id = ""
+    if auth ~= "" then
+        auth_id = ngx.encode_base64(ngx.sha1_bin(auth))
+    end
+    return ngx.var.scheme .. "://" .. (ngx.var.host or "") .. ngx.var.request_uri .. "|" .. auth_id
+end
+
 local function is_cache_disabled()
     return ngx.var.disable_cache ~= nil and ngx.var.disable_cache == "1"
 end
@@ -93,7 +106,7 @@ end
 -- execution is possible if the lock cannot be acquired.
 local function with_lock(func, timeout)
     timeout = timeout or 5
-    local cache_key = ngx.var.request_uri
+    local cache_key = auth_decision_key()
     local lock_acquired = false
 
     -- Try to create lock.
@@ -210,7 +223,7 @@ end
 local function check_head_auth_cache()
     local head_cache = ngx.shared.head_request_cache
     if not head_cache then return nil end
-    return head_cache:get(ngx.var.request_uri)
+    return head_cache:get(auth_decision_key())
 end
 
 local function check_and_cache_head_auth()
@@ -224,7 +237,7 @@ local function check_and_cache_head_auth()
     if status == ngx.HTTP_OK or status == ngx.HTTP_NOT_FOUND then
         local head_cache = ngx.shared.head_request_cache
         if not head_cache then return end
-        head_cache:set(ngx.var.request_uri, status, cache_ttl)
+        head_cache:set(auth_decision_key(), status, cache_ttl)
     end
 end
 
@@ -259,7 +272,7 @@ local function try_get_presigned_url_expiration()
         local expires = tonumber(x_aws_expires)
         if not expires then return nil, nil end
         local expiration_time = aws_date + tonumber(expires)
-        return ngx.var.request_uri, expiration_time
+        return auth_decision_key(), expiration_time
     end
     -- Not a presigned URL or missing required parameters.
     return nil, nil

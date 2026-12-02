@@ -101,6 +101,12 @@ http {
       content_by_lua_block {
         local args = ngx.req.get_uri_args()
         local sig = args["X-Amz-Signature"]
+        if ngx.var.host == "127.0.0.2" then
+          -- A second bucket owned by someone else: it accepts its own
+          -- signature for any path.
+          if sig == "attacker" then ngx.print("ATTACKER") return end
+          return ngx.exit(403)
+        end
         if ngx.var.uri == "/public.bin" then ngx.print("PUBLIC") return end
         if ngx.var.uri ~= "/private.bin" then return ngx.exit(404) end
         if sig and not args["X-Amz-Date"] then return ngx.exit(400) end
@@ -120,7 +126,7 @@ http {
     location / {
       set \$cache_ttl 60;
       set \$bucket_region "";
-      set \$bucket_name "bucket";
+      set \$bucket_name \$host;
       set \$filtered_args "";
       set \$request_range \$http_range;
       set \$upstream_last_modified "";
@@ -133,7 +139,7 @@ http {
 $key_lines
       access_by_lua_file /etc/lua/lua-access.lua;
       proxy_set_header Host \$host;
-      proxy_pass http://127.0.0.1;
+      proxy_pass http://\$host;
     }
   }
 }
@@ -195,5 +201,13 @@ expect "200 HIT SECRET" "header-signed request shares the checked entry" "/priva
 echo "4. public objects are still shared without credentials"
 expect "200 MISS PUBLIC" "first unsigned fetch of a public object" "/public.bin"
 expect "200 HIT PUBLIC"  "repeat unsigned fetch is a cache hit"    "/public.bin"
+
+echo "5. an authorization decision for one bucket does not answer for another"
+expect "200 * ATTACKER" "presigned URL valid on a second bucket" "/private.bin?$signed=attacker" -H 'Host: 127.0.0.2'
+expect "403 *" "the same URL against the first bucket is checked there" "/private.bin?$signed=attacker"
+
+echo "6. a HEAD authorization is tied to the credential that earned it"
+expect "200 *" "HEAD with a valid Authorization header" "/private.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect "403 *" "HEAD with another Authorization header is checked again" "/private.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 bad'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
