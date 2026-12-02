@@ -1877,7 +1877,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		if imagePullIssues, ok := k8sutil.ImagePullIssuesReported(p.Status); ok {
 			for _, imagePullIssue := range imagePullIssues {
 				reg := k8sutil.ParseImageRegistry(imagePullIssue.Image)
-				metrics.ImagePullIssueTotal.WithLabelValues(metrics.WithDefaultLabelValues(reg)...).Inc()
+				metrics.RecordImagePullIssue(reg)
 			}
 		}
 

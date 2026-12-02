@@ -339,7 +339,8 @@ count(increase(nvca_container_restart_total[1h]) > 0)
 
 **Labels:**
 
-- `image_registry` - Registry host experiencing pull errors
+- `image_registry` - Registry host experiencing pull errors. Bounded to the
+  first 50 distinct hosts; later hosts are counted as `other`.
 
 **Usage:**
 

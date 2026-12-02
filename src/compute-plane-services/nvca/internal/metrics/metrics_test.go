@@ -2701,3 +2701,39 @@ func TestClusterValidatorMetrics_NetpolDirectionalSeries(t *testing.T) {
 	assert.Empty(t, gatherClusterValidatorSeries(t, reg, ClusterValidatorNetpolPairPassedMetricName),
 		"netpol series from the prior run must be pruned when the pair is gone")
 }
+
+func TestRecordImagePullIssue_BoundsRegistryLabel(t *testing.T) {
+	ctx := context.Background()
+	reg := prometheus.NewRegistry()
+	ctx = WithDefaultMetrics(ctx, "nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(reg))
+	m := FromContext(ctx)
+	t.Cleanup(func() { m.Destroy() })
+
+	for i := range MaxImageRegistryLabelValues + 25 {
+		m.RecordImagePullIssue(fmt.Sprintf("r%03d.example.com", i))
+	}
+	// A registry seen before the cap keeps its own series.
+	m.RecordImagePullIssue("r000.example.com")
+
+	registries := map[string]float64{}
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() != ImagePullIssueTotalMetricName {
+			continue
+		}
+		for _, metric := range mf.GetMetric() {
+			for _, lp := range metric.GetLabel() {
+				if lp.GetName() == ImageRegLabel {
+					registries[lp.GetValue()] = metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	assert.Len(t, registries, MaxImageRegistryLabelValues+1, "label values must stay bounded")
+	assert.Equal(t, float64(25), registries[ImageRegistryOtherLabelValue])
+	assert.Equal(t, float64(2), registries["r000.example.com"])
+
+	var nilMetrics *Metrics
+	assert.NotPanics(t, func() { nilMetrics.RecordImagePullIssue("x.example.com") })
+}
