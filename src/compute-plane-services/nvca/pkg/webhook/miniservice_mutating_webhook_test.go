@@ -1041,6 +1041,60 @@ func TestMiniserviceMutatePodSpec_ServiceAccountName(t *testing.T) {
 	}
 }
 
+func TestMiniserviceMutatePodSpec_NodeName(t *testing.T) {
+	const instanceTypeKey = "nvca.nvcf.nvidia.io/instance-type"
+	gpuContainer := corev1.Container{Name: "app", Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+	}}
+	tests := []struct {
+		name         string
+		fff          featureflag.Fetcher
+		affinityKey  string
+		container    corev1.Container
+		wantNodeName string
+	}{
+		{
+			name:        "enforced instance-type affinity clears a preset nodeName",
+			fff:         &featureflagmock.Fetcher{},
+			affinityKey: instanceTypeKey,
+			container:   gpuContainer,
+		},
+		{
+			name: "CPU-node mode clears a preset nodeName on a CPU pod",
+			fff: &featureflagmock.Fetcher{
+				EnabledFFs: []*featureflag.FeatureFlag{featureflag.HelmAllowCPUNodes},
+			},
+			affinityKey: instanceTypeKey,
+			container:   corev1.Container{Name: "app"},
+		},
+		{
+			name: "CPU-node mode clears a preset nodeName on a GPU pod",
+			fff: &featureflagmock.Fetcher{
+				EnabledFFs: []*featureflag.FeatureFlag{featureflag.HelmAllowCPUNodes},
+			},
+			affinityKey: instanceTypeKey,
+			container:   gpuContainer,
+		},
+		{
+			name:         "no enforced affinity leaves nodeName unchanged",
+			fff:          &featureflagmock.Fetcher{},
+			container:    gpuContainer,
+			wantNodeName: "node-a",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wh := &miniserviceMutatingWebhook{fff: tt.fff}
+			ps := corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{tt.container}}
+			wh.mutatePodSpec(&ps, nvcatypes.MiniserviceMetadata{
+				NodeAffinityKey:   tt.affinityKey,
+				NodeAffinityValue: "ON-PREM.GPU.A100",
+			})
+			assert.Equal(t, tt.wantNodeName, ps.NodeName)
+		})
+	}
+}
+
 func TestMiniserviceMutatePodSpec_NodeAffinityWithPodAffinityWebhook(t *testing.T) {
 	const (
 		instanceTypeKey   = "nvca.nvcf.nvidia.io/instance-type"
