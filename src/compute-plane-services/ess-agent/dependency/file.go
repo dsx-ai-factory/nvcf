@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -34,9 +35,14 @@ type FileQuery struct {
 	// sandbox, when set, confines every stat and read of path to this
 	// directory tree. Symlinks are resolved beneath the directory on each
 	// access, so swapping a component for a symlink after validation cannot
-	// redirect the read outside it.
+	// redirect the read outside it. The directory is opened once on first
+	// access and the handle is kept, so later renames of the sandbox path
+	// or its parents do not change which directory is read.
 	sandbox string
 	relPath string
+
+	rootMu sync.Mutex
+	root   *os.Root
 }
 
 // NewFileQuery creates a file dependency from the given path.
@@ -107,12 +113,25 @@ func (d *FileQuery) statPath() (os.FileInfo, error) {
 	if d.sandbox == "" {
 		return os.Stat(d.path)
 	}
-	root, err := os.OpenRoot(d.sandbox)
+	root, err := d.sandboxRoot()
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
 	return root.Stat(d.relPath)
+}
+
+// sandboxRoot returns the sandbox directory handle, opening it on first use.
+func (d *FileQuery) sandboxRoot() (*os.Root, error) {
+	d.rootMu.Lock()
+	defer d.rootMu.Unlock()
+	if d.root == nil {
+		root, err := os.OpenRoot(d.sandbox)
+		if err != nil {
+			return nil, err
+		}
+		d.root = root
+	}
+	return d.root, nil
 }
 
 // readPath reads the dependency path, confined to the sandbox when one is set.
@@ -120,11 +139,10 @@ func (d *FileQuery) readPath() ([]byte, error) {
 	if d.sandbox == "" {
 		return os.ReadFile(d.path)
 	}
-	root, err := os.OpenRoot(d.sandbox)
+	root, err := d.sandboxRoot()
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
 	return root.ReadFile(d.relPath)
 }
 
@@ -162,6 +180,13 @@ func (d *FileQuery) CanShare() bool {
 // Stop halts the dependency's fetch function.
 func (d *FileQuery) Stop() {
 	close(d.stopCh)
+
+	d.rootMu.Lock()
+	defer d.rootMu.Unlock()
+	if d.root != nil {
+		d.root.Close()
+		d.root = nil
+	}
 }
 
 // String returns the human-friendly version of this dependency.

@@ -178,6 +178,56 @@ func TestSandboxedFileQueryFollowsSymlinkInsideSandbox(t *testing.T) {
 	}
 }
 
+func TestSandboxedFileQueryKeepsSandboxHandle(t *testing.T) {
+	parent := t.TempDir()
+	sandbox := filepath.Join(parent, "sandbox")
+	if err := os.Mkdir(sandbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(sandbox, "input")
+	if err := os.WriteFile(inside, []byte("inside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := dep.NewSandboxedFileQuery(inside, sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+
+	act, _, err := d.Fetch(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act != "inside" {
+		t.Fatalf("expected %q, got %q", "inside", act)
+	}
+
+	// Move the validated sandbox away and put a different directory at its
+	// path, then change the original file so the watcher fires.
+	moved := sandbox + ".moved"
+	if err := os.Rename(sandbox, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sandbox, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inside, []byte("swapped directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moved, "input"), []byte("inside, updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	act, _, err = d.Fetch(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if act != "inside, updated" {
+		t.Fatalf("expected read through the original sandbox handle, got %q", act)
+	}
+}
+
 func TestSandboxRelPath(t *testing.T) {
 	sandbox := t.TempDir()
 	cases := []struct {
