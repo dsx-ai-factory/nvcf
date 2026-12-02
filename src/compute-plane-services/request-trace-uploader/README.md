@@ -180,6 +180,7 @@ it is logged.
 Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
+- `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
