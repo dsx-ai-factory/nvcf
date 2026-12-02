@@ -152,26 +152,46 @@ use NIXL, and they run more than one role (prefill and decode):
 A new instance of the configuration (a new `sr-*` namespace, or the captured
 namespace's replacements) restores as one group:
 
-- Once the record is published, every member's configuration finds it (an
-  alias). A prefill pod's one-pod records under its configuration would hide
-  the alias, so they are retired first: a whole identity pool, only when every
-  record of it is finished and no placeholder anywhere waits to restore from
-  it. A pool that is kept keeps its configuration's pods out of the group, and
-  such an instance starts cold (below). Pods already restored from a retired
-  record run on.
-- Admission places each GPU pod in the rank of its own slot (its PodClique and
-  index), claimed on the record as a companion's slot is, whatever its own
-  group's size; companions keep their slots. Every placeholder is marked
+- While the capture is verified, only the namespace it was captured in finds
+  it, through aliases of its own. Every other namespace keeps restoring from
+  the records it had.
+- Once verified, every member's configuration in the function version finds
+  it (an alias). The records that would hide those aliases are retired
+  first: a prefill pod's one-pod (identity-pool) records, or the decode
+  gang's own record. A record is retired only when it is finished, unused
+  (no capture, verification, restore or admission) for 30 minutes, and no
+  placeholder anywhere waits to restore from it; an identity pool goes
+  whole. A record that is kept is tried again: when a new instance's leader
+  finds the capture, and on each node sweep (10 minutes). So is an alias
+  whose write failed. Pods already restored from a retired record run on,
+  watched through their agent's own restore record.
+- Admission places each GPU pod in the rank of its own slot (its PodClique
+  and index), whatever its own group's size, and claims it on the record as a
+  companion's slot is, last, so a pod that fails admission holds no claim.
+  Companions keep their slots. Every placeholder is marked
   `nvsnap.io/criu-namespace-group`. A GPU pod of the namespace that already
   runs outside the restore makes the others start cold; the rules for several
   replicas do not apply.
 - The placeholder of slot 0, decode rank 0, drives the restore of every
   placeholder of the record in the namespace, whatever its controller, and
   waits for all of them as a gang restore does. A GPU pod admitted outside it
-  ends the restore at once, as not run.
+  ends the restore at once, as not run, without counting against the
+  capture. Any other placeholder whose restore does not come within 15
+  minutes (its leader admitted cold, or from another record) ends the
+  restore the same way, and its group starts cold.
 - The restore is one fabric session over every GPU rank (one vote, one
   `out`→`in` merge) and one address map of every member, which each restored
   pod also DNATs. Any member that fails fails the whole group.
+- The instance must have the capture's shape. With fewer prefill replicas
+  than the capture, the placeholders wait for the missing ones until the
+  15-minute limit, then start cold. With more, the extra pods have no slot,
+  start cold, and the instance then starts cold as a whole.
+
+`agent.namespaceGroupCapture` is also the kill switch. Turned off, no
+namespace group is captured, lookups ignore namespace group records (their
+pods start cold), and placeholders already admitted are released cold. The
+records and aliases stay in place and are unused; turning the switch on again
+uses them.
 
 ## Not covered
 

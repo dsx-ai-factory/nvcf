@@ -292,21 +292,6 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 			return nil
 		}
 	}
-	if !companion && g.NamespaceGroup {
-		// Claimed, as a companion's slot is (last, so a pod refused above
-		// holds none): two pods of one slot (a replacement admitted beside
-		// the pod it replaces) do not both restore it.
-		if m.CRIUGroupSlot == nil {
-			log.Info("CRIU group restore: no slot claims for a namespace group; cold start")
-			admit(metrics.AdmitCold, "not-restorable-as-group")
-			return nil
-		}
-		if _, err := m.CRIUGroupSlot(ctx, pod, g, []int{ordinal}); err != nil {
-			log.WithError(err).Info("CRIU group restore: the pod's rank of the namespace's capture is taken; cold start")
-			admit(metrics.AdmitCold, "not-restorable-as-group")
-			return nil
-		}
-	}
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
 	if g.GPUShare && !companion {
 		man.SourcePodMeta["gpushare"] = "true"
@@ -363,6 +348,24 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
 	cp = append(cp, m.processConfigPatches(pod)...)
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
+	if g.NamespaceGroup {
+		// The rank's slot, claimed as a companion's is, and last: a pod
+		// refused or failing above holds no claim. Two pods of one slot (a
+		// replacement admitted beside the pod it replaces) do not both
+		// restore it. A pod the API server refuses after this admission
+		// holds its claim for the claim's TTL only (companionClaimTTL in
+		// the agent); its replacement is admitted after that, or cold.
+		if m.CRIUGroupSlot == nil {
+			log.Info("CRIU group restore: no slot claims for a namespace group; cold start")
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
+		}
+		if _, err := m.CRIUGroupSlot(ctx, pod, g, []int{ordinal}); err != nil {
+			log.WithError(err).Info("CRIU group restore: the pod's rank of the namespace's capture is taken; cold start")
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
+		}
+	}
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")
 	return mergePatchPlan(withPIDReserve(pod, append(cp, vp...)))

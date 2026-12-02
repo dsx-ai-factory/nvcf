@@ -54,6 +54,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -67,6 +68,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -425,6 +427,11 @@ func (c *criuAutoRestorer) namespaceGroupCaptured(ctx context.Context, g *namesp
 	if err != nil {
 		return false
 	}
+	if prev.Data["state"] == criuGroupStateComplete {
+		// What is left of making it every configuration's record (a pool
+		// kept for a pod that restored from it, an alias not written).
+		c.settleNamespaceGroup(ctx, key, false)
+	}
 	return !c.groupRecaptures(ctx, prev.Data) &&
 		!(replaceableRecord(prev.Data, time.Now()) && len(processConfigChanged(prev.Data, g.members, len(g.members), nil)) > 0)
 }
@@ -541,7 +548,7 @@ func (a *Agent) gpuPodOutsideNamespaceGroup(ctx context.Context, pods []corev1.P
 		return nil
 	}
 	if p := gpuPodOutside(pods, g, nil, time.Now(), a.leavingPod); p != nil {
-		return fmt.Errorf("GPU pod %s of the namespace runs outside its group restore; the instance cannot restore as one", p.Name)
+		return fmt.Errorf("%w: GPU pod %s of the namespace runs outside its group restore", errNamespaceGroupShape, p.Name)
 	}
 	return nil
 }
@@ -555,34 +562,100 @@ func rankKeys(uris []string, scope string, drv int) []string {
 	return out
 }
 
-// retireNamespaceGroup is the reason a one-pod record is retired once a
-// namespace group of its configuration is captured.
+// retireNamespaceGroup is the reason a record is retired once a namespace
+// group of its configuration is verified.
 const retireNamespaceGroup = "namespace-group"
 
-// pooledRecord reports a record of one GPU pod without companions (an
-// identity-pool slot, identity_pool.go, of a prefill pod captured alone)
-// whose capture, verification or restore is not under way.
-func pooledRecord(d map[string]string) bool {
-	return d["state"] != criuGroupStateAlias && d[namespaceGroupKey] != "true" && recordGPURanks(d) == 1 &&
-		!recordHasCompanions(d) && recordFinal(d)
+const (
+	// namespaceGroupConfigsKey holds a namespace group's members'
+	// configurations, comma-separated, in slot order, and
+	// namespaceGroupScopeKey the tenant scope it was captured in:
+	// settleNamespaceGroup writes the aliases of those configurations.
+	namespaceGroupConfigsKey = "namespaceGroupConfigs"
+	namespaceGroupScopeKey   = "namespaceGroupScope"
+	// namespaceGroupSourceKey is the namespace a namespace group was
+	// captured in, whose replacements verify it.
+	namespaceGroupSourceKey = "namespaceGroupSource"
+	// lastAdmittedKey is when admission last handed a pod a record it
+	// restores from alone (stampAdmitted).
+	lastAdmittedKey = "lastAdmittedAt"
+
+	// shadowRetireGrace is how long a record that would hide a namespace
+	// group must have been unused (no capture, verification, restore or
+	// admission) before it is retired: longer than an admitted pod takes
+	// to run and be restored (criuGroupPlaceholderWait, then the restore),
+	// so a pod admitted from it, not yet persisted or not yet restored, is
+	// never left without its record.
+	shadowRetireGrace = criuGroupPlaceholderWait + restoredServeDeadline
+	// namespaceGroupSettleEvery bounds how often an agent settles one
+	// namespace group record (aliases, retirements) on its own events.
+	namespaceGroupSettleEvery = 5 * time.Minute
+	// namespaceGroupKeptRetry is how soon a settle that kept a record (in
+	// use, or used recently) may run again.
+	namespaceGroupKeptRetry = time.Minute
+	// namespaceGroupPlaceholderWait bounds how long a placeholder of a
+	// namespace group other than its leader waits for the group's restore
+	// (a leader admitted cold, or from another record, never drives it).
+	namespaceGroupPlaceholderWait = criuGroupPlaceholderWait + 5*time.Minute
+)
+
+// errNamespaceGroupShape ends a namespace group's restore as not run
+// without counting it against the record: the namespace does not hold the
+// instance the record restores (a GPU pod admitted outside it, the agent's
+// switch off), which says nothing about the capture.
+var errNamespaceGroupShape = errors.New("the namespace cannot restore as the namespace group")
+
+// verifyScope is the scope of the aliases that lead the namespace ns, whose
+// capture is being verified, to its namespace group record: no other
+// namespace looks them up (lookupCRIUGroupFor).
+func verifyScope(scope, ns string) string { return scope + "\x00verify-ns=" + ns }
+
+// shadowingRecord reports a record under a rank's configuration key that
+// would keep the pods of that configuration from their namespace group's
+// alias, and may be retired for it: a real record (no alias, no namespace
+// group), finished (recordFinal), unused for shadowRetireGrace at now. A
+// one-pod identity-pool slot of a prefill pod, or the decode gang's own
+// record when the gang was captured without companions.
+func shadowingRecord(d map[string]string, created, now time.Time) bool {
+	if d["state"] == criuGroupStateAlias || d[namespaceGroupKey] == "true" || !recordFinal(d) {
+		return false
+	}
+	last := created
+	for _, k := range []string{"startedAt", "verifiedAt", groupAbandonedKey, lastAdmittedKey} {
+		if t, err := time.Parse(time.RFC3339, d[k]); err == nil && t.After(last) {
+			last = t
+		}
+	}
+	for _, e := range strings.Fields(d[groupRestoresKey]) {
+		at, _, _ := strings.Cut(e, "=")
+		if t, err := time.Parse(time.RFC3339, at); err == nil && t.After(last) {
+			last = t
+		}
+	}
+	return !last.IsZero() && now.Sub(last) >= shadowRetireGrace
 }
 
-// retirePooledRecords retires the one-pod records under the configuration
-// keys of a namespace group's GPU ranks (group, its own key, is never one).
-// Admission finds a pod's real record before the alias to its namespace
-// group, and writeGroupAliases leaves a real record alone, so such a record
-// would keep the pods of its configuration from the group.
+// retireShadowing retires the records under the configuration keys of a
+// namespace group's GPU ranks (group, its own key, is never one) that
+// would keep those configurations' pods from the group (shadowingRecord):
+// admission finds a pod's real record before the alias to its group, and
+// writeGroupAliases leaves a real record alone. It reports the keys whose
+// records are kept, for which no alias can be written yet.
 //
-// A configuration's records (its identity pool) are retired whole, from the
-// top slot (retireUnit), and only when every one is a finished one-pod
-// record and no placeholder anywhere waits to restore from one: a pod
-// admitted from it and not restored yet keeps the whole pool. Each delete
-// names the record's resourceVersion, so one used since it was read is
-// kept. Pods already restored from a retired record run on (their
-// checkpoints are in use on their nodes, which the reaper never removes);
-// only the restored-engine watch of those pods ends with the record.
-func (c *criuAutoRestorer) retirePooledRecords(ctx context.Context, group string, keys []string, log *logrus.Entry) {
+// A configuration's records (its identity pool) are retired whole, from
+// the top slot (retireUnit), and only when every one may be and no
+// placeholder anywhere waits to restore from one: a pod admitted from it
+// and not restored keeps the whole pool. Each delete names the record's
+// resourceVersion, so one used since it was read is kept. A pool that is
+// kept is tried again by the next settle (settleNamespaceGroup).
+//
+// Pods already restored from a retired record run on: their checkpoints
+// are in use on their nodes, which the reaper never removes, and their
+// engines are watched through their agent's own restore record
+// (restoredRecordOf), not the group record.
+func (c *criuAutoRestorer) retireShadowing(ctx context.Context, group string, keys []string, now time.Time, log *logrus.Entry) (kept map[string]bool) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	kept = map[string]bool{}
 	done := map[string]bool{group: true}
 	for _, base := range keys {
 		if done[base] {
@@ -596,7 +669,10 @@ func (c *criuAutoRestorer) retirePooledRecords(ctx context.Context, group string
 			if apierrors.IsNotFound(err) {
 				break
 			}
-			if err != nil || !pooledRecord(cm.Data) {
+			if err == nil && cm.Data["state"] == criuGroupStateAlias && k == 0 {
+				break // an alias: writeGroupAliases points it at the group
+			}
+			if err != nil || !shadowingRecord(cm.Data, cm.CreationTimestamp.Time, now) {
 				ok = false
 				break
 			}
@@ -614,14 +690,157 @@ func (c *criuAutoRestorer) retirePooledRecords(ctx context.Context, group string
 			unit = append(recordUnit{cm}, unit...) // highest slot first
 		}
 		if !ok {
-			log.WithField("record", base).Info("CRIU group capture: a rank's one-pod records are in use or unreadable; kept, and its pods start without the namespace group")
+			kept[base] = true
+			log.WithField("record", base).Info("CRIU group capture: a rank's own records are in use, recently used or unreadable; kept for now, tried again later")
 			continue
 		}
 		if len(unit) == 0 {
 			continue
 		}
-		n := c.a.retireUnit(ctx, unit, retireNamespaceGroup, map[string]any{"namespaceGroup": group})
-		log.WithFields(logrus.Fields{"record": base, "retired": n, "of": len(unit)}).
-			Info("CRIU group capture: retired the one-pod records of a rank's configuration; its pods restore with the namespace group")
+		if n := c.a.retireUnit(ctx, unit, retireNamespaceGroup, map[string]any{"namespaceGroup": group}); n < len(unit) {
+			kept[base] = true
+		}
+		log.WithFields(logrus.Fields{"record": base, "of": len(unit)}).
+			Info("CRIU group capture: retired a rank's own records; its pods restore with the namespace group")
 	}
+	return kept
+}
+
+// settleNamespaceGroup makes a verified namespace group (record key) the
+// record every member's configuration restores from, in its whole scope:
+// it retires the records that would hide it (retireShadowing) and writes
+// the aliases of every member's configuration (writeGroupAliases), and
+// removes the aliases that led only its captured namespace to it while it
+// was verified. Idempotent: each call does what is left, so a pool kept
+// for a pod that restored from it, or an alias whose write failed, is done
+// by a later call. Called when the record is verified (considerVerify), and
+// again, at most every namespaceGroupSettleEvery unless forced, on a new
+// instance's leader (considerGroupCapture) and on the node sweep
+// (settleNamespaceGroups). Bounded: one record's ranks' keys, each at most
+// identityPoolSlots records.
+func (c *criuAutoRestorer) settleNamespaceGroup(ctx context.Context, key string, force bool) {
+	if !c.a.config.NamespaceGroupCapture {
+		return
+	}
+	now := time.Now()
+	if !force {
+		if at, ok := c.namespaceGroupSettled.Load(key); ok && now.Sub(at.(time.Time)) < namespaceGroupSettleEvery {
+			return
+		}
+	}
+	c.namespaceGroupSettled.Store(key, now)
+	log := c.a.log.WithField("criuGroup", key)
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		return
+	}
+	d := cm.Data
+	if d["state"] != criuGroupStateComplete || d[namespaceGroupKey] != "true" || d[namespaceGroupConfigsKey] == "" {
+		return
+	}
+	uris := strings.Split(d[namespaceGroupConfigsKey], ",")
+	ranks := recordGPURanks(d)
+	if ranks < 1 || ranks > len(uris) {
+		return
+	}
+	scope, drv := d[namespaceGroupScopeKey], recordDriver(d)
+	kept := c.retireShadowing(ctx, key, rankKeys(uris[:ranks], scope, drv), now, log)
+	if len(kept) > 0 {
+		// Retried on the next settle; the other members' aliases now.
+		c.namespaceGroupSettled.Store(key, now.Add(-namespaceGroupSettleEvery+namespaceGroupKeptRetry))
+	}
+	if failed := c.writeGroupAliases(ctx, key, scope, drv, uris, ranks, log); failed > 0 {
+		c.namespaceGroupSettled.Delete(key) // tried again on the next event
+	}
+	if ns := d[namespaceGroupSourceKey]; ns != "" {
+		for _, u := range uris {
+			ak := criuGroupKeyDriver(u, verifyScope(scope, ns), drv)
+			if err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Delete(ctx, criuGroupConfigMapName(ak), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				log.WithError(err).Debug("CRIU group capture: cannot remove a verification alias; it leads nowhere now")
+			}
+		}
+	}
+}
+
+// settleNamespaceGroups settles the verified namespace group records among
+// records (the node sweep's list).
+func (c *criuAutoRestorer) settleNamespaceGroups(ctx context.Context, records []corev1.ConfigMap) {
+	if !c.a.config.NamespaceGroupCapture {
+		return
+	}
+	for i := range records {
+		if d := records[i].Data; d[namespaceGroupKey] == "true" && d["state"] == criuGroupStateComplete {
+			c.settleNamespaceGroup(ctx, strings.TrimPrefix(records[i].Name, criuGroupConfigMapPrefix), false)
+		}
+	}
+}
+
+// stampAdmitted notes on record key that admission handed a pod a record it
+// restores from alone, at most once a minute per record, off the admission's
+// path: retireShadowing leaves such a record for shadowRetireGrace.
+func (a *Agent) stampAdmitted(key string) {
+	if !a.config.NamespaceGroupCapture || a.kubeClient == nil {
+		return
+	}
+	now := time.Now()
+	if at, ok := admittedStamps.Load(key); ok && now.Sub(at.(time.Time)) < time.Minute {
+		return
+	}
+	admittedStamps.Store(key, now)
+	stamp := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), recordNameWait)
+		defer cancel()
+		patch := fmt.Sprintf(`{"data":{%q:%q}}`, lastAdmittedKey, now.UTC().Format(time.RFC3339))
+		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Patch(ctx, criuGroupConfigMapName(key), types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			admittedStamps.Delete(key)
+			a.log.WithError(err).WithField("criuGroup", key).Debug("CRIU group restore: cannot note the record's admission")
+		}
+	}
+	if stampAdmittedInline {
+		stamp()
+		return
+	}
+	go stamp()
+}
+
+var admittedStamps sync.Map // record key -> last stamp
+
+// stampAdmittedInline stamps on the caller's path; for tests.
+var stampAdmittedInline = false
+
+// considerNamespaceGroupPlaceholder ends the restore of a namespace group
+// placeholder other than its leader that waits in vain: past
+// namespaceGroupPlaceholderWait (its leader never drove the restore), at
+// once when a GPU pod of its namespace runs outside the restore, or when
+// the agent's switch is off. Its group's placeholders are deleted, as for a
+// failed restore, and their replacements start cold.
+func (c *criuAutoRestorer) considerNamespaceGroupPlaceholder(ctx context.Context, pod *corev1.Pod) {
+	if !namespaceGroupPlaceholder(pod) || isCompanion(pod) || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || pod.DeletionTimestamp != nil {
+		return
+	}
+	if o, _, ok := podRank(pod, webhook.CRIUGroupOrdinalAnnotation, webhook.CRIUGroupSizeAnnotation); !ok || o == 0 {
+		return // the leader drives, and ends, the restore itself
+	}
+	key := pod.Annotations[webhook.CRIUGroupAnnotation]
+	var cause error
+	switch {
+	case !c.a.config.NamespaceGroupCapture:
+		cause = fmt.Errorf("%w: the agent's namespace group switch is off", errNamespaceGroupShape)
+	case time.Since(pod.CreationTimestamp.Time) >= namespaceGroupPlaceholderWait:
+		cause = fmt.Errorf("namespace group placeholder not restored after %s (its leader never drove the restore)", namespaceGroupPlaceholderWait)
+	default:
+		pods, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return
+		}
+		cause = c.a.gpuPodOutsideNamespaceGroup(ctx, pods.Items, key)
+	}
+	if cause == nil {
+		return
+	}
+	if _, busy := c.attempted.LoadOrStore("nsgroup-wait/"+string(pod.UID), struct{}{}); busy {
+		return
+	}
+	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key})
+	c.failGroup(ctx, pod, key, false, cause, log)
 }

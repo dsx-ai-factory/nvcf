@@ -103,6 +103,9 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			return
 		}
 		log.WithField("servedFor", restoredServedFor.String()).Info("CRIU restore: the restored pods served; their capture is verified")
+		// A namespace group becomes every configuration's record only now
+		// (criu_namespace_group.go).
+		c.settleNamespaceGroup(ctx, key, true)
 		c.observeVerify(ctx, key, pod, cm.Data, true, "", log)
 	case why != "":
 		c.observeVerify(ctx, key, pod, cm.Data, false, why, log)

@@ -122,7 +122,15 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 		// back to the cachedir, companions start cold.
 		return webhook.CRIUGroup{}, false
 	}
-	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
+	drv := a.keyDriver(ctx)
+	key := criuGroupKeyDriver(uri, scope, drv)
+	if a.config.NamespaceGroupCapture {
+		// The namespace a namespace group was captured in finds it, while
+		// it is verified, through aliases of its own (verifyScope).
+		if g, ok := a.lookupCRIUGroup(ctx, criuGroupKeyDriver(uri, verifyScope(scope, ns), drv)); ok && g.NamespaceGroup && g.VerifyNamespace == ns {
+			return g, true
+		}
+	}
 	// A configuration with an identity pool restores from a slot no pod of
 	// the namespace holds (identity_pool.go); with every slot held, cold.
 	if key = a.poolSlotForRestore(ctx, ns, key, processConfig); key == "" {
@@ -131,6 +139,16 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 	g, ok := a.lookupCRIUGroup(ctx, key)
 	if ok {
 		a.nameRecordLater(key, ns)
+	}
+	if ok && g.NamespaceGroup && !a.config.NamespaceGroupCapture {
+		// The switch is the namespace groups' kill switch: their records
+		// and aliases stay, unused (criu_namespace_group.go).
+		return webhook.CRIUGroup{}, false
+	}
+	if ok && g.Key == key && !g.NamespaceGroup {
+		// A record of the pod's own configuration, no alias: a pod admitted
+		// from it keeps it from being retired for a while (stampAdmitted).
+		a.stampAdmitted(key)
 	}
 	if ok && g.VerifyNamespace != "" && g.VerifyNamespace != ns {
 		// Not verified yet: only its own instance restores from it.

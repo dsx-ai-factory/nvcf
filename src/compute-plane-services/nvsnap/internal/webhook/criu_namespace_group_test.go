@@ -11,6 +11,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 )
 
 // cliquePod is GPU pod idx of Grove PodClique clique: a plain PodClique
@@ -116,5 +120,32 @@ func TestPodCliqueSlot(t *testing.T) {
 		if got := PodCliqueSlot(cliquePod(tc.clique, tc.idx)); got != tc.want {
 			t.Errorf("%q/%q: %q, want %q", tc.clique, tc.idx, got, tc.want)
 		}
+	}
+}
+
+// A rank's slot is claimed last: a pod that fails after the checks (here,
+// its model landing is not available) holds no claim.
+func TestCRIUGroupRestore_NamespaceGroupClaimsLast(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
+	m.CRIUCapture = true
+	pod := ngcFunctionPod()
+	pod.Labels = map[string]string{GroveCliqueLabel: "prefilla", GroveCliquePodIndexLabel: "0"}
+	m.CRIUGroups = func(_ context.Context, ns, uri, _ string) (CRIUGroup, bool) {
+		g := nsGroup()
+		g.Key = "k"
+		return g, true
+	}
+	m.CRIUGroupAdmits = func(context.Context, *corev1.Pod, CRIUGroup) (bool, string) { return true, "" }
+	claimed := 0
+	m.CRIUGroupSlot = func(_ context.Context, _ *corev1.Pod, _ CRIUGroup, slots []int) (int, error) {
+		claimed++
+		return slots[0], nil
+	}
+	if p := m.criuGroupRestorePatches(context.Background(), pod); p != nil {
+		t.Fatalf("admitted as a placeholder without its model landing: %v", p)
+	}
+	if claimed != 0 {
+		t.Errorf("a pod that starts cold claimed its slot %d time(s)", claimed)
 	}
 }
