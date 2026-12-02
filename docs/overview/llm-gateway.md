@@ -704,12 +704,16 @@ The gateway chooses the sticky routing key in this order:
 
 For Responses API follow-up calls, `previous_response_id` does not override the sticky routing key. Continue sending `prompt_cache_key`, `conversation.id`, or the returned `x-multi-turn-session-id` header when the next request needs the same backend affinity.
 
-The gateway accepts a nonempty `prompt_cache_key` of up to 256 bytes without
-control characters. An empty value is ignored. The gateway preserves the raw
-value in the upstream request body and returns it in
-`x-multi-turn-session-id`. The gateway derives a SHA-256 value for the
-internal `x-cache-affinity-key` header. Clients must not send
-`x-cache-affinity-key`.
+The gateway trims leading and trailing whitespace from `prompt_cache_key`,
+`conversation.id`, and the session headers. A value that is empty after the
+trim is ignored. The gateway accepts a session ID of up to 256 bytes without
+control characters. The gateway preserves the raw value in the upstream
+request body and returns the trimmed value in `x-multi-turn-session-id`.
+
+The gateway derives a SHA-256 value from the session ID for the internal
+`x-cache-affinity-key` header. A session ID that the gateway returned, such as
+`mt:v1:payload:<64 hex>`, keeps its value, whether the client sends it back in
+the header or in a body field. Clients must not send `x-cache-affinity-key`.
 
 ```mermaid
 sequenceDiagram
