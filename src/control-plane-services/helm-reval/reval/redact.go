@@ -30,6 +30,11 @@ import (
 // urlSchemeRe finds the start of an http or https URL in error text.
 var urlSchemeRe = regexp.MustCompile(`(?i)https?://`)
 
+// locationHeaderRe finds the Location header value that net/http quotes with
+// %q when it cannot parse a redirect target. The parse error is formatted with
+// %v, so it is not in the error chain, and a relative value has no scheme.
+var locationHeaderRe = regexp.MustCompile(`Location header ("(?:[^"\\]|\\.)*")`)
+
 // unquotedURLTrailer holds punctuation that is left after an unquoted URL
 // when it ends the URL's whitespace-delimited run, such as the closing
 // parenthesis or the colon before an error cause.
@@ -52,7 +57,7 @@ func redactURLQueries(err error) error {
 		return nil
 	}
 	msg := err.Error()
-	redacted := redactURLQueryText(redactURLErrorQueries(msg, err))
+	redacted := redactURLQueryText(redactLocationHeaderQueries(redactURLErrorQueries(msg, err)))
 	if redacted == msg {
 		return err
 	}
@@ -78,6 +83,25 @@ func redactURLErrorQueries(msg string, err error) string {
 	case interface{ Unwrap() []error }:
 		for _, inner := range e.Unwrap() {
 			msg = redactURLErrorQueries(msg, inner)
+		}
+	}
+	return msg
+}
+
+// redactLocationHeaderQueries replaces the query of each Location header value
+// that net/http failed to parse, everywhere msg quotes that value. The
+// url.Parse error repeats the value without its fragment.
+func redactLocationHeaderQueries(msg string) string {
+	for _, m := range locationHeaderRe.FindAllStringSubmatch(msg, -1) {
+		loc, err := strconv.Unquote(m[1])
+		if err != nil {
+			continue
+		}
+		withoutFragment, _, _ := strings.Cut(loc, "#")
+		for _, v := range []string{loc, withoutFragment} {
+			if i := strings.IndexByte(v, '?'); i >= 0 {
+				msg = strings.ReplaceAll(msg, strconv.Quote(v), strconv.Quote(v[:i]+"?REDACTED"))
+			}
 		}
 	}
 	return msg

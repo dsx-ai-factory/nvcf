@@ -137,30 +137,43 @@ func TestRedactURLQueryText(t *testing.T) {
 }
 
 // TestRedactURLQueriesHTTPClientError checks the *url.Error that net/http
-// returns when checkRedirect rejects a redirect whose query holds apostrophes
-// and double quotes. net/http reports the raw Location header, which can be
-// relative.
+// returns when it rejects a redirect whose query holds apostrophes and double
+// quotes. net/http reports the raw Location header, which can be relative.
+// When the Location does not parse, net/http quotes it twice in text that is
+// not in the error chain.
 func TestRedactURLQueriesHTTPClientError(t *testing.T) {
 	const query = `?name='chart'&q="x"&token=` + presignedSecret + `#frag`
+	const reqPath = "/v2/charts/test/blobs/sha256:abc"
+	const notHTTPS = `": redirected requests must use HTTPS, got "http"`
 	tests := []struct {
 		name     string
 		location func(srvURL string) string
-		wantURL  func(srvURL string) string
+		want     func(srvURL string) string
 	}{
 		{
 			name:     "absolute location",
 			location: func(srvURL string) string { return srvURL + "/layer" + query },
-			wantURL:  func(srvURL string) string { return srvURL + "/layer?REDACTED" },
+			want:     func(srvURL string) string { return `Get "` + srvURL + "/layer?REDACTED" + notHTTPS },
 		},
 		{
 			name:     "relative location",
 			location: func(string) string { return "/layer" + query },
-			wantURL:  func(string) string { return "/layer?REDACTED" },
+			want:     func(string) string { return `Get "/layer?REDACTED` + notHTTPS },
 		},
 		{
 			name:     "scheme-relative location",
 			location: func(srvURL string) string { return strings.TrimPrefix(srvURL, "http:") + "/layer" + query },
-			wantURL:  func(srvURL string) string { return strings.TrimPrefix(srvURL, "http:") + "/layer?REDACTED" },
+			want: func(srvURL string) string {
+				return `Get "` + strings.TrimPrefix(srvURL, "http:") + "/layer?REDACTED" + notHTTPS
+			},
+		},
+		{
+			name:     "malformed relative location",
+			location: func(string) string { return "/bad%zz" + query },
+			want: func(srvURL string) string {
+				return `Get "` + srvURL + reqPath + `": failed to parse Location header "/bad%zz?REDACTED": ` +
+					`parse "/bad%zz?REDACTED": invalid URL escape "%zz"`
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -173,7 +186,7 @@ func TestRedactURLQueriesHTTPClientError(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			client := &http.Client{CheckRedirect: checkRedirect}
-			resp, err := client.Get(srv.URL + "/v2/charts/test/blobs/sha256:abc")
+			resp, err := client.Get(srv.URL + reqPath)
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
@@ -182,7 +195,8 @@ func TestRedactURLQueriesHTTPClientError(t *testing.T) {
 			require.Contains(t, err.Error(), presignedSecret, "net/http keeps the raw query in the error text")
 
 			got := redactURLQueries(err)
-			assert.Equal(t, `Get "`+tt.wantURL(srv.URL)+`": redirected requests must use HTTPS, got "http"`, got.Error())
+			assert.Equal(t, tt.want(srv.URL), got.Error())
+			assert.NotContains(t, got.Error(), presignedSecret)
 			assert.ErrorAs(t, got, &uerr, "the error chain is kept")
 			assert.Same(t, err, errors.Unwrap(got))
 		})
