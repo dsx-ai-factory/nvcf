@@ -97,6 +97,14 @@ func (pm *Manager) initializePlugins() {
 	// Build plugin map
 	pluginMap := make(map[PluginKey]types.AuthPlugin)
 
+	// Count the accounts that enable each plugin configuration.
+	accountsPerPlugin := make(map[string]int)
+	for _, account := range pm.config.AccountConfigs {
+		for _, plugin := range account.EnabledPlugins {
+			accountsPerPlugin[plugin.ID]++
+		}
+	}
+
 	// Collect all plugins from all accounts
 	for accountName, account := range pm.config.AccountConfigs {
 		for _, plugin := range account.EnabledPlugins {
@@ -134,6 +142,17 @@ func (pm *Manager) initializePlugins() {
 					zap.String("config_key", plugin.ID),
 					zap.String("type", pluginConfig.PluginType),
 					zap.Error(err),
+				)
+				continue
+			}
+
+			// A plugin that trusts the requested account must not be shared
+			// across accounts unless it binds the account to the identity.
+			if binder, ok := pluginInstance.(types.AccountBinder); ok && !binder.BindsAccount() && accountsPerPlugin[plugin.ID] > 1 {
+				pm.logger.Error("plugin configuration shared across accounts without account binding; skipping",
+					zap.String("account", accountName),
+					zap.String("plugin", plugin.ID),
+					zap.Int("accounts", accountsPerPlugin[plugin.ID]),
 				)
 				continue
 			}

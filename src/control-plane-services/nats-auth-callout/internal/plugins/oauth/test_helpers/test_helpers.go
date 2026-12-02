@@ -175,3 +175,29 @@ func CreateJWTWithAudience(t *testing.T, userID string, scopes []string, audienc
 
 	return tokenString
 }
+
+// CreateJWTWithClaims creates a valid JWT that also carries the given extra
+// claims and expires after ttl.
+func CreateJWTWithClaims(t *testing.T, userID string, scopes []string, ttl time.Duration, extra map[string]any) string {
+	t.Helper()
+	now := time.Now()
+	claims := jwt.MapClaims{
+		"iss":    "https://test-issuer.example.com",
+		"sub":    userID,
+		"aud":    []string{"test-account"},
+		"exp":    now.Add(ttl).Unix(),
+		"nbf":    now.Unix(),
+		"iat":    now.Unix(),
+		"scopes": scopes,
+	}
+	for k, v := range extra {
+		claims[k] = v
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	token.Header["kid"] = testKeyID
+	tokenString, err := token.SignedString(testPrivateKey)
+	if err != nil {
+		t.Fatalf("Failed to sign JWT: %v", err)
+	}
+	return tokenString
+}
