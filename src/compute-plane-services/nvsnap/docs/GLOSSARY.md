@@ -42,7 +42,7 @@ are listed in the generated [reference](REFERENCE.md).
 
 | Word | Meaning |
 |---|---|
-| instance | One serving unit that spans several pods, possibly on several nodes: a StatefulSet, LeaderWorkerSet or Grove group. Captured and restored as one group. |
+| instance | One serving unit, possibly spanning several pods on several nodes: a StatefulSet, LeaderWorkerSet or Grove group. Captured and restored as one group. Each replica of a StatefulSet of Dynamo workers (`-m dynamo.<engine>`) with no multi-node flag is an instance of its own, as a Deployment's replicas are. |
 | member | One pod of an instance. |
 | rank | A member that holds GPUs; its ordinal is its place in the instance. |
 | companion | A member without GPUs that the ranks talk to (an etcd, a NATS, a frontend), captured and restored with them. |
@@ -73,7 +73,7 @@ background.
 
 | Word | Meaning |
 |---|---|
-| model volume | One volume per model per cluster, downloaded once and read by every pod that runs the model (`internal/modelvolume`). |
+| model volume | One volume per model artifact and tenant, downloaded once and read by every pod of that tenant that runs the model (`internal/modelvolume`). |
 | identity | The model a pod will download, as a URI (`hf://`, `ngc://`, `s3://`, `nim://`), decided at admission (`internal/modelid`). |
 | landing | Where a pod finds the model volume: the path the engine already reads, mounted from the volume. |
 | primary | The volume a model or cache set is written to; readers mount read-only views of it. |
