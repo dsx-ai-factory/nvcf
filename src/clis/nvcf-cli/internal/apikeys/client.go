@@ -283,8 +283,9 @@ func trimAttachWarnings(body []byte) []byte {
 }
 
 // RedactKeyValues returns a loggable form of an API Keys service response with
-// every "value" field masked, because that field carries the plaintext key.
-// Bodies that are not JSON are summarized by length only.
+// every field that can carry a credential masked: "value", which holds the
+// plaintext key, and any "token", "secret", or "apiKey" field, matched without
+// regard to case. Bodies that are not JSON are summarized by length only.
 func RedactKeyValues(body []byte) string {
 	var decoded any
 	if err := json.Unmarshal(trimAttachWarnings(body), &decoded); err != nil {
@@ -301,7 +302,7 @@ func maskValueFields(v any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, child := range t {
-			if strings.EqualFold(k, "value") {
+			if isCredentialField(k) {
 				t[k] = "[REDACTED]"
 				continue
 			}
@@ -313,6 +314,18 @@ func maskValueFields(v any) any {
 		}
 	}
 	return v
+}
+
+// credentialFields are response field names that carry credentials.
+var credentialFields = []string{"value", "token", "secret", "apiKey", "api_key"}
+
+func isCredentialField(name string) bool {
+	for _, f := range credentialFields {
+		if strings.EqualFold(name, f) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactBearerToken(value string) string {

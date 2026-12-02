@@ -108,7 +108,7 @@ func redactValueTree(val interface{}, sensitive bool) interface{} {
 		m := make(map[string]interface{}, len(t))
 		for k, v := range t {
 			childSensitive := sensitive || sensitiveKeyRe.MatchString(k) ||
-				(namedSensitive && k == "value")
+				(namedSensitive && strings.EqualFold(k, "value"))
 			m[k] = redactValueTree(v, childSensitive)
 		}
 		return m
@@ -134,13 +134,24 @@ func redactValueTree(val interface{}, sensitive bool) interface{} {
 }
 
 // namesSensitiveEntry reports whether a map is a name/value entry, such as an
-// environment variable, whose name looks sensitive.
+// environment variable, whose name looks sensitive. Field names are matched
+// without regard to case.
 func namesSensitiveEntry(m map[string]interface{}) bool {
-	if _, ok := m["value"]; !ok {
+	hasValue := false
+	for k := range m {
+		if strings.EqualFold(k, "value") {
+			hasValue = true
+			break
+		}
+	}
+	if !hasValue {
 		return false
 	}
-	for _, k := range []string{"name", "key"} {
-		if n, ok := m[k].(string); ok && sensitiveKeyRe.MatchString(n) {
+	for k, v := range m {
+		if !strings.EqualFold(k, "name") && !strings.EqualFold(k, "key") {
+			continue
+		}
+		if n, ok := v.(string); ok && sensitiveKeyRe.MatchString(n) {
 			return true
 		}
 	}

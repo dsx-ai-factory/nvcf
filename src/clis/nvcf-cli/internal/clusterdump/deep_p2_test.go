@@ -253,6 +253,22 @@ func TestRedactValuesMasksNestedSecretValues(t *testing.T) {
 	assert.Equal(t, true, out["enabled"])
 }
 
+func TestRedactValuesMatchesEntryFieldsWithoutCase(t *testing.T) {
+	in := map[string]interface{}{
+		"env": []interface{}{
+			map[string]interface{}{"Name": "TOKEN", "Value": "upper-case-secret-marker"},
+			map[string]interface{}{"KEY": "db_password", "VALUE": "upper-key-secret-marker"},
+			map[string]interface{}{"Name": "LOG_LEVEL", "Value": "debug"},
+		},
+	}
+	b, err := yaml.Marshal(redactValues(in, DumpOptions{Redact: RedactSecrets}))
+	require.NoError(t, err)
+	text := string(b)
+	assert.NotContains(t, text, "upper-case-secret-marker")
+	assert.NotContains(t, text, "upper-key-secret-marker")
+	assert.Contains(t, text, "debug")
+}
+
 func TestRedactManifest(t *testing.T) {
 	manifest := "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s\ndata:\n  token: bG9uZ3NlY3JldHZhbHVlMTIzNDU2Nzg5MGFiYw==\n---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  key: keepme\n"
 	out := redactManifest(manifest, DumpOptions{Redact: RedactSecrets})
