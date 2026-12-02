@@ -136,17 +136,38 @@ public class RegistryMapperService {
         return hostname;
     }
 
+    private static final Pattern PORT_SUFFIX_PATTERN = Pattern.compile(":\\d+$");
+
     /**
      * Returns true only for the Azure Container Registry domain itself or a hostname that
-     * ends with it on a DNS label boundary, such as {@code myregistry.azurecr.io}.
+     * ends with it on a DNS label boundary, such as {@code myregistry.azurecr.io}. A port and
+     * a trailing root dot are ignored.
      */
     public static boolean isAzureRegistryHostname(String hostname) {
-        if (StringUtils.isBlank(hostname)) {
-            return false;
+        var host = toCanonicalHost(hostname);
+        return host != null
+                && (host.equals(AZURE_REGISTRY_GLOBAL_HOSTNAME)
+                        || host.endsWith("." + AZURE_REGISTRY_GLOBAL_HOSTNAME));
+    }
+
+    /**
+     * Returns the lower-case host of a registry hostname or {@code host:port} authority without
+     * the port and without a trailing root dot. Returns null for blank input or input that
+     * carries user info or a path.
+     */
+    static String toCanonicalHost(String hostname) {
+        if (StringUtils.isBlank(hostname)
+                || StringUtils.containsAny(hostname, '@', '/', '\\')) {
+            return null;
         }
-        var host = hostname.toLowerCase(Locale.ROOT);
-        return host.equals(AZURE_REGISTRY_GLOBAL_HOSTNAME)
-                || host.endsWith("." + AZURE_REGISTRY_GLOBAL_HOSTNAME);
+        var host = hostname.trim().toLowerCase(Locale.ROOT);
+        if (!host.startsWith("[")) {
+            host = PORT_SUFFIX_PATTERN.matcher(host).replaceFirst("");
+        }
+        if (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        return host.isEmpty() ? null : host;
     }
 
     public String toCanaryHostname(String hostname) {

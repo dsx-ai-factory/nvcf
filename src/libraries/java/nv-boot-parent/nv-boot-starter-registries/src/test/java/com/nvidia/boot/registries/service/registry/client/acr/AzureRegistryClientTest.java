@@ -31,13 +31,16 @@ import static com.nvidia.boot.registries.util.TestConstants.MOCK_AZURE_REGISTRY_
 import static com.nvidia.boot.registries.util.TestConstants.MOCK_AZURE_REGISTRY_URL;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.boot.mock.azure.MockAcrAuthServer;
 import com.nvidia.boot.mock.oci.MockOciRegistryServer;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -156,8 +159,13 @@ class AzureRegistryClientTest {
 
     @Test
     void validateArtifact_WithNonAzureHostInArtifact_DoesNotSendCredentials() {
+        var exchanges = new AtomicInteger();
+        var builder = WebClientUtils.builder().filter((request, next) -> {
+            exchanges.incrementAndGet();
+            return next.exchange(request);
+        });
         var client =
-                new AzureRegistryClient(WebClientUtils.builder(),
+                new AzureRegistryClient(builder,
                                         "azurecr.io",
                                         MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
                                         null);
@@ -165,6 +173,57 @@ class AzureRegistryClientTest {
                      () -> client.validateArtifact(
                              "myregistry.azurecr.io.example.com/repo/image:1.0",
                              MOCK_ACR_CREDENTIALS));
+        assertThrows(BadRequestException.class,
+                     () -> client.getOciRegistryAuthClient().validateCredential(
+                             "myregistry.azurecr.io.example.com", MOCK_ACR_CREDENTIALS));
+        assertEquals(0, exchanges.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "http://localhost:9107",
+            "http://localhost-acr:9107",
+            "https://127.0.0.1:8443",
+            "http://[::1]:9107",
+            "localhost-acr:9106"
+    })
+    void isLocalOverride_WithLoopbackHosts_ReturnsTrue(String overrideBaseUrl) {
+        assertTrue(AzureRegistryClient.isLocalOverride(overrideBaseUrl));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "https://localhost.example.com",
+            "https://example.com/localhost",
+            "https://localhost-acr.example.com",
+            "https://user@localhost.example.com",
+            "https://azurecr.io",
+            " "
+    })
+    void isLocalOverride_WithOtherHosts_ReturnsFalse(String overrideBaseUrl) {
+        assertFalse(AzureRegistryClient.isLocalOverride(overrideBaseUrl));
+    }
+
+    @Test
+    void getRegistryBaseUrl_WithLookalikeLocalhostOverride_StillChecksHost() {
+        var client =
+                new AzureRegistryClient(WebClientUtils.builder(),
+                                        "https://localhost.example.com",
+                                        MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
+                                        null);
+        assertThrows(BadRequestException.class,
+                     () -> client.getRegistryBaseUrl("myregistry.azurecr.io.example.com"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"myregistry.azurecr.io.", "myregistry.azurecr.io:443"})
+    void getRegistryBaseUrl_WithTrailingDotOrPort_Succeeds(String registryHost) {
+        var client =
+                new AzureRegistryClient(WebClientUtils.builder(),
+                                        TEST_ACR_HOSTNAME,
+                                        MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT,
+                                        TEST_ACR_REGISTRY_BASE_URL);
+        assertEquals("https://" + registryHost, client.getRegistryBaseUrl(registryHost));
     }
 
     @Test

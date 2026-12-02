@@ -27,6 +27,8 @@ import com.nvidia.boot.registries.service.registry.client.oci.OciRegistryClient;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.time.Duration;
+import java.util.Locale;
+import java.util.Set;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -65,6 +67,31 @@ public class AzureRegistryClient extends OciRegistryClient {
         return toRegistryBaseUrl(registryHost, baseUrl);
     }
 
+    private static final Set<String> LOCAL_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
+
+    /**
+     * Returns true when the override URL points at a loopback host. Integration tests use
+     * {@code localhost} or a single-label {@code localhost-<registry>} alias that
+     * {@code RegistryMapperService.toRegistryBaseUrl} rewrites to {@code localhost}.
+     */
+    static boolean isLocalOverride(String overrideBaseUrl) {
+        if (StringUtils.isBlank(overrideBaseUrl)) {
+            return false;
+        }
+        try {
+            var uri = new URI(normalizeUrl(overrideBaseUrl.trim()));
+            var host = uri.getHost();
+            if (host == null || uri.getRawUserInfo() != null) {
+                return false;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            return LOCAL_HOSTS.contains(host)
+                    || (host.startsWith("localhost-") && !host.contains("."));
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
     /**
      * Ensures that a request built from {@code registryHost} can only reach an Azure Container
      * Registry, so registry credentials are never sent to another host. A localhost override
@@ -72,7 +99,7 @@ public class AzureRegistryClient extends OciRegistryClient {
      * {@code RegistryMapperService.toRegistryBaseUrl}.
      */
     static void requireAzureRegistryHost(String registryHost, String overrideBaseUrl) {
-        if (StringUtils.isNotBlank(overrideBaseUrl) && overrideBaseUrl.contains("localhost")) {
+        if (isLocalOverride(overrideBaseUrl)) {
             return;
         }
 
