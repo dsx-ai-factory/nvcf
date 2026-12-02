@@ -554,7 +554,9 @@ func labelSelectorMatches(sel *metav1.LabelSelector, labels map[string]string) b
 		return false
 	}
 	for k, v := range sel.MatchLabels {
-		if labels[k] != v {
+		// An absent label never matches, even when the selector value is "".
+		got, ok := labels[k]
+		if !ok || got != v {
 			return false
 		}
 	}

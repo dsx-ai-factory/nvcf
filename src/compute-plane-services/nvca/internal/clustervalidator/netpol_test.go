@@ -946,6 +946,12 @@ func TestPeerMatches(t *testing.T) {
 	})
 }
 
+func TestLabelSelectorMatches_AbsentLabelIsNotEmptyValue(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"role": ""}}
+	assert.False(t, labelSelectorMatches(sel, map[string]string{"app": "agent"}))
+	assert.True(t, labelSelectorMatches(sel, map[string]string{"app": "agent", "role": ""}))
+}
+
 func TestMatchExpression_UnknownOperator(t *testing.T) {
 	expr := metav1.LabelSelectorRequirement{
 		Key:      "env",
@@ -1165,6 +1171,15 @@ func TestCheckDirection_EndpointPodLabels(t *testing.T) {
 			objects: []runtime.Object{
 				makeRunningPod("api-0", "dst-ns", apiSel),
 				allowFromNSAndPods("src-ns", maintenanceOnly),
+			},
+			wantAllowed: false, wantEgress: true, wantIngress: false,
+		},
+		{
+			name: "peer pod selector for an empty label value does not match an absent label",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", &metav1.LabelSelector{MatchLabels: map[string]string{"role": ""}}),
 			},
 			wantAllowed: false, wantEgress: true, wantIngress: false,
 		},
