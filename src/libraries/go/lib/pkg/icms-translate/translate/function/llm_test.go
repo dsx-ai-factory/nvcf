@@ -553,6 +553,9 @@ func TestSetPylonSwitchDefaults(t *testing.T) {
 		{name: "prerelease of a release without /ready", image: "nvcf/pylon:0.32.1-rc.1", want: calibrationOnly},
 		{name: "gRPC health check", image: "nvcf/pylon:0.33.0", env: map[string]string{"INFERENCE_HEALTH_PROTOCOL": "gRPC"},
 			want: map[string]string{"INFERENCE_HEALTH_PROTOCOL": "gRPC", "PYLON_DO_CALIBRATION": "true"}},
+		{name: "gRPC health check with spaces and upper case", image: "nvcf/pylon:0.33.0",
+			env:  map[string]string{"INFERENCE_HEALTH_PROTOCOL": " GRPC "},
+			want: map[string]string{"INFERENCE_HEALTH_PROTOCOL": " GRPC ", "PYLON_DO_CALIBRATION": "true"}},
 		{name: "overrides turn both off", image: "nvcf/pylon:0.33.0", env: bothOff, want: bothOff},
 		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1", env: bothOn, want: bothOn},
 	}

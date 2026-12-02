@@ -88,17 +88,18 @@ so a version can become `ACTIVE` before its model workers load. The gate holds
 readiness until the function's health check passes. NVCA turns it on for a
 `pylon` image tagged 0.33.0 or later, the first release with `/ready`, unless
 `agent.functionEnvOverrides` sets `PYLON_READINESS_GATE`, so the gate starts
-when the cluster moves to such a `pylon`. For an older release, for a digest
-without a tag, or for a tag that is not a plain version, such as `latest`,
-`v0.33.0`, or a git SHA, NVCA leaves the gate off. A function with a gRPC health
-check gets no gate, because `pylon` has no gRPC prober. To turn the gate off,
-set `PYLON_READINESS_GATE: "false"` there. To turn it on for any image, set
-`"true"`. Any value other than `true` or `false` stops `pylon`. With the gate
-on, `pylon` waits for the declared check, with its path, port, expected status,
-and timeout, before it calibrates and registers. NVCA adds a readiness probe on
-`pylon`'s `/ready`. It returns `200` after `llm-request-router` accepts the
-registration. NVCA runs `pylon` with a reverse tunnel, so `/ready` also waits
-until the tunnel connects.
+when both this NVCA release and such a `pylon` run on the cluster. For an older
+release, for a digest without a tag, or for a tag that is not a plain version,
+such as `latest`, `v0.33.0`, or a git SHA, NVCA leaves the gate off. A
+prerelease tag of 0.33.0 or later, such as `0.33.0-rc.1`, gets the gate. A
+function with a gRPC health check gets no gate, because `pylon` has no gRPC
+prober. To turn the gate off, set `PYLON_READINESS_GATE: "false"` there. To turn
+it on for any image, set `"true"`. Any value other than `true` or `false` stops
+`pylon`. With the gate on, `pylon` waits for the declared check, with its path,
+port, expected status, and timeout, before it calibrates and registers. NVCA
+adds a readiness probe on `pylon`'s `/ready`. It returns `200` after
+`llm-request-router` accepts the registration. NVCA runs `pylon` with a reverse
+tunnel, so `/ready` also waits until the tunnel connects.
 
 Before the gate applies to your LLM functions:
 
@@ -108,10 +109,10 @@ Before the gate applies to your LLM functions:
   `nvcf.sidecars.llm-router-client-image`. If it is empty, NVCA uses a built-in
   image without `/ready`. An older `pylon` exits at startup with an
   `unexpected argument` error.
-- Verify the health check of each LLM function: path, port, expected status,
-  and timeout. Without the gate, nothing calls this check for an LLM function,
-  so a wrong value can go unnoticed. For a Helm function, the `pylon` pod must
-  reach the health port. If the check never passes, new workers of that
+- Verify the health check of each LLM function: path, port, expected status, and
+  timeout. Without the gate, nothing requires this check to pass for an LLM
+  function, so a wrong value can go unnoticed. For a Helm function, the `pylon`
+  pod must reach the health port. If the check never passes, new workers of that
   function stay NotReady, and NVCA removes them when `INFERENCE_READY_TIMEOUT`
   ends. Workers that already run are not affected. To recover, fix the
   function's health check, or set `PYLON_READINESS_GATE: "false"` for the
