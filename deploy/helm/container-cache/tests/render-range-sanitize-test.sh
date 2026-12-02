@@ -76,9 +76,9 @@ if bad:
 PY2
 
 echo "6. routing key still equals the cache key (invariant preserved, new variable)"
-grep -q 'set $cc_hash_key "$request_method|$uri|$arg_versionId|$safe_range"' "$TMP/on.yaml" \
+grep -q 'set $cc_hash_key "ngc|$request_method|$uri|$arg_versionId|$safe_range"' "$TMP/on.yaml" \
   || fail "routing key must equal the proxy_cache_key"
-grep -q 'proxy_cache_key $request_method|$uri|$arg_versionId|$safe_range' "$TMP/on.yaml" \
+grep -q 'proxy_cache_key ngc|$request_method|$uri|$arg_versionId|$safe_range' "$TMP/on.yaml" \
   || fail "cache key must use the sanitized range"
 
 echo "PASS: all malformed-Range sanitization render assertions hold"

@@ -22,8 +22,11 @@ set -euo pipefail
 CHART_DIR="$(cd "$(dirname "$0")/.." && pwd)/deploy"
 LUA_SRC="$CHART_DIR/files/lua/lua-access.lua"
 S3_CONF="$CHART_DIR/files/proxy-cache.conf"
+NUCLEUS_CONF="$CHART_DIR/files/proxy-nucleus-cache.conf"
+NGINX_CONF="$CHART_DIR/files/nginx.conf"
 IMAGE="${OPENRESTY_IMAGE:-openresty/openresty:alpine}"
 PORT_PROXY=18194
+PORT_LFT=18195
 
 command -v docker >/dev/null 2>&1 || { echo "SKIP: docker not available"; exit 0; }
 docker info >/dev/null 2>&1 || { echo "SKIP: docker daemon not reachable"; exit 0; }
@@ -40,9 +43,17 @@ fail() { echo "FAIL: $*" >&2; docker logs "$CONT" 2>&1 | tail -20 >&2 || true; e
 
 # The scope default and the key, exactly as proxy-cache.conf states them.
 # shellcheck disable=SC2016 # literal nginx variables
-key_lines="$(grep -E '^[[:space:]]*(set \$cache_auth_scope |proxy_cache_key \$cache_auth_scope)' "$S3_CONF" || true)"
-[ "$(printf '%s\n' "$key_lines" | grep -c .)" -eq 2 ] \
-  || fail "proxy-cache.conf must set \$cache_auth_scope and lead its S3 cache key with it"
+key_lines="$(grep -E '^[[:space:]]*(set \$cache_auth_scope |proxy_cache_key s3\|\$cache_auth_scope|proxy_(cache_bypass|no_cache) \$disable_cache)' "$S3_CONF" || true)"
+[ "$(printf '%s\n' "$key_lines" | grep -c .)" -eq 4 ] \
+  || fail "proxy-cache.conf must set \$cache_auth_scope, lead its S3 cache key with s3| and it, and gate the cache on \$disable_cache"
+# The Nucleus LFT location shares the proxy_s3 zone. Its key and cache
+# gates, and the map they use, exactly as the chart states them.
+# shellcheck disable=SC2016 # literal nginx text
+lft_lines="$(awk '/location \/omni\/lft/{f=1} f&&/^        }/{exit} f' "$NUCLEUS_CONF" \
+  | grep -E '^[[:space:]]*proxy_(cache_key|cache_bypass|no_cache) ' || true)"
+[ -n "$lft_lines" ] || fail "no LFT cache key found in proxy-nucleus-cache.conf"
+# shellcheck disable=SC2016 # literal nginx text
+unsafe_map="$(awk '/map .*\$cache_key_unsafe/{f=1} f{print} f&&/^        }/{exit}' "$NGINX_CONF")"
 
 mkdir -p "$TMP/lua/resty"
 cp "$LUA_SRC" "$TMP/lua/lua-access.lua"
@@ -120,6 +131,21 @@ http {
     }
   }
 
+$unsafe_map
+
+  # The Nucleus LFT location, reduced to its cache identity, on the same zone.
+  server {
+    listen $PORT_LFT;
+    location /omni/lft {
+      set \$safe_range \$http_range;
+      proxy_cache proxy_s3;
+      proxy_cache_valid 200 206 1h;
+      add_header X-Cache \$upstream_cache_status always;
+$lft_lines
+      proxy_pass http://127.0.0.1;
+    }
+  }
+
   # The S3 cache location, reduced to what decides cache identity and access.
   server {
     listen $PORT_PROXY;
@@ -133,8 +159,6 @@ http {
       set \$disable_cache "0";
       proxy_cache proxy_s3;
       proxy_cache_valid 200 206 1h;
-      proxy_cache_bypass \$disable_cache;
-      proxy_no_cache \$disable_cache;
       add_header X-Cache \$upstream_cache_status always;
 $key_lines
       access_by_lua_file /etc/lua/lua-access.lua;
@@ -145,7 +169,7 @@ $key_lines
 }
 NGINX
 
-docker run --rm -d --name "$CONT" -p "127.0.0.1:$PORT_PROXY:$PORT_PROXY" \
+docker run --rm -d --name "$CONT" -p "127.0.0.1:$PORT_PROXY:$PORT_PROXY" -p "127.0.0.1:$PORT_LFT:$PORT_LFT" \
   -v "$TMP/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro" \
   -v "$TMP/lua:/etc/lua:ro" "$IMAGE" >/dev/null
 
@@ -209,5 +233,20 @@ expect "403 *" "the same URL against the first bucket is checked there" "/privat
 echo "6. a HEAD authorization is tied to the credential that earned it"
 expect "200 *" "HEAD with a valid Authorization header" "/private.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
 expect "403 *" "HEAD with another Authorization header is checked again" "/private.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 bad'
+
+echo "7. an LFT request cannot reach an S3 entry in the shared zone"
+# Header values chosen so the old LFT key text equalled the S3 key of the
+# cached private object: checked||127.0.0.1|GET|/private.bin||||
+lft="http://127.0.0.1:$PORT_LFT/omni/lft/x"
+got="$(curl -sS -o "$TMP/lft-body" -w '%{http_code}' \
+  -H 'Nvcf-Nca-Id: checked||127.0.0.1' -H 'Omniverse-Content-Uid: /private.bin|||' "$lft")"
+if grep -q SECRET "$TMP/lft-body"; then
+  fail "LFT request with crafted headers was served the cached S3 object (status $got)"
+fi
+printf '   ok  crafted LFT headers did not reach the S3 entry (status %s)\n' "$got"
+got="$(curl -sS -o /dev/null -D- -H 'Nvcf-Nca-Id: a|b' -H 'Omniverse-Content-Uid: u' "$lft" | tr -d '\r' \
+  | awk -F': ' 'tolower($1)=="x-cache"{print $2}')"
+[ "$got" = "BYPASS" ] || fail "a key part containing | must bypass the cache, got [$got]"
+echo "   ok  a key part containing | bypasses the cache"
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"

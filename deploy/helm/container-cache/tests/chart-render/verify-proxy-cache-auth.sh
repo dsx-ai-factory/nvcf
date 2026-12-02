@@ -29,14 +29,32 @@ has() { grep -F -q -- "$1" "${OUT_FILE}" || fail "expected pattern not found: $1
 
 echo "Checking the S3 cache key is partitioned by auth scope..."
 has 'set $cache_auth_scope "checked";'
-has 'proxy_cache_key $cache_auth_scope|$bucket_region|$bucket_name|'
+has 'proxy_cache_key s3|$cache_auth_scope|$bucket_region|$bucket_name|'
 has 'ngx.var.cache_auth_scope = "public"'
 
 echo "Checking the S3 access hook refuses the cache when the upstream does not grant access..."
 has 'res.status ~= ngx.HTTP_OK and res.status ~= ngx.HTTP_NOT_MODIFIED'
 
 echo "Checking authenticated Nucleus forward-proxy responses are not stored..."
-has 'proxy_cache_bypass $http_authorization_present;'
-has 'proxy_no_cache $http_authorization_present;'
+has 'proxy_cache_bypass $http_authorization_present $cache_key_unsafe;'
+has 'proxy_no_cache $http_authorization_present $cache_key_unsafe;'
+
+echo "Checking every key in a shared zone starts with its own namespace..."
+# proxy_s3 holds S3 and Nucleus entries and proxy_ngc holds NGC and Hugging
+# Face entries. Without a fixed leading namespace, caller-chosen header values
+# can make one location's key equal another's.
+for ns in s3 lft nucleus ngc hf hfcdn; do
+  has "proxy_cache_key ${ns}|"
+done
+keys="$(grep -E '^[[:space:]]*proxy_cache_key ' "${OUT_FILE}" | grep -v -E 'proxy_cache_key +\$target_host' || true)"
+unprefixed="$(printf '%s\n' "${keys}" | grep -v -E 'proxy_cache_key (s3|lft|nucleus|ngc|hf|hfcdn)\|' || true)"
+[ -z "${unprefixed}" ] || fail "cache keys without a namespace: ${unprefixed}"
+
+echo "Checking header-derived key parts cannot carry the key delimiter..."
+has 'map "$http_nvcf_nca_id$http_omniverse_content_uid$http_if_match$http_range$uri" $cache_key_unsafe'
+has 'proxy_cache_bypass $disable_cache $cache_key_unsafe;'
+has 'proxy_no_cache $disable_cache $cache_key_unsafe;'
+has 'proxy_cache_bypass $cache_key_unsafe;'
+has 'proxy_no_cache $cache_key_unsafe;'
 
 echo "Proxy cache auth checks passed."
