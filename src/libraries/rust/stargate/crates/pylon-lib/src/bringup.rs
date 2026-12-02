@@ -1476,7 +1476,48 @@ mod tests {
         .await;
 
         assert!(!warmed_up);
-        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        // One round at most: the first error reply can arrive before the other request.
+        assert!(requests.load(Ordering::SeqCst) <= 2);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warmup_does_not_wait_for_a_hung_request_after_an_error_reply() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let requests = server_requests.clone();
+                async move {
+                    if requests.fetch_add(1, Ordering::SeqCst) > 0 {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        ))
+        .await;
+
+        let warmed_up = tokio::time::timeout(
+            Duration::from_secs(3),
+            warm_up_for_calibration(
+                &reqwest::Client::new(),
+                server.as_str(),
+                &test_generation(),
+                &CalibrationConfig {
+                    calibration_max_concurrency: 2,
+                    warmup_timeout: Duration::from_secs(10),
+                    ..CalibrationConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("an error reply should end the warm-up without waiting for the hung request");
+
+        assert!(!warmed_up);
+        // One round at most: the first error reply can arrive before the other request.
+        assert!(requests.load(Ordering::SeqCst) <= 2);
         server.shutdown().await;
     }
 

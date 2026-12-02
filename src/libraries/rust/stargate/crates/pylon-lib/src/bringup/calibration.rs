@@ -168,24 +168,42 @@ pub(crate) async fn warm_up_for_calibration(
         let requests = (0..count)
             .map(|_| calibration_request(generation, CALIBRATION_PROMPT_UNITS_FLOOR))
             .collect::<Vec<_>>();
-        let results = futures::future::join_all(requests.iter().map(|request| {
-            send_completion_request(
-                http_client,
-                upstream_http_base_url,
-                Some(remaining),
-                request,
-                GeneratedRequestKind::Calibration,
-                generation,
-                None,
-                false,
-            )
-        }))
-        .await;
-        let errors = results
-            .into_iter()
-            .filter_map(Result::err)
-            .collect::<Vec<_>>();
-        if errors.is_empty() && round_started_at.elapsed() <= warm_round_time {
+        let mut replies = requests
+            .iter()
+            .map(|request| {
+                send_completion_request(
+                    http_client,
+                    upstream_http_base_url,
+                    Some(remaining),
+                    request,
+                    GeneratedRequestKind::Calibration,
+                    generation,
+                    None,
+                    false,
+                )
+            })
+            .collect::<stream::FuturesUnordered<_>>();
+        let mut timeout_error = None;
+        let mut reply_error = None;
+        while let Some(reply) = replies.next().await {
+            match reply {
+                Ok(_) => {}
+                Err(error) if error.is_timeout() => {
+                    timeout_error.get_or_insert(error);
+                }
+                // Another round does not change an error reply, only a cold worker, so
+                // the requests still in flight are dropped instead of awaited.
+                Err(error) => {
+                    reply_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if reply_error.is_some() {
+            last_error = reply_error;
+            break;
+        }
+        if timeout_error.is_none() && round_started_at.elapsed() <= warm_round_time {
             tracing::info!(
                 model_id,
                 requests = count,
@@ -195,12 +213,7 @@ pub(crate) async fn warm_up_for_calibration(
             );
             return true;
         }
-        // Another round does not change an error reply, only a cold worker.
-        let reply_error = errors.iter().position(|error| !error.is_timeout());
-        last_error = errors.into_iter().nth(reply_error.unwrap_or(0));
-        if reply_error.is_some() {
-            break;
-        }
+        last_error = timeout_error;
     }
     tracing::warn!(
         model_id,
