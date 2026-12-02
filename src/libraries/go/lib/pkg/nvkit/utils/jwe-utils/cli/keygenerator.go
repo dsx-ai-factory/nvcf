@@ -97,14 +97,8 @@ Usage:
 			}
 
 			if outFileName != "" {
-				// Write key to file
-				outFile, err := os.Create(outFileName)
-				if err != nil {
-					return fmt.Errorf("error opening output key-file: %+v", err)
-				}
-				defer outFile.Close()
-				if _, err := outFile.WriteString(string(keyBytes)); err != nil {
-					return fmt.Errorf("error writing to output key-file: %+v", err)
+				if err := writeKeyFile(outFileName, keyBytes); err != nil {
+					return err
 				}
 			}
 
@@ -122,6 +116,30 @@ Usage:
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "verbose mode")
 	cmd.Flags().IntVarP(&keyLen, "key-len", "", defaultKeyLen, "key length")
 	return cmd
+}
+
+// keyFileMode keeps key-set files readable and writable by their owner only.
+const keyFileMode os.FileMode = 0o600
+
+// writeKeyFile writes the key set with owner-only permissions. The mode is set
+// on new files and tightened on existing files before any key material is written.
+func writeKeyFile(name string, keyBytes []byte) error {
+	outFile, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, keyFileMode)
+	if err != nil {
+		return fmt.Errorf("error opening output key-file: %w", err)
+	}
+	if err := outFile.Chmod(keyFileMode); err != nil {
+		_ = outFile.Close()
+		return fmt.Errorf("error setting output key-file permissions: %w", err)
+	}
+	if _, err := outFile.Write(keyBytes); err != nil {
+		_ = outFile.Close()
+		return fmt.Errorf("error writing to output key-file: %w", err)
+	}
+	if err := outFile.Close(); err != nil {
+		return fmt.Errorf("error closing output key-file: %w", err)
+	}
+	return nil
 }
 
 // GenerateKey returns securely generated random key.
