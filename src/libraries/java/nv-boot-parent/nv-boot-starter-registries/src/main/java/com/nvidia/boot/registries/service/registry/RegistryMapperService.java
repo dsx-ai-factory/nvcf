@@ -30,6 +30,8 @@ import tools.jackson.databind.json.JsonMapper;
 import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.registries.service.registry.dto.AccessKeyCredentials;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -37,6 +39,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -286,12 +289,37 @@ public class RegistryMapperService {
                 authBaseUrl : normalizeUrl(registryHost);
     }
 
-    public static String toRegistryBaseUrl(String registryHost, String overrideBaseUrl) {
-        if (StringUtils.isBlank(overrideBaseUrl) || !overrideBaseUrl.contains("localhost")) {
-            return "https://" + registryHost;
-        } else {
-            return toRegistryBaseUrl(overrideBaseUrl);
+    private static final Set<String> LOCAL_OVERRIDE_HOSTS = Set.of("localhost", "127.0.0.1", "[::1]");
+
+    /**
+     * Returns true when a configured base URL override points at a loopback host and is therefore
+     * applied by {@link #toRegistryBaseUrl(String, String)} instead of the request's registry
+     * host. Integration tests use {@code localhost} or a single-label {@code localhost-<registry>}
+     * alias that {@link #toRegistryBaseUrl(String)} rewrites to {@code localhost}.
+     */
+    public static boolean isLocalOverride(String overrideBaseUrl) {
+        if (StringUtils.isBlank(overrideBaseUrl)) {
+            return false;
         }
+        try {
+            var uri = new URI(normalizeUrl(overrideBaseUrl.trim()));
+            var host = uri.getHost();
+            if (host == null || uri.getRawUserInfo() != null) {
+                return false;
+            }
+            host = host.toLowerCase(Locale.ROOT);
+            return LOCAL_OVERRIDE_HOSTS.contains(host)
+                    || (host.startsWith("localhost-") && !host.contains("."));
+        } catch (URISyntaxException e) {
+            return false;
+        }
+    }
+
+    public static String toRegistryBaseUrl(String registryHost, String overrideBaseUrl) {
+        if (isLocalOverride(overrideBaseUrl)) {
+            return toRegistryBaseUrl(overrideBaseUrl.trim());
+        }
+        return "https://" + registryHost;
     }
 
     public static String toRegistryBaseUrl(String baseUrl) {
