@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -96,6 +98,9 @@ func TestRestoreOverlayAPIsRefuseAnotherTenantsCapture(t *testing.T) {
 			&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant-b", Name: "p", UID: "tenant-b-uid"}},
 		)
 		a.config.RootfsCapture.CacheDir = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(a.config.RootfsCapture.CacheDir, hash, "tree", "volumes", "v"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		a.prepJobs = NewPrepJobManager(&fakePreparer{}, nil)
 		return a
 	}
@@ -122,5 +127,52 @@ func TestRestoreOverlayAPIsRefuseAnotherTenantsCapture(t *testing.T) {
 				t.Fatalf("status %d, want 403: %s", rr.Code, rr.Body.String())
 			}
 		})
+	}
+}
+
+// A capture's tree holds its workload's symlinks. The overlay's lower
+// directory is resolved before it is authorized and mounted: one that
+// leads into another capture's tree, or out of the cache, is refused, and
+// a lowerDir hint is authorized as the capture it really reaches.
+func TestOverlayLowerDirFollowsSymlinksBeforeAuthorizing(t *testing.T) {
+	root := t.TempDir()
+	a, b := "aaaa", "bbbb"
+	for _, d := range []string{
+		filepath.Join(root, a, "tree", "volumes", "real"),
+		filepath.Join(root, b, "tree", "volumes", "secret"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(root, b, "tree", "volumes", "secret"), filepath.Join(root, a, "tree", "volumes", "tob")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, a, "tree", "volumes", "host")); err != nil {
+		t.Fatal(err)
+	}
+	ag := &Agent{}
+	ag.config.RootfsCapture.CacheDir = root
+	req := func(name string) PrepareOverlayRequest {
+		return PrepareOverlayRequest{PodUID: "ns_p", CaptureHash: a,
+			Volume: checkpointstore.VolumeMeta{Name: name, MountPath: "/" + name, Type: "emptyDir"}}
+	}
+
+	if _, err := ag.resolveOverlayLowerDir(t.Context(), req("real")); err != nil {
+		t.Fatalf("a capture's own directory: %v", err)
+	}
+	for _, name := range []string{"tob", "host"} {
+		if lower, err := ag.resolveOverlayLowerDir(t.Context(), req(name)); err == nil {
+			t.Fatalf("%s: lowerDir resolved to %s, want refused", name, lower)
+		}
+	}
+	hint := PrepareOverlayRequest{PodUID: "ns_p", LowerDirHint: filepath.Join(root, a, "tree", "volumes", "tob"),
+		Volume: checkpointstore.VolumeMeta{Name: "x", MountPath: "/x"}}
+	lower, err := ag.resolveOverlayLowerDir(t.Context(), hint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ag.overlayCaptureHash(hint, lower); got != b {
+		t.Fatalf("a hint through a link is authorized as capture %q, want %q", got, b)
 	}
 }

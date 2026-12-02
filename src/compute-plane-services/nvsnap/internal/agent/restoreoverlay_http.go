@@ -150,7 +150,7 @@ func (a *Agent) resolveOverlayLowerDir(_ context.Context, req PrepareOverlayRequ
 		if !underRoot(root, req.LowerDirHint) {
 			return "", fmt.Errorf("lowerDir %q is outside the cache root %q", req.LowerDirHint, root)
 		}
-		return req.LowerDirHint, nil
+		return resolveCaptureTree(root, req.LowerDirHint, "")
 	}
 	if req.CaptureHash == "" {
 		return "", errors.New("either lowerDir or captureHash is required")
@@ -162,7 +162,36 @@ func (a *Agent) resolveOverlayLowerDir(_ context.Context, req PrepareOverlayRequ
 	if !ok {
 		return "", fmt.Errorf("cannot derive lower subpath for volume %+v", req.Volume)
 	}
-	return filepath.Join(root, req.CaptureHash, "tree", subdir), nil
+	return resolveCaptureTree(root, filepath.Join(root, req.CaptureHash, "tree", subdir), req.CaptureHash)
+}
+
+// resolveCaptureTree resolves every symlink in lower, the overlay's lower
+// directory, and returns the result only if it is still inside the tree
+// of one capture under the cache root: of capture hash when hash is set.
+// A capture's tree holds its workload's files, symlinks among them, and
+// the kernel follows them when it mounts the overlay: a link to another
+// capture's tree or to a host directory would otherwise be mounted under
+// the authorization of the capture that holds the link. The cache is the
+// agent's own and a committed capture does not change, so the resolved
+// path is the one the mount uses.
+func resolveCaptureTree(root, lower, hash string) (string, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve cache root: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(lower)
+	if err != nil {
+		return "", fmt.Errorf("resolve lowerDir: %w", err)
+	}
+	rel, err := filepath.Rel(realRoot, resolved)
+	if err != nil {
+		return "", fmt.Errorf("lowerDir %q: %w", lower, err)
+	}
+	parts := strings.SplitN(filepath.ToSlash(rel), "/", 3)
+	if len(parts) < 2 || parts[0] == ".." || parts[0] == "." || parts[1] != "tree" || (hash != "" && parts[0] != hash) {
+		return "", fmt.Errorf("lowerDir %q resolves to %q, outside the capture's tree", lower, resolved)
+	}
+	return resolved, nil
 }
 
 // underRoot reports whether path resolves to root itself or something beneath
@@ -332,6 +361,9 @@ func (a *Agent) overlayCaptureHash(req PrepareOverlayRequest, lower string) stri
 	root := a.config.RootfsCapture.CacheDir
 	if local, ok := a.captureBackend.(interface{ Root() string }); ok {
 		root = local.Root()
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolvedRoot
 	}
 	rel, err := filepath.Rel(root, lower)
 	if err != nil {
