@@ -41,13 +41,11 @@ import (
 
 const (
 	defaultNVCFURL    = "api.nvcf.svc.cluster.local:8080"
-	defaultNVCTURL    = "nvct-api.nvcf.svc.cluster.local:8080"
 	defaultSISURL     = "api.sis.svc.cluster.local:8080"
 	defaultServerPort = "8300"
 	defaultStaticDir  = "static"
 
 	nvcfURL    = "NVCF_URL"
-	nvctURL    = "NVCT_URL"
 	sisURL     = "SIS_URL"
 	serverPort = "SERVER_PORT"
 	staticDir  = "STATIC_DIR"
@@ -181,16 +179,14 @@ func main() {
 	}
 
 	// One reverse proxy per upstream. SetURL leaves the request path unchanged,
-	// so /v2/nvcf/... -> NVCF, /v1/nvct/... -> NVCT, /v1/si/... -> the cluster API.
+	// so /v2/nvcf/... -> NVCF and /v1/si/... -> the cluster API.
 	nvcfURL := &url.URL{Scheme: "http", Host: utils.GetEnvOr(nvcfURL, defaultNVCFURL)}
-	nvctURL := &url.URL{Scheme: "http", Host: utils.GetEnvOr(nvctURL, defaultNVCTURL)}
 	sisURL := &url.URL{Scheme: "http", Host: utils.GetEnvOr(sisURL, defaultSISURL)}
 
-	nvcfProxy := newProxy(nvcfURL, tokenWatcher.NVCFToken, logger)
-	router.Handle("/v2/nvcf/accounts", nvcfProxy)
-	router.Handle("/v2/nvcf/accounts/", nvcfProxy)
-	router.Handle("/v1/nvct/accounts/", newProxy(nvctURL, tokenWatcher.NVCTToken, logger))
-	router.Handle("/v1/si/accounts/", newProxy(sisURL, tokenWatcher.SISToken, logger))
+	registerAPIProxies(router,
+		newProxy(nvcfURL, tokenWatcher.NVCFToken, logger),
+		newProxy(sisURL, tokenWatcher.SISToken, logger),
+	)
 
 	// Liveness probe: respond 200 to GET /status with no upstream dependency.
 	router.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
@@ -225,6 +221,41 @@ func main() {
 	defer tokenWatcher.Wait()
 	if err := server.Shutdown(context.Background()); err != nil {
 		logger.Fatal().Err(err).Msg("Failed to shutdown server")
+	}
+}
+
+// nvcfAPIRoutes and sisAPIRoutes are the only upstream reads the SPA issues
+// (see spec/). The proxies attach a privileged service token, so the BFF
+// forwards exactly these operations instead of whole account subtrees. Add a
+// pattern here in the same change that adds the endpoint to spec/.
+var (
+	nvcfAPIRoutes = []string{
+		"GET /v2/nvcf/accounts",
+		"GET /v2/nvcf/accounts/{ncaId}/functions",
+		"GET /v2/nvcf/accounts/{ncaId}/functions/{functionId}/versions/{functionVersionId}",
+		"GET /v2/nvcf/accounts/{ncaId}/deployments",
+		"GET /v2/nvcf/accounts/{ncaId}/deployments/functions/{functionId}/versions/{functionVersionId}",
+	}
+	sisAPIRoutes = []string{
+		"GET /v1/si/accounts/{ncaId}/clusters",
+		"GET /v1/si/accounts/{ncaId}/clusters/{clusterId}",
+	}
+	// apiPrefixes answer 404 for any other path under an upstream API, rather
+	// than falling through to the SPA's index.html.
+	apiPrefixes = []string{"/v2/nvcf/", "/v1/nvct/", "/v1/si/"}
+)
+
+// registerAPIProxies routes the allowlisted API reads to their upstream proxies
+// and rejects every other path under the proxied API prefixes.
+func registerAPIProxies(router *http.ServeMux, nvcf, sis http.Handler) {
+	for _, pattern := range nvcfAPIRoutes {
+		router.Handle(pattern, nvcf)
+	}
+	for _, pattern := range sisAPIRoutes {
+		router.Handle(pattern, sis)
+	}
+	for _, prefix := range apiPrefixes {
+		router.Handle(prefix, http.NotFoundHandler())
 	}
 }
 

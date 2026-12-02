@@ -39,7 +39,10 @@ go_binary(
 
 go_test(
     name = "server_test",
-    srcs = ["main_test.go"],
+    srcs = [
+        "main_test.go",
+        "routes_test.go",
+    ],
     embed = [":server_lib"],
 )
 
