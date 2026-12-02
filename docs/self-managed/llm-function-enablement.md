@@ -75,15 +75,17 @@ Calibration adds about 5 to 15 seconds per model name to worker startup. Unless
 the function has no other registered worker, a request then gets `404` with
 `no_eligible_candidates`.
 
-Before each model's measurement, `pylon` sends 4 unmeasured warm-up requests at
-once, so a slow first request on a new engine does not cut the measurement
-short. A frontend that spreads requests in flight across its workers warms up to
-4 workers this way; with more workers, some can stay cold. This adds the
-first-request time to startup, once per model.
+Before each model's measurement, `pylon` sends rounds of 4 unmeasured warm-up
+requests at once until one round is fast, at most 4 rounds. A slow first request
+on each new model worker then does not cut the measurement short. This adds the
+first-request time to startup, once per model. If the rounds or the warm-up time
+run out first, for example with many workers behind one round-robin frontend, a
+cold worker can still end the first step, and that model starts at 100.
 
 To change the time limit for each calibration load step, 5 seconds by default,
-set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. For the warm-up, 60 seconds
-by default, set `PYLON_BRINGUP_WARMUP_TIMEOUT_MS`. `PYLON_DO_CALIBRATION` must
+set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` in `agent.functionEnvOverrides`. To
+change the total time for the warm-up, 60 seconds by default, set
+`PYLON_BRINGUP_WARMUP_TIMEOUT_MS` there too. `PYLON_DO_CALIBRATION` must
 be `true` or `false`, and the time limits must be positive numbers of
 milliseconds. The overrides apply to every LLM function on the cluster, so an
 invalid value stops `pylon` on every new LLM worker there. They apply to worker

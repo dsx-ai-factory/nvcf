@@ -2675,8 +2675,9 @@ mod tests {
             Some("model-a")
         );
         control_plane.assert_no_calls();
-        // One permit for the warm-up request and one for the measured ramp request.
-        upstream.calibration_release.add_permits(2);
+        // Each failed warm-up round retries, up to 4 rounds of one request, and
+        // then the measured ramp request gets the last permit.
+        upstream.calibration_release.add_permits(5);
         let error = match startup.await.expect("pylon startup task should not panic") {
             Ok(runtime) => {
                 runtime.shutdown(ShutdownCause::Signal).await;

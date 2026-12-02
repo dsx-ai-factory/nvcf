@@ -177,7 +177,8 @@ metrics! {
         gauge stats_capability("model_stats_capability", "Binary gauge for observed stats capability labels by model", ["model", "capability"]);
         gauge stats_source("model_stats_source", "Binary gauge for observed stats source labels by model", ["model", "source"]);
         gauge advertised_status("model_advertised_status", "Current model status advertised to each stargate router; the active status label is 1 and other status labels are 0", ["router", "model", "status"]);
-        histogram calibration_duration_ms("model_calibration_duration_ms", "Per-generation calibration duration, warm-up request and traffic ramp, in milliseconds by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
+        histogram calibration_duration_ms("model_calibration_duration_ms", "Per-generation calibration traffic-ramp duration in milliseconds by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
+        histogram calibration_warmup_duration_ms("model_calibration_warmup_duration_ms", "Calibration warm-up duration in milliseconds per initialization attempt by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
         counter canary_results_total("model_canary_results_total", "Health canary decisions by model, bringup phase, and result", ["model", "phase", "result"]);
     }
     retry {
@@ -454,6 +455,17 @@ impl PylonMetrics {
         outcome: CalibrationOutcome,
     ) {
         self.calibration_duration_ms
+            .with_label_values(&[model_id, outcome.as_str()])
+            .observe(duration.as_secs_f64() * 1_000.0);
+    }
+
+    pub(crate) fn observe_model_calibration_warmup_duration(
+        &self,
+        model_id: &str,
+        duration: Duration,
+        outcome: CalibrationOutcome,
+    ) {
+        self.calibration_warmup_duration_ms
             .with_label_values(&[model_id, outcome.as_str()])
             .observe(duration.as_secs_f64() * 1_000.0);
     }

@@ -276,13 +276,15 @@ it cannot hit the prefix cache. Duplicate engine events for calibration IDs are
 ignored. Pylon logs the current stats at timeout without reinjecting them.
 Later valid runtime samples continue updating either unpinned distribution.
 
-Before each model's ramp, Pylon sends `--calibration-max-concurrency`
-unobserved warm-up requests at once, at the first step's prompt size, so a slow
-first request on a new engine does not end the first load step. A frontend that
-spreads requests in flight across its workers warms that many workers. Each
-request's limit is `--bringup-warmup-timeout-ms` (60 seconds by default). On
-failure or timeout Pylon logs a warning and runs the ramp.
-`pylon_model_calibration_duration_ms` includes the warm-up.
+Before each model's ramp, Pylon sends rounds of `--calibration-max-concurrency`
+unobserved warm-up requests at once, at the first step's prompt size, until one
+round completes within the load-step timeout. A slow first request on a new
+engine then does not end the first load step, also when a round-robin frontend
+sends the next request to another cold worker. At most 4 rounds run, within
+`--bringup-warmup-timeout-ms` in total (60 seconds by default). If no round
+completes in time, Pylon logs a warning and runs the ramp.
+`pylon_model_calibration_warmup_duration_ms` records the warm-up;
+`pylon_model_calibration_duration_ms` covers the ramp only.
 
 With both `--do-calibration` and `--initial-input-tps`, Pylon calibrates each
 model, one at a time, including models discovered later. A 429, 503, or 529
