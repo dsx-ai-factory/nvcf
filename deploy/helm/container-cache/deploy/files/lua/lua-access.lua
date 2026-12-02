@@ -30,7 +30,12 @@ Requires the following Lua shared dictionaries to be declared in NGINX conf:
 
 Requires the following NGINX conf variables:
     - `cache_ttl`: Time to live for the head request cache.
-    - `disable_cache`: Set to '1' when the access check couldn't be performed.
+    - `disable_cache`: Set to '1' when the access check couldn't be performed
+      or the upstream did not grant access.
+    - `cache_auth_scope` (optional): Set to 'public' for a GET that carries no
+      credentials and is therefore not checked upstream. Include it in the
+      cache key, with a default other than 'public', so such a request can only
+      be served an entry that was itself fetched without credentials.
 
 Usage:
 This script should be included in the NGINX conf using the `access_by_lua_file` directive.
@@ -189,6 +194,14 @@ local function access_upstream_resource()
         ngx.header = res.headers
         ngx.log(ngx.WARN, "request forbidden")
         return ngx.exit(res.status)
+    elseif res.status ~= ngx.HTTP_OK and res.status ~= ngx.HTTP_NOT_MODIFIED then
+        -- Anything else (400 for a malformed signature, 401, 404, a redirect,
+        -- a 5xx) does not show that these credentials may read this object,
+        -- so the cache must neither serve nor store this request. It goes to
+        -- the upstream, which answers it with its own status.
+        ngx.log(ngx.WARN, "access not confirmed by upstream (status ", res.status, "); cache bypassed")
+        disable_cache_on_error()
+        return res.status
     else
         return res.status
     end
@@ -303,6 +316,11 @@ end
 local function handle_normal_get_request()
     if is_public_url() then
         -- For public URLs, let NGINX core handle the request (e.g., serve from cache).
+        -- Nothing was checked, so mark the request for the public part of
+        -- the cache: entries fetched with credentials stay out of its reach.
+        if ngx.var.cache_auth_scope ~= nil then
+            ngx.var.cache_auth_scope = "public"
+        end
         return
     else
         access_upstream_resource()

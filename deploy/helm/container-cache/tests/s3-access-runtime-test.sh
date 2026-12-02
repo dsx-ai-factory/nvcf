@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Behavioural test for files/lua/lua-access.lua and the S3 cache key in
+# files/proxy-cache.conf. Runs the real access hook inside OpenResty, with the
+# cache-key lines copied from proxy-cache.conf, in front of a mock S3 origin
+# that serves one private and one public object.
+#
+# The property under test: the shared S3 cache never serves an object to a
+# request the origin would refuse. In particular, a request without a
+# signature must not be served a private object that an earlier presigned
+# request stored, and a request the origin rejects for any reason other than
+# 403 must not be served from the cache either.
+#
+#   bash tests/s3-access-runtime-test.sh
+#
+# Requires docker. Skips cleanly when docker is unavailable. The OpenResty test
+# image has no lua-resty-http, so a minimal HTTP/1.0 client stands in for it;
+# the access decisions under test are all in lua-access.lua.
+set -euo pipefail
+CHART_DIR="$(cd "$(dirname "$0")/.." && pwd)/deploy"
+LUA_SRC="$CHART_DIR/files/lua/lua-access.lua"
+S3_CONF="$CHART_DIR/files/proxy-cache.conf"
+IMAGE="${OPENRESTY_IMAGE:-openresty/openresty:alpine}"
+PORT_PROXY=18194
+
+command -v docker >/dev/null 2>&1 || { echo "SKIP: docker not available"; exit 0; }
+docker info >/dev/null 2>&1 || { echo "SKIP: docker daemon not reachable"; exit 0; }
+[ -f "$LUA_SRC" ] || { echo "FAIL: $LUA_SRC missing" >&2; exit 1; }
+
+TMP="$(mktemp -d)"
+CONT="ccs3access-$$"
+cleanup() {
+  docker rm -f "$CONT" >/dev/null 2>&1 || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+fail() { echo "FAIL: $*" >&2; docker logs "$CONT" 2>&1 | tail -20 >&2 || true; exit 1; }
+
+# The scope default and the key, exactly as proxy-cache.conf states them.
+# shellcheck disable=SC2016 # literal nginx variables
+key_lines="$(grep -E '^[[:space:]]*(set \$cache_auth_scope |proxy_cache_key \$cache_auth_scope)' "$S3_CONF" || true)"
+[ "$(printf '%s\n' "$key_lines" | grep -c .)" -eq 2 ] \
+  || fail "proxy-cache.conf must set \$cache_auth_scope and lead its S3 cache key with it"
+
+mkdir -p "$TMP/lua/resty"
+cp "$LUA_SRC" "$TMP/lua/lua-access.lua"
+
+cat > "$TMP/lua/resty/http.lua" <<'LUA'
+-- Minimal stand-in for lua-resty-http: plain HTTP/1.0, status and headers.
+local _M = {}
+local mt = { __index = _M }
+function _M.new() return setmetatable({}, mt) end
+function _M.request_uri(_, url, opts)
+  local host, port, path = url:match("^http://([^/:]+):?(%d*)(.*)$")
+  if not host then return nil, "unsupported url " .. url end
+  local sock = ngx.socket.tcp()
+  local ok, err = sock:connect(host, tonumber(port) or 80)
+  if not ok then return nil, err end
+  local lines = { (opts.method or "GET") .. " " .. path .. " HTTP/1.0", "Host: " .. host }
+  for k, v in pairs(opts.headers or {}) do
+    local lk = string.lower(k)
+    if lk ~= "host" and lk ~= "connection" then
+      if type(v) == "table" then v = v[1] end
+      lines[#lines + 1] = k .. ": " .. v
+    end
+  end
+  sock:send(table.concat(lines, "\r\n") .. "\r\n\r\n")
+  local status_line = sock:receive("*l")
+  local headers = {}
+  while true do
+    local l = sock:receive("*l")
+    if not l or l == "" then break end
+    local k, v = l:match("^([^:]+):%s*(.*)$")
+    if k then headers[k] = v end
+  end
+  sock:close()
+  return { status = tonumber(status_line and status_line:match(" (%d%d%d)")), headers = headers }
+end
+return _M
+LUA
+
+cat > "$TMP/nginx.conf" <<NGINX
+worker_processes 1;
+events {}
+error_log /dev/stderr warn;
+http {
+  lua_package_path "/etc/lua/?.lua;;";
+  lua_shared_dict head_request_cache 1m;
+  lua_shared_dict presigned_url_cache 1m;
+  lua_shared_dict lock_by_request_uri_table 1m;
+  proxy_cache_path /tmp/cache levels=1:2 keys_zone=proxy_s3:10m use_temp_path=off;
+  access_log off;
+
+  # Mock S3. /private.bin needs a good signature or Authorization header;
+  # a signature without X-Amz-Date is malformed (400); /public.bin is open.
+  server {
+    listen 80;
+    location / {
+      content_by_lua_block {
+        local args = ngx.req.get_uri_args()
+        local sig = args["X-Amz-Signature"]
+        if ngx.var.uri == "/public.bin" then ngx.print("PUBLIC") return end
+        if ngx.var.uri ~= "/private.bin" then return ngx.exit(404) end
+        if sig and not args["X-Amz-Date"] then return ngx.exit(400) end
+        if sig == "good" or ngx.var.http_authorization == "AWS4-HMAC-SHA256 good" then
+          if ngx.var.http_if_modified_since then return ngx.exit(304) end
+          ngx.print("SECRET")
+          return
+        end
+        return ngx.exit(403)
+      }
+    }
+  }
+
+  # The S3 cache location, reduced to what decides cache identity and access.
+  server {
+    listen $PORT_PROXY;
+    location / {
+      set \$cache_ttl 60;
+      set \$bucket_region "";
+      set \$bucket_name "bucket";
+      set \$filtered_args "";
+      set \$request_range \$http_range;
+      set \$upstream_last_modified "";
+      set \$disable_cache "0";
+      proxy_cache proxy_s3;
+      proxy_cache_valid 200 206 1h;
+      proxy_cache_bypass \$disable_cache;
+      proxy_no_cache \$disable_cache;
+      add_header X-Cache \$upstream_cache_status always;
+$key_lines
+      access_by_lua_file /etc/lua/lua-access.lua;
+      proxy_set_header Host \$host;
+      proxy_pass http://127.0.0.1;
+    }
+  }
+}
+NGINX
+
+docker run --rm -d --name "$CONT" -p "127.0.0.1:$PORT_PROXY:$PORT_PROXY" \
+  -v "$TMP/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro" \
+  -v "$TMP/lua:/etc/lua:ro" "$IMAGE" >/dev/null
+
+base="http://127.0.0.1:$PORT_PROXY"
+# Readiness on a path the origin answers 404, which is not cached, so the
+# cases below start from an empty cache.
+ready() { [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/ready" 2>/dev/null)" = 404 ]; }
+for _ in $(seq 1 25); do
+  ready && break
+  sleep 0.4
+done
+ready || fail "proxy did not come up"
+
+now="$(date -u +%Y%m%dT%H%M%SZ)"
+signed="X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=$now&X-Amz-Expires=3600&X-Amz-Signature"
+
+# request <path?query> [curl args...] -> "status cache body"
+request() {
+  local url="$base$1"; shift
+  local out hdr
+  hdr="$TMP/h"
+  out="$(curl -sS -D "$hdr" "$@" "$url")"
+  printf '%s %s %s' \
+    "$(awk 'NR==1{print $2}' "$hdr")" \
+    "$(tr -d '\r' < "$hdr" | awk -F': ' 'tolower($1)=="x-cache"{print $2}')" \
+    "$out"
+}
+expect() { # want, why, path, curl args...
+  local want=$1 why=$2; shift 2
+  local got
+  got="$(request "$@")"
+  # shellcheck disable=SC2254 # want is a glob pattern
+  case "$got" in
+    $want) printf '   ok  %-60s -> %s\n' "$1" "$got" ;;
+    *) fail "$1: expected [$want], got [$got] -- $why" ;;
+  esac
+}
+
+echo "1. a valid presigned request is served and cached"
+expect "200 MISS SECRET" "first presigned fetch goes to the origin" "/private.bin?$signed=good"
+expect "200 HIT SECRET"  "repeat presigned fetch is a cache hit"     "/private.bin?$signed=good"
+
+echo "2. requests the origin would refuse never get the cached object"
+expect "403 *"  "no signature: must not be served the presigned entry" "/private.bin"
+expect "403 *"  "forged signature is checked upstream"                 "/private.bin?$signed=bad"
+expect "400 *"  "malformed signature (origin 400) must not fall through to the cache" \
+  "/private.bin?X-Amz-Signature=bad"
+expect "403 *"  "wrong Authorization header is checked upstream" "/private.bin" -H 'Authorization: AWS4-HMAC-SHA256 bad'
+
+echo "3. a valid Authorization header is served from the cache"
+expect "200 HIT SECRET" "header-signed request shares the checked entry" "/private.bin" -H 'Authorization: AWS4-HMAC-SHA256 good'
+
+echo "4. public objects are still shared without credentials"
+expect "200 MISS PUBLIC" "first unsigned fetch of a public object" "/public.bin"
+expect "200 HIT PUBLIC"  "repeat unsigned fetch is a cache hit"    "/public.bin"
+
+echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
