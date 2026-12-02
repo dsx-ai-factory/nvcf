@@ -61,19 +61,25 @@ fi
 preview_workspace="$(mktemp -d)"
 git clone --quiet --shared --no-checkout "$repo_root" "$preview_workspace/source"
 git -C "$preview_workspace/source" remote set-url origin "$(git remote get-url origin)"
-# The docs tree may come from a pull request. Copy file contents, not links,
-# and only links that resolve inside the source checkout, so nothing outside
-# it (runner files, credentials) can be pulled into a preview.
-source_real="$(pwd -P)"
+# The docs tree may come from a pull request. Copy it with links kept as
+# links, then check every link in the copy: each must resolve, through any
+# chain of links, to a regular file or directory inside the copied docs/ or
+# fern/ tree. A link that leaves it or
+# dangles stops the preview. Links found through a directory link are in the
+# copy too, so they are checked as well.
+cp -RP docs fern "$preview_workspace/source/"
+workspace_real="$(cd "$preview_workspace/source" && pwd -P)"
 while IFS= read -r -d '' link; do
   target="$(realpath "$link" 2>/dev/null || true)"
   case "$target" in
-    "$source_real"/*) [ -e "$target" ] && continue ;;
+    "$workspace_real"/docs/*|"$workspace_real"/fern/*)
+      if [ -f "$target" ] || [ -d "$target" ]; then
+        continue
+      fi ;;
   esac
-  echo "Symlink $link points outside the source checkout or nowhere; refusing to preview." >&2
+  echo "Symlink ${link#"$workspace_real"/} does not resolve to a file or directory inside docs/ or fern/; refusing to preview." >&2
   exit 1
-done < <(find docs fern -type l -print0)
-cp -RL docs fern "$preview_workspace/source/"
+done < <(find "$workspace_real/docs" "$workspace_real/fern" -type l -print0)
 if [ -n "${DOCS_PREVIEW_CONFIG:-}" ]; then
   cp "$DOCS_PREVIEW_CONFIG" "$preview_workspace/source/fern/docs.yml"
 else

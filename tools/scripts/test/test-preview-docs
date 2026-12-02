@@ -125,8 +125,24 @@ ln -s "$workdir/outside.txt" docs/outside.md
 status=0
 DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/symlink.txt" 2>&1 || status=$?
 [ "$status" -ne 0 ] || { echo 'preview followed a symlink out of the source checkout'; exit 1; }
-grep -q 'points outside the source checkout' "$workdir/symlink.txt"
+grep -q 'does not resolve to a file or directory inside docs/ or fern/' "$workdir/symlink.txt"
 rm docs/outside.md
+# A directory link that stays inside the checkout but leads to a link out of
+# it: the nested link must be checked too.
+mkdir -p linkdir
+ln -s "$workdir/outside.txt" linkdir/outside.md
+ln -s ../linkdir docs/link
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/nested.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a link nested behind a directory link'; exit 1; }
+rm docs/link
+mkdir -p docs/sub
+ln -s "$workdir/outside.txt" docs/sub/outside.md
+ln -s sub docs/link
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/nested2.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a nested link out of the docs tree'; exit 1; }
+rm -r docs/link docs/sub linkdir
 ln -s ../fern/candidate.yml docs/inside.md
 (cd "$workdir" && TOOL_ROOT="$workdir/trusted" DOCS_PREVIEW_SOURCE="$SOURCE_REPO" DOCS_PREVIEW_SKIP_COMMENT=1 \
   "$workdir/trusted/tools/ci/preview-docs" > "$workdir/inside.txt" 2>&1) \
