@@ -340,16 +340,17 @@ func run(ctx context.Context, s streamer, opts options, k8sServerHost string) (e
 // decodeJWKS decodes a JWK Set one key at a time. A key that go-jose rejects,
 // such as an RSA key above jose.MaxRSAModulusBits or an unsupported curve, is
 // skipped with a warning so it does not invalidate the other keys in the set.
-// It fails only when the set has keys and none of them are usable.
-func decodeJWKS(in io.Reader) ([]jose.JSONWebKey, error) {
+// It returns the decoded keys and a fixed rejection reason for each skipped key.
+func decodeJWKS(in io.Reader) ([]jose.JSONWebKey, []string, error) {
 	var raw struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	if err := decodeJSON(in, &raw); err != nil {
-		return nil, fmt.Errorf("decode JWKS: %v", err)
+		return nil, nil, fmt.Errorf("decode JWKS: %v", err)
 	}
 
 	keys := make([]jose.JSONWebKey, 0, len(raw.Keys))
+	var rejected []string
 	for i, rawKey := range raw.Keys {
 		var jwk jose.JSONWebKey
 		if err := jwk.UnmarshalJSON(rawKey); err != nil {
@@ -358,28 +359,32 @@ func decodeJWKS(in io.Reader) ([]jose.JSONWebKey, error) {
 				KeyType string `json:"kty"`
 			}
 			_ = json.Unmarshal(rawKey, &meta)
-			log.Printf("skipping unusable JWK at index %d (kid %q, kty %q): %s", i, meta.KeyID, meta.KeyType, oauth.JWKRejectionReason(err))
+			reason := oauth.JWKRejectionReason(err)
+			log.Printf("skipping unusable JWK at index %d (kid %q, kty %q): %s", i, meta.KeyID, meta.KeyType, reason)
+			rejected = append(rejected, reason)
 			continue
 		}
 		keys = append(keys, jwk)
 	}
 
-	if len(raw.Keys) > 0 && len(keys) == 0 {
-		return nil, fmt.Errorf("decode JWKS: none of the %d keys are usable", len(raw.Keys))
-	}
-	return keys, nil
+	return keys, rejected, nil
 }
 
+// jwksToPEMStrs converts the public keys in a JWK Set to PEM strings. An empty
+// set yields no PEMs. A nonempty set that yields no public keys is an error, so
+// the export never writes a configuration without validation keys.
 func jwksToPEMStrs(in io.Reader) ([]string, error) {
-	keys, err := decodeJWKS(in)
+	keys, rejected, err := decodeJWKS(in)
 	if err != nil {
 		return nil, err
 	}
 
+	notPublic := 0
 	var pemStrs []string
 	for _, jwk := range keys {
 		if !jwk.IsPublic() {
 			log.Println("JWK is not public:", jwk.KeyID)
+			notPublic++
 			continue
 		}
 
@@ -398,6 +403,15 @@ func jwksToPEMStrs(in io.Reader) ([]string, error) {
 			return nil, fmt.Errorf("encode PEM block for key %q: %v", jwk.KeyID, err)
 		}
 		pemStrs = append(pemStrs, strings.TrimSpace(buf.String()))
+	}
+
+	if total := len(keys) + len(rejected); total > 0 && len(pemStrs) == 0 {
+		reasons := "none"
+		if len(rejected) > 0 {
+			reasons = strings.Join(rejected, "; ")
+		}
+		return nil, fmt.Errorf("JWKS has no usable public keys: %d keys, %d rejected (%s), %d not public",
+			total, len(rejected), reasons, notPublic)
 	}
 
 	return pemStrs, nil

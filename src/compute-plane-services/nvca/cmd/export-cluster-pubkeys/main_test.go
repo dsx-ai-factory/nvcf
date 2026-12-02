@@ -204,7 +204,86 @@ func TestJWKSToPEMStrs_SkipsUnusableKeys(t *testing.T) {
 	require.NoError(t, err)
 	_, err = jwksToPEMStrs(bytes.NewReader(allBad))
 	require.Error(t, err)
-	assert.True(t, strings.Contains(err.Error(), "none of the 2 keys are usable"), err.Error())
+	assert.True(t, strings.Contains(err.Error(), "no usable public keys: 2 keys, 2 rejected"), err.Error())
+}
+
+func TestJWKSToPEMStrs_NoUsablePublicKeys(t *testing.T) {
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	goodJWK, err := json.Marshal(jose.JSONWebKey{Key: &goodKey.PublicKey, KeyID: "good", Algorithm: "RS256", Use: "sig"})
+	require.NoError(t, err)
+
+	secret := []byte("symmetric-secret-0123456789abcdef")
+	octJWK, err := json.Marshal(jose.JSONWebKey{Key: secret, KeyID: "hmac", Algorithm: "HS256", Use: "sig"})
+	require.NoError(t, err)
+
+	coord := base64.RawURLEncoding.EncodeToString(make([]byte, 24))
+	rejectedJWK, err := json.Marshal(map[string]string{"kty": "EC", "kid": "unsupported-curve", "crv": "P-192", "x": coord, "y": coord})
+	require.NoError(t, err)
+
+	keySet := func(keys ...json.RawMessage) []byte {
+		body, err := json.Marshal(map[string][]json.RawMessage{"keys": keys})
+		require.NoError(t, err)
+		return body
+	}
+
+	tests := []struct {
+		name     string
+		body     []byte
+		wantPEMs int
+		wantErr  string
+	}{
+		{
+			name:    "rejected key and symmetric key",
+			body:    keySet(rejectedJWK, octJWK),
+			wantErr: "JWKS has no usable public keys: 2 keys, 1 rejected (unsupported key type, curve, or key size), 1 not public",
+		},
+		{
+			name:    "only symmetric key",
+			body:    keySet(octJWK),
+			wantErr: "JWKS has no usable public keys: 1 keys, 0 rejected (none), 1 not public",
+		},
+		{
+			name:     "rejected key and valid RSA key",
+			body:     keySet(rejectedJWK, goodJWK),
+			wantPEMs: 1,
+		},
+		{
+			name:     "rejected, symmetric, and valid RSA keys",
+			body:     keySet(rejectedJWK, octJWK, goodJWK),
+			wantPEMs: 1,
+		},
+		{
+			name: "empty key set",
+			body: keySet(),
+		},
+		{
+			name: "missing keys member",
+			body: []byte(`{}`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pemStrs, err := jwksToPEMStrs(bytes.NewReader(tt.body))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Equal(t, tt.wantErr, err.Error())
+				assert.NotContains(t, err.Error(), base64.RawURLEncoding.EncodeToString(secret))
+				assert.Nil(t, pemStrs)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, pemStrs, tt.wantPEMs)
+			if tt.wantPEMs > 0 {
+				block, _ := pem.Decode([]byte(pemStrs[0]))
+				require.NotNil(t, block)
+				pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+				require.NoError(t, err)
+				assert.True(t, goodKey.PublicKey.Equal(pub))
+			}
+		})
+	}
 }
 
 func TestRunWithMockStreamer(t *testing.T) {
