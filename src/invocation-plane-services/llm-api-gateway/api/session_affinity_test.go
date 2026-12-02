@@ -93,6 +93,29 @@ func TestApplyResponsesSessionAffinityPrefersPromptCacheKeyOverConversation(t *t
 	}
 }
 
+func TestApplyResponsesSessionAffinityWhitespaceOnlyPromptCacheKeyFallsBackToConversation(t *testing.T) {
+	t.Parallel()
+
+	ctx := newSessionAffinityTestContext()
+	ctx.Request().Header.Set(HeaderMultiTurnSessionID, "header-session")
+	promptCacheKey := "   "
+	conversationID := "conversation-session"
+	request := &openairesponses.CreateRequest{
+		PromptCacheKey: &promptCacheKey,
+		Conversation:   &openairesponses.Conversation{ID: &conversationID},
+	}
+
+	if err := applyResponsesSessionAffinity(ctx, request); err != nil {
+		t.Fatalf("applyResponsesSessionAffinity: %v", err)
+	}
+
+	reqCtx := ctx.RequestContext()
+	if reqCtx.SessionSource != sessionAffinitySourceConv || reqCtx.SessionID != conversationID {
+		t.Fatalf("session = %q from %q, want %q from %q",
+			reqCtx.SessionID, reqCtx.SessionSource, conversationID, sessionAffinitySourceConv)
+	}
+}
+
 func TestApplyResponsesSessionAffinityPassesThroughPromptCacheKeyIssuedByGateway(t *testing.T) {
 	t.Parallel()
 

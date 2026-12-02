@@ -706,12 +706,13 @@ For Responses API follow-up calls, `previous_response_id` does not override the 
 
 The gateway trims leading and trailing whitespace from `prompt_cache_key`,
 `conversation.id`, `x-multi-turn-session-id`, and `x-claude-code-session-id`.
-A value that is empty after the trim is ignored. The gateway accepts a session ID of up to 256 bytes without
-control characters. The gateway preserves the raw value in the upstream
-request body and returns the trimmed value in `x-multi-turn-session-id`.
+A value that is empty after the trim is ignored. The gateway accepts a
+session ID of up to 256 bytes without control characters. The gateway
+preserves the raw value in the upstream request body and returns the trimmed
+value in `x-multi-turn-session-id`.
 
 The gateway derives a SHA-256 value from the session ID for the internal
-`x-cache-affinity-key` header. A session ID in a form that the gateway issues,
+`x-cache-affinity-key` header. A session ID in a form that the gateway derives,
 `mt:v1:payload:<hex>` or `mt:v1:session:<hex>` with 64 lowercase hex digits,
 is used unchanged, so a returned ID keeps its affinity when the client resends
 it in the header or in a body field. Clients must not send
