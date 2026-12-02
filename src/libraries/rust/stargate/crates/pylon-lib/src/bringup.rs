@@ -1042,7 +1042,7 @@ mod tests {
         let request_ids = Arc::new(Mutex::new(Vec::new()));
         let calibration_blocked = Arc::new(Notify::new());
         let base_url = spawn_test_server(TestServerState {
-            completions_before_block: Some(Arc::new(AtomicUsize::new(3))),
+            completions_before_block: Some(Arc::new(AtomicUsize::new(4))),
             calibration_blocked: Some(calibration_blocked.clone()),
             request_ids: Some(request_ids.clone()),
             ..TestServerState::default()
@@ -1226,7 +1226,7 @@ mod tests {
             // The warm-up gives up first, and the ramp still runs.
             ("warm-up times out", Some(100.0), Duration::from_millis(100)),
         ] {
-            let server = spawn_cold_server(Duration::from_millis(300), 3).await;
+            let server = spawn_cold_server(Duration::from_millis(600), 3).await;
 
             let (result, input_tps) = run_test_calibration_with(
                 server.as_str(),

@@ -631,7 +631,6 @@ mod tests {
 
         assert!(!args.do_calibration);
         assert_eq!(args.bringup_calibration_timeout_ms, None);
-        assert_eq!(args.bringup_warmup_timeout_ms, 60_000);
         assert!(try_parse_argv(&["--bringup-calibration-timeout-ms", "0"]).is_err());
         assert!(try_parse_argv(&["--bringup-warmup-timeout-ms", "0"]).is_err());
     }

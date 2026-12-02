@@ -78,7 +78,8 @@ the function has no other registered worker, a request then gets `404` with
 Before each model's measurement, `pylon` sends one warm-up request that it does
 not measure. The first request on a new engine can be slow, for example while
 the GPU compiles kernels, and the warm-up keeps that time out of the
-measurement. Startup takes longer by that first-request time, once per model.
+measurement. Startup takes longer by that first-request time, once per model,
+and at most by the warm-up time limit.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. To change the time limit for

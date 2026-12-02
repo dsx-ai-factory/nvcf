@@ -1305,6 +1305,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn calibration_warmup_limit_comes_from_its_flag() {
+        let args = <Args as Parser>::try_parse_from([
+            "pylon",
+            "--upstream-http-base-url",
+            "http://127.0.0.1:8090/",
+            "--do-calibration",
+            "--bringup-warmup-timeout-ms",
+            "2500",
+        ])
+        .expect("arguments should parse");
+
+        let Ok(ModelInitialization::Calibration(config)) = model_initialization_from_args(&args)
+        else {
+            panic!("expected a calibration plan");
+        };
+        assert_eq!(config.warmup_timeout, Duration::from_millis(2_500));
+    }
+
     fn runtime_args(
         upstream: &str,
         stargate: SocketAddr,

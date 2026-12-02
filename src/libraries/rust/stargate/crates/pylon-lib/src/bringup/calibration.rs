@@ -174,6 +174,8 @@ async fn send_warmup_request(
         Err(error) => tracing::warn!(
             model_id,
             duration_ms,
+            timed_out = error.is_timeout(),
+            timeout_ms = timeout.as_millis() as u64,
             error = %error,
             "calibration warm-up request failed; starting the ramp"
         ),
