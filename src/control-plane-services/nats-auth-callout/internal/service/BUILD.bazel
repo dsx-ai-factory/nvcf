@@ -52,6 +52,7 @@ alias(
 go_test(
     name = "service_test",
     srcs = [
+        "auth_expiry_test.go",
         "auth_metrics_test.go",
         "auth_test.go",
         "connection_test.go",
@@ -65,6 +66,7 @@ go_test(
         "@com_github_nats_io_nats_go//:nats_go",
         "@com_github_nats_io_nats_server_v2//server",
         "@com_github_nats_io_nats_server_v2//test",
+        "@com_github_nats_io_nkeys//:nkeys",
         "@com_github_prometheus_client_golang//prometheus/testutil",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_zap//:zap",

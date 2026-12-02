@@ -46,6 +46,7 @@ type AuthHandler struct {
 	logger        *zap.Logger
 	signingKey    nkeys.KeyPair
 	tracer        trace.Tracer
+	now           func() time.Time
 }
 
 // NewAuthHandler creates a new authentication handler
@@ -55,6 +56,7 @@ func NewAuthHandler(pm *plugins.Manager, logger *zap.Logger, signingKey nkeys.Ke
 		logger:        logger,
 		signingKey:    signingKey,
 		tracer:        otel.Tracer(tracerName),
+		now:           time.Now,
 	}
 }
 
@@ -162,11 +164,20 @@ func (ah *AuthHandler) generateJWTFromResult(req *jwt.AuthorizationRequest, resu
 		uc.Name = result.UserID
 	}
 
-	// Set expiration
-	now := time.Now()
+	// Set expiration. The session ends at the earlier of TTL from now and the
+	// absolute expiry the plugin reported, rounded down to whole seconds.
+	now := ah.now()
 	uc.IssuedAt = now.Unix()
 	if result.TTL > 0 {
 		uc.Expires = now.Add(result.TTL).Unix()
+	}
+	if !result.ExpiresAt.IsZero() {
+		if expires := result.ExpiresAt.Unix(); uc.Expires == 0 || expires < uc.Expires {
+			uc.Expires = expires
+		}
+		if uc.Expires <= now.Unix() {
+			return "", types.NewAuthError(types.ErrTypeUnauthorized, "credential expired", 401)
+		}
 	}
 	uc.NotBefore = now.Unix()
 

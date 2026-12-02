@@ -39,6 +39,7 @@ func TestAuthenticate_SessionTTLFollowsTokenExpiry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Greater(t, result.TTL, 9*time.Minute)
 	assert.LessOrEqual(t, result.TTL, 10*time.Minute)
+	assert.WithinDuration(t, time.Now().Add(10*time.Minute), result.ExpiresAt, 2*time.Second)
 }
 
 func TestSessionTTL_NeverOutlivesToken(t *testing.T) {

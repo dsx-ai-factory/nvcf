@@ -164,6 +164,7 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 		Account:     request.Account,
 		Permissions: permissions,
 		TTL:         ttl,
+		ExpiresAt:   claims.ExpiresAt.Time,
 	}, nil
 }
 
