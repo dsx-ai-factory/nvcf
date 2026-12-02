@@ -464,6 +464,26 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			validate:   assertPylonSwitchesOn,
 		},
 		{
+			name: "gRPC health check gets calibration but no readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.33.1",
+				"INFERENCE_PORT":             "8080",
+				"INFERENCE_HEALTH_PROTOCOL":  "gRPC",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults-grpc",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "true", envMap["PYLON_DO_CALIBRATION"])
+				assert.NotContains(t, envMap, "PYLON_READINESS_GATE")
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
+			},
+		},
+		{
 			name: "cluster overrides turn both switches off",
 			ls:   &LaunchSpecification{},
 			allEnvSet: map[string]string{
@@ -529,6 +549,10 @@ func TestSetPylonSwitchDefaults(t *testing.T) {
 		{name: "release without /ready", image: "nvcf/pylon:0.32.1", want: calibrationOnly},
 		{name: "non-semver tag", image: "nvcf/pylon:latest", want: calibrationOnly},
 		{name: "digest only", image: "nvcf/pylon@sha256:0be1b80d", want: calibrationOnly},
+		{name: "v-prefixed tag", image: "nvcf/pylon:v0.33.0", want: calibrationOnly},
+		{name: "prerelease of a release without /ready", image: "nvcf/pylon:0.32.1-rc.1", want: calibrationOnly},
+		{name: "gRPC health check", image: "nvcf/pylon:0.33.0", env: map[string]string{"INFERENCE_HEALTH_PROTOCOL": "gRPC"},
+			want: map[string]string{"INFERENCE_HEALTH_PROTOCOL": "gRPC", "PYLON_DO_CALIBRATION": "true"}},
 		{name: "overrides turn both off", image: "nvcf/pylon:0.33.0", env: bothOff, want: bothOff},
 		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1", env: bothOn, want: bothOn},
 	}

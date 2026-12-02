@@ -63,16 +63,17 @@ const (
 	llmWorkerShutdownAllowance   = 5 * time.Second
 	llmInferenceExitAllowance    = 60 * time.Second
 
-	// On unless the function or cluster environment sets them; operators turn
-	// them off per cluster through functionEnvOverrides.
+	// setPylonSwitchDefaults fills these when the function and cluster
+	// environment leave them unset; functionEnvOverrides wins.
 	llmCalibrationEnv   = "PYLON_DO_CALIBRATION"
 	llmReadinessGateEnv = "PYLON_READINESS_GATE"
 	llmReadinessPath    = "/ready"
 )
 
-// The first Pylon release with /ready. An older Pylon answers 404 there, so its
-// worker never becomes Ready, and it rejects --readiness-gate.
-var pylonReadinessGateMinVersion = semver.MustParse("0.33.0")
+// The first Pylon release with /ready, including its prereleases. An older
+// Pylon answers 404 there, so its worker never becomes Ready, and it rejects
+// --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.33.0-0")
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
 // derived from the inference stop pause.
@@ -162,20 +163,22 @@ func upstreamHealthPath(allEnvSet map[string]string) string {
 	return path
 }
 
-// setPylonSwitchDefaults turns on calibration and, for a Pylon with /ready,
-// the readiness gate, unless the function or cluster environment sets them.
+// setPylonSwitchDefaults turns on calibration and, for a Pylon with /ready and
+// an HTTP health check, the readiness gate, unless the function or cluster
+// environment sets them. Pylon has no gRPC prober, so a gRPC check gets no gate.
 func setPylonSwitchDefaults(envSet map[string]string, pylonImage string) {
 	if _, set := envSet[llmCalibrationEnv]; !set {
 		envSet[llmCalibrationEnv] = "true"
 	}
-	if _, set := envSet[llmReadinessGateEnv]; !set && canPylonImageServeReady(pylonImage) {
+	isGRPCHealthCheck := strings.EqualFold(strings.TrimSpace(envSet["INFERENCE_HEALTH_PROTOCOL"]), "grpc")
+	if _, set := envSet[llmReadinessGateEnv]; !set && !isGRPCHealthCheck && canPylonImageServeReady(pylonImage) {
 		envSet[llmReadinessGateEnv] = "true"
 	}
 }
 
 // canPylonImageServeReady reports whether the image tag, with any digest
-// removed, is a semver release at or above pylonReadinessGateMinVersion, or a
-// prerelease of one. Other tags, such as a git SHA or latest, report false.
+// removed, is a semver version at or above pylonReadinessGateMinVersion. Other
+// tags, such as a git SHA, latest, or v0.33.0, report false.
 func canPylonImageServeReady(image string) bool {
 	reference, _, _ := strings.Cut(image, "@")
 	// The repository path can hold a registry port, so the tag follows the
@@ -186,11 +189,7 @@ func canPylonImageServeReady(image string) bool {
 	if err != nil {
 		return false
 	}
-	release, err := version.SetPrerelease("")
-	if err != nil {
-		return false
-	}
-	return !release.LessThan(pylonReadinessGateMinVersion)
+	return !version.LessThan(pylonReadinessGateMinVersion)
 }
 
 // llmWorkerReadinessProbe gates the llm-worker container, and so the function
