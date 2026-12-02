@@ -165,8 +165,10 @@ func writeDumpTree(d Dump, sink fileSink) error {
 }
 
 // pathSegment turns a name reported by the cluster into a single safe path
-// component. Separators and NUL become "_", and the empty, "." and ".."
-// names are replaced so a component can never address a parent directory.
+// component. Separators and NUL become "_", the empty, "." and ".." names are
+// replaced so a component can never address a parent directory, and Windows
+// reserved device names (con, nul, com1, ...) get a "_" suffix so the bundle
+// can be written and extracted on Windows.
 func pathSegment(name string) string {
 	switch name {
 	case "", ".":
@@ -174,13 +176,48 @@ func pathSegment(name string) string {
 	case "..":
 		return "__"
 	}
-	return strings.Map(func(r rune) rune {
+	seg := strings.Map(func(r rune) rune {
 		switch r {
 		case '/', '\\', 0:
 			return '_'
 		}
 		return r
 	}, name)
+	return avoidWindowsReservedName(seg)
+}
+
+// avoidWindowsReservedName appends "_" to the stem of seg when Windows treats
+// it as a device name. Windows ignores case and any extension, and trims
+// trailing spaces and dots, when it checks device names.
+func avoidWindowsReservedName(seg string) string {
+	stem, rest := seg, ""
+	if i := strings.IndexByte(seg, '.'); i >= 0 {
+		stem, rest = seg[:i], seg[i:]
+	}
+	if isWindowsReservedName(strings.TrimRight(stem, " ")) {
+		return stem + "_" + rest
+	}
+	return seg
+}
+
+func isWindowsReservedName(stem string) bool {
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len(stem) == 4 {
+		prefix := strings.ToUpper(stem[:3])
+		if (prefix == "COM" || prefix == "LPT") && stem[3] >= '0' && stem[3] <= '9' {
+			return true
+		}
+	}
+	if r := []rune(stem); len(r) == 4 {
+		prefix := strings.ToUpper(string(r[:3]))
+		if (prefix == "COM" || prefix == "LPT") && strings.ContainsRune("\u00b9\u00b2\u00b3", r[3]) {
+			return true
+		}
+	}
+	return false
 }
 
 // renderICMSSummary formats the ICMSRequest triage table.

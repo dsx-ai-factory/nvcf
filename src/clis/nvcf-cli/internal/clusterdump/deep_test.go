@@ -372,15 +372,25 @@ func TestRenderDirectoryDoesNotFollowSymlinkOutOfRoot(t *testing.T) {
 
 func TestPathSegment(t *testing.T) {
 	for in, want := range map[string]string{
-		"ok":      "ok",
-		"":        "_",
-		".":       "_",
-		"..":      "__",
-		"a/b":     "a_b",
-		`a\b`:     "a_b",
-		"../x":    ".._x",
-		"a\x00b":  "a_b",
-		"..yaml.": "..yaml.",
+		"ok":        "ok",
+		"":          "_",
+		".":         "_",
+		"..":        "__",
+		"a/b":       "a_b",
+		`a\b`:       "a_b",
+		"../x":      ".._x",
+		"a\x00b":    "a_b",
+		"..yaml.":   "..yaml.",
+		"con":       "con_",
+		"NUL":       "NUL_",
+		"aux.yaml":  "aux_.yaml",
+		"com1":      "com1_",
+		"LPT9":      "LPT9_",
+		"com\u00b9": "com\u00b9_",
+		"prn .x":    "prn _.x",
+		"console":   "console",
+		"com10":     "com10",
+		"nullable":  "nullable",
 	} {
 		assert.Equal(t, want, pathSegment(in), in)
 	}

@@ -34,7 +34,7 @@ func RenderDirectory(dir string, d Dump) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 
 	return writeDumpTree(d, func(rel string, body []byte) error {
 		name := filepath.FromSlash(rel)
