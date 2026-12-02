@@ -44,6 +44,10 @@ type Config struct {
 	AccountClaim string `mapstructure:"account_claim,omitempty" yaml:"account_claim,omitempty"`
 }
 
+// minSessionTTL is the shortest NATS session issued for a token that is still
+// accepted inside the validation leeway.
+const minSessionTTL = time.Second
+
 // OAuthPlugin implements OAuth2 JWT Bearer token authentication.
 type OAuthPlugin struct {
 	config  *Config
@@ -156,6 +160,7 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 		UserID:      claims.Subject,
 		Account:     request.Account,
 		Permissions: permissions,
+		TTL:         sessionTTL(claims.ExpiresAt.Time, time.Now()),
 	}, nil
 }
 
@@ -163,6 +168,15 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 // token claim.
 func (p *OAuthPlugin) BindsAccount() bool {
 	return p.config.AccountClaim != ""
+}
+
+// sessionTTL bounds the NATS session to the OAuth token lifetime.
+func sessionTTL(expiresAt, now time.Time) time.Duration {
+	ttl := expiresAt.Sub(now)
+	if ttl < minSessionTTL {
+		return minSessionTTL
+	}
+	return ttl
 }
 
 // validateJWT validates the JWT token using keyfunc and parser options.

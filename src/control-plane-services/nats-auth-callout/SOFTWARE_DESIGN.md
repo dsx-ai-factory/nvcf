@@ -160,11 +160,12 @@ config:
 3. Plugin verifies issuer, audience, and expiration
 4. If `account_claim` is set, plugin checks that the requested account is listed in that claim
 5. Plugin maps OAuth2 scopes to NATS permissions
-6. Returns user identity and permissions
+6. Returns user identity and permissions, with a NATS user JWT that expires with the OAuth token
 
 The plugin manager does not register an OAuth configuration that is enabled for
 more than one account unless `account_claim` is set, because the account comes
-from the client request.
+from the client request. NATS sessions end when the OAuth token expires, so
+clients must present a fresh token when they reconnect.
 
 **Key Features**:
 
