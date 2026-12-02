@@ -2941,6 +2941,31 @@ func TestEncodeAgentConfig_ConfiguresSelfHostedControlPlaneEndpoints(t *testing.
 	assert.Equal(t, "nats.gateway.example.test", got.Agent.NATSHostOverride)
 }
 
+func TestEncodeAgentConfig_NATSAllowPlaintextTokenAuth(t *testing.T) {
+	decode := func(t *testing.T, data []byte) bool {
+		t.Helper()
+		var got struct {
+			Agent struct {
+				NATSAllowPlaintextTokenAuth bool `yaml:"NATSAllowPlaintextTokenAuth"`
+			} `yaml:"agent"`
+		}
+		require.NoError(t, yaml.Unmarshal(data, &got))
+		return got.Agent.NATSAllowPlaintextTokenAuth
+	}
+
+	data, err := encodeAgentConfig(nvcaconfig.Config{}, nvcaconfig.Config{},
+		ptr.To("nats://nats.gateway.example.test:4222"), agentHostOverrides{})
+	require.NoError(t, err)
+	assert.False(t, decode(t, data))
+	assert.NotContains(t, string(data), "NATSAllowPlaintextTokenAuth")
+
+	data, err = encodeAgentConfig(nvcaconfig.Config{}, nvcaconfig.Config{},
+		ptr.To("nats://nats.gateway.example.test:4222"),
+		agentHostOverrides{NATSAllowPlaintextTokenAuth: true})
+	require.NoError(t, err)
+	assert.True(t, decode(t, data))
+}
+
 func TestEncodeAgentConfig_MergesBYOOConfig(t *testing.T) {
 	mergeCfg := nvcaconfig.Config{
 		Agent: nvcaconfig.AgentConfig{

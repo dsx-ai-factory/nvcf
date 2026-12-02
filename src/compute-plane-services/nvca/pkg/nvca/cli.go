@@ -69,6 +69,7 @@ type agentHostOverrides struct {
 	ICMSHostHeaderOverride             string `yaml:"icmsHostHeaderOverride"`
 	HelmReValServiceHostHeaderOverride string `yaml:"helmReValServiceHostHeaderOverride"`
 	NATSHostOverride                   string `yaml:"NATSHostOverride"`
+	NATSAllowPlaintextTokenAuth        bool   `yaml:"NATSAllowPlaintextTokenAuth"`
 }
 
 func readAgentHostOverrides(configFile string) (agentHostOverrides, error) {
@@ -165,6 +166,7 @@ func newCobraCommand(
 				},
 				NATSURL:                                 cfg.Agent.NATSURL,
 				NATSHostOverride:                        hostOverrides.NATSHostOverride,
+				NATSAllowPlaintextTokenAuth:             hostOverrides.NATSAllowPlaintextTokenAuth,
 				NCAId:                                   cfg.Cluster.NCAID,
 				ClusterName:                             cfg.Cluster.Name,
 				ClusterID:                               cfg.Cluster.ID,

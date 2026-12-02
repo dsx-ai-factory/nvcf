@@ -19,6 +19,8 @@ package nats
 
 import (
 	"crypto/tls"
+	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
@@ -44,4 +46,62 @@ func natsHostOverrideOptions(natsURL, host string) []natsgo.Option {
 	default:
 		return nil
 	}
+}
+
+// checkTokenTransport rejects NATS server URLs that would send a bearer token
+// in plaintext to a host outside the cluster. tls:// and wss:// URLs are
+// always accepted. nats:// and ws:// URLs are accepted only for loopback
+// names (localhost, *.localhost and loopback IPs) and in-cluster service names
+// (single-label names, *.svc and *.svc.cluster.local), unless allowPlaintext is
+// set.
+func checkTokenTransport(natsURL string, allowPlaintext bool) error {
+	if allowPlaintext {
+		return nil
+	}
+	for _, raw := range strings.Split(natsURLOrDefault(natsURL), ",") {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "nats://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("parse NATS URL: %w", err)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "tls", "wss":
+			continue
+		case "nats", "ws":
+			if isClusterLocalHost(u.Hostname()) {
+				continue
+			}
+			return fmt.Errorf("refusing to send the cluster identity token over plaintext %s:// to %q; "+
+				"use a tls:// or wss:// NATS URL, or explicitly allow plaintext token authentication",
+				u.Scheme, u.Hostname())
+		default:
+			return fmt.Errorf("unsupported NATS URL scheme %q", u.Scheme)
+		}
+	}
+	return nil
+}
+
+// isClusterLocalHost reports whether host is a loopback address or an
+// in-cluster Kubernetes service name.
+func isClusterLocalHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	return strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
 }

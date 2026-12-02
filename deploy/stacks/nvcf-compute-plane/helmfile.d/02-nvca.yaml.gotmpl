@@ -286,6 +286,9 @@ releases:
           {{- with dig "natsHostOverride" "" $selfManaged }}
           natsHostOverride: {{ . | quote }}
           {{- end }}
+          {{- if dig "natsAllowPlaintextTokenAuth" false $selfManaged }}
+          natsAllowPlaintextTokenAuth: true
+          {{- end }}
           {{- with dig "eventLedgerServiceURL" "" $selfManaged }}
           eventLedgerServiceURL: {{ . | quote }}
           {{- end }}

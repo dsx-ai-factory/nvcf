@@ -161,6 +161,10 @@ type agentDTO struct {
 	FunctionDeploymentStagesStageOAuthPublicKeysetEndpoint string `json:"functionDeploymentStagesStageOAuthPublicKeysetEndpoint,omitempty"`
 	FunctionDeploymentStagesProdOAuthTokenURL              string `json:"functionDeploymentStagesProdOAuthTokenURL,omitempty"`
 	FunctionDeploymentStagesProdOAuthPublicKeysetEndpoint  string `json:"functionDeploymentStagesProdOAuthPublicKeysetEndpoint,omitempty"`
+
+	// NATSAllowPlaintextTokenAuth is a string so "true" and "false" values from
+	// the ConfigMap parse the same way as other boolean settings.
+	NATSAllowPlaintextTokenAuth string `json:"natsAllowPlaintextTokenAuth,omitempty"`
 }
 
 // clusterDTO represents an NVCA clusterDTO definition stored in the NGC API

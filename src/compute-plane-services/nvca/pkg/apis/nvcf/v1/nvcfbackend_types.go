@@ -585,6 +585,11 @@ type AgentConfig struct {
 	FunctionDeploymentStagesStageOAuthPublicKeysetEndpoint string                       `json:"functionDeploymentStagesStageOAuthPublicKeysetEndpoint,omitempty"` //nolint:lll
 	FunctionDeploymentStagesProdOAuthTokenURL              string                       `json:"functionDeploymentStagesProdOAuthTokenURL,omitempty"`
 	FunctionDeploymentStagesProdOAuthPublicKeysetEndpoint  string                       `json:"functionDeploymentStagesProdOAuthPublicKeysetEndpoint,omitempty"` //nolint:lll
+
+	// NATSAllowPlaintextTokenAuth allows the agent to send its cluster identity
+	// token to a NATS server outside the cluster over plaintext nats:// or ws://.
+	NATSAllowPlaintextTokenAuth bool `json:"natsAllowPlaintextTokenAuth,omitempty"`
+
 	DeploymentConfig
 	NVCFWorkerConfig
 }

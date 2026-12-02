@@ -252,6 +252,9 @@ type AgentOptions struct {
 	EndpointURL      string
 	NATSURL          string
 	NATSHostOverride string
+	// NATSAllowPlaintextTokenAuth allows sending the cluster identity token to a
+	// NATS server outside the cluster over plaintext nats:// or ws://.
+	NATSAllowPlaintextTokenAuth bool
 
 	// ReVal service config
 	HelmReValServiceURL                     string
@@ -460,6 +463,7 @@ func (o *AgentOptions) sanitizedString() string {
 	sanitized.EndpointURL = o.EndpointURL
 	sanitized.NATSURL = o.NATSURL
 	sanitized.NATSHostOverride = o.NATSHostOverride
+	sanitized.NATSAllowPlaintextTokenAuth = o.NATSAllowPlaintextTokenAuth
 	sanitized.K8sVersion = o.K8sVersion
 	sanitized.GPUCapacity = o.GPUCapacity
 	sanitized.ComputeBackend = o.ComputeBackend
@@ -1398,7 +1402,8 @@ func (a *Agent) Start(ctx context.Context) error {
 				log.WithError(ferr).Error("Failed to construct projected-token fetcher for NATS")
 				return fmt.Errorf("construct projected-token fetcher: %w", ferr)
 			}
-			queueClient, err = natsqueue.NewClientWithTokenFetcherURLAndHostOverride(ctx, a.NATSURL, a.NATSHostOverride, a.ClusterID, psatFetcher)
+			queueClient, err = natsqueue.NewClientWithTokenFetcherURLAndHostOverride(ctx,
+				a.NATSURL, a.NATSHostOverride, a.ClusterID, psatFetcher, a.NATSAllowPlaintextTokenAuth)
 			if err != nil {
 				log.WithError(err).Error("Failed to create NATS queue client")
 				return fmt.Errorf("create NATS queue client: %w", err)

@@ -472,3 +472,16 @@ func (m *mockAgent) Start(ctx context.Context) error {
 	m.block <- struct{}{}
 	return nil
 }
+
+func TestReadAgentHostOverrides_NATSAllowPlaintextTokenAuth(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  NATSAllowPlaintextTokenAuth: true\n"), 0o600))
+	got, err := readAgentHostOverrides(path)
+	require.NoError(t, err)
+	assert.True(t, got.NATSAllowPlaintextTokenAuth)
+
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  NATSHostOverride: nats.example.test\n"), 0o600))
+	got, err = readAgentHostOverrides(path)
+	require.NoError(t, err)
+	assert.False(t, got.NATSAllowPlaintextTokenAuth)
+}

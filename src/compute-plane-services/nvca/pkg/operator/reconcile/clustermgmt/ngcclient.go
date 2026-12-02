@@ -533,6 +533,8 @@ func withAgentConfigMapper() clusterMapper {
 			if src.Agent.NATSHostOverride != "" {
 				dest.NVCFBackend.Spec.AgentConfig.NATSHostOverride = ptr.To(src.Agent.NATSHostOverride)
 			}
+			dest.NVCFBackend.Spec.AgentConfig.NATSAllowPlaintextTokenAuth =
+				strings.EqualFold(strings.TrimSpace(src.Agent.NATSAllowPlaintextTokenAuth), "true")
 			dest.NVCFBackend.Spec.AgentConfig.LLMRequestRouterAddress = src.Agent.LLMRequestRouterAddress
 		}
 

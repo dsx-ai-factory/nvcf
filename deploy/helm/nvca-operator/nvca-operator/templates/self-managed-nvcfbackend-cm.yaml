@@ -106,6 +106,9 @@ data:
       {{- with .Values.selfManaged.natsHostOverride }}
       natsHostOverride: {{ . | quote }}
       {{- end }}
+      {{- if .Values.selfManaged.natsAllowPlaintextTokenAuth }}
+      natsAllowPlaintextTokenAuth: "true"
+      {{- end }}
       {{- with .Values.agent.llm.requestRouterAddress }}
       llmRequestRouterAddress: {{ . | quote }}
       {{- end }}

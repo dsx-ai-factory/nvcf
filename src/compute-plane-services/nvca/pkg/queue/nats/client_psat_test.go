@@ -184,3 +184,19 @@ func TestFetcherFailure_SurfacedViaEmptyString(t *testing.T) {
 	require.Error(t, err)
 	assert.Empty(t, jwt)
 }
+
+func TestNewClientWithTokenFetcher_RefusesPlaintextRemoteURL(t *testing.T) {
+	fetcher := &countingFetcher{}
+	_, err := NewClientWithTokenFetcherURLAndHostOverride(context.Background(),
+		"nats://nats.example.test:4222", "", "cluster", fetcher, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "plaintext")
+	assert.Zero(t, fetcher.calls, "token must not be fetched for a refused URL")
+}
+
+type countingFetcher struct{ calls int }
+
+func (f *countingFetcher) FetchToken(context.Context) (string, error) {
+	f.calls++
+	return "token", nil
+}
