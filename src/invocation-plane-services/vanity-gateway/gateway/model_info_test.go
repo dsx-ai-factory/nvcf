@@ -195,6 +195,41 @@ func TestModelInfoReloadSwapsSnapshot(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+func TestModelInfoMinimalDiscoveryFormat(t *testing.T) {
+	load := func(format string) (*config.GatewayConfig, error) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "mapping.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(`v2config:
+  openai:
+    host: api.test
+    modelDiscoveryFormat: `+format+`
+    chatCompletions:
+      chat:
+        modelName: example/model
+        modelInfoFields: {schema_version: "2.4", name: Example}
+  anthropicMessages:
+    messages:
+      modelName: example/model
+`), 0600))
+		mappings, err := config.SetupConfigWithConfigPath(path)
+		if err != nil {
+			return nil, err
+		}
+		return mappings.Get(), nil
+	}
+
+	cfg, err := load("minimal")
+	require.NoError(t, err)
+	mux := metadataMux(t, cfg)
+	entry := `{"id":"example/model","created":735790403,"name":"Example","schema_version":"2.4"}`
+	require.Equal(t, `{"data":[`+entry+`]}`+"\n", getModels(t, mux, "/v1/models", false).Body.String())
+	require.Equal(t, entry+"\n", getModels(t, mux, "/v1/models/example/model", false).Body.String())
+	require.JSONEq(t, `{"data":[{"type":"model","id":"example/model","display_name":"example/model","created_at":"1993-04-26T02:13:23Z"}],"has_more":false,"first_id":"example/model","last_id":"example/model"}`, getModels(t, mux, "/v1/models", true).Body.String())
+
+	_, err = load("bare")
+	require.ErrorContains(t, err, "openai.modelDiscoveryFormat")
+}
+
 func TestModelInfoSharedFixtureResponses(t *testing.T) {
 	mappings, err := config.SetupConfigWithConfigPath("../testdata/model_info/valid.yaml")
 	require.NoError(t, err)
