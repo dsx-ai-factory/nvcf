@@ -74,6 +74,10 @@ type Config struct {
 
 	EventLedgerAPIKey string // Event Ledger read API key (EVENT_LEDGER_API_KEY)
 
+	// TokenFromState is true when Token was loaded from the saved state
+	// file rather than from the environment or the config file.
+	TokenFromState bool
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -93,6 +97,11 @@ type Config struct {
 	InvokeHost string // Host header for invocation requests (e.g., "invocation.gateway.example.com")
 	ICMSHost   string // Host header for SIS/ICMS requests; allows pairing icms_url=http://<bare-elb> with Host: sis.<elb> for gateway-routed self-hosted deployments where sis.<elb> does not DNS-resolve.
 	NVCTHost   string // Host header for NVCT (task) API requests; allows pairing base_nvct_url=http://<bare-gateway> with Host: tasks.<domain> for gateway-routed self-hosted deployments where tasks.<domain> does not DNS-resolve.
+
+	// API Keys service route (api_keys_service_url, api_keys_host). Empty
+	// values mean the command defaults apply.
+	APIKeysServiceURL string
+	APIKeysHost       string
 
 	// TLSConfig, when set, establishes the management-API TLS trust (R-4):
 	// system roots or a configured CA bundle. It is applied to the HTTP transport
@@ -200,8 +209,23 @@ func loadRouteConfig() *Config {
 		APIHost:       getConfigValue("api_host"),
 		InvokeHost:    getConfigValue("invoke_host"),
 		NVCTHost:      getConfigValue("nvct_host"),
-		Debug:         viper.GetBool("debug"),
+		ICMSURL:       getConfigValue("icms_url"),
+		ICMSHost:      getConfigValue("icms_host"),
+
+		APIKeysServiceURL: routeValue("api_keys_service_url"),
+		APIKeysHost:       routeValue("api_keys_host"),
+
+		Debug: viper.GetBool("debug"),
 	}
+}
+
+// routeValue reads key the way the API Keys commands do: a literal
+// environment variable first, then Viper (environment or config file).
+func routeValue(key string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return getConfigValue(key)
 }
 
 // Environment variables take precedence over config file values, with state file fallback
@@ -236,7 +260,7 @@ func LoadConfig() (*Config, error) {
 		BaseGRPCURL:    route.BaseGRPCURL,
 		BaseInvokeURL:  route.BaseInvokeURL,
 		BaseNVCTURL:    route.BaseNVCTURL,
-		ICMSURL:        getConfigValue("icms_url"),
+		ICMSURL:        route.ICMSURL,
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
@@ -244,8 +268,14 @@ func LoadConfig() (*Config, error) {
 		// Host header overrides for self-hosted deployments
 		APIHost:    route.APIHost,
 		InvokeHost: route.InvokeHost,
-		ICMSHost:   getConfigValue("icms_host"),
+		ICMSHost:   route.ICMSHost,
 		NVCTHost:   route.NVCTHost,
+
+		// API Keys service route, used to bind the saved admin token
+		APIKeysServiceURL: route.APIKeysServiceURL,
+		APIKeysHost:       route.APIKeysHost,
+
+		TokenFromState: getTokenSource("token", currentState.Token, currentState.TokenExpiration) == "state",
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,
@@ -398,7 +428,7 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		BaseGRPCURL:    route.BaseGRPCURL,
 		BaseInvokeURL:  route.BaseInvokeURL,
 		BaseNVCTURL:    route.BaseNVCTURL,
-		ICMSURL:        getConfigValue("icms_url"),
+		ICMSURL:        route.ICMSURL,
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
@@ -406,8 +436,14 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		// Host header overrides for self-hosted deployments
 		APIHost:    route.APIHost,
 		InvokeHost: route.InvokeHost,
-		ICMSHost:   getConfigValue("icms_host"),
+		ICMSHost:   route.ICMSHost,
 		NVCTHost:   route.NVCTHost,
+
+		// API Keys service route, used to bind the saved admin token
+		APIKeysServiceURL: route.APIKeysServiceURL,
+		APIKeysHost:       route.APIKeysHost,
+
+		TokenFromState: getTokenSource("token", currentState.Token, currentState.TokenExpiration) == "state",
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,

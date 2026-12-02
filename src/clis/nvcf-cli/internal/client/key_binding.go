@@ -45,10 +45,16 @@ func FunctionKeyBinding(c *Config) string {
 	return KeyBinding(c.ClientID, c.BaseHTTPURL, c.APIHost, c.BaseInvokeURL, c.InvokeHost, c.BaseGRPCURL)
 }
 
-// AdminTokenBinding returns the binding for the admin token: the account,
-// the API and invoke URLs, and their Host overrides.
+// AdminTokenBinding returns the binding for the admin token: the account and
+// every configured destination that receives it, namely the API, invoke,
+// task, ICMS and API Keys service URLs and their Host overrides.
 func AdminTokenBinding(c *Config) string {
-	return KeyBinding(c.ClientID, c.BaseHTTPURL, c.APIHost, c.BaseInvokeURL, c.InvokeHost)
+	return KeyBinding(c.ClientID,
+		c.BaseHTTPURL, c.APIHost,
+		c.BaseInvokeURL, c.InvokeHost,
+		c.BaseNVCTURL, c.NVCTHost,
+		c.ICMSURL, c.ICMSHost,
+		c.APIKeysServiceURL, c.APIKeysHost)
 }
 
 // TaskKeyBinding returns the binding for the task API key.

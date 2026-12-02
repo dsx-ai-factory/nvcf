@@ -214,3 +214,29 @@ func TestBoundStateCredentials_AdminTokenBindsHostOverrideAndAccount(t *testing.
 	otherAccount.ClientID = "other"
 	assert.Empty(t, boundStateCredentials(s, &otherAccount).Token, "account change drops the admin token")
 }
+
+func TestAdminTokenBinding_CoversEveryTokenDestination(t *testing.T) {
+	base := &Config{
+		ClientID: "acct", BaseHTTPURL: "https://api.example", BaseInvokeURL: "https://invoke.example",
+		BaseNVCTURL: "https://nvct.example", ICMSURL: "https://icms.example",
+		APIKeysServiceURL: "https://api-keys.example",
+	}
+	s := &state.State{Token: "t", TokenBinding: AdminTokenBinding(base)}
+	require.Equal(t, "t", boundStateCredentials(s, base).Token)
+
+	changes := map[string]func(c *Config){
+		"task URL":              func(c *Config) { c.BaseNVCTURL = "https://nvct.other.example" },
+		"task Host":             func(c *Config) { c.NVCTHost = "tasks.other.example" },
+		"ICMS URL":              func(c *Config) { c.ICMSURL = "https://icms.other.example" },
+		"ICMS Host":             func(c *Config) { c.ICMSHost = "sis.other.example" },
+		"API Keys service URL":  func(c *Config) { c.APIKeysServiceURL = "https://api-keys.other.example" },
+		"API Keys service Host": func(c *Config) { c.APIKeysHost = "api-keys.other.example" },
+	}
+	for name, change := range changes {
+		t.Run(name, func(t *testing.T) {
+			moved := *base
+			change(&moved)
+			assert.Empty(t, boundStateCredentials(s, &moved).Token, "%s change must drop the saved admin token", name)
+		})
+	}
+}

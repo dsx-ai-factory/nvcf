@@ -2021,19 +2021,16 @@ client_id: "nvcf-default"
 	if err := configState.Load(); err != nil {
 		t.Fatalf("load config state: %v", err)
 	}
-	configState.SetTokens("config-token", "", time.Now().Add(time.Hour), time.Time{})
-	configState.SetTokenBinding(AdminTokenBinding(&Config{
-		ClientID:      "nvcf-default",
-		BaseHTTPURL:   "http://api.localhost:8080",
-		BaseInvokeURL: "http://invocation.localhost:8080",
-	}))
-	if err := configState.Save(); err != nil {
-		t.Fatalf("save config state: %v", err)
-	}
-
 	viper.SetConfigFile(configPath)
 	if err := viper.ReadInConfig(); err != nil {
 		t.Fatalf("read config: %v", err)
+	}
+
+	configState.SetTokens("config-token", "", time.Now().Add(time.Hour), time.Time{})
+	// Record the binding the way init does, from the active configuration.
+	configState.SetTokenBinding(AdminTokenBinding(loadRouteConfig()))
+	if err := configState.Save(); err != nil {
+		t.Fatalf("save config state: %v", err)
 	}
 
 	config, err := LoadConfig()
