@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useParams, useSearchParams, Link } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ArrowLeftIcon, ArrowPathIcon, DocumentIcon, DocumentTextIcon, FolderIcon } from '@heroicons/react/24/outline';
@@ -24,29 +24,42 @@ export function CheckpointDetail() {
   const [filesLoading, setFilesLoading] = useState(false);
   const [currentPath, setCurrentPath] = useState('');
   const [preview, setPreview] = useState<{ name: string; content: string } | null>(null);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  // Only the latest listing or preview request may update state, so a slow
+  // older response cannot overwrite a newer navigation or selection.
+  const listSeq = useRef(0);
+  const previewSeq = useRef(0);
 
   const loadFiles = async (path = '') => {
+    const seq = ++listSeq.current;
+    previewSeq.current++;
     setFilesLoading(true);
+    setFilesError(null);
     try {
       const { data } = await axios.get(`/api/v1/checkpoints/${id}/files`, { params: path ? { path } : {} });
+      if (seq !== listSeq.current) return;
       setFiles(parseCheckpointFiles(data));
       setCurrentPath(path);
       setPreview(null);
     } catch {
-      setFiles({ kind: 'criu', entries: [] });
+      if (seq !== listSeq.current) return;
+      setFilesError(`Failed to load /${path}`);
     }
     setFilesLoading(false);
   };
 
   const previewFile = async (name: string) => {
+    const seq = ++previewSeq.current;
     try {
       const { data } = await axios.get(`/api/v1/checkpoints/${id}/file`, {
         params: { path: joinPath(currentPath, name) },
         responseType: 'text',
         transformResponse: [(raw) => raw],
       });
+      if (seq !== previewSeq.current) return;
       setPreview({ name, content: typeof data === 'string' ? data : JSON.stringify(data, null, 2) });
     } catch {
+      if (seq !== previewSeq.current) return;
       setPreview({ name, content: 'Failed to load file' });
     }
   };
@@ -149,6 +162,8 @@ export function CheckpointDetail() {
         </div>
 
         {filesLoading && <div className="px-6 py-4 text-terminal-muted text-sm">Loading...</div>}
+
+        {filesError && !filesLoading && <div className="px-6 py-4 text-red-400 text-sm">{filesError}</div>}
 
         {files !== null && !filesLoading && (
           <div className="divide-y divide-terminal-border/50">

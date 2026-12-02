@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import axios, { AxiosRequestConfig } from 'axios';
 import { CheckpointDetail } from './CheckpointDetail';
@@ -14,6 +14,12 @@ vi.mock('../api/hooks', () => ({
 }));
 
 const get = vi.mocked(axios.get);
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => { resolve = r; });
+  return { promise, resolve };
+}
 
 function renderPage() {
   render(
@@ -68,6 +74,70 @@ describe('CheckpointDetail file browser', () => {
 
     fireEvent.click(screen.getByText(/Back/));
     expect(await screen.findByText('metadata.json')).toBeTruthy();
+  });
+
+  it('ignores a stale directory response that arrives after a newer navigation', async () => {
+    const slowDeeper = deferred<unknown>();
+    get.mockImplementation(async (url: string, config?: AxiosRequestConfig) => {
+      const path: string = config?.params?.path ?? '';
+      if (url.endsWith('/files') && path === '') return { data: { files: [{ name: 'sub', isDir: true, size: 0 }] } };
+      if (url.endsWith('/files') && path === 'sub') return { data: { files: [{ name: 'deeper', isDir: true, size: 0 }] } };
+      if (url.endsWith('/files') && path === 'sub/deeper') return slowDeeper.promise;
+      throw new Error(`unexpected request ${url} ${path}`);
+    });
+
+    renderPage();
+    fireEvent.click(screen.getByText('Browse'));
+    fireEvent.click(await screen.findByText('sub/'));
+    fireEvent.click(await screen.findByText('deeper/'));
+    // Go back while the deeper request is still in flight.
+    fireEvent.click(screen.getByText(/Back/));
+    expect(await screen.findByText('sub/')).toBeTruthy();
+
+    await act(async () => { slowDeeper.resolve({ data: { files: [{ name: 'stale.txt', isDir: false, size: 1 }] } }); });
+    expect(screen.queryByText('stale.txt')).toBeNull();
+    expect(screen.getByText('sub/')).toBeTruthy();
+    expect(screen.queryByText('/sub/deeper')).toBeNull();
+  });
+
+  it('keeps the previous listing and shows an error when a directory fails to load', async () => {
+    get.mockImplementation(async (url: string, config?: AxiosRequestConfig) => {
+      const path: string = config?.params?.path ?? '';
+      if (url.endsWith('/files') && path === '') return { data: { files: [{ name: 'sub', isDir: true, size: 0 }] } };
+      throw new Error('boom');
+    });
+
+    renderPage();
+    fireEvent.click(screen.getByText('Browse'));
+    fireEvent.click(await screen.findByText('sub/'));
+
+    expect(await screen.findByText('Failed to load /sub')).toBeTruthy();
+    expect(screen.getByText('sub/')).toBeTruthy();
+    expect(screen.queryByText('No files')).toBeNull();
+  });
+
+  it('ignores a preview that completes after a newer selection', async () => {
+    const slowPreview = deferred<unknown>();
+    get.mockImplementation(async (url: string, config?: AxiosRequestConfig) => {
+      const path: string = config?.params?.path ?? '';
+      if (url.endsWith('/files')) return { data: { files: [
+        { name: 'a.txt', isDir: false, size: 1 },
+        { name: 'b.txt', isDir: false, size: 1 },
+      ] } };
+      if (path === 'a.txt') return slowPreview.promise;
+      if (path === 'b.txt') return { data: 'body of b' };
+      throw new Error(`unexpected request ${url} ${path}`);
+    });
+
+    renderPage();
+    fireEvent.click(screen.getByText('Browse'));
+    fireEvent.click(await screen.findByText('a.txt'));
+    fireEvent.click(screen.getByText('b.txt'));
+    expect(await screen.findByText('body of b')).toBeTruthy();
+
+    await act(async () => { slowPreview.resolve({ data: 'body of a' }); });
+    expect(screen.queryByText('body of a')).toBeNull();
+    expect(screen.getByText('body of b')).toBeTruthy();
   });
 
   it('lists the captured sources of a rootfs capture', async () => {
