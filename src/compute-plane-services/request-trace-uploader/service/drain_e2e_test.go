@@ -211,3 +211,29 @@ func TestDrainMinWaitHoldsAnIdleDrainUntilItEnds(t *testing.T) {
 		t.Fatalf("drain took %v, want it to end soon after the 3 s minimum wait", elapsed)
 	}
 }
+
+// A spool that cannot be listed says nothing about whether the frontend
+// still writes, so failed scans never count as quiet: the wait runs to its
+// deadline.
+func TestDrainDoesNotEndOnQuietWhileTheSpoolCannotBeScanned(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists a directory without read permission")
+	}
+	logs := captureLogs(t)
+	spool, _, _, stopped, done := startDraining(t, "4s", "1s")
+
+	// Files stay reachable by path, so the journal keeps working, but the
+	// spool can no longer be listed.
+	if err := os.Chmod(spool.Dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(spool.Dir, 0o700) })
+	waitRun(t, done, 10*time.Second)
+
+	if elapsed := time.Since(stopped); elapsed < 2800*time.Millisecond {
+		t.Fatalf("drain took %v, want it to wait until about 3 s, one quiet window before the 4 s drain timeout", elapsed)
+	}
+	if !strings.Contains(logs.String(), `"until":"deadline"`) {
+		t.Fatalf("logs = %s, want the wait to end at its deadline, not on quiet", logs)
+	}
+}

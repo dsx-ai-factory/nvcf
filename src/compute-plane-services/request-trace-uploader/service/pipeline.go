@@ -144,7 +144,7 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 	// A pause in traffic while the frontend still serves is not quiet.
 	earliest := began.Add(u.cfg.DrainMinWait)
 	tick := min(drainTick, quiet/2)
-	last := u.activeState()
+	last, _ := u.activeState()
 	stillSince := time.Now()
 	until := "deadline"
 	for {
@@ -156,7 +156,9 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 			break
 		}
 		now := time.Now()
-		if state := u.activeState(); state != last {
+		// A scan that failed says nothing about the writer, so it restarts
+		// the window instead of counting as quiet.
+		if state, err := u.activeState(); err != nil || state != last {
 			last, stillSince = state, now
 		}
 		if now.Sub(stillSince) >= quiet && !now.Before(earliest) {
@@ -179,18 +181,17 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 
 // activeState names the active segments with their sizes and modification
 // times. It changes when the frontend writes to its active segment or rolls
-// to a new one, which also closes a segment. It is empty when the spool
-// cannot be read.
-func (u *Uploader) activeState() string {
+// to a new one, which also closes a segment.
+func (u *Uploader) activeState() (string, error) {
 	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var state strings.Builder
 	for _, item := range scan.Active {
 		fmt.Fprintf(&state, "%s|%d|%d\n", item.Path, item.Size, item.ModTime.UnixNano())
 	}
-	return state.String()
+	return state.String(), nil
 }
 
 // housekeeping drops old tombstones and refreshes the spool gauges.
