@@ -121,9 +121,16 @@ func (d *FileQuery) statPath() (os.FileInfo, error) {
 }
 
 // sandboxRoot returns the sandbox directory handle, opening it on first use.
+// After Stop it returns ErrStopped, so a watcher that wakes up later does not
+// reopen the directory.
 func (d *FileQuery) sandboxRoot() (*os.Root, error) {
 	d.rootMu.Lock()
 	defer d.rootMu.Unlock()
+	select {
+	case <-d.stopCh:
+		return nil, ErrStopped
+	default:
+	}
 	if d.root == nil {
 		root, err := os.OpenRoot(d.sandbox)
 		if err != nil {
