@@ -64,6 +64,7 @@ check-license-headers:
 # Verify the Dockerfile does not persist git credentials in a build layer.
 .PHONY: check-dockerfile-credentials
 check-dockerfile-credentials:
+	./scripts/check_dockerfile_credentials_test.sh
 	./scripts/check_dockerfile_credentials
 
 # Check that dependency licenses are acceptable (go-licenses ratchet).

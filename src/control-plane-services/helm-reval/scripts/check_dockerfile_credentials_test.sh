@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+#
+# Cases for check_dockerfile_credentials.
+#
+# Usage:
+#   ./scripts/check_dockerfile_credentials_test.sh
+
+set -euo pipefail
+
+check="$(cd "$(dirname "$0")" && pwd)/check_dockerfile_credentials"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+failures=0
+expect() { # want(pass|fail) name dockerfile-text
+  local want=$1 name=$2 got=pass
+  printf '%s\n' "$3" > "$work/Dockerfile"
+  "$check" "$work/Dockerfile" >/dev/null 2>&1 || got=fail
+  if [ "$got" = "$want" ]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name: expected $want, got $got" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+expect pass "plain build" 'RUN go build ./...'
+expect fail "user and password in a URL" 'RUN git clone https://user:secret@github.com/org/repo'
+expect fail "token without a password separator" \
+  'ADD https://ghp_example@github.com/org/repo/archive/main.tar.gz /tmp/source.tar.gz'
+expect pass "at sign in a query string" \
+  "RUN curl 'https://example.org?contact=alice:x@example.net'"
+expect pass "at sign in a fragment" "RUN curl 'https://example.org/#a:b@c'"
+expect fail "global git config on one line" 'RUN git config --global user.name ci'
+expect fail "global git config across a continuation" 'RUN git config \
+    --global http.https://github.com/.extraheader "Authorization: Basic ${TOKEN}"'
+expect fail "credential helper" 'RUN git config credential.helper store'
+
+if "$check" "$work/missing" >/dev/null 2>&1; then
+  echo "FAIL missing file: expected fail, got pass" >&2
+  failures=$((failures + 1))
+else
+  echo "ok   missing file"
+fi
+
+[ "$failures" -eq 0 ] || exit 1
+echo "PASS: check_dockerfile_credentials cases"
