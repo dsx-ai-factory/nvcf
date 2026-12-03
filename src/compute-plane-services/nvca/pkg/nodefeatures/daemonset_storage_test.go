@@ -427,6 +427,57 @@ func TestDynamicClient_DaemonSetStorage(t *testing.T) {
 			want: map[types.InstanceName]string{instA: "90Gi", instB: "170Gi"},
 		},
 		{
+			// A DaemonSet with a node selector, a node that just became ready, or a pod
+			// being replaced leaves a node of the type without its DaemonSet pod.
+			name:          "nodes of one instance type with DaemonSet pods on only one of them",
+			withPodLister: true,
+			nodes: []*v1.Node{
+				newStorageTestNode("node-1", string(instA), 8, "100Gi"),
+				newStorageTestNode("node-2", string(instA), 8, "100Gi"),
+			},
+			pods: []*v1.Pod{newDaemonSetPod("ds-a-1", "node-1", "10Gi")},
+			want: map[types.InstanceName]string{instA: "90Gi"},
+		},
+		{
+			name:          "nodes of one instance type are charged their largest DaemonSet storage",
+			withPodLister: true,
+			nodes: []*v1.Node{
+				newStorageTestNode("node-1", string(instA), 8, "100Gi"),
+				newStorageTestNode("node-2", string(instA), 8, "100Gi"),
+				newStorageTestNode("node-3", string(instA), 8, "100Gi"),
+			},
+			pods: []*v1.Pod{
+				newDaemonSetPod("ds-a-1", "node-1", "10Gi"),
+				newDaemonSetPod("ds-a-2", "node-2", "15Gi"),
+				newDaemonSetPod("ds-a-3", "node-3", "5Gi"),
+			},
+			want: map[types.InstanceName]string{instA: "85Gi"},
+		},
+		{
+			// The largest allocatable storage of the type's nodes is kept, as without a
+			// pod lister, and the DaemonSet storage is subtracted from it.
+			name:          "nodes of one instance type keep their largest allocatable storage",
+			withPodLister: true,
+			nodes: []*v1.Node{
+				newStorageTestNode("node-1", string(instA), 8, "100Gi"),
+				newStorageTestNode("node-2", string(instA), 8, "120Gi"),
+			},
+			pods: []*v1.Pod{
+				newDaemonSetPod("ds-a-1", "node-1", "10Gi"),
+				newDaemonSetPod("ds-a-2", "node-2", "10Gi"),
+			},
+			want: map[types.InstanceName]string{instA: "110Gi"},
+		},
+		{
+			name:          "nodes of one instance type without DaemonSet storage are unchanged",
+			withPodLister: true,
+			nodes: []*v1.Node{
+				newStorageTestNode("node-1", string(instA), 8, "100Gi"),
+				newStorageTestNode("node-2", string(instA), 8, "120Gi"),
+			},
+			want: map[types.InstanceName]string{instA: "120Gi"},
+		},
+		{
 			name:          "exhausted capacity clamps at zero",
 			withPodLister: true,
 			nodes:         []*v1.Node{newStorageTestNode("node-1", string(instA), 8, "100Gi")},
@@ -473,8 +524,51 @@ func TestDynamicClient_DaemonSetStorageFollowsUpdates(t *testing.T) {
 	}, 3*time.Second, 50*time.Millisecond)
 }
 
-// The DaemonSet storage is subtracted once per node, before the node is carved into
-// instance types, so a carved instance type carries only its share of it.
+// During a DaemonSet rollout a node of the type is left without its pod for a moment;
+// the pods still bound to the other nodes of the type keep charging it.
+func TestDynamicClient_DaemonSetStorageRollout(t *testing.T) {
+	t.Parallel()
+
+	const inst types.InstanceName = "ON-PREM.GPU.V100_A"
+	ctx := newTestContext()
+	dc, k8sclient := newDynamicClientWithPods(t, ctx, true,
+		[]*v1.Node{
+			newStorageTestNode("node-1", string(inst), 8, "100Gi"),
+			newStorageTestNode("node-2", string(inst), 8, "100Gi"),
+		},
+		[]*v1.Pod{
+			newDaemonSetPod("ds-a-1-old", "node-1", "10Gi"),
+			newDaemonSetPod("ds-a-2-old", "node-2", "10Gi"),
+		})
+
+	backendGPUs, err := dc.GetAllBackendGPUs(ctx)
+	require.NoError(t, err)
+	assertQuantities(t, map[types.InstanceName]string{inst: "90Gi"}, instanceTypeStorage(backendGPUs))
+
+	// The rollout reaches node-1 first: its pod is replaced by one that requests more.
+	pods := k8sclient.CoreV1().Pods(storageTestNamespace)
+	require.NoError(t, pods.Delete(ctx, "ds-a-1-old", metav1.DeleteOptions{}))
+	_, err = pods.Create(ctx, newDaemonSetPod("ds-a-1-new", "node-1", "20Gi"), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		backendGPUs, err := dc.GetAllBackendGPUs(ctx)
+		assert.NoError(ct, err)
+		assertQuantities(ct, map[types.InstanceName]string{inst: "80Gi"}, instanceTypeStorage(backendGPUs))
+	}, 3*time.Second, 50*time.Millisecond)
+
+	// node-1 has no DaemonSet pod for a moment; node-2's pod still charges the type.
+	require.NoError(t, pods.Delete(ctx, "ds-a-1-new", metav1.DeleteOptions{}))
+
+	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
+		backendGPUs, err := dc.GetAllBackendGPUs(ctx)
+		assert.NoError(ct, err)
+		assertQuantities(ct, map[types.InstanceName]string{inst: "90Gi"}, instanceTypeStorage(backendGPUs))
+	}, 3*time.Second, 50*time.Millisecond)
+}
+
+// The DaemonSet storage is subtracted once per instance type, before the instance
+// type is carved, so a carved instance type carries only its share of it.
 func TestDynamicClient_DaemonSetStorageCarving(t *testing.T) {
 	t.Parallel()
 

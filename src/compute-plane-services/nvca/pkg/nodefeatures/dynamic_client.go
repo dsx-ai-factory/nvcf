@@ -84,9 +84,10 @@ type DynamicClientOptions struct {
 
 	AttributeFetcher featureflag.AttributeFetcher
 
-	// PodLister lists the cluster's pods. When set, the ephemeral storage that
-	// DaemonSet pods request on a node is subtracted from the storage of the
-	// node's instance type. When nil, the node's allocatable storage is used as is.
+	// PodLister lists the cluster's pods. When set, the largest ephemeral storage
+	// that DaemonSet pods request on a node of an instance type is subtracted from
+	// the storage of that instance type. When nil, the allocatable storage of the
+	// nodes is used as is.
 	PodLister listersv1.PodLister
 }
 
@@ -294,9 +295,12 @@ func (c *dynamicClient) GetGPUResources(ctx context.Context, gn types.GPUName) (
 type backendGPUSet map[types.GPUName]map[string]types.InstanceType
 
 // getBackendGPUSet builds the instance types of every ready GPU node and the GPU
-// capacity of each GPU type. When a pod lister is configured, each node's storage
-// is its allocatable ephemeral storage less what its DaemonSet pods request; the
-// subtraction is per node and happens before instance types are carved.
+// capacity of each GPU type. Nodes that share an instance type are merged by taking
+// the largest of their non-GPU resources. When a pod lister is configured, the
+// storage of each instance type is then reduced by the largest ephemeral storage
+// that DaemonSet pods request on any of its nodes, once per instance type and before
+// instance types are carved, so a node of the type without its DaemonSet pods does
+// not bring back the full allocatable storage.
 func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, map[types.GPUName]uint64, error) {
 	log := core.GetLogger(ctx)
 
@@ -316,6 +320,8 @@ func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, ma
 	// the GPU capacity must be updated for each node.
 	gpuCapacities := map[types.GPUName]uint64{}
 	gpuSet := backendGPUSet{}
+	// Largest DaemonSet storage requested on a node of each instance type, keyed like gpuSet.
+	typeDaemonSetStorage := map[types.GPUName]map[string]resource.Quantity{}
 	nodeToGPUName := map[string]types.GPUName{}
 	nodeCounts := map[string]uint64{}
 	for _, node := range nodes {
@@ -343,8 +349,6 @@ func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, ma
 			continue
 		}
 
-		instanceType.Storage = subNodeDaemonSetStorage(log, instanceType.Storage, daemonSetStorage[node.Name])
-
 		nodeToGPUName[node.Name] = gpuName
 
 		gpuCapacities[gpuName] += gpuRes.Capacity
@@ -366,7 +370,15 @@ func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, ma
 		nodeCounts[instanceType.String()] = instanceType.NodeCount
 
 		existingInstances[instanceType.String()] = instanceType
+
+		if nodeDaemonSetStorage := daemonSetStorage[node.Name]; !nodeDaemonSetStorage.IsZero() {
+			log.WithField("daemonSetEphemeralStorage", nodeDaemonSetStorage.String()).
+				Debug("DaemonSet pods on the node request ephemeral storage")
+			keepMaxDaemonSetStorage(typeDaemonSetStorage, gpuName, instanceType.String(), nodeDaemonSetStorage)
+		}
 	}
+
+	subTypeDaemonSetStorage(log, gpuSet, typeDaemonSetStorage)
 
 	return gpuSet, gpuCapacities, nil
 }
@@ -384,25 +396,46 @@ func (c *dynamicClient) getDaemonSetStorageByNode() (map[string]resource.Quantit
 	return daemonSetStorageByNode(pods), nil
 }
 
-// subNodeDaemonSetStorage returns a node's storage less daemonSetStorage, the
-// ephemeral storage its DaemonSet pods request, clamped at zero, and logs the
-// subtraction.
-func subNodeDaemonSetStorage(log *logrus.Entry, storage, daemonSetStorage resource.Quantity) resource.Quantity {
-	if daemonSetStorage.IsZero() {
-		return storage
+// keepMaxDaemonSetStorage records storage, the ephemeral storage that DaemonSet pods
+// request on one node, for the instance type key of gpuName in byType, keeping the
+// largest amount recorded for that instance type.
+func keepMaxDaemonSetStorage(byType map[types.GPUName]map[string]resource.Quantity,
+	gpuName types.GPUName, key string, storage resource.Quantity,
+) {
+	byKey, ok := byType[gpuName]
+	if !ok {
+		byKey = map[string]resource.Quantity{}
+		byType[gpuName] = byKey
 	}
-	left, exhausted := subDaemonSetStorage(storage, daemonSetStorage)
-	log = log.WithFields(logrus.Fields{
-		"allocatableEphemeralStorage": storage.String(),
-		"daemonSetEphemeralStorage":   daemonSetStorage.String(),
-		"instanceTypeStorage":         left.String(),
-	})
-	if exhausted {
-		log.Warn("DaemonSet pods request all of the node's allocatable ephemeral storage")
-	} else {
-		log.Debug("Subtracted DaemonSet pod ephemeral-storage requests from the node's storage")
+	byKey[key] = maxQuantities(byKey[key], storage)
+}
+
+// subTypeDaemonSetStorage subtracts from the storage of each instance type in gpuSet
+// the largest ephemeral storage that DaemonSet pods request on any of its nodes, as
+// recorded in byType, clamps the result at zero and logs the subtraction. Instance
+// types missing from byType are left unchanged.
+func subTypeDaemonSetStorage(log *logrus.Entry, gpuSet backendGPUSet,
+	byType map[types.GPUName]map[string]resource.Quantity,
+) {
+	for gpuName, byKey := range byType {
+		for key, daemonSetStorage := range byKey {
+			instanceType := gpuSet[gpuName][key]
+			left, exhausted := subDaemonSetStorage(instanceType.Storage, daemonSetStorage)
+			typeLog := log.WithFields(logrus.Fields{
+				"instanceType":                key,
+				"allocatableEphemeralStorage": instanceType.Storage.String(),
+				"daemonSetEphemeralStorage":   daemonSetStorage.String(),
+				"instanceTypeStorage":         left.String(),
+			})
+			if exhausted {
+				typeLog.Warn("DaemonSet pods request all of the instance type's allocatable ephemeral storage")
+			} else {
+				typeLog.Debug("Subtracted DaemonSet pod ephemeral-storage requests from the instance type's storage")
+			}
+			instanceType.Storage = left
+			gpuSet[gpuName][key] = instanceType
+		}
 	}
-	return left
 }
 
 func maxQuantities(a, b resource.Quantity) resource.Quantity {

@@ -63,9 +63,10 @@ func isBoundDaemonSetPod(pod *v1.Pod) bool {
 	return owner != nil && owner.Kind == "DaemonSet" && strings.HasPrefix(owner.APIVersion, "apps/")
 }
 
-// subDaemonSetStorage returns a node's allocatable ephemeral storage less the
-// ephemeral storage its DaemonSet pods request, clamped at zero. exhausted reports
-// whether the DaemonSet pods request all of it. storage is not modified.
+// subDaemonSetStorage returns storage, an allocatable ephemeral storage, less
+// daemonSetStorage, the ephemeral storage that DaemonSet pods request out of it,
+// clamped at zero. exhausted reports whether the DaemonSet pods request all of it.
+// storage is not modified.
 func subDaemonSetStorage(storage, daemonSetStorage resource.Quantity) (left resource.Quantity, exhausted bool) {
 	if daemonSetStorage.IsZero() {
 		return storage.DeepCopy(), false
