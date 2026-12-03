@@ -57,6 +57,10 @@ type nvcaMutatingWebhook struct {
 	// trustedInfraCreators are the usernames whose pods may keep the
 	// infra-object annotation's exemptions.
 	trustedInfraCreators map[string]struct{}
+
+	// tokenAudiences decides which projected service account tokens an
+	// untrusted pod keeps.
+	tokenAudiences *tokenAudiencePolicy
 }
 
 func getNVCAMutatingWebhook(
@@ -95,15 +99,19 @@ func getNVCAMutatingWebhook(
 		fff:                  fff,
 		utilsResources:       utilsResources,
 		trustedInfraCreators: trusted,
+		tokenAudiences:       newTokenAudiencePolicy(defaultServiceAccountTokenPath, nil),
 	}
 }
 
 func newNVCAMutatingWebhook(
 	fff featureflag.Fetcher,
 	utilsResources corev1.ResourceList,
+	tokenAudienceAllowlist []string,
 	trustedInfraCreators ...string,
 ) admission.Handler {
-	return getNVCAMutatingWebhook(fff, utilsResources, trustedInfraCreators...)
+	wh := getNVCAMutatingWebhook(fff, utilsResources, trustedInfraCreators...)
+	wh.tokenAudiences = newTokenAudiencePolicy(defaultServiceAccountTokenPath, tokenAudienceAllowlist)
+	return wh
 }
 
 // Handle handles admission requests.
@@ -222,7 +230,7 @@ func (v *nvcaMutatingWebhook) mutatePodSpecs(ctx context.Context, obj client.Obj
 	// AllowWorkloadKubernetesAPIAccess is enabled.
 	if !v.isTrustedInfraObject(ctx, obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
 		stripTokens := !isAdmissionUpdate(ctx)
-		mutations = append(mutations, func(_ context.Context, ps *corev1.PodSpec) bool {
+		mutations = append(mutations, func(ctx context.Context, ps *corev1.PodSpec) bool {
 			changed := false
 			if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
 				b := false
@@ -233,7 +241,7 @@ func (v *nvcaMutatingWebhook) mutatePodSpecs(ctx context.Context, obj client.Obj
 			// webhooks, and a pod can also declare its own token volume, so
 			// remove every API server token on create, whatever the volume
 			// name or the automount setting.
-			if stripTokens && removeAPIServerTokens(ps) {
+			if stripTokens && v.tokenAudiences.removeAPIServerTokens(ctx, ps) {
 				changed = true
 			}
 			return changed

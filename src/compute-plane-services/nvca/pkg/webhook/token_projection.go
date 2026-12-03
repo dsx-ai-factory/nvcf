@@ -21,86 +21,155 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
-// automountedTokenVolumePrefix is the name prefix the ServiceAccount admission
-// plugin gives the projected token volume it injects.
-const automountedTokenVolumePrefix = "kube-api-access-"
+// defaultServiceAccountTokenPath is the webhook's own service account token,
+// whose aud claim lists the audiences the API server accepts.
+const defaultServiceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+const (
+	// audienceRefreshInterval is how long a successful discovery is reused.
+	audienceRefreshInterval = 5 * time.Minute
+	// audienceRetryInterval is how soon a failed discovery is retried.
+	audienceRetryInterval = 30 * time.Second
+)
 
 // defaultAPIServerAudiences are the audiences the API server accepts by
-// default. The audiences of the webhook's own token are added at first use,
-// which covers clusters that set --api-audiences or a cloud issuer.
+// default. The audiences of the webhook's own token are added to them.
 var defaultAPIServerAudiences = []string{
 	"https://kubernetes.default.svc.cluster.local",
 	"https://kubernetes.default.svc",
 }
 
-var (
-	// serviceAccountTokenPath is the webhook's own service account token,
-	// whose aud claim lists the API server audiences. Tests override it.
-	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+// tokenAudiencePolicy decides which projected service account tokens a pod
+// that may not use the Kubernetes API keeps.
+//
+// The API server audiences are discovered from the aud claim of the
+// webhook's own token, and discovery is repeated periodically so a token
+// rotation or an audience change is picked up. While discovery has not
+// succeeded, the policy fails closed: only audiences in the configured
+// allowlist are kept. Admission is never refused because of discovery.
+type tokenAudiencePolicy struct {
+	tokenPath string
+	allowlist map[string]struct{}
+	now       func() time.Time
 
-	apiServerAudiencesOnce sync.Once
-	apiServerAudiences     map[string]struct{}
-)
+	mu         sync.Mutex
+	discovered map[string]struct{} // nil until a discovery succeeds
+	nextLoad   time.Time
+}
 
-// loadAPIServerAudiences returns the default API server audiences plus the
-// aud claim of the webhook's own token, when it can be read.
-func loadAPIServerAudiences() map[string]struct{} {
-	auds := make(map[string]struct{})
-	for _, a := range defaultAPIServerAudiences {
-		auds[a] = struct{}{}
+func newTokenAudiencePolicy(tokenPath string, allowlist []string) *tokenAudiencePolicy {
+	allowed := make(map[string]struct{}, len(allowlist))
+	for _, a := range allowlist {
+		if a = strings.TrimSpace(a); a != "" {
+			allowed[a] = struct{}{}
+		}
 	}
-	raw, err := os.ReadFile(serviceAccountTokenPath)
+	return &tokenAudiencePolicy{tokenPath: tokenPath, allowlist: allowed, now: time.Now}
+}
+
+// readTokenAudiences returns the aud claim of the token at path.
+func readTokenAudiences(path string) ([]string, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return auds
+		return nil, err
 	}
 	parts := strings.Split(strings.TrimSpace(string(raw)), ".")
 	if len(parts) != 3 {
-		return auds
+		return nil, errors.New("token is not a JWT")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return auds
+		return nil, fmt.Errorf("decode token claims: %w", err)
 	}
 	var claims struct {
 		Aud json.RawMessage `json:"aud"`
 	}
-	if json.Unmarshal(payload, &claims) != nil {
-		return auds
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, fmt.Errorf("parse token claims: %w", err)
 	}
-	var many []string
+	var auds []string
 	var one string
 	switch {
-	case json.Unmarshal(claims.Aud, &many) == nil:
-	case json.Unmarshal(claims.Aud, &one) == nil && one != "":
-		many = []string{one}
+	case json.Unmarshal(claims.Aud, &auds) == nil:
+	case json.Unmarshal(claims.Aud, &one) == nil:
+		auds = []string{one}
 	}
-	for _, a := range many {
+	var out []string
+	for _, a := range auds {
 		if a != "" {
-			auds[a] = struct{}{}
+			out = append(out, a)
 		}
 	}
-	return auds
+	if len(out) == 0 {
+		return nil, errors.New("token has no aud claim")
+	}
+	return out, nil
 }
 
-// isAPIServerAudience reports whether a projected token with this audience
-// is accepted by the API server. An empty audience defaults to the API
-// server's own.
-func isAPIServerAudience(aud string) bool {
-	if aud == "" {
-		return true
+// apiServerAudiences returns the discovered API server audiences, refreshing
+// them when due, or nil when discovery has not succeeded.
+func (p *tokenAudiencePolicy) apiServerAudiences(ctx context.Context) map[string]struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := p.now()
+	if now.Before(p.nextLoad) {
+		return p.discovered
 	}
-	apiServerAudiencesOnce.Do(func() { apiServerAudiences = loadAPIServerAudiences() })
-	_, ok := apiServerAudiences[aud]
-	return ok
+	auds, err := readTokenAudiences(p.tokenPath)
+	if err != nil {
+		p.nextLoad = now.Add(audienceRetryInterval)
+		core.GetLogger(ctx).WithError(err).WithField("tokenPath", p.tokenPath).
+			Warn("Could not discover API server token audiences; removing every projected service account token not in the audience allowlist")
+		// Keep the last successful discovery, if any: the audiences the API
+		// server accepts do not disappear because the file is briefly
+		// unreadable.
+		return p.discovered
+	}
+	discovered := make(map[string]struct{}, len(auds)+len(defaultAPIServerAudiences))
+	for _, a := range defaultAPIServerAudiences {
+		discovered[a] = struct{}{}
+	}
+	for _, a := range auds {
+		discovered[a] = struct{}{}
+	}
+	p.discovered = discovered
+	p.nextLoad = now.Add(audienceRefreshInterval)
+	return p.discovered
+}
+
+// keep reports whether a projected token with this audience may stay in a
+// pod that may not use the Kubernetes API.
+func (p *tokenAudiencePolicy) keep(ctx context.Context, aud string) bool {
+	if aud == "" {
+		// An empty audience defaults to the API server's own.
+		return false
+	}
+	for _, a := range defaultAPIServerAudiences {
+		if aud == a {
+			return false
+		}
+	}
+	apiAuds := p.apiServerAudiences(ctx)
+	if apiAuds == nil {
+		// Discovery has not succeeded: keep only allowlisted audiences.
+		_, ok := p.allowlist[aud]
+		return ok
+	}
+	_, isAPI := apiAuds[aud]
+	return !isAPI
 }
 
 // isAdmissionUpdate reports whether ctx carries an UPDATE admission request.
@@ -111,12 +180,13 @@ func isAdmissionUpdate(ctx context.Context) bool {
 }
 
 // removeAPIServerTokens removes every projected service account token source
-// whose token the API server would accept, whatever the volume is called and
-// whatever automountServiceAccountToken says. Tokens for other audiences are
-// kept. A volume left with no sources, or the injected kube-api-access
-// volume, is removed together with its container mounts. Reports whether ps
+// the policy does not keep, whatever the volume is called and whatever
+// automountServiceAccountToken says. Other sources in the same volume, such
+// as the CA certificate and namespace in the injected kube-api-access volume
+// or a token for an external audience, are kept. A volume left with no
+// sources is removed together with its container mounts. Reports whether ps
 // changed.
-func removeAPIServerTokens(ps *corev1.PodSpec) bool {
+func (p *tokenAudiencePolicy) removeAPIServerTokens(ctx context.Context, ps *corev1.PodSpec) bool {
 	removed := map[string]bool{}
 	changed := false
 	volumes := ps.Volumes[:0]
@@ -126,7 +196,7 @@ func removeAPIServerTokens(ps *corev1.PodSpec) bool {
 			sources := make([]corev1.VolumeProjection, 0, len(vol.Projected.Sources))
 			stripped := false
 			for _, src := range vol.Projected.Sources {
-				if src.ServiceAccountToken != nil && isAPIServerAudience(src.ServiceAccountToken.Audience) {
+				if src.ServiceAccountToken != nil && !p.keep(ctx, src.ServiceAccountToken.Audience) {
 					stripped = true
 					continue
 				}
@@ -134,7 +204,7 @@ func removeAPIServerTokens(ps *corev1.PodSpec) bool {
 			}
 			if stripped {
 				changed = true
-				if len(sources) == 0 || strings.HasPrefix(vol.Name, automountedTokenVolumePrefix) {
+				if len(sources) == 0 {
 					removed[vol.Name] = true
 					continue
 				}

@@ -786,6 +786,11 @@ func (in *WebhookConfig) DeepCopyInto(out *WebhookConfig) {
 			(*out)[key] = val
 		}
 	}
+	if in.WorkloadTokenAudiences != nil {
+		in, out := &in.WorkloadTokenAudiences, &out.WorkloadTokenAudiences
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	return
 }
 

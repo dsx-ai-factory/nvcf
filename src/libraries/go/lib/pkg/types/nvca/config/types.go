@@ -926,6 +926,11 @@ type WebhookConfig struct {
 	TLSCertFile     string            `yaml:",omitempty"`
 	TLSSecretName   string            `yaml:",omitempty"`
 	DCGMAnnotations map[string]string `yaml:",omitempty"`
+	// WorkloadTokenAudiences lists external audiences whose projected
+	// service account tokens a workload pod may keep while the webhook
+	// cannot discover the API server audiences. Empty by default, which
+	// removes every projected service account token in that case.
+	WorkloadTokenAudiences []string `yaml:",omitempty"`
 }
 
 type WorkloadConfig struct {

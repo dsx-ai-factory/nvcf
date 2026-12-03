@@ -25,8 +25,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
@@ -1241,23 +1241,17 @@ func TestMutatePodSpecs_InfraAnnotationRequiresTrustedCreator(t *testing.T) {
 	}
 }
 
-// useAPIServerAudiences points the webhook at a token whose aud claim is
-// auds, and resets the cached audiences.
-func useAPIServerAudiences(t *testing.T, auds ...string) {
+// writeToken writes a token whose aud claim is auds and returns its path.
+func writeToken(t *testing.T, path string, auds ...string) string {
 	t.Helper()
 	claims, err := json.Marshal(map[string]any{"aud": auds})
 	require.NoError(t, err)
-	token := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
-	path := filepath.Join(t.TempDir(), "token")
-	require.NoError(t, os.WriteFile(path, []byte(token), 0o600))
-	reset := func(p string) {
-		serviceAccountTokenPath = p
-		apiServerAudiencesOnce = sync.Once{}
-		apiServerAudiences = nil
+	if path == "" {
+		path = filepath.Join(t.TempDir(), "token")
 	}
-	old := serviceAccountTokenPath
-	reset(path)
-	t.Cleanup(func() { reset(old) })
+	token := "e30." + base64.RawURLEncoding.EncodeToString(claims) + ".sig"
+	require.NoError(t, os.WriteFile(path, []byte(token), 0o600))
+	return path
 }
 
 func tokenVolume(name, audience string, extra ...corev1.VolumeProjection) corev1.Volume {
@@ -1269,100 +1263,130 @@ func tokenVolume(name, audience string, extra ...corev1.VolumeProjection) corev1
 	}}
 }
 
-func TestMutatePodSpecs_RemovesAPIServerTokens(t *testing.T) {
-	ctx := core.WithDefaultLogger(context.Background())
-	useAPIServerAudiences(t, "https://oidc.cluster.example")
+func podWithVolumes(automount *bool, volumes ...corev1.Volume) *corev1.Pod {
+	var mounts []corev1.VolumeMount
+	copied := make([]corev1.Volume, len(volumes))
+	for i := range volumes {
+		volumes[i].DeepCopyInto(&copied[i])
+		mounts = append(mounts, corev1.VolumeMount{Name: volumes[i].Name, MountPath: "/m/" + volumes[i].Name})
+	}
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test-pod",
+			Namespace:   "test-ns",
+			Annotations: map[string]string{types.InfraObjectAnnotationKey: "true"},
+		},
+		Spec: corev1.PodSpec{
+			AutomountServiceAccountToken: automount,
+			Volumes:                      copied,
+			InitContainers:               []corev1.Container{{Name: "init", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
+			Containers:                   []corev1.Container{{Name: "c", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
+		},
+	}
+}
 
-	caSource := corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{
+const untrustedCreator = "system:serviceaccount:grove-system:grove-operator"
+
+var (
+	caSource = corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{
 		LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
 	}}
-	injected := tokenVolume("kube-api-access-x7k2p", "", caSource)
+	namespaceSource = corev1.VolumeProjection{DownwardAPI: &corev1.DownwardAPIProjection{
+		Items: []corev1.DownwardAPIVolumeFile{{Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
+	}}
+	vaultSource = corev1.VolumeProjection{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "vault", Audience: "vault"}}
+)
+
+func TestMutatePodSpecs_RemovesAPIServerTokens(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+
+	injected := tokenVolume("kube-api-access-x7k2p", "", caSource, namespaceSource)
+	injectedWithVault := tokenVolume("kube-api-access-v4lt9", "", vaultSource)
 	renamed := tokenVolume("api-token", "")
 	defaultAud := tokenVolume("default-aud", "https://kubernetes.default.svc")
 	clusterAud := tokenVolume("cluster-aud", "https://oidc.cluster.example")
-	mixed := tokenVolume("mixed", "", caSource)
 	external := tokenVolume("vault-token", "vault")
 	data := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
-	all := []corev1.Volume{data, injected, renamed, defaultAud, clusterAud, mixed, external}
+	all := []corev1.Volume{data, injected, injectedWithVault, renamed, defaultAud, clusterAud, external}
+	kept := []string{"data", "kube-api-access-x7k2p", "kube-api-access-v4lt9", "vault-token"}
 
-	newPod := func(automount *bool) *corev1.Pod {
-		var mounts []corev1.VolumeMount
-		for _, v := range all {
-			mounts = append(mounts, corev1.VolumeMount{Name: v.Name, MountPath: "/m/" + v.Name})
-		}
-		volumes := make([]corev1.Volume, len(all))
-		for i := range all {
-			all[i].DeepCopyInto(&volumes[i])
-		}
-		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        "test-pod",
-				Namespace:   "test-ns",
-				Annotations: map[string]string{types.InfraObjectAnnotationKey: "true"},
-			},
-			Spec: corev1.PodSpec{
-				AutomountServiceAccountToken: automount,
-				Volumes:                      volumes,
-				InitContainers:               []corev1.Container{{Name: "init", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
-				Containers:                   []corev1.Container{{Name: "c", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
-			},
-		}
-	}
-	names := func(pod *corev1.Pod) []string {
-		var out []string
-		for _, v := range pod.Spec.Volumes {
-			out = append(out, v.Name)
-		}
-		return out
-	}
 	wh := getNVCAMutatingWebhook(&featureflagmock.Fetcher{}, corev1.ResourceList{}, testTrustedInfraCreator)
-	untrusted := "system:serviceaccount:grove-system:grove-operator"
+	wh.tokenAudiences = newTokenAudiencePolicy(writeToken(t, "", "https://oidc.cluster.example"), nil)
 
 	for _, automount := range []*bool{ptr.To(true), nil, ptr.To(false)} {
 		t.Run(fmt.Sprintf("untrusted create, automount %v", automount), func(t *testing.T) {
-			pod := newPod(automount)
-			_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Create, untrusted), pod)
+			pod := podWithVolumes(automount, all...)
+			_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Create, untrustedCreator), pod)
 			require.Empty(t, errs)
 			assert.False(t, *pod.Spec.AutomountServiceAccountToken)
-			assert.Equal(t, []string{"data", "mixed", "vault-token"}, names(pod))
-			assert.Equal(t, []corev1.VolumeProjection{caSource}, pod.Spec.Volumes[1].Projected.Sources,
-				"the token source is removed and the CA source kept")
+			require.Equal(t, kept, volumeNames(pod.Spec.Volumes))
+			assert.Equal(t, []corev1.VolumeProjection{caSource, namespaceSource}, pod.Spec.Volumes[1].Projected.Sources,
+				"the injected volume keeps only the CA certificate and namespace")
+			assert.Equal(t, []corev1.VolumeProjection{vaultSource}, pod.Spec.Volumes[2].Projected.Sources,
+				"an external token in a kube-api-access volume is kept")
 			for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
 				var got []string
 				for _, m := range c.VolumeMounts {
 					got = append(got, m.Name)
 				}
-				assert.Equal(t, []string{"data", "mixed", "vault-token"}, got, c.Name)
+				assert.Equal(t, kept, got, c.Name)
 			}
 		})
 	}
 
 	t.Run("trusted create keeps every volume", func(t *testing.T) {
-		pod := newPod(ptr.To(true))
+		pod := podWithVolumes(ptr.To(true), all...)
 		_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Create, testTrustedInfraCreator), pod)
 		require.Empty(t, errs)
 		assert.Len(t, pod.Spec.Volumes, len(all))
 	})
 
 	t.Run("update does not edit volumes", func(t *testing.T) {
-		pod := newPod(ptr.To(false))
+		pod := podWithVolumes(ptr.To(false), all...)
 		pod.Annotations = nil
-		_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Update, untrusted), pod)
+		_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Update, untrustedCreator), pod)
 		require.Empty(t, errs)
 		assert.Len(t, pod.Spec.Volumes, len(all))
 	})
 }
 
-func TestLoadAPIServerAudiences(t *testing.T) {
-	useAPIServerAudiences(t, "https://oidc.cluster.example", "api")
-	got := loadAPIServerAudiences()
-	for _, aud := range []string{"https://oidc.cluster.example", "api", "https://kubernetes.default.svc.cluster.local"} {
-		assert.Contains(t, got, aud)
-	}
-	assert.NotContains(t, got, "vault")
+func TestTokenAudiencePolicy_FailsClosedAndRefreshes(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	path := filepath.Join(t.TempDir(), "token")
+	now := time.Unix(1000, 0)
+	policy := newTokenAudiencePolicy(path, []string{"allowed-external"})
+	policy.now = func() time.Time { return now }
 
-	serviceAccountTokenPath = filepath.Join(t.TempDir(), "missing")
-	assert.Contains(t, loadAPIServerAudiences(), "https://kubernetes.default.svc")
+	// The token cannot be read: only allowlisted audiences are kept.
+	assert.False(t, policy.keep(ctx, "vault"))
+	assert.True(t, policy.keep(ctx, "allowed-external"))
+	assert.False(t, policy.keep(ctx, ""))
+
+	// The token appears; discovery is retried after the retry interval.
+	writeToken(t, path, "https://oidc.cluster.example")
+	assert.False(t, policy.keep(ctx, "vault"), "retry is not due yet")
+	now = now.Add(audienceRetryInterval)
+	assert.True(t, policy.keep(ctx, "vault"))
+	assert.False(t, policy.keep(ctx, "https://oidc.cluster.example"))
+
+	// An audience added later is picked up at the next refresh.
+	writeToken(t, path, "https://oidc.cluster.example", "api")
+	now = now.Add(audienceRefreshInterval)
+	assert.False(t, policy.keep(ctx, "api"))
+
+	// A malformed token after a successful discovery keeps the last result.
+	require.NoError(t, os.WriteFile(path, []byte("not-a-jwt"), 0o600))
+	now = now.Add(audienceRefreshInterval)
+	assert.False(t, policy.keep(ctx, "api"))
+	assert.True(t, policy.keep(ctx, "vault"))
+}
+
+func TestTokenAudiencePolicy_MalformedTokenFailsClosed(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	path := filepath.Join(t.TempDir(), "token")
+	require.NoError(t, os.WriteFile(path, []byte("e30.e30.sig"), 0o600)) // no aud claim
+	policy := newTokenAudiencePolicy(path, nil)
+	assert.False(t, policy.keep(ctx, "vault"))
 }
 
 func TestResolveTrustedInfraCreators(t *testing.T) {
