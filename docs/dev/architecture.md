@@ -20,22 +20,25 @@ A synchronous HTTP function invocation flows through all three planes:
 sequenceDiagram
     participant C as Caller (curl / CLI)
     participant IS as Invocation Service
+    participant API as NVCF API
     participant RL as RateLimiter
     participant NATS as NATS JetStream
-    participant NVCA as NVIDIA Cluster Agent
-    participant FP as Function Pod
+    participant FP as Function Pod (worker sidecar)
 
     C->>IS: POST /v2/nvcf/exec/functions/{id}
-    IS->>RL: validate auth + check rate limit
-    IS->>NATS: publish request (Create.NVCA.*.{clusterID}.*.*)
-    NATS->>NVCA: deliver message
-    NVCA->>NVCA: create ICMSRequest CR
-    NVCA->>FP: create Pod or Helm release
-    FP->>IS: ConnectOnce (WorkerService gRPC)
-    IS->>FP: deliver request payload
-    FP->>IS: return response (WorkerService gRPC)
+    IS->>API: AuthClientInvocation (gRPC, result cached)
+    opt rateLimiter.enabled
+        IS->>RL: check rate limit
+    end
+    IS->>NATS: publish request (rq.{region}.{functionVersionId}.{requestId})
+    FP->>API: ConnectOnce (WorkerService gRPC): region, worker token
+    FP->>NATS: fetch work (JetStream pull)
+    opt request body streamed
+        FP->>IS: GET /v2/nvcf/worker/request-attach
+    end
+    FP->>FP: forward to user container on 127.0.0.1:{inferencePort}
+    FP->>IS: POST /v2/nvcf/worker/request-attach (response)
     IS->>C: return response
-    NVCA->>NVCA: receive Terminate signal, GC pod
 ```
 
 ## Scale-to-Zero
@@ -47,7 +50,7 @@ NVCF uses NATS JetStream as a durable request buffer, enabling true scale-to-zer
 3. A new request arrives and is published to the NATS JetStream stream. The stream persists it durably.
 4. Autoscaler detects queue depth > 0 and sets desired instances to 1 or more.
 5. NVCA receives a creation message and launches the pod.
-6. Pod connects via WorkerService gRPC and pulls the buffered message.
+6. The worker sidecar connects to NVCF API (WorkerService ConnectOnce) and pulls the buffered message from JetStream.
 7. Response is returned to the caller through the still-open Invocation Service connection.
 
 ## Multi-Cluster Routing
