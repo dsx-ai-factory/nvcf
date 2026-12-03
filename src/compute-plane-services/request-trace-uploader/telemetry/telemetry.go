@@ -79,6 +79,10 @@ const (
 	AuthFailures      = "auth_failures"
 	JobsStranded      = "jobs_stranded"
 	SegmentsEvicted   = "segments_evicted"
+	// SegmentsGivenUp counts segments one destination gave up to free the
+	// spool while it was held and every other destination had confirmed
+	// them, by destination. Those segments never reach that destination.
+	SegmentsGivenUp   = "segments_given_up"
 	QuarantineTripped = "quarantine_tripped"
 	// QuarantineResumed counts quarantine breaker trips that ended on their
 	// own after the resume time, so intake read new segments again.
@@ -176,6 +180,9 @@ var allowedLabelKeys = map[string]bool{
 	"kind":        true,
 	"rule":        true,
 	"action":      true,
+	// destination is one of the destinations a backend declares, a bounded
+	// configured set.
+	"destination": true,
 }
 
 var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
@@ -237,6 +244,7 @@ var catalog = cloneAll([]Instrument{
 	{Name: AuthFailures, Kind: Counter, Unit: "1", Labels: []string{"stage"}, Values: map[string][]string{"stage": {"token", "api"}}},
 	{Name: JobsStranded, Kind: Counter, Unit: "1"},
 	{Name: SegmentsEvicted, Kind: Counter, Unit: "1"},
+	{Name: SegmentsGivenUp, Kind: Counter, Unit: "1", Labels: []string{"destination"}},
 	{Name: QuarantineTripped, Kind: Counter, Unit: "1"},
 	{Name: QuarantineResumed, Kind: Counter, Unit: "1"},
 	{Name: SpoolUsedBytes, Kind: Gauge, Unit: "By"},
