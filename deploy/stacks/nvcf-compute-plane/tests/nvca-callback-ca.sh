@@ -96,6 +96,17 @@ test "$(yq -r '.agent.functionEnvOverrides.INFERENCE_READY_TIMEOUT | tag + " " +
 decoded="$(yq -r '.agent.functionEnvOverrides.NVCF_PROXY_CA_PEM' "${overrides_values}" | jq -r '.')"
 test "${decoded}" = "${pem}" || fail "user overrides must keep NVCF_PROXY_CA_PEM"
 
+for value in '' '[a, b]' '{a: b}'; do
+  printf 'global:\n  nvcaOperator:\n    agent:\n      functionEnvOverrides:\n        PYLON_READINESS_GATE: %s\n' "${value}" \
+    >"${work_dir}/bad-override-values.yaml"
+  if render_values "${work_dir}/bad-override.yaml" --state-values-file "${work_dir}/bad-override-values.yaml" \
+    2>"${work_dir}/bad-override.err"; then
+    fail "override value '${value}': the render must fail"
+  fi
+  grep -Fq "must be a string, number, or bool" "${work_dir}/bad-override.err" ||
+    fail "override value '${value}': unexpected error: $(tail -3 "${work_dir}/bad-override.err")"
+done
+
 bundle="${pem}"$'\n'"${second_pem}"
 cat >"${work_dir}/bundle-values.yaml" <<EOF
 global:
