@@ -139,6 +139,8 @@ struct vport { uint8_t port; uint16_t old_lid, cur_lid; int queried; };
 struct vctx {
     struct ibv_context v;
     struct ibv_device dev;          /* a copy: NCCL reads its name */
+    char cur[IBV_SYSFS_NAME_MAX];   /* the device real is (or was last) open on */
+    char cap[IBV_SYSFS_NAME_MAX];   /* cur at the last release (see cap_devs) */
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
     int wake;                       /* eventfd: wakes the async event wait */
@@ -372,6 +374,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     }
     c->real = r;
     c->dev = *dev;
+    snprintf(c->cur, sizeof(c->cur), "%s", dev->name);
     c->v.device = &c->dev;
     c->v.cmd_fd = -1;
     c->v.async_fd = -1;
@@ -454,7 +457,7 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
     struct ibv_gid_entry e;
     if (R.query_gid_ex && index >= 0 && !R.query_gid_ex(c->real, port, index, &e, 0, sizeof(e))) return e.gid_type;
     char p[256], t[32] = "";
-    snprintf(p, sizeof(p), "%s/%s/ports/%u/gid_attrs/types/%d", NVSNAP_IBV_SYSFS, c->dev.name, port, index);
+    snprintf(p, sizeof(p), "%s/%s/ports/%u/gid_attrs/types/%d", NVSNAP_IBV_SYSFS, c->cur, port, index);
     FILE *f = fopen(p, "re");
     if (!f) return -1;
     int ok = fgets(t, sizeof(t), f) != NULL;
@@ -462,6 +465,39 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
     if (ok && !strncmp(t, "RoCE v2", 7)) return IBV_GID_TYPE_ROCE_V2;
     if (ok && !strncmp(t, "IB/RoCE v1", 10)) return IBV_GID_TYPE_ROCE_V1;  /* not an InfiniBand port */
     return -1;
+}
+
+/* The process's RDMA devices (at most NVSNAP_IBV_MAX_DEVS) in PCI address
+ * order, by name where sysfs has no address. A pod given some of a node's
+ * NICs can get another subset when it is replaced (rdma_vf_rail2 and 3 in
+ * place of rail0 and 1): the restore then opens, in place of each device
+ * the checkpoint used, the one at the same position here. */
+#define NVSNAP_IBV_MAX_DEVS 64
+struct devname { char pci[256], name[IBV_SYSFS_NAME_MAX]; };
+static struct devname cap_devs[NVSNAP_IBV_MAX_DEVS];  /* at the last release */
+static int n_cap_devs;
+
+static int devname_cmp(const void *a, const void *b)
+{
+    const struct devname *x = a, *y = b;
+    int r = strcmp(x->pci, y->pci);
+    return r ? r : strcmp(x->name, y->name);
+}
+
+static int dev_order(struct ibv_device **l, int nd, struct devname *o)
+{
+    int n = 0;
+    for (int i = 0; i < nd && n < NVSNAP_IBV_MAX_DEVS; i++, n++) {
+        char p[IBV_SYSFS_PATH_MAX + 16], t[256];
+        snprintf(o[n].name, sizeof(o[n].name), "%s", R.get_device_name(l[i]));
+        snprintf(p, sizeof(p), "%s/device", l[i]->ibdev_path);
+        ssize_t k = l[i]->ibdev_path[0] ? readlink(p, t, sizeof(t) - 1) : -1;
+        t[k > 0 ? k : 0] = 0;
+        const char *b = strrchr(t, '/');
+        snprintf(o[n].pci, sizeof(o[n].pci), "%s", b ? b + 1 : t);
+    }
+    qsort(o, n, sizeof(*o), devname_cmp);
+    return n;
 }
 
 EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gid *gid)
@@ -1277,11 +1313,15 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     }
     __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
-    int bad = 0;
+    int bad = 0, nd = 0;
+    struct ibv_device **l = R.get_device_list(&nd);
+    n_cap_devs = l ? dev_order(l, nd, cap_devs) : 0;
+    if (l) R.free_device_list(l);
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
+    for (int i = 0; i < n_ctxs; i++) memcpy(ctxs[i]->cap, ctxs[i]->cur, sizeof(ctxs[i]->cap));
     for (int i = 0; i < n_ctxs; i++)
         if (R.close_device(ctxs[i]->real)) bad++;
         else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
@@ -1367,6 +1407,22 @@ static struct ibv_device *find_dev(struct ibv_device **l, int nd, const char *na
     return NULL;
 }
 
+/* Where each closed device opens again: by name when every one is here,
+ * else by position (see cap_devs). NULL with reply set when one has none. */
+static const char *reopen_name(struct vctx *c, const struct devname *now, int n_now, int by_pos, char *reply, size_t n)
+{
+    if (!by_pos) return c->cap;
+    for (int p = 0; p < n_cap_devs; p++)
+        if (!strcmp(cap_devs[p].name, c->cap)) {
+            if (p < n_now) return now[p].name;
+            snprintf(reply, n, "err RDMA device %s is not here, and this process has %d RDMA device(s) where it had %d",
+                     c->cap, n_now, n_cap_devs);
+            return NULL;
+        }
+    snprintf(reply, n, "err RDMA device %s is not here", c->cap);
+    return NULL;
+}
+
 /* After the restore the same GID index may hold another kind of address,
  * or the same address with another RoCE version: use the index on the new
  * port that holds the same kind (IPv4, link-local, or other IPv6 / IB) with
@@ -1415,16 +1471,27 @@ static const char *gid_type_name(int t)
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     pthread_mutex_lock(&omu);
-    int nd = 0, bad = 0;
+    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0;
+    char moves[256] = "";
+    static struct devname now[NVSNAP_IBV_MAX_DEVS];
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
+    for (int i = 0; i < n_ctxs; i++) by_pos |= !ctxs[i]->real && !(l && find_dev(l, nd, ctxs[i]->cap));
+    if (by_pos && l) n_now = dev_order(l, nd, now);
     for (int i = 0; i < n_ctxs && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (c->real) continue;
-        struct ibv_device *d = l ? find_dev(l, nd, c->dev.name) : NULL;
+        const char *name = reopen_name(c, now, n_now, by_pos, reply, n);
+        struct ibv_device *d = name && l ? find_dev(l, nd, name) : NULL;
         if (!d || !(c->real = R.open_device(d))) {
-            snprintf(reply, n, "err RDMA device %s is not here", c->dev.name);
+            if (name) snprintf(reply, n, "err RDMA device %s is not here", name);
             bad = 1;
             break;
+        }
+        snprintf(c->cur, sizeof(c->cur), "%s", name);
+        if (strcmp(name, c->cap)) {
+            size_t o = strlen(moves);
+            snprintf(moves + o, sizeof(moves) - o, "%s%s on %s", moved++ ? ", " : "", c->cap, name);
+            logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
         }
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         /* NCCL reads many GID entries to choose one (some empty); only the
@@ -1437,10 +1504,10 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 if (g->type < 0)
                     snprintf(reply, n, "err %s port %d: GID index %d: the provider did not report its type (IB, RoCE v1 or v2) "
                              "when NCCL read it (ibv_query_gid_ex, sysfs gid_attrs/types); cannot match it",
-                             c->dev.name, g->port, g->index);
+                             c->cur, g->port, g->index);
                 else
                     snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",
-                             c->dev.name, g->port, gid_type_name(g->type), g->index);
+                             c->cur, g->port, gid_type_name(g->type), g->index);
                 bad = 1;
             }
         if (bad) {
@@ -1531,7 +1598,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     if (!bad) __atomic_store_n(&released, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&omu);
     if (bad) return -1;
-    snprintf(reply, n, "ok re-created %d queue pair(s)", nq);
+    snprintf(reply, n, "ok re-created %d queue pair(s)%s%s", nq, moved ? "; " : "", moves);
     return 0;
 }
 

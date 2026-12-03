@@ -539,8 +539,13 @@ workload: the pod alone, or every pod of the instance in a group capture.
 An older libnvsnap_ibv, without `nvsnap_ibv_doomed`, reopens NCCL's calls
 on any refusal, as before.
 
-Devices are matched by name (`mlx5_3`), so the restore node needs the
-same NIC names. A queue pair's source GID is matched by address family and
+Devices are matched by name (`mlx5_3`) when every device NCCL used is
+there. Otherwise, as in a replacement pod given another subset of the
+node's NICs (`rdma_vf_rail2` and `rail3` in place of `rail0` and `rail1`),
+each one opens on the device at the same position among the process's
+devices, in PCI address order, that it had at `release`; `load` replies,
+for example, `rdma_vf_rail0 on rdma_vf_rail2`. A process with fewer devices
+than at `release` cannot restore one past the end. A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,

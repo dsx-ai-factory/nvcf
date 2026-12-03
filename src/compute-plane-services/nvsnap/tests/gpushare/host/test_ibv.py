@@ -219,7 +219,31 @@ static int post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_recv_
     return 0;
 }
 
-struct ibv_device **(ibv_get_device_list)(int *n) { if (n) *n = 2; return devs; }
+/* The NICs a replacement pod got: the devices take the names given, and
+ * the list holds the first count of them. With $FAKE_NIC_ROOT, each
+ * device's sysfs directory is <root>/<name> (the test links its "device"
+ * to a PCI address). */
+static int n_devs = 2;
+static void nic_paths(void)
+{
+    const char *root = getenv("FAKE_NIC_ROOT");
+    struct ibv_device *all[2] = { &dev0, &dev1 };
+    for (int d = 0; root && d < 2; d++) snprintf(all[d]->ibdev_path, sizeof(all[d]->ibdev_path), "%s/%s", root, all[d]->name);
+}
+void fake_nics(const char *a, const char *b, int count)
+{
+    snprintf(dev0.name, sizeof(dev0.name), "%s", a);
+    snprintf(dev1.name, sizeof(dev1.name), "%s", b);
+    n_devs = count;
+    devs[0] = &dev0, devs[1] = &dev1, devs[count] = NULL;
+    nic_paths();
+}
+struct ibv_device **(ibv_get_device_list)(int *n)
+{
+    if (!dev0.ibdev_path[0]) nic_paths();
+    if (n) *n = n_devs;
+    return devs;
+}
 void ibv_free_device_list(struct ibv_device **l) { (void)l; }
 const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
 struct ibv_context *ibv_open_device(struct ibv_device *d)
@@ -409,6 +433,10 @@ int main(int argc, char **argv)
     if (!fake) { printf("the library did not load the real verbs\n"); return 2; }
     int (*open_ctxs)(void) = dlsym(fake, "fake_open_contexts");
     void (*move)(void) = dlsym(fake, "fake_move");
+    void (*nics)(const char *, const char *, int) = dlsym(fake, "fake_nics");
+    /* argv[2]: the first restore is in a pod with other NICs, "renamed"
+     * (nicB and nicA, in this PCI order) or "fewer" (nicB only). */
+    const char *pod = argc > 2 ? argv[2] : "";
     /* The same objects on both devices: their numbers and keys collide. */
     enum { D = 2 };
     struct ibv_qp *a[D], *b[D];
@@ -470,7 +498,10 @@ int main(int argc, char **argv)
         printf("round=%d fds=%d fds_cut=%d fds_devnull=%d fds_after_suspend=%d\n", round, nf, cut, dn, fds(fv, 8));
         printf("round=%d suspended=%s open_after_suspend=%d\n", round, rep, open_ctxs());
         move();
+        if (round == 0 && !strcmp(pod, "renamed")) nics("nicB", "nicA", 2);
+        if (round == 0 && !strcmp(pod, "fewer")) nics("nicB", "nicA", 1);
         if (restore(rep, sizeof(rep))) { printf("restore: %s\n", rep); return 1; }
+        printf("round=%d restored: %s\n", round, rep);
         char path[] = "/tmp/ibvmapXXXXXX";
         int fd = mkstemp(path);
         FILE *f = fdopen(fd, "w");
@@ -1752,6 +1783,39 @@ class Ibv(unittest.TestCase):
             self.assertEqual(d, {"held": "1", "wrote": "1", "recvd": "1", "bad": "0", "data": "ok"}, p.stdout + p.stderr)
         moved = [x for x in rounds if "lines" in x]
         self.assertGreaterEqual(int(moved[0]["lines"]), 10, p.stdout)  # per device: a port, 2 keys, 2 queue pairs
+
+    def nic_root(self):
+        # sysfs for the NICs: the PCI order (1a, 2a, then 3a, 4a) is not the
+        # names' order (nicA < nicB).
+        root = tempfile.mkdtemp(dir=self.tmp)
+        for name, pci in (("fake0", "1a"), ("fake1", "2a"), ("nicB", "3a"), ("nicA", "4a")):
+            os.mkdir(os.path.join(root, name))
+            os.symlink("../../../0000:%s:00.1" % pci, os.path.join(root, name, "device"))
+        return root
+
+    def app(self, pod):
+        return subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so"), pod],
+                              capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake,
+                                       FAKE_NIC_ROOT=self.nic_root()))
+
+    def test_restore_on_other_nic_names(self):
+        # A pod given 2 of a node's NICs is replaced by one given another 2:
+        # each device NCCL used opens on the one at its position, in PCI
+        # order, and the writes with NCCL's old numbers and keys land. A
+        # second checkpoint, in that pod, finds its devices by name.
+        p = self.app("renamed")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on nicB, fake1 on nicA\n", p.stdout)
+        self.assertIn("round=1 restored: ok re-created 4 queue pair(s)\n", p.stdout)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_restore_with_fewer_nics_fails(self):
+        p = self.app("fewer")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake1 is not here, and this process has 1 RDMA device(s) where it had 2",
+                      p.stdout)
 
     def probe(self, case, how=None, **env):
         e = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake)
