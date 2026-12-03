@@ -409,9 +409,9 @@ func (r *Reconciler) doStatusAggressive(
 			})
 			log.Info(message, "pendingObjects", collectObjectIDs(ctx, r.Client.Scheme(), statuses, filterPending))
 
-			// Requeue when the next unscheduled pod reaches the scheduling timeout in case no progress is made.
-			res.RequeueAfter = r.podSchedulingRequeueAfter(ctx, ms.Spec.Namespace,
-				getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+			// Requeue when the next unscheduled pod reaches the scheduling timeout, or the next pod that is not
+			// ready reaches its degradation deadline, in case no progress is made.
+			res.RequeueAfter = r.waitingStatusRequeueAfter(ctx, ms.Spec.Namespace, icmsReq, statuses)
 		}
 		if err := errors.Join(serrs...); err != nil {
 			log.Error(err, "Errors were encountered while checking object status")
@@ -575,7 +575,7 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 			"workerStatus", workerStatusMsg)
 	} else {
 		var message string
-		if utilsStatus.Scheduling {
+		if !utilsStatus.Scheduling {
 			// Once the worker pod is scheduled after installation, the miniservice can transition to Starting.
 			if ms.Status.Phase != v1alpha1.MiniServiceRunning {
 				ms.Status.Phase = v1alpha1.MiniServiceStarting
@@ -593,9 +593,9 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		})
 		log.V(1).Info(message)
 
-		// Requeue when the next unscheduled pod reaches the scheduling timeout in case no progress is made.
-		res.RequeueAfter = r.podSchedulingRequeueAfter(ctx, ms.Spec.Namespace,
-			getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+		// Requeue when the next unscheduled pod reaches the scheduling timeout, or the worker pod reaches its
+		// degradation deadline, in case no progress is made.
+		res.RequeueAfter = r.waitingStatusRequeueAfter(ctx, ms.Spec.Namespace, icmsReq, ObjectStatuses{utilsStatus})
 	}
 	if err := errors.Join(serrs...); err != nil {
 		log.Error(err, "Errors were encountered while checking object status")
@@ -763,6 +763,9 @@ type ObjectStatus struct {
 	AbnormalEvents []corev1.Event
 	// AdditionalPodStatus contains additional status data for the pod, if any.
 	AdditionalPodStatus *AdditionalPodStatus
+	// DegradationDeadline is set for a running pod that is not ready yet and not degraded. It is when the pod
+	// will be reported as degraded unless it becomes ready or changes before then.
+	DegradationDeadline *nvcak8sutil.DegradationDeadline
 }
 
 type AdditionalPodStatus struct {
@@ -932,10 +935,14 @@ func getPodStatus(pod *corev1.Pod, k8sTimeConfig *nvcak8sutil.TimeConfig, schedu
 				},
 			}
 		}
-		return ObjectStatus{
+		starting := ObjectStatus{
 			Status:  statusStarting,
 			Pending: true,
 		}
+		if deadline, ok := nvcak8sutil.PodDegradationDeadline(pod, k8sTimeConfig); ok {
+			starting.DegradationDeadline = &deadline
+		}
+		return starting
 	case corev1.PodSucceeded:
 		return ObjectStatus{
 			Status: statusSucceeded,
@@ -1020,6 +1027,76 @@ func (r *Reconciler) podSchedulingRequeueAfter(ctx context.Context, namespace st
 		}
 	}
 	return requeueAfter
+}
+
+// podDegradationRequeueSlack is added to a pod's degradation deadline so the
+// requeued status check runs after the pod has crossed the deadline.
+const podDegradationRequeueSlack = time.Second
+
+// waitingStatusRequeueAfter returns how long to wait for the next status check
+// while workloads are not ready yet: the scheduling requeue from
+// podSchedulingRequeueAfter, or sooner when a pod in candidates reaches its
+// degradation deadline first. A pod that stays not ready without changing
+// triggers no other status check, so without this it would be reported as
+// degraded only at the next scheduling requeue, up to one scheduling timeout
+// late. Only the pods that the caller judges for degradation belong in
+// candidates; child objects are not searched.
+//
+// For tasks, only the utils pod's post-readiness degradation deadline is used.
+// The utils container enforces its own timeout for a task that never becomes
+// ready, and other task pods keep their existing status check timing.
+func (r *Reconciler) waitingStatusRequeueAfter(ctx context.Context, namespace string,
+	icmsReq *nvcav2beta1.ICMSRequest, candidates ObjectStatuses) time.Duration {
+	log := logf.FromContext(ctx)
+	requeueAfter := r.podSchedulingRequeueAfter(ctx, namespace, getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+
+	isTask := isTaskRequest(icmsReq)
+	var next *ObjectStatus
+	for i := range candidates {
+		cand := &candidates[i]
+		if !requeuesForDegradationDeadline(*cand, isTask) {
+			continue
+		}
+		if next == nil || cand.DegradationDeadline.At.Before(next.DegradationDeadline.At) {
+			next = cand
+		}
+	}
+	if next == nil {
+		log.V(1).Info("Requeuing status check", "after", requeueAfter, "source", "podSchedulingTimeout")
+		return requeueAfter
+	}
+
+	// A deadline that has already passed still needs a positive delay, since
+	// controller-runtime does not requeue a reconcile for a zero delay.
+	wait := max(next.DegradationDeadline.At.Sub(r.now()), 0) + podDegradationRequeueSlack
+	if requeueAfter > 0 && requeueAfter <= wait {
+		log.V(1).Info("Requeuing status check", "after", requeueAfter, "source", "podSchedulingTimeout")
+		return requeueAfter
+	}
+	log.V(1).Info("Requeuing status check", "after", wait, "source", "podDegradationDeadline",
+		"pod", next.Object.GetName(), "deadlineKind", next.DegradationDeadline.Kind,
+		"deadline", next.DegradationDeadline.At)
+	return wait
+}
+
+// requeuesForDegradationDeadline reports whether s has a degradation deadline
+// that waitingStatusRequeueAfter should requeue for. For tasks, that is only the
+// utils pod's deadline after it was ready.
+func requeuesForDegradationDeadline(s ObjectStatus, isTask bool) bool {
+	if s.DegradationDeadline == nil || s.Object == nil {
+		return false
+	}
+	if !isTask {
+		return true
+	}
+	_, isPod := s.Object.(*corev1.Pod)
+	return isPod && s.Object.GetName() == common.UtilsPodName &&
+		s.DegradationDeadline.Kind == nvcak8sutil.DegradationDeadlineDegradation
+}
+
+// isTaskRequest reports whether icmsReq launches a task rather than a function.
+func isTaskRequest(icmsReq *nvcav2beta1.ICMSRequest) bool {
+	return icmsReq.Spec.Action == common.RequestICMSInstancesForTask || icmsReq.Spec.Action == common.TaskCreationAction
 }
 
 func isTaskUtilsContainerExitedSuccessfully(pod *corev1.Pod) bool {
