@@ -32,8 +32,8 @@ use serde::Deserialize;
 use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_REQUEST_ID};
 
 const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
-// The status already decides the outcome, so a stalled error body must not hold
-// a caller whose request timeout is long, such as the calibration warm-up.
+// The warm-up's request timeout is long, so a stalled error body must not run to
+// it. A later body keeps only its status: a late prompt-too-long reply is `Api`.
 const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn check_upstream_health(

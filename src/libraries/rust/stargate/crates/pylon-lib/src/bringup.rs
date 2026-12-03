@@ -1272,6 +1272,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn calibration_does_not_wait_for_a_stalled_error_body() {
+        for (label, status, fallback_input_tps, is_measured) in [
+            (
+                "500 without a seed",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                false,
+            ),
+            (
+                "503 with a seed",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(100.0),
+                true,
+            ),
+        ] {
+            let completions = Arc::new(AtomicUsize::new(3));
+            let server = TestHttpServer::spawn(Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let completions = completions.clone();
+                    async move {
+                        if completions
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                                value.checked_sub(1)
+                            })
+                            .is_ok()
+                        {
+                            return Json(serde_json::json!({"usage": {"completion_tokens": 1}}))
+                                .into_response();
+                        }
+                        (
+                            status,
+                            axum::body::Body::from_stream(futures::stream::pending::<
+                                Result<bytes::Bytes, std::io::Error>,
+                            >()),
+                        )
+                            .into_response()
+                    }
+                }),
+            ))
+            .await;
+
+            let (result, input_tps) =
+                run_test_calibration(server.as_str(), fallback_input_tps).await;
+
+            if is_measured {
+                result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                assert!(input_tps > 0.0, "{label}");
+            } else {
+                assert!(
+                    matches!(result, Err(BringupError::Api { status: s, .. }) if s == status),
+                    "{label}: {result:?}"
+                );
+            }
+            server.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn slow_first_request_does_not_end_the_measured_ramp() {
         for (label, fallback_input_tps, warmup_timeout) in [
             ("with a seed", Some(100.0), Duration::from_secs(60)),
@@ -1522,15 +1581,20 @@ mod tests {
 
     #[tokio::test]
     async fn warmup_does_not_wait_for_a_stalled_error_body() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = requests.clone();
         let server = TestHttpServer::spawn(Router::new().route(
             "/v1/chat/completions",
-            post(|| async {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    axum::body::Body::from_stream(futures::stream::pending::<
-                        Result<bytes::Bytes, std::io::Error>,
-                    >()),
-                )
+            post(move || {
+                server_requests.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::body::Body::from_stream(futures::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()),
+                    )
+                }
             }),
         ))
         .await;
@@ -1553,6 +1617,8 @@ mod tests {
         .expect("a rejection should end the warm-up before its error body arrives");
 
         assert!(!warmed_up);
+        // One round: the late body keeps the rejection, not a timeout.
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
         server.shutdown().await;
     }
 
