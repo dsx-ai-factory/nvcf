@@ -586,6 +586,24 @@ func TestSetPylonReadinessGateDefault(t *testing.T) {
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0.5M"}},
 		{name: "malformed seconds", image: "nvcf/pylon:0.33.0",
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.2.3S"}},
+		// The timeout cases below are those of Pylon's
+		// iso8601_duration_parses_the_control_plane_timeout_format test.
+		{name: "Pylon accepts PT10S", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT10S"}, wantGate: "true"},
+		{name: "Pylon accepts PT1M30S", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1M30S"}, wantGate: "true"},
+		{name: "Pylon accepts PT2H", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT2H"}, wantGate: "true"},
+		{name: "Pylon accepts PT0.5S", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0.5S"}, wantGate: "true"},
+		{name: "Pylon accepts PT0S", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0S"}, wantGate: "true"},
+		{name: "Pylon rejects PT-1S", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT-1S"}},
+		{name: "Pylon rejects PT1.5M", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.5M"}},
+		{name: "Pylon rejects PT30S1H", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT30S1H"}},
 	}
 
 	for _, tt := range cases {

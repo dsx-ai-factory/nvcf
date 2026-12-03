@@ -76,7 +76,8 @@ const (
 var pylonReadinessGateMinVersion = semver.MustParse("0.33.0-0")
 
 // The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
-// such as PT10S, PT1M30S, or PT0.5S.
+// such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
+// parse_iso8601_duration and its test cases.
 var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:\d+H)?(?:\d+M)?(?:([0-9.]+)S)?$`)
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
