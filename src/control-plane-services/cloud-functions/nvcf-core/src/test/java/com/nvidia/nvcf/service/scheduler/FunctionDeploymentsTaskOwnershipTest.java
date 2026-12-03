@@ -18,10 +18,16 @@ package com.nvidia.nvcf.service.scheduler;
 
 import static com.nvidia.nvcf.persistence.function.entity.FunctionStatus.ACTIVE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.datastax.oss.driver.api.core.CqlSession;
+import com.datastax.oss.driver.api.core.cql.BoundStatement;
+import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.nvidia.nvcf.configuration.scheduler.FunctionDeploymentsTaskProperties;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentKey;
@@ -43,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.test.util.ReflectionTestUtils;
 
 @ExtendWith(MockitoExtension.class)
 class FunctionDeploymentsTaskOwnershipTest {
@@ -71,6 +78,9 @@ class FunctionDeploymentsTaskOwnershipTest {
 
     @Mock
     private FunctionDeploymentService functionDeploymentService;
+
+    @Mock
+    private CqlSession session;
 
     private final List<FunctionDeploymentsTask> tasks = new ArrayList<>();
 
@@ -114,6 +124,69 @@ class FunctionDeploymentsTaskOwnershipTest {
                 .reconcile(function, deploymentContext, currentRegion);
     }
 
+    @Test
+    void shouldPopulateOnlyMissingShards() {
+        var missing = deployment(UUID.randomUUID());
+        var populated = deployment(UUID.randomUUID());
+        populated.setShardId(42);
+        var update = mock(PreparedStatement.class);
+        var bound = mock(BoundStatement.class);
+        var versionId = missing.getKey().getFunctionVersionId();
+        when(session.prepare("UPDATE functions_deployment_v2 SET shard_id = ? "
+                + "WHERE function_version_id = ?"))
+                .thenReturn(update);
+        when(update.bind(FunctionDeploymentEntity.shardId(versionId), versionId))
+                .thenReturn(bound);
+
+        var task = task("us-east-1");
+        task.populateMissingShards(List.of(missing, populated));
+        task.populateMissingShards(List.of(missing, populated));
+
+        assertThat(missing.getShardId()).isEqualTo(FunctionDeploymentEntity.shardId(versionId));
+        assertThat(populated.getShardId()).isEqualTo(42);
+        verify(session).execute(bound);
+    }
+
+    @Test
+    void shouldSkipShardPopulationWhenDisabled() {
+        var task = task("us-east-1");
+        ReflectionTestUtils.setField(task, "deploymentShardBackfillEnabled", false);
+
+        task.populateMissingShards(List.of(deployment(UUID.randomUUID())));
+
+        verify(session, never()).prepare(any(String.class));
+    }
+
+    @Test
+    void shouldContinuePopulatingAfterFailedWrite() {
+        var first = deployment(UUID.randomUUID());
+        var second = deployment(UUID.randomUUID());
+        var update = mock(PreparedStatement.class);
+        var firstBound = mock(BoundStatement.class);
+        var secondBound = mock(BoundStatement.class);
+        when(session.prepare(any(String.class))).thenReturn(update);
+        when(update.bind(FunctionDeploymentEntity.shardId(first.getKey().getFunctionVersionId()),
+                first.getKey().getFunctionVersionId())).thenReturn(firstBound);
+        when(update.bind(FunctionDeploymentEntity.shardId(second.getKey().getFunctionVersionId()),
+                second.getKey().getFunctionVersionId())).thenReturn(secondBound);
+        when(session.execute(firstBound))
+                .thenThrow(new IllegalStateException("temporary failure"))
+                .thenReturn(null);
+
+        var task = task("us-east-1");
+        task.populateMissingShards(List.of(first, second));
+
+        assertThat(first.getShardId()).isNull();
+        assertThat(second.getShardId()).isEqualTo(
+                FunctionDeploymentEntity.shardId(second.getKey().getFunctionVersionId()));
+
+        task.populateMissingShards(List.of(first, second));
+        assertThat(first.getShardId()).isEqualTo(
+                FunctionDeploymentEntity.shardId(first.getKey().getFunctionVersionId()));
+        verify(session, times(2)).execute(firstBound);
+        verify(session).execute(secondBound);
+    }
+
     private FunctionDeploymentsTask task(String currentRegion) {
         var taskProperties = new FunctionDeploymentsTaskProperties();
         taskProperties.setCurrentRegion(currentRegion);
@@ -126,7 +199,8 @@ class FunctionDeploymentsTaskOwnershipTest {
                 functionDeploymentReconciliationService,
                 functionDeploymentLookupService,
                 tracer,
-                functionDeploymentService);
+                functionDeploymentService,
+                session);
         tasks.add(task);
         return task;
     }
