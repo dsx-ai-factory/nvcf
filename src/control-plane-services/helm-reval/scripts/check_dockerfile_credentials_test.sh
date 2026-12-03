@@ -55,6 +55,19 @@ expect fail "tab between git and config" "$(printf 'RUN git\tconfig --system use
 expect fail "continuation between git and an indented config" 'RUN git \
     config --global user.name ci'
 expect pass "git config without global or system" 'RUN git config user.name ci'
+expect fail "continuation inside the word config" 'RUN git con\
+fig --global user.name ci'
+expect fail "continuation inside the --global flag" 'RUN git config --glo\
+bal user.name ci'
+expect fail "CRLF continuation" "$(printf 'RUN git \\\r\n    config --global user.name ci\r')"
+expect fail "comment line inside a continuation" 'RUN git \
+# a comment
+    config --global user.name ci'
+expect fail "empty line inside a continuation" 'RUN git \
+
+    config --global user.name ci'
+expect pass "comment that mentions git config --global" '# never run git config --global here
+RUN go build ./...'
 
 if "$check" "$work/missing" >/dev/null 2>&1; then
   echo "FAIL missing file: expected fail, got pass" >&2
