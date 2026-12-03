@@ -297,9 +297,29 @@ local function access_upstream_resource()
     end
 end
 
+local try_get_presigned_url_expiration
+
+-- Returns how long a HEAD decision for this request may be cached: the
+-- configured TTL, capped for a presigned URL at the time it stays valid.
+-- Returns nil when the decision must not be cached or reused: the presigned
+-- URL has expired, or it carries a signature whose expiry cannot be read.
+local function head_decision_ttl()
+    if not ngx.req.get_uri_args(0)["X-Amz-Signature"] then
+        return cache_ttl
+    end
+    local _, expiration = try_get_presigned_url_expiration()
+    if not expiration then return nil end
+    local remaining = expiration - os.time()
+    if remaining <= 0 then return nil end
+    return math.min(cache_ttl, remaining)
+end
+
 local function check_head_auth_cache()
     local head_cache = ngx.shared.head_request_cache
     if not head_cache then return nil end
+    -- An expired presigned URL never reuses a decision; it is checked
+    -- upstream again, which refuses it.
+    if not head_decision_ttl() then return nil end
     return head_cache:get(auth_decision_key())
 end
 
@@ -326,13 +346,15 @@ local function check_and_cache_head_auth()
     if status == ngx.HTTP_OK or status == ngx.HTTP_NOT_FOUND then
         local head_cache = ngx.shared.head_request_cache
         if not head_cache then return end
-        head_cache:set(auth_decision_key(), status, cache_ttl)
+        local ttl = head_decision_ttl()
+        if not ttl then return end
+        head_cache:set(auth_decision_key(), status, ttl)
     end
 end
 
 -- Determines whether the current request is for a presigned URL. If so,
 -- it calculates the expiration time. Otherwise, it returns nil.
-local function try_get_presigned_url_expiration()
+function try_get_presigned_url_expiration()
     -- 0 reads every argument; the default stops at 100.
     local args = ngx.req.get_uri_args(0)
     local x_aws_date, x_aws_expires, x_aws_signature

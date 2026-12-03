@@ -357,4 +357,10 @@ expect "403 *" "the same URL without the Referer is checked upstream" "/policy.b
 expect "403 *" "the same URL with another User-Agent is checked upstream" "/policy.bin?$signed=good" \
   -H 'Referer: https://app.example/' -A 'other/2.0'
 
+echo "15. a presigned HEAD decision does not outlive the URL"
+short="X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=$(date -u +%Y%m%dT%H%M%SZ)&X-Amz-Expires=5&X-Amz-Signature=good"
+expect "200 *" "HEAD with a URL valid for 5 seconds" "/expiring.bin?$short" -I
+sleep 6
+expect "403 *" "the same HEAD 6 seconds later is checked upstream" "/expiring.bin?$short" -I
+
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
