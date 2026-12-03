@@ -96,12 +96,14 @@ invalid value stops `pylon` on every new LLM worker there. They apply to worker
 pods created after NVCA picks up the new values.
 
 NVCA also sets `PYLON_READINESS_GATE: "true"` when `agent.functionEnvOverrides`
-does not set it, the health check is HTTP, and the `pylon` image tag is 0.33.0
-or later. Other tags keep the gate off. Set `"false"` to turn it off. Any value
-other than `true` or `false` stops `pylon`. With the gate on, `pylon` waits for
-the function's declared health check before it calibrates and registers. NVCA
-adds a readiness probe on `pylon`'s `/ready`, which returns `200` after
-`llm-request-router` accepts the registration and the reverse tunnel connects.
+does not set it, the health check is HTTP, and the `pylon` image tag is a
+version of 0.33.0 or later, its prereleases included. Other tags, such as
+`latest` or `v0.33.0`, keep the gate off. Set `"false"` to turn it off. Any
+value other than `true` or `false` stops `pylon`. With the gate on, `pylon`
+waits for the function's declared health check before it calibrates and
+registers. NVCA adds a readiness probe on `pylon`'s `/ready`, which returns
+`200` after `llm-request-router` accepts the registration and the reverse
+tunnel connects.
 
 Before the gate applies to your LLM functions:
 
