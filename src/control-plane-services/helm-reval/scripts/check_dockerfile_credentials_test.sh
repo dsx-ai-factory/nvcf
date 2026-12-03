@@ -50,6 +50,11 @@ expect fail "global git config on one line" 'RUN git config --global user.name c
 expect fail "global git config across a continuation" 'RUN git config \
     --global http.https://github.com/.extraheader "Authorization: Basic ${TOKEN}"'
 expect fail "credential helper" 'RUN git config credential.helper store'
+expect fail "extra spaces between git and config" 'RUN git  config --global user.name ci'
+expect fail "tab between git and config" "$(printf 'RUN git\tconfig --system user.name ci')"
+expect fail "continuation between git and an indented config" 'RUN git \
+    config --global user.name ci'
+expect pass "git config without global or system" 'RUN git config user.name ci'
 
 if "$check" "$work/missing" >/dev/null 2>&1; then
   echo "FAIL missing file: expected fail, got pass" >&2
