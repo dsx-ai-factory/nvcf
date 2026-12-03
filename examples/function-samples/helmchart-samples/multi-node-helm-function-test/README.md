@@ -240,9 +240,11 @@ To list available testcases, you can run `nvbandwidth -l` in the container.
 
 The pods reach each other over SSH as root with key-only login. The chart
 generates an ECDSA private key on every render, stores it in the
-`<release>-ssh-key` Kubernetes Secret in the release namespace, and mounts it
-read-only at `/etc/ssh-key`. Anyone who can read Secrets in that namespace can
-read the key. Each release has its own key, and pods restart when it changes.
+`<name>-ssh-key` Kubernetes Secret in the release namespace, and mounts it
+read-only at `/etc/ssh-key`. `<name>` is `nameOverride` if set, otherwise the
+chart name, so the default Secret is `multi-node-test-ssh-key`. Anyone who can read
+Secrets in that namespace can read the key. Every render writes a new key, and
+pods restart when it changes.
 Password and empty-password login are disabled. The container exits if no key
 is mounted.
 
