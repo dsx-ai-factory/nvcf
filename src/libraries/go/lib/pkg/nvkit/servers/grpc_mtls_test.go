@@ -66,6 +66,9 @@ type testPKI struct {
 	server       testKeyPair
 	client       testKeyPair
 	other        testKeyPair
+	// clientCAServerAuth is issued by the trusted client CA but carries
+	// only the server-auth EKU.
+	clientCAServerAuth testKeyPair
 }
 
 var testSerial int64 = 1
@@ -135,11 +138,12 @@ func newTestPKI(t *testing.T) testPKI {
 	serverCAPool := x509.NewCertPool()
 	serverCAPool.AddCert(serverCA.cert)
 	return testPKI{
-		serverCAPool: serverCAPool,
-		clientCAFile: clientCAFile,
-		server:       newKeyPair(t, serverCA, "server", x509.ExtKeyUsageServerAuth),
-		client:       newKeyPair(t, clientCA, "client", x509.ExtKeyUsageClientAuth),
-		other:        newKeyPair(t, otherCA, "other", x509.ExtKeyUsageClientAuth),
+		serverCAPool:       serverCAPool,
+		clientCAFile:       clientCAFile,
+		server:             newKeyPair(t, serverCA, "server", x509.ExtKeyUsageServerAuth),
+		client:             newKeyPair(t, clientCA, "client", x509.ExtKeyUsageClientAuth),
+		other:              newKeyPair(t, otherCA, "other", x509.ExtKeyUsageClientAuth),
+		clientCAServerAuth: newKeyPair(t, clientCA, "client-ca-server-auth", x509.ExtKeyUsageServerAuth),
 	}
 }
 
@@ -191,7 +195,8 @@ func TestListenerTLSConfig_ClientCARequiresVerifiedClientCert(t *testing.T) {
 
 	assert.Error(t, checkHealth(t, addr, clientTLS(pki)), "client without a certificate must be rejected")
 	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.other.tls)), "client certificate from another CA must be rejected")
-	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.server.tls)), "server-auth-only certificate must be rejected")
+	assert.Error(t, checkHealth(t, addr, clientTLS(pki, pki.clientCAServerAuth.tls)),
+		"server-auth-only certificate from the trusted client CA must be rejected")
 	assert.NoError(t, checkHealth(t, addr, clientTLS(pki, pki.client.tls)))
 }
 
