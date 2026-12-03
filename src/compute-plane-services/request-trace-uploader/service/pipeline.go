@@ -17,6 +17,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 )
 
@@ -107,11 +108,89 @@ func (u *Uploader) Poll(ctx context.Context) error {
 // the journal and on the spool for the next start.
 func (u *Uploader) drain(ctx context.Context) error {
 	return errors.Join(
-		u.locked(&u.intakeMu, func() error { return u.intake(ctx, true) }),
-		u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) }),
+		u.takeClosed(ctx),
 		u.locked(&u.pollMu, func() error { return u.pollRound(ctx) }),
 		u.locked(&u.cleanupMu, func() error { return u.cleanupRound(ctx) }),
 	)
+}
+
+// takeClosed reads every closed segment, draining or not, and submits what
+// is prepared.
+func (u *Uploader) takeClosed(ctx context.Context) error {
+	return errors.Join(
+		u.locked(&u.intakeMu, func() error { return u.intake(ctx, true) }),
+		u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) }),
+	)
+}
+
+// drainTick paces the drain's rounds while it waits for the spool to go
+// quiet.
+const drainTick = time.Second
+
+// awaitQuiet runs before the final drain pass. The frontend keeps serving,
+// and writing segments, for a while after the uploader gets SIGTERM, so
+// awaitQuiet keeps taking and submitting the segments that close until the
+// minimum wait has passed since SIGTERM and the active segments have not
+// changed for the quiet window. It stops waiting a
+// quiet window before the drain timeout, keeping that time for the final
+// pass, or when ctx ends. Run keeps polling on the status interval
+// meanwhile.
+func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
+	quiet := u.cfg.DrainQuiet
+	if quiet <= 0 {
+		return
+	}
+	deadline := began.Add(u.cfg.DrainTimeout - quiet)
+	// A pause in traffic while the frontend still serves is not quiet.
+	earliest := began.Add(u.cfg.DrainMinWait)
+	tick := min(drainTick, quiet/2)
+	last := u.activeState()
+	stillSince := time.Now()
+	until := "deadline"
+	for {
+		if err := u.takeClosed(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("take segments closed during the drain", "error", safeError(err))
+		}
+		if ctx.Err() != nil {
+			until = "cut_short"
+			break
+		}
+		now := time.Now()
+		if state := u.activeState(); state != last {
+			last, stillSince = state, now
+		}
+		if now.Sub(stillSince) >= quiet && !now.Before(earliest) {
+			until = "quiet"
+			break
+		}
+		if !now.Before(deadline) {
+			break
+		}
+		untilQuiet := max(quiet-now.Sub(stillSince), earliest.Sub(now))
+		timer := time.NewTimer(min(tick, deadline.Sub(now), untilQuiet))
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+	slog.Info("drain stopped waiting for the spool to go quiet", "until", until, "waited_seconds", time.Since(began).Seconds())
+}
+
+// activeState names the active segments with their sizes and modification
+// times. It changes when the frontend writes to its active segment or rolls
+// to a new one, which also closes a segment. It is empty when the spool
+// cannot be read.
+func (u *Uploader) activeState() string {
+	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	if err != nil {
+		return ""
+	}
+	var state strings.Builder
+	for _, item := range scan.Active {
+		fmt.Fprintf(&state, "%s|%d|%d\n", item.Path, item.Size, item.ModTime.UnixNano())
+	}
+	return state.String()
 }
 
 // housekeeping drops old tombstones and refreshes the spool gauges.

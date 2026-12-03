@@ -196,7 +196,8 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 	want := []string{
 		EnvAttemptTimeout, EnvAuditPrefix, EnvAuthMaxBackoff, EnvBackend,
 		EnvBatchMaxBytes, EnvBatchMaxSegments, EnvCreateBurst,
-		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainTimeout,
+		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainMinWait, EnvDrainQuiet,
+		EnvDrainTimeout,
 		EnvHealthAddr, EnvMaxJobAge, EnvMaxRetries,
 		EnvObjectStoreBucket, EnvObjectStoreDryRun, EnvObjectStoreEndpoint,
 		EnvObjectStoreKeyPrefix, EnvObjectStorePathStyle, EnvObjectStoreRegion,

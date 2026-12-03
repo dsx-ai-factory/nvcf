@@ -351,7 +351,7 @@ func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *tes
 	// would.
 	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
 	listener, base := listen(t)
-	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s"})
+	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s", config.EnvDrainQuiet: "500ms"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()
@@ -603,9 +603,10 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 		// drain leaves the fast case room for the final intake, submit,
 		// poll and cleanup under load; the slow case must run out.
 		drain string
+		quiet string
 	}{
-		{name: "exported within the drain", drain: "10s"},
-		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s"},
+		{name: "exported within the drain", drain: "10s", quiet: "1s"},
+		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s", quiet: "500ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -620,6 +621,7 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 				config.EnvScanInterval:   "1h",
 				config.EnvStatusInterval: "1h",
 				config.EnvDrainTimeout:   tc.drain,
+				config.EnvDrainQuiet:     tc.quiet,
 			})
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)

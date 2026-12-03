@@ -55,6 +55,7 @@ go_test(
         "crash_test.go",
         "diskguard_e2e_test.go",
         "diskguard_internal_test.go",
+        "drain_e2e_test.go",
         "eviction_parallel_e2e_test.go",
         "faults_e2e_test.go",
         "fingerprint_internal_test.go",

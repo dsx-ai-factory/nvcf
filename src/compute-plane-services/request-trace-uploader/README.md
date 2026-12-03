@@ -83,11 +83,20 @@ volume, so every step survives a restart.
    restart under a backend that exports, that source is prepared and sent
    again. A cleanup round reads the spool's highest index once per segment
    family, not once per deletion.
-7. Shutdown: on SIGTERM the uploader lets work in progress finish, scans
-   the spool one last time so a segment that closed after the last scan is
-   not left behind, submits what is prepared, polls once more, and releases
-   the spool, all within the drain timeout. What is left stays in
-   the journal for the next start.
+7. Shutdown: on SIGTERM the uploader turns not ready and lets work in
+   progress finish. The frontend keeps serving, and writing segments, for a
+   while after the pod starts to stop, so the uploader keeps reading and
+   submitting each segment that closes, every second, until the minimum
+   wait has passed since SIGTERM and the active segments have not changed
+   for the quiet window. A pause in traffic during the minimum wait does
+   not end it. Polling and the spool check keep their intervals meanwhile.
+   It stops waiting one quiet window before the drain timeout, keeping that
+   time for the final pass. The final pass scans the spool one last time,
+   submits what is prepared, polls once more, and releases the spool, all
+   within the drain timeout. What is left stays in the journal for the next
+   start. The log line `drain stopped waiting for the spool to go quiet`
+   says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
+   in progress used up the drain timeout.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
    or upload never delays it, the uploader measures the spool, updates the
    spool gauges, and deletes quarantine entries older than 7 days, then the
@@ -357,6 +366,18 @@ Optional, with defaults:
 - `REQUEST_TRACE_UPLOADER_DRAIN_TIMEOUT`: shutdown drain after SIGTERM;
   default `60s`, `0s` for none, at most `1h`. Set it to fit the pod's grace
   period.
+- `REQUEST_TRACE_UPLOADER_DRAIN_QUIET`: how long the active segments must
+  stay unchanged during the shutdown drain before the final pass; default
+  `10s`, or half the drain timeout when that is shorter. A value that is set
+  must be `0s`, which runs the final pass at once, or shorter than the drain
+  timeout.
+- `REQUEST_TRACE_UPLOADER_DRAIN_MIN_WAIT`: how long after SIGTERM the
+  shutdown drain keeps taking segments before a quiet spool may end it;
+  default `0s`. Set it to how long the frontend keeps writing after the pod
+  starts to stop, such as its preStop delay plus its graceful shutdown
+  window. A value above `0s` needs the quiet window above `0s`, and the
+  minimum wait plus the quiet window must fit within the drain timeout, or
+  startup fails.
 - `REQUEST_TRACE_UPLOADER_MAX_JOB_AGE`: how long a job that has an id may
   stay unresolved, still pending or with a status that cannot be read or is
   unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
