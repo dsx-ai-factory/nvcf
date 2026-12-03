@@ -22,7 +22,9 @@ import static com.nvidia.nvcf.util.NvcfConstants.SPAN_TAG_FUNCTION_STATUS;
 import static com.nvidia.nvcf.util.NvcfConstants.SPAN_TAG_FUNCTION_VERSION_ID;
 import static com.nvidia.nvcf.util.NvcfConstants.SPAN_TAG_NCA_ID;
 
+import com.datastax.oss.driver.api.core.CqlSession;
 import com.google.common.annotations.VisibleForTesting;
+import com.nvidia.boot.migration.notification.service.DataMigration;
 import com.nvidia.nvcf.configuration.scheduler.FunctionDeploymentsTaskProperties;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
@@ -45,6 +47,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.stereotype.Service;
@@ -54,6 +57,11 @@ import org.springframework.stereotype.Service;
 @RefreshScope
 @ConditionalOnProperty(
         name = "nvcf.scheduler.enabled", havingValue = "true", matchIfMissing = true)
+@DataMigration(
+        keyspace = "nvcf_api",
+        newColumns = {"functions_deployment_v2.shard_id"},
+        requiresTables = {"functions_deployment_v2"},
+        description = "Populate shard_id for existing function deployments")
 public class FunctionDeploymentsTask implements AutoCloseable {
 
     private static final String MESG_FUNCTION_DEPLOYMENTS_DURATION =
@@ -64,6 +72,10 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             "Region '{}': Processed '{}' function deployments";
     private static final String MESG_FAILED_PROCESS_DEPLOYMEMT =
             "Region '{}', Function version '{}': Failed to process deployment - '{}'";
+    private static final String MESG_FAILED_POPULATE_SHARD =
+            "Region '{}', Function version '{}': Failed to populate deployment shard - '{}'";
+    private static final String MESG_FAILED_PREPARE_SHARD_UPDATE =
+            "Region '{}': Failed to prepare deployment shard update - '{}'";
 
     private static final String SPAN_FUNCTION_DEPLOYMENTS = "function-deployments";
     private static final String SPAN_HANDLE_DEPLOYMENT = "handle-function-deployment";
@@ -82,6 +94,10 @@ public class FunctionDeploymentsTask implements AutoCloseable {
     private final FunctionDeploymentsTaskProperties taskProperties;
     private final Tracer tracer;
     private final FunctionDeploymentService functionDeploymentService;
+    private final CqlSession session;
+
+    @Value("${nvcf.scheduler.deployment-shard-backfill.enabled:true}")
+    private boolean deploymentShardBackfillEnabled = true;
 
     public FunctionDeploymentsTask(
             FunctionLookupService functionLookupService,
@@ -90,7 +106,8 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             FunctionDeploymentReconciliationService functionDeploymentReconciliationService,
             FunctionDeploymentLookupService functionDeploymentLookupService,
             Tracer tracer,
-            FunctionDeploymentService functionDeploymentService) {
+            FunctionDeploymentService functionDeploymentService,
+            CqlSession session) {
         this.functionLookupService = functionLookupService;
         this.gracefulDeploymentCleanupService = gracefulDeploymentCleanupService;
         this.concurrentTaskExecutor = Executors.newFixedThreadPool(
@@ -100,6 +117,7 @@ public class FunctionDeploymentsTask implements AutoCloseable {
         this.taskProperties = taskProperties;
         this.tracer = tracer;
         this.functionDeploymentService = functionDeploymentService;
+        this.session = session;
     }
 
     @Timed(value = "nvcf.scheduler.function.deployments")
@@ -146,6 +164,8 @@ public class FunctionDeploymentsTask implements AutoCloseable {
             return;
         }
 
+        populateMissingShards(ownDeployments);
+
         // Populate the regional queue with all the deployments and maximize concurrency
         // instead of earlier serial account-level barrier scheme where most of the threads
         // were idle.
@@ -155,6 +175,38 @@ public class FunctionDeploymentsTask implements AutoCloseable {
                 .toArray(CompletableFuture[]::new);
         CompletableFuture.allOf(futures).join();
         log.info(MESG_PROCESSED_COUNT, taskProperties.getCurrentRegion(), ownDeployments.size());
+    }
+
+    @VisibleForTesting
+    void populateMissingShards(List<FunctionDeploymentEntity> deployments) {
+        if (!deploymentShardBackfillEnabled) {
+            return;
+        }
+        var missing = deployments.stream()
+                .filter(deployment -> deployment.getShardId() == null)
+                .toList();
+        if (missing.isEmpty()) {
+            return;
+        }
+
+        try {
+            var update = session.prepare("UPDATE functions_deployment_v2 SET shard_id = ? "
+                    + "WHERE function_version_id = ?");
+            for (var deployment : missing) {
+                var versionId = deployment.getKey().getFunctionVersionId();
+                var shardId = FunctionDeploymentEntity.shardId(versionId);
+                try {
+                    session.execute(update.bind(shardId, versionId));
+                    deployment.setShardId(shardId);
+                } catch (Exception ex) {
+                    log.error(MESG_FAILED_POPULATE_SHARD,
+                              taskProperties.getCurrentRegion(), versionId, ex.getMessage(), ex);
+                }
+            }
+        } catch (Exception ex) {
+            log.error(MESG_FAILED_PREPARE_SHARD_UPDATE,
+                      taskProperties.getCurrentRegion(), ex.getMessage(), ex);
+        }
     }
 
     private CompletableFuture<Void> submitDeployment(FunctionDeploymentContext deploymentContext) {
