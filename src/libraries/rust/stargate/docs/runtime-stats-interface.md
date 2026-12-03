@@ -281,8 +281,9 @@ unobserved warm-up requests at once, at the first step's prompt size, until one
 round completes within one request's share of the first load step's timeout. A
 slow first request on a new engine then does not end the first load step. A fast
 round is a heuristic: if a round-robin frontend has more workers than a round
-has requests, a cold worker can remain. Only slow rounds repeat: an error reply ends the warm-up once the other requests
-reply, or after one load step's timeout. At most 4 rounds run, within
+has requests, a cold worker can remain. Only slow rounds repeat: an error reply
+ends the warm-up once the other requests reply, or after one load step's
+timeout. At most 4 rounds run, within
 `--bringup-warmup-timeout-ms` in total (60 seconds by default). If no round is
 fast in time, Pylon logs a warning and runs the ramp.
 `pylon_model_calibration_warmup_duration_ms` records the warm-up;

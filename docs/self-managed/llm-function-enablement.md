@@ -86,7 +86,7 @@ first-request time to startup, so the warm-up time must cover that time for each
 round. A fast round does not prove that every worker is warm, for example when
 one round-robin frontend has more workers than a round has requests. In that
 case, or if the rounds or the warm-up time run out, a cold worker can still end
-the first step, and that model starts at 100.
+the first step. That model then starts at 100.
 
 To change the time limit for each calibration load step, 5 seconds by default,
 set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` in `agent.functionEnvOverrides`. To
