@@ -1676,3 +1676,40 @@ func TestHasClusterValidatorEnabledChangedCheck(t *testing.T) {
 		})
 	}
 }
+
+// The agent is rolled when the webhook args differ from the operator's utils provenance settings, for example audit
+// to enforce, and not when they match or the Deployment cannot be read.
+func TestHasUtilsProvenanceChangedCheck(t *testing.T) {
+	base := []string{"/usr/bin/webhook-server", "--config", agentConfigFilePath}
+	enforce := append(append([]string{}, base...), "--utils-provenance-mode", "enforce")
+	agent := func(args []string) *appsv1.Deployment {
+		return &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: agentContainerName}, {Name: NVCAWebhookContainerName, Args: args}},
+		}}}}
+	}
+	tests := []struct {
+		name string
+		want []string
+		dep  *appsv1.Deployment
+		err  error
+		roll bool
+	}{
+		{name: "audit unchanged", want: base, dep: agent(base)},
+		{name: "enforce unchanged", want: enforce, dep: agent(enforce)},
+		{name: "audit to enforce", want: enforce, dep: agent(base), roll: true},
+		{name: "enforce to audit", want: base, dep: agent(enforce), roll: true},
+		{name: "no webhook container", want: enforce, dep: &appsv1.Deployment{}},
+		{name: "no Deployment yet", want: enforce,
+			err: k8serrors.NewNotFound(appsv1.Resource("deployments"), nvcaoptypes.NVCAModuleName)},
+		{name: "read failure", want: enforce, err: assert.AnError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			get := func(_ context.Context, name string, _ metav1.GetOptions) (*appsv1.Deployment, error) {
+				assert.Equal(t, nvcaoptypes.NVCAModuleName, name)
+				return tt.dep, tt.err
+			}
+			assert.Equal(t, tt.roll, hasUtilsProvenanceChangedCheck(newTestContext(), tt.want, get)())
+		})
+	}
+}
