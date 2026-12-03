@@ -490,6 +490,7 @@ func TestGenerateAdminTokenViaAPI_DebugOutputRedactsToken(t *testing.T) {
 	})
 
 	assert.Equal(t, "new-admin-token", token)
+	require.Contains(t, out, "Response body:", "the debug response log was not captured")
 	assert.NotContains(t, out, "new-admin-token")
 }
 
