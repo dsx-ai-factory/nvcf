@@ -37,6 +37,13 @@ func startDrainingEvery(t *testing.T, drain, quiet, status string) (*uploadertes
 // wait an hour unless env sets them.
 func startDrainingWith(t *testing.T, env map[string]string) (*uploadertest.Spool, *backendtest.Fake, string, time.Time, <-chan error) {
 	t.Helper()
+	return startDrainingAfter(t, env, nil)
+}
+
+// startDrainingAfter is startDrainingWith that calls beforeStop, when set,
+// after the first submit and just before SIGTERM.
+func startDrainingAfter(t *testing.T, env map[string]string, beforeStop func(*uploadertest.Spool)) (*uploadertest.Spool, *backendtest.Fake, string, time.Time, <-chan error) {
+	t.Helper()
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	active := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
 	fake := backendtest.NewFake()
@@ -60,6 +67,9 @@ func startDrainingWith(t *testing.T, env map[string]string) (*uploadertest.Spool
 		<-finished
 	})
 	waitFor(t, "the first submit", func() bool { return len(fake.Jobs()) == 1 })
+	if beforeStop != nil {
+		beforeStop(spool)
+	}
 	cancel()
 	return spool, fake, active, time.Now(), done
 }
@@ -220,14 +230,17 @@ func TestDrainDoesNotEndOnQuietWhileTheSpoolCannotBeScanned(t *testing.T) {
 		t.Skip("root lists a directory without read permission")
 	}
 	logs := captureLogs(t)
-	spool, _, _, stopped, done := startDraining(t, "4s", "1s")
-
-	// Files stay reachable by path, so the journal keeps working, but the
-	// spool can no longer be listed.
-	if err := os.Chmod(spool.Dir, 0o300); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(spool.Dir, 0o700) })
+	// From just before SIGTERM, files stay reachable by path, so the
+	// journal keeps working, but the spool can no longer be listed.
+	_, _, _, stopped, done := startDrainingAfter(t, map[string]string{
+		config.EnvDrainTimeout: "4s",
+		config.EnvDrainQuiet:   "1s",
+	}, func(spool *uploadertest.Spool) {
+		if err := os.Chmod(spool.Dir, 0o300); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(spool.Dir, 0o700) })
+	})
 	waitRun(t, done, 10*time.Second)
 
 	if elapsed := time.Since(stopped); elapsed < 2800*time.Millisecond {

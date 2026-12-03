@@ -144,8 +144,8 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 	// A pause in traffic while the frontend still serves is not quiet.
 	earliest := began.Add(u.cfg.DrainMinWait)
 	tick := min(drainTick, quiet/2)
-	last, _ := u.activeState()
-	stillSince := time.Now()
+	var still stillness
+	still.observe(u.activeState())
 	until := "deadline"
 	for {
 		if err := u.takeClosed(ctx); err != nil && ctx.Err() == nil {
@@ -155,20 +155,16 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 			until = "cut_short"
 			break
 		}
+		still.observe(u.activeState())
 		now := time.Now()
-		// A scan that failed says nothing about the writer, so it restarts
-		// the window instead of counting as quiet.
-		if state, err := u.activeState(); err != nil || state != last {
-			last, stillSince = state, now
-		}
-		if now.Sub(stillSince) >= quiet && !now.Before(earliest) {
+		if still.stillFor(now) >= quiet && !now.Before(earliest) {
 			until = "quiet"
 			break
 		}
 		if !now.Before(deadline) {
 			break
 		}
-		untilQuiet := max(quiet-now.Sub(stillSince), earliest.Sub(now))
+		untilQuiet := max(quiet-still.stillFor(now), earliest.Sub(now))
 		timer := time.NewTimer(min(tick, deadline.Sub(now), untilQuiet))
 		select {
 		case <-ctx.Done():
@@ -177,6 +173,47 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 		timer.Stop()
 	}
 	slog.Info("drain stopped waiting for the spool to go quiet", "until", until, "waited_seconds", time.Since(began).Seconds())
+}
+
+// stillness tracks how long the active segments have stayed unchanged
+// across the drain's scans.
+type stillness struct {
+	state string
+	// valid says the last scan succeeded. An empty state is also what a
+	// spool with no active segment gives, so it cannot mark a failure.
+	valid bool
+	since time.Time
+	// now is the clock; nil uses time.Now. Tests set it.
+	now func() time.Time
+}
+
+// observe records one scan of the active segments. A scan that failed says
+// nothing about the writer, so it stops the window; the next successful
+// scan starts a new one, as a change does.
+func (s *stillness) observe(state string, err error) {
+	if err != nil {
+		s.valid = false
+		return
+	}
+	if !s.valid || state != s.state {
+		s.state, s.valid, s.since = state, true, s.clock()
+	}
+}
+
+// stillFor is how long successful scans have shown the active segments
+// unchanged at now, or zero when the last scan failed.
+func (s *stillness) stillFor(now time.Time) time.Duration {
+	if !s.valid {
+		return 0
+	}
+	return now.Sub(s.since)
+}
+
+func (s *stillness) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // activeState names the active segments with their sizes and modification

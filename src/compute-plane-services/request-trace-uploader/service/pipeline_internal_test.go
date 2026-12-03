@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -138,5 +139,45 @@ func TestLastPollTimesAreDroppedOnceTheBatchIsNoLongerPolled(t *testing.T) {
 	defer u.stateMu.Unlock()
 	if len(u.lastPolled) != 0 {
 		t.Fatalf("last poll times kept for %d batches no longer polled, want none", len(u.lastPolled))
+	}
+}
+
+// The drain ends on quiet only after successful scans show the active
+// segments unchanged for the whole window. A failed scan, and an empty
+// spool right after one, never count toward it.
+func TestStillnessCountsOnlyUnchangedSuccessfulScans(t *testing.T) {
+	scanFailed := errors.New("spool cannot be listed")
+	type scan struct {
+		at    time.Duration
+		state string
+		err   error
+	}
+	tests := []struct {
+		name  string
+		scans []scan
+		at    time.Duration
+		want  time.Duration
+	}{
+		{name: "unchanged since the first scan", scans: []scan{{0, "a", nil}, {time.Second, "a", nil}}, at: 2 * time.Second, want: 2 * time.Second},
+		{name: "a change starts a new window", scans: []scan{{0, "a", nil}, {time.Second, "b", nil}}, at: 2 * time.Second, want: time.Second},
+		{name: "scans that keep failing", scans: []scan{{0, "", scanFailed}, {time.Second, "", scanFailed}}, at: 2 * time.Second, want: 0},
+		{name: "recovery to the state before the failure", scans: []scan{{0, "a", nil}, {time.Second, "", scanFailed}, {2 * time.Second, "a", nil}}, at: 3 * time.Second, want: time.Second},
+		{name: "recovery to an empty spool", scans: []scan{{0, "", scanFailed}, {time.Second, "", nil}, {1500 * time.Millisecond, "", nil}}, at: 1500 * time.Millisecond, want: 500 * time.Millisecond},
+		{name: "first scan failed, then an empty spool", scans: []scan{{0, "", scanFailed}, {time.Second, "", nil}}, at: 2 * time.Second, want: time.Second},
+		{name: "empty spool from the start", scans: []scan{{0, "", nil}, {time.Second, "", nil}}, at: 2 * time.Second, want: 2 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Unix(1000, 0)
+			var clock time.Time
+			still := stillness{now: func() time.Time { return clock }}
+			for _, s := range tc.scans {
+				clock = start.Add(s.at)
+				still.observe(s.state, s.err)
+			}
+			if got := still.stillFor(start.Add(tc.at)); got != tc.want {
+				t.Fatalf("stillFor = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
