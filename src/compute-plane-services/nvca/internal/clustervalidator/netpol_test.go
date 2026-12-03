@@ -1067,6 +1067,34 @@ func TestCheckDirection_IPBlockUsesRemotePodIPs(t *testing.T) {
 	}
 }
 
+func TestCheckDirection_IPBlockNoteOnlyForDenyingSide(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+	pending := makeRunningPod("api-0", "dst-ns", apiSel)
+	pending.Status.Phase = corev1.PodPending
+	// Egress allows everything and also carries a CIDR rule; the destination
+	// pod has no IP yet. Only ingress denies the traffic.
+	egressAllowAll := makeNetworkPolicy("egress-all", "src-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{
+			{},
+			{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.1.0.0/16"}}}},
+		})
+	ingressDenyAll := makeNetworkPolicy("deny-all", "dst-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, nil, nil)
+	client := fake.NewSimpleClientset(
+		makeNamespace("src-ns"), makeNamespace("dst-ns"),
+		makeRunningPod("agent-0", "src-ns", agentSel), pending,
+		egressAllowAll, ingressDenyAll,
+	)
+
+	got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+	assert.True(t, got.EgressAllowed, got.Reason)
+	assert.False(t, got.IngressAllowed, got.Reason)
+	assert.False(t, got.HasIPBlock, "egress passed, so its CIDR rule cannot explain the denial")
+}
+
 func TestPortsMatch(t *testing.T) {
 	t.Run("empty ports matches all", func(t *testing.T) {
 		assert.True(t, portsMatch(nil, 8080, corev1.ProtocolTCP))

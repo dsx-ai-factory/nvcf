@@ -271,13 +271,15 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 		return directionResult{Allowed: true, EgressAllowed: true, IngressAllowed: true, Evaluated: true}
 	}
 
-	// Only flag HasIPBlock when IPBlock rules exist AND some remote endpoint
-	// pod has no known IP (so the CIDR could not be evaluated for it). When
-	// every remote pod has IPs, IPBlock rules were evaluated per pod.
-	// Order matters: the cheap IP check short-circuits the additional
-	// NetworkPolicy List call when all pods have IPs.
-	ipBlock := (!allPodsHaveIPs(dstPods) && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
-		(!allPodsHaveIPs(srcPods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
+	// Only flag HasIPBlock for a side that denied the traffic, when IPBlock
+	// rules exist on that side AND some remote endpoint pod has no known IP
+	// (so the CIDR could not be evaluated for it). When every remote pod has
+	// IPs, IPBlock rules were evaluated per pod, and a side that already
+	// allows the traffic cannot be changed by a CIDR rule.
+	// Order matters: the cheap checks short-circuit the additional
+	// NetworkPolicy List call.
+	ipBlock := (!egressOK && !allPodsHaveIPs(dstPods) && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
+		(!ingressOK && !allPodsHaveIPs(srcPods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
 
 	var reason string
 	if !egressOK && !ingressOK {
