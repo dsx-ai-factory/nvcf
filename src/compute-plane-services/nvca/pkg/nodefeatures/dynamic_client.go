@@ -83,6 +83,11 @@ type DynamicClientOptions struct {
 	SharedClusterOn *atomic.Bool
 
 	AttributeFetcher featureflag.AttributeFetcher
+
+	// PodLister lists the cluster's pods. When set, the ephemeral storage that
+	// DaemonSet pods request on a node is subtracted from the storage of the
+	// node's instance type. When nil, the node's allocatable storage is used as is.
+	PodLister listersv1.PodLister
 }
 
 func NewDynamicClient(
@@ -288,12 +293,21 @@ func (c *dynamicClient) GetGPUResources(ctx context.Context, gn types.GPUName) (
 // may have the same Name but different specs (ex. 1 vs 2 GPUs).
 type backendGPUSet map[types.GPUName]map[string]types.InstanceType
 
+// getBackendGPUSet builds the instance types of every ready GPU node and the GPU
+// capacity of each GPU type. When a pod lister is configured, each node's storage
+// is its allocatable ephemeral storage less what its DaemonSet pods request; the
+// subtraction is per node and happens before instance types are carved.
 func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, map[types.GPUName]uint64, error) {
 	log := core.GetLogger(ctx)
 
 	nodes, err := c.nodeLister.List(labels.Everything())
 	if err != nil {
 		return nil, nil, fmt.Errorf("list nodes: %v", err)
+	}
+
+	daemonSetStorage, err := c.getDaemonSetStorageByNode()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	log.WithField("count", len(nodes)).Debug("Getting backend GPU set for all nodes")
@@ -329,6 +343,8 @@ func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, ma
 			continue
 		}
 
+		instanceType.Storage = subNodeDaemonSetStorage(log, instanceType.Storage, daemonSetStorage[node.Name])
+
 		nodeToGPUName[node.Name] = gpuName
 
 		gpuCapacities[gpuName] += gpuRes.Capacity
@@ -353,6 +369,40 @@ func (c *dynamicClient) getBackendGPUSet(ctx context.Context) (backendGPUSet, ma
 	}
 
 	return gpuSet, gpuCapacities, nil
+}
+
+// getDaemonSetStorageByNode returns the ephemeral storage that DaemonSet pods
+// request on each node, or nil when no pod lister is configured.
+func (c *dynamicClient) getDaemonSetStorageByNode() (map[string]resource.Quantity, error) {
+	if c.PodLister == nil {
+		return nil, nil
+	}
+	pods, err := c.PodLister.List(labels.Everything())
+	if err != nil {
+		return nil, fmt.Errorf("list pods: %v", err)
+	}
+	return daemonSetStorageByNode(pods), nil
+}
+
+// subNodeDaemonSetStorage returns a node's storage less daemonSetStorage, the
+// ephemeral storage its DaemonSet pods request, clamped at zero, and logs the
+// subtraction.
+func subNodeDaemonSetStorage(log *logrus.Entry, storage, daemonSetStorage resource.Quantity) resource.Quantity {
+	if daemonSetStorage.IsZero() {
+		return storage
+	}
+	left, exhausted := subDaemonSetStorage(storage, daemonSetStorage)
+	log = log.WithFields(logrus.Fields{
+		"allocatableEphemeralStorage": storage.String(),
+		"daemonSetEphemeralStorage":   daemonSetStorage.String(),
+		"instanceTypeStorage":         left.String(),
+	})
+	if exhausted {
+		log.Warn("DaemonSet pods request all of the node's allocatable ephemeral storage")
+	} else {
+		log.Debug("Subtracted DaemonSet pod ephemeral-storage requests from the node's storage")
+	}
+	return left
 }
 
 func maxQuantities(a, b resource.Quantity) resource.Quantity {

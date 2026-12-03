@@ -669,6 +669,7 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		}
 
 		// Lister for all pods in the cluster
+		var podsHasSynced cache.InformerSynced
 		{
 			onNVCFPodUpdateFunc := func(ctx context.Context, oldPod, newPod *corev1.Pod) {
 				if c.podInstanceNamespace == newPod.Namespace {
@@ -712,7 +713,8 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 			}
 			c.podLister = podInf.Lister()
 			c.podSpecLister = podInf.Lister().Pods(c.podInstanceNamespace)
-			c.syncedFuncs = append(c.syncedFuncs, podInf.Informer().HasSynced)
+			podsHasSynced = podInf.Informer().HasSynced
+			c.syncedFuncs = append(c.syncedFuncs, podsHasSynced)
 			podInfFactory.Start(ctx.Done())
 		}
 
@@ -819,6 +821,13 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 			}
 			opts.SharedClusterOn, c.sharedClusterOn = sharedClusterOn, sharedClusterOn
 			nodeHandlersHasSynced = append(nodeHandlersHasSynced, npHasSynced)
+
+			// DaemonSet pod storage is infrastructure overhead, so it is subtracted under the same flag.
+			// The first discovery below waits for the pods so it sees the DaemonSet pods.
+			if c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.InfraResourceOverhead) {
+				opts.PodLister = c.podLister
+				nodeHandlersHasSynced = append(nodeHandlersHasSynced, podsHasSynced)
+			}
 
 			normalizedClusterProvider, err := types.NormalizeClusterProvider(b.cloudProvider)
 			if err != nil {

@@ -4615,6 +4615,69 @@ func (f *fakeNodeFeatures) GetGPUResources(_ context.Context, name nvcatypes.GPU
 	return nvcatypes.GPUResource{}, fmt.Errorf("gpu %q not found", name)
 }
 
+// With infrastructure overhead accounting on, dynamic GPU discovery subtracts the
+// ephemeral storage that DaemonSet pods request on a node from the node's storage.
+// With it off, the node's allocatable storage is used as before.
+func TestBackendK8sCache_Start_DaemonSetStorage(t *testing.T) {
+	isController := true
+	daemonSetPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ds-a",
+			Namespace: "kube-system",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "DaemonSet",
+				Name:       "ds",
+				UID:        "ds-uid",
+				Controller: &isController,
+			}},
+		},
+		Spec: v1.PodSpec{
+			NodeName: functionNode.Name,
+			Containers: []v1.Container{{
+				Name: "agent",
+				Resources: v1.ResourceRequirements{Requests: v1.ResourceList{
+					v1.ResourceEphemeralStorage: resource.MustParse("12Gi"),
+				}},
+			}},
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning},
+	}
+
+	tests := []struct {
+		name        string
+		enabledFFs  []*featureflag.FeatureFlag
+		wantStorage string
+	}{
+		{name: "InfraResourceOverhead on", enabledFFs: []*featureflag.FeatureFlag{featureflag.InfraResourceOverhead},
+			wantStorage: "500Gi"},
+		{name: "InfraResourceOverhead off", wantStorage: "512Gi"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			b := NewBackendk8sCacheBuilder().
+				WithNamespaceLabels(labels.Set{"foo": "bar"}).
+				WithClusterProvider("ON-PREM").
+				WithDynamicNodeFeatureClient(true, nodefeatures.DynamicClientOptions{UniformInstanceLabels: true}).
+				WithClients(mockKubeClients(functionNode.DeepCopy(), daemonSetPod.DeepCopy())).
+				WithFeatureFlagFetcher(&featureflagmock.Fetcher{EnabledFFs: tt.enabledFFs})
+			b.addSharedClusterNodePublisher = mockAddSharedClusterNodePublisherFunc
+
+			bc, _, err := b.Start(ctx)
+			require.NoError(t, err)
+
+			backendGPUs, err := bc.GetAllBackendGPUs(ctx)
+			require.NoError(t, err)
+			require.Len(t, backendGPUs, 1)
+			require.Len(t, backendGPUs[0].InstanceTypes, 1)
+			want := resource.MustParse(tt.wantStorage)
+			got := backendGPUs[0].InstanceTypes[0].Storage
+			assert.Zerof(t, want.Cmp(got), "want %s, got %s", want.String(), got.String())
+		})
+	}
+}
+
 func TestBackendK8sCache_Start_FNDS(t *testing.T) {
 	ctx := newTestContext()
 	clients := mockKubeClients(functionNode)
