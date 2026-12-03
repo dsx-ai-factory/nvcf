@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
@@ -222,16 +221,22 @@ func (v *nvcaMutatingWebhook) mutatePodSpecs(ctx context.Context, obj client.Obj
 	// Disable automountServiceAccountToken unless NVCA created this infra object or
 	// AllowWorkloadKubernetesAPIAccess is enabled.
 	if !v.isTrustedInfraObject(ctx, obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
+		stripTokens := !isAdmissionUpdate(ctx)
 		mutations = append(mutations, func(_ context.Context, ps *corev1.PodSpec) bool {
+			changed := false
 			if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
 				b := false
 				ps.AutomountServiceAccountToken = &b
-				// The ServiceAccount admission plugin runs before mutating
-				// webhooks, so the token volume may already be in the spec.
-				removeAutomountedTokenVolumes(ps)
-				return true
+				changed = true
 			}
-			return false
+			// The ServiceAccount admission plugin runs before mutating
+			// webhooks, and a pod can also declare its own token volume, so
+			// remove every API server token on create, whatever the volume
+			// name or the automount setting.
+			if stripTokens && removeAPIServerTokens(ps) {
+				changed = true
+			}
+			return changed
 		})
 	}
 
@@ -382,54 +387,4 @@ func defaultContainerResourceLimits(c *corev1.Container, limits corev1.ResourceL
 		}
 	}
 	return mod
-}
-
-// automountedTokenVolumePrefix is the name prefix the ServiceAccount admission
-// plugin gives the projected token volume it injects.
-const automountedTokenVolumePrefix = "kube-api-access-"
-
-// isAutomountedTokenVolume reports whether vol is the projected token volume
-// injected by the ServiceAccount admission plugin. Token volumes a pod declares
-// itself, which use other names or set an audience, are left alone.
-func isAutomountedTokenVolume(vol *corev1.Volume) bool {
-	if !strings.HasPrefix(vol.Name, automountedTokenVolumePrefix) || vol.Projected == nil {
-		return false
-	}
-	for _, src := range vol.Projected.Sources {
-		if src.ServiceAccountToken != nil && src.ServiceAccountToken.Audience == "" {
-			return true
-		}
-	}
-	return false
-}
-
-// removeAutomountedTokenVolumes drops the injected token volume and every
-// container mount of it from ps.
-func removeAutomountedTokenVolumes(ps *corev1.PodSpec) {
-	removed := map[string]bool{}
-	volumes := ps.Volumes[:0]
-	for i := range ps.Volumes {
-		if isAutomountedTokenVolume(&ps.Volumes[i]) {
-			removed[ps.Volumes[i].Name] = true
-			continue
-		}
-		volumes = append(volumes, ps.Volumes[i])
-	}
-	if len(removed) == 0 {
-		return
-	}
-	ps.Volumes = volumes
-	dropMounts := func(containers []corev1.Container) {
-		for i := range containers {
-			mounts := containers[i].VolumeMounts[:0]
-			for _, m := range containers[i].VolumeMounts {
-				if !removed[m.Name] {
-					mounts = append(mounts, m)
-				}
-			}
-			containers[i].VolumeMounts = mounts
-		}
-	}
-	dropMounts(ps.InitContainers)
-	dropMounts(ps.Containers)
 }

@@ -16,6 +16,7 @@ go_library(
         "nvca_mutating_webhook.go",
         "pod_affinity.go",
         "pod_nodeaffinity_webhook.go",
+        "token_projection.go",
         "types.go",
         "val_instance_type_node_affinity.go",
         "webhooks.go",
