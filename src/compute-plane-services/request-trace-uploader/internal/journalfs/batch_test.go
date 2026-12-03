@@ -491,12 +491,14 @@ func TestAResendIsCountedForItsDestinationOnly(t *testing.T) {
 			t.Errorf("segment-wide count = %v, want 1 for an older version to read", record["unconfirmed_resends"])
 		}
 		delete(record, "destination_resends")
+		// The older version also sent the work again once more.
+		record["unconfirmed_resends"] = 2
 	})
 	store = h.open()
 	seg, _ = store.Segment(ids[0])
 	for _, lane := range []string{"primary", "secondary"} {
-		if got := seg.ResendsTo(lane); got != 1 {
-			t.Fatalf("%s resends = %d after an older version rewrote the record, want 1 for every destination", lane, got)
+		if got := seg.ResendsTo(lane); got != 2 {
+			t.Fatalf("%s resends = %d after an older version rewrote the record, want 2 for every destination", lane, got)
 		}
 	}
 }
@@ -513,10 +515,12 @@ func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 		t.Fatalf("ReleaseForResend: %v", err)
 	}
 
-	// A changed record policy prepares the released segment again.
+	// A changed record policy prepares the released segment again, which
+	// rebuilds its destinations.
 	if err := store.Reprepare(ids[0]); err != nil {
 		t.Fatalf("Reprepare: %v", err)
 	}
+	prepare(t, store, ids[0], "fake", "primary", "secondary")
 	store = h.restart(store)
 	seg, _ := store.Segment(ids[0])
 	if seg.UnconfirmedResends != 1 || seg.ResendsTo("primary") != 1 || seg.ResendsTo("secondary") != 0 {
