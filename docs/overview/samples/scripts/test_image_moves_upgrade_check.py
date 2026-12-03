@@ -110,6 +110,14 @@ class ImageMoveChecks(unittest.TestCase):
         result = self.run_script("compare", str(self.before), str(self.render))
         self.assertEqual(result.returncode, 0, result.stdout)
 
+    def test_docker_hub_spellings_are_one_repository(self):
+        self.write_before(("alpine", "docker.io/alpine:3.20"),
+                          ("team", "registry.example/team/alpine:1.0"))
+        self.write_render("docker.io/library/alpine:3.21", "registry.example/team/alpine:1.1")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("(2 compared)", result.stdout)
+
     def test_a_colliding_name_does_not_hide_a_backward_move(self):
         # The newest tag across two repositories (b/api:99.0.0) must not mask
         # a/api moving from 2.0.0 to 1.0.0.

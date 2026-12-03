@@ -43,6 +43,9 @@ def repository(reference):
         return "docker.io/library/" + name
     if "." not in first and ":" not in first and first != "localhost":
         return "docker.io/" + name
+    if first in ("docker.io", "index.docker.io"):
+        # Docker Hub official images live under library/.
+        return "docker.io/" + (rest if "/" in rest else "library/" + rest)
     return name
 
 
