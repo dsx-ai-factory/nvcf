@@ -159,6 +159,9 @@ type Uploader struct {
 	cleaner   *cleanup.Cleaner
 	batcher   *batch.Batcher
 	guard     *diskguard.Guard
+	// guardRound is the cleanup round every give-up of one guard pass
+	// shares. Only enforceDiskBounds sets it, under the submit lock.
+	guardRound *cleanup.Cleaner
 
 	// Each stage has its own lock, so polling never waits behind a slow
 	// submit or a long intake. Close takes them all, in this order.

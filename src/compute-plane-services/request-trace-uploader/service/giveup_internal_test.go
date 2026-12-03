@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +33,19 @@ type giveUpFixture struct {
 	metrics  *telemetry.Memory
 	closed   []segment.Segment
 	segments []journal.Segment
+	// spoolReads counts the spool reads cleanup makes for the highest index.
+	spoolReads *atomic.Int64
+}
+
+// countingIndex counts the reads of the highest segment index.
+type countingIndex struct {
+	spoolIndex
+	reads *atomic.Int64
+}
+
+func (c countingIndex) HighestIndex(prefix string) (int, bool, error) {
+	c.reads.Add(1)
+	return c.spoolIndex.HighestIndex(prefix)
 }
 
 // fullVolume reports the spool's segment files as used space on a volume
@@ -99,6 +113,7 @@ func newGiveUpFixture(t *testing.T, closed int, extra uint64) giveUpFixture {
 	}
 	policy.IsolateLanes([]string{"primary", "secondary"})
 	point := func(string) {}
+	reads := &atomic.Int64{}
 	u := &Uploader{
 		cfg:        config.Config{SourceDir: spool.Dir, SegmentPrefix: config.DefaultSegmentPrefix},
 		store:      store,
@@ -108,9 +123,9 @@ func newGiveUpFixture(t *testing.T, closed int, extra uint64) giveUpFixture {
 		policy:     policy,
 		quarantine: diskguard.NewQuarantine(t.TempDir()),
 	}
-	u.cleaner = cleanup.New(cleanupJournal{store: store, point: point}, spoolIndex{dir: spool.Dir}, cleanup.Options{Counter: counterFor(metrics)})
+	u.cleaner = cleanup.New(cleanupJournal{store: store, point: point}, countingIndex{spoolIndex: spoolIndex{dir: spool.Dir}, reads: reads}, cleanup.Options{Counter: counterFor(metrics)})
 
-	f := giveUpFixture{u: u, metrics: metrics, closed: scan.Closed}
+	f := giveUpFixture{u: u, metrics: metrics, closed: scan.Closed, spoolReads: reads}
 	for i, item := range scan.Closed {
 		seg, _, err := store.Discover(journal.SegmentInfo{
 			Name: filepath.Base(item.Path), Prefix: config.DefaultSegmentPrefix, Index: item.Index,
@@ -215,5 +230,27 @@ func TestAFullSpoolKeepsAPartlyDeliveredSegmentOnceItsDestinationWorksAgain(t *t
 
 	if f.givenUp() != 0 || f.gone(0) {
 		t.Fatalf("segments_given_up for primary = %v, older gone %v; want nothing given up once primary works again", f.givenUp(), f.gone(0))
+	}
+}
+
+// Every give-up in one guard pass shares one cleanup round, as a cleanup
+// pass does, so the spool is read for its highest index once, not once per
+// segment given up, while intake and submits wait.
+func TestGiveUpsInOneGuardPassReadTheSpoolOnce(t *testing.T) {
+	// Used space nothing can free keeps the spool above its watermark, so
+	// the pass gives up every segment it can.
+	f := newGiveUpFixture(t, 3, 1<<30)
+	for i := range 3 {
+		f.confirmIn(t, i, "secondary")
+	}
+	f.holdPrimary(t, time.Now())
+
+	f.u.enforceDiskBounds()
+
+	if f.givenUp() != 3 || !f.gone(0) || !f.gone(1) || !f.gone(2) {
+		t.Fatalf("segments_given_up for primary = %v, gone %v %v %v; want all three given up and deleted", f.givenUp(), f.gone(0), f.gone(1), f.gone(2))
+	}
+	if reads := f.spoolReads.Load(); reads != 1 {
+		t.Fatalf("the guard pass read the spool's highest index %d times, want once", reads)
 	}
 }

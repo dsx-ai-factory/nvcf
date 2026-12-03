@@ -44,9 +44,13 @@ var errPreparePaused = errors.New("preparing paused to protect the spool")
 // counted as loss. Nothing in a batch that may have been sent is ever
 // deleted. It runs at the start of every pass and, when the spool check asks,
 // at intake's next segment boundary; the caller holds the intake and submit
-// locks, so no segment is being prepared or batched.
+// locks, so no segment is being prepared or batched. The segments it gives
+// up share one cleanup round, as a cleanup pass does, so the spool is read
+// once for its highest index while intake and submits wait.
 func (u *Uploader) enforceDiskBounds() {
 	u.evictDue.Store(false)
+	u.guardRound = u.cleaner.Round()
+	defer func() { u.guardRound = nil }()
 	if _, err := u.guard.Enforce(u.now()); err != nil {
 		slog.Warn("enforce spool bounds", "error", safeError(err))
 	}
@@ -412,7 +416,7 @@ func (u *Uploader) neverLanded(id string) bool {
 }
 
 // giveUp gives up the down destinations of segment id to free the spool and
-// deletes its files. Each destination's loss is counted and logged. The
+// deletes its files, in the guard pass's cleanup round. Each destination's loss is counted and logged. The
 // journal records it first, so a crash before the files are gone leaves a
 // confirmed segment that cleanup finishes. It holds the cleanup lock
 // throughout, so a cleanup round never finishes the segment in between.
@@ -443,7 +447,11 @@ func (u *Uploader) giveUp(id string) error {
 		}
 		u.point(PointGivenUp)
 		seg, _ = u.store.Segment(id)
-		if err := u.clean(context.Background(), u.cleaner.Round(), seg); err != nil {
+		round := u.guardRound
+		if round == nil {
+			round = u.cleaner.Round()
+		}
+		if err := u.clean(context.Background(), round, seg); err != nil {
 			return errors.Join(syncErr, err)
 		}
 		if syncErr != nil {
