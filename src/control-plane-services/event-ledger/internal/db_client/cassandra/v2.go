@@ -1559,13 +1559,15 @@ func (c *CassandraHandler) upsertStatsRow(traceCtx context.Context, table, names
 
 		setClause := "event_name = ?, timestamp = ?, updated_at = ?"
 		updateArgs := []any{eventName, timestamp, time.Now()}
-		if ttl > 0 {
-			createdAt, ok := previous["created_at"].(time.Time)
-			if !ok {
+		createdAt, hasCreatedAt := previous["created_at"].(time.Time)
+		if ttl > 0 || hasCreatedAt {
+			if !hasCreatedAt {
 				createdAt = timestamp
 			}
 			setClause += ", created_at = ?"
 			updateArgs = append(updateArgs, createdAt)
+		}
+		if ttl > 0 {
 			if ncaID == "" {
 				ncaID, _ = previous["nca_id"].(string)
 			}

@@ -420,6 +420,53 @@ func TestGrpcProxyStatsRetentionReplacesPermanentRow(t *testing.T) {
 	}
 }
 
+func TestNonProxyStatsUpdatePreservesCreatedAtAfterProxyTTL(t *testing.T) {
+	keyspace := os.Getenv("EVENT_LEDGER_TTL_TEST_KEYSPACE")
+	if keyspace == "" {
+		t.Skip("set EVENT_LEDGER_TTL_TEST_KEYSPACE to a prepared, isolated test keyspace")
+	}
+	cluster := gocql.NewCluster("127.0.0.1")
+	cluster.Keyspace = keyspace
+	cluster.Consistency = gocql.One
+	cluster.Timeout = 5 * time.Second
+	cluster.ConnectTimeout = 5 * time.Second
+	cluster.Authenticator = gocql.PasswordAuthenticator{Username: "cassandra", Password: "cassandra"}
+	session, err := cluster.CreateSession()
+	require.NoError(t, err)
+	t.Cleanup(session.Close)
+
+	handler := &CassandraHandler{session: session}
+	handler.ConfigureV3Retention(config.V3Config{GrpcProxyStatsTTLSeconds: 3})
+	ctx := logging.AttachLoggerToContext(context.Background(), otelzap.New(zap.NewNop()))
+
+	for _, table := range []string{statsV3Table, filteredStatsV3Table} {
+		t.Run(table, func(t *testing.T) {
+			ns := "non-proxy-transition-" + uuid.NewString()
+			const eventContext = "shared"
+			t.Cleanup(func() {
+				_ = session.Query("DELETE FROM "+table+" WHERE namespace = ? AND context = ?", ns, eventContext).Exec()
+			})
+			upsert := func(name, source string, timestamp time.Time) error {
+				if table == statsV3Table {
+					return handler.UpsertStatsV3(ctx, ns, eventContext, name, source, timestamp)
+				}
+				return handler.UpsertFilteredStatsV3(ctx, ns, eventContext, name, source, timestamp, "", "")
+			}
+			createdAt := time.Now().Truncate(time.Millisecond)
+			require.NoError(t, upsert("shared", grpcProxySource, createdAt))
+			require.NoError(t, upsert("shared", "nvidia-spot", createdAt.Add(time.Second)))
+
+			var ttl *int
+			require.NoError(t, session.Query("SELECT TTL(created_at) FROM "+table+" WHERE namespace = ? AND context = ?", ns, eventContext).Scan(&ttl))
+			require.Nil(t, ttl, "non-proxy update must make created_at permanent")
+			time.Sleep(4 * time.Second)
+			var storedCreatedAt time.Time
+			require.NoError(t, session.Query("SELECT created_at FROM "+table+" WHERE namespace = ? AND context = ?", ns, eventContext).Scan(&storedCreatedAt))
+			require.Equal(t, createdAt.UTC(), storedCreatedAt.UTC().Truncate(time.Millisecond))
+		})
+	}
+}
+
 func TestGrpcProxyRetentionAfterAccountColumnsDisabled(t *testing.T) {
 	keyspace := os.Getenv("EVENT_LEDGER_TTL_TEST_KEYSPACE")
 	if keyspace == "" {
