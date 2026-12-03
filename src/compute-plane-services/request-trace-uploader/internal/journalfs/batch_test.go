@@ -499,3 +499,100 @@ func TestASegmentListedByALiveBatchCannotJoinAnother(t *testing.T) {
 		t.Fatalf("member batch = %q, want reattached to b1", seg.Destinations["primary"].BatchID)
 	}
 }
+
+// confirmedIn prepares one segment for primary and legacy and confirms it
+// in legacy only.
+func confirmedIn(t *testing.T, h *harness, store *Store) (string, []map[string]journal.Transport) {
+	t.Helper()
+	ids, transports := preparedSegments(t, h, store, 1, "primary", "legacy")
+	createBatch(t, store, batchFor("l1", "legacy", ids, transports))
+	if err := store.SetReceipt("l1", journal.Receipt{Backend: "fake", ID: "job-l1", Exported: true}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.ConfirmBatch("l1"); err != nil {
+		t.Fatalf("ConfirmBatch: %v", err)
+	}
+	mustState(t, store, ids[0], journal.StatePrepared)
+	return ids[0], transports
+}
+
+// Giving up a destination that never got a segment, once every other
+// destination confirmed it, quarantines that destination and leaves the
+// segment confirmed and ready for cleanup, also after a restart.
+func TestGiveUpDestinationConfirmsASegmentTheOtherDestinationsHave(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	id, _ := confirmedIn(t, h, store)
+
+	if err := store.GiveUpDestinations(id, []string{"primary"}); err != nil {
+		t.Fatalf("GiveUpDestination: %v", err)
+	}
+	store = h.restart(store)
+	seg := mustState(t, store, id, journal.StateConfirmed)
+	if got := seg.Destinations["primary"].State; got != journal.StateQuarantined {
+		t.Fatalf("given up destination = %s, want quarantined", got)
+	}
+	if got := seg.Destinations["legacy"].State; got != journal.StateConfirmed {
+		t.Fatalf("other destination = %s, want confirmed", got)
+	}
+	if err := store.BeginCleaning(id); err != nil {
+		t.Fatalf("BeginCleaning after giving up: %v", err)
+	}
+}
+
+func TestGiveUpDestinationRefusesWhatCouldStillBeSentOrLost(t *testing.T) {
+	t.Run("another destination has not confirmed", func(t *testing.T) {
+		h := newHarness(t)
+		store := h.open()
+		ids, _ := preparedSegments(t, h, store, 1, "primary", "legacy")
+		if err := store.GiveUpDestinations(ids[0], []string{"primary"}); !errors.Is(err, journal.ErrInvalidTransition) {
+			t.Fatalf("GiveUpDestination = %v, want ErrInvalidTransition", err)
+		}
+		seg := mustState(t, store, ids[0], journal.StatePrepared)
+		if got := seg.Destinations["primary"].State; got != journal.StatePrepared {
+			t.Fatalf("destination = %s, want it left prepared", got)
+		}
+	})
+	t.Run("the destination is in a batch", func(t *testing.T) {
+		h := newHarness(t)
+		store := h.open()
+		id, transports := confirmedIn(t, h, store)
+		createBatch(t, store, batchFor("p1", "primary", []string{id}, transports))
+		if err := store.GiveUpDestinations(id, []string{"primary"}); !errors.Is(err, journal.ErrInvalidTransition) {
+			t.Fatalf("GiveUpDestination = %v, want ErrInvalidTransition", err)
+		}
+		mustState(t, store, id, journal.StateSubmitting)
+	})
+	t.Run("the destination is unknown", func(t *testing.T) {
+		h := newHarness(t)
+		store := h.open()
+		id, _ := confirmedIn(t, h, store)
+		if err := store.GiveUpDestinations(id, []string{"other"}); !errors.Is(err, journal.ErrInvalidTransition) {
+			t.Fatalf("GiveUpDestination = %v, want ErrInvalidTransition", err)
+		}
+	})
+}
+
+// Two held destinations of a segment a third confirmed are given up
+// together, and the segment is confirmed.
+func TestGiveUpDestinationsGivesUpSeveralHeldDestinationsAtOnce(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 1, "a", "b", "legacy")
+	createBatch(t, store, batchFor("l1", "legacy", ids, transports))
+	if err := store.SetReceipt("l1", journal.Receipt{Backend: "fake", ID: "job-l1", Exported: true}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.ConfirmBatch("l1"); err != nil {
+		t.Fatalf("ConfirmBatch: %v", err)
+	}
+	if err := store.GiveUpDestinations(ids[0], []string{"a", "b"}); err != nil {
+		t.Fatalf("GiveUpDestinations: %v", err)
+	}
+	seg := mustState(t, h.restart(store), ids[0], journal.StateConfirmed)
+	for _, name := range []string{"a", "b"} {
+		if got := seg.Destinations[name].State; got != journal.StateQuarantined {
+			t.Fatalf("destination %s = %s, want quarantined", name, got)
+		}
+	}
+}

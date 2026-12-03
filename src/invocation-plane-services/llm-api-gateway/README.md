@@ -71,10 +71,11 @@ On every route it removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`,
 and `Cookie`, because caller credentials authorize NVCF, not the model server.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
-accept `prompt_cache_key` and return the selected session value in
+accept `prompt_cache_key` and return the selected session value, trimmed, in
 `x-multi-turn-session-id`. Clients can send the same `prompt_cache_key` or
 persist the response header and send it on later requests for the same
-conversation. The gateway preserves the raw body field for the model backend.
+conversation, in the header or in a body field; both give the same affinity
+key. The gateway preserves the raw body field for the model backend.
 It forwards only a SHA-256-derived value in the internal
 `x-cache-affinity-key` header to Stargate.
 
