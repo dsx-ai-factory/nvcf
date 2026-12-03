@@ -781,3 +781,30 @@ func TestPolicyLaneStaysDownAfterItsHoldUntilItSucceeds(t *testing.T) {
 		t.Fatal("primary is still down after an item succeeded in it")
 	}
 }
+
+// A job that confirms during a hold, such as one submitted before it, and
+// then more failures in the same hold leave the lane down after the hold
+// ends: the last thing seen in it was a failure.
+func TestPolicyLaneFailingAgainWithinItsHoldStaysDownAfterIt(t *testing.T) {
+	unknown := backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed}
+	caps := backend.Capabilities{MaxBatchFiles: 16}
+	policy := newTestPolicy(t, nil)
+	policy.IsolateLanes([]string{"primary", "secondary"})
+	var first Decision
+	for _, key := range []string{"a", "b", "c"} {
+		first = policy.Failed(t0, caps, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+	}
+	within := t0.Add(time.Millisecond)
+	policy.Succeeded(within, "primary", "d")
+	var again Decision
+	for _, key := range []string{"e", "f", "g"} {
+		again = policy.Failed(within, caps, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+	}
+	if again.Scope != backend.ScopeBackend || !first.Hold.Active(within) {
+		t.Fatalf("failures after the success = scope %s, first hold active %v; want them held as the lane's within the first hold", again.Scope, first.Hold.Active(within))
+	}
+	after := policy.LaneHold(within, "primary").Until.Add(time.Second)
+	if !policy.LaneDown(after, "primary") {
+		t.Fatal("primary is not down after its hold, but it failed again after its last success")
+	}
+}

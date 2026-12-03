@@ -41,7 +41,8 @@ type Gate struct {
 	transientDelay time.Duration
 	authDelay      time.Duration
 	authFailing    bool
-	// unrecovered is set by every hold and cleared by the next success.
+	// unrecovered is set by every fault that holds and cleared by the next
+	// success.
 	unrecovered bool
 }
 
@@ -72,6 +73,9 @@ func (g *Gate) Report(now time.Time, f backend.Fault) Hold {
 	if auth {
 		g.authFailing = true
 	}
+	// Set even when the hold does not grow: a fault after a success inside
+	// a hold is still the last thing seen.
+	g.unrecovered = true
 
 	// The first auth failure since the last success always gets the auth
 	// hold, even inside a shorter transient hold.
@@ -93,7 +97,6 @@ func (g *Gate) Report(now time.Time, f backend.Fault) Hold {
 		if until := now.Add(delay + jitter); until.After(g.hold.Until) {
 			g.hold = Hold{Reason: f.Reason, Until: until}
 		}
-		g.unrecovered = true
 	}
 	return g.holdLocked(now)
 }
