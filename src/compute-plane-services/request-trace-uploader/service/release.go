@@ -91,10 +91,11 @@ func writeReleaseRequest(path string, req releaseRequest) error {
 }
 
 // applyReleaseRequests applies every release request in the state
-// directory, oldest first. A request is removed once applied, or when it
-// cannot be read; one whose release the journal could not record is kept
-// and applied again at the next poll, which is safe because a batch that is
-// no longer stranded is left as it is.
+// directory, oldest first. A request is removed once applied, or when its
+// contents are invalid. One that cannot be read, or whose release the
+// journal could not record, is kept and applied again at the next poll,
+// which is safe because a batch that is no longer stranded is left as it
+// is.
 func (u *Uploader) applyReleaseRequests() {
 	dir := filepath.Join(u.cfg.StateDir, releaseRequestDir)
 	entries, err := os.ReadDir(dir)
@@ -124,9 +125,16 @@ func (u *Uploader) applyReleaseRequests() {
 func (u *Uploader) applyReleaseRequest(name, path string) bool {
 	var req releaseRequest
 	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &req)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
 	}
+	if err != nil {
+		// A read can fail for a while, such as on an I/O error, so the
+		// request is kept and read again at the next poll.
+		slog.Warn("read a release request; it is read again at the next poll", "request", name, "error", atomicfile.Pathless(err))
+		return false
+	}
+	err = json.Unmarshal(data, &req)
 	// A request the uploader fixed to no batches has neither all nor ids;
 	// RequestRelease never writes one.
 	if err == nil && (req.V != 1 || (req.All && len(req.Batches) > 0)) {

@@ -110,6 +110,48 @@ func TestAReleaseOfAllStrandedBatchesAndOfAnUnknownBatch(t *testing.T) {
 	}
 }
 
+// A request the uploader cannot read for now, such as after an I/O or
+// permission error, is kept and applied once it can be read: only a request
+// whose contents are invalid is removed.
+func TestAReleaseRequestThatCannotBeReadIsKept(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file with no permissions")
+	}
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, fake, stranded := strandOne(t, spool, newMetrics(t))
+	if _, err := service.RequestRelease(stateDir(spool), false, []string{stranded}); err != nil {
+		t.Fatal(err)
+	}
+	requests := releaseRequests(t, spool)
+	if len(requests) != 1 {
+		t.Fatalf("release requests = %v, want one", requests)
+	}
+	if err := os.Chmod(requests[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(requests[0], 0o600) })
+	for range 3 {
+		_ = uploader.Pass(context.Background())
+	}
+	if left := releaseRequests(t, spool); len(left) != 1 {
+		t.Fatalf("release requests left = %v after a read failure, want the request kept", left)
+	}
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d while the request cannot be read, want nothing sent", got)
+	}
+
+	if err := os.Chmod(requests[0], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	passUntil(t, uploader, func() bool { return gone(closed[0]) })
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.SubmitCalls(); got != 3 {
+		t.Fatalf("submits = %d, want the batch sent once more once the request is read", got)
+	}
+}
+
 // A request names batches by their whole id, or asks for all of them, never
 // both and never neither. A bad request writes nothing.
 func TestRequestReleaseRefusesABadRequest(t *testing.T) {
