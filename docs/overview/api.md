@@ -61,6 +61,28 @@ nvcf-cli init
 nvcf-cli api-key generate
 ```
 
+The two commands are handled by these services:
+
+```mermaid
+sequenceDiagram
+    participant CLI as nvcf-cli
+    participant GW as Envoy Gateway
+    participant AIP as Admin Issuer Proxy
+    participant OB as OpenBao
+    participant AK as API Keys
+    participant DB as Cassandra
+
+    CLI->>GW: nvcf-cli init: POST /v1/admin/keys (Host: api-keys.{domain})
+    GW->>AIP: route, no caller authentication
+    AIP->>OB: sign admin-scoped JWT
+    OB-->>AIP: signed JWT
+    AIP-->>CLI: admin token (NVCF_TOKEN)
+    CLI->>GW: nvcf-cli api-key generate: POST /v1/keys, Bearer admin token
+    GW->>AK: route to API Keys
+    AK->>DB: store key
+    AK-->>CLI: nvapi- key
+```
+
 `nvcf-cli init` calls the API Keys admin endpoint and mints the JWT used as
 `NVCF_TOKEN`. The CLI saves the token in `~/.nvcf-cli.state` for the default
 configuration and reads it automatically on later commands. Export it only when

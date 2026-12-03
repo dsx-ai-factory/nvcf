@@ -22,6 +22,82 @@ For LLM functions, see [LLM Gateway](./llm-gateway.md#function-configuration) fo
 To inspect function deployment state and the control-plane and Kubernetes
 events associated with each instance, see [Event Ledger](./event-ledger.md).
 
+## What Happens During Creation and Deployment
+
+Creating a function records it and checks that its image exists. It does not
+start any instances.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Envoy Gateway
+    participant API as NVCF API
+    participant ESS as ESS
+    participant OB as OpenBao
+    participant DB as Cassandra
+    participant REG as Image registry
+
+    C->>GW: POST /v2/nvcf/functions (Host: api.{domain})
+    GW->>API: HTTPRoute nvcf-api
+    opt registry credential not in the 5-minute cache
+        API->>ESS: get registry credential
+        opt JWKS not cached
+            ESS->>OB: get JWKS (validates the caller token)
+        end
+        ESS->>DB: read encrypted secret
+        ESS->>ESS: decrypt with cached encryption key
+        ESS-->>API: registry credential
+    end
+    API->>REG: HEAD image manifest (token exchange if required)
+    REG-->>API: manifest exists
+    Note over API,REG: creation is rejected if the image check fails
+    API->>DB: store function and version (INACTIVE)
+    API-->>C: functionId, versionId, status INACTIVE
+```
+
+Deploying the function asks SIS for instances. SIS publishes a creation
+message to the registered GPU cluster, and the NVIDIA Cluster Agent (NVCA)
+starts the function pod.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Envoy Gateway
+    participant API as NVCF API
+    participant REG as Image registry
+    participant DB as Cassandra
+    participant SIS as SIS
+    participant NATS as NATS JetStream
+    participant NVCA as NVCA
+    participant K8S as Kubernetes
+
+    C->>GW: POST /v2/nvcf/deployments/functions/{functionId}/versions/{versionId}
+    GW->>API: HTTPRoute nvcf-api
+    API->>REG: HEAD image manifest
+    alt minInstances is 0
+        API->>DB: store deployment (ACTIVE)
+        Note over API: the autoscaler deploys instances when needed
+    else minInstances greater than 0
+        API->>SIS: POST /v1/si?Action=RequestInstances
+        SIS->>DB: read cluster info
+        SIS->>NATS: publish Create.NVCA message for the cluster
+        SIS->>DB: store instance request
+        SIS-->>API: request recorded
+        API->>DB: store deployment (DEPLOYING)
+    end
+    API-->>C: deployment status
+    Note over NATS,K8S: when instances are requested
+    NATS->>NVCA: Create.NVCA message
+    NVCA->>K8S: create ICMSRequest, then Pod or Helm release
+    NVCA->>GW: PUT /v1/sirs/{requestId} (Host: sis.{domain})
+    GW->>SIS: instance request status
+    loop scheduled reconciliation, default every minute
+        API->>SIS: get instances for the deployment
+        SIS-->>API: instance states
+    end
+    API->>DB: DEPLOYING to ACTIVE
+```
+
 ## Invocation Types
 
 - [Generic HTTP function invocation](./generic-http-function-invocation.md):
