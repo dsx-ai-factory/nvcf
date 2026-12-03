@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Test that global.nvcaOperator.agent.workerCallbackCaPem reaches function
-# pods as NVCF_PROXY_CA_PEM, encoded as one quoted line, and that the default
-# render carries no override.
+# pods as NVCF_PROXY_CA_PEM, encoded as one quoted line, that
+# global.nvcaOperator.agent.functionEnvOverrides passes through as strings next
+# to it, and that the default render carries no override.
 
 set -euo pipefail
 
@@ -75,6 +76,25 @@ encoded="$(yq -r '.agent.functionEnvOverrides.NVCF_PROXY_CA_PEM' "${ca_values}")
 [[ "${encoded}" == \"*\" ]] || fail "NVCF_PROXY_CA_PEM must be a quoted string, got: ${encoded}"
 decoded="$(jq -r '.' <<<"${encoded}")"
 test "${decoded}" = "${pem}" || fail "NVCF_PROXY_CA_PEM must decode to the full PEM, got: ${decoded}"
+
+cat >"${work_dir}/overrides-values.yaml" <<EOF
+global:
+  nvcaOperator:
+    agent:
+      functionEnvOverrides:
+        PYLON_READINESS_GATE: false
+        INFERENCE_READY_TIMEOUT: 3600
+      workerCallbackCaPem: |
+$(printf '%s\n' "${pem}" | sed 's/^/        /')
+EOF
+overrides_values="${work_dir}/overrides.yaml"
+render_values "${overrides_values}" --state-values-file "${work_dir}/overrides-values.yaml"
+test "$(yq -r '.agent.functionEnvOverrides.PYLON_READINESS_GATE | tag + " " + .' "${overrides_values}")" = "!!str false" ||
+  fail "a YAML bool override must render as the string false"
+test "$(yq -r '.agent.functionEnvOverrides.INFERENCE_READY_TIMEOUT | tag + " " + .' "${overrides_values}")" = "!!str 3600" ||
+  fail "a YAML number override must render as a string"
+decoded="$(yq -r '.agent.functionEnvOverrides.NVCF_PROXY_CA_PEM' "${overrides_values}" | jq -r '.')"
+test "${decoded}" = "${pem}" || fail "user overrides must keep NVCF_PROXY_CA_PEM"
 
 bundle="${pem}"$'\n'"${second_pem}"
 cat >"${work_dir}/bundle-values.yaml" <<EOF

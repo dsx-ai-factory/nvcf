@@ -410,11 +410,22 @@ releases:
             tolerations:
 {{ toYaml . | nindent 14 }}
           {{- end }}
+          {{- /* NVCA decodes the overrides as strings, so a YAML bool or number
+                 is passed as its text. */}}
+          {{- $functionEnvOverrides := dict }}
+          {{- range $key, $value := dig "functionEnvOverrides" dict $agent }}
+          {{- $_ := set $functionEnvOverrides $key ($value | toString) }}
+          {{- end }}
           {{- if $callbackCaPem }}
           {{- /* NVCA unquotes each launch env value, so a multi-line PEM must be
                  passed as one quoted line or only its first line survives. */}}
+          {{- $_ := set $functionEnvOverrides "NVCF_PROXY_CA_PEM" (printf "%s\n" $callbackCaPem | toJson) }}
+          {{- end }}
+          {{- with $functionEnvOverrides }}
           functionEnvOverrides:
-            NVCF_PROXY_CA_PEM: {{ printf "%s\n" $callbackCaPem | toJson | quote }}
+            {{- range $key, $value := . }}
+            {{ $key }}: {{ $value | quote }}
+            {{- end }}
           {{- end }}
     labels:
       release-group: workers
