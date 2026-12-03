@@ -286,9 +286,9 @@ releases:
           {{- with dig "natsHostOverride" "" $selfManaged }}
           natsHostOverride: {{ . | quote }}
           {{- end }}
-          {{- if dig "natsAllowPlaintextTokenAuth" false $selfManaged }}
-          natsAllowPlaintextTokenAuth: true
-          {{- end }}
+          {{- /* Always rendered, so an environment value of false also
+                 overrides a true in the registration values. */}}
+          natsAllowPlaintextTokenAuth: {{ dig "natsAllowPlaintextTokenAuth" false $selfManaged }}
           {{- with dig "eventLedgerServiceURL" "" $selfManaged }}
           eventLedgerServiceURL: {{ . | quote }}
           {{- end }}
