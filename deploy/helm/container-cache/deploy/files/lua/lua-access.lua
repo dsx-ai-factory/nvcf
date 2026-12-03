@@ -89,13 +89,20 @@ local IMPLICITLY_SIGNED_HEADERS = {
     "date",
     "content-md5",
     "content-type",
+    -- Not signed, but S3 bucket policies can test them (aws:Referer and
+    -- aws:UserAgent). The other request-based policy keys come from x-amz-*
+    -- headers, the scheme or the client address, which the key already
+    -- covers or which is the proxy's own address for every request.
+    "referer",
+    "user-agent",
 }
 
 -- Returns the lowercased names of the headers that can decide the upstream's
 -- answer: those a SigV4 request lists as signed, from the X-Amz-SignedHeaders
 -- query argument of a presigned URL or the SignedHeaders field of an
--- Authorization header, the implicitly signed headers, every x-amz-* header
--- (including x-amz-content-sha256 and x-amz-date), and the credential headers.
+-- Authorization header, the implicitly signed headers and the headers bucket
+-- policies can test, every x-amz-* header (including x-amz-content-sha256 and
+-- x-amz-date), and the credential headers.
 local function signed_header_names(headers)
     local names = {}
     local function add(list)

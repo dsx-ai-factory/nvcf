@@ -136,6 +136,23 @@ http {
           ngx.print("SIGNEDHDR")
           return
         end
+        if ngx.var.uri == "/policy.bin" then
+          -- A bucket policy that allows only a given Referer and User-Agent.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if ngx.var.http_referer ~= "https://app.example/" then return ngx.exit(403) end
+          if ngx.var.http_user_agent ~= "app/1.0" then return ngx.exit(403) end
+          ngx.print("POLICY")
+          return
+        end
+        if ngx.var.uri == "/expiring.bin" then
+          -- Checks the presigned URL's expiry like S3 does.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          local y, mo, d, h, mi, se = args["X-Amz-Date"]:match("(%d%d%d%d)(%d%d)(%d%d)T(%d%d)(%d%d)(%d%d)Z")
+          local issued = os.time({ year = y, month = mo, day = d, hour = h, min = mi, sec = se })
+          if os.time() > issued + tonumber(args["X-Amz-Expires"]) then return ngx.exit(403) end
+          ngx.print("EXPIRING")
+          return
+        end
         if ngx.var.uri == "/sha.bin" then
           -- Header-signed request: S3 checks x-amz-content-sha256 and Date
           -- against the signature whether or not SignedHeaders lists them.
@@ -330,5 +347,14 @@ expect "403 *" "HEAD with another content hash is checked again" "/sha.bin" -I \
   -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v2' -H 'Date: d1'
 expect "403 *" "HEAD with another Date is checked again" "/sha.bin" -I \
   -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v1' -H 'Date: d2'
+
+echo "14. a decision covers the headers a bucket policy can test"
+expect "200 MISS POLICY" "presigned GET with the allowed Referer and User-Agent" "/policy.bin?$signed=good" \
+  -H 'Referer: https://app.example/' -A 'app/1.0'
+expect "200 HIT POLICY" "the same request again is a cache hit" "/policy.bin?$signed=good" \
+  -H 'Referer: https://app.example/' -A 'app/1.0'
+expect "403 *" "the same URL without the Referer is checked upstream" "/policy.bin?$signed=good" -A 'app/1.0'
+expect "403 *" "the same URL with another User-Agent is checked upstream" "/policy.bin?$signed=good" \
+  -H 'Referer: https://app.example/' -A 'other/2.0'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
