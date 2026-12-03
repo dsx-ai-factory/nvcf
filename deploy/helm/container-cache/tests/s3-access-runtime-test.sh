@@ -136,6 +136,15 @@ http {
           ngx.print("SIGNEDHDR")
           return
         end
+        if ngx.var.uri == "/sha.bin" then
+          -- Header-signed request: S3 checks x-amz-content-sha256 and Date
+          -- against the signature whether or not SignedHeaders lists them.
+          if ngx.var.http_authorization ~= "AWS4-HMAC-SHA256 good" then return ngx.exit(403) end
+          if ngx.var.http_x_amz_content_sha256 ~= "v1" then return ngx.exit(403) end
+          if ngx.var.http_date ~= "d1" then return ngx.exit(403) end
+          ngx.print("SHA")
+          return
+        end
         if ngx.var.uri == "/token.bin" then
           -- Header-signed request with a session token.
           if ngx.var.http_authorization ~= "AWS4-HMAC-SHA256 good" then return ngx.exit(403) end
@@ -313,5 +322,13 @@ expect "200 *" "HEAD with the right session token" "/token.bin" -I \
   -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'X-Amz-Security-Token: t1'
 expect "403 *" "HEAD with another session token is checked again" "/token.bin" -I \
   -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'X-Amz-Security-Token: t2'
+
+echo "13. a HEAD decision covers headers S3 checks without them being listed"
+expect "200 *" "HEAD with the signed content hash and date" "/sha.bin" -I \
+  -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v1' -H 'Date: d1'
+expect "403 *" "HEAD with another content hash is checked again" "/sha.bin" -I \
+  -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v2' -H 'Date: d1'
+expect "403 *" "HEAD with another Date is checked again" "/sha.bin" -I \
+  -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v1' -H 'Date: d2'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"

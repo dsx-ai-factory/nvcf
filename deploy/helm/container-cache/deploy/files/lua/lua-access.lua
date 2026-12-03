@@ -81,10 +81,22 @@ local CREDENTIAL_HEADERS = {
     "x-amz-server-side-encryption-customer-key-md5",
 }
 
--- Returns the lowercased names of the headers a SigV4 request signs, from the
--- X-Amz-SignedHeaders query argument of a presigned URL or the SignedHeaders
--- field of an Authorization header.
-local function signed_header_names()
+-- Headers S3 uses when it verifies a signature whether or not they are
+-- listed as signed: the host, the request dates, and the headers SigV2 signs
+-- implicitly. Every x-amz-* header is added as well.
+local IMPLICITLY_SIGNED_HEADERS = {
+    "host",
+    "date",
+    "content-md5",
+    "content-type",
+}
+
+-- Returns the lowercased names of the headers that can decide the upstream's
+-- answer: those a SigV4 request lists as signed, from the X-Amz-SignedHeaders
+-- query argument of a presigned URL or the SignedHeaders field of an
+-- Authorization header, the implicitly signed headers, every x-amz-* header
+-- (including x-amz-content-sha256 and x-amz-date), and the credential headers.
+local function signed_header_names(headers)
     local names = {}
     local function add(list)
         if type(list) == "table" then list = table.concat(list, ";") end
@@ -97,6 +109,11 @@ local function signed_header_names()
     local auth = ngx.var.http_authorization
     if auth then add(auth:match("SignedHeaders=([^,%s]+)")) end
     for _, name in ipairs(CREDENTIAL_HEADERS) do names[name] = true end
+    for _, name in ipairs(IMPLICITLY_SIGNED_HEADERS) do names[name] = true end
+    for name in pairs(headers) do
+        name = string.lower(name)
+        if name:sub(1, 6) == "x-amz-" then names[name] = true end
+    end
     return names
 end
 
@@ -105,7 +122,7 @@ end
 local function signed_header_values()
     local headers = ngx.req.get_headers(0)
     local sorted = {}
-    for name in pairs(signed_header_names()) do sorted[#sorted + 1] = name end
+    for name in pairs(signed_header_names(headers)) do sorted[#sorted + 1] = name end
     table.sort(sorted)
     local parts = {}
     for _, name in ipairs(sorted) do
