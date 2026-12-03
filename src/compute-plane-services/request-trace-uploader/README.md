@@ -109,8 +109,12 @@ volume, so every step survives a restart.
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
    segments that are in no batch. A segment that every other destination
-   confirmed while one destination is held is a candidate too: that
-   destination gives it up, and only that destination loses it. Between the two watermarks nothing is
+   confirmed while one destination is held, or since its hold ended with
+   no job in it confirmed, is a candidate too: that destination stops
+   retrying it without a confirmation, and only that destination can miss it.
+   On a backend that is safe to resubmit to, a submit whose outcome was
+   uncertain is only retried, so that destination may already have the
+   segment. Between the two watermarks nothing is
    deleted, so deletion is a backstop for a nearly full spool. A segment in
    a batch that may have been sent, and the active segment, are never
    deleted. Preparing pauses while the spool is above the high watermark,
@@ -200,7 +204,7 @@ Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
 - `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
-- `segments_given_up` (`destination`): segments a held destination gave up to free the spool after every other destination confirmed them; they never reach that destination, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
+- `segments_given_up` (`destination`): segments a held destination stopped retrying without a confirmation, to free the spool, after every other destination confirmed them; that destination may or may not have them, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
