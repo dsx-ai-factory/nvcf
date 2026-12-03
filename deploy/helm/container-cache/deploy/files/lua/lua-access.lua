@@ -71,17 +71,65 @@ local function contains(s, k)
     return s[k] ~= nil
 end
 
+-- Headers that carry credentials or decide what the upstream returns, so a
+-- decision made with them must not answer a request without them (or with
+-- other values), whether or not the request signs them.
+local CREDENTIAL_HEADERS = {
+    "x-amz-security-token",
+    "x-amz-server-side-encryption-customer-algorithm",
+    "x-amz-server-side-encryption-customer-key",
+    "x-amz-server-side-encryption-customer-key-md5",
+}
+
+-- Returns the lowercased names of the headers a SigV4 request signs, from the
+-- X-Amz-SignedHeaders query argument of a presigned URL or the SignedHeaders
+-- field of an Authorization header.
+local function signed_header_names()
+    local names = {}
+    local function add(list)
+        if type(list) == "table" then list = table.concat(list, ";") end
+        if type(list) ~= "string" then return end
+        for name in list:gmatch("[^;,%s]+") do
+            names[string.lower(name)] = true
+        end
+    end
+    add(ngx.req.get_uri_args(0)["X-Amz-SignedHeaders"])
+    local auth = ngx.var.http_authorization
+    if auth then add(auth:match("SignedHeaders=([^,%s]+)")) end
+    for _, name in ipairs(CREDENTIAL_HEADERS) do names[name] = true end
+    return names
+end
+
+-- Returns the signed and credential header names and values, in a fixed
+-- order, as one string.
+local function signed_header_values()
+    local headers = ngx.req.get_headers(0)
+    local sorted = {}
+    for name in pairs(signed_header_names()) do sorted[#sorted + 1] = name end
+    table.sort(sorted)
+    local parts = {}
+    for _, name in ipairs(sorted) do
+        local value = headers[name]
+        if type(value) == "table" then value = table.concat(value, ",") end
+        if value ~= nil then parts[#parts + 1] = name .. ":" .. value end
+    end
+    return table.concat(parts, "\n")
+end
+
 -- Returns true if content caching is disabled (Cache-Control: no-cache).
 -- Identity of an authorization decision: the upstream it was made against
--- (scheme and host), the full request URI including any presigned query, and
--- the Authorization header. A decision for one bucket or credential must never
--- answer for another, so all of them are part of the key. The key is also kept
--- in ngx.ctx so later phases of the same request can invalidate the entry.
+-- (scheme and host), the full request URI including any presigned query, the
+-- Authorization header, and the values of every signed header and every
+-- credential header (session token and SSE-C key). A decision for one bucket,
+-- credential or set of signed headers must never answer for another, so all
+-- of them are part of the key. The key is also kept in ngx.ctx so later
+-- phases of the same request can invalidate the entry.
 local function auth_decision_key()
     local auth = ngx.var.http_authorization or ""
+    local material = auth .. "\n" .. signed_header_values()
     local auth_id = ""
-    if auth ~= "" then
-        auth_id = ngx.encode_base64(ngx.sha1_bin(auth))
+    if material ~= "\n" then
+        auth_id = ngx.encode_base64(ngx.sha1_bin(material))
     end
     local key = ngx.var.scheme .. "://" .. (ngx.var.host or "") .. ngx.var.request_uri .. "|" .. auth_id
     ngx.ctx.auth_decision_key = key

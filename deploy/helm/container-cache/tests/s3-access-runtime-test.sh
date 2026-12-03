@@ -119,6 +119,30 @@ http {
           return ngx.exit(403)
         end
         if ngx.var.uri == "/public.bin" then ngx.print("PUBLIC") return end
+        if ngx.var.uri == "/ssec.bin" then
+          -- An SSE-C object: the presigned URL alone is not enough, the
+          -- customer key header must be sent too.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if ngx.var.http_x_amz_server_side_encryption_customer_key ~= "k1" then
+            return ngx.exit(400)
+          end
+          ngx.print("SSEC")
+          return
+        end
+        if ngx.var.uri == "/signed-header.bin" then
+          -- The presigned URL signs X-Custom, so it must be sent unchanged.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if ngx.var.http_x_custom ~= "v1" then return ngx.exit(403) end
+          ngx.print("SIGNEDHDR")
+          return
+        end
+        if ngx.var.uri == "/token.bin" then
+          -- Header-signed request with a session token.
+          if ngx.var.http_authorization ~= "AWS4-HMAC-SHA256 good" then return ngx.exit(403) end
+          if ngx.var.http_x_amz_security_token ~= "t1" then return ngx.exit(403) end
+          ngx.print("TOKEN")
+          return
+        end
         if ngx.var.uri == "/scoped.bin" then
           -- Exists only for the good credential; anyone else gets 404.
           if ngx.var.http_authorization == "AWS4-HMAC-SHA256 good" then
@@ -268,5 +292,26 @@ for i in $(seq 1 100); do many+=(-H "X-Pad-$i: x"); done
 expect "200 * SECRET" "credentialed request is checked, not treated as public" \
   "/private.bin" "${many[@]}" -H 'Authorization: AWS4-HMAC-SHA256 good'
 expect "403 *" "no signature: must not be served what that request fetched" "/private.bin"
+
+echo "10. a decision made with an SSE-C key does not answer a request without it"
+expect "200 MISS SSEC" "presigned SSE-C GET with the customer key" "/ssec.bin?$signed=good" \
+  -H 'x-amz-server-side-encryption-customer-key: k1'
+expect "200 HIT SSEC" "the same request again is a cache hit" "/ssec.bin?$signed=good" \
+  -H 'x-amz-server-side-encryption-customer-key: k1'
+expect "400 *" "the same URL without the key is checked upstream" "/ssec.bin?$signed=good"
+expect "400 *" "the same URL with another key is checked upstream" "/ssec.bin?$signed=good" \
+  -H 'x-amz-server-side-encryption-customer-key: k2'
+
+echo "11. a decision covers the headers a presigned URL signs"
+expect "200 MISS SIGNEDHDR" "presigned GET with its signed header" \
+  "/signed-header.bin?X-Amz-SignedHeaders=host%3Bx-custom&$signed=good" -H 'X-Custom: v1'
+expect "403 *" "the same URL without the signed header is checked upstream" \
+  "/signed-header.bin?X-Amz-SignedHeaders=host%3Bx-custom&$signed=good"
+
+echo "12. a HEAD decision is tied to the session token that earned it"
+expect "200 *" "HEAD with the right session token" "/token.bin" -I \
+  -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'X-Amz-Security-Token: t1'
+expect "403 *" "HEAD with another session token is checked again" "/token.bin" -I \
+  -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'X-Amz-Security-Token: t2'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
