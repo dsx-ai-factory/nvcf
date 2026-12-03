@@ -1,9 +1,10 @@
 # Public developer entry point for the self-managed stack.
 include Makefile.dist
 
-.PHONY: test test-published-charts
+.PHONY: test test-published-charts test-state-metrics-published-network-policy
 test:
 	@tests/state-metrics-network-policy.sh
+	@tests/state-metrics-published-network-policy-wiring.sh
 	@tests/vanity-request-size.sh
 	@tests/custom-observability-environment.sh
 	@tests/llm-gateway-auth-transport.sh
@@ -67,4 +68,8 @@ test-published-charts:
 	@tests/gateway-routes-published-chart.sh
 	@tests/openbao-published-chart.sh
 	@tests/state-metrics-chart-contract.sh
+	@tests/state-metrics-published-network-policy.sh
 	@tests/cassandra-autoscaler-published-compatibility.sh
+
+test-state-metrics-published-network-policy:
+	@tests/state-metrics-published-network-policy.sh
