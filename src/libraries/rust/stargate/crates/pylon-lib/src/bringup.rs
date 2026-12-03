@@ -1521,6 +1521,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warmup_does_not_wait_for_a_stalled_error_body() {
+        let server = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    axum::body::Body::from_stream(futures::stream::pending::<
+                        Result<bytes::Bytes, std::io::Error>,
+                    >()),
+                )
+            }),
+        ))
+        .await;
+
+        let warmed_up = tokio::time::timeout(
+            Duration::from_secs(5),
+            warm_up_for_calibration(
+                &reqwest::Client::new(),
+                server.as_str(),
+                &test_generation(),
+                &CalibrationConfig {
+                    calibration_max_concurrency: 2,
+                    calibration_timeout: Duration::from_secs(1),
+                    warmup_timeout: Duration::from_secs(30),
+                    ..CalibrationConfig::default()
+                },
+            ),
+        )
+        .await
+        .expect("a rejection should end the warm-up before its error body arrives");
+
+        assert!(!warmed_up);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn warmup_lets_admitted_requests_finish_after_an_error_reply() {
         // One slot that rejects a concurrent request instead of queueing it.
         let busy = Arc::new(AtomicBool::new(false));
