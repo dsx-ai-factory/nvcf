@@ -66,6 +66,21 @@ expect fail "comment line inside a continuation" 'RUN git \
 expect fail "empty line inside a continuation" 'RUN git \
 
     config --global user.name ci'
+expect fail "backslash continuation with trailing spaces" "$(printf 'RUN git \\  \t\n    config --global user.name ci')"
+expect fail "backtick escape directive" '# escape=`
+RUN git `
+    config --global user.name ci'
+expect fail "backtick escape directive splitting a word" '# escape=`
+RUN git con`
+fig --global user.name ci'
+expect pass "backslash is literal under a backtick escape" '# escape=`
+RUN echo git \
+RUN echo config --global'
+expect fail "ENV GIT_CONFIG_KEY_n with http.extraHeader" 'ENV GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic x"'
+expect fail "ARG GIT_CONFIG_KEY_n with a URL extraheader" 'ARG GIT_CONFIG_KEY_1=http.https://github.com/.extraheader'
+expect fail "ENV GIT_CONFIG_KEY_n in the space form" 'ENV GIT_CONFIG_KEY_0 http.extraheader'
+expect fail "ENV GIT_CONFIG_PARAMETERS" "ENV GIT_CONFIG_PARAMETERS=\"'http.extraheader=Authorization: Basic x'\""
+expect pass "ENV GIT_CONFIG_KEY_n for another key" 'ENV GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=false'
 expect pass "comment that mentions git config --global" '# never run git config --global here
 RUN go build ./...'
 
