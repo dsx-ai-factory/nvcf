@@ -352,7 +352,7 @@ func pendingCandidates(segments []journal.Segment) []diskguard.Candidate {
 
 // givingUp returns the journal entry of the spool file item when its held
 // destinations can be given up to free the spool: every destination is
-// either confirmed or held, at least one is confirmed, and no held one can
+// either confirmed or down, at least one is confirmed, and no down one can
 // still land.
 func (u *Uploader) givingUp(entries []journal.Segment, item segment.Segment, now time.Time) (journal.Segment, bool) {
 	for _, seg := range entries {
@@ -366,9 +366,13 @@ func (u *Uploader) givingUp(entries []journal.Segment, item segment.Segment, now
 	return journal.Segment{}, false
 }
 
-// giveUpPlan names the held destinations of seg to give up and the batches
+// giveUpPlan names the down destinations of seg to give up and the batches
 // to release first: a waiting batch with no job id that no submit recorded
-// as possibly landed. It reports false when seg cannot be given up.
+// as possibly landed. A destination is down while it is held and after its
+// hold ends until a job in it is confirmed, so a guard pass that runs
+// between the end of a hold and the probe still gives up the segments the
+// other destinations have instead of evicting newer ones none has. It
+// reports false when seg cannot be given up.
 func (u *Uploader) giveUpPlan(seg journal.Segment, now time.Time) (lanes, release []string, ok bool) {
 	// A segment with one destination has nothing that already got it.
 	if len(seg.Destinations) < 2 || (seg.State != journal.StatePrepared && seg.State != journal.StateSubmitting) {
@@ -380,7 +384,7 @@ func (u *Uploader) giveUpPlan(seg journal.Segment, now time.Time) (lanes, releas
 		case dest.State == journal.StateConfirmed:
 			confirmed++
 			continue
-		case !u.laneHeld(now, lane):
+		case !u.policy.LaneDown(now, lane):
 			return nil, nil, false
 		case dest.State == journal.StatePrepared && dest.BatchID == "":
 		case dest.State == journal.StateSubmitting && u.neverLanded(dest.BatchID):
@@ -407,7 +411,7 @@ func (u *Uploader) neverLanded(id string) bool {
 	return ok && b.State == journal.StateRetryWait && b.Receipt == nil && !b.MayHaveLanded
 }
 
-// giveUp gives up the held destinations of segment id to free the spool and
+// giveUp gives up the down destinations of segment id to free the spool and
 // deletes its files. Each destination's loss is counted and logged. The
 // journal records it first, so a crash before the files are gone leaves a
 // confirmed segment that cleanup finishes. It holds the cleanup lock

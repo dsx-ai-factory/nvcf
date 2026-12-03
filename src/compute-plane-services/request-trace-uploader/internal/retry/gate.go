@@ -41,6 +41,8 @@ type Gate struct {
 	transientDelay time.Duration
 	authDelay      time.Duration
 	authFailing    bool
+	// unrecovered is set by every hold and cleared by the next success.
+	unrecovered bool
 }
 
 // NewGate builds a gate from a valid cfg. rand returns uniform values in
@@ -91,6 +93,7 @@ func (g *Gate) Report(now time.Time, f backend.Fault) Hold {
 		if until := now.Add(delay + jitter); until.After(g.hold.Until) {
 			g.hold = Hold{Reason: f.Reason, Until: until}
 		}
+		g.unrecovered = true
 	}
 	return g.holdLocked(now)
 }
@@ -104,6 +107,7 @@ func (g *Gate) Succeeded() {
 	g.authFailing = false
 	g.authDelay = 0
 	g.transientDelay = 0
+	g.unrecovered = false
 }
 
 // Hold returns the hold in effect at now, or the zero Hold.
@@ -118,6 +122,15 @@ func (g *Gate) holdLocked(now time.Time) Hold {
 		return Hold{}
 	}
 	return g.hold
+}
+
+// Down reports whether a hold is in effect at now, or one ended and no call
+// has worked since: the first submit after it, the probe, has not shown that
+// the destination works again.
+func (g *Gate) Down(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hold.Active(now) || g.unrecovered
 }
 
 // AuthFailing reports whether the destination refused the credentials and no

@@ -59,6 +59,7 @@ go_test(
         "eviction_parallel_e2e_test.go",
         "faults_e2e_test.go",
         "fingerprint_internal_test.go",
+        "giveup_internal_test.go",
         "health_e2e_test.go",
         "jobid_log_e2e_test.go",
         "leftovers_e2e_test.go",
@@ -95,53 +96,20 @@ go_test(
         "//src/compute-plane-services/request-trace-uploader/batch",
         "//src/compute-plane-services/request-trace-uploader/config",
         "//src/compute-plane-services/request-trace-uploader/format",
+        "//src/compute-plane-services/request-trace-uploader/internal/cleanup",
         "//src/compute-plane-services/request-trace-uploader/internal/diskguard",
         "//src/compute-plane-services/request-trace-uploader/internal/journalfs",
         "//src/compute-plane-services/request-trace-uploader/internal/retry",
         "//src/compute-plane-services/request-trace-uploader/journal",
         "//src/compute-plane-services/request-trace-uploader/record",
+        "//src/compute-plane-services/request-trace-uploader/segment",
         "//src/compute-plane-services/request-trace-uploader/telemetry",
         "//src/compute-plane-services/request-trace-uploader/transform",
         "//src/compute-plane-services/request-trace-uploader/uploadertest",
         "@io_opentelemetry_go_otel//codes",
         "@io_opentelemetry_go_otel_sdk//trace",
         "@io_opentelemetry_go_otel_sdk//trace/tracetest",
-    ] + select({
-        "@rules_go//go/platform:aix": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:android": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:darwin": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:dragonfly": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:freebsd": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:illumos": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:ios": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:linux": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:netbsd": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:openbsd": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "@rules_go//go/platform:solaris": [
-            "//src/compute-plane-services/request-trace-uploader/segment",
-        ],
-        "//conditions:default": [],
-    }),
+    ],
 )
 
 alias(
