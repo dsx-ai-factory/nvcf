@@ -155,8 +155,10 @@ func newInstruments(params instrumentsParams) (*Instruments, error) {
 }
 
 // SecretLabel returns the metric label value for a secret path. Unless plain
-// secret path labels are enabled, it returns a short stable hash so metrics
-// readers cannot list the secret paths a workload uses.
+// secret path labels are enabled, it returns a short stable hash so metrics do
+// not list the secret paths a workload uses. The hash is unsalted, so a
+// metrics reader can still confirm a guessed path and correlate it across
+// agents.
 func (r *Instruments) SecretLabel(path string) string {
 	if r.labelSecretPaths {
 		return path

@@ -195,9 +195,11 @@ The following metrics are reported in addition to the default go prometheus metr
 Note: Each `ess_templates_*` metric is labeled with an internal id of the template generated on startup which can change on each launch.
 
 The `secret` label of `ess_templates_request_total` carries a short hash of the
-secret path (for example `sha256:1f2e3d4c5b6a7980`) so that metrics readers
-cannot list the secret paths a workload uses. To record plain secret paths, set
-`label_secret_paths = true` in the `telemetry` block.
+secret path (for example `sha256:1f2e3d4c5b6a7980`) instead of the path itself,
+so that metrics do not list the secret paths a workload uses. The hash is
+unsalted and the same on every agent, so a metrics reader can still confirm a
+guessed path and match the same path across agents. To record plain secret
+paths, set `label_secret_paths = true` in the `telemetry` block.
 
 Default labels:
 
