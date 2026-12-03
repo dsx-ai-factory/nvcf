@@ -142,7 +142,9 @@ func TestGetReportsHTTPErrors(t *testing.T) {
 // the client must strip it itself.
 func TestGetStats_DoesNotSendKeyOnCrossOriginRedirect(t *testing.T) {
 	var gotAuth string
+	reached := false
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
 		gotAuth = r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{}`))
 	}))
@@ -154,6 +156,8 @@ func TestGetStats_DoesNotSendKeyOnCrossOriginRedirect(t *testing.T) {
 
 	c, err := NewClient(Config{ServiceURL: src.URL, APIKey: "nvapi-test"})
 	require.NoError(t, err)
-	_, _ = c.GetStats(context.Background(), "ns", StatsOptions{})
+	_, err = c.GetStats(context.Background(), "ns", StatsOptions{})
+	require.NoError(t, err)
+	require.True(t, reached, "redirect target was not reached")
 	assert.Empty(t, gotAuth, "API key was forwarded to another origin")
 }

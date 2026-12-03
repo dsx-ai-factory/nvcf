@@ -305,9 +305,11 @@ func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
 // the client must strip it itself.
 func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
 	var gotAuth string
+	reached := false
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
 		gotAuth = r.Header.Get("Authorization")
-		_, _ = w.Write([]byte(`[]`))
+		_, _ = w.Write([]byte(`{"keys":[]}`))
 	}))
 	defer target.Close()
 	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -316,6 +318,8 @@ func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
 	defer src.Close()
 
 	c := NewClient(&Config{ServiceURL: src.URL, JWTToken: "admin-jwt"})
-	_, _ = c.ListAPIKeys(context.Background())
+	_, err := c.ListAPIKeys(context.Background())
+	require.NoError(t, err)
+	require.True(t, reached, "redirect target was not reached")
 	assert.Empty(t, gotAuth, "admin token was forwarded to another origin")
 }
