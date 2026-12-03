@@ -75,14 +75,17 @@ end
 -- Identity of an authorization decision: the upstream it was made against
 -- (scheme and host), the full request URI including any presigned query, and
 -- the Authorization header. A decision for one bucket or credential must never
--- answer for another, so all of them are part of the key.
+-- answer for another, so all of them are part of the key. The key is also kept
+-- in ngx.ctx so later phases of the same request can invalidate the entry.
 local function auth_decision_key()
     local auth = ngx.var.http_authorization or ""
     local auth_id = ""
     if auth ~= "" then
         auth_id = ngx.encode_base64(ngx.sha1_bin(auth))
     end
-    return ngx.var.scheme .. "://" .. (ngx.var.host or "") .. ngx.var.request_uri .. "|" .. auth_id
+    local key = ngx.var.scheme .. "://" .. (ngx.var.host or "") .. ngx.var.request_uri .. "|" .. auth_id
+    ngx.ctx.auth_decision_key = key
+    return key
 end
 
 local function is_cache_disabled()
@@ -226,8 +229,20 @@ local function check_head_auth_cache()
     return head_cache:get(auth_decision_key())
 end
 
+-- Applies a cached HEAD decision. Only a cached 200 confirms access; a cached
+-- 404 keeps the request away from the cache, as the original check did.
+local function apply_cached_head_auth(status)
+    if status ~= ngx.HTTP_OK then
+        disable_cache_on_error()
+    end
+end
+
 local function check_and_cache_head_auth()
-    if check_head_auth_cache() then return end
+    local cached = check_head_auth_cache()
+    if cached then
+        apply_cached_head_auth(cached)
+        return
+    end
 
     -- Cache only 200 (OK) and 404 (Not Found) responses. These statuses are safe
     -- to cache for HEAD requests because they indicate either that the request
@@ -347,7 +362,9 @@ local function handle_request()
     --  Determines the request type and handles it accordingly.
     if ngx.req.get_method() == "HEAD" then
         local status = check_head_auth_cache()
-        if not status then
+        if status then
+            apply_cached_head_auth(status)
+        else
             with_lock(check_and_cache_head_auth)
         end
     elseif ngx.req.get_method() == "GET" then

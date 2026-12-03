@@ -35,6 +35,13 @@ has 'ngx.var.cache_auth_scope = "public"'
 echo "Checking the S3 access hook refuses the cache when the upstream does not grant access..."
 has 'res.status ~= ngx.HTTP_OK and res.status ~= ngx.HTTP_NOT_MODIFIED'
 
+echo "Checking the HEAD invalidation uses the access hook's decision key..."
+has 'ngx.ctx.auth_decision_key = key'
+has 'local auth_key = ngx.ctx.auth_decision_key'
+if grep -F -q 'head_request_cache:delete(ngx.var.request_uri)' "${OUT_FILE}"; then
+  fail "HEAD invalidation still deletes by request URI"
+fi
+
 echo "Checking authenticated Nucleus forward-proxy responses are not stored..."
 has 'proxy_cache_bypass $http_authorization_present $cache_key_unsafe;'
 has 'proxy_no_cache $http_authorization_present $cache_key_unsafe;'

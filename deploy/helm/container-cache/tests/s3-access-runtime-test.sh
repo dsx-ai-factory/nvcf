@@ -119,6 +119,14 @@ http {
           return ngx.exit(403)
         end
         if ngx.var.uri == "/public.bin" then ngx.print("PUBLIC") return end
+        if ngx.var.uri == "/scoped.bin" then
+          -- Exists only for the good credential; anyone else gets 404.
+          if ngx.var.http_authorization == "AWS4-HMAC-SHA256 good" then
+            ngx.print("SCOPED")
+            return
+          end
+          return ngx.exit(404)
+        end
         if ngx.var.uri ~= "/private.bin" then return ngx.exit(404) end
         if sig and not args["X-Amz-Date"] then return ngx.exit(400) end
         if sig == "good" or ngx.var.http_authorization == "AWS4-HMAC-SHA256 good" then
@@ -248,5 +256,10 @@ got="$(curl -sS -o /dev/null -D- -H 'Nvcf-Nca-Id: a|b' -H 'Omniverse-Content-Uid
   | awk -F': ' 'tolower($1)=="x-cache"{print $2}')"
 [ "$got" = "BYPASS" ] || fail "a key part containing | must bypass the cache, got [$got]"
 echo "   ok  a key part containing | bypasses the cache"
+
+echo "8. a cached HEAD 404 decision still keeps the request away from the cache"
+expect "200 *" "HEAD with the good credential is stored" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect "404 *" "first HEAD the origin answers 404 bypasses the cache" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
+expect "404 *" "repeat HEAD reuses the 404 decision and still bypasses" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
