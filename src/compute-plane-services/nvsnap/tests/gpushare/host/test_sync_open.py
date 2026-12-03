@@ -80,6 +80,8 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 # command that would let it run again with an error (gpushare.c, DOOMED_REPLY).
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
+# A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
+plan = sys.argv[2][5:] if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -100,6 +102,8 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif cmd == "plan" and plan is not None:
+            rep = "ok plan %d" % (int(plan) << 20)
         elif cmd == "poll":
             rep = "ok idle 0"
         elif cmd == "quiesce":
@@ -121,6 +125,9 @@ def serve():
             rep = "ok opened" if held else "ok not held"
             held = False
         elif verb in ("release", "load", "fabmap", "remap"):
+            if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
+                with open(sys.argv[1] + ".freed", "w") as f:
+                    f.write(plan if verb == "release" else "0")
             rep = "ok"
         else:
             rep = "err unknown command"

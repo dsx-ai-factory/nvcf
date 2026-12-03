@@ -669,8 +669,22 @@ rollback.
   or no `DIR/members`, it reports an overrun (`...; not refused in a
   --fabric-map session of ...`) and goes on: by then this node, and maybe its
   peers, have released, and a rollback would wait on handles that peers
-  which suspended never send. Refusing a multi-node suspend needs a decision
-  before any node releases.
+  which suspended never send.
+- Memory plan, the same check before any process releases: once the
+  processes are quiesced, and before this node votes `ok`, `suspend` asks
+  each for what `release` would save (`plan`: its `cuMemAlloc` allocations
+  and the app's own device allocations it would drop). It subtracts that
+  from NVML's figure and compares the result with the same headroom. If it
+  does not fit, `suspend` exits non-zero with `refused: the checkpoint would
+  copy N MiB ...: H MiB held, S MiB saved by release; nothing released`.
+  With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
+  count it. It then gives up, and the driver ends the session for the
+  other members as for any member that fails. Nothing has been released or
+  locked, so every node goes on running. Otherwise it prints `memory plan:
+  checkpoint will copy N MiB ...`. With a library that does not answer
+  `plan` (an older one), or no NVML figure or limit, the check falls to the
+  guard after `release`. That guard stays as the backstop when `plan`
+  under-counts.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
