@@ -1010,6 +1010,7 @@ func TestCheckDirection_IPBlockUsesRemotePodIPs(t *testing.T) {
 	agentSel := map[string]string{"app": "agent"}
 	apiSel := map[string]string{"app": "api"}
 	withIP := func(pod *corev1.Pod, ip string) *corev1.Pod {
+		pod.Status.PodIP = ip
 		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
 		return pod
 	}
@@ -1061,6 +1062,8 @@ func TestCheckDirection_IPBlockUsesRemotePodIPs(t *testing.T) {
 			objects := append([]runtime.Object{makeNamespace("src-ns"), makeNamespace("dst-ns")}, tt.objects...)
 			client := fake.NewSimpleClientset(objects...)
 			got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+			assert.True(t, got.Evaluated, got.Reason)
+			assert.True(t, got.EgressAllowed, got.Reason)
 			assert.Equal(t, tt.wantIngress, got.IngressAllowed, got.Reason)
 			assert.Equal(t, tt.wantIngress, got.Allowed, got.Reason)
 		})
