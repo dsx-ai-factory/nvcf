@@ -45,11 +45,14 @@ func TestRequestedAcquisitionWait(t *testing.T) {
 	tests := []struct {
 		name        string
 		pollSeconds *string
-		grpcTimeout string
-		wsProtocol  string
-		want        time.Duration
-		wantClamped bool
-		wantInvalid bool
+		// alsoPollSeconds are further nvcf-poll-seconds values, as a client
+		// appending metadata sends them.
+		alsoPollSeconds []string
+		grpcTimeout     string
+		wsProtocol      string
+		want            time.Duration
+		wantClamped     bool
+		wantInvalid     bool
 	}{
 		{name: "omitted keeps the default"},
 		{name: "empty keeps the default", pollSeconds: pollValue("")},
@@ -78,12 +81,19 @@ func TestRequestedAcquisitionWait(t *testing.T) {
 		{name: "caller deadline alone changes nothing", grpcTimeout: "2M"},
 		{name: "invalid value is rejected even with a deadline", pollSeconds: pollValue("abc"), grpcTimeout: "2M", wantInvalid: true},
 		{name: "browser websocket protocol fallback", wsProtocol: "nvcf-poll-seconds.60", want: 60 * time.Second},
+		{name: "repeated value that agrees", pollSeconds: pollValue("60"), alsoPollSeconds: []string{"60"}, want: 60 * time.Second},
+		{name: "empty value before a real one", pollSeconds: pollValue(""), alsoPollSeconds: []string{"60"}, want: 60 * time.Second},
+		{name: "repeated values that disagree", pollSeconds: pollValue("5"), alsoPollSeconds: []string{"120"}, wantInvalid: true},
+		{name: "valid value followed by an invalid one", pollSeconds: pollValue("60"), alsoPollSeconds: []string{"abc"}, wantInvalid: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			headers := http.Header{}
 			if tc.pollSeconds != nil {
 				headers.Set("nvcf-poll-seconds", *tc.pollSeconds)
+			}
+			for _, v := range tc.alsoPollSeconds {
+				headers.Add("nvcf-poll-seconds", v)
 			}
 			if tc.grpcTimeout != "" {
 				headers.Set("grpc-timeout", tc.grpcTimeout)
@@ -232,7 +242,7 @@ func TestLongerAcquisitionWaitAcceptsLateWorker(t *testing.T) {
 func TestE2ELateWorkerWithinRequestedWait(t *testing.T) {
 	setAcquisitionDefault(t, 500*time.Millisecond)
 	env := newE2EEnv(t)
-	ctx := metadata.AppendToOutgoingContext(clientCtx(), "nvcf-poll-seconds", "1")
+	ctx := metadata.AppendToOutgoingContext(clientCtx(), "nvcf-poll-seconds", "2")
 	errs := make(chan error, 1)
 	start := time.Now()
 	go func() {
@@ -240,14 +250,14 @@ func TestE2ELateWorkerWithinRequestedWait(t *testing.T) {
 		errs <- err
 	}()
 	env.waitFor(t, eventTypeWorkDispatched)
-	time.Sleep(700*time.Millisecond - time.Since(start))
+	time.Sleep(time.Second - time.Since(start))
 	require.NotNil(t, env.director.workerAuth.Get(testWorkerToken), "worker token expired at the default instead of the requested wait")
 	env.attachWorker(t)
 	require.NoError(t, callResult(t, errs))
 
 	stream, err := env.client.EchoMessageStreaming(clientCtx())
 	require.NoError(t, err)
-	for time.Since(start) < 1500*time.Millisecond {
+	for time.Since(start) < 2500*time.Millisecond {
 		echoOnce(t, stream)
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -294,19 +304,27 @@ func TestDefaultAcquisitionWaitUnchanged(t *testing.T) {
 	assert.Nil(t, director.workerAuth.Get(testWorkerToken))
 }
 
-// A worker arriving after its client left is recognised for as long as its
-// token was valid, not just for the default.
-func TestDepartedTokenLastsAsLongAsTheWait(t *testing.T) {
+// A client that closes its connection is gone for good, so its token is held
+// no longer than a default token. A worker arriving after that is refused
+// rather than given a slot for the rest of the long wait.
+func TestClientLeavingHoldsTheTokenToTheDefault(t *testing.T) {
 	setAcquisitionDefault(t, 100*time.Millisecond)
 	director := NewStreamDirector(newQueuedInvoker())
 	t.Cleanup(func() { _ = director.Close() })
 
-	wc, tracking := openPendingSession(t, director, 800*time.Millisecond)
+	wc, tracking := openPendingSession(t, director, 5*time.Second)
+	token := director.workerAuth.Get(testWorkerToken)
+	require.NotNil(t, token)
+	info := token.Value()
 	require.NoError(t, tracking.Close())
 	assert.False(t, waitResult(wc, time.Second))
+	assert.True(t, director.departedTokens.Has(testWorkerToken), "a worker arriving now would not be recognised as late")
 
-	time.Sleep(300 * time.Millisecond)
-	assert.True(t, director.departedTokens.Has(testWorkerToken))
+	require.Eventually(t, func() bool { return director.workerAuth.Get(testWorkerToken) == nil }, time.Second, 10*time.Millisecond,
+		"the departed client's token kept its long wait")
+	workerLink, _ := net.Pipe()
+	require.Error(t, director.RegisterWorker(t.Context(), testWorkerToken, info, workerLink))
+	assert.Equal(t, 0, director.workers.Len(), "a late worker was given a slot for a departed client")
 }
 
 // The RPC that opens a session fixes its wait. A later RPC on the same
@@ -568,17 +586,18 @@ func TestLongWaitContinuesWhileAnotherRpcWaits(t *testing.T) {
 // Abandonment never lengthens a session that was already due to end sooner,
 // which is every default session.
 func TestAbandonmentDoesNotExtendTheDefault(t *testing.T) {
-	setAcquisitionDefault(t, 200*time.Millisecond)
+	setAcquisitionDefault(t, 500*time.Millisecond)
 	director := NewStreamDirector(newQueuedInvoker())
 	t.Cleanup(func() { _ = director.Close() })
 
 	start := time.Now()
 	wc, _ := openPendingSession(t, director, 0)
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	wc.AddWaiter()
 	wc.RemoveWaiter()
 	assert.False(t, waitResult(wc, 2*time.Second))
-	assert.Less(t, time.Since(start), 280*time.Millisecond, "abandonment extended a default session")
+	// Extended by abandonment, it would end at about 800ms.
+	assert.Less(t, time.Since(start), 650*time.Millisecond, "abandonment extended a default session")
 }
 
 // Through a real gRPC client: a caller that cancels a long wait without a
@@ -598,6 +617,78 @@ func TestE2ECancelledLongWaitIsNotHeld(t *testing.T) {
 	assert.Equal(t, codes.Canceled, status.Code(callResult(t, errs)))
 	require.Eventually(t, func() bool { return env.director.workerAuth.Get(testWorkerToken) == nil },
 		time.Second, 10*time.Millisecond, "cancelled long wait kept its token for the full wait")
+}
+
+// A worker checked against a token snapshot taken before the session was
+// shortened must not get a slot once the shortened token has expired.
+func TestWorkerWithAStaleTokenSnapshotIsRefused(t *testing.T) {
+	setAcquisitionDefault(t, 100*time.Millisecond)
+	invoker := newQueuedInvoker()
+	director := NewStreamDirector(invoker)
+	t.Cleanup(func() { _ = director.Close() })
+
+	wc, _ := openPendingSession(t, director, 5*time.Second)
+	token := director.workerAuth.Get(testWorkerToken)
+	require.NotNil(t, token)
+	stale := token.Value()
+	wc.AddWaiter()
+	wc.RemoveWaiter()
+	waitForAttempt(t, invoker.recordingPurger, 1)
+	require.Equal(t, 0, director.workers.Len())
+
+	workerLink, _ := net.Pipe()
+	require.Error(t, director.RegisterWorker(t.Context(), testWorkerToken, stale, workerLink))
+	assert.Equal(t, 0, director.workers.Len(), "a stale token snapshot recreated the slot")
+}
+
+// Expiring a session whose worker has already attached leaves it alone: a
+// dispatch that returns after the deadline must not cut off a worker that
+// attached while it was in flight.
+func TestExpiringAnAttachedSessionKeepsTheWorker(t *testing.T) {
+	setAcquisitionDefault(t, 100*time.Millisecond)
+	invoker := newQueuedInvoker()
+	director := NewStreamDirector(invoker)
+	t.Cleanup(func() { _ = director.Close() })
+
+	wc, _ := openPendingSession(t, director, 5*time.Second)
+	token := director.workerAuth.Get(testWorkerToken)
+	require.NotNil(t, token)
+	workerLink, _ := net.Pipe()
+	require.NoError(t, director.RegisterWorker(t.Context(), testWorkerToken, token.Value(), workerLink))
+	require.True(t, waitResult(wc, time.Second))
+
+	wc.ExpirePending()
+	time.Sleep(50 * time.Millisecond)
+	director.workers.DeleteExpired()
+	assert.Equal(t, 1, director.workers.Len(), "expiring the session cut off an attached worker")
+	assert.False(t, wc.Evicted())
+	assert.Empty(t, invoker.purgedRequests())
+}
+
+// A connection put back into the cache after it was evicted, as a deadline
+// change racing its eviction can do, is not closed, counted or reported a
+// second time when it leaves again.
+func TestASecondEvictionIsIgnored(t *testing.T) {
+	setAcquisitionDefault(t, 100*time.Millisecond)
+	director := NewStreamDirector(newQueuedInvoker())
+	t.Cleanup(func() { _ = director.Close() })
+
+	wc, _ := openPendingSession(t, director, 5*time.Second)
+	keys := director.workers.Keys()
+	require.Len(t, keys, 1)
+	active := testutil.ToFloat64(metrics.WorkerConnectionsActive)
+	closed := testutil.ToFloat64(metrics.WorkerConnectionClosedTotal.WithLabelValues(metrics.CloseReasonDeleted))
+
+	director.workers.Delete(keys[0])
+	require.Eventually(t, wc.Evicted, time.Second, time.Millisecond)
+	director.workers.Set(keys[0], wc, time.Second)
+	director.workers.Delete(keys[0])
+	// Eviction callbacks run asynchronously.
+	time.Sleep(50 * time.Millisecond)
+
+	assert.Equal(t, active-1, testutil.ToFloat64(metrics.WorkerConnectionsActive), "a second eviction was counted")
+	assert.Equal(t, closed+1, testutil.ToFloat64(metrics.WorkerConnectionClosedTotal.WithLabelValues(metrics.CloseReasonDeleted)),
+		"a second eviction was reported")
 }
 
 func pollValue(s string) *string { return &s }

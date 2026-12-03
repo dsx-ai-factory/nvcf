@@ -67,9 +67,13 @@ type acquisitionRequest struct {
 // A whole number of seconds above maxAcquisitionWait is clamped to it rather
 // than rejected: clients that sent larger values before this was read must
 // keep working. Anything that is not a whole number of seconds is rejected,
-// matching the HTTP invocation path.
+// matching the HTTP invocation path. So is a value sent more than once with
+// different values, since there is no telling which one the caller meant.
 func requestedAcquisitionWait(headers http.Header, wsProtocolHeaders http.Header) (acquisitionRequest, error) {
-	raw := strings.TrimSpace(getHeaderWithWebSocketProtocolFallback(headers, pollSecondsMetadata, wsProtocolHeaders))
+	raw, err := pollSecondsValue(headers, wsProtocolHeaders)
+	if err != nil {
+		return acquisitionRequest{outcome: metrics.AcquisitionWaitInvalid}, err
+	}
 	if raw == "" {
 		return acquisitionRequest{outcome: metrics.AcquisitionWaitDefault}, nil
 	}
@@ -97,6 +101,33 @@ func requestedAcquisitionWait(headers http.Header, wsProtocolHeaders http.Header
 		}
 	}
 	return acquisitionRequest{wait: wait, outcome: outcome}, nil
+}
+
+// pollSecondsValue is the nvcf-poll-seconds value the caller sent, or "" if
+// none. Empty values are ignored, and the websocket protocol header is read
+// only when the headers carry none. Repeats are accepted only when they agree.
+func pollSecondsValue(headers http.Header, wsProtocolHeaders http.Header) (string, error) {
+	raw, err := agreedValue(headers.Values(pollSecondsMetadata))
+	if raw == "" && err == nil {
+		raw, err = agreedValue(wsProtocolHeaders.Values(pollSecondsMetadata))
+	}
+	return raw, err
+}
+
+func agreedValue(values []string) (string, error) {
+	raw := ""
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if raw != "" && v != raw {
+			return "", nverrors.NewNVError(fmt.Errorf("%s was sent more than once with different values", pollSecondsMetadata)).
+				WithCode(grpcCodes.InvalidArgument)
+		}
+		raw = v
+	}
+	return raw, nil
 }
 
 func isDecimalDigits(s string) bool {

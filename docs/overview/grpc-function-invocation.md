@@ -105,16 +105,20 @@ new instance starts, set `nvcf-poll-seconds` to a whole number of seconds:
 - Values from 0 to 30 keep the 30-second default. The wait is never shorter
   than the default.
 - A value that is not a whole number of seconds, such as `-1` or `1.5`, fails
-  the call with `INVALID_ARGUMENT`.
-- The wait starts when the call reaches the proxy. A requested wait never
-  extends past the call's own gRPC deadline. If that deadline leaves 30
+  the call with `INVALID_ARGUMENT`. So does sending `nvcf-poll-seconds` more
+  than once with different values.
+- A requested wait starts when the call reaches the proxy. The 30-second
+  default starts when the proxy hands the session to the work queue, which can
+  be a little later. A requested wait never extends past the call's own gRPC
+  deadline. If that deadline leaves 30
   seconds or less, the session keeps the 30-second default, but the call still
   ends at its own deadline. Set a deadline longer than the wait you request.
 - The call that opens a session sets its wait. Later calls on the same
   connection share that session and its wait.
 - If every call waiting on a session is cancelled before a worker accepts it,
   the session keeps waiting for at most the 30-second default, so a retry on
-  the same connection keeps its place.
+  the same connection keeps its place. If the client closes the connection,
+  the session ends at once.
 
 The wait applies only until a worker accepts the session. It does not limit how
 long an established session or stream runs.

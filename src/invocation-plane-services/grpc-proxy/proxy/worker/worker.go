@@ -6,7 +6,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-	http://www.apache.org/licenses/LICENSE-2.0
+    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -135,6 +135,12 @@ type WorkerConnection struct {
 	abandoned   bool
 	onAbandoned func()
 	onRejoined  func()
+	// expirePending ends the acquisition wait now if no worker has
+	// attached. See ExpirePending.
+	expirePending func()
+	// evicted is set the first time this connection leaves the cache. See
+	// MarkEvicted.
+	evicted atomic.Bool
 }
 
 // SetWaiterHooks sets what runs when every RPC waiting on this connection has
@@ -143,6 +149,33 @@ type WorkerConnection struct {
 func (w *WorkerConnection) SetWaiterHooks(onAbandoned, onRejoined func()) {
 	w.onAbandoned = onAbandoned
 	w.onRejoined = onRejoined
+}
+
+// SetExpireHook sets what ExpirePending runs. Call it before the connection
+// is shared.
+func (w *WorkerConnection) SetExpireHook(expirePending func()) {
+	w.expirePending = expirePending
+}
+
+// ExpirePending ends the acquisition wait now, unless a worker has already
+// attached. A connection without a hook is left as it is.
+func (w *WorkerConnection) ExpirePending() {
+	if w.expirePending != nil {
+		w.expirePending()
+	}
+}
+
+// MarkEvicted reports whether this is the first time the connection has left
+// the cache. A connection re-inserted by a deadline change that raced its
+// eviction leaves the cache a second time, and that departure must not be
+// counted, closed or reported again.
+func (w *WorkerConnection) MarkEvicted() bool {
+	return w.evicted.CompareAndSwap(false, true)
+}
+
+// Evicted reports whether the connection has left the cache.
+func (w *WorkerConnection) Evicted() bool {
+	return w.evicted.Load()
 }
 
 // AddWaiter records an RPC about to block in WaitForConnection. Pair it with

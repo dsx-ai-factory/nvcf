@@ -506,7 +506,7 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
       And I successfully undeploy the function selected by NVCF CLI
 
     # A gRPC caller can wait longer than the proxy's default 30 seconds for a
-    # worker. One instance with request concurrency 1 is held busy for 45
+    # worker. One instance with request concurrency 1 is held busy for 60
     # seconds, then a second call asks for up to 120 seconds through
     # --poll-duration, which nvcf-cli sends as nvcf-poll-seconds metadata.
     # Without the requested wait that call fails after 30 seconds with
@@ -526,6 +526,9 @@ Feature: Install a local multi-cluster NVCF stack with Helmfile
         | --health-uri      | /       |
         | --health-port     | 8001    |
         | --health-timeout  | PT30S   |
+
+      # Free the simulated GPU for later scenarios even if a step fails.
+      And the function selected by NVCF CLI is undeployed at scenario teardown
 
       # Undeploy returns before ICMS receives released capacity in a heartbeat.
       And I successfully run command:

@@ -6,7 +6,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-	http://www.apache.org/licenses/LICENSE-2.0
+    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -244,6 +244,9 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 					acquireBy = auth.Value().acquireBy
 					requestedAcquireBy = auth.Value().requestedAcquireBy
 				}
+				// The default wait, read once: it bounds what a session
+				// nobody waits on any more may hold.
+				defaultWait := consts.Timeout
 				ttlUntilAcquireBy := func() time.Duration {
 					if acquireBy.IsZero() {
 						return ttlcache.DefaultTTL
@@ -262,6 +265,44 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 					}
 					c.Set(k, v.Value(), ttlcache.NoTTL)
 				}
+				// cleanup is the one timer that evicts this connection and
+				// its token at a deadline that moved earlier. Guarded by
+				// ttlUpdateLock.
+				var cleanup *time.Timer
+				// scheduleCleanup evicts expired entries just after the
+				// latest of the given expiries. ttlcache does not reschedule
+				// its own cleanup when an expiry moves earlier, so without
+				// this the eviction, and the purge it drives, would wait for
+				// the old deadline. The expiries are read back from the cache
+				// because Set stamps them a little after the TTL was worked
+				// out, and a timer that fired before them would evict
+				// nothing. Call it holding ttlUpdateLock.
+				scheduleCleanup := func(expiries ...time.Time) {
+					if cleanup != nil {
+						cleanup.Stop()
+					}
+					var due time.Time
+					for _, e := range expiries {
+						if e.After(due) {
+							due = e
+						}
+					}
+					cleanup = time.AfterFunc(time.Until(due)+time.Millisecond, func() {
+						c.DeleteExpired()
+						workerAuthCache.DeleteExpired()
+					})
+				}
+				// limitToken keeps the token valid no longer than limit and
+				// returns its expiry, or the zero time if it is already gone.
+				limitToken := func(limit time.Time) time.Time {
+					auth := workerAuthCache.Get(k.workerAuthToken)
+					if auth == nil {
+						return time.Time{}
+					}
+					info := auth.Value()
+					info.acquireBy = limit
+					return workerAuthCache.Set(k.workerAuthToken, info, ttlUntil(limit)).ExpiresAt()
+				}
 				onInactive := func() {
 					// shut down connections that have gone idle.
 					// OnEviction will close connections deleted from the cache.
@@ -269,9 +310,19 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 						zap.Stringer("request_id", k.requestId))
 					ttlUpdateLock.Lock()
 					defer ttlUpdateLock.Unlock()
+					// The client is gone, so its token is held no longer than
+					// a default token. Otherwise a worker arriving late could
+					// still claim it and hold a slot for the rest of a long
+					// wait. Harmless once a worker has attached: the CONNECT
+					// consumed the token.
+					if limit := time.Now().Add(defaultWait); !acquireBy.IsZero() && acquireBy.After(limit) {
+						acquireBy = limit
+						if expiresAt := limitToken(limit); !expiresAt.IsZero() {
+							scheduleCleanup(expiresAt)
+						}
+					}
 					// Marked before the delete so a worker can never see the slot gone
-					// without the mark. Harmless once a worker has attached: the
-					// CONNECT consumed the token.
+					// without the mark.
 					departedTokenCache.Set(k.workerAuthToken, struct{}{}, ttlUntilAcquireBy())
 					c.Delete(k)
 				}
@@ -285,21 +336,26 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 						return false
 					}
 					acquireBy = to
-					c.Set(k, v.Value(), ttlUntil(acquireBy))
-					if auth := workerAuthCache.Get(k.workerAuthToken); auth != nil {
-						info := auth.Value()
-						info.acquireBy = acquireBy
-						workerAuthCache.Set(k.workerAuthToken, info, ttlUntil(acquireBy))
+					slot := c.Set(k, v.Value(), ttlUntil(acquireBy))
+					if slot != v {
+						// Evicted between the lookup and the Set, which put
+						// it back as a new entry. That eviction closes and
+						// reports it, so remove it again; OnEviction ignores
+						// whichever of the two evictions comes second.
+						c.Delete(k)
+						return false
 					}
-					// ttlcache does not reschedule its cleanup when an
-					// entry's expiry moves earlier, so without this the
-					// eviction, and the purge it drives, would wait for the
-					// old deadline. Lookups already honour the new one.
-					time.AfterFunc(ttlUntil(acquireBy), func() {
-						c.DeleteExpired()
-						workerAuthCache.DeleteExpired()
-					})
+					expiries := []time.Time{slot.ExpiresAt()}
+					if tokenExpiresAt := limitToken(acquireBy); !tokenExpiresAt.IsZero() {
+						expiries = append(expiries, tokenExpiresAt)
+					}
+					scheduleCleanup(expiries...)
 					return true
+				}
+				expirePending := func() {
+					ttlUpdateLock.Lock()
+					defer ttlUpdateLock.Unlock()
+					moveDeadline(time.Now())
 				}
 				onAbandoned := func() {
 					// Every RPC that was waiting has gone, but the client
@@ -309,7 +365,7 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 					// long wait holds to what any session held before.
 					ttlUpdateLock.Lock()
 					defer ttlUpdateLock.Unlock()
-					limit := time.Now().Add(consts.Timeout)
+					limit := time.Now().Add(defaultWait)
 					if acquireBy.IsZero() || !acquireBy.After(limit) || !moveDeadline(limit) {
 						return
 					}
@@ -317,7 +373,7 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 						zap.Stringer("request_id", k.requestId),
 						zap.String("function_id", k.functionId),
 						zap.String("function_version_id", k.functionVersionId),
-						zap.Duration("acquisition_wait", consts.Timeout))
+						zap.Duration("remaining_wait", defaultWait))
 				}
 				onRejoined := func() {
 					// A request is waiting again, so the wait the session
@@ -337,6 +393,7 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 				newWorkerConnection.CallerNcaId = callerNcaId
 				newWorkerConnection.AcquisitionWait = acquisitionWait
 				newWorkerConnection.SetWaiterHooks(onAbandoned, onRejoined)
+				newWorkerConnection.SetExpireHook(expirePending)
 				// the new connection gets inserted here, not by the return value of the loader func.
 				// this has the happy side effect that we are still holding the ttl update lock.
 				conn, connAlreadyExisted := c.GetOrSet(k, newWorkerConnection,
@@ -356,6 +413,11 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 	)
 	cache.OnEviction(func(ctx context.Context, reason ttlcache.EvictionReason, i *ttlcache.Item[workerConnectionKey, *worker.WorkerConnection]) {
 		wc := i.Value()
+		if !wc.MarkEvicted() {
+			// Put back by a deadline change that raced this connection's
+			// first eviction, which already closed and reported it.
+			return
+		}
 		reasonStr := resolveCloseReason(reason, wc, shuttingDown.Load())
 		closedAt := wc.ClosedAt()
 		if closedAt.IsZero() {
@@ -737,9 +799,13 @@ func (s *StreamDirector) RegisterWorker(ctx context.Context, workerAuthToken str
 	}
 
 	// The token was valid when the CONNECT was checked, but a slot created
-	// now would outlive it.
-	if !info.acquireBy.IsZero() && !time.Now().Before(info.acquireBy) {
-		return fmt.Errorf("worker token for request id %s expired before the worker registered", info.requestId)
+	// now would outlive it. Read it again: its deadline may have been
+	// brought forward since, when the client left.
+	if !info.acquireBy.IsZero() {
+		current := s.workerAuth.Get(workerAuthToken, ttlcache.WithDisableTouchOnHit[string, workerAuthInfo]())
+		if current == nil || !time.Now().Before(current.Value().acquireBy) {
+			return fmt.Errorf("worker token for request id %s expired before the worker registered", info.requestId)
+		}
 	}
 	// Not a touch: a pending connection's lifetime is its acquisition
 	// deadline, which a lookup must not extend.
@@ -1055,11 +1121,11 @@ func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *w
 		}
 		workerConnection := s.workers.Get(slotKey, ttlcache.WithDisableTouchOnHit[workerConnectionKey, *worker.WorkerConnection]()).Value()
 		if !mintedAcquireBy.IsZero() && !time.Now().Before(mintedAcquireBy) {
-			// Dispatch outlasted the token, so no worker can claim this slot.
-			// Expire it now, which drops the queued work, rather than let it
-			// wait out a fresh lifetime.
-			s.workers.Set(slotKey, workerConnection, time.Millisecond)
-			time.AfterFunc(time.Millisecond, s.workers.DeleteExpired)
+			// Dispatch outlasted the token, so no new worker can claim this
+			// slot. Expire it now, which drops the queued work, rather than
+			// let it wait out a fresh lifetime. A worker that attached before
+			// dispatch returned keeps its slot.
+			workerConnection.ExpirePending()
 		}
 		if invokeResponse.StreamingDispatch == nil {
 			s.eventLedger.Publish(ctx, newWorkDispatched(minted, isRejoin, time.Now()))
@@ -1104,9 +1170,11 @@ func (s *StreamDirector) limitFailedDispatchToken(token string, acquireBy time.T
 	}
 	info := auth.Value()
 	info.acquireBy = limit
-	s.workerAuth.Set(token, info, ttlUntil(limit))
-	// See moveDeadline: ttlcache will not bring its cleanup forward itself.
-	time.AfterFunc(ttlUntil(limit), s.workerAuth.DeleteExpired)
+	expiresAt := s.workerAuth.Set(token, info, ttlUntil(limit)).ExpiresAt()
+	// See scheduleCleanup: ttlcache will not bring its cleanup forward
+	// itself, and a timer that fired before the stored expiry would evict
+	// nothing.
+	time.AfterFunc(time.Until(expiresAt)+time.Millisecond, s.workerAuth.DeleteExpired)
 }
 
 func GrpcCodeToHttpStatusCode(code grpcCodes.Code) int {
