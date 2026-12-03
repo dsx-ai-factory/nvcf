@@ -34,6 +34,7 @@ import (
 	credhelper "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/imagecredential"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"helm.sh/helm/v3/pkg/action"
@@ -53,6 +54,7 @@ import (
 	orascredentials "oras.land/oras-go/v2/registry/remote/credentials"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/pkg/telemetry/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/chartlimit"
 )
 
 func (h *Handler) runHelmTemplate(
@@ -71,7 +73,8 @@ func (h *Handler) runHelmTemplate(
 	logger := logFromContext(ctx)
 
 	helmCredsStore := credhelper.NewCredentialStore()
-	helmImageClient := newORASClient(h.httpClient, helmCredsStore)
+	chartHTTPClient, chartLimiter := h.newChartRegistryClient()
+	helmImageClient := newORASClient(chartHTTPClient, helmCredsStore)
 	// The resettable cache lets this code save an API call to re-auth after each API call
 	// while getting around invalid cache entries for the same host.
 	helmImageClientCache := newAuthCache()
@@ -107,6 +110,7 @@ func (h *Handler) runHelmTemplate(
 		helmImageClientCache: helmImageClientCache,
 		safeGetters:          safeGetters,
 		helmRegistryClient:   helmRegistryClient,
+		chartLimiter:         chartLimiter,
 		workingDir:           workingDir,
 	}
 
@@ -166,17 +170,37 @@ type helmInstallClient struct {
 	safeGetters          getter.Providers // HTTP getter backed by the SSRF-safe transport
 	helmRegistryClient   *registry.Client // stored separately for the LocateChart override
 	workingDir           string           // request-scoped directory cleaned up by Handler.Run
+	// chartLimiter bounds OCI blob bytes per chart pull; LocateChart resets it.
+	chartLimiter *chartlimit.Transport
 }
 
-// LocateChart shadows action.Install.LocateChart for HTTPS chart URLs so that
+// LocateChart resets the chart size limiter and locates the chart. Download
+// errors can hold the final request URL: net/http wraps transport errors in a
+// *url.Error, and ORAS puts the response URL in its errors. A blob redirected
+// to object storage can carry a presigned query string there, and callers
+// trace, log and report these errors. A size rejection is therefore returned
+// as the bare *chartlimit.LimitError, and any other error with URL query
+// strings removed from its text.
+func (c helmInstallClient) LocateChart(name string, env *cli.EnvSettings) (string, error) {
+	if c.chartLimiter != nil {
+		c.chartLimiter.Reset()
+	}
+	cp, err := c.locateChart(name, env)
+	if lerr, ok := chartlimit.AsLimitError(err); ok {
+		return "", lerr
+	}
+	return cp, redactURLQueries(err)
+}
+
+// locateChart shadows action.Install.LocateChart for HTTPS chart URLs so that
 // the download uses the handler-owned SSRF-safe transport instead of Helm's
 // default uncontrolled transport. RepoURL, credential, verification, and
 // ChartPathOptions getter settings are forwarded; runHelmTemplate leaves the
 // per-request TLS and plain-HTTP overrides unset so they cannot replace the
 // handler's transport policy.
-func (c helmInstallClient) LocateChart(name string, env *cli.EnvSettings) (string, error) {
+func (c helmInstallClient) locateChart(name string, env *cli.EnvSettings) (string, error) {
 	if registry.IsOCI(name) {
-		// OCI path uses the registry client that wraps h.httpClient; safe dialer already applied.
+		// OCI path uses the registry client built on the chart pull client; safe dialer and size limiter already applied.
 		return c.Install.LocateChart(name, env)
 	}
 	if err := os.MkdirAll(c.workingDir, 0700); err != nil {
@@ -367,7 +391,7 @@ func (h *Handler) runDownload(
 
 	cp, err := h.tryLocateChart(ctx, cfg, settings, client)
 	if err != nil {
-		span.RecordError(err)
+		recordSpanError(span, err)
 		return nil, err
 	}
 
@@ -468,7 +492,7 @@ func (h *Handler) tryLocateChart(
 			if cp, err = client.LocateChart(chart, settings); err == nil {
 				logger.Debug("Found chart with legacy API key")
 			} else if !isErrHTTPAuthIssue(err) {
-				span.RecordError(err)
+				recordSpanError(span, err)
 				return err
 			} else {
 				logger.Debug("Locate chart with legacy API key failed", zap.String("error", err.Error()))
@@ -531,6 +555,7 @@ func (h *Handler) tryLocateChart(
 				logger.Debug("Found chart")
 				return nil
 			} else if !isErrHTTPAuthIssue(err) {
+				recordSpanError(span, err)
 				return err
 			} else {
 				logger.Debug("Locate chart failed", zap.String("error", err.Error()))
@@ -573,6 +598,7 @@ func (h *Handler) tryLocateChart(
 			logger.Debug("Found chart")
 			return nil
 		} else if !isErrHTTPAuthIssue(err) {
+			recordSpanError(span, err)
 			return err
 		} else {
 			logger.Debug("Locate chart failed", zap.String("error", err.Error()))
@@ -599,7 +625,7 @@ func (h *Handler) tryLocateChart(
 		if cp, err = client.LocateChart(chart, settings); err == nil {
 			logger.Debug("Found public chart")
 		} else if !isErrHTTPAuthIssue(err) {
-			span.RecordError(err)
+			recordSpanError(span, err)
 			return err
 		} else {
 			logger.Debug("Locate public chart failed", zap.String("error", err.Error()))
@@ -609,6 +635,11 @@ func (h *Handler) tryLocateChart(
 
 	for _, f := range checkFuncs {
 		if err := f(); err != nil {
+			// The size limit does not depend on credentials, so stop here
+			// and keep the typed error instead of retrying with other ones.
+			if chartlimit.LogRejection(logger, err) {
+				return "", err
+			}
 			dlErrs[err.Error()] = struct{}{}
 			continue
 		}
@@ -632,6 +663,12 @@ func (h *Handler) tryLocateChart(
 		err = fmt.Errorf("no credential was valid to pull chart %q, manually verify credentials are valid", chart)
 	}
 	return "", err
+}
+
+// recordSpanError records err on span and marks the span failed.
+func recordSpanError(span trace.Span, err error) {
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
 }
 
 // This was mostly copied from https://github.com/helm/helm/blob/b76a950f6835474e0906b96c9ec68a2eff3a6430/pkg/registry/client.go#L279

@@ -8,6 +8,7 @@ go_library(
         "filter.go",
         "fixed_size_reservoir.go",
         "histogram_reservoir.go",
+        "next_tracker.go",
         "reservoir.go",
         "storage.go",
         "value.go",

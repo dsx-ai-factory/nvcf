@@ -14,12 +14,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/retry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
@@ -278,7 +280,7 @@ func TestACrashAtAnyPointLosesAndDoubleDeletesNothing(t *testing.T) {
 	if uploadertest.CrashChild() {
 		t.Skip("runs only in the parent")
 	}
-	crashAtEveryPoint(t, "TestCrashChildRunsThePipeline", pipelinePoints, nil,
+	crashAtEveryPoint(t, "TestCrashChildRunsThePipeline", pipelinePoints, nil, nil,
 		[]string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
 		[]string{uploadertest.RequestEnd("c", 3)},
 	)
@@ -308,7 +310,7 @@ func TestACrashWhilePreparingInParallelLosesAndDoubleDeletesNothing(t *testing.T
 		t.Skip("runs only in the parent")
 	}
 	points := append([]crashPoint{{name: service.PointPreparingAlongside}}, pipelinePoints...)
-	crashAtEveryPoint(t, "TestCrashChildRunsThePipelineInParallel", points, workersEnv("2"),
+	crashAtEveryPoint(t, "TestCrashChildRunsThePipelineInParallel", points, workersEnv("2"), nil,
 		[]string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
 		[]string{uploadertest.RequestEnd("c", 3)},
 		[]string{uploadertest.RequestEnd("d", 4)},
@@ -319,8 +321,10 @@ func TestACrashWhilePreparingInParallelLosesAndDoubleDeletesNothing(t *testing.T
 // crashAtEveryPoint kills child at each point, restarts an uploader with env
 // on the same spool, and checks that every request landed once (or more,
 // where the point allows it), that every closed source was deleted, and
-// that the segment the writer still owns was left alone.
-func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[string]string, segments ...[]string) {
+// that the segment the writer still owns was left alone. With lanes, the
+// uploader writes to each of them through dualDirBackend, and every request
+// must land once in each.
+func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[string]string, lanes []backend.Destination, segments ...[]string) {
 	t.Helper()
 	requests := []string{"active"}
 	for _, lines := range segments {
@@ -343,7 +347,16 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 			oldActive := filepath.Join(spool.Dir, fmt.Sprintf("%s.%06d.jsonl.gz", config.DefaultSegmentPrefix, len(segments)))
 			newActive := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("still-open", 9)).Bytes())
 
-			restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, env)
+			var client backend.Client = dirBackend{root: landing}
+			roots := []string{landing}
+			if lanes != nil {
+				client = dualDirBackend{dirBackend{root: landing}}
+				roots = roots[:0]
+				for _, lane := range lanes {
+					roots = append(roots, filepath.Join(landing, string(lane)))
+				}
+			}
+			restarted := newUploader(t, spool, client, service.Options{}, env)
 			for range 2 {
 				if err := restarted.Pass(context.Background()); err != nil {
 					t.Fatalf("Pass() after restart error = %v", err)
@@ -353,17 +366,19 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 				t.Fatal(err)
 			}
 
-			landed := landedRequests(t, landing)
-			for _, id := range requests {
-				switch n := landed[id]; {
-				case n == 0:
-					t.Errorf("request %s was lost", id)
-				case n > 1 && !point.mayRepeat:
-					t.Errorf("request %s landed %d times", id, n)
+			for _, root := range roots {
+				landed := landedRequests(t, root)
+				for _, id := range requests {
+					switch n := landed[id]; {
+					case n == 0:
+						t.Errorf("request %s was lost in %s", id, filepath.Base(root))
+					case n > 1 && !point.mayRepeat:
+						t.Errorf("request %s landed %d times in %s", id, n, filepath.Base(root))
+					}
 				}
-			}
-			if landed["still-open"] != 0 {
-				t.Error("the segment the writer still owns was uploaded")
+				if landed["still-open"] != 0 {
+					t.Error("the segment the writer still owns was uploaded")
+				}
 			}
 			for _, path := range append(closed, oldActive) {
 				if !gone(path) {
@@ -380,6 +395,163 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 				}
 			}
 		})
+	}
+}
+
+// dualDirBackend is dirBackend writing every segment to two destinations,
+// each landing in a directory of its own under root.
+type dualDirBackend struct{ dirBackend }
+
+var dualLanes = []backend.Destination{"primary", "secondary"}
+
+func (d dualDirBackend) lane(destination backend.Destination) dirBackend {
+	return dirBackend{root: filepath.Join(d.root, string(destination)), batchFiles: d.batchFiles}
+}
+
+func (d dualDirBackend) Submit(ctx context.Context, request backend.SubmitRequest) (string, error) {
+	return d.lane(request.Destination).Submit(ctx, request)
+}
+
+func (d dualDirBackend) Status(ctx context.Context, id string) (backend.Status, error) {
+	for _, destination := range dualLanes {
+		if status, err := d.lane(destination).Status(ctx, id); status != backend.StatusNotFound || err != nil {
+			return status, err
+		}
+	}
+	return backend.StatusNotFound, nil
+}
+
+func (d dualDirBackend) Capabilities() backend.Capabilities {
+	caps := d.dirBackend.Capabilities()
+	caps.Destinations = slices.Clone(dualLanes)
+	return caps
+}
+
+func (dualDirBackend) Format() backend.Format { return dualBackend{}.Format() }
+
+func (dualDirBackend) NewWriter(target format.Target) (format.Writer, error) {
+	return dualBackend{}.NewWriter(target)
+}
+
+// TestCrashChildRunsTheDualPipeline is the crash child for an uploader
+// that writes every segment to two destinations.
+func TestCrashChildRunsTheDualPipeline(t *testing.T) {
+	if !uploadertest.CrashChild() {
+		t.Skip("runs only as a crash child")
+	}
+	spool := &uploadertest.Spool{Dir: os.Getenv(envCrashSpool), Prefix: config.DefaultSegmentPrefix}
+	client := dualDirBackend{dirBackend{root: os.Getenv(envCrashLanding)}}
+	uploader := newUploader(t, spool, client, service.Options{Point: uploadertest.CrashPoint}, nil)
+	if err := uploader.Pass(context.Background()); err != nil {
+		t.Fatalf("Pass() error = %v", err)
+	}
+}
+
+// A crash at any point while a segment goes to two destinations, such as
+// after one destination's job and before the other's, loses nothing: the
+// restart resumes from the journal and every request reaches each
+// destination once.
+func TestACrashWhileWritingTwoDestinationsLosesAndDoubleDeletesNothing(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	crashAtEveryPoint(t, "TestCrashChildRunsTheDualPipeline", pipelinePoints, nil, dualLanes,
+		[]string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
+		[]string{uploadertest.RequestEnd("c", 3)},
+	)
+}
+
+// refusingPrimaryDirBackend is dualDirBackend whose primary destination
+// refuses every submit.
+type refusingPrimaryDirBackend struct{ dualDirBackend }
+
+func (d refusingPrimaryDirBackend) Submit(ctx context.Context, request backend.SubmitRequest) (string, error) {
+	if request.Destination == "primary" {
+		return refusingBackend{}.Submit(ctx, request)
+	}
+	return d.dualDirBackend.Submit(ctx, request)
+}
+
+// TestCrashChildGivesUpAHeldDestination is the crash child for giving up a
+// held destination: its primary refuses every submit until it is held and
+// the secondary has every segment, then the spool reads as full, so the
+// next pass gives up the primary of the oldest segment. It is killed at
+// the point the parent named.
+func TestCrashChildGivesUpAHeldDestination(t *testing.T) {
+	if !uploadertest.CrashChild() {
+		t.Skip("runs only as a crash child")
+	}
+	spool := &uploadertest.Spool{Dir: os.Getenv(envCrashSpool), Prefix: config.DefaultSegmentPrefix}
+	volume := roomyVolume(spool.Dir)
+	// One segment per job, so the refusals are of distinct items and hold
+	// the primary.
+	client := refusingPrimaryDirBackend{dualDirBackend{dirBackend{root: os.Getenv(envCrashLanding), batchFiles: 1}}}
+	faults := fastFaults()
+	faults.Transient = retry.Backoff{Base: time.Hour, Max: time.Hour}
+	uploader := newUploader(t, spool, client, service.Options{Point: uploadertest.CrashPoint, Volume: volume, Faults: faults}, nil)
+	for range 3 {
+		_ = uploader.Pass(context.Background())
+	}
+	volume.total.Store(volume.segmentBytes())
+	for range 3 {
+		_ = uploader.Pass(context.Background())
+	}
+	t.Fatal("no segment was given up")
+}
+
+// A crash after a held destination's give-up is recorded and before the
+// segment's files are deleted loses nothing the other destination has and
+// sends nothing twice: the restart finishes the cleanup, and the segment
+// never reaches the destination that gave it up.
+func TestACrashAfterAGiveUpIsRecordedFinishesTheCleanup(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	landing := t.TempDir()
+	requests := []string{"a", "b", "c", "d"}
+	var segments [][]string
+	for i, id := range requests {
+		segments = append(segments, []string{uploadertest.RequestEnd(id, uint64(i+1))})
+	}
+	spool, closed := spoolWith(t, segments...)
+	result := uploadertest.RunCrash(t, "TestCrashChildGivesUpAHeldDestination", service.PointGivenUp,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointGivenUp {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointGivenUp, result.Output)
+	}
+
+	restarted := newUploader(t, spool, dualDirBackend{dirBackend{root: landing}}, service.Options{Volume: roomyVolume(spool.Dir)}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass() after restart error = %v", err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The other segments wait for the retry time their refused submits
+	// recorded, so only the given-up ones are finished here.
+	secondary := landedRequests(t, filepath.Join(landing, "secondary"))
+	primary := landedRequests(t, filepath.Join(landing, "primary"))
+	states := journalStates(t, spool)
+	givenUp := 0
+	for i, id := range requests {
+		if n := secondary[id]; n != 1 {
+			t.Errorf("request %s landed %d times in secondary, want once", id, n)
+		}
+		if primary[id] > 1 {
+			t.Errorf("request %s landed %d times in primary", id, primary[id])
+		}
+		if primary[id] != 0 || states[filepath.Base(closed[i])] != journal.StateDone {
+			continue
+		}
+		givenUp++
+		if !gone(closed[i]) {
+			t.Errorf("source of given-up request %s kept after the restart", id)
+		}
+	}
+	if givenUp == 0 {
+		t.Errorf("no segment finished without reaching primary; journal states %v", states)
 	}
 }
 

@@ -68,17 +68,32 @@ A new worker registers with `llm-request-router` at a measured input rate. NVCA
 sets `PYLON_DO_CALIBRATION: "true"` unless `agent.functionEnvOverrides` of the
 `nvca-operator` chart values sets it; set `"false"` to start every worker at a
 fixed 100 input tokens per second. `pylon` before 0.31.0 ignores it. A model
-whose calibration fails starts at 100 and logs a warning. Calibration adds about
-5 to 20 seconds per model name to worker startup. Without the readiness gate,
-the pod can be Ready during that time, and a request to a function with no
-other registered worker gets `404` with `no_eligible_candidates`.
+whose calibration fails starts at 100 and logs a warning. The measurement adds
+about 5 to 15 seconds per model name to worker startup, and the warm-up below
+adds more on a new engine. Without the readiness gate, the pod can be Ready
+during that time, and a request to a function with no other registered worker
+gets `404` with `no_eligible_candidates`.
+
+Before each model's measurement, `pylon` sends rounds of 4 unmeasured warm-up
+requests at once until one round is fast, at most 4 rounds. A round is fast when
+it takes at most the load-step time limit divided by 5, 1 second by default. A
+slow first request on each new model worker then does not cut the measurement
+short. An error reply ends the warm-up, and an engine that is slow even when
+warm uses all 4 rounds. Each round that reaches a cold worker adds the
+first-request time to startup, so the warm-up time must cover that time for each
+round. A fast round does not prove that every worker is warm, for example when
+one round-robin frontend has more workers than a round has requests. In that
+case, or if the rounds or the warm-up time run out, a cold worker can still end
+the first step. That model then starts at 100.
 
 To change the time limit for each calibration load step, 5 seconds by default,
-set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` there. `PYLON_DO_CALIBRATION` must
-be `true` or `false`, and `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` must be a
-positive number of milliseconds. The overrides apply to every LLM function on
-the cluster, so an invalid value stops `pylon` on every new LLM worker there.
-Both variables apply to worker pods created after NVCA picks up the new values.
+set `PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` in `agent.functionEnvOverrides`. To
+change the total time for the warm-up, 60 seconds by default, set
+`PYLON_BRINGUP_WARMUP_TIMEOUT_MS` there too. `PYLON_DO_CALIBRATION` must
+be `true` or `false`, and the time limits must be positive numbers of
+milliseconds. The overrides apply to every LLM function on the cluster, so an
+invalid value stops `pylon` on every new LLM worker there. They apply to worker
+pods created after NVCA picks up the new values.
 
 NVCA also sets `PYLON_READINESS_GATE: "true"` when `agent.functionEnvOverrides`
 does not set it, the health check is HTTP, and the `pylon` image tag is version

@@ -93,6 +93,7 @@ go_test(
     name = "api_test",
     srcs = [
         "auth_middleware_test.go",
+        "auth_span_redaction_test.go",
         "body_limit_test.go",
         "chat_stream_failure_test.go",
         "decision_backend_error_test.go",
@@ -159,5 +160,10 @@ go_test(
         "@io_opentelemetry_go_otel_sdk_metric//:metric",
         "@io_opentelemetry_go_otel_sdk_metric//metricdata",
         "@io_opentelemetry_go_otel_trace//:trace",
+        "@org_golang_google_grpc//:grpc",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials/insecure",
+        "@org_golang_google_grpc//status",
+        "@org_golang_google_protobuf//types/known/wrapperspb",
     ],
 )

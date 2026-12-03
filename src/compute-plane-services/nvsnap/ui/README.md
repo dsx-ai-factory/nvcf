@@ -21,10 +21,9 @@ and Tailwind. nvsnap-server embeds the built `dist/` tree and serves it at
 ## Key files
 
 - `embed.go`: `DistFS`, the `//go:embed all:dist` file system.
-- `package.json`: `npm run dev` and `build`. It also defines `lint` and
-  `test`, but both fail today: `npm run lint` exits 2 because ESLint finds
-  no configuration, and `npm test` exits 1 because Vitest finds no test
-  files.
+- `package.json`: `npm run dev`, `build` and `test` (Vitest; run once with
+  `npx vitest run`). It also defines `lint`, which fails today: `npm run
+  lint` exits 2 because ESLint finds no configuration.
 - `vite.config.ts`, `tailwind.config.js`, `tsconfig.json`: build set-up.
 - `index.html`: the page the app mounts in.
 - `dist/`: build output; regenerate with `npm run build`, do not edit.

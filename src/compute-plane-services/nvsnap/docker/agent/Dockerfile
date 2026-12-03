@@ -328,6 +328,9 @@ RUN echo "${APP_VERSION}" > /criu-bundle/BUNDLE_VERSION
 # Keeps restore placeholders and staging pods alive, from the node bundle.
 COPY --from=idle-builder /bin/nvsnap-idle /criu-bundle/nvsnap-idle
 
+# Third-party notices for the binaries above.
+COPY NOTICE /usr/share/doc/nvsnap/NOTICE
+
 # Bundle staging script: the agent DaemonSet's nvsnap-bundle-stage init
 # container runs it to copy /criu-bundle/. onto a node hostPath that the
 # rootfs L2 restore mounts as /nvsnap (nvsnap-rootfs-restore).
