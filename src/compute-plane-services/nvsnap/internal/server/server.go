@@ -1371,6 +1371,12 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	snapName := "snap-" + short
 	leaseName := "nvsnap-promote-" + short
 
+	// The L2 storage class keeps volumes (reclaim Retain), so a deleted
+	// claim leaves its PV Released with the storage still allocated.
+	// Read the volumes behind the two claims before they go, to hand
+	// them back to their provisioner below.
+	provisioned := s.l2ProvisionedVolumes(ctx, namespace, roxName, rwxName)
+
 	for _, name := range []string{roxName, rwxName} {
 		err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).
 			Delete(ctx, name, metav1.DeleteOptions{})
@@ -1383,6 +1389,24 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		default:
 			result.Errors = append(result.Errors,
 				fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, name, err))
+		}
+	}
+
+	// A shared-volume promote leaves more than the two claims: rox claims
+	// minted in other namespaces (labelled by hash), the static view PVs
+	// over the writer's volume, and that volume's primary PV, kept Retain
+	// so the views outlive the writer claim. The promoter's own delete
+	// removes the claims and views and hands the primary back; it does
+	// nothing for a hash that was never promoted this way.
+	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
+	if err := promoter.Delete(ctx, hash, namespace); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v", short, err))
+	}
+	// Volumes provisioned for the claims themselves: an unpromoted
+	// writer's, or a rox restored from a snapshot.
+	for _, pv := range provisioned {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v", pv, err))
 		}
 	}
 
