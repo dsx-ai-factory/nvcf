@@ -625,3 +625,151 @@ func TestACrashAfterSubmitIsNotResubmittedWhenAmbiguousSubmitsAreRetained(t *tes
 		}
 	}
 }
+
+// A crash after a release is recorded and before its request is removed
+// sends the work once: the restart finds the batch released, leaves it, and
+// removes the request.
+func TestACrashAfterAReleaseIsRecordedSendsTheWorkOnce(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestRelease(stateDir(spool), false, []string{stranded}); err != nil {
+		t.Fatalf("RequestRelease() error = %v", err)
+	}
+
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointStrandedReleased,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointStrandedReleased {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointStrandedReleased, result.Output)
+	}
+	if left := releaseRequests(t, spool); len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want the request kept", len(left))
+	}
+
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass() after restart error = %v", err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := landedRequests(t, landing)["a"]; n != 1 {
+		t.Errorf("request a landed %d times after the release, want once", n)
+	}
+	if !gone(closed[0]) {
+		t.Error("source kept after its upload")
+	}
+	if left := releaseRequests(t, spool); len(left) != 0 {
+		t.Errorf("release requests left = %d, want the request removed", len(left))
+	}
+}
+
+// A request for every stranded batch is fixed to the batches stranded when
+// it is first applied, before any is released. Applied again after a crash
+// or a failed release, it never reaches a batch stranded later, such as a
+// replacement of one it released.
+func TestARequestForAllStrandedBatchesIsFixedBeforeAnyRelease(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestRelease(stateDir(spool), true, nil); err != nil {
+		t.Fatalf("RequestRelease(all) error = %v", err)
+	}
+
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointReleaseResolved,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointReleaseResolved {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointReleaseResolved, result.Output)
+	}
+	left := releaseRequests(t, spool)
+	if len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want 1", len(left))
+	}
+	data, err := os.ReadFile(left[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		All     bool     `json:"all"`
+		Batches []string `json:"batches"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.All || !slices.Equal(req.Batches, []string{stranded}) {
+		t.Fatalf("request after the crash = %s, want it fixed to %q", data, stranded)
+	}
+	if got := batchesIn(t, spool, journal.StateStranded); got != 1 {
+		t.Fatalf("stranded batches = %d after the crash, want none released yet", got)
+	}
+
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass() after restart error = %v", err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := landedRequests(t, landing)["a"]; n != 1 {
+		t.Errorf("request a landed %d times, want once", n)
+	}
+	if !gone(closed[0]) {
+		t.Error("source kept after its upload")
+	}
+	if left := releaseRequests(t, spool); len(left) != 0 {
+		t.Errorf("release requests left = %d, want the request removed", len(left))
+	}
+}
+
+// A request for all stranded batches is fixed even when none is stranded,
+// so a later strand is never released by it.
+func TestARequestForAllIsFixedWhenNothingIsStranded(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	if _, err := service.RequestRelease(stateDir(spool), true, nil); err != nil {
+		t.Fatalf("RequestRelease(all) error = %v", err)
+	}
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointReleaseResolved,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+t.TempDir())
+	if !result.Killed || result.Point != service.PointReleaseResolved {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointReleaseResolved, result.Output)
+	}
+	left := releaseRequests(t, spool)
+	if len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want 1", len(left))
+	}
+	data, err := os.ReadFile(left[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req["all"] == true || len(asAny(req["batches"])) != 0 {
+		t.Fatalf("request after the crash = %s, want it fixed to no batches", data)
+	}
+}
+
+func asAny(v any) []any {
+	s, _ := v.([]any)
+	return s
+}

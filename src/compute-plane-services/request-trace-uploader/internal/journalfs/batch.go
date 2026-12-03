@@ -314,6 +314,44 @@ func (s *Store) ReleaseForResend(batchID string) error {
 	if !ok {
 		return fmt.Errorf("batch %s is not in the journal", shortID(batchID))
 	}
+	return s.releaseCountedLocked(b, func(b *journal.Batch) error {
+		return batchTransition(b, journal.StateReleased)
+	})
+}
+
+// ReleaseStranded is an operator's release of a stranded batch for one
+// more send: it counts a resend on every member and releases the batch, as
+// ReleaseForResend does. It is the one move out of Stranded besides a late
+// success, applied here outside the transition table so that no automatic
+// path can make it. A batch that is not stranded is refused and left as it
+// is, so a repeated request changes nothing. A crash after the counts and
+// before the release leaves the batch stranded, and a repeated request
+// counts again.
+func (s *Store) ReleaseStranded(batchID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.openLocked(); err != nil {
+		return err
+	}
+	b, ok := s.batches[batchID]
+	if !ok {
+		return fmt.Errorf("%w: batch %s", journal.ErrNotFound, batchID)
+	}
+	if b.State != journal.StateStranded {
+		return fmt.Errorf("%w: batch %s is %s, not stranded", journal.ErrInvalidTransition, batchID, b.State)
+	}
+	return s.releaseCountedLocked(b, func(b *journal.Batch) error {
+		if b.State != journal.StateStranded {
+			return fmt.Errorf("%w: batch %s is %s, not stranded", journal.ErrInvalidTransition, b.ID, b.State)
+		}
+		b.State = journal.StateReleased
+		return nil
+	})
+}
+
+// releaseCountedLocked counts one resend on every member still attached to
+// b, then applies release to the batch and settles its members.
+func (s *Store) releaseCountedLocked(b *journal.Batch, release func(*journal.Batch) error) error {
 	var errs []error
 	for _, m := range b.Members {
 		seg, ok := s.segments[m.SegmentID]
@@ -331,12 +369,10 @@ func (s *Store) ReleaseForResend(batchID string) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	if err := s.updateBatchLocked(batchID, func(b *journal.Batch) error {
-		return batchTransition(b, journal.StateReleased)
-	}); err != nil {
+	if err := s.updateBatchLocked(b.ID, release); err != nil {
 		return err
 	}
-	return s.settleMembersLocked(s.batches[batchID])
+	return s.settleMembersLocked(s.batches[b.ID])
 }
 
 // SettleBatches applies every confirmed or released batch to the members

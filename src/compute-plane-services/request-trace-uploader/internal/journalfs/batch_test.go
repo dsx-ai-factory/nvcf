@@ -477,6 +477,57 @@ func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 	}
 }
 
+// An operator release is the one way out of Stranded other than a late
+// success: it counts one more resend on every member and releases the
+// batch, so its members are batched and sent again.
+func TestReleaseStrandedSendsAStrandedBatchAgain(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 2, "primary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.MarkBatchStranded("b1"); err != nil {
+		t.Fatalf("MarkBatchStranded: %v", err)
+	}
+
+	if err := store.ReleaseStranded("b1"); err != nil {
+		t.Fatalf("ReleaseStranded: %v", err)
+	}
+	store = h.restart(store)
+	mustBatch(t, store, "b1", journal.StateReleased)
+	for _, id := range ids {
+		seg := mustState(t, store, id, journal.StatePrepared)
+		if dest := seg.Destinations["primary"]; dest.BatchID != "" || seg.UnconfirmedResends != 1 {
+			t.Fatalf("member = %+v, destination %+v, want released with one counted resend", seg, dest)
+		}
+	}
+}
+
+// Only a stranded batch is released this way. A batch still polled, already
+// released or confirmed is left as it is, so a repeated or late request
+// changes nothing.
+func TestReleaseStrandedRefusesABatchThatIsNotStranded(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 1, "primary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.ReleaseStranded("b1"); !errors.Is(err, journal.ErrInvalidTransition) {
+		t.Fatalf("ReleaseStranded of a submitted batch error = %v, want ErrInvalidTransition", err)
+	}
+	mustBatch(t, store, "b1", journal.StateSubmitted)
+	if seg, _ := store.Segment(ids[0]); seg.UnconfirmedResends != 0 {
+		t.Fatalf("UnconfirmedResends = %d, want no resend counted for a refused release", seg.UnconfirmedResends)
+	}
+	if err := store.ReleaseStranded("missing"); !errors.Is(err, journal.ErrNotFound) {
+		t.Fatalf("ReleaseStranded of an unknown batch error = %v, want ErrNotFound", err)
+	}
+}
+
 // A batch whose member attach failed still lists that member. The member
 // must not join a second live batch; recovery reattaches it to the first.
 func TestASegmentListedByALiveBatchCannotJoinAnother(t *testing.T) {

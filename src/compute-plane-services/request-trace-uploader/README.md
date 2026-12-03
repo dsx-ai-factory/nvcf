@@ -67,14 +67,16 @@ volume, so every step survives a restart.
    looked at.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
-   never submitted again under that id. A job still pending, or whose status
-   cannot be read or is not one the core knows, past the max job age is kept
-   as stranded and polled less often; a job the backend has no record of is
-   kept as stranded at once. A job that failed in a way that may still have
-   landed (class `uncertain`, such as an upload the destination could not
-   confirm) has its work sent again once as a new job, counted in
-   `submits_ambiguous` as a possible duplicate; a second such failure is
-   kept as stranded. A status the core does not know is counted in
+   never submitted again under that id. A job whose status cannot be read or
+   is not one the core knows, past the max job age, is kept as stranded and
+   polled less often; a job the backend has no record of is kept as stranded
+   at once. A job that failed in a way that may still have landed (class
+   `uncertain`, such as an upload the destination could not confirm), or
+   that stayed pending past the pending job limit, has its work sent again
+   once as a new job, counted in `submits_ambiguous` as a possible
+   duplicate. Work sent again this way goes in a job of its own, so a second
+   such failure strands only that work, never a segment sent for the first
+   time with it. A status the core does not know is counted in
    `job_status_unknown` and polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
@@ -235,6 +237,14 @@ Rate, errors and duration of the export path:
   vary. Missing telemetry needs a separate alert. This signal observes
   waiting data and does not upload the active file.
 
+- `oldest_job_age` (`status`), seconds: the age, from its submit, of the
+  oldest job with an id: `submitted` for a job still waiting for an
+  outcome, `stranded` for a job kept for an operator. Each is zero when
+  there is none, and both are set from the first poll at startup. A
+  `submitted` age well past the pending job limit, or any `stranded` age,
+  names a stuck job that `oldest_pending_age` shows only as rising. A
+  stranded job's failed status is not counted again in `uploads` on each
+  poll.
 - `uptime`, seconds: time since the uploader became ready, refreshed on the
   spool check interval. It is absent while startup has not succeeded.
 - `startup_failures` (`reason`): startup attempts that failed and will be
@@ -308,6 +318,35 @@ backend routes every store call through it, as operation `upload`, keeping
 its redirect check and TLS settings. Batch and queue sizes are fixed, so an
 `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
+## Stranded jobs
+
+A stranded job is kept with its segments and polled less often; the
+uploader never sends its work again by itself. Three things show one: a
+WARN line with the whole batch id (the journal file name under
+`batches/`), a rise in `jobs_stranded`, and a nonzero
+`oldest_job_age{status="stranded"}`.
+
+To send a stranded batch's work once more, run the `release-stranded`
+command of the uploader binary in the uploader container. It reads the
+container's configuration, writes a request into the state directory, and
+returns; the running uploader applies it at its next poll, logs each batch
+it releases, and removes the request:
+
+```sh
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded <batch-id>...
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded --all
+```
+
+Use the entrypoint of the image you run. The image built from `cmd/` in
+this module places the binary at `/request-trace-uploader`. Each released
+batch is counted in `submits_ambiguous`, and its segments are sent alone.
+Release only a batch whose records are known not to have landed, or accept
+the duplicates: a stranded job may have landed, and a job that was still
+pending may land later. A batch that is not stranded, such as one already
+released, is left as it is, so repeating a request is safe. A request for
+all stranded batches is fixed to the batches stranded when the uploader
+first applies it, so a batch stranded later is never released by it.
+
 ## Shutdown
 
 After the shutdown drain, spans, metrics and logs are exported once more,
@@ -361,6 +400,14 @@ Optional, with defaults:
   stay unresolved, still pending or with a status that cannot be read or is
   unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
   stranded job is kept and polled less often.
+- `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
+  before it is treated as a job that may have landed: its work is sent again
+  once as a new job, counted in `submits_ambiguous`, and a job whose work was
+  already sent again once is stranded instead. Default `30m`; `0s` turns it
+  off; otherwise from `1m` to `168h` and below the max job age, or startup
+  fails. Unset with a max job age of `30m` or less, it is off. With the limit
+  on, the max job age strands only jobs whose status cannot be read or is
+  unknown. A job that was only slow and lands after the limit is a duplicate.
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`: how many segments quarantined
   in a row stop intake; default `5`, from `1` to `1000`
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_RESUME`: how long intake stays stopped

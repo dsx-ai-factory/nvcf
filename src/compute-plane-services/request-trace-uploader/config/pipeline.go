@@ -26,6 +26,10 @@ const (
 	// EnvMaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded, as a duration such as "6h".
 	EnvMaxJobAge = "REQUEST_TRACE_UPLOADER_MAX_JOB_AGE"
+	// EnvPendingJobLimit is how long a job may stay pending before it is
+	// treated as one that may have landed and its work is sent again once,
+	// as a duration such as "30m". "0s" turns it off.
+	EnvPendingJobLimit = "REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT"
 	// EnvStatusInterval is how often the uploader polls the status of every
 	// open job, as a duration such as "30s".
 	EnvStatusInterval = "REQUEST_TRACE_UPLOADER_STATUS_INTERVAL"
@@ -54,6 +58,7 @@ const (
 
 	DefaultDrainTimeout     = 60 * time.Second
 	DefaultMaxJobAge        = 6 * time.Hour
+	DefaultPendingJobLimit  = 30 * time.Minute
 	DefaultQuarantineTrip   = 5
 	DefaultQuarantineResume = time.Hour
 	// maxQuarantineTrip bounds EnvQuarantineTrip. A larger run is no longer
@@ -199,4 +204,28 @@ func strictDuration(lookup LookupFunc, name string, fallback, minimum, maximum t
 		return 0, fmt.Errorf("%s must be a duration with a unit, such as 30s or 1h, from %s to %s", name, minimum, maximum)
 	}
 	return parsed, nil
+}
+
+// pendingLimit reads EnvPendingJobLimit: "0s" for off, or from one minute to
+// a week and below maxJobAge, which would strand the job first. Unset, it is
+// the default, or off when maxJobAge strands a pending job no later, so a
+// deployment that set a short max job age keeps starting.
+func pendingLimit(lookup LookupFunc, maxJobAge time.Duration) (time.Duration, error) {
+	if strings.TrimSpace(valueOrDefault(lookup, EnvPendingJobLimit, "")) == "" {
+		if DefaultPendingJobLimit >= maxJobAge {
+			return 0, nil
+		}
+		return DefaultPendingJobLimit, nil
+	}
+	limit, err := strictDuration(lookup, EnvPendingJobLimit, DefaultPendingJobLimit, 0, 7*24*time.Hour)
+	if err == nil && limit != 0 && limit < time.Minute {
+		err = fmt.Errorf("%s must be 0s for off, or a duration with a unit, such as 30m, from %s to %s", EnvPendingJobLimit, time.Minute, 7*24*time.Hour)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if limit != 0 && limit >= maxJobAge {
+		return 0, fmt.Errorf("%s (%s) must be below %s (%s), or 0s for off: a job is stranded at the max job age first", EnvPendingJobLimit, limit, EnvMaxJobAge, maxJobAge)
+	}
+	return limit, nil
 }
