@@ -78,8 +78,12 @@ volume, so every step survives a restart.
    such failure strands only that work, never a segment sent for the first
    time with it. Resends are counted per destination, so a resend to one
    destination never counts against the segment's other destinations. A
-   status the core does not know is counted in `job_status_unknown` and
-   polled again until the max job age.
+   resend that an older version counted, which kept one count per segment,
+   names no destination and counts against every destination: after an
+   upgrade, a segment sent again to one destination is stranded, not sent
+   again, when a job for another destination fails this way, and an
+   operator can release it. A status the core does not know is counted in
+   `job_status_unknown` and polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
    name that no longer holds a regular file is kept. A backend that does not
