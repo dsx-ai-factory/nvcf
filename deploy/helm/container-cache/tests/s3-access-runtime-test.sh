@@ -262,4 +262,11 @@ expect "200 *" "HEAD with the good credential is stored" "/scoped.bin" -I -H 'Au
 expect "404 *" "first HEAD the origin answers 404 bypasses the cache" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
 expect "404 *" "repeat HEAD reuses the 404 decision and still bypasses" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
 
+echo "9. an Authorization header after 100 other headers is still seen"
+many=()
+for i in $(seq 1 100); do many+=(-H "X-Pad-$i: x"); done
+expect "200 * SECRET" "credentialed request is checked, not treated as public" \
+  "/private.bin" "${many[@]}" -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect "403 *" "no signature: must not be served what that request fetched" "/private.bin"
+
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"

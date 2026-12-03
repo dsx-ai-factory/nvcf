@@ -149,7 +149,9 @@ end
 -- Otherwise, this function returns the status code received from upstream, and the caller
 -- can decide whether to cache it or do something else.
 local function access_upstream_resource()
-    local headers = ngx.req.get_headers()
+    -- 0 reads every header, so the check carries the same credentials that
+    -- nginx forwards; the default stops at 100.
+    local headers = ngx.req.get_headers(0)
     if not contains(headers, "If-Modified-Since") then
         headers["If-Modified-Since"] = http_timestamp()
     end
@@ -259,7 +261,8 @@ end
 -- Determines whether the current request is for a presigned URL. If so,
 -- it calculates the expiration time. Otherwise, it returns nil.
 local function try_get_presigned_url_expiration()
-    local args = ngx.req.get_uri_args()
+    -- 0 reads every argument; the default stops at 100.
+    local args = ngx.req.get_uri_args(0)
     local x_aws_date, x_aws_expires, x_aws_signature
     for k, v in pairs(args) do
         if k == "X-Amz-Date" then
@@ -333,10 +336,12 @@ end
 local function is_public_url()
     -- Check if the request doesn't contain an Authorization header:
     -- https://docs.aws.amazon.com/en_us/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
-    if ngx.req.get_headers()["Authorization"] then return false end
+    -- Read the nginx variable: ngx.req.get_headers() stops at 100 headers and
+    -- would miss a later Authorization header that nginx still forwards.
+    if ngx.var.http_authorization then return false end
 
-    -- Double check if this may be a presigned URL.
-    if ngx.req.get_uri_args()["X-Amz-Signature"] then return false end
+    -- Double check if this may be a presigned URL. 0 reads every argument.
+    if ngx.req.get_uri_args(0)["X-Amz-Signature"] then return false end
 
     return true
 end
