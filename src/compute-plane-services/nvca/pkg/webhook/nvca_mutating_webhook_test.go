@@ -1236,6 +1236,67 @@ func TestMutatePodSpecs_InfraAnnotationRequiresTrustedCreator(t *testing.T) {
 	}
 }
 
+func TestMutatePodSpecs_RemovesInjectedTokenVolume(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	const mountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+	injected := corev1.Volume{Name: "kube-api-access-x7k2p", VolumeSource: corev1.VolumeSource{
+		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}},
+		}},
+	}}
+	// A token volume the pod declares itself, with an audience, is kept.
+	declared := corev1.Volume{Name: "vault-token", VolumeSource: corev1.VolumeSource{
+		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token", Audience: "vault"}},
+		}},
+	}}
+	data := corev1.Volume{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	newPod := func() *corev1.Pod {
+		mounts := []corev1.VolumeMount{
+			{Name: "data", MountPath: "/data"},
+			{Name: injected.Name, MountPath: mountPath, ReadOnly: true},
+			{Name: declared.Name, MountPath: "/var/run/vault"},
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-pod",
+				Namespace:   "test-ns",
+				Annotations: map[string]string{types.InfraObjectAnnotationKey: "true"},
+			},
+			Spec: corev1.PodSpec{
+				AutomountServiceAccountToken: ptr.To(true),
+				Volumes:                      []corev1.Volume{data, injected, declared},
+				InitContainers:               []corev1.Container{{Name: "init", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
+				Containers:                   []corev1.Container{{Name: "c", VolumeMounts: append([]corev1.VolumeMount(nil), mounts...)}},
+			},
+		}
+	}
+	wh := getNVCAMutatingWebhook(&featureflagmock.Fetcher{}, corev1.ResourceList{}, testTrustedInfraCreator)
+
+	t.Run("untrusted create loses the injected volume and mounts", func(t *testing.T) {
+		pod := newPod()
+		_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Create, "system:serviceaccount:grove-system:grove-operator"), pod)
+		require.Empty(t, errs)
+		assert.False(t, *pod.Spec.AutomountServiceAccountToken)
+		assert.Equal(t, []corev1.Volume{data, declared}, pod.Spec.Volumes)
+		for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+			assert.Equal(t, []corev1.VolumeMount{
+				{Name: "data", MountPath: "/data"},
+				{Name: declared.Name, MountPath: "/var/run/vault"},
+			}, c.VolumeMounts, c.Name)
+		}
+	})
+
+	t.Run("trusted create keeps the injected volume", func(t *testing.T) {
+		pod := newPod()
+		_, _, errs := wh.mutatePodSpecs(admissionCtx(ctx, admissionv1.Create, testTrustedInfraCreator), pod)
+		require.Empty(t, errs)
+		assert.True(t, *pod.Spec.AutomountServiceAccountToken)
+		assert.Len(t, pod.Spec.Volumes, 3)
+		assert.Len(t, pod.Spec.Containers[0].VolumeMounts, 3)
+	})
+}
+
 func TestResolveTrustedInfraCreators(t *testing.T) {
 	ctx := core.WithDefaultLogger(context.Background())
 
