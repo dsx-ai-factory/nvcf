@@ -63,7 +63,7 @@ nats:
     image:
       registry: <your-registry>
       repository: <your-repository>/nats-server
-      tag: "2.14.9-alpine3.22"
+      tag: "2.15.3-alpine3.22"
   natsBox:
     container:
       image:
@@ -97,7 +97,7 @@ Hub by default. To run them as non-root and pin the box image by digest, merge
 these values into
 `deploy/stacks/self-managed/environments/<environment>.yaml`. Helmfile passes
 these settings to the selected NATS chart; no chart or release-definition
-changes are needed. This example uses NATS server 2.14.9, reloader 0.25.0, and
+changes are needed. This example uses NATS server 2.15.3, reloader 0.25.0, and
 NATS box 0.20.1. The box pin identifies the upstream multi-platform index for
 Linux AMD64 and ARM64.
 
@@ -107,7 +107,7 @@ nats:
     image:
       registry: docker.io
       repository: synadia/nats-server
-      tag: "2.14.9-alpine3.22"
+      tag: "2.15.3-alpine3.22"
   reloader:
     image:
       registry: docker.io
