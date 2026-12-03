@@ -132,10 +132,17 @@ func effectivePort(scheme, port string) string {
 	return ""
 }
 
-// stripCredentialHeaders removes credential headers from h.
+// stripCredentialHeaders removes credential headers from h. Keys are matched
+// without regard to case, because callers can write Request.Headers directly
+// with keys that are not canonical.
 func stripCredentialHeaders(h http.Header) {
-	for _, name := range credentialHeaders {
-		h.Del(name)
+	for key := range h {
+		for _, name := range credentialHeaders {
+			if asciiLower(key) == asciiLower(name) {
+				delete(h, key)
+				break
+			}
+		}
 	}
 }
 

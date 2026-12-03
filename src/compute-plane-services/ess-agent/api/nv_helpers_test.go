@@ -73,6 +73,8 @@ func TestRedirectCredentialForwarding(t *testing.T) {
 		hits  int
 		token string
 		mfa   string
+		auth  string
+		extra string
 	}
 	record := func(c *capture) http.HandlerFunc {
 		return func(w http.ResponseWriter, req *http.Request) {
@@ -81,6 +83,8 @@ func TestRedirectCredentialForwarding(t *testing.T) {
 			c.hits++
 			c.token = req.Header.Get(consts.AuthHeaderName)
 			c.mfa = req.Header.Get("X-ESS-MFA")
+			c.auth = req.Header.Get("Authorization")
+			c.extra = req.Header.Get("X-Extra")
 			w.Write([]byte("ok"))
 		}
 	}
@@ -142,6 +146,9 @@ func TestRedirectCredentialForwarding(t *testing.T) {
 
 				req := client.NewRequest(http.MethodGet, "/v1/secret/data")
 				req.MFAHeaderVals = []string{"mfa-method:123456"}
+				// Written directly, so the keys are not canonical.
+				req.Headers["authorization"] = []string{"Bearer direct"}
+				req.Headers["x-extra"] = []string{"kept"}
 
 				var resp *Response
 				if mode == "retryable" {
@@ -160,6 +167,15 @@ func TestRedirectCredentialForwarding(t *testing.T) {
 				require.Equal(t, tc.wantToken, target.token)
 				if tc.wantToken == "" {
 					require.Empty(t, target.mfa)
+				}
+				// Request.Headers is sent only on the retryable path.
+				if mode == "retryable" {
+					require.Equal(t, "kept", target.extra)
+					if tc.wantToken == "" {
+						require.Empty(t, target.auth)
+					} else {
+						require.Equal(t, "Bearer direct", target.auth)
+					}
 				}
 			})
 		}
