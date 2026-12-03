@@ -33,10 +33,16 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{future, ProvideCredentials, SharedCredentialsProvider};
 use std::env::VarError;
 use std::fmt;
+use std::time::Duration;
 
 const ENV_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
 const ENV_ROLE_ARN: &str = "AWS_ROLE_ARN";
 const OPERATION: &str = "s3.credentials";
+/// Upper bound on the startup credential check. A profile `credential_process`
+/// helper that never exits would otherwise block startup. The SDK does not stop
+/// the helper when the wait is abandoned, so it may keep running; the provider
+/// is still returned and resolves again on first use.
+const STARTUP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Web identity settings that the default chain would skip before falling
 /// back to container or instance metadata credentials.
@@ -159,6 +165,23 @@ async fn select(
     environment: impl ProvideCredentials + 'static,
     profile: impl ProvideCredentials + 'static,
 ) -> anyhow::Result<SharedCredentialsProvider> {
+    select_within(
+        STARTUP_RESOLVE_TIMEOUT,
+        problem,
+        default_chain,
+        environment,
+        profile,
+    )
+    .await
+}
+
+async fn select_within(
+    startup_timeout: Duration,
+    problem: Option<WebIdentityEnvProblem>,
+    default_chain: SharedCredentialsProvider,
+    environment: impl ProvideCredentials + 'static,
+    profile: impl ProvideCredentials + 'static,
+) -> anyhow::Result<SharedCredentialsProvider> {
     let Some(problem) = problem else {
         return Ok(default_chain);
     };
@@ -169,7 +192,17 @@ async fn select(
     );
     // Resolve once so a pod with no earlier credentials fails at startup
     // rather than on its first S3 request.
-    match provider.provide_credentials().await {
+    let Ok(resolved) = tokio::time::timeout(startup_timeout, provider.provide_credentials()).await
+    else {
+        tracing::warn!(
+            operation = OPERATION,
+            problem = %problem,
+            timeout_ms = startup_timeout.as_millis() as u64,
+            "timed out resolving environment or profile credentials at startup; will retry on use"
+        );
+        return Ok(provider);
+    };
+    match resolved {
         Ok(_) => tracing::warn!(
             operation = OPERATION,
             problem = %problem,
@@ -260,6 +293,19 @@ mod tests {
             Self: 'a,
         {
             future::ProvideCredentials::ready(Err(CredentialsError::not_loaded("not configured")))
+        }
+    }
+
+    /// A profile step whose `credential_process` helper never exits.
+    #[derive(Debug)]
+    struct Stalled;
+
+    impl ProvideCredentials for Stalled {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            future::ProvideCredentials::new(std::future::pending())
         }
     }
 
@@ -397,6 +443,33 @@ mod tests {
             .expect("startup succeeds with profile credentials");
         let credentials = provider.provide_credentials().await.unwrap();
         assert_eq!(credentials.access_key_id(), "AKIDPROFILE");
+        assert_eq!(metadata.calls(), 0, "metadata credentials must not be used");
+    }
+
+    #[tokio::test]
+    async fn stalled_profile_does_not_block_startup() {
+        let metadata = MetadataProbe::default();
+        let problem = WebIdentityEnvProblem::detect(lookup(vec![(
+            ENV_WEB_IDENTITY_TOKEN_FILE,
+            Ok(TOKEN_FILE),
+        )]));
+        let started = tokio::time::Instant::now();
+        let provider = select_within(
+            Duration::from_millis(50),
+            problem,
+            metadata.shared(),
+            NotLoaded,
+            Stalled,
+        )
+        .await
+        .expect("startup continues after the credential check times out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), provider.provide_credentials())
+                .await
+                .is_err(),
+            "the guarded chain is returned and resolves again on use"
+        );
         assert_eq!(metadata.calls(), 0, "metadata credentials must not be used");
     }
 
