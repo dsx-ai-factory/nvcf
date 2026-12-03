@@ -1184,10 +1184,12 @@ func (e *openAIFieldTypeError) Unwrap() error {
 // forwarding a request. RawMessage lets it distinguish explicit null values
 // and avoids relying on decoder-specific errors for scalar type mismatches.
 func decodeOpenAIRequestFields(body []byte) (openAIRequestBody, error) {
-	if !stdjson.Valid(body) {
-		return openAIRequestBody{}, errInvalidJSONBody
+	typeError := func(param, expected string) error {
+		if !stdjson.Valid(body) {
+			return errInvalidJSONBody
+		}
+		return &openAIFieldTypeError{param: param, expected: expected}
 	}
-
 	var fields struct {
 		Model  json.RawMessage `json:"model"`
 		Stream json.RawMessage `json:"stream"`
@@ -1199,7 +1201,7 @@ func decodeOpenAIRequestFields(body []byte) (openAIRequestBody, error) {
 	request := openAIRequestBody{}
 	if value := bytes.TrimSpace(fields.Model); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
 		if value[0] != '"' {
-			return openAIRequestBody{}, &openAIFieldTypeError{param: "model", expected: "a string"}
+			return openAIRequestBody{}, typeError("model", "a string")
 		}
 		if err := json.Unmarshal(value, &request.Model); err != nil {
 			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
@@ -1207,7 +1209,7 @@ func decodeOpenAIRequestFields(body []byte) (openAIRequestBody, error) {
 	}
 	if value := bytes.TrimSpace(fields.Stream); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
 		if value[0] != 't' && value[0] != 'f' {
-			return openAIRequestBody{}, &openAIFieldTypeError{param: "stream", expected: "a boolean"}
+			return openAIRequestBody{}, typeError("stream", "a boolean")
 		}
 		if err := json.Unmarshal(value, &request.Stream); err != nil {
 			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
