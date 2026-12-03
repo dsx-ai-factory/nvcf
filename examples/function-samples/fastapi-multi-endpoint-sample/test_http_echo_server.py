@@ -40,6 +40,15 @@ def test_response_size_bounded_by_message_times_repeats():
     assert r.status_code == 422
 
 
+def test_response_size_counts_json_escaping():
+    # Each NUL is one byte in the request but six in the JSON response.
+    message = "\u0000" * 1024
+    repeats = server.MAX_RESPONSE_BYTES // len(message)
+    assert repeats <= server.MAX_REPEATS
+    r = client.post("/echo", json={"message": message, "repeats": repeats, "delay": 0})
+    assert r.status_code == 422
+
+
 def test_negative_and_huge_delay_rejected():
     assert client.post("/echo", json={"message": "x", "delay": -1}).status_code == 422
     assert client.post("/echo", json={"message": "x", "delay": 10**9}).status_code == 422

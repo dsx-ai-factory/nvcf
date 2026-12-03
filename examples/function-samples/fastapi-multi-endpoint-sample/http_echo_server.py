@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import time
 import uvicorn
@@ -48,8 +49,13 @@ class Echo(BaseModel):
     @model_validator(mode="after")
     def check_limits(self):
         # Streamed or not, the response carries the message once per repeat.
-        if len(self.message.encode()) * self.repeats > MAX_RESPONSE_BYTES:
-            raise ValueError(f"message size times repeats exceeds {MAX_RESPONSE_BYTES} bytes")
+        # Count it as sent: JSON-escaped, or framed as a server-sent event.
+        if self.stream:
+            unit = len(f"data: {self.message}\n\n".encode())
+        else:
+            unit = len(json.dumps(self.message, ensure_ascii=False).encode()) - 2
+        if unit * self.repeats > MAX_RESPONSE_BYTES:
+            raise ValueError(f"response size exceeds {MAX_RESPONSE_BYTES} bytes")
         if self.stream and self.delay * self.repeats > MAX_DURATION_SECONDS:
             raise ValueError(f"delay times repeats exceeds {MAX_DURATION_SECONDS} seconds")
         return self
