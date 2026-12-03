@@ -8,6 +8,7 @@
 import os
 import sys
 import tempfile
+import threading
 import time
 from concurrent import futures
 
@@ -114,3 +115,42 @@ def test_stream_wall_clock_deadline(stub, monkeypatch):
     with pytest.raises(grpc.RpcError) as err:
         list(stub.EchoMessageStreaming(slow_requests()))
     assert err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+def test_stream_deadline_ends_an_idle_stream(stub, monkeypatch):
+    # A client that sends one request and then holds the stream open
+    # without sending blocks the request iterator; the server must still
+    # end the call at its deadline and free the worker.
+    monkeypatch.setattr(server, "MAX_DURATION_SECONDS", 0.5)
+    release = threading.Event()
+
+    def idle_requests():
+        yield echo_pb2.EchoRequest(message="", repeats=1, delay=0)
+        release.wait(30)
+
+    start = time.monotonic()
+    try:
+        with pytest.raises(grpc.RpcError):
+            list(stub.EchoMessageStreaming(idle_requests(), timeout=20))
+    finally:
+        release.set()
+    assert time.monotonic() - start < 10
+
+
+def test_stream_delay_does_not_cross_the_deadline(stub, monkeypatch):
+    # The requested sleep fits the budget, but the client waits before its
+    # second request, so sleeping the full delay would reply after the
+    # deadline.
+    monkeypatch.setattr(server, "MAX_DURATION_SECONDS", 1.0)
+
+    def requests():
+        yield echo_pb2.EchoRequest(message="x", repeats=1, delay=0.1)
+        time.sleep(0.7)
+        yield echo_pb2.EchoRequest(message="x", repeats=1, delay=0.6)
+
+    replies = []
+    with pytest.raises(grpc.RpcError) as err:
+        for reply in stub.EchoMessageStreaming(requests()):
+            replies.append(reply)
+    assert err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+    assert len(replies) == 1
