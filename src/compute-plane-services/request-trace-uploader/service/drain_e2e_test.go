@@ -47,9 +47,18 @@ func startDrainingWith(t *testing.T, env map[string]string) (*uploadertest.Spool
 	}
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, settings)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		done <- uploader.Run(ctx)
+	}()
+	// Cleanups run last in, first out, so a failed test waits here for Run
+	// to return before newUploader's cleanup closes the uploader.
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
 	waitFor(t, "the first submit", func() bool { return len(fake.Jobs()) == 1 })
 	cancel()
 	return spool, fake, active, time.Now(), done
