@@ -191,7 +191,7 @@ func (u *Uploader) resendOnce(b journal.Batch) error {
 		if !ok {
 			continue
 		}
-		if seg.UnconfirmedResends > 0 {
+		if seg.ResendsTo(b.Destination) > 0 {
 			return u.strand(b, "job failed again in a way that may have landed; it is kept for an operator")
 		}
 	}

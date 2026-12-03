@@ -76,8 +76,10 @@ volume, so every step survives a restart.
    once as a new job, counted in `submits_ambiguous` as a possible
    duplicate. Work sent again this way goes in a job of its own, so a second
    such failure strands only that work, never a segment sent for the first
-   time with it. A status the core does not know is counted in
-   `job_status_unknown` and polled again until the max job age.
+   time with it. Resends are counted per destination, so a resend to one
+   destination never counts against the segment's other destinations. A
+   status the core does not know is counted in `job_status_unknown` and
+   polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
    name that no longer holds a regular file is kept. A backend that does not

@@ -455,10 +455,56 @@ func TestReleaseForResendCountsTheResendOnEveryMember(t *testing.T) {
 	}
 }
 
+// A resend counts for the destination it was for, so another destination's
+// work, sent once, still gets its one resend. The segment-wide count is
+// still written, so an older version that reads only it, and drops the
+// per-destination counts when it rewrites the record, still treats the
+// work as sent again.
+func TestAResendIsCountedForItsDestinationOnly(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 1, "primary", "secondary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+
+	if err := store.ReleaseForResend("b1"); err != nil {
+		t.Fatalf("ReleaseForResend: %v", err)
+	}
+	store = h.restart(store)
+	seg, _ := store.Segment(ids[0])
+	if got := seg.ResendsTo("primary"); got != 1 {
+		t.Fatalf("primary resends = %d, want 1", got)
+	}
+	if got := seg.ResendsTo("secondary"); got != 0 {
+		t.Fatalf("secondary resends = %d, want none: only the primary job was sent again", got)
+	}
+
+	// An older version reads only the segment-wide count and drops the
+	// per-destination counts when it rewrites the record.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.rewrite(h.segmentFile(seg.Name, seg.ID), func(record map[string]any) {
+		if got, _ := record["unconfirmed_resends"].(float64); got != 1 {
+			t.Errorf("segment-wide count = %v, want 1 for an older version to read", record["unconfirmed_resends"])
+		}
+		delete(record, "destination_resends")
+	})
+	store = h.open()
+	seg, _ = store.Segment(ids[0])
+	for _, lane := range []string{"primary", "secondary"} {
+		if got := seg.ResendsTo(lane); got != 1 {
+			t.Fatalf("%s resends = %d after an older version rewrote the record, want 1 for every destination", lane, got)
+		}
+	}
+}
+
 func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 	h := newHarness(t)
 	store := h.open()
-	ids, transports := preparedSegments(t, h, store, 1, "primary")
+	ids, transports := preparedSegments(t, h, store, 1, "primary", "secondary")
 	createBatch(t, store, batchFor("b1", "primary", ids, transports))
 	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
 		t.Fatalf("SetReceipt: %v", err)
@@ -472,8 +518,9 @@ func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 		t.Fatalf("Reprepare: %v", err)
 	}
 	store = h.restart(store)
-	if seg, _ := store.Segment(ids[0]); seg.UnconfirmedResends != 1 {
-		t.Fatalf("UnconfirmedResends = %d after preparing again, want the one resend kept", seg.UnconfirmedResends)
+	seg, _ := store.Segment(ids[0])
+	if seg.UnconfirmedResends != 1 || seg.ResendsTo("primary") != 1 || seg.ResendsTo("secondary") != 0 {
+		t.Fatalf("resends = %d, primary %d, secondary %d after preparing again, want the one primary resend kept", seg.UnconfirmedResends, seg.ResendsTo("primary"), seg.ResendsTo("secondary"))
 	}
 }
 

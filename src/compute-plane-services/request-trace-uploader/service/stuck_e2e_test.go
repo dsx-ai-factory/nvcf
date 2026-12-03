@@ -259,6 +259,43 @@ func TestWorkSentAgainOnceGoesAloneSoNewSegmentsAreNotStrandedWithIt(t *testing.
 	}
 }
 
+// Two segments go to two destinations, each destination in one job shared
+// by both. Both jobs fail in a way that may have landed. Each destination's
+// work is sent again once: the resend for one destination is not counted
+// against the other, so neither job is stranded with its fresh work.
+func TestAResendForOneDestinationDoesNotStrandAnother(t *testing.T) {
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)}, []string{uploadertest.RequestEnd("b", 1)})
+	dual := newDualBackend(false, "")
+	caps := dual.Capabilities()
+	caps.MaxBatchFiles = 16
+	dual.SetCapabilities(caps)
+	dual.Script(unconfirmedJob(), unconfirmedJob())
+	metrics := newMetrics(t)
+	uploader := newUploader(t, spool, dual, service.Options{Metrics: metrics}, nil)
+
+	_ = uploader.Pass(context.Background())
+	if got := dual.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d after the first pass, want one job per destination with a and b", got)
+	}
+	passUntil(t, uploader, func() bool {
+		stranded, _ := metrics.Value(telemetry.JobsStranded, nil)
+		return stranded > 0 || (gone(closed[0]) && gone(closed[1]))
+	})
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := batchesIn(t, spool, journal.StateStranded); got != 0 {
+		t.Fatalf("stranded batches = %d, want none: each destination's job was sent again only once", got)
+	}
+	if got := dual.SubmitCalls(); got != 6 {
+		t.Fatalf("submits = %d, want each destination's shared job, then a and b sent again alone to each", got)
+	}
+	if got, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil); got != 2 {
+		t.Fatalf("submits_ambiguous = %v, want one resend per destination", got)
+	}
+}
+
 // oldest_job_age names a stuck job directly: the age of the oldest job
 // still waiting for an outcome, and apart from it the oldest job kept for
 // an operator. Both read zero when there is none.

@@ -461,7 +461,7 @@ func (u *Uploader) split(b journal.Batch, reason string) error {
 // that kind strands only it and never a segment sent for the first time.
 // Both refuse a member over the batch byte limit.
 func (u *Uploader) batchMember(batcher *batch.Batcher, seg journal.Segment, member batch.Member, now time.Time) ([]batch.Batch, error) {
-	if seg.UnconfirmedResends == 0 && !u.isSolo(seg.ID) {
+	if seg.ResendsTo(member.Destination) == 0 && !u.isSolo(seg.ID) {
 		return batcher.Add(member, now)
 	}
 	solo, err := batcher.Solo(member, now)

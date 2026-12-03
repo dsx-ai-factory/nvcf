@@ -349,8 +349,10 @@ func (s *Store) ReleaseStranded(batchID string) error {
 	})
 }
 
-// releaseCountedLocked counts one resend on every member still attached to
-// b, then applies release to the batch and settles its members.
+// releaseCountedLocked counts one resend for b's destination on every
+// member still attached to b, then applies release to the batch and settles
+// its members. The segment-wide count goes up too, so an older version
+// still sees the resend.
 func (s *Store) releaseCountedLocked(b *journal.Batch, release func(*journal.Batch) error) error {
 	var errs []error
 	for _, m := range b.Members {
@@ -363,6 +365,10 @@ func (s *Store) releaseCountedLocked(b *journal.Batch, release func(*journal.Bat
 		}
 		errs = append(errs, s.updateSegmentLocked(seg.ID, func(seg *journal.Segment) error {
 			seg.UnconfirmedResends++
+			if seg.DestinationResends == nil {
+				seg.DestinationResends = map[string]int{}
+			}
+			seg.DestinationResends[b.Destination]++
 			return nil
 		}))
 	}
