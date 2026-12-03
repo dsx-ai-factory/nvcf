@@ -212,12 +212,16 @@ func loadRouteConfig() *Config {
 		ICMSURL:       getConfigValue("icms_url"),
 		ICMSHost:      getConfigValue("icms_host"),
 
-		APIKeysServiceURL: routeValue("api_keys_service_url"),
+		APIKeysServiceURL: routeValueWithDefault("api_keys_service_url", DefaultAPIKeysServiceURL),
 		APIKeysHost:       routeValue("api_keys_host"),
 
 		Debug: viper.GetBool("debug"),
 	}
 }
+
+// DefaultAPIKeysServiceURL is the API Keys service the commands use when
+// api_keys_service_url is not set.
+const DefaultAPIKeysServiceURL = "https://api-keys.nvcf.nvidia.com"
 
 // routeValue reads key the way the API Keys commands do: a literal
 // environment variable first, then Viper (environment or config file).
@@ -226,6 +230,18 @@ func routeValue(key string) string {
 		return v
 	}
 	return getConfigValue(key)
+}
+
+// routeValueWithDefault is routeValue with the default the API Keys commands
+// apply when key is not set, so the binding names the URL actually used.
+func routeValueWithDefault(key, defaultValue string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	if viper.IsSet(key) {
+		return viper.GetString(key)
+	}
+	return defaultValue
 }
 
 // Environment variables take precedence over config file values, with state file fallback

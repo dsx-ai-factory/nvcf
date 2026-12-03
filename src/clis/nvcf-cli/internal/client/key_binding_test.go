@@ -72,6 +72,8 @@ func trustedRoute() *Config {
 		BaseInvokeURL: trustedInvoke,
 		BaseGRPCURL:   "grpc.nvcf.nvidia.com:443",
 		BaseNVCTURL:   "https://api.nvct.nvidia.com",
+
+		APIKeysServiceURL: DefaultAPIKeysServiceURL,
 	}
 }
 
@@ -138,6 +140,23 @@ func TestLoadConfig_KeepsSavedCredentialsForSameRoute(t *testing.T) {
 	assert.Equal(t, "saved-function-key", cfg.APIKey)
 	assert.Equal(t, "saved-admin-token", cfg.Token)
 	assert.Equal(t, "saved-task-key", cfg.NVCTAPIKey)
+}
+
+func TestLoadConfig_ExplicitDefaultAPIKeysURLKeepsAdminToken(t *testing.T) {
+	setupBindingTest(t, "", "")
+	t.Setenv("api_keys_service_url", "")
+	// The token is saved while api_keys_service_url is unset, as init does.
+	exp := time.Now().Add(time.Hour)
+	saveDefaultState(t, func(sm *state.StateManager) {
+		sm.SetTokens("saved-admin-token", "", exp, exp)
+		sm.SetTokenBinding(AdminTokenBinding(loadRouteConfig()))
+	})
+	// Setting the URL the commands already use is not a route change.
+	t.Setenv("api_keys_service_url", DefaultAPIKeysServiceURL)
+
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "saved-admin-token", cfg.Token)
 }
 
 func TestBoundStateCredentials(t *testing.T) {
