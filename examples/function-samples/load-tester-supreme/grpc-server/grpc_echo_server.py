@@ -95,19 +95,29 @@ class Echo(echo_pb2_grpc.EchoServicer):
 
 
     def EchoMessageStreaming(self, request_iterator, context):
-        total_bytes = 0
-        total_seconds = 0.0
-        messages = 0
         deadline = time.monotonic() + MAX_DURATION_SECONDS
-        # The checks below run only when a message arrives or is sent. A
-        # client that keeps the stream open without sending blocks the
-        # request iterator, so a timer also cancels the call shortly after
-        # the deadline. The grace second lets the checks above report
+        # The checks in _stream_replies run only when a message arrives or is
+        # sent. A client that keeps the stream open without sending blocks
+        # the request iterator, so a timer also cancels the call shortly
+        # after the deadline. The grace second lets those checks report
         # DEADLINE_EXCEEDED when the stream is active.
         timer = threading.Timer(MAX_DURATION_SECONDS + 1.0, context.cancel)
         timer.daemon = True
         timer.start()
-        context.add_callback(timer.cancel)
+        # add_callback returns False when the call has already ended; the
+        # timer is then cancelled at once. The finally below also cancels it
+        # whenever the handler returns or raises.
+        if not context.add_callback(timer.cancel):
+            timer.cancel()
+        try:
+            yield from self._stream_replies(request_iterator, context, deadline)
+        finally:
+            timer.cancel()
+
+    def _stream_replies(self, request_iterator, context, deadline):
+        total_bytes = 0
+        total_seconds = 0.0
+        messages = 0
 
         def spend_message():
             # Empty messages with no delay cost nothing above, so the stream

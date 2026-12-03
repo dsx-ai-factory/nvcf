@@ -154,3 +154,35 @@ def test_stream_delay_does_not_cross_the_deadline(stub, monkeypatch):
             replies.append(reply)
     assert err.value.code() == grpc.StatusCode.DEADLINE_EXCEEDED
     assert len(replies) == 1
+
+
+class _EndedContext:
+    """A servicer context whose call has already ended."""
+
+    def add_callback(self, callback):
+        return False
+
+    def cancel(self):
+        pass
+
+    def abort(self, code, details):
+        raise grpc.RpcError(details)
+
+
+@pytest.mark.parametrize("requests", [
+    [],
+    [echo_pb2.EchoRequest(message="hi", repeats=2, delay=0)],
+])
+def test_stream_timer_is_cancelled_when_the_handler_ends(monkeypatch, requests):
+    timers = []
+
+    class RecordingTimer(threading.Timer):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            timers.append(self)
+
+    monkeypatch.setattr(server.threading, "Timer", RecordingTimer)
+    replies = list(server.Echo().EchoMessageStreaming(iter(requests), _EndedContext()))
+    assert len(replies) == sum(r.repeats for r in requests)
+    assert len(timers) == 1
+    assert timers[0].finished.is_set(), "stream timer was left running"
