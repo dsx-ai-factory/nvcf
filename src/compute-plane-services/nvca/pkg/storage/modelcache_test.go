@@ -2776,3 +2776,109 @@ func TestLegacyReaderMountOptions(t *testing.T) {
 		})
 	}
 }
+
+// TestCleanupInitModelCache_Ownership covers the init objects shared by every
+// request that names the same cache handle. Only the lease holder may remove
+// the writer job, claim and lease, and a claim already stamped populated is
+// kept for the idle garbage collector.
+func TestCleanupInitModelCache_Ownership(t *testing.T) {
+	const handle = "ownershiphandle"
+
+	tests := []struct {
+		name         string
+		leaseHolder  string // empty means no lease exists
+		populated    bool
+		requestICMS  string
+		retainWriter bool
+		wantJob      bool
+		wantPVC      bool
+		wantLease    bool
+	}{
+		{
+			name:        "request that does not hold the lease leaves the writer alone",
+			leaseHolder: "icms-holder", requestICMS: "icms-other",
+			wantJob: true, wantPVC: true, wantLease: true,
+		},
+		{
+			name:        "lease holder removes its writer",
+			leaseHolder: "icms-holder", requestICMS: "icms-holder",
+			wantJob: false, wantPVC: false, wantLease: false,
+		},
+		{
+			name:        "no lease means no writer is in flight",
+			requestICMS: "icms-other",
+			wantJob:     false, wantPVC: false, wantLease: false,
+		},
+		{
+			name:        "populated claim survives a holder teardown",
+			leaseHolder: "icms-holder", requestICMS: "icms-holder", populated: true,
+			wantJob: false, wantPVC: true, wantLease: false,
+		},
+		{
+			name:      "populated claim survives a teardown with no lease",
+			populated: true, requestICMS: "icms-other",
+			wantJob: false, wantPVC: true, wantLease: false,
+		},
+		{
+			name:        "populated claim is untouched by a non-holder",
+			leaseHolder: "icms-holder", requestICMS: "icms-other", populated: true,
+			wantJob: true, wantPVC: true, wantLease: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			handleLabels := map[string]string{modelCacheHandleLabelKey: handle}
+
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+				Name: "writer-job-" + handle, Namespace: ModelCacheInitNamespace, Labels: handleLabels,
+			}}
+			pvcLabels := map[string]string{modelCacheHandleLabelKey: handle}
+			if tt.populated {
+				pvcLabels[cachePopulatedLabelKey] = cachePopulatedLabelValue
+			}
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+				Name: "rw-pvc-" + handle, Namespace: ModelCacheInitNamespace, Labels: pvcLabels,
+			}}
+			objs := []client.Object{job, pvc}
+
+			holderSR := &nvcav1new.StorageRequest{Spec: nvcav1new.StorageRequestSpec{
+				ICMSRequestName: tt.leaseHolder,
+				ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+			}}
+			if tt.leaseHolder != "" {
+				objs = append(objs, newInitLease(holderSR))
+			}
+
+			c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(objs...).Build()
+			r := &Reconciler{
+				Client:        c,
+				metrics:       newTestMetrics(),
+				fff:           &featureflagmock.Fetcher{},
+				nowFunc:       time.Now,
+				k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+			}
+			st := &nvcav1new.StorageRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns1"},
+				Spec: nvcav1new.StorageRequestSpec{
+					Type:            nvcav1new.ModelCacheRequest,
+					ICMSRequestName: tt.requestICMS,
+					ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+				},
+			}
+
+			require.Empty(t, r.cleanupInitModelCache(ctx, st, tt.retainWriter))
+
+			exists := func(obj client.Object) bool {
+				err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+				require.True(t, err == nil || apierrors.IsNotFound(err), "unexpected error: %v", err)
+				return err == nil
+			}
+			assert.Equal(t, tt.wantJob, exists(&batchv1.Job{ObjectMeta: job.ObjectMeta}), "writer job")
+			assert.Equal(t, tt.wantPVC, exists(&corev1.PersistentVolumeClaim{ObjectMeta: pvc.ObjectMeta}), "writer claim")
+			lease := newInitLease(holderSR)
+			assert.Equal(t, tt.wantLease, exists(&coordv1.Lease{ObjectMeta: lease.ObjectMeta}), "init lease")
+		})
+	}
+}
