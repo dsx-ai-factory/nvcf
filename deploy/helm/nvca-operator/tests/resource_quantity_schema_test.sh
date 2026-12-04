@@ -13,60 +13,25 @@ fail() {
   exit 1
 }
 
-expected_schema_refs() {
-  cat <<'EOF'
-properties.agent.properties.resources.properties.limits.properties.cpu	#/definitions/resourceQuantity
-properties.agent.properties.resources.properties.limits.properties.memory	#/definitions/resourceQuantity
-properties.agent.properties.resources.properties.requests.properties.cpu	#/definitions/resourceQuantity
-properties.agent.properties.resources.properties.requests.properties.memory	#/definitions/resourceQuantity
-properties.byoo.properties.additionalResourceOverhead.additionalProperties	#/definitions/resourceQuantity
-properties.byoo.properties.fluentbit.properties.resources.properties.limits.additionalProperties	#/definitions/resourceQuantity
-properties.byoo.properties.fluentbit.properties.resources.properties.requests.additionalProperties	#/definitions/resourceQuantity
-properties.byoo.properties.resources.properties.limits.additionalProperties	#/definitions/resourceQuantity
-properties.byoo.properties.resources.properties.requests.additionalProperties	#/definitions/resourceQuantity
-properties.clusterValidator.properties.resources.properties.limits.properties.cpu	#/definitions/resourceQuantity
-properties.clusterValidator.properties.resources.properties.limits.properties.memory	#/definitions/resourceQuantity
-properties.clusterValidator.properties.resources.properties.requests.properties.cpu	#/definitions/resourceQuantity
-properties.clusterValidator.properties.resources.properties.requests.properties.memory	#/definitions/resourceQuantity
-properties.otelCollector.properties.resources.properties.limits.properties.cpu	#/definitions/resourceQuantity
-properties.otelCollector.properties.resources.properties.limits.properties.memory	#/definitions/resourceQuantity
-properties.otelCollector.properties.resources.properties.requests.properties.cpu	#/definitions/resourceQuantity
-properties.otelCollector.properties.resources.properties.requests.properties.memory	#/definitions/resourceQuantity
-properties.resources.properties.limits.properties.cpu	#/definitions/resourceQuantity
-properties.resources.properties.limits.properties.memory	#/definitions/resourceQuantity
-properties.resources.properties.requests.properties.cpu	#/definitions/resourceQuantity
-properties.resources.properties.requests.properties.memory	#/definitions/resourceQuantity
-properties.storage.properties.internalPersistentStorage.properties.hardResourceQuota.additionalProperties	#/definitions/resourceQuantity
-properties.storage.properties.sharedStorage.properties.server.properties.resources.properties.limits.additionalProperties	#/definitions/resourceQuantity
-properties.storage.properties.sharedStorage.properties.server.properties.resources.properties.requests.additionalProperties	#/definitions/resourceQuantity
-properties.storage.properties.sharedStorage.properties.taskData.properties.storageCapacity	#/definitions/optionalResourceQuantity
-properties.utils.properties.resources.additionalProperties	#/definitions/resourceQuantity
-properties.webhook.properties.resources.properties.limits.properties.cpu	#/definitions/resourceQuantity
-properties.webhook.properties.resources.properties.limits.properties.memory	#/definitions/resourceQuantity
-properties.webhook.properties.resources.properties.requests.properties.cpu	#/definitions/resourceQuantity
-properties.webhook.properties.resources.properties.requests.properties.memory	#/definitions/resourceQuantity
-EOF
-}
-
-assert_schema_topology() {
-  local schema="$1"
-  local actual_refs="${work_dir}/actual-refs"
-  local expected_refs="${work_dir}/expected-refs"
-  local refs_diff="${work_dir}/refs.diff"
-
-  expected_schema_refs | LC_ALL=C sort >"${expected_refs}"
-  yq -r \
-    '.. | select(
-      tag == "!!map" and
-      (."$ref" == "#/definitions/resourceQuantity" or ."$ref" == "#/definitions/optionalResourceQuantity")
-    ) | [path | join("."), ."$ref"] | @tsv' \
-    "${schema}" | LC_ALL=C sort >"${actual_refs}"
-
-  if ! diff -u "${expected_refs}" "${actual_refs}" >"${refs_diff}"; then
-    cat "${refs_diff}" >&2
-    fail "${schema} does not validate exactly the expected quantity fields"
-  fi
-}
+quantity_paths=(
+  agent.resources.limits.cpu agent.resources.limits.memory
+  agent.resources.requests.cpu agent.resources.requests.memory
+  byoo.additionalResourceOverhead.cpu
+  byoo.fluentbit.resources.limits.cpu byoo.fluentbit.resources.requests.cpu
+  byoo.resources.limits.cpu byoo.resources.requests.cpu
+  clusterValidator.resources.limits.cpu clusterValidator.resources.limits.memory
+  clusterValidator.resources.requests.cpu clusterValidator.resources.requests.memory
+  otelCollector.resources.limits.cpu otelCollector.resources.limits.memory
+  otelCollector.resources.requests.cpu otelCollector.resources.requests.memory
+  resources.limits.cpu resources.limits.memory
+  resources.requests.cpu resources.requests.memory
+  storage.internalPersistentStorage.hardResourceQuota.cpu
+  storage.sharedStorage.server.resources.limits.cpu
+  storage.sharedStorage.server.resources.requests.cpu
+  storage.sharedStorage.taskData.storageCapacity utils.resources.cpu
+  webhook.resources.limits.cpu webhook.resources.limits.memory
+  webhook.resources.requests.cpu webhook.resources.requests.memory
+)
 
 render_with_quantity() {
   local chart="$1"
@@ -110,10 +75,55 @@ assert_rejects() {
     "${work_dir}/rejected.yaml" "${work_dir}/rejected.err"; then
     fail "${chart} accepted invalid quantity '${value}' for ${path}"
   fi
-  grep -Fq "does not match pattern" "${work_dir}/rejected.err" || {
+  grep -Fiq "does not match pattern" "${work_dir}/rejected.err" || {
     cat "${work_dir}/rejected.err" >&2
     fail "${chart} did not report schema validation for ${path}=${value}"
   }
+}
+
+assert_webhook_cpu_limit() {
+  local chart="$1"
+  local cpu="$2"
+  local output="${work_dir}/webhook-${cpu}.yaml"
+  local resources="${work_dir}/webhook-${cpu}.json"
+  local -a extra_args=()
+
+  if [[ "${cpu}" == null ]]; then
+    extra_args+=(--set webhook.resources.limits.cpu=null)
+  elif [[ "${cpu}" != absent ]]; then
+    extra_args+=(--set-string "webhook.resources.limits.cpu=${cpu}")
+  fi
+
+  helm template nvca-operator "${chart}" \
+    --namespace nvca-operator \
+    --set generateImagePullSecret=false \
+    --set imagePullSecretName=dummy \
+    ${extra_args[@]+"${extra_args[@]}"} >"${output}"
+  yq -o=json '
+    select(.kind == "Deployment") |
+    .spec.template.spec.containers[].env[] |
+    select(.name == "WEBHOOK_RESOURCES_B64") |
+    .value | @base64d | from_json' "${output}" >"${resources}"
+
+  if [[ "${cpu}" == absent || "${cpu}" == null ]]; then
+    yq -e '(.limits | has("cpu")) == false' "${resources}" >/dev/null ||
+      fail "${cpu} webhook CPU limit was not omitted"
+  else
+    CPU="${cpu}" yq -e '(.limits | has("cpu")) and .limits.cpu == strenv(CPU)' \
+      "${resources}" >/dev/null || fail "explicit webhook CPU limit ${cpu} changed"
+  fi
+
+  # Only CPU limits may change: retain memory, requests, and sibling containers.
+  yq 'del(.limits.cpu)' "${resources}" >"${work_dir}/other-${cpu}.yaml"
+  yq -o=json '
+    select(.kind == "Deployment") |
+    .spec.template.spec.containers[].env[] |
+    select(.name == "AGENT_RESOURCES_B64" or .name == "OTEL_COLLECTOR_RESOURCES_B64")' \
+    "${output}" >"${work_dir}/siblings-${cpu}.json"
+  if [[ "${cpu}" != absent ]]; then
+    diff -u "${work_dir}/other-absent.yaml" "${work_dir}/other-${cpu}.yaml"
+    diff -u "${work_dir}/siblings-absent.json" "${work_dir}/siblings-${cpu}.json"
+  fi
 }
 
 valid_quantities=(
@@ -130,7 +140,10 @@ invalid_quantities=(
 
 charts=("${chart_root}/nvca-operator")
 for chart in "${charts[@]}"; do
-  assert_schema_topology "${chart}/values.schema.json"
+  for path in "${quantity_paths[@]}"; do
+    assert_accepts "${chart}" "${path}" "1"
+    assert_rejects "${chart}" "${path}" "notaquantity"
+  done
 
   for quantity in "${valid_quantities[@]}"; do
     assert_accepts "${chart}" byoo.resources.requests.cpu "${quantity}"
@@ -151,6 +164,10 @@ for chart in "${charts[@]}"; do
   assert_rejects "${chart}" resources.requests.cpu "notaquantity"
   assert_rejects "${chart}" storage.internalPersistentStorage.hardResourceQuota.cpu "notaquantity"
   assert_rejects "${chart}" storage.sharedStorage.taskData.storageCapacity "notaquantity"
+
+  for cpu in absent null 0 400m; do
+    assert_webhook_cpu_limit "${chart}" "${cpu}"
+  done
 done
 
 echo "resource-quantity-schema: all checks passed"

@@ -189,8 +189,13 @@ spec:
           value: {{ .Values.agent.resources | toJson | b64enc | quote }}
         {{- end}}
         {{- if ((.Values.webhook).resources) }}
+        {{- $webhookResources := deepCopy .Values.webhook.resources }}
+        {{- if and (hasKey ($webhookResources.limits | default dict) "cpu") (eq $webhookResources.limits.cpu nil) }}
+        {{- /* Quantity.UnmarshalJSON turns null into zero; omit only the webhook CPU limit. */}}
+        {{- $_ := unset $webhookResources.limits "cpu" }}
+        {{- end }}
         - name: WEBHOOK_RESOURCES_B64
-          value: {{ .Values.webhook.resources | toJson | b64enc | quote }}
+          value: {{ $webhookResources | toJson | b64enc | quote }}
         {{- end}}
         - name: GENERATE_IMAGE_PULL_SECRET
           value: {{ .Values.generateImagePullSecret | quote }}
