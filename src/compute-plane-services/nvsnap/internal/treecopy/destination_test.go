@@ -5,6 +5,7 @@ package treecopy
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,32 +16,48 @@ import (
 // writes.
 func TestCopyDoesNotWriteThroughDestinationSymlinks(t *testing.T) {
 	for _, faithful := range []bool{false, true} {
-		src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
-		mustWrite(t, filepath.Join(src, "f"), "captured")
-		if err := os.MkdirAll(filepath.Join(src, "d"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		mustWrite(t, filepath.Join(src, "d", "x"), "captured")
+		// The copy replaces a file symlink with the captured file.
+		t.Run(fmt.Sprintf("file symlink faithful=%v", faithful), func(t *testing.T) {
+			src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			mustWrite(t, filepath.Join(src, "f"), "captured")
+			target := filepath.Join(outside, "target")
+			mustWrite(t, target, "keep")
+			if err := os.Symlink(target, filepath.Join(dst, "f")); err != nil {
+				t.Fatal(err)
+			}
 
-		target := filepath.Join(outside, "target")
-		mustWrite(t, target, "keep")
-		if err := os.Symlink(target, filepath.Join(dst, "f")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(dst, "d")); err != nil {
-			t.Fatal(err)
-		}
+			c := NewCopier(nil, nil)
+			c.SetFaithful(faithful)
+			if _, _, err := c.Copy(context.Background(), src, dst); err != nil {
+				t.Fatalf("Copy: %v", err)
+			}
+			if got, _ := os.ReadFile(target); string(got) != "keep" {
+				t.Fatalf("the copy wrote through a destination symlink: %q", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(dst, "f")); string(got) != "captured" {
+				t.Fatalf("dst/f = %q, want the captured content", got)
+			}
+		})
+		// A directory symlink to outside the destination fails the copy.
+		t.Run(fmt.Sprintf("directory symlink faithful=%v", faithful), func(t *testing.T) {
+			src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(src, "d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(src, "d", "x"), "captured")
+			if err := os.Symlink(outside, filepath.Join(dst, "d")); err != nil {
+				t.Fatal(err)
+			}
 
-		c := NewCopier(nil, nil)
-		c.SetFaithful(faithful)
-		_, _, _ = c.Copy(context.Background(), src, dst)
-
-		if got, _ := os.ReadFile(target); string(got) != "keep" {
-			t.Fatalf("faithful=%v: the copy wrote through a destination symlink: %q", faithful, got)
-		}
-		if _, err := os.Lstat(filepath.Join(outside, "x")); err == nil {
-			t.Fatalf("faithful=%v: the copy created a file through a destination directory symlink", faithful)
-		}
+			c := NewCopier(nil, nil)
+			c.SetFaithful(faithful)
+			if _, _, err := c.Copy(context.Background(), src, dst); err == nil {
+				t.Fatal("Copy through a directory symlink to outside the destination must fail")
+			}
+			if _, err := os.Lstat(filepath.Join(outside, "x")); err == nil {
+				t.Fatal("the copy created a file through a destination directory symlink")
+			}
+		})
 	}
 }
 
