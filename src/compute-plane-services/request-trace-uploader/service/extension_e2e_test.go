@@ -822,3 +822,45 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 		t.Errorf("exported %v, want the record queued within the grace", exporter.exported())
 	}
 }
+
+// A handler that panics is logged as one bounded line naming the panic's
+// type; neither that line nor the HTTP server's own log carries the panic
+// value or a stack trace, which could hold request data.
+func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
+	logs := captureLogs(t)
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	const marker = "private-request-marker"
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /panic", func(w http.ResponseWriter, r *http.Request) {
+		panic(fmt.Errorf("%s", marker))
+	})
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
+	go func() { defer close(exited); _ = uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	if resp, err := client.Post(extraURL+"/panic", "application/json", strings.NewReader("{}")); err == nil {
+		resp.Body.Close()
+		t.Fatalf("a panicking handler got status %d, want its connection closed", resp.StatusCode)
+	}
+	cancel()
+	<-exited
+	out := logs.String()
+	if strings.Contains(out, marker) {
+		t.Errorf("logs carry the panic value:\n%s", out)
+	}
+	if strings.Contains(out, "goroutine ") {
+		t.Errorf("logs carry a stack trace:\n%s", out)
+	}
+	if !strings.Contains(out, `"msg":"extension handler panicked"`) || !strings.Contains(out, `"panic_type":"*errors.errorString"`) {
+		t.Errorf("no bounded panic line naming the panic's type:\n%s", out)
+	}
+}

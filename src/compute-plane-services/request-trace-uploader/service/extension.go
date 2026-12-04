@@ -57,8 +57,9 @@ type Extension struct {
 	// second, less when little of the listener's half is left, and what it
 	// adds after that is not flushed. The final Spool flush follows within
 	// the drain timeout, before the final intake.
-	// One that cannot serve is logged and counted, and the uploader runs
-	// without it. Set both or neither.
+	// A handler that panics has its connection closed, and only the
+	// panic's type is logged. One that cannot serve is logged and counted,
+	// and the uploader runs without it. Set both or neither.
 	Addr    string
 	Handler http.Handler
 	// Spool writes side files to the spool for intake to read.
@@ -151,12 +152,17 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			// took over is its own, and its response is not seen, so it
 			// is not counted unless the handler panicked.
 			// The span ends here, after the panic is recovered, so the
-			// tracer never records the panic's text.
+			// tracer never records the panic's value, which can hold
+			// request data. For the same reason only its type is logged,
+			// and the server aborts the connection without logging it.
 			if p := recover(); p != nil {
 				failSpan(span, "error", "")
 				span.End()
 				u.recordExtraRequest("error", time.Since(started))
-				panic(p)
+				if p != http.ErrAbortHandler {
+					slog.Error("extension handler panicked", "panic_type", fmt.Sprintf("%T", p))
+				}
+				panic(http.ErrAbortHandler)
 			}
 			defer span.End()
 			if status.hijacked {

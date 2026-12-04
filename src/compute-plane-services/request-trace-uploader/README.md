@@ -378,7 +378,9 @@ extension can set any of:
   promptly: it gets up to a second, less when little of the listener's
   half is left, and what it adds after that is not flushed. The final
   spool flush follows, before the final intake, without waiting for a
-  backend call in progress. A `2xx` means a flush will run, not that the
+  backend call in progress. A handler that panics has its connection
+  closed; the uploader logs only the panic's type, never its value or a
+  stack trace. A `2xx` means a flush will run, not that the
   data is on disk: a crash before the next flush, or a flush that fails,
   can lose it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
