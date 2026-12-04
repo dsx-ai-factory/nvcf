@@ -160,6 +160,7 @@ jobs:
           make -C deploy/helm/nvca-operator test-resource-quantity-schema
           make -C deploy/helm/nvca-operator test-sibling-image-repositories
           make -C deploy/helm/nvca-operator test-worker-timeouts-schema
+          make -C deploy/helm/nvca-operator test-env-overrides-schema
           make -C deploy/helm/nvca-operator test-cluster-validator
           make -C deploy/helm/nvca-operator test-byoo-fluent-bit-image
           make -C deploy/helm/nvca-operator test-self-managed-nvca-image-reference
