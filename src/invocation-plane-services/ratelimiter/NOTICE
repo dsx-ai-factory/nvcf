@@ -25,7 +25,7 @@ License: Apache License 2.0
 https://github.com/dsx-ai-factory/nvcf
 
 ------------------------------------------------------------------------
-github.com/auth0/go-jwt-middleware/v2 v2.3.0
+github.com/auth0/go-jwt-middleware/v3 v3.4.0
 License: MIT License
 https://github.com/auth0/go-jwt-middleware
 
@@ -38,11 +38,6 @@ https://github.com/carlmjohnson/versioninfo
 github.com/fsnotify/fsnotify v1.9.0
 License: BSD 3-Clause
 https://github.com/fsnotify/fsnotify
-
-------------------------------------------------------------------------
-github.com/golang-jwt/jwt/v4 v4.5.2
-License: MIT License
-https://github.com/golang-jwt/jwt
 
 ------------------------------------------------------------------------
 github.com/google/uuid v1.6.0
@@ -65,7 +60,7 @@ License: MIT License
 https://github.com/jellydator/ttlcache
 
 ------------------------------------------------------------------------
-github.com/lestrrat-go/jwx v1.2.31
+github.com/lestrrat-go/jwx/v3 v3.0.13
 License: MIT License
 https://github.com/lestrrat-go/jwx
 
@@ -90,7 +85,7 @@ License: BSD 3-Clause
 https://github.com/spf13/pflag
 
 ------------------------------------------------------------------------
-github.com/stretchr/testify v1.11.1
+github.com/stretchr/testify v1.12.1
 License: MIT License
 https://github.com/stretchr/testify
 
