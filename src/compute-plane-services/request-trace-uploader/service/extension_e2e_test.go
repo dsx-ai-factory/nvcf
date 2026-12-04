@@ -617,6 +617,7 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Listener: health, ExtraListener: extra,
+		Holder:    "new-uploader",
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -642,10 +643,9 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The uploader names itself in the lock file when it takes the lock.
-	// No probe has run yet, so a new name there is the uploader's.
 	waitFor(t, "the uploader to take the lock", func() bool {
 		owner, err := os.ReadFile(filepath.Join(state, "lock"))
-		return err == nil && len(owner) > 0 && !strings.Contains(string(owner), "old-uploader")
+		return err == nil && strings.Contains(string(owner), `"new-uploader"`)
 	})
 	// A running uploader keeps the lock, so a probe takes it only once the
 	// uploader's startup failed and let it go; the probe then finds the
