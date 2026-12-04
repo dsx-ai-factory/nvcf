@@ -19,7 +19,9 @@ package clustermgmt
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -162,9 +164,55 @@ type agentDTO struct {
 	FunctionDeploymentStagesProdOAuthTokenURL              string `json:"functionDeploymentStagesProdOAuthTokenURL,omitempty"`
 	FunctionDeploymentStagesProdOAuthPublicKeysetEndpoint  string `json:"functionDeploymentStagesProdOAuthPublicKeysetEndpoint,omitempty"`
 
-	// NATSAllowPlaintextTokenAuth is a string so "true" and "false" values from
-	// the ConfigMap parse the same way as other boolean settings.
-	NATSAllowPlaintextTokenAuth string `json:"natsAllowPlaintextTokenAuth,omitempty"`
+	NATSAllowPlaintextTokenAuth flexBool `json:"natsAllowPlaintextTokenAuth,omitempty"`
+}
+
+// flexBool is a boolean setting that accepts a YAML or JSON bool or a string
+// such as "true". Chart templates render quoted strings, while hand-edited
+// ConfigMaps and API responses may carry plain booleans.
+type flexBool bool
+
+// UnmarshalJSON accepts true, false, null, or a string that
+// strconv.ParseBool accepts after trimming spaces. An empty string is false.
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	var v any
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	return b.set(v)
+}
+
+// UnmarshalYAML accepts the same values as UnmarshalJSON. It uses the
+// function-based signature that both gopkg.in/yaml.v2 and yaml.v3 support.
+func (b *flexBool) UnmarshalYAML(unmarshal func(any) error) error {
+	var v any
+	if err := unmarshal(&v); err != nil {
+		return err
+	}
+	return b.set(v)
+}
+
+func (b *flexBool) set(v any) error {
+	switch v := v.(type) {
+	case nil:
+		*b = false
+	case bool:
+		*b = flexBool(v)
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			*b = false
+			return nil
+		}
+		parsed, err := strconv.ParseBool(s)
+		if err != nil {
+			return fmt.Errorf("invalid boolean %q", v)
+		}
+		*b = flexBool(parsed)
+	default:
+		return fmt.Errorf("invalid boolean %v of type %T", v, v)
+	}
+	return nil
 }
 
 // clusterDTO represents an NVCA clusterDTO definition stored in the NGC API

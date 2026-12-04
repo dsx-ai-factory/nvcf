@@ -1617,3 +1617,24 @@ func TestWithBootstrapRegistrationMapper(t *testing.T) {
 		assert.Equal(t, "us-west-2", dest.NVCFBackend.Spec.ClusterConfig.Region)
 	})
 }
+
+func TestAgentConfigMapper_NATSAllowPlaintextTokenAuthFromJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "bool true", value: `true`, want: true},
+		{name: "bool false", value: `false`, want: false},
+		{name: "string true", value: `"true"`, want: true},
+		{name: "string false", value: `"false"`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dto clusterDTO
+			require.NoError(t, json.Unmarshal([]byte(`{"agent":{"natsAllowPlaintextTokenAuth":`+tc.value+`}}`), &dto))
+			dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+			require.NoError(t, withAgentConfigMapper()(context.Background(), nvidiaiov1.EnvTypeProd, &dto, dest))
+			assert.Equal(t, tc.want, dest.NVCFBackend.Spec.AgentConfig.NATSAllowPlaintextTokenAuth)
+		})
+	}
+}

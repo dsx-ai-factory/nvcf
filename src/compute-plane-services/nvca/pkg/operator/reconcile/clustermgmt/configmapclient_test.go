@@ -378,6 +378,9 @@ func TestConfigMapClient_GetCluster_AgentNATSAllowPlaintextTokenAuth(t *testing.
 		{name: "unset", value: "", want: false},
 		{name: "true", value: `  natsAllowPlaintextTokenAuth: "true"`, want: true},
 		{name: "false", value: `  natsAllowPlaintextTokenAuth: "false"`, want: false},
+		{name: "unquoted true", value: `  natsAllowPlaintextTokenAuth: true`, want: true},
+		{name: "unquoted false", value: `  natsAllowPlaintextTokenAuth: false`, want: false},
+		{name: "padded mixed case", value: `  natsAllowPlaintextTokenAuth: " TRUE "`, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			yamlCfg := `
