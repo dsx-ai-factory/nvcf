@@ -104,12 +104,13 @@ or later, its prereleases included. The control plane sets the image with
 `nvcf.sidecars.llm-router-client-image`. Other tags, such as `latest` or
 `v0.34.0`, and the built-in image that NVCA uses when that key is empty keep
 the gate off. `pylon` serves `/ready` from 0.33.0, so an explicit `"true"`
-also works with 0.33.x. NVCA also keeps it off when `pylon` would reject the declared
-health port, expected status, or timeout. Set `"false"` to turn the gate off.
-Any value other than `true` or `false` stops `pylon`. Set the value as a quoted
-string, for example with `helm --set-string`; an unquoted `false` stops NVCA.
-In the self-managed stack, set it in
-`global.nvcaOperator.agent.functionEnvOverrides` of the environment values.
+also works with 0.33.x. NVCA also keeps the gate off when `pylon` would reject
+the declared health port, expected status, or timeout, or when the health path
+has a query string. Set `"false"` to turn the gate off. Any value other than
+`true` or `false` stops `pylon`. Set the value as a quoted string, for example
+with `helm --set-string`; an unquoted `false` stops NVCA. In the self-managed
+stack, set it in `global.nvcaOperator.agent.functionEnvOverrides` of the
+compute-plane environment file.
 
 With the gate on, `pylon` waits for the declared check, with its path, port,
 expected status, and timeout, before it calibrates and registers. NVCA adds a
