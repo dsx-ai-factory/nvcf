@@ -376,8 +376,9 @@ extension can set any of:
   the first half of the drain timeout, while work in progress finishes
   apart from them; one still running then is cut off and must return
   promptly: it gets up to a second, less when little of the listener's
-  half is left, and what it adds after that is not flushed. The final
-  spool flush follows, before the final intake, without waiting for a
+  half is left, and what it adds after that is not flushed. A handler
+  that took its connection over is waited for too, within that half. The
+  final spool flush follows, before the final intake, without waiting for a
   backend call in progress. A handler that panics has its connection
   closed, unless it took the connection over; the uploader logs only the
   panic's type (its kind for a type with no name), never its value or a

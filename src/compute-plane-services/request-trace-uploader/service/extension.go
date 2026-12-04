@@ -56,8 +56,10 @@ type Extension struct {
 	// apart from it. A request still running then is cut off, which ends
 	// its context; its handler must then return promptly. It gets up to a
 	// second, less when little of the listener's half is left, and what it
-	// adds after that is not flushed. The final Spool flush follows within
-	// the drain timeout, before the final intake.
+	// adds after that is not flushed. A handler that took its connection
+	// over is waited for too, within the listener's half, since the
+	// server's own shutdown does not wait for it. The final Spool flush
+	// follows within the drain timeout, before the final intake.
 	// A handler that panics has its connection closed, unless it took the
 	// connection over, and only the panic's type is logged, or its kind for
 	// a type with no name; a panic with http.ErrAbortHandler is not logged. One that cannot serve is logged and counted,
@@ -219,8 +221,18 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			_ = server.Close()
 			cutOff()
 			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(grace))
+			return
 		}
+		// Shutdown does not wait for a handler that took its connection
+		// over, so wait here, within what is left of ctx, for each
+		// admitted handler to return before the last flush runs.
 		cutOff()
+		if deadline, ok := ctx.Deadline(); ok {
+			grace = time.Until(deadline)
+		}
+		if running := gate.closeAndWait(grace); running > 0 {
+			slog.Warn("extension handlers still running at shutdown", "handlers_still_running", running)
+		}
 	}
 }
 

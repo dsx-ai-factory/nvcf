@@ -987,3 +987,56 @@ func TestAStuckPeriodicFlushLeavesTheFinalFlushItsTime(t *testing.T) {
 		}
 	}
 }
+
+// The server's shutdown does not wait for a handler that took its
+// connection over, so the listener waits for it, within its part of the
+// drain: what that handler queues once its context ends is still flushed
+// and exported in the drain.
+func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	task := &queueTask{dir: spool.Dir}
+	var hijacked atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		hijacked.Store(true)
+		<-r.Context().Done()
+		time.Sleep(200 * time.Millisecond)
+		task.add(uploadertest.RequestEnd("hijacked-record", 2))
+	})
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{
+		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+		Exports:         true,
+		MaxBatchFiles:   16,
+	})
+	exporter := newCapture(t, fake)
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, exporter, service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	posted := blockedPost(t, extraURL+"/hook")
+	waitFor(t, "the handler to take its connection over", hijacked.Load)
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-posted
+	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"hijacked-record"`) }) {
+		t.Error("what the hijacked handler queued on cancellation was not exported in the drain")
+	}
+}
