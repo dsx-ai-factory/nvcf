@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Test of scripts/nvsnap-data-cleanup.sh against a fake kubectl and a fake
-# host tree: it keeps what the node's pods mount (read from the pods, not a
-# mount table) and gpushare-pods, removes the rest only with --apply, and
-# refuses directories that hold more than nvsnap's data.
+# host tree (with the host's mount table): it keeps what the node's pods
+# mount and what the host's mounts use (overlay lowerdirs, mountpoints),
+# removes the rest only with --apply, normalises and allowlists the old
+# directories, and refuses while an agent still uses one.
 # Run: scripts/nvsnap-data-cleanup-test.sh (CI: .github/workflows/nvsnap-chart.yml)
 
 set -euo pipefail
@@ -17,32 +18,58 @@ trap 'rm -rf "$T"' EXIT
 fails=0
 ok() { echo "ok: $*"; }
 bad() { echo "FAIL: $*" >&2; fails=$((fails + 1)); }
-
 HOST="$T/host"
 OLD=/var/lib/containerd
-mkdir -p "$HOST$OLD/nvsnap-checkpoints/ckpt-restored/gpushare" \
-         "$HOST$OLD/nvsnap-checkpoints/ckpt-orphan" \
-         "$HOST$OLD/nvsnap-checkpoints/gpushare-pods/uid-1" \
-         "$HOST$OLD/nvsnap-cache/hash-mounted/tree" \
-         "$HOST$OLD/nvsnap-cache/hash-orphan" \
-         "$HOST$OLD/nvsnap-staging/x" \
-         "$HOST$OLD/io.containerd.content.v1.content"
-touch "$HOST$OLD/nvsnap-checkpoints/cuda-checkpoint"
+exists() { [ -e "$HOST$1" ]; }
+expect_kept() { if exists "$1"; then ok "kept $1"; else bad "removed $1, which is in use"; fi; }
+expect_gone() { if exists "$1"; then bad "kept $1, which nothing uses"; else ok "removed $1"; fi; }
 
-# A restored pod mounts its checkpoint's gpushare store and a cache tree; the
-# agent and a node exporter mount parents (/ and the runtime root), which
-# use none of nvsnap's entries.
-cat >"$T/pods.json" <<EOF
+build_host() {
+  rm -rf "$HOST"
+  mkdir -p "$HOST$OLD/nvsnap-checkpoints/ckpt-restored/gpushare" \
+           "$HOST$OLD/nvsnap-checkpoints/ckpt-orphan" \
+           "$HOST$OLD/nvsnap-checkpoints/gpushare-pods/uid-old" \
+           "$HOST$OLD/nvsnap-cache/hash-mounted/tree" \
+           "$HOST$OLD/nvsnap-cache/hash-lower/tree" \
+           "$HOST$OLD/nvsnap-cache/hash-orphan" \
+           "$HOST$OLD/nvsnap-cache/with space" \
+           "$HOST$OLD/nvsnap-overlays/uid-live/merged" \
+           "$HOST$OLD/nvsnap-overlays/uid-gone" \
+           "$HOST$OLD/nvsnap-models/key-bound" \
+           "$HOST$OLD/nvsnap-models/key-orphan" \
+           "$HOST$OLD/nvsnap-staging/x" \
+           "$HOST$OLD/io.containerd.snapshotter.v1.overlayfs/snapshots" \
+           "$HOST/etc/x" "$HOST/mnt/nvme/data" "$HOST/proc/1"
+  touch "$HOST$OLD/nvsnap-checkpoints/cuda-checkpoint"
+  # The host's mount table: a live restore overlay (merged under overlays,
+  # lowerdir in the cache, no pod names the cache) and a model volume bind.
+  cat >"$HOST/proc/1/mountinfo" <<EOF
+22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p1 rw
+900 22 0:90 / $OLD/nvsnap-overlays/uid-live/merged rw,relatime shared:500 - overlay overlay rw,lowerdir=$OLD/nvsnap-cache/hash-lower/tree,upperdir=$OLD/nvsnap-overlays/uid-live/upper,workdir=$OLD/nvsnap-overlays/uid-live/work
+901 22 259:7 /pv-1 $OLD/nvsnap-models/key-bound ro,relatime shared:501 - ext4 /dev/nvme1n1 ro
+EOF
+}
+
+# Pods: a restored pod mounting its checkpoint's gpushare store and a cache
+# tree (one with a space); the new agent (moved) mounting parents.
+write_pods() { # [extra pod json ...]
+  local extra=""
+  for p in "$@"; do extra="$extra, $p"; done
+  cat >"$T/pods.json" <<EOF
 {"items": [
  {"metadata": {"namespace": "fn", "name": "restored-0", "annotations": {"nvsnap.io/criu-restore": "ckpt-restored"}},
   "spec": {"volumes": [
    {"name": "gs", "hostPath": {"path": "$OLD/nvsnap-checkpoints/ckpt-restored/gpushare"}},
-   {"name": "cache", "hostPath": {"path": "$OLD/nvsnap-cache/hash-mounted/tree/"}},
+   {"name": "cache", "hostPath": {"path": "$OLD//nvsnap-cache/hash-mounted/tree/"}},
+   {"name": "sp", "hostPath": {"path": "$OLD/nvsnap-cache/with space"}},
    {"name": "e", "emptyDir": {}}]}},
- {"metadata": {"namespace": "nvsnap-system", "name": "nvsnap-agent-x"},
-  "spec": {"volumes": [{"name": "r", "hostPath": {"path": "/"}}, {"name": "s", "hostPath": {"path": "$OLD"}}]}}
+ {"metadata": {"namespace": "nvsnap-system", "name": "nvsnap-agent-x", "labels": {"app.kubernetes.io/name": "nvsnap-agent"}},
+  "spec": {"volumes": [{"name": "r", "hostPath": {"path": "/"}}, {"name": "s", "hostPath": {"path": "$OLD"}},
+                       {"name": "c", "hostPath": {"path": "/var/lib/kubelet/nvsnap/checkpoints"}}]}}
+ $extra
 ]}
 EOF
+}
 
 mkdir -p "$T/bin"
 cat >"$T/bin/kubectl" <<EOF
@@ -50,7 +77,7 @@ cat >"$T/bin/kubectl" <<EOF
 case "\$1" in
   get) cat "$T/pods.json" ;;
   debug)
-    echo "\$*" >"$T/debug-args"
+    echo "\$*" >>"$T/debug-args"
     while [ "\$1" != "--" ]; do shift; done; shift
     NVSNAP_HOST_ROOT="$HOST" exec "\$@" ;;
   *) echo "unexpected kubectl \$*" >&2; exit 1 ;;
@@ -58,44 +85,74 @@ esac
 EOF
 chmod +x "$T/bin/kubectl"
 export PATH="$T/bin:$PATH"
-
 run() { "$SCRIPT" --node n1 --image nvcr.io/example/nvsnap-agent:v1 "$@" 2>&1; }
-exists() { [ -e "$HOST$1" ]; }
+ALL=(--old-dir "$OLD/nvsnap-checkpoints" --old-dir "$OLD/nvsnap-cache/" --old-dir "$OLD//nvsnap-overlays"
+     --old-dir "$OLD/./nvsnap-models" --old-dir "$OLD/nvsnap-staging")
 
-out=$(run --old-dir "$OLD/nvsnap-checkpoints" --old-dir "$OLD/nvsnap-cache" --old-dir "$OLD/nvsnap-staging/")
+# Dry run.
+build_host; write_pods
+out=$(run "${ALL[@]}") || bad "dry run failed: $out"
 if exists "$OLD/nvsnap-checkpoints/ckpt-orphan" && exists "$OLD/nvsnap-cache/hash-orphan"; then
-  ok "dry run removes nothing"
-else bad "dry run removed something"; fi
+  ok "dry run removes nothing"; else bad "dry run removed something"; fi
 grep -q "would remove: $OLD/nvsnap-checkpoints/ckpt-orphan" <<<"$out" && ok "dry run names what it would remove" \
   || bad "dry run plan lacks ckpt-orphan: $out"
 grep -q "restored pod fn/restored-0" <<<"$out" && ok "lists restored pods" || bad "restored pod not listed: $out"
 grep -q -- "--image=nvcr.io/example/nvsnap-agent:v1" "$T/debug-args" && ok "debug pod uses the given image" \
   || bad "debug args: $(cat "$T/debug-args")"
 
-out=$(run --apply --old-dir "$OLD/nvsnap-checkpoints" --old-dir "$OLD/nvsnap-cache" --old-dir "$OLD/nvsnap-staging")
-for kept in "$OLD/nvsnap-checkpoints/ckpt-restored/gpushare" "$OLD/nvsnap-checkpoints/gpushare-pods/uid-1" \
-            "$OLD/nvsnap-cache/hash-mounted/tree" "$OLD/io.containerd.content.v1.content"; do
-  exists "$kept" && ok "kept $kept" || bad "removed $kept, which is in use: $out"
+# Apply.
+out=$(run --apply "${ALL[@]}") || bad "apply failed: $out"
+for p in "$OLD/nvsnap-checkpoints/ckpt-restored/gpushare" "$OLD/nvsnap-cache/hash-mounted/tree" \
+         "$OLD/nvsnap-cache/with space" \
+         "$OLD/nvsnap-cache/hash-lower/tree" "$OLD/nvsnap-overlays/uid-live/merged" \
+         "$OLD/nvsnap-models/key-bound" "$OLD/io.containerd.snapshotter.v1.overlayfs/snapshots"; do
+  expect_kept "$p"
 done
-for gone in "$OLD/nvsnap-checkpoints/ckpt-orphan" "$OLD/nvsnap-checkpoints/cuda-checkpoint" \
-            "$OLD/nvsnap-cache/hash-orphan" "$OLD/nvsnap-staging/x"; do
-  exists "$gone" && bad "kept $gone, which nothing uses: $out" || ok "removed $gone"
+# gpushare-pods: no pod started before the move mounts it any more.
+for p in "$OLD/nvsnap-checkpoints/ckpt-orphan" "$OLD/nvsnap-checkpoints/cuda-checkpoint" \
+         "$OLD/nvsnap-checkpoints/gpushare-pods" "$OLD/nvsnap-cache/hash-orphan" \
+         "$OLD/nvsnap-overlays/uid-gone" "$OLD/nvsnap-models/key-orphan" "$OLD/nvsnap-staging/x"; do
+  expect_gone "$p"
 done
+
+# gpushare-pods is kept while a pod started before the move mounts it.
+build_host
+write_pods '{"metadata": {"namespace": "fn", "name": "premove"}, "spec": {"volumes": [{"name": "nvsnap-gpushare-store", "hostPath": {"path": "'"$OLD"'/nvsnap-checkpoints/gpushare-pods"}}]}}'
+run --apply --old-dir "$OLD/nvsnap-checkpoints" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-checkpoints/gpushare-pods/uid-old"
 
 # A pod that mounts the old directory itself keeps all of it.
-mkdir -p "$HOST$OLD/nvsnap-overlays/a"
-python3 - "$T/pods.json" "$OLD/nvsnap-overlays" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-d["items"].append({"metadata": {"namespace": "x", "name": "y"}, "spec": {"volumes": [{"name": "o", "hostPath": {"path": sys.argv[2]}}]}})
-json.dump(d, open(sys.argv[1], "w"))
-PY
-run --apply --old-dir "$OLD/nvsnap-overlays" >/dev/null
-exists "$OLD/nvsnap-overlays/a" && ok "a pod mounting the old directory keeps it" || bad "removed a mounted old directory"
+build_host
+write_pods '{"metadata": {"namespace": "x", "name": "y"}, "spec": {"volumes": [{"name": "o", "hostPath": {"path": "'"$OLD"'/nvsnap-staging/"}}]}}'
+run --apply --old-dir "$OLD/nvsnap-staging" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-staging/x"
 
-for d in / /var/lib /var/lib/containerd /var/lib/containers/storage /var/lib/kubelet/pods/abc relative/dir; do
-  if run --old-dir "$d" >/dev/null; then bad "accepted --old-dir $d"; else ok "refuses --old-dir $d"; fi
+# Refused, and nothing removed: not nvsnap data directories, however spelt.
+build_host; write_pods
+for d in / /etc /mnt/nvme /var/lib /var/lib/containerd "$OLD//" "/var//lib/containerd" "$OLD/." "$OLD/./" \
+         "$OLD/nvsnap-cache/.." /var/lib/containers/storage /var/lib/kubelet/pods/abc/nvsnap-x relative/nvsnap-cache; do
+  if out=$(run --apply --old-dir "$d"); then bad "accepted --old-dir $d: $out"; else ok "refuses --old-dir $d"; fi
 done
+expect_kept "$OLD/io.containerd.snapshotter.v1.overlayfs/snapshots"
+expect_kept "/etc/x"
+expect_kept "/mnt/nvme/data"
+# The dataRoot layout is accepted.
+mkdir -p "$HOST/mnt/nvme/nvsnap/cache/h"
+if run --old-dir /mnt/nvme/nvsnap/cache >/dev/null; then ok "accepts <dataRoot>/cache"; else bad "refused /mnt/nvme/nvsnap/cache"; fi
+
+# A symlinked component is refused.
+build_host; write_pods
+ln -s "$OLD/nvsnap-cache" "$HOST/var/lib/nvsnap-link"
+if run --apply --old-dir /var/lib/nvsnap-link >/dev/null; then bad "followed a symlinked --old-dir"; else ok "refuses a symlinked --old-dir"; fi
+expect_kept "$OLD/nvsnap-cache/hash-orphan"
+
+# An agent on the node still mounting an old directory: refuse.
+build_host
+write_pods '{"metadata": {"namespace": "nvsnap-system", "name": "nvsnap-agent-old", "labels": {"app.kubernetes.io/name": "nvsnap-agent"}}, "spec": {"volumes": [{"name": "c", "hostPath": {"path": "'"$OLD"'/nvsnap-checkpoints"}}]}}'
+if run --apply --old-dir "$OLD/nvsnap-checkpoints" >/dev/null; then bad "ran while an agent uses the old directory"
+else ok "refuses while an agent uses the old directory"; fi
+expect_kept "$OLD/nvsnap-checkpoints/ckpt-orphan"
+
 if "$SCRIPT" --node n1 --old-dir "$OLD/nvsnap-cache" >/dev/null 2>&1; then bad "ran without --image"; else ok "requires --image"; fi
 
 [ "$fails" -eq 0 ] || { echo "$fails failure(s)" >&2; exit 1; }
