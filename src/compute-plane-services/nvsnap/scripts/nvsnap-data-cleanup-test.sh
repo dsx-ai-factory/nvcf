@@ -79,6 +79,9 @@ case "\$1" in
   debug)
     echo "\$*" >>"$T/debug-args"
     while [ "\$1" != "--" ]; do shift; done; shift
+    if [ -e "$T/truncate" ]; then
+      NVSNAP_HOST_ROOT="$HOST" "\$@" | sed '\$d'; exit "\${PIPESTATUS[0]}"
+    fi
     NVSNAP_HOST_ROOT="$HOST" exec "\$@" ;;
   *) echo "unexpected kubectl \$*" >&2; exit 1 ;;
 esac
@@ -154,6 +157,33 @@ else ok "refuses while an agent uses the old directory"; fi
 expect_kept "$OLD/nvsnap-checkpoints/ckpt-orphan"
 
 if "$SCRIPT" --node n1 --old-dir "$OLD/nvsnap-cache" >/dev/null 2>&1; then bad "ran without --image"; else ok "requires --image"; fi
+
+# N1: an incomplete node listing fails closed. A mount table without the
+# root mount, or a listing cut short (no END marker last), removes nothing.
+build_host; write_pods
+sed -i '1d' "$HOST/proc/1/mountinfo"
+if run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null; then bad "ran with a mount table lacking the root mount"
+else ok "refuses a mount table without the root mount"; fi
+expect_kept "$OLD/nvsnap-cache/hash-orphan"
+build_host; write_pods
+touch "$T/truncate"
+if run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null; then bad "ran on a listing cut short"
+else ok "refuses a listing without its END marker"; fi
+rm -f "$T/truncate"
+expect_kept "$OLD/nvsnap-cache/hash-orphan"
+
+# N4: overlay lowerdir escapes. Newer kernels print ":" in a layer path as
+# "\:" and a backslash as "\\"; layers are split on unescaped ":" only.
+build_host; write_pods
+mkdir -p "$HOST$OLD/nvsnap-cache/h:colon/tree" "$HOST$OLD/nvsnap-cache/h\\back/tree" "$HOST$OLD/nvsnap-cache/h-second"
+cat >>"$HOST/proc/1/mountinfo" <<EOF
+902 22 0:91 / /run/x/merged rw - overlay overlay rw,lowerdir=$OLD/nvsnap-cache/h\\:colon/tree:$OLD/nvsnap-cache/h\\\\back/tree:$OLD/nvsnap-cache/h-second,upperdir=/run/x/u,workdir=/run/x/w
+EOF
+run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-cache/h:colon/tree"
+expect_kept "$OLD/nvsnap-cache/h\\back/tree"
+expect_kept "$OLD/nvsnap-cache/h-second"
+expect_gone "$OLD/nvsnap-cache/hash-orphan"
 
 [ "$fails" -eq 0 ] || { echo "$fails failure(s)" >&2; exit 1; }
 echo "OK — nvsnap-data-cleanup checks passed"

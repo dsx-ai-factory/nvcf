@@ -82,8 +82,33 @@ def norm(p):
 def within(a, b):  # a is b or lies under it
     return a == b or a.startswith(b.rstrip("/") + "/")
 
-def unesc(s):  # mountinfo octal escapes (\040 is a space)
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
+def split_esc(s, sep=None):
+    """Unescapes a mountinfo field and splits it on unescaped sep: octal
+    escapes (\\040 is a space), and a backslash before any other character
+    (newer kernels print ":" in overlay layer paths as "\\:", a backslash
+    as "\\\\")."""
+    parts, cur, i = [], "", 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and re.match(r"[0-7]{3}", s[i + 1:i + 4]):
+            cur += chr(int(s[i + 1:i + 4], 8))
+            i += 4
+            continue
+        if c == "\\" and i + 1 < len(s):
+            cur += s[i + 1]
+            i += 2
+            continue
+        if sep is not None and c == sep:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    parts.append(cur)
+    return parts
+
+def unesc(s):
+    return split_esc(s)[0]
 
 mode, pods_file = sys.argv[1], sys.argv[2]
 dirs = []
@@ -130,9 +155,14 @@ if mode == "dirs":
     sys.exit(0)
 
 # The node listing: "D <dir>", "L <dir>" (a component is a symlink),
-# "E <entry>", "M <mountinfo line>".
+# "E <entry>", "M <mountinfo line>", and "END" last. A listing cut short,
+# or a mount table without the root mount, fails closed: the mount-based
+# keep rules would silently keep nothing.
+lines = sys.stdin.read().rstrip("\n").split("\n")
+if not lines or lines[-1] != "END":
+    sys.exit("the node listing is incomplete (no END marker last); removing nothing")
 entries, mounts = [], []
-for line in sys.stdin.read().split("\n"):
+for line in lines[:-1]:
     tag, _, rest = line.partition(" ")
     if tag == "L":
         sys.exit("refusing --old-dir %s: a component of it is a symlink on the node" % rest)
@@ -147,12 +177,29 @@ for line in sys.stdin.read().split("\n"):
         if " - " in rest:
             sb = rest.split(" - ", 1)[1].split(" ")
             if sb[0] == "overlay" and len(sb) > 2:
-                for o in re.split(r"(?<!\\),", sb[2]):
+                # Options split on unescaped ",", then each layer list on
+                # unescaped ":", unescaping last.
+                opts, cur, i = [], "", 0
+                while i < len(sb[2]):
+                    if sb[2][i] == "\\" and i + 1 < len(sb[2]):
+                        cur += sb[2][i:i + 2]
+                        i += 2
+                        continue
+                    if sb[2][i] == ",":
+                        opts.append(cur)
+                        cur = ""
+                    else:
+                        cur += sb[2][i]
+                    i += 1
+                opts.append(cur)
+                for o in opts:
                     k, _, v = o.partition("=")
                     if k in ("lowerdir", "upperdir", "workdir"):
-                        for path in re.split(r"(?<!\\):", v):
+                        for path in split_esc(v, ":"):
                             if path:
-                                mounts.append((norm(unesc(path)), "overlay %s of %s" % (k, mp)))
+                                mounts.append((norm(path), "overlay %s of %s" % (k, mp)))
+if not any(m == "/" and w.startswith("mountpoint") for m, w in mounts):
+    sys.exit("the node mount table has no root mount; it is incomplete, removing nothing")
 
 whole = {d for d in dirs for h, _ in keep if h == d}
 for d in sorted(whole):
@@ -196,7 +243,8 @@ for d in "$@"; do
     echo "E ${e#"$R"}"
   done
 done
-sed "s/^/M /" "$R/proc/1/mountinfo"
+sed "s/^/M /" "$R/proc/1/mountinfo" || exit 1
+echo END
 '
 LISTING=$(debug "$LIST" "${DIRS[@]}")
 PLAN=$(python3 -c "$PLANNER" plan "$PODS_FILE" "${DIRS[@]}" <<<"$LISTING")
