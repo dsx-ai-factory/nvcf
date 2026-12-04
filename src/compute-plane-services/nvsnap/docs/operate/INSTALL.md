@@ -178,15 +178,18 @@ Record the output and the choice in the change.
 ### Guards
 
 - **The chart** requires `agent.dataRoot` unless every override is set, and
-  refuses one that is relative or under `/var/lib/containerd`,
-  `/var/lib/containers` or `agent.hostPaths.containerdStorage`.
+  refuses it, or any override that is set, when relative or under
+  `/var/lib/containerd`, `/var/lib/containers` or
+  `agent.hostPaths.containerdStorage`.
   `scripts/test-helm-chart.sh` (check 8, CI workflow `nvsnap chart`) fails if
   the example values put a data path outside `/var/lib/kubelet`, or a path
   disagrees between its volume, mount, flag and env.
 - **The agent**, before it starts anything, compares the filesystem of each
-  data directory with that of the configured runtime's image storage
-  (`agent.hostPaths.containerdStorage`, env `NVSNAP_IMAGE_STORAGE_DIR`) and of
-  `/var/lib/kubelet`, symlinks resolved as on the host
+  data directory with that of the runtime's image storage (the configured
+  `agent.hostPaths.containerdStorage`, env `NVSNAP_IMAGE_STORAGE_DIR`, and
+  `/var/lib/containerd` and `/var/lib/containers/storage`, each counted when
+  it holds runtime storage) and of `/var/lib/kubelet`, symlinks resolved as
+  on the host
   (`internal/agent/data_fs_guard.go`). A data directory on the image
   filesystem, where that filesystem is not also the kubelet's, keeps the agent
   from running: it logs the paths at error, serves `/metrics`, answers
@@ -200,6 +203,10 @@ Record the output and the choice in the change.
   filesystem than a separate image filesystem.
 - **The escape hatch** `agent.allowDataOnImageFs=true` lets both through, for
   dev setups only.
+- **Not caught:** the agent compares filesystems by device (st_dev). btrfs
+  subvolumes and ZFS datasets each have their own while sharing one pool, so
+  data in another subvolume or dataset of the image filesystem's pool passes;
+  the layout check above is the guard there.
 
 **Agent image:** the guard needs an agent image built with it (first release
 after this chart change; tag to be filled in at release). Older images ignore
@@ -209,9 +216,9 @@ its environment variables and run without it; the probes work with any image.
 
 An upgrade with `--reuse-values` carries the previous chart's default paths
 (`/var/lib/containerd/nvsnap-*`, `/var/lib/containers/nvsnap-model-cache`) as
-explicit values: nothing moves. If those paths are on an image volume of its
-own, the agents stop at the guard until the data moves. To move it, upgrade
-with `--reset-then-reuse-values` (Helm 3.14 or later), which takes the new
+explicit values, and the chart refuses those: the upgrade fails, naming the
+key, and nothing changes on the cluster. Upgrade with
+`--reset-then-reuse-values` (Helm 3.14 or later), which takes the new
 chart's defaults (no per-path keys) and your own values, and set
 `agent.dataRoot`:
 
@@ -221,7 +228,15 @@ helm upgrade nvsnap deploy/helm/nvsnap --namespace nvsnap-system \
 ```
 
 If you set per-path keys yourself, remove them (`--set agent.hostPaths.checkpoints=`
-and so on) or they keep winning.
+and so on) or they keep winning; one under the runtime's storage fails the
+render. Only a dev setup keeps the old paths, with
+`agent.allowDataOnImageFs=true`.
+
+**Pods admitted before the move** mount their gpushare store from the old
+checkpoint directory, which the agent no longer uses: a capture of such a
+pod is refused (preflight check `gpushare-store`, "recreate the pod"), and
+its store is freed by the cleanup below, not by the agent. Roll the
+workloads after the move to capture them again.
 
 Moving the paths orphans what the old directories hold: existing checkpoints,
 caches and model-cache copies are not found at the new paths, so the next
@@ -232,13 +247,23 @@ no checkpoint at the path it mounts and starts cold. Expect cold starts until
 the roll ends.
 
 After every agent runs at the new paths, free the old directories node by
-node with `scripts/nvsnap-data-cleanup.sh`. It reads what is in use from the
-node's pods (their hostPath volumes; restored pods' binds are in their own
-mount namespaces, so a host mount table does not show them) and keeps those
-entries and every `gpushare-pods/` (the live GPU memory stores of pods
-restored before the move). Pass the old directories as the previous release
-had them (`helm get values nvsnap -n nvsnap-system --all --revision <previous>`),
-and the agent image from your registry for the node shell:
+node with `scripts/nvsnap-data-cleanup.sh`. It accepts only nvsnap data
+directories (named `nvsnap-*`, or `<dataRoot>/checkpoints` and its
+siblings), refuses while an agent on the node still mounts one, and keeps
+each entry that is in use:
+
+- named by a hostPath of a pod on the node (restored pods' binds are in
+  their own mount namespaces, so they are read from the pods): a restored
+  pod's checkpoint and store, and `gpushare-pods/` while a pod admitted
+  before the move mounts it;
+- holding a mountpoint, or used as an overlay lowerdir, upperdir or workdir,
+  in the host's mount table (live restore overlays, whose lowerdir is in the
+  cache; model volume binds).
+
+It removes the rest with `rm -rf --one-file-system`. Pass the old
+directories as the previous release had them
+(`helm get values nvsnap -n nvsnap-system --all --revision <previous>`), and
+the agent image from your registry for the node shell:
 
 ```bash
 scripts/nvsnap-data-cleanup.sh --node <node> --image <registry>/nvsnap-agent:<tag> \
