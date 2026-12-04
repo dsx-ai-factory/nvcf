@@ -278,8 +278,8 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 	// allows the traffic cannot be changed by a CIDR rule.
 	// Order matters: the cheap checks short-circuit the additional
 	// NetworkPolicy List call.
-	ipBlock := (!egressOK && !allPodsHaveIPs(dstPods) && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
-		(!ingressOK && !allPodsHaveIPs(srcPods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
+	ipBlock := (!egressOK && !allPodsHaveIPs(dstPods.Pods) && hasIPBlockPeers(ctx, client, srcNS, networkingv1.PolicyTypeEgress)) ||
+		(!ingressOK && !allPodsHaveIPs(srcPods.Pods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
 
 	var reason string
 	if !egressOK && !ingressOK {
@@ -300,8 +300,10 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 	}
 }
 
-// egressAllowsTraffic returns true when every source pod in srcPods is
-// permitted to send traffic to every destination pod in dstPods on port/proto.
+// egressAllowsTraffic returns true when the source pods in srcPods are
+// permitted to send traffic to the destination pods in dstPods on port/proto.
+// See policiesAllowTraffic for how endpoints without a pod selector are
+// quantified.
 //
 // Kubernetes semantics: if no egress policy selects the pod, all egress is
 // allowed. Once any egress policy selects the pod, only explicitly allowed
@@ -310,8 +312,8 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 // IPBlock (CIDR) rules are evaluated against the IPs of each destination pod.
 func egressAllowsTraffic(
 	ctx context.Context, client kubernetes.Interface,
-	srcNS string, srcPods []podLabels,
-	dstNSLabels map[string]string, dstPods []podLabels,
+	srcNS string, srcPods endpointPods,
+	dstNSLabels map[string]string, dstPods endpointPods,
 	port int, proto corev1.Protocol,
 ) bool {
 	return policiesAllowTraffic(ctx, client, srcNS, srcPods, dstPods,
@@ -326,8 +328,10 @@ func egressAllowsTraffic(
 		})
 }
 
-// ingressAllowsTraffic returns true when every destination pod in dstPods is
-// permitted to receive traffic from every source pod in srcPods on port/proto.
+// ingressAllowsTraffic returns true when the destination pods in dstPods are
+// permitted to receive traffic from the source pods in srcPods on port/proto.
+// See policiesAllowTraffic for how endpoints without a pod selector are
+// quantified.
 //
 // Kubernetes semantics: if no ingress policy selects the pod, all ingress is
 // allowed. Once any ingress policy selects the pod, only explicitly allowed
@@ -336,8 +340,8 @@ func egressAllowsTraffic(
 // IPBlock (CIDR) rules are evaluated against the IPs of each source pod.
 func ingressAllowsTraffic(
 	ctx context.Context, client kubernetes.Interface,
-	dstNS string, dstPods []podLabels,
-	srcNSLabels map[string]string, srcPods []podLabels,
+	dstNS string, dstPods endpointPods,
+	srcNSLabels map[string]string, srcPods endpointPods,
 	port int, proto corev1.Protocol,
 ) bool {
 	return policiesAllowTraffic(ctx, client, dstNS, dstPods, srcPods,
@@ -353,9 +357,11 @@ func ingressAllowsTraffic(
 }
 
 // policiesAllowTraffic is the shared logic for both egress and ingress
-// checks. It lists NetworkPolicies in the namespace once and requires every
-// (local, remote) pod pair to be allowed. For one local pod, traffic is
-// allowed when either:
+// checks. It lists NetworkPolicies in the namespace once and evaluates
+// (local, remote) pod pairs. An endpoint with a pod selector requires every
+// one of its pods to be allowed. An endpoint without a pod selector stands for
+// the whole namespace and passes when any one of its pods is allowed. For one
+// local pod and one remote pod, traffic is allowed when either:
 //   - no policy of policyType can select the pod (not isolated), or
 //   - a policy that definitely selects the pod has a rule matched by
 //     ruleAllows for the remote pod.
@@ -365,7 +371,7 @@ func ingressAllowsTraffic(
 // its allow rules are not credited, so an unknown result fails closed.
 func policiesAllowTraffic(
 	ctx context.Context, client kubernetes.Interface,
-	ns string, localPods, remotePods []podLabels,
+	ns string, localPods, remotePods endpointPods,
 	policyType networkingv1.PolicyType,
 	ruleAllows func(*networkingv1.NetworkPolicy, podLabels) bool,
 ) bool {
@@ -375,7 +381,7 @@ func policiesAllowTraffic(
 		return false
 	}
 
-	for _, local := range localPods {
+	return localPods.allowed(func(local podLabels) bool {
 		isolated := false
 		var selecting []*networkingv1.NetworkPolicy
 		for i := range policies.Items {
@@ -393,15 +399,12 @@ func policiesAllowTraffic(
 			}
 		}
 		if !isolated {
-			continue
+			return true
 		}
-		for _, remote := range remotePods {
-			if !anyPolicyAllows(selecting, remote, ruleAllows) {
-				return false
-			}
-		}
-	}
-	return true
+		return remotePods.allowed(func(remote podLabels) bool {
+			return anyPolicyAllows(selecting, remote, ruleAllows)
+		})
+	})
 }
 
 func anyPolicyAllows(
@@ -616,6 +619,25 @@ type podLabels struct {
 	IPs     []string
 }
 
+// endpointPods is the set of pods one configured endpoint resolves to.
+type endpointPods struct {
+	Pods []podLabels
+	// AnyPod is true when the endpoint has no pod selector. The endpoint then
+	// stands for its namespace, and it passes when any one of its pods passes.
+	AnyPod bool
+}
+
+// allowed reports whether the endpoint passes: any pod passes when AnyPod is
+// set, otherwise every pod passes.
+func (e endpointPods) allowed(podAllowed func(podLabels) bool) bool {
+	for _, p := range e.Pods {
+		if podAllowed(p) == e.AnyPod {
+			return e.AnyPod
+		}
+	}
+	return !e.AnyPod
+}
+
 // selectorMatchResult is the outcome of evaluating a label selector against
 // a possibly partial label set.
 type selectorMatchResult int
@@ -628,10 +650,17 @@ const (
 
 // endpointPodLabels resolves the label sets of the pods an endpoint selects.
 // Live (non-terminated) pods in ns that match selector are used, deduplicated
-// by label set. When no live pod matches, the configured selector is returned
-// as a single partial label set so the static check still runs and treats
-// labels it cannot see as unknown.
+// by label set and IPs. When no live pod matches, the configured selector is
+// returned as a single partial label set so the static check still runs and
+// treats labels it cannot see as unknown. An empty selector sets AnyPod.
 func endpointPodLabels(
+	ctx context.Context, client kubernetes.Interface,
+	ns string, selector map[string]string,
+) endpointPods {
+	return endpointPods{Pods: endpointPodLabelSets(ctx, client, ns, selector), AnyPod: len(selector) == 0}
+}
+
+func endpointPodLabelSets(
 	ctx context.Context, client kubernetes.Interface,
 	ns string, selector map[string]string,
 ) []podLabels {

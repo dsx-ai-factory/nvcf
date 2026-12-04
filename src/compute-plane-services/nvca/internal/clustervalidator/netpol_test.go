@@ -64,8 +64,8 @@ func makeNetworkPolicy(
 
 // configuredPods models an endpoint with no live pods, where only the
 // configured selector is known.
-func configuredPods(sel map[string]string) []podLabels {
-	return []podLabels{{Labels: sel, Partial: true}}
+func configuredPods(sel map[string]string) endpointPods {
+	return endpointPods{Pods: []podLabels{{Labels: sel, Partial: true}}, AnyPod: len(sel) == 0}
 }
 
 func makeRunningPod(name, namespace string, podLabels map[string]string) *corev1.Pod {
@@ -1297,7 +1297,7 @@ func TestEndpointPodLabels(t *testing.T) {
 
 	t.Run("falls back to the configured selector without matching pods", func(t *testing.T) {
 		client := fake.NewSimpleClientset(makeRunningPod("other", "ns", map[string]string{"app": "other"}))
-		assert.Equal(t, []podLabels{{Labels: sel, Partial: true}}, endpointPodLabels(ctx, client, "ns", sel))
+		assert.Equal(t, endpointPods{Pods: []podLabels{{Labels: sel, Partial: true}}}, endpointPodLabels(ctx, client, "ns", sel))
 	})
 
 	t.Run("returns deduplicated live label sets and skips finished pods", func(t *testing.T) {
@@ -1310,9 +1310,99 @@ func TestEndpointPodLabels(t *testing.T) {
 			done,
 		)
 		got := endpointPodLabels(ctx, client, "ns", sel)
+		assert.False(t, got.AnyPod)
 		assert.ElementsMatch(t, []podLabels{
 			{Labels: sel},
 			{Labels: map[string]string{"app": "agent", "lockdown": "true"}},
-		}, got)
+		}, got.Pods)
 	})
+
+	t.Run("marks an endpoint without a pod selector as any pod", func(t *testing.T) {
+		client := fake.NewSimpleClientset(makeRunningPod("a", "ns", sel))
+		assert.True(t, endpointPodLabels(ctx, client, "ns", nil).AnyPod)
+	})
+}
+
+func TestCheckDirection_EmptyEndpointSelectorPassesWhenAnyPodIsAllowed(t *testing.T) {
+	ctx := context.Background()
+	port := intstr.FromInt32(8080)
+	apiSel := map[string]string{"app": "api"}
+	lockdownEgress := makeNetworkPolicy("lockdown", "src-ns",
+		map[string]string{"lockdown": "true"},
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{})
+	egressToAPIPodsOnly := makeNetworkPolicy("egress-api", "src-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{{
+			To: []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: nsSelector("dst-ns"),
+				PodSelector:       &metav1.LabelSelector{MatchLabels: apiSel},
+			}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: protocolPtr(corev1.ProtocolTCP), Port: &port}},
+		}})
+
+	tests := []struct {
+		name        string
+		srcSel      map[string]string
+		dstSel      map[string]string
+		objects     []runtime.Object
+		wantAllowed bool
+	}{
+		{
+			name:   "empty source selector passes when one source pod is allowed",
+			srcSel: nil,
+			dstSel: apiSel,
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", map[string]string{"app": "agent"}),
+				makeRunningPod("agent-1", "src-ns", map[string]string{"app": "agent", "lockdown": "true"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: true,
+		},
+		{
+			name:   "empty source selector fails when no source pod is allowed",
+			srcSel: nil,
+			dstSel: apiSel,
+			objects: []runtime.Object{
+				makeRunningPod("agent-1", "src-ns", map[string]string{"app": "agent", "lockdown": "true"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: false,
+		},
+		{
+			name:   "empty destination selector passes when one destination pod is allowed",
+			srcSel: map[string]string{"app": "agent"},
+			dstSel: nil,
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", map[string]string{"app": "agent"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				makeRunningPod("other-0", "dst-ns", map[string]string{"app": "other"}),
+				egressToAPIPodsOnly,
+			},
+			wantAllowed: true,
+		},
+		{
+			name:   "non-empty selector still requires every selected pod",
+			srcSel: map[string]string{"app": "agent"},
+			dstSel: apiSel,
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", map[string]string{"app": "agent"}),
+				makeRunningPod("agent-1", "src-ns", map[string]string{"app": "agent", "lockdown": "true"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := append([]runtime.Object{makeNamespace("src-ns"), makeNamespace("dst-ns")}, tt.objects...)
+			client := fake.NewSimpleClientset(objects...)
+			got := checkDirection(ctx, client, "src-ns", tt.srcSel, "dst-ns", tt.dstSel, 8080, corev1.ProtocolTCP)
+			assert.True(t, got.Evaluated, got.Reason)
+			assert.Equal(t, tt.wantAllowed, got.Allowed, got.Reason)
+		})
+	}
 }
