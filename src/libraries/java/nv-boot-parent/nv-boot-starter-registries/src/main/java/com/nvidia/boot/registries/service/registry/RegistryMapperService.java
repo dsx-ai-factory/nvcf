@@ -57,8 +57,9 @@ public class RegistryMapperService {
             .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .build();
 
-    private static final Pattern LOCALHOST_REGISTRY_PATTERN =
-            Pattern.compile("localhost-[^:]+:");
+    // Only the alias hostname is matched case-insensitively.
+    private static final Pattern LOCALHOST_REGISTRY_PATTERN = Pattern.compile(
+            "^(?<scheme>http[\\w+.-]*://)?(?i:localhost-[\\w-]+)|localhost-[^:]+(?=:)");
     private static final String ISO8601_BASIC_FORMAT = "yyyyMMdd'T'HHmmss'Z'";
     private static final String SHORT_DATE_FORMAT = "yyyyMMdd";
 
@@ -335,8 +336,8 @@ public class RegistryMapperService {
         // as the baseUrl. For example, localhost-ngc:<port>, localhost-docker:<port>,
         // etc. When using the baseUrl, we remove the `-<registry-key>` part so that
         // the client can communicate with the registry-specific mock server.
-        return baseUrl.contains("localhost-")
-                ? LOCALHOST_REGISTRY_PATTERN.matcher(baseUrl).replaceAll("localhost:")
+        return isLocalOverride(baseUrl)
+                ? LOCALHOST_REGISTRY_PATTERN.matcher(baseUrl).replaceAll("${scheme}localhost")
                 : baseUrl;
     }
 }

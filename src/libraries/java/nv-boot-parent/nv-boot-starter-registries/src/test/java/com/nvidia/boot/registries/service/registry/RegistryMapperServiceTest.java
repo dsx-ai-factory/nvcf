@@ -333,6 +333,7 @@ class RegistryMapperServiceTest {
         return Stream.of(
                 // Normal URLs
                 Arguments.of("https://registry.io", "https://registry.io"),
+                Arguments.of("https://registry.io/localhost-acr:9107", "https://registry.io/localhost-acr:9107"),
 
                 // Localhost patterns
                 Arguments.of("localhost-ngc:9100", "localhost:9100"),
@@ -376,6 +377,10 @@ class RegistryMapperServiceTest {
         return Stream.of(
                 Arguments.of("localhost-ngc:9100", "localhost:9100"),
                 Arguments.of("http://localhost-docker:9105", "http://localhost:9105"),
+                Arguments.of("http://LOCALHOST-acr:9107", "http://localhost:9107"),
+                Arguments.of("http://LOCALHOST-acr:9107/path/LOCALHOST-docker:9105",
+                             "http://localhost:9107/path/LOCALHOST-docker:9105"),
+                Arguments.of("https://localhost-acr", "https://localhost"),
                 Arguments.of("localhost-acr:9200", "localhost:9200"),
                 Arguments.of("localhost-test-123:8080", "localhost:8080")
         );
