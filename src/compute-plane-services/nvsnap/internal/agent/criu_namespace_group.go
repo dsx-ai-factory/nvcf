@@ -16,7 +16,8 @@ package agent
 // one group: every GPU pod of it, in a stable order (by PodClique, then the
 // pod's index in it), with the companions their connections find
 // (discoverCompanions over every GPU member). Its leader is decode rank 0
-// (pod 0 of replica 0 of a scaling group), else the first pod in that order.
+// (pod 0 of replica 0 of a scaling group), else a prefill scaling group's
+// rank 0, else the first pod in that order.
 // Only the leader decides and captures; the other GPU pods stay held
 // (capture_hold.go) until it does, and start no capture of their own (no
 // identity-pool record of a prefill pod). The shared-companions guards,
@@ -26,7 +27,12 @@ package agent
 // The trigger (namespaceGroupWanted) is narrow on purpose: an sr-* function
 // namespace with the platform's function label, whose GPU pods are all
 // Grove PodClique pods, at least two of them use NIXL, and they run more
-// than one role. Anything else keeps today's rules.
+// than one role. Anything else keeps today's rules. A namespace that does
+// not qualify yet while a PodClique with GPUs still runs fewer pods than it
+// wants (its other roles not created yet) is not told
+// (namespaceGroupPending): its pods stay held, for at most
+// namespaceGroupCompleteWait after each is warm, rather than be decided
+// as lone pods.
 //
 // A namespace counts its GPU pods being deleted, but not ended, as long as
 // no pod has taken their slot: while a captured instance is torn down (its
@@ -62,6 +68,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -408,8 +415,60 @@ func (c *criuAutoRestorer) namespaceGroupCaptured(ctx context.Context, g *namesp
 	if err != nil {
 		return false
 	}
-	return !c.groupRecaptures(ctx, prev.Data) &&
-		!(replaceableRecord(prev.Data, time.Now()) && len(processConfigChanged(prev.Data, g.members, len(g.members), nil)) > 0)
+	changed := len(processConfigChanged(prev.Data, g.members, len(g.members), nil)) > 0 || namespaceGroupSlotsChanged(prev.Data, g)
+	return !c.groupRecaptures(ctx, prev.Data) && (!replaceableRecord(prev.Data, time.Now()) || !changed)
+}
+
+// namespaceGroupSlotsChanged reports whether record d, a namespace
+// group's, names another slot for a GPU rank than g has (a PodClique
+// renamed with its configuration kept). A record that names none (claimed,
+// not yet captured) has not changed.
+func namespaceGroupSlotsChanged(d map[string]string, g *namespaceGroup) bool {
+	for i, s := range g.slots {
+		if prev, ok := d[fmt.Sprintf(rankSlotKey, i)]; ok && prev != s.String() {
+			return true
+		}
+	}
+	return false
+}
+
+// namespaceGroupPending returns an error while namespace group verdict "no
+// group" for pod is not final yet: the namespace could be one (an NVCF
+// function namespace whose GPU pods, gpu, are all Grove PodClique pods),
+// and a PodClique with GPUs runs fewer pods than it wants, so a role may
+// still come. Bounded: once pod has been warm namespaceGroupCompleteWait,
+// the verdict is final. Fail closed: PodCliques that cannot be read leave
+// it pending.
+func (a *Agent) namespaceGroupPending(ctx context.Context, pod *corev1.Pod, nsLabels map[string]string, gpu []*corev1.Pod) error {
+	if !strings.HasPrefix(criuScopeOf(pod.Namespace, nsLabels), "function-version/") {
+		return nil
+	}
+	running := map[string]int{}
+	for _, p := range gpu {
+		s, ok := podCliqueSlot(p)
+		if !ok {
+			return nil
+		}
+		running[s.template]++
+	}
+	if since, warm := capturehold.WarmSince(pod); warm && time.Since(since) > namespaceGroupCompleteWait {
+		return nil
+	}
+	cliques, err := a.groveCliqueReplicas(ctx, pod.Namespace)
+	if err != nil {
+		return fmt.Errorf("whether the namespace is one group: %w", err)
+	}
+	names := make([]string, 0, len(cliques))
+	for name := range cliques {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if cl := cliques[name]; cl.gpu && running[name] < cl.replicas {
+			return fmt.Errorf("PodClique %s runs %d of its %d GPU pods, so whether the namespace is one group is not known yet", name, running[name], cl.replicas)
+		}
+	}
+	return nil
 }
 
 // namespaceGroupEntry is a namespace's group as read for one pod's event:
@@ -448,18 +507,32 @@ func (a *Agent) namespaceGroupCached(ctx context.Context, pod *corev1.Pod) (*nam
 	if err != nil {
 		return nil, err
 	}
+	gpu := presentGPUPods(list.Items)
 	e := namespaceGroupEntry{gpu: map[string]bool{}, at: time.Now()}
-	for _, p := range presentGPUPods(list.Items) {
+	for _, p := range gpu {
 		e.gpu[string(p.UID)] = true
 	}
 	if g != nil {
 		// The group pod belongs to is the namespace's, whichever pod asks.
 		e.g = g
-	} else if labels, lerr := a.namespaceLabels(ctx, pod.Namespace); lerr == nil && !namespaceGroupWanted(pod.Namespace, labels, presentGPUPods(list.Items)) {
+	} else if labels, lerr := a.namespaceLabels(ctx, pod.Namespace); lerr == nil && !namespaceGroupWanted(pod.Namespace, labels, gpu) {
+		// No group, unless the namespace still comes up: then nothing is
+		// decided, and nothing cached.
+		if err := a.namespaceGroupPending(ctx, pod, labels, gpu); err != nil {
+			return nil, err
+		}
 		e.g = nil
 	} else {
 		return nil, nil // pod alone lost its slot: not cached
 	}
+	// Entries past their use are dropped, so namespaces that are gone
+	// are not kept.
+	namespaceGroupCache.Range(func(k, v any) bool {
+		if time.Since(v.(namespaceGroupEntry).at) >= namespaceGroupCacheTTL {
+			namespaceGroupCache.Delete(k)
+		}
+		return true
+	})
 	namespaceGroupCache.Store(pod.Namespace, e)
 	return g, nil
 }

@@ -873,6 +873,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		if nsg != nil && namespaceGroupCompanionsChanged(data, uris[len(ranks):]) {
 			return []string{"the namespace's companions"}
 		}
+		if nsg != nil && namespaceGroupSlotsChanged(data, nsg) {
+			return []string{"the namespace's PodClique slots"}
+		}
 		return processConfigChanged(data, members0, len(ranks), companionContainers)
 	}
 	reconfigured := func(data map[string]string) bool {
@@ -1072,7 +1075,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			}
 		}
 	}
-	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
+	dump := c.checkpointInstance
+	if c.checkpoint != nil {
+		dump = c.checkpoint
+	}
+	results, stopped, err := dump(cctx, ranks, companions, companionContainers, log)
 	data := record.Data
 	if err != nil {
 		log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
@@ -1086,7 +1093,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			companionContainers: companionContainers, gpushare: c.a.gpushareEnabledFor(ranks[0]),
 			serviceAddrs: aliases, registrations: registrations, namespaceGroup: nsg, companionURIs: uris[len(ranks):],
 		}, log)
-		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
+		if nsg != nil {
+			// TODO(namespace group restore): no restore of a namespace group
+			// is built yet (criu_namespace_group.go).
+			log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; no namespace group restore is built yet, so nothing restores from it")
+		} else {
+			log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
+		}
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
