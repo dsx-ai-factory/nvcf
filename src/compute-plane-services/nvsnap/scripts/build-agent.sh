@@ -492,7 +492,7 @@ sync_versions() {
         # Restore manifests reference the agent's checkpoint hostPath.
         case "$(basename "$manifest")" in
             *restore*)
-                sed -i "s|path: /var/lib/.*/checkpoints|path: ${NVSNAP_CHECKPOINT_HOST_PATH}|" "$manifest"
+                sed -i -E "s#path: (\"?)/var/lib/[^\"]*checkpoints#path: \1${NVSNAP_CHECKPOINT_HOST_PATH}#" "$manifest"
                 ;;
         esac
     }
@@ -505,7 +505,7 @@ sync_versions() {
     # Server-side restore templates (used by the REST API + UI).
     for manifest in "${PROJECT_ROOT}"/internal/server/manifests/*restore*.yaml; do
         [ -f "$manifest" ] || continue
-        sed -i "s|path: /var/lib/.*/checkpoints|path: ${NVSNAP_CHECKPOINT_HOST_PATH}|" "$manifest"
+        sed -i -E "s#path: (\"?)/var/lib/[^\"]*checkpoints#path: \1${NVSNAP_CHECKPOINT_HOST_PATH}#" "$manifest"
     done
 
     # --- nvsnap-server.yaml: server image ---

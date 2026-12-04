@@ -320,7 +320,7 @@ spec:
   volumes:
     - name: checkpoints
       hostPath:
-        path: {{ .Paths.CheckpointRoot }}
+        path: {{ printf "%q" .Paths.CheckpointRoot }}
         type: Directory
     - name: dev-shm
       emptyDir:
@@ -329,11 +329,11 @@ spec:
 {{- if .GPUShare }}
     - name: nvsnap-gpushare-lib
       hostPath:
-        path: {{ .Paths.BundleRoot }}/nvsnap
+        path: {{ printf "%q" (printf "%s/nvsnap" .Paths.BundleRoot) }}
         type: Directory
     - name: nvsnap-gpushare-store
       hostPath:
-        path: {{ .Paths.CheckpointRoot }}/__CHECKPOINT_ID__/gpushare
+        path: {{ printf "%q" (printf "%s/__CHECKPOINT_ID__/gpushare" .Paths.CheckpointRoot) }}
         type: Directory
 {{- end }}
 
