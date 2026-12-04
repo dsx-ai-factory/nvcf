@@ -496,6 +496,11 @@ func holderPodMismatch(got, want *corev1.PodSpec, token string) string {
 		return "not the holder's image and command"
 	case c.Lifecycle != nil:
 		return "has lifecycle hooks"
+	case c.StartupProbe != nil || !sameProbeHandler(c.LivenessProbe, w.LivenessProbe) ||
+		!sameProbeHandler(c.ReadinessProbe, w.ReadinessProbe):
+		// An exec probe runs in the container next to the writer mount, so
+		// only the holder's own read-only probes are accepted.
+		return "not the holder's probes"
 	case !reflect.DeepEqual(c.SecurityContext, w.SecurityContext):
 		return "not the holder's container security context"
 	case len(c.VolumeDevices) != 0:
@@ -543,4 +548,13 @@ func isServiceAccountTokenVolume(v *corev1.Volume) bool {
 		}
 	}
 	return true
+}
+
+// sameProbeHandler compares what a probe runs. The API server fills in probe
+// timing defaults, so only the handler is compared.
+func sameProbeHandler(got, want *corev1.Probe) bool {
+	if got == nil || want == nil {
+		return got == nil && want == nil
+	}
+	return reflect.DeepEqual(got.ProbeHandler, want.ProbeHandler)
 }

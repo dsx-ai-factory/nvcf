@@ -388,6 +388,18 @@ func TestMountHolderCreate_RefusesAForeignPod(t *testing.T) {
 			p.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{
 				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "true"}}}}
 		},
+		"other liveness probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].LivenessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "touch /dest/x"}}}}
+		},
+		"other readiness probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "touch /dest/x"}}}}
+		},
+		"startup probe": func(p *corev1.Pod) {
+			p.Spec.Containers[0].StartupProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		},
 		"host PID":              func(p *corev1.Pod) { p.Spec.HostPID = true },
 		"other service account": func(p *corev1.Pod) { p.Spec.ServiceAccountName = "builder" },
 		"block device": func(p *corev1.Pod) {

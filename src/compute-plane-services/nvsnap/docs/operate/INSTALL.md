@@ -134,11 +134,14 @@ Agents from before this chart version made L2 writer PVCs (`rwx-<hash>`)
 without the `nvsnap.io/capture-hash` annotation. The current agent does not
 reuse such a PVC, so a capture that an older agent left unfinished fails on
 every retry until its writer PVC is gone. After the rollout, list the writer
-PVCs and delete those whose `HASH` is `<none>`:
+PVCs whose `HASH` is `<none>`. For each one, delete its holder pod first and
+wait for it to go, because a pod still using the claim keeps the PVC from
+being deleted:
 
 ```bash
 kubectl get pvc -A -l nvsnap.io/per-capture=true,nvsnap.io/role=writer \
   -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,HASH:.metadata.annotations.nvsnap\.io/capture-hash'
+kubectl -n <namespace> delete pod -l nvsnap.io/mount-holder=<name> --wait
 kubectl -n <namespace> delete pvc <name>
 ```
 
