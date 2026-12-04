@@ -561,12 +561,14 @@ func TestEachAttemptGivesItsExtensionItsOwnContext(t *testing.T) {
 		return len(contexts)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	exited := make(chan int, 1)
+	var code int
+	done := make(chan struct{})
 	go func() {
-		exited <- run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
+		defer close(done)
+		code = run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
 	}()
 	// Stop run and wait for it even when the test fails before it does.
-	t.Cleanup(func() { cancel(); <-exited })
+	t.Cleanup(func() { cancel(); <-done })
 	deadline := time.Now().Add(5 * time.Second)
 	for attempts() < 2 {
 		if time.Now().After(deadline) {
@@ -597,10 +599,10 @@ func TestEachAttemptGivesItsExtensionItsOwnContext(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	cancel()
-	if code := <-exited; code != 0 {
+	<-done
+	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
-	exited <- 0
 	mu.Lock()
 	final, finalCtx := last, contexts[len(contexts)-1]
 	mu.Unlock()
