@@ -26,26 +26,30 @@
 #
 #     nvsnap_agent_exec_curl "$ns" "$pod" agent -s "$url"
 
+# The helpers that hold the token run in a subshell with tracing off, so a
+# caller's set -x does not print it; the caller's own setting is untouched.
+
 # Print the agent API token, or nothing when auth is not configured.
 # Namespace: explicit argument, else $NAMESPACE, else nvsnap-system.
-nvsnap_agent_token() {
-    local ns="${1:-${NAMESPACE:-nvsnap-system}}"
+nvsnap_agent_token() (
+    { set +x; } 2>/dev/null
+    ns="${1:-${NAMESPACE:-nvsnap-system}}"
     kubectl get secret nvsnap-agent-token -n "$ns" \
         -o jsonpath='{.data.token}' 2>/dev/null | base64 -d 2>/dev/null || true
-}
+)
 
 # Print a curl config (for curl -K -) that sends the token, or nothing when
 # there is no token to send. Backslashes and double quotes are escaped as the
 # config's quoted strings require.
-nvsnap_agent_curl_config() {
-    local token
+nvsnap_agent_curl_config() (
+    { set +x; } 2>/dev/null
     token=$(nvsnap_agent_token "$@")
     if [ -n "$token" ]; then
         token=${token//\\/\\\\}
         token=${token//\"/\\\"}
         printf 'header = "Authorization: Bearer %s"\n' "$token"
     fi
-}
+)
 
 # Run curl in a container of a pod, with the config from
 # nvsnap_agent_curl_config on its stdin. Arguments: namespace, pod,

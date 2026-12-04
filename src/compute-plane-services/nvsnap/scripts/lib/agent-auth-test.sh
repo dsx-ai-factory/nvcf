@@ -93,6 +93,37 @@ else
     bad "test-e2e.sh runs its agent curl through nvsnap_agent_exec_curl"
 fi
 
+echo "under set -x"
+
+# A caller may trace with set -x. The helpers hold the token in variables
+# and print it to curl; none of that may reach the trace on stderr.
+rm -f "$TMP/config"
+(
+    set -x
+    nvsnap_agent_token ns >/dev/null
+    nvsnap_agent_curl_config ns >/dev/null
+    nvsnap_agent_exec_curl ns agent-pod agent -s http://localhost:8081/v1/restore
+    case $- in *x*) echo "still tracing" >&2 ;; esac
+) 2> "$TMP/trace"
+if grep -qF 's3cr3t' "$TMP/trace"; then
+    bad "keeps the token out of the set -x trace"
+else
+    ok "keeps the token out of the set -x trace"
+fi
+if grep -qF 'still tracing' "$TMP/trace" && [ "$(cat "$TMP/config" 2>/dev/null)" = "$want" ]; then
+    ok "leaves the caller tracing, and still gives curl the header"
+else
+    bad "leaves the caller tracing, and still gives curl the header"
+fi
+# checkpoint.sh's agent call handles the config too; it must not keep the
+# token in a variable of its own, where its assignment is traced.
+# shellcheck disable=SC2016 # the pattern matches the literal $auth_config
+if grep -qE 'auth_config=|"\$auth_config"' "$HERE/../checkpoint.sh"; then
+    bad "checkpoint.sh keeps the token in no variable of its own"
+else
+    ok "checkpoint.sh keeps the token in no variable of its own"
+fi
+
 printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/bin/kubectl"
 if [ -z "$(nvsnap_agent_curl_config ns)" ]; then
     ok "prints nothing when the cluster has no token"
