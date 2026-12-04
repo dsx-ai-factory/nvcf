@@ -148,6 +148,7 @@ class AzureRegistryClientTest {
             "myregistry.azurecr.io.example.com",
             "example.com",
             "myregistry.azurecr.io@example.com",
+            "myregistry.azurecr.io/path",
             "example.com#.azurecr.io"
     })
     void getRegistryBaseUrl_WithNonAzureHost_ThrowsBadRequest(String registryHost) {

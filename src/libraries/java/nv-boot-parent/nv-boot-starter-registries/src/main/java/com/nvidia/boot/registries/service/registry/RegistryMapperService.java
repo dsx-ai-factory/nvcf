@@ -140,8 +140,6 @@ public class RegistryMapperService {
         return hostname;
     }
 
-    private static final Pattern PORT_SUFFIX_PATTERN = Pattern.compile(":\\d+$");
-
     /**
      * Returns true only for the Azure Container Registry domain itself or a hostname that
      * ends with it on a DNS label boundary, such as {@code myregistry.azurecr.io}. A port and
@@ -160,18 +158,23 @@ public class RegistryMapperService {
      * carries user info or a path.
      */
     static String toCanonicalHost(String hostname) {
-        if (StringUtils.isBlank(hostname)
-                || StringUtils.containsAny(hostname, '@', '/', '\\')) {
+        if (StringUtils.isBlank(hostname) || hostname.endsWith(":")) {
             return null;
         }
-        var host = hostname.trim().toLowerCase(Locale.ROOT);
-        if (!host.startsWith("[")) {
-            host = PORT_SUFFIX_PATTERN.matcher(host).replaceFirst("");
+        String host;
+        try {
+            var uri = new URI("https://" + hostname);
+            host = uri.getHost();
+            if (host == null || uri.getRawUserInfo() != null || !hostname.equals(uri.getRawAuthority())) {
+                return null;
+            }
+        } catch (URISyntaxException e) {
+            return null;
         }
         if (host.endsWith(".")) {
             host = host.substring(0, host.length() - 1);
         }
-        return host.isEmpty() ? null : host;
+        return host.toLowerCase(Locale.ROOT);
     }
 
     public String toCanaryHostname(String hostname) {
