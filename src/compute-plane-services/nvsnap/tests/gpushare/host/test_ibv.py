@@ -931,6 +931,10 @@ int main(int argc, char **argv)
         unlink(path);
         if (r) return printf("connect: %s\n", rep), 1;
         nvsnap_ibv_open();
+        /* "rollback": then a remap with an exchange it cannot read (a
+         * rollback after the restore), which keeps the peer table. */
+        if (argc > 2 && !strcmp(argv[2], "rollback"))
+            printf("rollback=%d\n", nvsnap_ibv_connect("/nonexistent/ibvmap", rep, sizeof(rep)));
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
         fake_next_qpn(4242);
@@ -951,6 +955,118 @@ int main(int argc, char **argv)
         static char b2[64];
         struct ibv_mr *m2 = ibv_reg_mr(pd, b2, sizeof(b2), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
         printf("reg=%d distinct=%d real_ok=%d\n", m2 != NULL, m2 && m2->rkey != old, m2 && ((struct vmr *)m2)->real->rkey == m2->rkey);
+        return 0;
+    }
+    if (!strcmp(c, "initpair")) {
+        /* qc and qd were both at INIT at the capture (NCCL had not connected
+         * them): neither is in a peer's reconnect. After the restore NCCL
+         * connects them itself, each with the other's number from before. */
+        up(1);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
+        struct ibv_qp *pair[2][2] = { { qc, qd }, { qd, qc } };
+        for (int i = 0; i < 2; i++) {
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+            ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        }
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 3, &gid);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        if (cycle()) return 1;
+        int mod = 0;
+        for (int i = 0; i < 2; i++) {
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
+                                     .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                  .grh = { .dgid = gid, .sgid_index = 3 } } };
+            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
+            mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
+        }
+        memcpy(buf, "ping", 4);
+        memset(buf + 32, 0, 4);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_send_wr w = { .wr_id = 9, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                                 .send_flags = IBV_SEND_SIGNALED, .wr = { .rdma = { (uintptr_t)buf + 32, mr->rkey } } }, *b;
+        qc->context->ops.post_send(qc, &w, &b);
+        struct ibv_wc wc[4];
+        int n = cq->context->ops.poll_cq(cq, 4, wc);
+        printf("modify=%d polled=%d status=%d landed=%d\n", mod, n, n == 1 ? (int)wc[0].status : -1,
+               !memcmp(buf + 32, "ping", 4));
+        return 0;
+    }
+    if (!strcmp(c, "gidswap")) {
+        /* Two GID entries in use on the port, index 3 (RoCE v2) and 4 (RoCE
+         * v1); on the new node their types are the other way round, so the
+         * restore maps 3 -> 4 and 4 -> 3. A connection NCCL makes after the
+         * restore with each index from before gets the entry of its type. */
+        int nd;
+        ibv_get_device_list(&nd);
+        fakes();
+        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V1);
+        up(1);
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 4, &gid);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qe = ibv_create_qp(pd, &ia), *qf = ibv_create_qp(pd, &ia);
+        struct ibv_qp *pair[2][2] = { { qe, qf }, { qf, qe } };
+        for (int i = 0; i < 2; i++) {
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+            ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
+                                     .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                  .grh = { .dgid = gid, .sgid_index = 4 } } };
+            ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
+            ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
+        }
+        fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (cycle()) return 1;
+        int got[2];
+        for (int s = 3; s <= 4; s++) {
+            struct ibv_qp *q = ibv_create_qp(pd, &ia);
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+            ibv_modify_qp(q, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = qa->qp_num,
+                                     .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                  .grh = { .dgid = gid, .sgid_index = s } } };
+            ibv_modify_qp(q, &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            got[s - 3] = fake_qp_sgid(((struct vqp *)q)->real);
+        }
+        printf("restored_a=%d restored_e=%d new_from_3=%d new_from_4=%d\n", fake_qp_sgid(((struct vqp *)qa)->real),
+               fake_qp_sgid(((struct vqp *)qe)->real), got[0], got[1]);
+        return 0;
+    }
+    if (!strcmp(c, "peeronly")) {
+        /* This process had no queue pair at the capture (it connects
+         * lazily), so the remap reconnects nothing; another process on the
+         * port (token 77) sends its rows. how: "nocount", without its key
+         * count row; "short", with a count of 2 and one key row; "ok", whole.
+         * The peer table is published only from a whole exchange. */
+        up(0);
+        pd = ibv_alloc_pd(ctx);
+        mr = ibv_reg_mr(pd, buf, sizeof(buf), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        if (nvsnap_ibv_restore(rep, sizeof(rep))) return printf("restore: %s\n", rep), 1;
+        const char *how = argc > 2 ? argv[2] : "ok";
+        char hex[33], path[] = "/tmp/ibvmapXXXXXX";
+        memset(hex, '5', 32), hex[32] = 0;
+        FILE *f = fdopen(mkstemp(path), "w");
+        fprintf(f, "ibvp:%s:7 %s:8\n", hex, hex);
+        if (!strcmp(how, "short")) fprintf(f, "ibvn:%s:77 2\n", hex);
+        else if (strcmp(how, "nocount")) fprintf(f, "ibvn:%s:77 1\n", hex);
+        fprintf(f, "ibvk:%s:424242 5\nibvq:%s:4242:77 6\n", hex, hex);
+        fclose(f);
+        int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
+        unlink(path);
+        printf("connect=%d\n", r);
+        if (r) printf("connect: %s\n", rep);
         return 0;
     }
     if (!strcmp(c, "failedwc")) {
@@ -1918,6 +2034,33 @@ class Ibv(unittest.TestCase):
         out = self.probe("othercollide")
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
                          "a queue pair or registration got a number another process on the port had before the restore")
+
+    def test_rollback_after_a_restore_keeps_avoiding_numbers_peers_translate(self):
+        out = self.probe("othercollide", "rollback")
+        self.assertEqual(out["rollback"], "0", self.probe_stdout)
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                         "after a remap that could not read its exchange, a new object got a number peers translate")
+
+    def test_queue_pairs_at_init_on_both_ends_at_the_capture_reach_each_other(self):
+        out = self.probe("initpair")
+        self.assertEqual(out["modify"], "0", self.probe_stdout)
+        self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
+                         "NCCL connected two queue pairs restored at INIT with their numbers from before, untranslated")
+
+    def test_swapped_gid_indexes_translate_once(self):
+        out = self.probe("gidswap")
+        self.assertEqual((out["restored_a"], out["restored_e"]), ("4", "3"), out)
+        self.assertEqual((out["new_from_3"], out["new_from_4"]), ("4", "3"),
+                         "a connection made after the restore got a GID index of another RoCE type: %s" % out)
+
+    def test_remap_publishing_only_a_peer_table_checks_its_key_rows(self):
+        self.assertEqual(self.probe("peeronly", "ok")["connect"], "0", self.probe_stdout)
+        out = self.probe("peeronly", "nocount")
+        self.assertNotEqual(out["connect"], "0", "a peer table without its key count row was published")
+        self.assertRegex(self.probe_stdout, r"(?m)^connect: err the verbs exchange has no key count row for port 5{32}$")
+        out = self.probe("peeronly", "short")
+        self.assertNotEqual(out["connect"], "0", "a peer table missing a key row was published")
+        self.assertRegex(self.probe_stdout, r"(?m)^connect: err the verbs exchange has 1 of the 2 key rows for port 5{32}$")
 
     def test_new_registration_never_takes_an_rkey_peers_translate(self):
         out = self.probe("rkeycollide")

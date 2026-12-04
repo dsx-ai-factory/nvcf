@@ -306,9 +306,12 @@ static int map_get(const struct u32map *m, uint32_t k, uint32_t *v)
  * kcount: each sending process's count of its key rows (by its token);
  * nkeys: their sum (64 bits: the counts cannot wrap), the key rows the
  * exchange must hold; qsend: the tokens
- * of the processes that sent queue pair rows (each must send a count). */
+ * of the processes that sent queue pair rows (each must send a count).
+ * iqpns: old -> new of queue pairs captured before NCCL connected them
+ * (ibvi rows), for connections NCCL makes after the restore only: a
+ * reconnect never maps a peer to one (see map_gid). */
 struct rport {
-    union ibv_gid old, cur; uint16_t old_lid, cur_lid; struct u32map keys, qpns; int port;
+    union ibv_gid old, cur; uint16_t old_lid, cur_lid; struct u32map keys, qpns, iqpns; int port;
     struct u32map kcount, qsend; uint64_t nkeys; int counted;
 };
 static struct rport *rports; static int n_rports;
@@ -333,7 +336,8 @@ static int rport_find(const union ibv_gid *gid, int lid)
 
 /* The numbers a peer translates when they come from this process's ports:
  * the old (visible) queue pair numbers and rkeys of every process on them,
- * from the last exchange (ibvq/ibvk rows under one of this process's GIDs).
+ * from the last exchange (ibvq/ibvi/ibvk rows under one of this process's
+ * GIDs), and from earlier ones while a peer may still translate them.
  * A queue pair or registration made after a restore keeps its real number
  * as its visible one, so it must not get one of these: a peer would map it
  * to another object (the wrong queue pair, the wrong buffer). Read and
@@ -776,16 +780,23 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
             uint32_t x;
             if (t.ah_attr.is_global) t.ah_attr.grh.dgid = rports[i].cur;
             t.ah_attr.dlid = rports[i].cur_lid;
-            if ((mask & IBV_QP_DEST_QPN) && !map_get(&rports[i].qpns, t.dest_qp_num, &x)) t.dest_qp_num = x;
+            /* A queue pair its peer re-created, or one captured at INIT
+             * (NCCL had not connected it either) */
+            if ((mask & IBV_QP_DEST_QPN) &&
+                (!map_get(&rports[i].qpns, t.dest_qp_num, &x) || !map_get(&rports[i].iqpns, t.dest_qp_num, &x)))
+                t.dest_qp_num = x;
             ri = i;
         }
         if (t.ah_attr.is_global) {
             struct vctx *c = q->pd->c;
             int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
+            /* Once, from NCCL's index: two entries may have swapped (3 -> 4, 4 -> 3). */
             pthread_mutex_lock(&omu);
             for (int g = 0; g < c->n_gids; g++)
-                if (c->gids[g].port == port && c->gids[g].index == t.ah_attr.grh.sgid_index)
+                if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) {
                     t.ah_attr.grh.sgid_index = c->gids[g].cur_index;
+                    break;
+                }
             pthread_mutex_unlock(&omu);
         }
     }
@@ -1673,6 +1684,10 @@ static struct vport *qp_port(struct vqp *q)
  *                                                   process sends for it (token:
  *                                                   random, one per process)
  *   ibvq:<old GID>:<old qpn>:<token> <new qpn>      a queue pair on it
+ *   ibvi:<old GID>:<old qpn>:<token> <new qpn>      a queue pair on its port that
+ *                                                   NCCL had not connected (no
+ *                                                   RTR address): for connections
+ *                                                   NCCL makes after the restore
  *   ibvk:<old GID>:<old rkey> <new rkey>            a registration on its device */
 /* The GID entry a queue pair's exchange rows go under: only for one NCCL
  * connected (it has an RTR address), the entries the restore picks again
@@ -1681,7 +1696,10 @@ static struct vport *qp_port(struct vqp *q)
  * it itself after the restore with the peer's old numbers (ibv_modify_qp
  * does not translate them), so a row would let the peer reconnect to a
  * connection that does not work. Without it the remap refuses: a cold
- * start (test_ibv.py test_remap_refuses_a_queue_pair_captured_mid_connect). */
+ * start (test_ibv.py test_remap_refuses_a_queue_pair_captured_mid_connect).
+ * Such a queue pair sends ibvi rows instead, under every GID of its port
+ * that has rows: only ibv_modify_qp reads them, for the connection NCCL
+ * makes after the restore (both ends at INIT at the capture). */
 static struct vgid *map_gid(struct vqp *q) { return q->real && q->mask[1] & IBV_QP_AV ? qp_gid(q) : NULL; }
 
 static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
@@ -1720,6 +1738,20 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
         fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num);
         lines++;
     }
+    for (int i = 0; i < n_qps; i++) {
+        struct vqp *q = qps[i];
+        if (!q->real || q->mask[1] & IBV_QP_AV) continue;  /* connected: an ibvq row above */
+        int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
+        for (int g = 0; g < q->pd->c->n_gids; g++) {
+            struct vgid *e = &q->pd->c->gids[g];
+            int rows = 0;
+            for (int k = 0; k < n_qps && !rows; k++) rows = map_gid(qps[k]) == e;
+            if (e->port != port || !rows) continue;
+            hex16(&e->old, a);
+            fprintf(fp, "ibvi:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num);
+            lines++;
+        }
+    }
     pthread_mutex_unlock(&omu);
     return lines;
 }
@@ -1734,7 +1766,8 @@ static void map_free(struct u32map *m)
 static void rports_free(struct rport *t, int nt)
 {
     for (int i = 0; i < nt; i++)
-        map_free(&t[i].keys), map_free(&t[i].qpns), map_free(&t[i].kcount), map_free(&t[i].qsend);
+        map_free(&t[i].keys), map_free(&t[i].qpns), map_free(&t[i].iqpns), map_free(&t[i].kcount),
+            map_free(&t[i].qsend);
     free(t);
 }
 
@@ -1774,6 +1807,7 @@ static int hex_gid(const char **s, union ibv_gid *g)
  * replies), the old GID g, and per type
  *   ibvp:<GID>:<LID> <GID>:<LID>          x old LID, ng and y the new ones
  *   ibvq:<GID>:<qpn>:<token> <qpn>        x old qpn, tok sender, y new qpn
+ *   ibvi:<GID>:<qpn>:<token> <qpn>        the same
  *   ibvk:<GID>:<rkey> <rkey>              x old rkey, y new rkey
  *   ibvn:<GID>:<token> <count>            x sender, y count
  * Numbers are decimal and in range (a qpn has 24 bits, a LID 16). A key of
@@ -1796,6 +1830,7 @@ static int row_parse(const char *row, char *w1, char *w2, union ibv_gid *g, uint
         if (dec_u32(&p, 0xffff, x) || *p || hex_gid(&q, ng) || *q++ != ':' || dec_u32(&q, 0xffff, y)) return -1;
         break;
     case 'q':
+    case 'i':
         if (dec_u32(&p, 0xffffff, x) || *p++ != ':' || dec_u32(&p, 0xfffffffe, tok) || !*tok || *p ||
             dec_u32(&q, 0xffffff, y))
             return -1;
@@ -1831,6 +1866,36 @@ static int wants_peer(const struct vqp *q) { return (q->fresh || q->rtr.set) && 
 /* One of those still to be moved to RTR or RTS: NCCL's calls stay held. */
 static int needs_connect(const struct vqp *q) { return q->fresh && q->mask[1] & IBV_QP_STATE; }
 
+/* Whether port i of the exchange (rports) has all its key rows: a count
+ * row, one from every process that sent queue pair rows, and as many key
+ * rows as the counts add up to. -1 and reply (naming who) if not. Every
+ * port in a published peer table passes: a connection may translate
+ * through any of them. */
+static int port_keys_ok(int i, const char *who, char *reply, size_t n)
+{
+    const struct u32tab *kt = rports[i].keys.t;
+    uint32_t nk = kt ? (uint32_t)kt->used : 0;
+    if (!rports[i].counted) {
+        snprintf(reply, n, "err the verbs exchange has no key count row for %s", who);
+        return -1;
+    }
+    const struct u32tab *st = rports[i].qsend.t;
+    for (int k = 0; st && k < st->cap; k++) {
+        uint32_t had;
+        if (st->k[k] != 0xffffffff && map_get(&rports[i].kcount, st->k[k], &had)) {
+            snprintf(reply, n, "err the verbs exchange has queue pair rows from a sender (%u) with no key count row, "
+                     "for %s", st->k[k], who);
+            return -1;
+        }
+    }
+    if ((uint64_t)nk != rports[i].nkeys) {
+        snprintf(reply, n, "err the verbs exchange has %u of the %llu key rows for %s", nk,
+                 (unsigned long long)rports[i].nkeys, who);
+        return -1;
+    }
+    return 0;
+}
+
 /* NCCL's RTR attributes for q, with its peer's new GID, LID and queue pair
  * number from the current exchange (rports). -1 and reply when the
  * exchange lacks them, or when q is already at RTR with another peer (it
@@ -1849,26 +1914,9 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
                      i < 0 || !rports[i].port ? "port row" : "queue pair row", q->v.qp_num, a->dest_qp_num);
         return -1;
     }
-    const struct u32tab *kt = rports[i].keys.t;
-    uint32_t nk = kt ? (uint32_t)kt->used : 0;
-    if (!rports[i].counted) {
-        snprintf(reply, n, "err the verbs exchange has no key count row for the peer of queue pair %u", q->v.qp_num);
-        return -1;
-    }
-    const struct u32tab *st = rports[i].qsend.t;
-    for (int k = 0; st && k < st->cap; k++) {
-        uint32_t had;
-        if (st->k[k] != 0xffffffff && map_get(&rports[i].kcount, st->k[k], &had)) {
-            snprintf(reply, n, "err the verbs exchange has queue pair rows from a sender (%u) with no key count row, "
-                     "for the peer of queue pair %u", st->k[k], q->v.qp_num);
-            return -1;
-        }
-    }
-    if ((uint64_t)nk != rports[i].nkeys) {
-        snprintf(reply, n, "err the verbs exchange has %u of the %llu key rows for the peer of queue pair %u", nk,
-                 (unsigned long long)rports[i].nkeys, q->v.qp_num);
-        return -1;
-    }
+    char who[64];
+    snprintf(who, sizeof(who), "the peer of queue pair %u", q->v.qp_num);
+    if (port_keys_ok(i, who, reply, n)) return -1;
     struct vgid *g = qp_gid(q);
     a->dest_qp_num = qpn;
     if (a->ah_attr.is_global) {
@@ -1905,28 +1953,52 @@ static int own_gid(const union ibv_gid *g)
     return 0;
 }
 
-/* omu held. avoid_q and avoid_k from the exchange at path: the old numbers
- * of the queue pair and key rows under this process's GIDs. Every connect
- * loads them, also one with nothing to reconnect (another process on the
- * same port may have had numbers the provider now hands this one). A row
- * that does not parse is left to the connect to refuse. */
-static void avoid_load(const char *path)
+/* omu held. Into q and k, from the exchange at path: the old numbers of
+ * the queue pair and key rows under this process's GIDs. Every connect
+ * reads them, also one with nothing to reconnect (another process on the
+ * same port may have had numbers the provider now hands this one). -1
+ * (q and k freed) when the exchange cannot be read whole, or a verbs row
+ * does not parse: the connect keeps what it had (avoid_take). */
+static int avoid_read(const char *path, struct u32map *q, struct u32map *k)
 {
-    struct u32map q = { 0 }, k = { 0 };
     FILE *fp = path ? fopen(path, "re") : NULL;
     char line[400], w1[160], w2[160];
-    while (fp && fgets(line, sizeof(line), fp)) {
+    int bad = !fp, cont = 0;
+    while (fp && !bad && fgets(line, sizeof(line), fp)) {
+        int whole = strchr(line, '\n') || feof(fp), skip = cont;
+        cont = !whole;
         char *row = line + strspn(line, " \t");
-        if (strncmp(row, "ibvq:", 5) && strncmp(row, "ibvk:", 5)) continue;
+        if (skip || (strncmp(row, "ibvq:", 5) && strncmp(row, "ibvi:", 5) && strncmp(row, "ibvk:", 5))) continue;
         row[strcspn(row, "\n")] = 0;
         union ibv_gid g, ng;
         uint32_t x = 0, y = 0, tok = 0;
-        if (row_parse(row, w1, w2, &g, &x, &tok, &ng, &y) || !own_gid(&g)) continue;
-        map_put_staged(row[3] == 'q' ? &q : &k, x, 1);
+        if (!whole || row_parse(row, w1, w2, &g, &x, &tok, &ng, &y)) bad = 1;
+        else if (own_gid(&g)) map_put_staged(row[3] == 'k' ? k : q, x, 1);
     }
+    if (fp && ferror(fp)) bad = 1;
     if (fp) fclose(fp);
-    map_free(&avoid_q), map_free(&avoid_k);
-    avoid_q = q, avoid_k = k;
+    if (bad) map_free(q), map_free(k);
+    return bad ? -1 : 0;
+}
+
+/* omu held. The numbers read (avoid_read; ok 0 when it could) become
+ * avoid_q and avoid_k: in place of the last ones when this connect
+ * published a new peer table (peers translate from this exchange), else
+ * added to them, as a peer may still translate from an earlier one. An
+ * unreadable exchange changes nothing. q and k are freed. */
+static void avoid_take(int ok, int published, struct u32map *q, struct u32map *k)
+{
+    if (ok && published) {
+        map_free(&avoid_q), map_free(&avoid_k);
+        avoid_q = *q, avoid_k = *k;
+        q->t = k->t = NULL;
+        return;
+    }
+    struct u32map *from[2] = { q, k }, *to[2] = { &avoid_q, &avoid_k };
+    for (int m = 0; ok && m < 2; m++)
+        for (int i = 0; from[m]->t && i < from[m]->t->cap; i++)
+            if (from[m]->t->k[i] != 0xffffffff) map_put_staged(to[m], from[m]->t->k[i], 1);
+    map_free(q), map_free(k);
 }
 
 /* Read every process's lines, then bring each queue pair to RTR and RTS
@@ -1942,7 +2014,8 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
                               __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) && now_s() - t0 < 2;)
         usleep(1000);
     pthread_mutex_lock(&omu);
-    avoid_load(path);
+    struct u32map nq_avoid = { 0 }, nk_avoid = { 0 };
+    int avoid_ok = !avoid_read(path, &nq_avoid, &nk_avoid);
     int want = 0;
     int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !__atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
     int reading = 0;  /* live queue pairs that translate through the current peer table */
@@ -1952,6 +2025,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * NCCL makes after the restore translate through it); otherwise the
      * mapping is left alone. */
     if (!want && (!held || reading)) {
+        avoid_take(avoid_ok, 0, &nq_avoid, &nk_avoid);
         pthread_mutex_unlock(&omu);
         snprintf(reply, n, "ok reconnected 0 queue pair(s)");
         return 0;
@@ -1960,6 +2034,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * held, with none in progress (nvsnap_ibv_open keeps them held while a
      * queue pair waits here). */
     if (!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
+        avoid_take(avoid_ok, 0, &nq_avoid, &nk_avoid);
         pthread_mutex_unlock(&omu);
         snprintf(reply, n, "err NCCL's verbs calls are not held (or one is in progress): cannot reconnect %d queue pair(s)",
                  want);
@@ -1984,8 +2059,8 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         int whole = strchr(line, '\n') || feof(fp), skip = cont;
         cont = !whole;
         char *row = line + strspn(line, " \t");
-        if (skip || (strncmp(row, "ibvp:", 5) && strncmp(row, "ibvq:", 5) && strncmp(row, "ibvk:", 5) &&
-                     strncmp(row, "ibvn:", 5)))
+        if (skip || (strncmp(row, "ibvp:", 5) && strncmp(row, "ibvq:", 5) && strncmp(row, "ibvi:", 5) &&
+                     strncmp(row, "ibvk:", 5) && strncmp(row, "ibvn:", 5)))
             continue;
         union ibv_gid g, ng;
         uint32_t x = 0, y = 0, tok = 0;
@@ -2000,9 +2075,9 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
                 bad = 1;
             }
             r->cur = ng, r->old_lid = x, r->cur_lid = y, r->port = 1;
-        } else if (row[3] == 'q') {
+        } else if (row[3] == 'q' || row[3] == 'i') {
             struct rport *r = rport_get(&g);
-            bad = put_once(&r->qpns, x, y, w1, reply, n) < 0;
+            bad = put_once(row[3] == 'q' ? &r->qpns : &r->iqpns, x, y, w1, reply, n) < 0;
             if (!bad) map_put_staged(&r->qsend, tok, 1);
         } else if (row[3] == 'k') {
             bad = put_once(&rport_get(&g)->keys, x, y, w1, reply, n) < 0;
@@ -2022,6 +2097,15 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     struct ibv_qp_attr a;
     for (int i = 0; i < n_qps && !bad; i++)
         if (wants_peer(qps[i]) && peer_attr(qps[i], &a, &ri, path, ferr, reply, n)) bad = 1;
+    /* Every other port too: connections NCCL makes after the restore
+     * translate through any of them (ibv_modify_qp, w_post_send). */
+    for (int i = 0; i < n_rports && !bad; i++) {
+        char who[48];
+        snprintf(who, sizeof(who), "port ");
+        hex16(&rports[i].old, who + 5);
+        if (rports[i].port && port_keys_ok(i, who, reply, n)) bad = 1;
+    }
+    avoid_take(avoid_ok, !bad, &nq_avoid, &nk_avoid);
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
     int n_gone = bad ? n_rports : n_keep;
     if (bad) rports = keep, n_rports = n_keep;

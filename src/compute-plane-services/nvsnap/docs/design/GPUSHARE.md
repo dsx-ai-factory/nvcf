@@ -499,7 +499,11 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   - A queue pair NCCL had not connected at the capture is NCCL's to
     connect after the restore. Once NCCL has connected it, nothing waits
     for it. If its peer was already connected to it (a capture
-    mid-connect), it sends no row and the `remap` refuses.
+    mid-connect), it sends no row a reconnect reads, and the `remap`
+    refuses. It sends `ibvi` rows instead (its old and new number, under
+    every GID of its port that has rows), which only `ibv_modify_qp`
+    reads: when both ends were at INIT at the capture, the connection
+    NCCL makes after the restore reaches the re-created queue pair.
   - **Connections NCCL makes after a restore** (a lazy connect, a new
     communicator) are made with the numbers NCCL has: its peer's GID, LID
     and queue pair number from before the restore, or the real ones of a
@@ -507,8 +511,18 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     `ibv_modify_qp` sends the provider the current ones, from the last
     exchange's peer table, and records NCCL's for the next restore. The
     peer's rkeys are translated on that connection as on a reconnected
-    one. A peer that is not in the table (one not restored with this
-    process) gets NCCL's numbers unchanged.
+    one. The local GID index is translated once, from NCCL's index, so
+    two entries whose indexes swapped (3 to 4, 4 to 3) each get the
+    entry of their own RoCE type. When the peer is not in the table (one
+    not restored with this process), its destination GID, LID and queue
+    pair number go to the provider unchanged; the local GID index is
+    still translated.
+  - A `remap` with no queue pair to reconnect, while NCCL's calls are
+    held and no queue pair reads the peer table, still takes the peer
+    table from its exchange. Before it does, every port in it must pass
+    the key checks a reconnect applies (a count row, one from every
+    process that sent queue pair rows, as many key rows as the counts);
+    otherwise the `remap` refuses.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers
@@ -517,7 +531,10 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     or buffer.
     - At every `remap`, the library records the old queue pair numbers
       and rkeys of the exchange's rows under its own GIDs, from every
-      process on those ports.
+      process on those ports. They replace the recorded ones only when
+      the `remap` publishes a new peer table; otherwise they are added
+      to them. An exchange that cannot be read whole, or has a row that
+      does not parse, changes nothing (a rollback `remap` keeps them).
     - `ibv_create_qp` and the registration calls create again while the
       provider gives a recorded number, or the visible number of a live
       object of this process. They hold the taken objects so the provider
