@@ -19,7 +19,9 @@
 # projection over them (as in github.*.pull_request.title). References
 # are matched in any letter case, in dot or bracket notation, and anywhere
 # inside an expression (including as a function argument). The only
-# exceptions are the numeric ids listed below, which GitHub sets.
+# exceptions are the numeric ids listed below, which GitHub sets. The env
+# context is rejected too: it is how these values reach a script, so
+# ${{ env.VAR }} would expand them into the script again.
 #
 # Files are parsed as YAML (yq), so quoted keys and every scalar style are
 # seen. Every string value under a key named run or script is checked, and
@@ -100,6 +102,9 @@ scan_script() {
       # value below it, whatever leaf it names.
       if (ref ~ /^(github|inputs)[.[]/ && index(ref, "*")) return 1
       if (ref == "inputs" || ref ~ /^inputs[.[]/) return 1
+      # An env value can hold any of the above. A script reads it as $VAR;
+      # ${{ env.VAR }} would expand it into the script source again.
+      if (ref == "env" || ref ~ /^env[.[]/) return 1
       if (ref ~ /^github\.event[.[]/) return !trusted_numeric(ref)
       if (ref ~ /^github\[/) return 1
       return ref == "github.head_ref" || ref == "github.base_ref" ||

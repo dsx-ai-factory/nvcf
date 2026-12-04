@@ -283,6 +283,33 @@ jobs:
             const all = ${{ inputs }};
 EOF
 
+expect fail env-passthrough 'jobs.a.steps.0.run: ${{ env.PAYLOAD }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - env: { PAYLOAD: "${{ inputs.payload }}" }
+        run: echo "${{ env.PAYLOAD }}"
+EOF
+
+expect fail env-bracket-in-script "ENV['PAYLOAD']" <<'EOF'
+jobs:
+  a:
+    env:
+      PAYLOAD: ${{ github.event.pull_request.title }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const payload = "${{ ENV['PAYLOAD'] }}";
+EOF
+
+expect fail tojson-env 'toJSON(env)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(env) }}'
+EOF
+
 expect fail uppercase-context 'INPUTS.tag' <<'EOF'
 jobs:
   a:
@@ -332,6 +359,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          path: ${{ env.CHECKOUT_DIR }}
+      - working-directory: ${{ env.CHECKOUT_DIR }}
+        run: echo "${INPUT_TAG:-}" "${{ steps.x.outputs.environment }}"
 EOF
 
 expect pass numeric-and-trusted <<'EOF'
