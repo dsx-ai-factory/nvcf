@@ -350,7 +350,8 @@ extension can set any of:
   suppression leaves whole. Media whose exact digest the decision covers,
   in an allowed modality, stays inline; audio and video never do. The rest
   is redacted with a reason. A record with kept media has its own size
-  limit, and a longer one is written with all media redacted. A decision
+  limit, and a longer one is written with all media redacted, as is one
+  that an extension's attachment takes past the row limit. A decision
   that is not ready holds its segment (see `segments_held`). A decision's
   `Done` runs after the journal records the segment as prepared or empty,
   at most once per record.

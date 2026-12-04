@@ -238,6 +238,40 @@ func TestPrepareAttachesAfterTheSizeCheck(t *testing.T) {
 	}
 }
 
+// A kept record that Attach pushes over the row limit is written with its
+// media redacted, as one over the media limit is, when that form fits.
+func TestPrepareRedactsKeptMediaWhenAttachPassesTheRowLimit(t *testing.T) {
+	attach := func(record *jsonvalue.Value, _ []*jsonvalue.Value) bool {
+		record.Get("payload").Set("attached", jsonvalue.NewString(strings.Repeat("a", 4096)))
+		return true
+	}
+	sizeOf := func(coverage redact.Coverage) int {
+		_, writer, err := prepareWith(t, context.Background(), withMedia(&fakeDecider{coverage: coverage, attach: attach}), segmentFile(t, imageLine("x")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(writer.payloads[0])
+	}
+	kept, redacted := sizeOf(coveredPNG(t)), sizeOf(redact.Coverage{})
+	if redacted >= kept {
+		t.Fatalf("redacted row %d bytes, kept %d: the fixture needs media larger than its marker", redacted, kept)
+	}
+	cfg := withMedia(&fakeDecider{coverage: coveredPNG(t), attach: attach})
+	cfg.RowMax = int64(redacted+kept) / 2
+	cfg.Media.MaxRecordBytes = cfg.RowMax
+	result, writer, err := prepareWith(t, context.Background(), cfg, segmentFile(t, imageLine("x")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RowTooLarge != 0 || len(writer.payloads) != 1 {
+		t.Fatalf("row too large %d, written %d; want the record written", result.RowTooLarge, len(writer.payloads))
+	}
+	payload := writer.payloads[0]
+	if strings.Contains(payload, pngURL) || !strings.Contains(payload, redact.ReasonRecordTooLarge) || !strings.Contains(payload, `"attached":"aaa`) {
+		t.Fatalf("payload = %.400s, want the image redacted as too large and the attachment written", payload)
+	}
+}
+
 func TestPrepareDoesNotAskTheDeciderAboutSuppressedRecords(t *testing.T) {
 	decider := &fakeDecider{coverage: coveredPNG(t)}
 	cfg := withSuppressed("someone")

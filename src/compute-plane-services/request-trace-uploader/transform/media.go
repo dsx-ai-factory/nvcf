@@ -103,7 +103,9 @@ type MediaDecision struct {
 	// Attach may add to the record that will be written, after the size
 	// check. headers are the record's header objects in lookup order, as
 	// suppress.ResolveHeader takes them; Attach must not change them. It
-	// returns true when it changed the record.
+	// returns true when it changed the record. When what it adds takes a
+	// record with kept media past the row limit, it is called again on the
+	// record's fully redacted copy, which is written instead.
 	Attach func(record *jsonvalue.Value, headers []*jsonvalue.Value) bool
 	// Done is called once the journal records the record's segment as
 	// prepared or empty, from one goroutine at a time. It is not called for
@@ -160,6 +162,13 @@ func (p *Preparer) keepMedia(value *jsonvalue.Value, out *Record, result *Result
 	if decision.Attach != nil && decision.Attach(kept.Record, suppress.HeaderSets(suppress.EventOf(kept.Record))) {
 		changed = true
 		payload = jsonvalue.Encode(kept.Record)
+		// A kept record the attachment takes past the row limit is written
+		// with its media redacted, as one over the media limit is.
+		if kept.Kept > 0 && int64(len(payload)) > p.cfg.RowMax {
+			kept = kept.TooLarge()
+			decision.Attach(kept.Record, suppress.HeaderSets(suppress.EventOf(kept.Record)))
+			payload = jsonvalue.Encode(kept.Record)
+		}
 	}
 	out.Value = kept.Record
 	if changed {
