@@ -4,9 +4,9 @@ go 1.26.10
 
 require (
 	cloud.google.com/go/storage v1.62.3
+	github.com/coder/websocket v1.8.15
 	github.com/containerd/containerd v1.7.36
 	github.com/gorilla/mux v1.8.1
-	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/opencontainers/runtime-spec v1.1.0
 	github.com/prometheus/client_golang v1.23.2
 	github.com/sirupsen/logrus v1.9.3
