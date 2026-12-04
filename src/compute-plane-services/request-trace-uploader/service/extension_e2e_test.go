@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -824,8 +825,9 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 }
 
 // A handler that panics is logged as one bounded line naming the panic's
-// type; neither that line nor the HTTP server's own log carries the panic
-// value or a stack trace, which could hold request data.
+// type, or only its kind for a type with no name, which can be built at
+// run time; neither that line nor the HTTP server's own log carries the
+// panic value or a stack trace, which could hold request data.
 func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	logs := captureLogs(t)
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
@@ -833,6 +835,11 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /panic", func(w http.ResponseWriter, r *http.Request) {
 		panic(fmt.Errorf("%s", marker))
+	})
+	// A type built at run time spells its struct tags in its name.
+	mux.HandleFunc("POST /built", func(w http.ResponseWriter, r *http.Request) {
+		built := reflect.StructOf([]reflect.StructField{{Name: "X", Type: reflect.TypeOf(""), Tag: reflect.StructTag(`json:"` + marker + `"`)}})
+		panic(reflect.New(built).Elem().Interface())
 	})
 	health, base := listen(t)
 	extra, extraURL := listen(t)
@@ -847,9 +854,11 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	if resp, err := client.Post(extraURL+"/panic", "application/json", strings.NewReader("{}")); err == nil {
-		resp.Body.Close()
-		t.Fatalf("a panicking handler got status %d, want its connection closed", resp.StatusCode)
+	for _, path := range []string{"/panic", "/built"} {
+		if resp, err := client.Post(extraURL+path, "application/json", strings.NewReader("{}")); err == nil {
+			resp.Body.Close()
+			t.Fatalf("%s: a panicking handler got status %d, want its connection closed", path, resp.StatusCode)
+		}
 	}
 	cancel()
 	<-exited
@@ -860,7 +869,7 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	if strings.Contains(out, "goroutine ") {
 		t.Errorf("logs carry a stack trace:\n%s", out)
 	}
-	if !strings.Contains(out, `"msg":"extension handler panicked"`) || !strings.Contains(out, `"panic_type":"*errors.errorString"`) {
+	if !strings.Contains(out, `"panic_type":"*errors.errorString"`) || !strings.Contains(out, `"panic_type":"struct"`) {
 		t.Errorf("no bounded panic line naming the panic's type:\n%s", out)
 	}
 }

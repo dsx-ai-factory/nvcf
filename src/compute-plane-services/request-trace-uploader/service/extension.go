@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -57,8 +58,9 @@ type Extension struct {
 	// second, less when little of the listener's half is left, and what it
 	// adds after that is not flushed. The final Spool flush follows within
 	// the drain timeout, before the final intake.
-	// A handler that panics has its connection closed, and only the
-	// panic's type is logged. One that cannot serve is logged and counted,
+	// A handler that panics has its connection closed, unless it took the
+	// connection over, and only the panic's type is logged, or its kind for
+	// a type with no name; a panic with http.ErrAbortHandler is not logged. One that cannot serve is logged and counted,
 	// and the uploader runs without it. Set both or neither.
 	Addr    string
 	Handler http.Handler
@@ -160,7 +162,7 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 				span.End()
 				u.recordExtraRequest("error", time.Since(started))
 				if p != http.ErrAbortHandler {
-					slog.Error("extension handler panicked", "panic_type", fmt.Sprintf("%T", p))
+					slog.Error("extension handler panicked", "panic_type", panicType(p))
 				}
 				panic(http.ErrAbortHandler)
 			}
@@ -218,6 +220,24 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 		}
 		cutOff()
 	}
+}
+
+// panicType names a panic value's type for a log line. A type with no
+// name, such as one built at run time, can spell request data in its
+// struct tags, so only its kind is given.
+func panicType(p any) string {
+	t := reflect.TypeOf(p)
+	if t == nil {
+		return "nil"
+	}
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if base.Name() == "" {
+		return t.Kind().String()
+	}
+	return t.String()
 }
 
 // recordExtraRequest counts and times one request on the extension's

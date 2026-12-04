@@ -379,8 +379,9 @@ extension can set any of:
   half is left, and what it adds after that is not flushed. The final
   spool flush follows, before the final intake, without waiting for a
   backend call in progress. A handler that panics has its connection
-  closed; the uploader logs only the panic's type, never its value or a
-  stack trace. A `2xx` means a flush will run, not that the
+  closed, unless it took the connection over; the uploader logs only the
+  panic's type (its kind for a type with no name), never its value or a
+  stack trace, and logs nothing for `http.ErrAbortHandler`. A `2xx` means a flush will run, not that the
   data is on disk: a crash before the next flush, or a flush that fails,
   can lose it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
