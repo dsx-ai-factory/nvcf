@@ -65,22 +65,17 @@ lifecycle action, which is stable since Kubernetes 1.34. The function
 container's own shutdown output after the pause may not be sent.
 
 A new worker registers with `llm-request-router` at a fixed 100 input tokens
-per second. With calibration on, `pylon` measures each model's input rate
-before it registers instead. A model whose calibration fails starts at 100 and
-logs a warning. `pylon` before 0.31.0 ignores the setting and starts at 100.
+per second. With calibration on, `pylon` first measures each model's input
+rate. A model whose calibration fails starts at 100 and logs a warning. `pylon`
+before 0.31.0 ignores the setting.
 
-To turn calibration on or off for one function, set
-`llmInvocationConfig.calibrateInputRate` to `true` or `false` when you create
-or update the function (`nvcf-cli` flag `--llm-calibrate-input-rate`). The
-value applies to every version of the function and to instances requested
-after the change. nvcf-api passes it to `pylon` as `PYLON_DO_CALIBRATION`. A
-function update or a new version that sends `llmInvocationConfig` without
-`calibrateInputRate` clears the choice.
-
-To choose for every LLM function on a cluster, set
-`PYLON_DO_CALIBRATION: "true"` or `"false"` in `agent.functionEnvOverrides` of
-the `nvca-operator` chart values. This cluster value wins over the choice of
-each function.
+To choose for one function, set `llmInvocationConfig.calibrateInputRate` to
+`true` or `false` (`nvcf-cli` flag `--llm-calibrate-input-rate`). The value
+applies to all versions and to instances requested after the change. A request
+that sends `llmInvocationConfig` without the field clears it. To choose for all
+LLM functions on a cluster, set `PYLON_DO_CALIBRATION` in
+`agent.functionEnvOverrides` of the `nvca-operator` chart values. The cluster
+value wins.
 
 The measurement adds about 5 to 15 seconds per model name to worker startup,
 and the warm-up below adds more on a new engine. Unless `PYLON_READINESS_GATE`

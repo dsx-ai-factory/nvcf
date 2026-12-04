@@ -795,16 +795,6 @@ API key, which `api-key generate` mints automatically alongside the function key
   --llm-default-priority 7 \
   --llm-per-account-priority "nca-a:3" \
   --llm-per-account-priority "nca-b:5"
-
-# Create an LLM function whose new workers measure their input rate before registering
-./nvcf-cli function create \
-  --name "my-calibrated-llm-function" \
-  --image "nvcr.io/example/openai-compatible:latest" \
-  --inference-url "/" \
-  --inference-port 8000 \
-  --function-type LLM \
-  --llm-model "name=dummy-model,uris=/v1/chat/completions" \
-  --llm-calibrate-input-rate=true
 ```
 
 All `function create` flags:
@@ -832,7 +822,7 @@ All `function create` flags:
 | `--llm-model` | LLM model config in `name=MODEL,uris=URI\|URI,routingMethod=METHOD[;PARAM=VALUE...],tokenRateLimit=LIMIT` format (repeatable). The CLI forwards `routingMethod` unchanged; the API checks it. Token limits use `<value>-<unit>` with `S`, `M`, `H`, `D`, `W`, or `MO`, for example `1000-S`. Use JSON input for combined token limits because inline model specs use commas as field separators. |
 | `--llm-default-priority` | Function-level default request priority. Lower values have higher priority, and `0` is highest. |
 | `--llm-per-account-priority` | Per-account override in `<nca-id>:<priority>` format. Repeatable; supports up to 64 distinct NCA ID overrides. Requires a default priority. |
-| `--llm-calibrate-input-rate` | `true` or `false`. New workers measure each model's input rate before they register, instead of starting at 100 input tokens per second. Adds startup time. Needs `pylon` 0.31.0 or later. A cluster `PYLON_DO_CALIBRATION` value wins. |
+| `--llm-calibrate-input-rate` | `true` or `false`. New workers measure each model's input rate before they register. Adds startup time. Needs `pylon` 0.31.0 or later. A cluster `PYLON_DO_CALIBRATION` value wins. |
 | `--resources` | Resource artifacts in `name:version:uri` format (repeatable) |
 | `--helm-chart` | Helm chart specification |
 | `--helm-chart-service` | Helm chart service name |
@@ -1013,8 +1003,7 @@ Example deployment JSON:
   --llm-default-priority 7 \
   --llm-per-account-priority "nca-id:3"
 
-# Turn on input rate calibration. The update replaces the whole function-level
-# LLM configuration, so give the priority flags again to keep the priority.
+# Turn on input rate calibration; repeat the priority, which the update replaces.
 ./nvcf-cli function update \
   --function-id <function-id> \
   --version-id <version-id> \
