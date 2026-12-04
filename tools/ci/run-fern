@@ -21,6 +21,12 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
   exit 1
 fi
 cache="${FERN_CLI_CACHE:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nvcf-fern-cli}"
+# The install below runs from inside the cache, so a relative path must not
+# be resolved from there.
+case "$cache" in
+  /*) ;;
+  *) cache="$PWD/$cache" ;;
+esac
 package="$cache/$version/node_modules/fern-api"
 if [ ! -f "$package/package.json" ] || [ ! -f "$package/cli.cjs" ]; then
   # From the cache directory, so no .npmrc or package.json in the docs tree
