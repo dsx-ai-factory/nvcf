@@ -446,6 +446,9 @@ type V2Config struct {
 		Decisions        map[string]ModelFunctionDetails `json:"decisions"`
 		// ModelDiscoveryFormat shapes /v1/models and /v1/models/{model}.
 		ModelDiscoveryFormat ModelDiscoveryFormat `json:"modelDiscoveryFormat"`
+		// HideFunctionIDInResponses takes the function ID out of LLM route
+		// responses on this host; the routed model reads as the public name.
+		HideFunctionIDInResponses bool `json:"hideFunctionIDInResponses"`
 	} `json:"openai"`
 	AnthropicMessages map[string]ModelFunctionDetails `json:"anthropicMessages"`
 	TypeSafeSystemOne map[string]ModelFunctionDetails `json:"typesafeSystemOne"`

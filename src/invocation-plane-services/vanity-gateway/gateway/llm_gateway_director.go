@@ -18,16 +18,20 @@ limitations under the License.
 package gateway
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	config "ai-api-gateway-service/gateway_config"
+	"ai-api-gateway-service/middleware"
 
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
 )
 
 // LLMGatewayDirector proxies vanity routes to the LLM Gateway without altering
@@ -44,7 +48,20 @@ type LLMGatewayRequest struct {
 	CustomHeaders  config.CustomHeaders
 	EOL            time.Time
 	OfflineMessage string
+	// HideFunctionID, when set, takes the function ID out of the response.
+	HideFunctionID *FunctionIDRewrite
 }
+
+// FunctionIDRewrite names the function ID to take out of a response and the
+// public model name that replaces a bare one.
+type FunctionIDRewrite struct {
+	FunctionID  string
+	PublicModel string
+}
+
+// errEncodedLLMResponse fails closed: an encoded body cannot be filtered, and
+// passing it through would leak the function ID.
+var errEncodedLLMResponse = errors.New("LLM Gateway response is encoded; cannot hide the function ID")
 
 func NewLLMGatewayDirector(endpoint string, transport http.RoundTripper) (*LLMGatewayDirector, error) {
 	endpointUrl, err := url.Parse(endpoint)
@@ -110,12 +127,35 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	request.Host = ""
 	stripNVCFRoutingHeaders(request)
 	applyCustomHeaders(request, target.CustomHeaders)
+	if target.HideFunctionID != nil {
+		// After the custom headers, so none can bring it back. Go's transport
+		// then asks for gzip itself and decodes it.
+		request.Header.Del("Accept-Encoding")
+	}
 
 	if !target.EOL.IsZero() {
 		writer.Header().Set("Deprecation", target.EOL.Format(time.RFC3339))
 	}
 
 	var proxyErr error
-	requestProxy(d.rp, request, &proxyErr).ServeHTTP(writer, request)
+	proxy := requestProxy(d.rp, request, &proxyErr)
+	if rewrite := target.HideFunctionID; rewrite != nil {
+		modify := proxy.ModifyResponse
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+				zap.L().Warn(errEncodedLLMResponse.Error(), append(
+					middleware.TraceFields(request.Context()),
+					zap.String("content_encoding", encoding),
+					zap.String("function_id", rewrite.FunctionID),
+				)...)
+				return errEncodedLLMResponse
+			}
+			resp.Body = newFunctionIDFilter(resp.Body, rewrite.FunctionID, rewrite.PublicModel)
+			resp.ContentLength = -1
+			resp.Header.Del("Content-Length")
+			return modify(resp)
+		}
+	}
+	proxy.ServeHTTP(writer, request)
 	return proxyErr
 }

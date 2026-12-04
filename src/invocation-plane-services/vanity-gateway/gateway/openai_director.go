@@ -102,6 +102,7 @@ type ModelDirector struct {
 	sections      []endpointModelMapping // every model section with its path, in listing order
 
 	minimalModelDiscovery bool // modelDiscoveryFormat minimal: the list carries no object
+	hideFunctionID        bool // openai.hideFunctionIDInResponses
 
 	// Cache for filtered models
 	filteredModelsCache        []ModelInfo
@@ -503,6 +504,7 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 	}
 	d.sections = endpoints
 	d.minimalModelDiscovery = minimal
+	d.hideFunctionID = mapping.OpenAI.HideFunctionIDInResponses
 	d.privateIndex = indexPrivateModels(allPrivateModels, d.allMappings()...)
 	return d, nil
 }
@@ -1102,12 +1104,22 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 	resolved.request.Body = rewritten
 	resolved.request.ContentLength = rewritten.Len()
 
+	target := LLMGatewayRequest{
+		CustomHeaders:  resolved.functionInfo.customHeaders,
+		EOL:            resolved.functionInfo.eol,
+		OfflineMessage: resolved.functionInfo.offlineMessage,
+	}
+	// The option is under openai, so native Anthropic and SystemOne routes,
+	// which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); d.hideFunctionID &&
+		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
+		target.HideFunctionID = &FunctionIDRewrite{
+			FunctionID:  resolved.functionInfo.functionId,
+			PublicModel: resolved.modelName,
+		}
+	}
 	return d.llmGatewayDirector.ServeProxy(
-		LLMGatewayRequest{
-			CustomHeaders:  resolved.functionInfo.customHeaders,
-			EOL:            resolved.functionInfo.eol,
-			OfflineMessage: resolved.functionInfo.offlineMessage,
-		},
+		target,
 		writer,
 		resolved.request,
 	)

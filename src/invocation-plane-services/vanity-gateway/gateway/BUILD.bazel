@@ -79,6 +79,7 @@ go_test(
         "h2c_upgrade_test.go",
         "info_test.go",
         "function_id_filter_test.go",
+        "function_id_response_test.go",
         "llm_gateway_director_test.go",
         "model_info_test.go",
         "models_protocol_test.go",
