@@ -153,3 +153,9 @@ replace (
 	k8s.io/client-go => k8s.io/client-go v0.36.7
 	k8s.io/cluster-bootstrap => k8s.io/cluster-bootstrap v0.36.7
 )
+
+// k8s.io/apiserver v0.36 requires otelgrpc v0.65.0, which renames the gRPC
+// duration metrics and their attributes (OpenTelemetry semconv v1.39).
+// go.work.bazel resolves one version for every service, so hold the
+// version the services shipped with until the telemetry change is planned.
+replace go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc => go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.63.0
