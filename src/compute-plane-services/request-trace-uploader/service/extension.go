@@ -46,9 +46,9 @@ type Extension struct {
 	// taking requests and lets those in flight finish within the first
 	// half of the drain timeout, before the final Spool flush, so the flush
 	// and the final intake keep the rest. A request still running then is
-	// cut off, which ends its context; its handler must then return within
-	// a second (a quarter of the drain timeout when that is shorter), or
-	// what it adds is not flushed.
+	// cut off, which ends its context; its handler must then return
+	// promptly. It gets up to a second, less when little of the listener's
+	// half is left, and what it adds after that is not flushed.
 	// One that cannot serve is logged and counted, and the uploader runs
 	// without it. Set both or neither.
 	Addr    string
@@ -328,9 +328,10 @@ func (g *requestGate) closeAndWait(grace time.Duration) int {
 		g.closed = true
 		active := g.active
 		g.mu.Unlock()
-		if active == 0 || !time.Now().Before(deadline) {
+		left := time.Until(deadline)
+		if active == 0 || left <= 0 {
 			return active
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(min(10*time.Millisecond, left))
 	}
 }
