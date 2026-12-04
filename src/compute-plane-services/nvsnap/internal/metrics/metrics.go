@@ -118,6 +118,23 @@ var (
 		Name:      "agent_data_fs_check",
 		Help:      "Result of the agent's startup check that nvsnap data is not on the container runtime's image filesystem: 1 on the current result (ok, shared_fs, on_image_fs, on_image_fs_allowed, unknown, unknown_allowed).",
 	}, []string{"result"})
+
+	// DataFSBytes is the size and available space of the filesystems the
+	// startup check compares: fs is data (the checkpoint directory's),
+	// image (the runtime's image storage) or kubelet.
+	DataFSBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "agent_data_fs_bytes",
+		Help:      "Size and available bytes (kind) of the data, image and kubelet filesystems (fs), read at agent start.",
+	}, []string{"fs", "kind"})
+
+	// DataFSSmallerThanImage is 1 when nvsnap's data is on a smaller
+	// filesystem than a separate image filesystem.
+	DataFSSmallerThanImage = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "agent_data_fs_smaller_than_image",
+		Help:      "1 when the nvsnap data filesystem is smaller than the separate container image filesystem, read at agent start.",
+	})
 )
 
 // Server metrics — API and cluster-wide.
@@ -180,6 +197,8 @@ func RegisterAgent() {
 			GPUProcessesDiscovered,
 			AgentAuthTotal,
 			DataFSCheck,
+			DataFSBytes,
+			DataFSSmallerThanImage,
 		)
 		prometheus.MustRegister(lifecycleCollectors...)
 		// The agent serves an HTTP API too, so it needs the same RED metrics

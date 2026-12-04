@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -61,7 +63,7 @@ func gb300(extra map[string]uint64) fakeFS {
 func crioCheck(f fakeFS, dirs ...DataDir) DataFSCheck {
 	return DataFSCheck{
 		DataDirs:     dirs,
-		ImageStorage: append([]string{"/var/lib/containers/storage"}, WellKnownImageStorage...),
+		ImageStorage: []string{"/var/lib/containers/storage"},
 		KubeletRoot:  "/var/lib/kubelet",
 		HostRoot:     "/host",
 		Stat:         f.stat,
@@ -110,7 +112,7 @@ func TestCheckDataFS(t *testing.T) {
 			name: "image filesystem shared with the kubelet runs",
 			check: DataFSCheck{
 				DataDirs:     []DataDir{ckpt},
-				ImageStorage: append([]string{"/var/lib/containerd"}, WellKnownImageStorage...),
+				ImageStorage: []string{"/var/lib/containerd"},
 				KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
 				Stat: fakeFS{dev: map[string]uint64{
 					"/host/var/lib/containerd":    devRoot,
@@ -121,16 +123,16 @@ func TestCheckDataFS(t *testing.T) {
 			wantResult: DataFSShared, wantReady: true, wantOn: []string{"checkpoints"},
 		},
 		{
-			// The chart says containerd, the node runs CRI-O: the well-known
-			// CRI-O path still finds the image volume.
-			name: "wrong configured runtime still finds the image volume",
-			check: DataFSCheck{
-				DataDirs:     []DataDir{mcache},
-				ImageStorage: append([]string{"/var/lib/containerd"}, WellKnownImageStorage...),
-				KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
-				Stat: gb300(map[string]uint64{"/var/lib/kubelet/nvsnap/model-cache": devImage}).stat,
-			},
-			wantResult: DataFSOnImage, wantOn: []string{"model-cache"},
+			// F7: on a CRI-O node the chart's bundle hostPath
+			// (DirectoryOrCreate /var/lib/containerd/nvsnap-bundle) creates
+			// /var/lib/containerd on the root disk. Only the configured
+			// runtime's storage is image storage; that directory is not.
+			name: "only the configured runtime storage counts",
+			check: crioCheck(gb300(map[string]uint64{
+				"/host/var/lib/containerd":            devRoot,
+				"/var/lib/kubelet/nvsnap/model-cache": devRoot,
+			}), mcache),
+			wantResult: DataFSOK, wantReady: true,
 		},
 		{
 			name: "escape hatch runs with data on the image volume",
@@ -297,8 +299,11 @@ func TestDataFSBlockedHandler(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if code, _ := get("/health"); code != http.StatusOK {
-		t.Errorf("/health=%d, want 200: liveness must pass or the pod restarts in a loop", code)
+	// /health is the readiness probe (and what nvsnap-server's agent health
+	// check reads): it fails. Liveness is a TCP check, so the pod is not
+	// restarted in a loop.
+	if code, _ := get("/health"); code != http.StatusServiceUnavailable {
+		t.Errorf("/health=%d, want 503", code)
 	}
 	code, body := get("/ready")
 	if code != http.StatusServiceUnavailable {
@@ -360,5 +365,81 @@ func TestStatDevReal(t *testing.T) {
 	})
 	if v.Result != DataFSOnImage || v.Ready {
 		t.Fatalf("data under the image dir on the real filesystem: %+v", v)
+	}
+}
+
+// F6: a runtime root that is an absolute symlink on the host
+// (/var/lib/containerd -> /mnt/nvme/containerd) resolves inside the host
+// root, not inside the agent container.
+func TestCheckDataFSResolvesHostSymlinksUnderHostRoot(t *testing.T) {
+	host := t.TempDir()
+	for _, d := range []string{"mnt/nvme/containerd", "var/lib/kubelet"} {
+		if err := os.MkdirAll(filepath.Join(host, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/mnt/nvme/containerd", filepath.Join(host, "var/lib/containerd")); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostPath(host, "/var/lib/containerd"); got != filepath.Join(host, "mnt/nvme/containerd") {
+		t.Fatalf("hostPath=%q, want %q", got, filepath.Join(host, "mnt/nvme/containerd"))
+	}
+	// Missing: the plain join, which stat then reports as missing.
+	if got := hostPath(host, "/var/lib/nope"); got != filepath.Join(host, "var/lib/nope") {
+		t.Errorf("missing: %q", got)
+	}
+	v := CheckDataFS(DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: filepath.Join(host, "mnt/nvme/containerd/ckpt")}},
+		ImageStorage: []string{"/var/lib/containerd"},
+		KubeletRoot:  "/nowhere",
+		HostRoot:     host,
+	})
+	if v.Result != DataFSOnImage {
+		t.Fatalf("data under the symlinked runtime root: %+v", v)
+	}
+}
+
+// F2: the agent reports the size of the data, image and kubelet
+// filesystems, and flags data on a filesystem smaller than a separate image
+// filesystem (bulk data moved off a large NVMe onto a small boot disk).
+func TestReportDataFSSizes(t *testing.T) {
+	log, hook := logtest.NewNullLogger()
+	c := crioCheck(gb300(map[string]uint64{"/var/lib/nvsnap/checkpoints": devRoot}),
+		DataDir{Name: "checkpoints", Path: "/var/lib/nvsnap/checkpoints"})
+	c.Statfs = func(p string) (uint64, uint64, error) {
+		switch p {
+		case "/var/lib/nvsnap/checkpoints", "/host/var/lib/kubelet":
+			return 200 << 30, 100 << 30, nil
+		case "/host/var/lib/containers/storage":
+			return 4 << 40, 3 << 40, nil
+		}
+		return 0, 0, errors.New("no such fs")
+	}
+	ReportDataFSSizes(c, log)
+	get := func(fsName, kind string) float64 {
+		var m dto.Metric
+		if err := metrics.DataFSBytes.WithLabelValues(fsName, kind).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetGauge().GetValue()
+	}
+	if get("data", "size") != 200<<30 || get("image", "size") != 4<<40 || get("kubelet", "avail") != 100<<30 {
+		t.Errorf("sizes: data=%v image=%v kubelet avail=%v", get("data", "size"), get("image", "size"), get("kubelet", "avail"))
+	}
+	var m dto.Metric
+	_ = metrics.DataFSSmallerThanImage.Write(&m)
+	if m.GetGauge().GetValue() != 1 {
+		t.Error("data on a smaller filesystem than the image filesystem not flagged")
+	}
+	if e := hook.LastEntry(); e == nil || e.Level != logrus.WarnLevel {
+		t.Errorf("want a warning, got %+v", e)
+	}
+	// Data on a filesystem as large as the image one: not flagged.
+	c.Statfs = func(string) (uint64, uint64, error) { return 4 << 40, 1, nil }
+	ReportDataFSSizes(c, log)
+	m = dto.Metric{}
+	_ = metrics.DataFSSmallerThanImage.Write(&m)
+	if m.GetGauge().GetValue() != 0 {
+		t.Error("flag not cleared")
 	}
 }

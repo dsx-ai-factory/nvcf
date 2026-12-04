@@ -154,6 +154,7 @@ binary.
 | `NVSNAP_AGENT_AUTH_MODE` |  | cmd/agent/main.go |
 | `NVSNAP_AGENT_TOKEN` | yes | cmd/agent/main.go, cmd/nvsnap-mount-prep/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_AGENT_URL` |  | cmd/nvsnap-mount-prep/main.go |
+| `NVSNAP_ALLOW_DATA_ON_IMAGE_FS` |  | cmd/agent/main.go |
 | `NVSNAP_ALLOW_EMPTY_STATE` |  | cmd/nvsnap-l2-wait/main.go |
 | `NVSNAP_ALLOW_WHOLE_ROOTFS` |  | cmd/agent/main.go |
 | `NVSNAP_CACHEDIR_ENV_FILE` |  | cmd/agent/main.go |
@@ -169,6 +170,8 @@ binary.
 | `NVSNAP_DISABLE_CUDA` |  | internal/agent/checkpoint.go |
 | `NVSNAP_FSSTORE_PATH` |  | cmd/agent/main.go |
 | `NVSNAP_GPUSHARE_RESUME_DIAG` |  | internal/agent/gpushare.go |
+| `NVSNAP_IMAGE_STORAGE_DIR` |  | cmd/agent/main.go |
+| `NVSNAP_KUBELET_ROOT_DIR` |  | cmd/agent/main.go |
 | `NVSNAP_L2_FETCH_WORKERS` |  | internal/agent/l2_copy.go |
 | `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_SNAPSHOT_CLASS` | yes | cmd/agent/main.go |

@@ -19,7 +19,7 @@ package agent
 // directory present on the node. A data directory on the image filesystem
 // blocks the agent, unless the image filesystem is the kubelet's too: a
 // single-disk node has no other place for the data, and nothing to gain by
-// refusing. A blocked agent serves /health and /metrics, fails /ready, and
+// refusing. A blocked agent serves /metrics, fails /health and /ready, and
 // runs nothing (ServeDataFSBlocked); --allow-data-on-image-fs lets it run.
 
 import (
@@ -63,11 +63,6 @@ const (
 // first scrape and an alert on one does not misfire as absent.
 var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed}
 
-// WellKnownImageStorage are the image storage directories of containerd and
-// CRI-O, checked besides the configured one, so a chart pointed at the wrong
-// runtime does not hide the image filesystem.
-var WellKnownImageStorage = []string{"/var/lib/containerd", "/var/lib/containers/storage"}
-
 // DataDir is one nvsnap data directory, as the agent sees it.
 type DataDir struct {
 	Name string
@@ -79,19 +74,24 @@ type DataFSCheck struct {
 	// DataDirs are the data directories, by their path in the agent
 	// container (the chart mounts each from the host).
 	DataDirs []DataDir
-	// ImageStorage are host paths of runtime image storage; those absent
-	// from the node are skipped.
+	// ImageStorage are host paths of the configured runtime's image storage;
+	// those absent from the node are skipped. Only the configured runtime's:
+	// on a CRI-O node the chart's bundle hostPath creates /var/lib/containerd
+	// on the root disk, which is no image storage.
 	ImageStorage []string
 	// KubeletRoot is the kubelet's host root directory (/var/lib/kubelet).
 	KubeletRoot string
 	// HostRoot is where the host's / is mounted in the agent (/host); host
-	// paths are read under it.
+	// paths are read under it, their symlinks resolved within it.
 	HostRoot string
 	// Allow is --allow-data-on-image-fs.
 	Allow bool
 	// Stat returns the device of the filesystem holding path; nil uses
 	// stat(2). Tests replace it.
 	Stat func(path string) (uint64, error)
+	// Statfs returns the size and the space available to an unprivileged
+	// user of the filesystem holding path; nil uses statfs(2).
+	Statfs func(path string) (size, avail uint64, err error)
 }
 
 // DataFSVerdict is the outcome of CheckDataFS.
@@ -121,7 +121,7 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 	if stat == nil {
 		stat = statDev
 	}
-	host := func(p string) string { return filepath.Join(c.HostRoot, p) }
+	host := func(p string) string { return hostPath(c.HostRoot, p) }
 
 	imageDev := map[uint64]string{}
 	seen := map[string]bool{}
@@ -208,6 +208,88 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 	}
 }
 
+// hostPath is a host path as the agent reads it under hostRoot, its
+// symlinks followed as the host would (an absolute target is the host's,
+// not the agent's: /var/lib/containerd -> /mnt/nvme/containerd). A path
+// that does not resolve is returned joined, for stat to report.
+func hostPath(hostRoot, p string) string {
+	if hostRoot == "" {
+		return p
+	}
+	if r := resolveInRoot(hostRoot, p); r != "" {
+		return r
+	}
+	return filepath.Join(hostRoot, p)
+}
+
+func statfsSize(path string) (size, avail uint64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, &fs.PathError{Op: "statfs", Path: path, Err: err}
+	}
+	bs := uint64(st.Bsize) //nolint:gosec // block size is positive
+	return st.Blocks * bs, st.Bavail * bs, nil
+}
+
+// ReportDataFSSizes sets nvsnap_agent_data_fs_bytes for the first data
+// directory's filesystem (the checkpoints, the bulk of the data), the image
+// storage's and the kubelet root's, and flags, with
+// nvsnap_agent_data_fs_smaller_than_image and a warning, data on a smaller
+// filesystem than a separate image filesystem: moving bulk data off a large
+// local NVMe onto a small boot disk trades one DiskPressure for another.
+func ReportDataFSSizes(c DataFSCheck, log logrus.FieldLogger) {
+	metrics.RegisterAgent()
+	statfs := c.Statfs
+	if statfs == nil {
+		statfs = statfsSize
+	}
+	paths := map[string]string{"kubelet": hostPath(c.HostRoot, c.KubeletRoot)}
+	for _, d := range c.DataDirs {
+		if d.Path != "" {
+			paths["data"] = d.Path
+			break
+		}
+	}
+	for _, p := range c.ImageStorage {
+		if p != "" {
+			paths["image"] = hostPath(c.HostRoot, p)
+			break
+		}
+	}
+	size := map[string]uint64{}
+	for name, p := range paths {
+		s, a, err := statfs(p)
+		if err != nil {
+			log.WithError(err).WithField("fs", name).Debug("data filesystem size unreadable")
+			continue
+		}
+		size[name] = s
+		metrics.DataFSBytes.WithLabelValues(name, "size").Set(float64(s))
+		metrics.DataFSBytes.WithLabelValues(name, "avail").Set(float64(a))
+	}
+	smaller := size["data"] > 0 && size["image"] > size["data"]
+	if smaller {
+		stat := c.Stat
+		if stat == nil {
+			stat = statDev
+		}
+		// The same filesystem is never smaller than itself; only a
+		// separate image filesystem counts.
+		if dd, err := statExisting(stat, paths["data"]); err == nil {
+			if id, err := stat(paths["image"]); err == nil && id == dd {
+				smaller = false
+			}
+		}
+	}
+	if smaller {
+		metrics.DataFSSmallerThanImage.Set(1)
+		log.WithFields(logrus.Fields{"data_dir": paths["data"], "data_fs_bytes": size["data"], "image_fs_bytes": size["image"]}).
+			Warn("nvsnap data is on a smaller filesystem than the separate image filesystem: check agent.dataRoot is on the node's large local disk (docs/operate/INSTALL.md, Node data paths)")
+	} else {
+		metrics.DataFSSmallerThanImage.Set(0)
+	}
+}
+
 // statExisting stats path, or its nearest existing parent when it does not
 // exist yet: the filesystem it will be created on.
 func statExisting(stat func(string) (uint64, error), path string) (uint64, error) {
@@ -264,16 +346,14 @@ func readyHandler(w http.ResponseWriter, _ *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
 }
 
-// dataFSBlockedHandler serves a blocked agent: /health answers (the pod is
-// alive, so it is not restarted in a loop), /ready fails with the reason,
-// /metrics carries nvsnap_agent_data_fs_check, and everything else is 503.
+// dataFSBlockedHandler serves a blocked agent: /metrics carries
+// nvsnap_agent_data_fs_check, and everything else, /health and /ready
+// included, is 503 with the verdict. /health is the readiness probe and what
+// nvsnap-server's agent health check reads; liveness is a TCP check, so the
+// pod stays up, not ready, instead of restarting in a loop.
 func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
 	mux := http.NewServeMux()
 	body, _ := json.Marshal(v)
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"alive","ready":false}`))
-	})
 	mux.Handle("/metrics", metrics.Handler())
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
