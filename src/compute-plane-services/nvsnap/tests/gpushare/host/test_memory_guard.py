@@ -204,9 +204,16 @@ class MemoryGuard(unittest.TestCase):
         os.unlink(path)
         os.mkfifo(path)
 
+        # Opening a FIFO to write returns at once while a reader still has
+        # it open, so a reopen of the same FIFO can hand the next value to
+        # the reader of the last one, which closes it unread, and the next
+        # read then waits for a writer that has gone. Once a reader has this
+        # FIFO open, a fresh one replaces it at the path, for the next read.
         def feed():
             for v in values:
                 with open(path, "w") as f:
+                    os.mkfifo(path + ".next")
+                    os.rename(path + ".next", path)
                     f.write(v)
         threading.Thread(target=feed, daemon=True).start()
 
