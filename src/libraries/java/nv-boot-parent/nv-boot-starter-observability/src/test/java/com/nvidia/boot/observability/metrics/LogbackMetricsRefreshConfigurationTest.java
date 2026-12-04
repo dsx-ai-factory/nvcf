@@ -24,10 +24,13 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.logging.LoggingInitializationContext;
+import org.springframework.boot.logging.LoggingSystem;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.cloud.context.scope.refresh.RefreshScopeRefreshedEvent;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.ConfigurableEnvironment;
 
 class LogbackMetricsRefreshConfigurationTest {
 
@@ -39,20 +42,21 @@ class LogbackMetricsRefreshConfigurationTest {
                                    LogbackMetricsRefreshConfiguration.class);
 
     @Test
-    void restoresCountingWhenRefreshDroppedTheTurboFilter() {
+    void keepsCountingAcrossRefreshesThatReinitializeLogging() {
         runner.run(context -> {
             var registry = context.getBean(MeterRegistry.class);
             log.error("counted");
             assertThat(errorCount(registry)).isEqualTo(1);
 
-            // Same end state as the logging re-initialization done by a context refresh.
-            context.getBean(LogbackMetrics.class).close();
-            log.error("lost");
-            assertThat(errorCount(registry)).isEqualTo(1);
+            for (int refresh = 1; refresh <= 2; refresh++) {
+                reinitializeLogging(context.getEnvironment());
+                log.error("lost");
+                assertThat(errorCount(registry)).isEqualTo(refresh);
 
-            context.publishEvent(new RefreshScopeRefreshedEvent());
-            log.error("counted again");
-            assertThat(errorCount(registry)).isEqualTo(2);
+                context.publishEvent(new RefreshScopeRefreshedEvent());
+                log.error("counted again");
+                assertThat(errorCount(registry)).isEqualTo(refresh + 1);
+            }
         });
     }
 
@@ -64,6 +68,15 @@ class LogbackMetricsRefreshConfigurationTest {
             log.error("counted once");
             assertThat(errorCount(registry)).isEqualTo(1);
         });
+    }
+
+    // The steps a context refresh runs before it publishes RefreshScopeRefreshedEvent, when a
+    // bootstrap property source carries logging.* keys.
+    private static void reinitializeLogging(ConfigurableEnvironment environment) {
+        var loggingSystem = LoggingSystem.get(LoggingSystem.class.getClassLoader());
+        loggingSystem.cleanUp();
+        loggingSystem.beforeInitialize();
+        loggingSystem.initialize(new LoggingInitializationContext(environment), null, null);
     }
 
     private static double errorCount(MeterRegistry registry) {
