@@ -237,7 +237,7 @@ func TestUpstreamRewrittenTooManyRequestsOutcome(t *testing.T) {
 }
 
 func TestUpstreamOverloadAs429Outcome(t *testing.T) {
-	director := upstreamReturning(t, statusOverloaded, `{}`, http.Header{"X-Stargate-Overload-Reason": {"routing_capacity_unavailable"}})
+	director := upstreamReturning(t, statusOverloaded, `{}`, nil)
 	req := httptest.NewRequest(http.MethodPost, "/test", nil)
 	req = req.WithContext(context.WithValue(req.Context(), overloadAs429Key, true))
 	rec, reader, spans := serveThroughTelemetry(t, func(w http.ResponseWriter, r *http.Request) {

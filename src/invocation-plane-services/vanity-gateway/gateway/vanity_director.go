@@ -428,27 +428,12 @@ func setPollingHeaderIfNotPresent(request *http.Request, sessionTimeout config.S
 
 const overloadAs429Key contextKey = nativeProtocolKey + 1
 
-// overloadReasonHeader is internal to NVCF and never returned to callers.
-const overloadReasonHeader = "X-Stargate-Overload-Reason"
-
-// overloadAs429Reasons are the X-Stargate-Overload-Reason values that mean
-// every backend was busy. Any other or missing reason may be an outage, so it
-// stays a 5xx.
-var overloadAs429Reasons = map[string]bool{
-	"routing_capacity_unavailable": true,
-	"input_work_limit_exceeded":    true,
-	"backend_capacity_unavailable": true,
-}
-
-// rewriteOverloadAs429 turns a capacity overload into 429 with Retry-After on
+// rewriteOverloadAs429 turns an upstream 529 into 429 with Retry-After on
 // routes with overloadAs429, so the caller retries elsewhere instead of
-// counting a failure. The body is kept. The reason header is always removed.
+// counting a failure. The body is kept. Every 529 is rewritten, including one
+// from an outage, because the upstream does not say why it sent it.
 func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
-	reason := resp.Header.Get(overloadReasonHeader)
-	resp.Header.Del(overloadReasonHeader)
-	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on ||
-		resp.StatusCode != statusOverloaded ||
-		!overloadAs429Reasons[reason] {
+	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on || resp.StatusCode != statusOverloaded {
 		return
 	}
 	resp.StatusCode = http.StatusTooManyRequests

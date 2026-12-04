@@ -704,26 +704,18 @@ func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
 		name       string
 		flag       bool
 		status     int
-		reason     string
 		retryAfter string
 		wantStatus int
 		wantRetry  string
 	}{
-		{"routing capacity", true, 529, "routing_capacity_unavailable", "", 429, "1"},
-		{"input work limit", true, 529, "input_work_limit_exceeded", "", 429, "1"},
-		{"every backend full", true, 529, "backend_capacity_unavailable", "", 429, "1"},
-		{"upstream Retry-After kept", true, 529, "routing_capacity_unavailable", "3", 429, "3"},
-		{"no valid input rate stays 5xx", true, 529, "input_work_capacity_unavailable", "", 529, ""},
-		{"missing reason stays 5xx", true, 529, "", "", 529, ""},
-		{"plain 503 unchanged", true, 503, "routing_capacity_unavailable", "", 503, ""},
-		{"500 unchanged", true, 500, "routing_capacity_unavailable", "", 500, ""},
-		{"flag off, even when a shadow primary set it", false, 529, "routing_capacity_unavailable", "", 529, ""},
+		{"529 becomes 429", true, 529, "", 429, "1"},
+		{"upstream Retry-After kept", true, 529, "3", 429, "3"},
+		{"plain 503 unchanged", true, 503, "", 503, ""},
+		{"500 unchanged", true, 500, "", 500, ""},
+		{"flag off, even when a shadow primary set it", false, 529, "", 529, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				if tc.reason != "" {
-					w.Header().Set("X-Stargate-Overload-Reason", tc.reason)
-				}
 				if tc.retryAfter != "" {
 					w.Header().Set("Retry-After", tc.retryAfter)
 				}
@@ -750,7 +742,6 @@ func TestOpenAIDirector_LLMOverloadAs429(t *testing.T) {
 			require.Equal(t, tc.wantRetry, rec.Header().Get("Retry-After"))
 			assert.Contains(t, rec.Body.String(), "Inference capacity is temporarily unavailable.")
 			assert.NotContains(t, rec.Body.String(), "Try another provider.", "tooManyRequestsMessage is for real rate limits only")
-			assert.Empty(t, rec.Header().Get("X-Stargate-Overload-Reason"), "the reason is internal")
 			if tc.wantStatus == http.StatusTooManyRequests {
 				require.Equal(t, string(middleware.GatewayProxyOutcomeUpstreamOverloaded), rec.Header().Get(middleware.ErrorSourceHeader))
 			}
