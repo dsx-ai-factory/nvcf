@@ -84,6 +84,34 @@ jobs:
           echo "${{ github.event['release']['tag_name'] }}"
 EOF
 
+expect fail bracket-input-named-number "github.event['inputs']['number']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event['inputs']['number'] }}"
+EOF
+
+expect fail bracket-key-with-space "github.event['pull_request']['num ber']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event['pull_request']['num ber'] }}"
+EOF
+
+expect fail bracket-whole-event "toJSON(github['event'])" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github['event']) }}'
+EOF
+
+expect fail bracket-head-ref "github['head_ref']" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github['head_ref'] }}"
+EOF
+
 expect fail bracket-input "inputs['tag']" <<'EOF'
 jobs:
   a:
@@ -257,6 +285,16 @@ jobs:
           echo "${{ matrix.subtree.id }} ${{ github.event_name }} ${{ vars.CA }}"
       - run: echo "${{ github.event.workflow_run.id }}"
       - run: echo '${{ toJSON(github.event.pull_request.number) }} ${{ toJSON(matrix) }} ${{ toJSON(steps) }}'
+EOF
+
+expect pass numeric-bracket-notation <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ github.event['pull_request']['number'] }}"
+          echo "${{ github['event']['number'] }} ${{ GitHub.Event['Workflow_Run'].ID }}"
+          echo "${{ github.event[ 'issue' ][ 'number' ] }}"
 EOF
 
 expect pass block-ends-at-dedent <<'EOF'

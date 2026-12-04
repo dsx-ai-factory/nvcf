@@ -79,7 +79,20 @@ scan_script() {
              ref == "github.event.workflow_run.run_number" ||
              ref == "github.event.workflow_run.run_attempt"
     }
+    # Rewrites literal property access (a quoted name in brackets) to dot
+    # notation, so the bracket form of github.event.pull_request.number
+    # reads as the dot form. Other bracket contents are kept.
+    function dotted(ref,    out, pat) {
+      out = ""
+      pat = "\\[\047[a-z0-9_-]+\047\\]"
+      while (match(ref, pat)) {
+        out = out substr(ref, 1, RSTART - 1) "." substr(ref, RSTART + 2, RLENGTH - 4)
+        ref = substr(ref, RSTART + RLENGTH)
+      }
+      return out ref
+    }
     function untrusted(ref) {
+      ref = dotted(ref)
       # A whole context, as in toJSON(inputs), carries every value in it.
       if (ref == "github" || ref == "github.*" || ref == "github.event") return 1
       if (ref == "inputs" || ref ~ /^inputs[.[]/) return 1
@@ -121,6 +134,8 @@ scan_script() {
               ref = ref c; depth++
             } else if (c == "]" && depth > 0) {
               ref = ref c; depth--
+            } else if (depth > 0 && c ~ /[ \t\n]/) {
+              # Whitespace between brackets and keys; kept inside strings.
             } else if (depth > 0 || c ~ /[a-z0-9_.*-]/) {
               ref = ref c
             } else {
@@ -128,7 +143,6 @@ scan_script() {
             }
             i++
           }
-          gsub(/[ \t\n]/, "", ref)
           if (untrusted(ref)) return 1
           continue
         }
