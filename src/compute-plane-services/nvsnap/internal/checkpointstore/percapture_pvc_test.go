@@ -471,6 +471,25 @@ func TestPerCapturePVCBackend_CreateRWXPVC_RefusesAForeignPVC(t *testing.T) {
 	}
 }
 
+// A writer left by an agent from before the hash annotation is refused
+// too, and the error says how to clear it (docs/operate/INSTALL.md).
+func TestPerCapturePVCBackend_CreateRWXPVC_NamesALegacyWriter(t *testing.T) {
+	b := newTestBackend(t)
+	ctx := context.Background()
+	legacy := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc", Namespace: b.Namespace,
+		Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "writer"}}}
+	if _, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx, legacy, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 1<<30)
+	if err == nil {
+		t.Fatal("createRWXPVC must refuse a writer without the capture-hash annotation")
+	}
+	if !contains(err.Error(), "no "+writerHashAnnotation+" annotation") {
+		t.Errorf("error does not name the missing annotation: %v", err)
+	}
+}
+
 func TestPerCapturePVCBackend_Put_RequiresStorageClass(t *testing.T) {
 	b := newTestBackend(t)
 	b.StorageClass = ""

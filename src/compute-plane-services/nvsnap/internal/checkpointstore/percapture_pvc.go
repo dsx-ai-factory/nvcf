@@ -718,6 +718,10 @@ func (b *PerCapturePVCBackend) foreignWriterPVC(pvc *corev1.PersistentVolumeClai
 	switch {
 	case pvc.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || pvc.Labels["nvsnap.io/role"] != "writer":
 		return "not labelled as an nvsnap writer"
+	case pvc.Annotations[writerHashAnnotation] == "":
+		// Agents before the annotation made writers without it. Their
+		// owner cannot be told from a tenant's, so it is not reused.
+		return "no " + writerHashAnnotation + " annotation; a writer from an older agent is deleted at upgrade, see docs/operate/INSTALL.md"
 	case pvc.Annotations[writerHashAnnotation] != hash:
 		return "made for another capture"
 	case pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != b.StorageClass:
