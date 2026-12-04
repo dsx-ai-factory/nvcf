@@ -1458,3 +1458,31 @@ func TestCheckDirection_EmptySelectorNeedsOnePodPairAllowedByBothSides(t *testin
 		assert.True(t, got.Allowed, got.Reason)
 	})
 }
+
+func TestCheckDirection_IgnoresTerminatingEndpointPods(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+	withIP := func(pod *corev1.Pod, ip string) *corev1.Pod {
+		pod.Status.PodIP = ip
+		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		return pod
+	}
+	// The terminating pod's IP is outside the CIDR and may already belong to
+	// another pod. Only the live pod decides the direction.
+	terminating := withIP(makeRunningPod("agent-old", "src-ns", agentSel), "10.2.0.9")
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	terminating.Finalizers = []string{"example.test/hold"}
+	allowFromCIDR := makeNetworkPolicy("allow-cidr", "dst-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		[]networkingv1.NetworkPolicyIngressRule{{
+			From: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.1.0.0/16"}}},
+		}}, nil)
+	client := fake.NewSimpleClientset(makeNamespace("src-ns"), makeNamespace("dst-ns"),
+		withIP(makeRunningPod("agent-0", "src-ns", agentSel), "10.1.0.7"), terminating,
+		makeRunningPod("api-0", "dst-ns", apiSel), allowFromCIDR)
+
+	got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+	assert.True(t, got.Allowed, got.Reason)
+}

@@ -573,7 +573,7 @@ func ipBlockMatchesAnyIP(ipBlock *networkingv1.IPBlock, podIPs []string) bool {
 // all addresses (IPv4 and IPv6 in dual-stack clusters) and falls back to
 // Status.PodIP. A pod can have an allocated IP before it is Running, for
 // example while init containers run, so the phase is not checked here.
-// Callers skip finished pods.
+// Callers skip finished and terminating pods.
 func podIPs(pod *corev1.Pod) []string {
 	var ips []string
 	for _, podIP := range pod.Status.PodIPs {
@@ -697,10 +697,11 @@ const (
 )
 
 // endpointPodLabels resolves the label sets of the pods an endpoint selects.
-// Live (non-terminated) pods in ns that match selector are used, deduplicated
-// by label set and IPs. When no live pod matches, the configured selector is
-// returned as a single partial label set so the static check still runs and
-// treats labels it cannot see as unknown. An empty selector sets AnyPod.
+// Pods in ns that match selector and are neither finished nor terminating are
+// used, deduplicated by label set and IPs. When no such pod matches, the
+// configured selector is returned as a single partial label set so the static
+// check still runs and treats labels it cannot see as unknown. An empty
+// selector sets AnyPod.
 func endpointPodLabels(
 	ctx context.Context, client kubernetes.Interface,
 	ns string, selector map[string]string,
@@ -720,7 +721,10 @@ func endpointPodLabelSets(
 		var out []podLabels
 		for i := range pods.Items {
 			pod := &pods.Items[i]
-			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			// Finished and terminating pods are skipped: their IPs can
+			// already be reused by another pod.
+			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed ||
+				pod.DeletionTimestamp != nil {
 				continue
 			}
 			ips := podIPs(pod)
