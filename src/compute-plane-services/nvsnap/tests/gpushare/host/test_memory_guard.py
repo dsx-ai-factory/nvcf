@@ -337,6 +337,17 @@ class MemoryGuard(unittest.TestCase):
                       "host memory by release (no --store); nothing released", s.stdout)
         self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
 
+    def test_a_busy_plan_reply_does_not_let_release_run(self):
+        # The library is too busy to answer "plan" once: the attempt counts
+        # as a busy quiesce and is made again, and the plan then refuses.
+        self.start_rank("plan=busy,0")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("memory plan: pid %d is busy; quiescing again" % self.pid, s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertIn("nothing released", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
     def test_plan_is_checked_again_after_a_retried_vote(self):
         # Round 1: release would save 9 GiB of 10, so it fits; the driver
         # answers "retry". Before round 2 the process allocated memory

@@ -681,6 +681,8 @@ rollback.
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
   released` (`... kept in host memory by release (no --store)` without one).
+  A process too busy to answer `plan` makes the attempt a busy quiesce: it
+  is made again (voting `busy` meanwhile), never followed by `release`.
   With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
   count it. It then gives up, and the driver ends the session for the
   other members as for any member that fails. Nothing has been released or

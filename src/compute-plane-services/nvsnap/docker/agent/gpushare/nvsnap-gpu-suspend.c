@@ -1737,7 +1737,8 @@ static int host_room(int pid, long long *room, long long *cache)
  * Refuse (-1) if it would not fit the container's headroom less
  * GUARD_MARGIN; in a --fabric-map session too, as nothing is released yet.
  * Without NVML, a limit, or a library that answers "plan" (an older one),
- * it says so and leaves the decision to memory_guard (0). The DeepSeek
+ * it says so and leaves the decision to memory_guard (0). A process too busy
+ * to answer gives -2: the caller treats the attempt as a busy quiesce. The DeepSeek
  * capture this guards against: ~165 GB left per prefill container against
  * ~74 GB of headroom; the copy got every container OOM-killed and no
  * rollback could follow. */
@@ -1751,6 +1752,8 @@ static int plan_guard(const int *pids, int n)
         unsigned long long b = 0;
         if (r == 1) continue;  /* shares no GPU memory: releases nothing */
         if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); return 0; }
+        /* Busy (its state lock): no plan, and no release without one. */
+        if (r == -2) { printf("memory plan: pid %d is busy; quiescing again\n", pids[i]); return -2; }
         if (r < 0 || sscanf(rep, "ok plan %llu", &b) != 1) {
             printf("memory plan: pid %d: %s; checked after release\n", pids[i], rep);
             return 0;
@@ -1854,17 +1857,17 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * votes "busy", so no "go" counts this node, then gives up: the
          * driver aborts the other nodes (a member that fails ends the
          * session). */
-        if (r >= 0) {
-            if (plan_guard(pids, n) < 0) {
-                if (fabric_dir) {
-                    char q[512], tmp[520];
-                    snprintf(q, sizeof(q), "%s/q", fabric_dir);
-                    snprintf(tmp, sizeof(tmp), "%s/q.tmp", fabric_dir);
-                    write_vote(q, tmp, tries, 0);
-                }
-                resume_all(pids, n);
-                goto out;
+        int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
+        if (plan == -1) {
+            if (fabric_dir) {
+                char q[512], tmp[520];
+                snprintf(q, sizeof(q), "%s/q", fabric_dir);
+                snprintf(tmp, sizeof(tmp), "%s/q.tmp", fabric_dir);
+                write_vote(q, tmp, tries, 0);
             }
+            resume_all(pids, n);
+            goto out;
         }
         /* Busy with no other node to wait for (or an older library): start over. */
         if (r == -2 && (!holding || !fabric_dir)) resume_all(pids, n), holding = 0;

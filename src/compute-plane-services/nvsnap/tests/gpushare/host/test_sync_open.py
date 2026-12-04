@@ -82,7 +82,8 @@ doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
 # A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
 # plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
-# one from then on), as a process that allocates between attempts.
+# one from then on), as a process that allocates between attempts; "busy"
+# answers "err busy (state lock)".
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
 plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
@@ -108,7 +109,7 @@ def serve():
             rep = "ok held"
         elif cmd == "plan" and plan is not None:
             plan = plans.pop(0) if len(plans) > 1 else plans[0]
-            rep = "ok plan %d" % (int(plan) << 20)
+            rep = "err busy (state lock)" if plan == "busy" else "ok plan %d" % (int(plan) << 20)
         elif cmd == "poll":
             rep = "ok idle 0"
         elif cmd == "quiesce":
