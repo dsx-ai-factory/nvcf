@@ -354,9 +354,10 @@ extension can set any of:
   that an extension's attachment takes past the row limit. A decision
   that is not ready holds its segment (see `segments_held`). A decision's
   `Done` runs after the journal records the segment as prepared or empty,
-  at most once per record in a process. A segment prepared under other
-  settings and not yet sent is prepared again after a restart, and its
-  records' `Done` runs again then.
+  once per recorded preparation. A segment whose source is still there can
+  be prepared again later, as after a settings or backend change before it
+  was sent, and `Done` runs again then; an effect that must happen once
+  keys on an id from the record, such as the request id.
 - `Addr` and `Handler`: a second HTTP listener, served from startup until
   the drain, before the final spool flush. When the spool cannot be
   opened, it answers `503` from then on, since nothing it took would be
