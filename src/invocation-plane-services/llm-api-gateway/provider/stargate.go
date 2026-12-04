@@ -82,6 +82,12 @@ const (
 	headerStargateLastClusterID = "X-Stargate-Last-Cluster-Id"
 )
 
+// errStargateRedirect fails a request that Stargate answers with a redirect.
+// Stargate never redirects, so a redirect came from further upstream, and
+// following it would send the request, with its routing headers, to an
+// address the gateway does not trust.
+var errStargateRedirect = errors.New("stargate answered with a redirect; redirects are not followed")
+
 type StargateProvider struct {
 	baseURL                 *url.URL
 	client                  *http.Client
@@ -118,16 +124,39 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 
 	return &StargateProvider{
 		baseURL: parsed,
-		client: &http.Client{Transport: otelhttp.NewTransport(
-			transport,
-			otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-				return "llm-api-gateway.upstream." + upstreamName
-			}),
-		)},
+		client: &http.Client{
+			Transport: otelhttp.NewTransport(
+				transport,
+				otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
+					return "llm-api-gateway.upstream." + upstreamName
+				}),
+			),
+			// Fail instead of returning the 3xx (http.ErrUseLastResponse):
+			// Proxy relays response headers, so a returned redirect would
+			// hand its Location to the caller. See also do.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errStargateRedirect
+			},
+		},
 		requestTimeout:          cfg.RequestTimeout,
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 	}, nil
+}
+
+// do sends a request to Stargate and fails on any redirect status. The client
+// never follows a redirect, but it returns a 307 or 308 unfollowed when the
+// request body cannot be replayed, and without a Location it returns any 3xx.
+func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("%w: status %d", errStargateRedirect, resp.StatusCode)
+	}
+	return resp, nil
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
@@ -172,7 +201,7 @@ func (p *StargateProvider) Complete(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -216,7 +245,7 @@ func (p *StargateProvider) Stream(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -474,7 +503,7 @@ func (p *StargateProvider) Proxy(
 	}
 
 	start := time.Now()
-	resp, err := p.client.Do(outbound)
+	resp, err := p.do(outbound)
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)

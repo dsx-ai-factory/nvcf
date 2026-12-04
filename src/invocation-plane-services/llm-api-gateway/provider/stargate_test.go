@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1589,4 +1590,70 @@ func TestStargateNonDecisionRouteKeepsZeroEstimateUnset(t *testing.T) {
 	defer resp.Body.Close()
 	require.Empty(t, got.Values(headerInputTokens))
 	require.Equal(t, "gzip", got.Get("Accept-Encoding"))
+}
+
+func TestStargateProviderDoesNotFollowRedirects(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set(headerContentType, contentTypeSSE)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(target.Close)
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+	require.NoError(t, err)
+	reqCtx := &requestctx.RequestContext{RequestID: "req-redirect", RoutingKey: "fn-redirect", Model: "redirect-model"}
+	chat := func() *NormalizedRequest {
+		return &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+			Model: "redirect-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+			},
+		}}
+	}
+
+	_, err = provider.Complete(context.Background(), reqCtx, chat())
+	require.ErrorIs(t, err, errStargateRedirect, "Complete")
+	_, err = provider.Stream(context.Background(), reqCtx, chat())
+	require.ErrorIs(t, err, errStargateRedirect, "Stream")
+	response, err := provider.Proxy(context.Background(), reqCtx, &ProxyRequest{
+		Method: http.MethodPost,
+		Path:   "/v1/embeddings",
+		Body:   io.NopCloser(strings.NewReader(`{"model":"redirect-model","input":"hi"}`)),
+	})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.ErrorIs(t, err, errStargateRedirect, "Proxy")
+	require.Nil(t, response)
+
+	require.Zero(t, targetHits.Load(), "the gateway must not follow a redirect from Stargate")
+}
+
+func TestStargateProviderRejectsRedirectStatusWithoutLocation(t *testing.T) {
+	t.Parallel()
+
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusFound)
+	}))
+	t.Cleanup(stargate.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+	require.NoError(t, err)
+	response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{}, &ProxyRequest{
+		Method: http.MethodGet,
+		Path:   "/v1/models",
+	})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.ErrorIs(t, err, errStargateRedirect)
+	require.Nil(t, response)
 }
