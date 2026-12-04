@@ -103,7 +103,7 @@ scan_script() {
     }
     # True when expr references a caller-chosen value. String literals are
     # skipped, except inside [ ] where they name a property.
-    function references_untrusted(expr,    n, i, c, ref, depth, instr) {
+    function references_untrusted(expr,    n, i, j, c, nc, ref, depth, instr) {
       expr = tolower(expr)
       n = length(expr)
       i = 1
@@ -136,6 +136,15 @@ scan_script() {
               ref = ref c; depth--
             } else if (depth > 0 && c ~ /[ \t\n]/) {
               # Whitespace between brackets and keys; kept inside strings.
+            } else if (c ~ /[ \t\n]/) {
+              # GitHub allows whitespace around a dot, so github. ref_name
+              # and github .ref_name are one reference.
+              j = i
+              while (j <= n && substr(expr, j, 1) ~ /[ \t\n]/) j++
+              nc = substr(expr, j, 1)
+              if (substr(ref, length(ref), 1) != "." && nc != "." && nc != "[") break
+              i = j
+              continue
             } else if (depth > 0 || c ~ /[a-z0-9_.*-]/) {
               ref = ref c
             } else {
