@@ -45,6 +45,8 @@ func TestFlexBool(t *testing.T) {
 		{name: "padded mixed case string", in: `" True "`, want: true},
 		{name: "empty string", in: `""`, want: false},
 		{name: "null", in: `null`, want: false},
+		{name: "yes string", in: `"yes"`, want: true},
+		{name: "off string", in: `"OFF"`, want: false},
 		{name: "unknown string", in: `"enabled"`, wantErr: true},
 		{name: "number", in: `1`, wantErr: true},
 	} {

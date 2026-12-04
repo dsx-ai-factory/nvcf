@@ -425,6 +425,51 @@ agent:
 	}
 }
 
+// TestConfigMapClient_GetCluster_NATSTokenTransportBooleans parses the NATS
+// token transport settings through the production ConfigMap parser, which
+// uses sigs.k8s.io/yaml and so YAML 1.1 booleans such as an unquoted yes.
+func TestConfigMapClient_GetCluster_NATSTokenTransportBooleans(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		value   string
+		want    bool
+		wantErr bool
+	}{
+		{name: "unquoted yes", value: `yes`, want: true},
+		{name: "unquoted no", value: `no`, want: false},
+		{name: "unquoted true", value: `true`, want: true},
+		{name: "quoted true", value: `"true"`, want: true},
+		{name: "quoted yes", value: `"yes"`, want: true},
+		{name: "quoted off", value: `"off"`, want: false},
+		{name: "unknown string", value: `"maybe"`, wantErr: true},
+	} {
+		for _, key := range []string{"natsAllowPlaintextTokenAuth", "natsRequireSecureTokenTransport"} {
+			t.Run(key+"/"+tc.name, func(t *testing.T) {
+				yamlCfg := `
+clusterId: test-cluster-id
+clusterName: test-cluster
+agent:
+  natsURL: "tls://nats.gateway.example.test:4222"
+  ` + key + `: ` + tc.value + "\n"
+				c := newConfigMapClient(nvidiaiov1.EnvTypeProd, dummyFetcher(yamlCfg, nil), DefaultVaultOAuthClientMountPathTemplate)
+				cluster, err := c.GetCluster(context.Background(), "")
+				if tc.wantErr {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "invalid boolean")
+					return
+				}
+				require.NoError(t, err)
+				agent := cluster.NVCFBackend.Spec.AgentConfig
+				got := agent.NATSAllowPlaintextTokenAuth
+				if key == "natsRequireSecureTokenTransport" {
+					got = agent.NATSRequireSecureTokenTransport
+				}
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	}
+}
+
 func TestConfigMapClient_GetCluster_LLMRequestRouterAddress(t *testing.T) {
 	yamlWithLLMRequestRouter := `
 clusterId: test-cluster-id

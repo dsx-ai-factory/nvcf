@@ -170,11 +170,14 @@ type agentDTO struct {
 
 // flexBool is a boolean setting that accepts a YAML or JSON bool or a string
 // such as "true". Chart templates render quoted strings, while hand-edited
-// ConfigMaps and API responses may carry plain booleans.
+// ConfigMaps and API responses may carry plain booleans. The ConfigMap parser
+// reads YAML 1.1, where an unquoted yes or on is true, so the same words are
+// accepted when quoted.
 type flexBool bool
 
-// UnmarshalJSON accepts true, false, null, or a string that
-// strconv.ParseBool accepts after trimming spaces. An empty string is false.
+// UnmarshalJSON accepts true, false, null, or a string after trimming spaces:
+// any value strconv.ParseBool accepts, or yes, no, on or off in any case. An
+// empty string is false.
 func (b *flexBool) UnmarshalJSON(data []byte) error {
 	var v any
 	if err := json.Unmarshal(data, &v); err != nil {
@@ -202,6 +205,14 @@ func (b *flexBool) set(v any) error {
 	case string:
 		s := strings.TrimSpace(v)
 		if s == "" {
+			*b = false
+			return nil
+		}
+		switch strings.ToLower(s) {
+		case "yes", "on":
+			*b = true
+			return nil
+		case "no", "off":
 			*b = false
 			return nil
 		}
