@@ -16,6 +16,9 @@ again. The test checks that
     local, a TEST-NET address has no route, and one with a route only in
     table 200, as the RoCE interfaces in a pod have, has one), for UCX 1.21 and 1.22;
   * any other UCX version keeps UCX's answers;
+  * after "load", the routes are read again even in a namespace with the
+    first one's inode number, which the kernel can hand a restored pod on
+    its capture node (RestoredSameInode, no root needed);
   * a route the kernel lists after more than 1,024 others still counts;
   * a dump the kernel marks interrupted (the tables changed during it) is
     read again, and is never used: a partial one could miss the longest
@@ -290,6 +293,75 @@ class RouteDumpInterrupted(unittest.TestCase):
         out = self.lookup(100)
         self.assertEqual(out["len"], "-1", "an interrupted dump's partial result was used: %s" % out)
         self.assertEqual(out["intr_left"], "97", "the dump was not read 3 times: %s" % out)
+
+
+# The library's own code, with NIXL-named UCX stubs loaded: UCX's route
+# answer, then "load" in the same network namespace (the inode number a pod
+# restored onto its capture node can get back), then the answer again.
+LOAD_PROBE = r"""
+#include "gpushare.c"
+
+int main(int argc, char **argv)
+{
+    if (argc < 3 || !dlopen(argv[1], RTLD_NOW | RTLD_LOCAL) || !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) {
+        fprintf(stderr, "%s\n", dlerror());
+        return 2;
+    }
+    struct sockaddr_in lo = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
+    int first = -1, then = -1;
+    char rep[512] = "";
+    ucs_netlink_route_exists(1, (struct sockaddr *)&lo, &first);
+    if (argc > 3) do_load(rep, sizeof(rep), NULL);
+    ucs_netlink_route_exists(1, (struct sockaddr *)&lo, &then);
+    printf("first=%d then=%d\n", first, then);
+    return 0;
+}
+"""
+
+
+class RestoredSameInode(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.tmp = tempfile.mkdtemp()
+        build(cls.tmp)
+
+        def lib(name, src):
+            c = os.path.join(cls.tmp, name + ".c")
+            with open(c, "w") as f:
+                f.write(src)
+            out = os.path.join(cls.tmp, name)
+            subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-shared", "-fPIC", "-o", out, c], check=True)
+            return out
+
+        cls.ucs = lib("libucs-1234abcd.so.0", UCS)
+        cls.ucp = lib("libucp-1234abcd.so.0", UCP)
+        with open(os.path.join(cls.tmp, "load.c"), "w") as f:
+            f.write(LOAD_PROBE)
+        cls.probe_bin = os.path.join(cls.tmp, "load")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-Wno-unused-function", "-I", SRC, "-I", CUDA_INC,
+                        "-o", cls.probe_bin, os.path.join(cls.tmp, "load.c"), os.path.join(cls.tmp, "libcuda.so.1"),
+                        "-Wl,-rpath," + cls.tmp, "-ldl", "-lpthread"], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_probe(self, load):
+        p = subprocess.run([self.probe_bin, self.ucp, self.ucs] + (["load"] if load else []), capture_output=True,
+                           text=True, timeout=60, env=dict(os.environ, UCX_MINOR="22"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return dict(kv.split("=", 1) for kv in p.stdout.split()), p.stderr
+
+    def test_without_load_ucx_answers(self):
+        out, _ = self.run_probe(False)
+        self.assertEqual(out, {"first": "99", "then": "99"})
+
+    def test_after_load_routes_are_read_again(self):
+        out, err = self.run_probe(True)
+        self.assertEqual(out, {"first": "99", "then": "32"}, err)  # 127.0.0.1 from the kernel, not UCX's 99
+        self.assertIn("restored since UCX read its routes: UCX route checks read the routes again", err)
 
 
 if __name__ == "__main__":

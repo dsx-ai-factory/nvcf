@@ -1816,9 +1816,17 @@ static double prefault_wait(double *ran)
     return secs() - t;
 }
 
+/* Set by "load"; from then on UCX route checks read the kernel (see
+ * kernel_routes). The process may now be in another pod even when its
+ * network namespace has the inode number of the one UCX read its routes in:
+ * the kernel hands freed inode numbers out again, so a pod restored onto its
+ * capture node can get the captured pod's number back. */
+static int routes_restored;
+
 static void do_load(char *reply, size_t n, const char *cache_dir)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
     imex_resubscribe();  /* before any fabric use (see "IMEX channel") */
     if (!pf_nt) prefault_start();
@@ -3135,22 +3143,27 @@ static int ucx_routes_known(void)
 
 static unsigned long first_netns;
 
-/* 1 when the kernel answers: the process left the network namespace UCX
- * read its routes in. */
+/* 1 when the kernel answers: the process was restored, or left the network
+ * namespace UCX read its routes in. */
 static int kernel_routes(void)
 {
     static int said;
     unsigned long want = 0;
     struct stat st;
-    if (stat("/proc/self/ns/net", &st)) return 0;
-    if (__atomic_compare_exchange_n(&first_netns, &want, (unsigned long)st.st_ino, 0, __ATOMIC_SEQ_CST,
-                                    __ATOMIC_SEQ_CST) || want == st.st_ino)
-        return 0;
+    int restored = __atomic_load_n(&routes_restored, __ATOMIC_SEQ_CST);
+    if (!restored) {
+        if (stat("/proc/self/ns/net", &st)) return 0;
+        if (__atomic_compare_exchange_n(&first_netns, &want, (unsigned long)st.st_ino, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST) || want == st.st_ino)
+            return 0;
+    }
     int k = ucx_routes_known();
+    const char *why = restored ? "restored" : "network namespace changed";
     if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST)) {
-        if (k) logf_("network namespace changed since UCX read its routes: UCX route checks read the routes again");
-        else logf_("network namespace changed since UCX read its routes, but UCX %u.%u.%u is not 1.21 or 1.22: "
-                   "UCX keeps the old routes, and RoCE peers may look unreachable", ucx_ver[0], ucx_ver[1], ucx_ver[2]);
+        if (k) logf_("%s since UCX read its routes: UCX route checks read the routes again", why);
+        else logf_("%s since UCX read its routes, but UCX %u.%u.%u is not 1.21 or 1.22: "
+                   "UCX keeps the old routes, and RoCE peers may look unreachable", why, ucx_ver[0], ucx_ver[1],
+                   ucx_ver[2]);
     }
     return k;
 }
