@@ -48,7 +48,8 @@ class EssServiceRegistryCredentialCacheTest {
     void setUp() {
         essClient = Mockito.mock(EssClient.class);
         meterRegistry = new SimpleMeterRegistry();
-        essService = new EssService(essClient, Duration.ofMinutes(5), 3072L, meterRegistry);
+        essService = new EssService(essClient, Duration.ofMinutes(5), 3072L,
+                                    Duration.ofMinutes(5), 10000L, meterRegistry);
     }
 
     @Test
