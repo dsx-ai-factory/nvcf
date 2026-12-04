@@ -38,3 +38,43 @@ func TestNATSHostOverrideOptions(t *testing.T) {
 	require.NotNil(t, natsOpts.TLSConfig)
 	assert.Equal(t, "nats.bare.example.test", natsOpts.TLSConfig.ServerName)
 }
+
+func TestCheckTokenTransport(t *testing.T) {
+	tests := []struct {
+		name    string
+		url     string
+		allow   bool
+		wantErr bool
+	}{
+		{name: "default in-cluster URL", url: "", wantErr: false},
+		{name: "svc.cluster.local", url: "nats://nats.nats-system.svc.cluster.local:4222", wantErr: false},
+		{name: "svc suffix", url: "nats://nats.nats-system.svc:4222", wantErr: false},
+		{name: "single-label name", url: "nats://broker:4222", wantErr: true},
+		{name: "zoned IPv6 address", url: "nats://[2001:db8::1%25eth0]:4222", wantErr: true},
+		{name: "zoned loopback IPv6 address", url: "nats://[::1%25lo]:4222", wantErr: true},
+		{name: "loopback IPv6 address", url: "nats://[::1]:4222", wantErr: false},
+		{name: "svc.cluster.local trailing dot", url: "nats://nats.nats-system.svc.cluster.local.:4222", wantErr: false},
+		{name: "loopback", url: "nats://127.0.0.1:4222", wantErr: false},
+		{name: "localhost without scheme", url: "localhost:4222", wantErr: false},
+		{name: "localhost subdomain", url: "nats://nats.localhost:14222", wantErr: false},
+		{name: "tls remote", url: "tls://nats.example.test:4222", wantErr: false},
+		{name: "wss remote", url: "wss://nats.example.test:443", wantErr: false},
+		{name: "plaintext remote host", url: "nats://nats.example.test:4222", wantErr: true},
+		{name: "plaintext remote IP", url: "nats://203.0.113.10:4222", wantErr: true},
+		{name: "plaintext websocket remote", url: "ws://nats.example.test:80", wantErr: true},
+		{name: "remote without scheme", url: "nats.example.test:4222", wantErr: true},
+		{name: "one plaintext remote in a list", url: "tls://a.example.test:4222,nats://b.example.test:4222", wantErr: true},
+		{name: "suffix lookalike", url: "nats://nats.svc.example.test:4222", wantErr: true},
+		{name: "explicit opt-in allows plaintext remote", url: "nats://nats.example.test:4222", allow: true, wantErr: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkTokenTransport(tt.url, tt.allow)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

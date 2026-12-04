@@ -261,6 +261,10 @@ type Metrics struct {
 	QueueMessageDequeuedTotal  *prometheus.CounterVec
 	QueueDequeueBatchSize      *prometheus.HistogramVec
 	ImagePullIssueTotal        *prometheus.CounterVec
+	// imageRegistries holds the image_registry label values emitted so far,
+	// capped at MaxImageRegistryLabelValues. Guarded by imageRegistriesMu.
+	imageRegistries   map[string]struct{}
+	imageRegistriesMu sync.Mutex
 
 	// K8s API server interaction metrics
 	K8sAPISuccessTotal *prometheus.CounterVec
@@ -1016,6 +1020,40 @@ func (m *Metrics) SetUnclassifiedGPUNodeCount(gpuFamily, gpuMachine string, coun
 // unclassified, for the given GPU family and machine type.
 func (m *Metrics) SetTotalGPUNodeCount(gpuFamily, gpuMachine string, count float64) {
 	m.GPUNodeTotalCount.WithLabelValues(m.WithDefaultLabelValues(gpuFamily, gpuMachine)...).Set(count)
+}
+
+// MaxImageRegistryLabelValues bounds the distinct image_registry label values
+// on ImagePullIssueTotal. Registry hosts come from workload image references,
+// so further hosts are counted under ImageRegistryOtherLabelValue.
+const MaxImageRegistryLabelValues = 50
+
+// ImageRegistryOtherLabelValue is the image_registry label value used once
+// MaxImageRegistryLabelValues distinct registries have been recorded.
+const ImageRegistryOtherLabelValue = "other"
+
+// RecordImagePullIssue increments ImagePullIssueTotal for registry, keeping
+// the image_registry label bounded.
+func (m *Metrics) RecordImagePullIssue(registry string) {
+	if m == nil {
+		return
+	}
+	m.ImagePullIssueTotal.WithLabelValues(m.WithDefaultLabelValues(m.imageRegistryLabelValue(registry))...).Inc()
+}
+
+func (m *Metrics) imageRegistryLabelValue(registry string) string {
+	m.imageRegistriesMu.Lock()
+	defer m.imageRegistriesMu.Unlock()
+	if _, ok := m.imageRegistries[registry]; ok {
+		return registry
+	}
+	if len(m.imageRegistries) >= MaxImageRegistryLabelValues {
+		return ImageRegistryOtherLabelValue
+	}
+	if m.imageRegistries == nil {
+		m.imageRegistries = make(map[string]struct{})
+	}
+	m.imageRegistries[registry] = struct{}{}
+	return registry
 }
 
 // RecordK8sAPISuccess increments the K8s API success counter

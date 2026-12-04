@@ -86,17 +86,23 @@ func NewClientWithTokenFetcher(ctx context.Context, clusterID string, fetcher To
 
 // NewClientWithTokenFetcherURL creates a JetStream-backed queue client for a configured NATS URL.
 func NewClientWithTokenFetcherURL(ctx context.Context, natsURL, clusterID string, fetcher TokenFetcher) (queue.Client, error) {
-	return NewClientWithTokenFetcherURLAndHostOverride(ctx, natsURL, "", clusterID, fetcher)
+	return NewClientWithTokenFetcherURLAndHostOverride(ctx, natsURL, "", clusterID, fetcher, false)
 }
 
 // NewClientWithTokenFetcherURLAndHostOverride creates a JetStream-backed queue client for a configured NATS URL and optional TLS SNI host.
+// The token is a bearer credential, so plaintext nats:// or ws:// URLs are
+// refused for hosts outside the cluster unless allowPlaintextTokenAuth is set.
 func NewClientWithTokenFetcherURLAndHostOverride(
 	ctx context.Context,
 	natsURL, natsHostOverride, clusterID string,
 	fetcher TokenFetcher,
+	allowPlaintextTokenAuth bool,
 ) (queue.Client, error) {
 	if fetcher == nil {
 		return nil, fmt.Errorf("token fetcher is required")
+	}
+	if err := checkTokenTransport(natsURL, allowPlaintextTokenAuth); err != nil {
+		return nil, err
 	}
 
 	// Pre-flight: verify the fetcher can produce a token before we dial NATS.
@@ -128,6 +134,12 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 		nats.Name(fmt.Sprintf("nvca-queue-client/%s", clusterID)),
 	}
 	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
+	if hasPlaintextURL(natsURL) {
+		// Servers advertised by the cluster were not checked above and could
+		// receive a fresh token over plaintext on reconnect, so only the
+		// configured URLs are used.
+		opts = append(opts, nats.IgnoreDiscoveredServers())
+	}
 
 	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
 	if err != nil {

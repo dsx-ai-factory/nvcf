@@ -53,9 +53,21 @@ type nvcaMutatingWebhook struct {
 	decoder        runtime.Decoder
 	fff            featureflag.Fetcher
 	utilsResources corev1.ResourceList
+
+	// trustedInfraCreators are the usernames whose pods may keep the
+	// infra-object annotation's exemptions.
+	trustedInfraCreators map[string]struct{}
+
+	// tokenAudiences decides which projected service account tokens an
+	// untrusted pod keeps.
+	tokenAudiences *tokenAudiencePolicy
 }
 
-func getNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.ResourceList) *nvcaMutatingWebhook {
+func getNVCAMutatingWebhook(
+	fff featureflag.Fetcher,
+	utilsResources corev1.ResourceList,
+	trustedInfraCreators ...string,
+) *nvcaMutatingWebhook {
 	scheme := runtime.NewScheme()
 	registerScheme(scheme, corev1.SchemeGroupVersion,
 		&corev1.ConfigMap{},
@@ -75,16 +87,31 @@ func getNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.Resou
 		&batchv1.Job{},
 		&batchv1.CronJob{},
 	)
+	trusted := make(map[string]struct{}, len(trustedInfraCreators))
+	for _, u := range trustedInfraCreators {
+		if u != "" {
+			trusted[u] = struct{}{}
+		}
+	}
 	return &nvcaMutatingWebhook{
-		scheme:         scheme,
-		decoder:        serializer.NewCodecFactory(scheme).UniversalDeserializer(),
-		fff:            fff,
-		utilsResources: utilsResources,
+		scheme:               scheme,
+		decoder:              serializer.NewCodecFactory(scheme).UniversalDeserializer(),
+		fff:                  fff,
+		utilsResources:       utilsResources,
+		trustedInfraCreators: trusted,
+		tokenAudiences:       newTokenAudiencePolicy(defaultServiceAccountTokenPath, nil),
 	}
 }
 
-func newNVCAMutatingWebhook(fff featureflag.Fetcher, utilsResources corev1.ResourceList) admission.Handler {
-	return getNVCAMutatingWebhook(fff, utilsResources)
+func newNVCAMutatingWebhook(
+	fff featureflag.Fetcher,
+	utilsResources corev1.ResourceList,
+	tokenAudienceAllowlist []string,
+	trustedInfraCreators ...string,
+) admission.Handler {
+	wh := getNVCAMutatingWebhook(fff, utilsResources, trustedInfraCreators...)
+	wh.tokenAudiences = newTokenAudiencePolicy(defaultServiceAccountTokenPath, tokenAudienceAllowlist)
+	return wh
 }
 
 // Handle handles admission requests.
@@ -199,15 +226,25 @@ func (v *nvcaMutatingWebhook) mutatePodSpecs(ctx context.Context, obj client.Obj
 		return translatecommon.AddNVIDIAGPUNoScheduleToleration(ps)
 	})
 
-	// Disable automountServiceAccountToken if not an infra object or AllowWorkloadKubernetesAPIAccess is disabled.
-	if !types.IsInfraOwnedObject(obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
-		mutations = append(mutations, func(_ context.Context, ps *corev1.PodSpec) bool {
+	// Disable automountServiceAccountToken unless NVCA created this infra object or
+	// AllowWorkloadKubernetesAPIAccess is enabled.
+	if !v.isTrustedInfraObject(ctx, obj) && !v.fff.IsFeatureFlagEnabled(featureflag.AllowWorkloadKubernetesAPIAccess) {
+		stripTokens := !isAdmissionUpdate(ctx)
+		mutations = append(mutations, func(ctx context.Context, ps *corev1.PodSpec) bool {
+			changed := false
 			if ps.AutomountServiceAccountToken == nil || *ps.AutomountServiceAccountToken {
 				b := false
 				ps.AutomountServiceAccountToken = &b
-				return true
+				changed = true
 			}
-			return false
+			// The ServiceAccount admission plugin runs before mutating
+			// webhooks, and a pod can also declare its own token volume, so
+			// remove every API server token on create, whatever the volume
+			// name or the automount setting.
+			if stripTokens && v.tokenAudiences.removeAPIServerTokens(ctx, ps) {
+				changed = true
+			}
+			return changed
 		})
 	}
 

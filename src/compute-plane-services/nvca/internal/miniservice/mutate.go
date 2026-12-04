@@ -78,7 +78,7 @@ func newGenericMutator(
 	)
 	return objectMutatorFunc(func(_ context.Context, o client.Object) error {
 		o.SetLabels(mergeMaps(o.GetLabels(), labels))
-		o.SetAnnotations(mergeMaps(o.GetAnnotations(), annotations))
+		o.SetAnnotations(mergeObjectAnnotations(o.GetAnnotations(), annotations, isInfra))
 		return nil
 	})
 }
@@ -204,7 +204,7 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 		// Set annotations on the object itself.
 		objMutators[key] = append(objMutators[key], objectMutatorFunc(func(_ context.Context, o client.Object) error {
 			o.SetLabels(mergeMaps(o.GetLabels(), labels))
-			o.SetAnnotations(mergeMaps(o.GetAnnotations(), annotations))
+			o.SetAnnotations(mergeObjectAnnotations(o.GetAnnotations(), annotations, isInfra))
 			return nil
 		}))
 		// Then set annotations on pod spec/generator objects.
@@ -214,24 +214,24 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.Deployment)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case replicaSetGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.ReplicaSet)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case statefulSetGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*appsv1.StatefulSet)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				for i, pvc := range ot.Spec.VolumeClaimTemplates {
 					ot.Spec.VolumeClaimTemplates[i].Labels = mergeMaps(pvc.Labels, labels)
-					ot.Spec.VolumeClaimTemplates[i].Annotations = mergeMaps(pvc.Annotations, annotations)
+					ot.Spec.VolumeClaimTemplates[i].Annotations = mergeObjectAnnotations(pvc.Annotations, annotations, isInfra)
 				}
 				return nil
 			})
@@ -239,18 +239,18 @@ func (objMutators objectMutatorSet) setGeneralObjectMetadataMutators(
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*batchv1.Job)
 				ot.Spec.Template.Labels = mergeMaps(ot.Spec.Template.Labels, labels)
-				ot.Spec.Template.Annotations = mergeMaps(ot.Spec.Template.Annotations, annotations)
+				ot.Spec.Template.Annotations = mergeObjectAnnotations(ot.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		case cronJobGVK:
 			mf = objectMutatorFunc(func(_ context.Context, o client.Object) error {
 				ot := o.(*batchv1.CronJob)
 				ot.Spec.JobTemplate.Labels = mergeMaps(ot.Spec.JobTemplate.Labels, labels)
-				ot.Spec.JobTemplate.Annotations = mergeMaps(ot.Spec.JobTemplate.Annotations, annotations)
+				ot.Spec.JobTemplate.Annotations = mergeObjectAnnotations(ot.Spec.JobTemplate.Annotations, annotations, isInfra)
 				ot.Spec.JobTemplate.Spec.Template.Labels = mergeMaps(
 					ot.Spec.JobTemplate.Spec.Template.Labels, labels)
-				ot.Spec.JobTemplate.Spec.Template.Annotations = mergeMaps(
-					ot.Spec.JobTemplate.Spec.Template.Annotations, annotations)
+				ot.Spec.JobTemplate.Spec.Template.Annotations = mergeObjectAnnotations(
+					ot.Spec.JobTemplate.Spec.Template.Annotations, annotations, isInfra)
 				return nil
 			})
 		default:
@@ -448,6 +448,18 @@ func (objMutators objectMutatorSet) setImagePullSecretMutators(secrets []*corev1
 	objMutators.mutateAllPodSpecTypes(func(ps *corev1.PodSpec) {
 		ps.ImagePullSecrets = updateImagePullSecrets(ps.ImagePullSecrets)
 	})
+}
+
+// mergeObjectAnnotations merges NVCF annotations into an object's annotations.
+// Only NVCA-created infrastructure objects may carry the infra object
+// annotation, so it is removed from workload objects, which would otherwise
+// opt out of workload-only pod restrictions.
+func mergeObjectAnnotations(existing, annotations map[string]string, isInfra bool) map[string]string {
+	merged := mergeMaps(existing, annotations)
+	if !isInfra {
+		delete(merged, nvcatypes.InfraObjectAnnotationKey)
+	}
+	return merged
 }
 
 func mergeMaps(m1, m2 map[string]string) map[string]string {

@@ -378,7 +378,8 @@ func (w *miniserviceMutatingWebhook) mutate(ctx context.Context, obj client.Obje
 }
 
 // mutatePodSpec applies all pod-spec-level mutations: env vars, service account,
-// tolerations, image pull secrets, scheduler, node affinity, and termination grace period.
+// tolerations, image pull secrets, scheduler, node affinity (clearing any preset
+// nodeName), and termination grace period.
 func (w *miniserviceMutatingWebhook) mutatePodSpec(ps *corev1.PodSpec, meta nvcatypes.MiniserviceMetadata) {
 	// Add override-able envs to containers if necessary
 	var overrideableEnvVars map[string]bool
@@ -414,6 +415,9 @@ func (w *miniserviceMutatingWebhook) mutatePodSpec(ps *corev1.PodSpec, meta nvca
 	ps.SchedulerName = meta.SchedulerName
 
 	if meta.NodeAffinityKey != "" {
+		// A preset nodeName binds the pod directly and skips the scheduler,
+		// which would ignore the node affinity and scheduler set here.
+		ps.NodeName = ""
 		if w.fff.IsFeatureFlagEnabled(featureflag.HelmAllowCPUNodes) && !k8sutil.PodSpecRequestsGPU(ps) {
 			k8sutil.SetCPUWorkloadNodeAffinity(ps, meta.NodeAffinityKey)
 		} else {

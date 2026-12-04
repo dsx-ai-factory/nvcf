@@ -2058,3 +2058,97 @@ func (m *mockFeatureFlagChecker) IsFeatureFlagEnabled(flag *featureflag.FeatureF
 	}
 	return m.flags[flag.Key]
 }
+
+func TestEnsureResourceQuotas_GPUAlwaysBoundedWhenEnforced(t *testing.T) {
+	const gpuName corev1.ResourceName = "nvidia.com/gpu"
+	computeReqs := corev1.ResourceList{
+		gpuName:            resource.MustParse("1"),
+		corev1.ResourceCPU: resource.MustParse("3"),
+	}
+
+	tests := []struct {
+		name           string
+		flags          []*featureflag.FeatureFlag
+		action         common.MessageAction
+		wantGPUQuota   corev1.ResourceList
+		wantComputeGPU bool
+		wantQuotaNames []string
+	}{
+		{
+			name:           "constraints only creates a dedicated GPU quota",
+			flags:          []*featureflag.FeatureFlag{featureflag.HelmResourceConstraints},
+			action:         common.FunctionCreationAction,
+			wantGPUQuota:   corev1.ResourceList{"requests.nvidia.com/gpu": resource.MustParse("1"), "limits.nvidia.com/gpu": resource.MustParse("1")},
+			wantQuotaNames: []string{"max-gpus"},
+		},
+		{
+			name: "constraints with enforcement keeps GPU out of compute quota",
+			flags: []*featureflag.FeatureFlag{
+				featureflag.HelmResourceConstraints, featureflag.EnforceHelmFunctionResourceLimits,
+			},
+			action:         common.FunctionCreationAction,
+			wantGPUQuota:   corev1.ResourceList{"requests.nvidia.com/gpu": resource.MustParse("1"), "limits.nvidia.com/gpu": resource.MustParse("1")},
+			wantQuotaNames: []string{"max-gpus", "max-objects", "max-resources"},
+		},
+		{
+			name: "CPU-node mode with function enforcement bounds GPU in compute quota",
+			flags: []*featureflag.FeatureFlag{
+				featureflag.HelmAllowCPUNodes, featureflag.EnforceHelmFunctionResourceLimits,
+			},
+			action:         common.FunctionCreationAction,
+			wantComputeGPU: true,
+			wantQuotaNames: []string{"max-objects", "max-resources"},
+		},
+		{
+			name: "CPU-node mode with task enforcement bounds GPU in compute quota",
+			flags: []*featureflag.FeatureFlag{
+				featureflag.HelmAllowCPUNodes, featureflag.EnforceHelmTaskResourceLimits,
+			},
+			action:         common.TaskCreationAction,
+			wantComputeGPU: true,
+			wantQuotaNames: []string{"max-objects", "max-resources"},
+		},
+		{
+			name:           "no constraints and no enforcement creates no quota",
+			flags:          []*featureflag.FeatureFlag{featureflag.HelmAllowCPUNodes},
+			action:         common.FunctionCreationAction,
+			wantQuotaNames: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := core.WithDefaultLogger(t.Context())
+			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-gpu"}}
+			crClient := clientfake.NewClientBuilder().WithObjects(namespace).Build()
+			fff := &featureflagmock.Fetcher{EnabledFFs: tt.flags}
+
+			err := EnsureResourceQuotas(ctx, fff, NewControllerRuntimeClientShim(crClient), tt.action,
+				namespace.Name, computeReqs, computeReqs.DeepCopy())
+			require.NoError(t, err)
+
+			rqList := &corev1.ResourceQuotaList{}
+			require.NoError(t, crClient.List(ctx, rqList))
+			byName := map[string]corev1.ResourceList{}
+			var names []string
+			for _, rq := range rqList.Items {
+				byName[rq.Name] = rq.Spec.Hard
+				names = append(names, rq.Name)
+			}
+			sort.Strings(names)
+			assert.Equal(t, tt.wantQuotaNames, names)
+
+			if tt.wantGPUQuota != nil {
+				assert.Equal(t, tt.wantGPUQuota, byName["max-gpus"])
+			}
+			if compute, ok := byName["max-resources"]; ok {
+				_, hasReq := compute["requests.nvidia.com/gpu"]
+				_, hasLim := compute["limits.nvidia.com/gpu"]
+				assert.Equal(t, tt.wantComputeGPU, hasReq, "requests GPU in max-resources")
+				assert.Equal(t, tt.wantComputeGPU, hasLim, "limits GPU in max-resources")
+				if tt.wantComputeGPU {
+					assert.True(t, compute["requests.nvidia.com/gpu"].Equal(resource.MustParse("1")))
+				}
+			}
+		})
+	}
+}

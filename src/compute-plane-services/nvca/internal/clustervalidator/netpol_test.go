@@ -62,6 +62,24 @@ func makeNetworkPolicy(
 	}
 }
 
+// configuredPods models an endpoint with no live pods, where only the
+// configured selector is known.
+func configuredPods(sel map[string]string) []podLabels {
+	return []podLabels{{Labels: sel, Partial: true}}
+}
+
+func makeRunningPod(name, namespace string, podLabels map[string]string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: podLabels},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+func withIPs(p podLabels, ips ...string) podLabels {
+	p.IPs = ips
+	return p
+}
+
 func nsSelector(ns string) *metav1.LabelSelector {
 	return &metav1.LabelSelector{
 		MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
@@ -78,7 +96,7 @@ func TestEgressAllowsTraffic(t *testing.T) {
 
 	t.Run("no policies means not isolated, all egress allowed", func(t *testing.T) {
 		client := fake.NewSimpleClientset()
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("egress policy with no rules blocks everything", func(t *testing.T) {
@@ -86,7 +104,7 @@ func TestEgressAllowsTraffic(t *testing.T) {
 			[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
 			[]networkingv1.NetworkPolicyEgressRule{})
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("egress rule with matching namespace selector", func(t *testing.T) {
@@ -98,7 +116,7 @@ func TestEgressAllowsTraffic(t *testing.T) {
 				}},
 			}})
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("egress rule with non-matching namespace selector", func(t *testing.T) {
@@ -110,7 +128,7 @@ func TestEgressAllowsTraffic(t *testing.T) {
 				}},
 			}})
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("egress rule with empty to matches all destinations", func(t *testing.T) {
@@ -120,7 +138,7 @@ func TestEgressAllowsTraffic(t *testing.T) {
 				To: nil,
 			}})
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("egress rule with port restriction blocks wrong port", func(t *testing.T) {
@@ -137,8 +155,8 @@ func TestEgressAllowsTraffic(t *testing.T) {
 				}},
 			}})
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 9090, corev1.ProtocolTCP))
+		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 9090, corev1.ProtocolTCP))
 	})
 
 	t.Run("ipBlock-only peer does not match namespace", func(t *testing.T) {
@@ -150,14 +168,14 @@ func TestEgressAllowsTraffic(t *testing.T) {
 				}},
 			}})
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress-only policy does not isolate egress", func(t *testing.T) {
 		np := makeNetworkPolicy("ingress-only", "src-ns", nil,
 			[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, nil, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("pod selector filtering", func(t *testing.T) {
@@ -168,10 +186,10 @@ func TestEgressAllowsTraffic(t *testing.T) {
 		client := fake.NewSimpleClientset(np)
 		// Pods matching "app: web" are isolated and denied
 		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns",
-			map[string]string{"app": "web"}, dstLabels, nil, 8080, corev1.ProtocolTCP))
+			configuredPods(map[string]string{"app": "web"}), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 		// Pods matching "app: api" are NOT isolated → all allowed
 		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns",
-			map[string]string{"app": "api"}, dstLabels, nil, 8080, corev1.ProtocolTCP))
+			configuredPods(map[string]string{"app": "api"}), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("same-namespace peer without namespaceSelector", func(t *testing.T) {
@@ -185,9 +203,9 @@ func TestEgressAllowsTraffic(t *testing.T) {
 		client := fake.NewSimpleClientset(np)
 		srcLabels := map[string]string{"kubernetes.io/metadata.name": "src-ns"}
 		// Same namespace → matches
-		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 		// Different namespace → does not match
-		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, egressAllowsTraffic(ctx, client, "src-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 }
 
@@ -201,7 +219,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 
 	t.Run("no policies means not isolated, all ingress allowed", func(t *testing.T) {
 		client := fake.NewSimpleClientset()
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress policy with no rules blocks everything", func(t *testing.T) {
@@ -209,7 +227,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 			[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
 			[]networkingv1.NetworkPolicyIngressRule{}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress from matching namespace on matching port", func(t *testing.T) {
@@ -226,7 +244,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress from non-matching namespace", func(t *testing.T) {
@@ -243,7 +261,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress on wrong port", func(t *testing.T) {
@@ -260,7 +278,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress rule with empty from matches all sources", func(t *testing.T) {
@@ -275,7 +293,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("ingress rule with empty ports matches all ports", func(t *testing.T) {
@@ -287,7 +305,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("port range", func(t *testing.T) {
@@ -306,8 +324,8 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 9999, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 9999, corev1.ProtocolTCP))
 	})
 
 	t.Run("nil protocol defaults to TCP", func(t *testing.T) {
@@ -321,7 +339,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				Ports: []networkingv1.NetworkPolicyPort{{Port: &port}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("wrong protocol", func(t *testing.T) {
@@ -338,7 +356,7 @@ func TestIngressAllowsTraffic(t *testing.T) {
 				}},
 			}}, nil)
 		client := fake.NewSimpleClientset(np)
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 
 	t.Run("same-namespace peer without namespaceSelector", func(t *testing.T) {
@@ -352,9 +370,9 @@ func TestIngressAllowsTraffic(t *testing.T) {
 		client := fake.NewSimpleClientset(np)
 		dstLabels := map[string]string{"kubernetes.io/metadata.name": "dst-ns"}
 		// Same namespace → matches
-		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, dstLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.True(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), dstLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 		// Different namespace → does not match
-		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", nil, srcLabels, nil, 8080, corev1.ProtocolTCP))
+		assert.False(t, ingressAllowsTraffic(ctx, client, "dst-ns", configuredPods(nil), srcLabels, configuredPods(nil), 8080, corev1.ProtocolTCP))
 	})
 }
 
@@ -687,26 +705,97 @@ func TestCheckConfigurableNetworkPolicies(t *testing.T) {
 // Helper unit tests
 // ---------------------------------------------------------------------------
 
-func TestMatchesPodSelector(t *testing.T) {
-	t.Run("empty requested matches all", func(t *testing.T) {
-		sel := metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
-		assert.True(t, matchesPodSelector(sel, nil))
-	})
-
-	t.Run("subset match", func(t *testing.T) {
-		sel := metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
-		assert.True(t, matchesPodSelector(sel, map[string]string{"app": "web", "tier": "frontend"}))
-	})
-
-	t.Run("mismatch", func(t *testing.T) {
-		sel := metav1.LabelSelector{MatchLabels: map[string]string{"app": "api"}}
-		assert.False(t, matchesPodSelector(sel, map[string]string{"app": "web"}))
-	})
-
-	t.Run("empty policy selector matches everything", func(t *testing.T) {
-		sel := metav1.LabelSelector{}
-		assert.True(t, matchesPodSelector(sel, map[string]string{"app": "web"}))
-	})
+func TestSelectorMatch(t *testing.T) {
+	inExpr := func(key string, values ...string) metav1.LabelSelectorRequirement {
+		return metav1.LabelSelectorRequirement{Key: key, Operator: metav1.LabelSelectorOpIn, Values: values}
+	}
+	tests := []struct {
+		name string
+		sel  *metav1.LabelSelector
+		pod  podLabels
+		want selectorMatchResult
+	}{
+		{
+			name: "nil selector never matches",
+			sel:  nil,
+			pod:  podLabels{Labels: map[string]string{"app": "web"}},
+			want: matchNever,
+		},
+		{
+			name: "empty selector matches a live pod",
+			sel:  &metav1.LabelSelector{},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}},
+			want: matchDefinite,
+		},
+		{
+			name: "empty selector matches a partial label set",
+			sel:  &metav1.LabelSelector{},
+			pod:  podLabels{Partial: true},
+			want: matchDefinite,
+		},
+		{
+			name: "live pod subset match",
+			sel:  &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			pod:  podLabels{Labels: map[string]string{"app": "web", "tier": "frontend"}},
+			want: matchDefinite,
+		},
+		{
+			name: "live pod missing label",
+			sel:  &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web", "lockdown": "true"}},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}},
+			want: matchNever,
+		},
+		{
+			name: "partial set with extra selector label is possible",
+			sel:  &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web", "lockdown": "true"}},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}, Partial: true},
+			want: matchPossible,
+		},
+		{
+			name: "partial set with conflicting value never matches",
+			sel:  &metav1.LabelSelector{MatchLabels: map[string]string{"app": "api", "lockdown": "true"}},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}, Partial: true},
+			want: matchNever,
+		},
+		{
+			name: "empty partial set makes any requirement possible",
+			sel:  &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			pod:  podLabels{Partial: true},
+			want: matchPossible,
+		},
+		{
+			name: "partial set expression on known key",
+			sel: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{inExpr("app", "web", "api")},
+			},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}, Partial: true},
+			want: matchDefinite,
+		},
+		{
+			name: "partial set expression on unknown key is possible",
+			sel: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "tier", Operator: metav1.LabelSelectorOpDoesNotExist,
+				}},
+			},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}, Partial: true},
+			want: matchPossible,
+		},
+		{
+			name: "partial set expression rejects known key",
+			sel: &metav1.LabelSelector{
+				MatchLabels:      map[string]string{"role": "x"},
+				MatchExpressions: []metav1.LabelSelectorRequirement{inExpr("app", "api")},
+			},
+			pod:  podLabels{Labels: map[string]string{"app": "web"}, Partial: true},
+			want: matchNever,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, selectorMatch(tt.sel, tt.pod))
+		})
+	}
 }
 
 func TestLabelSelectorMatches(t *testing.T) {
@@ -785,28 +874,29 @@ func TestLabelSelectorMatches(t *testing.T) {
 	})
 }
 
-func TestPeerMatchesNamespace(t *testing.T) {
+func TestPeerMatches(t *testing.T) {
+	anyPod := podLabels{Labels: map[string]string{}}
 	nsLabels := map[string]string{"kubernetes.io/metadata.name": "monitoring"}
 
 	t.Run("ipBlock with no pod IPs returns false", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			IPBlock: &networkingv1.IPBlock{CIDR: "10.0.0.0/8"},
 		}
-		assert.False(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, nil))
+		assert.False(t, peerMatches(peer, "dst-ns", nsLabels, anyPod))
 	})
 
 	t.Run("ipBlock matches pod IP in CIDR", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			IPBlock: &networkingv1.IPBlock{CIDR: "10.244.0.0/16"},
 		}
-		assert.True(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, []string{"10.244.1.15"}))
+		assert.True(t, peerMatches(peer, "dst-ns", nsLabels, withIPs(anyPod, "10.244.1.15")))
 	})
 
 	t.Run("ipBlock does not match pod IP outside CIDR", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			IPBlock: &networkingv1.IPBlock{CIDR: "192.168.0.0/16"},
 		}
-		assert.False(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, []string{"10.244.1.15"}))
+		assert.False(t, peerMatches(peer, "dst-ns", nsLabels, withIPs(anyPod, "10.244.1.15")))
 	})
 
 	t.Run("ipBlock excludes pod IP via except", func(t *testing.T) {
@@ -817,7 +907,7 @@ func TestPeerMatchesNamespace(t *testing.T) {
 			},
 		}
 		// Pod IP 10.244.1.15 is in 0.0.0.0/0 but excluded by 10.0.0.0/8
-		assert.False(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, []string{"10.244.1.15"}))
+		assert.False(t, peerMatches(peer, "dst-ns", nsLabels, withIPs(anyPod, "10.244.1.15")))
 	})
 
 	t.Run("ipBlock allows public IP not in except", func(t *testing.T) {
@@ -827,28 +917,28 @@ func TestPeerMatchesNamespace(t *testing.T) {
 				Except: []string{"10.0.0.0/8"},
 			},
 		}
-		assert.True(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, []string{"8.8.8.8"}))
+		assert.True(t, peerMatches(peer, "dst-ns", nsLabels, withIPs(anyPod, "8.8.8.8")))
 	})
 
 	t.Run("namespaceSelector matching", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: nsSelector("monitoring"),
 		}
-		assert.True(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, nil))
+		assert.True(t, peerMatches(peer, "dst-ns", nsLabels, anyPod))
 	})
 
 	t.Run("namespaceSelector non-matching", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: nsSelector("other-ns"),
 		}
-		assert.False(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, nil))
+		assert.False(t, peerMatches(peer, "dst-ns", nsLabels, anyPod))
 	})
 
 	t.Run("empty namespaceSelector matches all namespaces", func(t *testing.T) {
 		peer := &networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{},
 		}
-		assert.True(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, nil))
+		assert.True(t, peerMatches(peer, "dst-ns", nsLabels, anyPod))
 	})
 
 	t.Run("podSelector only matches same namespace", func(t *testing.T) {
@@ -856,9 +946,15 @@ func TestPeerMatchesNamespace(t *testing.T) {
 			PodSelector: &metav1.LabelSelector{},
 		}
 		sameNSLabels := map[string]string{"kubernetes.io/metadata.name": "dst-ns"}
-		assert.True(t, peerMatchesNamespace(peer, "dst-ns", sameNSLabels, nil))
-		assert.False(t, peerMatchesNamespace(peer, "dst-ns", nsLabels, nil))
+		assert.True(t, peerMatches(peer, "dst-ns", sameNSLabels, anyPod))
+		assert.False(t, peerMatches(peer, "dst-ns", nsLabels, anyPod))
 	})
+}
+
+func TestLabelSelectorMatches_AbsentLabelIsNotEmptyValue(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"role": ""}}
+	assert.False(t, labelSelectorMatches(sel, map[string]string{"app": "agent"}))
+	assert.True(t, labelSelectorMatches(sel, map[string]string{"app": "agent", "role": ""}))
 }
 
 func TestMatchExpression_UnknownOperator(t *testing.T) {
@@ -875,83 +971,131 @@ func TestPoliciesAllowTraffic_ListError(t *testing.T) {
 	client.PrependReactor("list", "networkpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, fmt.Errorf("injected error")
 	})
-	got := egressAllowsTraffic(context.Background(), client, "ns", nil,
-		map[string]string{"kubernetes.io/metadata.name": "dst"}, nil, 80, corev1.ProtocolTCP)
+	got := egressAllowsTraffic(context.Background(), client, "ns", configuredPods(nil),
+		map[string]string{"kubernetes.io/metadata.name": "dst"}, configuredPods(nil), 80, corev1.ProtocolTCP)
 	assert.False(t, got)
 }
 
-func TestGetPodIPs(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("returns empty when no pods", func(t *testing.T) {
-		client := fake.NewSimpleClientset()
-		assert.Empty(t, getPodIPs(ctx, client, "test-ns"))
+func TestPodIPs(t *testing.T) {
+	t.Run("collects all IPs from a dual-stack pod", func(t *testing.T) {
+		pod := &corev1.Pod{Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIP:  "10.244.1.5",
+			PodIPs: []corev1.PodIP{{IP: "10.244.1.5"}, {IP: "fd00::5"}},
+		}}
+		assert.ElementsMatch(t, []string{"10.244.1.5", "fd00::5"}, podIPs(pod))
 	})
 
-	t.Run("collects all IPs from dual-stack pod", func(t *testing.T) {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "dual", Namespace: "test-ns"},
-			Status: corev1.PodStatus{
-				Phase: corev1.PodRunning,
-				PodIP: "10.244.1.5",
-				PodIPs: []corev1.PodIP{
-					{IP: "10.244.1.5"},
-					{IP: "fd00::5"},
-				},
-			},
-		}
-		client := fake.NewSimpleClientset(pod)
-		ips := getPodIPs(ctx, client, "test-ns")
-		assert.ElementsMatch(t, []string{"10.244.1.5", "fd00::5"}, ips)
+	t.Run("ignores empty IPs", func(t *testing.T) {
+		pod := &corev1.Pod{Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIPs: []corev1.PodIP{{IP: "10.244.1.5"}, {IP: ""}},
+		}}
+		assert.Equal(t, []string{"10.244.1.5"}, podIPs(pod))
 	})
 
-	t.Run("skips non-running pods", func(t *testing.T) {
-		runningPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "running", Namespace: "test-ns"},
-			Status: corev1.PodStatus{
-				Phase:  corev1.PodRunning,
-				PodIPs: []corev1.PodIP{{IP: "10.244.1.5"}},
-			},
-		}
-		pendingPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: "test-ns"},
-			Status: corev1.PodStatus{
-				Phase:  corev1.PodPending,
+	t.Run("returns nothing for pods that are not running", func(t *testing.T) {
+		for _, phase := range []corev1.PodPhase{corev1.PodPending, corev1.PodFailed, corev1.PodSucceeded} {
+			pod := &corev1.Pod{Status: corev1.PodStatus{
+				Phase:  phase,
 				PodIPs: []corev1.PodIP{{IP: "10.244.1.6"}},
-			},
+			}}
+			assert.Empty(t, podIPs(pod), phase)
 		}
-		client := fake.NewSimpleClientset(runningPod, pendingPod)
-		ips := getPodIPs(ctx, client, "test-ns")
-		assert.ElementsMatch(t, []string{"10.244.1.5"}, ips)
 	})
+}
 
-	t.Run("ignores empty IPs in PodIPs list", func(t *testing.T) {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "weird", Namespace: "test-ns"},
-			Status: corev1.PodStatus{
-				Phase: corev1.PodRunning,
-				PodIPs: []corev1.PodIP{
-					{IP: "10.244.1.5"},
-					{IP: ""},
-				},
-			},
-		}
-		client := fake.NewSimpleClientset(pod)
-		ips := getPodIPs(ctx, client, "test-ns")
-		assert.ElementsMatch(t, []string{"10.244.1.5"}, ips)
-	})
+func TestCheckDirection_IPBlockUsesRemotePodIPs(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+	withIP := func(pod *corev1.Pod, ip string) *corev1.Pod {
+		pod.Status.PodIP = ip
+		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		return pod
+	}
+	allowFromCIDR := makeNetworkPolicy("allow-cidr", "dst-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		[]networkingv1.NetworkPolicyIngressRule{{
+			From: []networkingv1.NetworkPolicyPeer{{
+				IPBlock: &networkingv1.IPBlock{CIDR: "10.1.0.0/16"},
+			}},
+		}}, nil)
 
-	t.Run("returns empty for namespace with only non-running pods", func(t *testing.T) {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "test-ns"},
-			Status: corev1.PodStatus{
-				Phase:  corev1.PodFailed,
-				PodIPs: []corev1.PodIP{{IP: "10.244.1.5"}},
+	tests := []struct {
+		name        string
+		objects     []runtime.Object
+		wantIngress bool
+	}{
+		{
+			name: "another pod in the source namespace inside the CIDR does not allow the endpoint",
+			objects: []runtime.Object{
+				withIP(makeRunningPod("agent-0", "src-ns", agentSel), "10.2.0.5"),
+				withIP(makeRunningPod("other-0", "src-ns", map[string]string{"app": "other"}), "10.1.0.5"),
+				withIP(makeRunningPod("api-0", "dst-ns", apiSel), "10.3.0.5"),
+				allowFromCIDR,
 			},
-		}
-		client := fake.NewSimpleClientset(pod)
-		assert.Empty(t, getPodIPs(ctx, client, "test-ns"))
-	})
+			wantIngress: false,
+		},
+		{
+			name: "endpoint pod inside the CIDR is allowed",
+			objects: []runtime.Object{
+				withIP(makeRunningPod("agent-0", "src-ns", agentSel), "10.1.0.7"),
+				withIP(makeRunningPod("api-0", "dst-ns", apiSel), "10.3.0.5"),
+				allowFromCIDR,
+			},
+			wantIngress: true,
+		},
+		{
+			name: "one endpoint pod outside the CIDR fails the direction",
+			objects: []runtime.Object{
+				withIP(makeRunningPod("agent-0", "src-ns", agentSel), "10.1.0.7"),
+				withIP(makeRunningPod("agent-1", "src-ns", agentSel), "10.2.0.7"),
+				withIP(makeRunningPod("api-0", "dst-ns", apiSel), "10.3.0.5"),
+				allowFromCIDR,
+			},
+			wantIngress: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := append([]runtime.Object{makeNamespace("src-ns"), makeNamespace("dst-ns")}, tt.objects...)
+			client := fake.NewSimpleClientset(objects...)
+			got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+			assert.True(t, got.Evaluated, got.Reason)
+			assert.True(t, got.EgressAllowed, got.Reason)
+			assert.Equal(t, tt.wantIngress, got.IngressAllowed, got.Reason)
+			assert.Equal(t, tt.wantIngress, got.Allowed, got.Reason)
+		})
+	}
+}
+
+func TestCheckDirection_IPBlockNoteOnlyForDenyingSide(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+	pending := makeRunningPod("api-0", "dst-ns", apiSel)
+	pending.Status.Phase = corev1.PodPending
+	// Egress allows everything and also carries a CIDR rule; the destination
+	// pod has no IP yet. Only ingress denies the traffic.
+	egressAllowAll := makeNetworkPolicy("egress-all", "src-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{
+			{},
+			{To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.1.0.0/16"}}}},
+		})
+	ingressDenyAll := makeNetworkPolicy("deny-all", "dst-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, nil, nil)
+	client := fake.NewSimpleClientset(
+		makeNamespace("src-ns"), makeNamespace("dst-ns"),
+		makeRunningPod("agent-0", "src-ns", agentSel), pending,
+		egressAllowAll, ingressDenyAll,
+	)
+
+	got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+	assert.True(t, got.EgressAllowed, got.Reason)
+	assert.False(t, got.IngressAllowed, got.Reason)
+	assert.False(t, got.HasIPBlock, "egress passed, so its CIDR rule cannot explain the denial")
 }
 
 func TestPortsMatch(t *testing.T) {
@@ -987,5 +1131,155 @@ func TestPortsMatch(t *testing.T) {
 		}}
 		assert.True(t, portsMatch(ports, 8500, corev1.ProtocolTCP))
 		assert.False(t, portsMatch(ports, 9999, corev1.ProtocolTCP))
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint pod resolution and peer pod selectors
+// ---------------------------------------------------------------------------
+
+func TestCheckDirection_EndpointPodLabels(t *testing.T) {
+	ctx := context.Background()
+	port := intstr.FromInt32(8080)
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+
+	allowFromNSAndPods := func(srcNS string, podSel *metav1.LabelSelector) *networkingv1.NetworkPolicy {
+		return makeNetworkPolicy("api-ingress", "dst-ns", apiSel,
+			[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			[]networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: nsSelector(srcNS),
+					PodSelector:       podSel,
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: protocolPtr(corev1.ProtocolTCP), Port: &port}},
+			}}, nil)
+	}
+	lockdownEgress := makeNetworkPolicy("lockdown", "src-ns",
+		map[string]string{"app": "agent", "lockdown": "true"},
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{})
+	maintenanceOnly := &metav1.LabelSelector{MatchLabels: map[string]string{"role": "maintenance"}}
+
+	tests := []struct {
+		name        string
+		objects     []runtime.Object
+		wantAllowed bool
+		wantEgress  bool
+		wantIngress bool
+	}{
+		{
+			name: "policy selecting extra labels on live pods isolates them",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", map[string]string{"app": "agent", "lockdown": "true"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: false, wantEgress: false, wantIngress: true,
+		},
+		{
+			name: "one blocked pod among several fails the direction",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("agent-1", "src-ns", map[string]string{"app": "agent", "lockdown": "true"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: false, wantEgress: false, wantIngress: true,
+		},
+		{
+			name: "policy selecting extra labels absent from live pods does not isolate",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				lockdownEgress,
+			},
+			wantAllowed: true, wantEgress: true, wantIngress: true,
+		},
+		{
+			name:        "without live pods a possibly selecting policy fails closed",
+			objects:     []runtime.Object{lockdownEgress},
+			wantAllowed: false, wantEgress: false, wantIngress: true,
+		},
+		{
+			name: "peer pod selector excluding the source pods blocks ingress",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", maintenanceOnly),
+			},
+			wantAllowed: false, wantEgress: true, wantIngress: false,
+		},
+		{
+			name: "peer pod selector matching the source pods allows ingress",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", map[string]string{"app": "agent", "role": "maintenance"}),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", maintenanceOnly),
+			},
+			wantAllowed: true, wantEgress: true, wantIngress: true,
+		},
+		{
+			name: "peer pod selector without live source pods fails closed",
+			objects: []runtime.Object{
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", maintenanceOnly),
+			},
+			wantAllowed: false, wantEgress: true, wantIngress: false,
+		},
+		{
+			name: "peer pod selector for an empty label value does not match an absent label",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", &metav1.LabelSelector{MatchLabels: map[string]string{"role": ""}}),
+			},
+			wantAllowed: false, wantEgress: true, wantIngress: false,
+		},
+		{
+			name: "empty peer pod selector allows the whole namespace",
+			objects: []runtime.Object{
+				makeRunningPod("agent-0", "src-ns", agentSel),
+				makeRunningPod("api-0", "dst-ns", apiSel),
+				allowFromNSAndPods("src-ns", &metav1.LabelSelector{}),
+			},
+			wantAllowed: true, wantEgress: true, wantIngress: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := append([]runtime.Object{makeNamespace("src-ns"), makeNamespace("dst-ns")}, tt.objects...)
+			client := fake.NewSimpleClientset(objects...)
+			got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+			assert.Equal(t, tt.wantAllowed, got.Allowed, got.Reason)
+			assert.Equal(t, tt.wantEgress, got.EgressAllowed, "egress")
+			assert.Equal(t, tt.wantIngress, got.IngressAllowed, "ingress")
+		})
+	}
+}
+
+func TestEndpointPodLabels(t *testing.T) {
+	ctx := context.Background()
+	sel := map[string]string{"app": "agent"}
+
+	t.Run("falls back to the configured selector without matching pods", func(t *testing.T) {
+		client := fake.NewSimpleClientset(makeRunningPod("other", "ns", map[string]string{"app": "other"}))
+		assert.Equal(t, []podLabels{{Labels: sel, Partial: true}}, endpointPodLabels(ctx, client, "ns", sel))
+	})
+
+	t.Run("returns deduplicated live label sets and skips finished pods", func(t *testing.T) {
+		done := makeRunningPod("done", "ns", map[string]string{"app": "agent", "job": "x"})
+		done.Status.Phase = corev1.PodSucceeded
+		client := fake.NewSimpleClientset(
+			makeRunningPod("a", "ns", sel),
+			makeRunningPod("b", "ns", sel),
+			makeRunningPod("c", "ns", map[string]string{"app": "agent", "lockdown": "true"}),
+			done,
+		)
+		got := endpointPodLabels(ctx, client, "ns", sel)
+		assert.ElementsMatch(t, []podLabels{
+			{Labels: sel},
+			{Labels: map[string]string{"app": "agent", "lockdown": "true"}},
+		}, got)
 	})
 }

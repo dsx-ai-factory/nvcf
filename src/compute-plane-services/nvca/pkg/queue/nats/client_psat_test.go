@@ -18,12 +18,17 @@ limitations under the License.
 package nats
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -183,4 +188,74 @@ func TestFetcherFailure_SurfacedViaEmptyString(t *testing.T) {
 	jwt, err := fetcher.FetchToken(context.Background())
 	require.Error(t, err)
 	assert.Empty(t, jwt)
+}
+
+func TestNewClientWithTokenFetcher_RefusesPlaintextRemoteURL(t *testing.T) {
+	fetcher := &countingFetcher{}
+	_, err := NewClientWithTokenFetcherURLAndHostOverride(context.Background(),
+		"nats://nats.example.test:4222", "", "cluster", fetcher, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "plaintext")
+	assert.Zero(t, fetcher.calls, "token must not be fetched for a refused URL")
+}
+
+type countingFetcher struct{ calls int }
+
+func (f *countingFetcher) FetchToken(context.Context) (string, error) {
+	f.calls++
+	return "token", nil
+}
+
+// fakeNATSServer accepts one client, advertises an extra server in its INFO
+// line, and answers the client's PING so the connection completes.
+func fakeNATSServer(t *testing.T, advertised string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		info := fmt.Sprintf(`INFO {"server_id":"fake","version":"2.10.0","proto":1,`+
+			`"max_payload":1048576,"connect_urls":[%q]}`+"\r\n", advertised)
+		if _, err := conn.Write([]byte(info)); err != nil {
+			return
+		}
+		r := bufio.NewReader(conn)
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if strings.HasPrefix(line, "PING") {
+				if _, err := conn.Write([]byte("PONG\r\n")); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return "nats://" + ln.Addr().String()
+}
+
+func TestNewClientWithTokenFetcher_IgnoresAdvertisedServersOverPlaintext(t *testing.T) {
+	const advertised = "203.0.113.10:4222"
+	url := fakeNATSServer(t, advertised)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	qc, err := NewClientWithTokenFetcherURLAndHostOverride(ctx, url, "", "cluster",
+		&staticTokenFetcher{token: "token"}, false)
+	require.NoError(t, err)
+	c := qc.(*client)
+	defer c.nc.Close()
+
+	assert.Empty(t, c.nc.DiscoveredServers(),
+		"advertised servers must not join the reconnect pool for plaintext token auth")
+	for _, s := range c.nc.Servers() {
+		assert.NotContains(t, s, "203.0.113.10")
+	}
 }

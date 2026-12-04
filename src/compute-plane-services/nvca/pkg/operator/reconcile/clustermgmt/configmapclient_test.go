@@ -369,6 +369,32 @@ agent:
 	assert.Equal(t, "nats.gateway.example.test", *cluster.NVCFBackend.Spec.AgentConfig.NATSHostOverride)
 }
 
+func TestConfigMapClient_GetCluster_AgentNATSAllowPlaintextTokenAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "unset", value: "", want: false},
+		{name: "true", value: `  natsAllowPlaintextTokenAuth: "true"`, want: true},
+		{name: "false", value: `  natsAllowPlaintextTokenAuth: "false"`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yamlCfg := `
+clusterId: test-cluster-id
+clusterName: test-cluster
+agent:
+  natsURL: "nats://nats.gateway.example.test:4222"
+` + tc.value + "\n"
+			c := newConfigMapClient(nvidiaiov1.EnvTypeProd, dummyFetcher(yamlCfg, nil), DefaultVaultOAuthClientMountPathTemplate)
+			cluster, err := c.GetCluster(context.Background(), "")
+			require.NoError(t, err)
+			require.NotNil(t, cluster)
+			assert.Equal(t, tc.want, cluster.NVCFBackend.Spec.AgentConfig.NATSAllowPlaintextTokenAuth)
+		})
+	}
+}
+
 func TestConfigMapClient_GetCluster_LLMRequestRouterAddress(t *testing.T) {
 	yamlWithLLMRequestRouter := `
 clusterId: test-cluster-id

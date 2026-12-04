@@ -159,6 +159,10 @@ func (r *Reconciler) ensureNVMeshEncryptionSecret(
 	log := logf.FromContext(ctx)
 
 	secretName := buildStorageClassSecretName(ncaID)
+	token, err := generateToken(r.randReader)
+	if err != nil {
+		return "", err
+	}
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
@@ -168,7 +172,7 @@ func (r *Reconciler) ensureNVMeshEncryptionSecret(
 			},
 		},
 		Data: map[string][]byte{
-			"dmcryptKey": []byte(generateToken(ctx, r.randReader, secretName)),
+			"dmcryptKey": []byte(token),
 		},
 	}
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, secret, noMutF)
@@ -178,16 +182,15 @@ func (r *Reconciler) ensureNVMeshEncryptionSecret(
 	return secretName, err
 }
 
-// Generate the Random NVMeshKeyBytes byte token
-func generateToken(ctx context.Context, randReader io.Reader, secretName string) string {
+// generateToken returns a base64-encoded random key of NVMeshKeyBytes bytes
+// read from randReader. It fails instead of returning a weaker key when the
+// reader cannot supply enough entropy.
+func generateToken(randReader io.Reader) (string, error) {
 	token := make([]byte, NVMeshKeyBytes)
 	if _, err := io.ReadFull(randReader, token); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to generate the secret token, using b64 encoded secret name")
-		// should we fail? For now I am going to base64 encode name and use that
-		return base64.StdEncoding.EncodeToString([]byte(secretName))
+		return "", fmt.Errorf("generate NVMesh encryption key: %w", err)
 	}
-	base64EncodedToken := base64.StdEncoding.EncodeToString(token)
-	return base64EncodedToken
+	return base64.StdEncoding.EncodeToString(token), nil
 }
 
 func buildStorageClassName(ncaID string) string {

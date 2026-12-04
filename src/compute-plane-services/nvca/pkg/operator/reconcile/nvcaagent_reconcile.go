@@ -1470,6 +1470,7 @@ type agentHostOverrides struct {
 	ICMSHostHeaderOverride             string
 	HelmReValServiceHostHeaderOverride string
 	NATSHostOverride                   *string
+	NATSAllowPlaintextTokenAuth        bool
 }
 
 func agentHostOverrideConfig(nb *nvidiaiov1.NVCFBackend, envType nvidiaiov1.EnvType) agentHostOverrides {
@@ -1482,6 +1483,7 @@ func agentHostOverrideConfig(nb *nvidiaiov1.NVCFBackend, envType nvidiaiov1.EnvT
 		ICMSHostHeaderOverride:             nb.Spec.ICMSConfig.ICMSServiceHostHeaderOverride,
 		HelmReValServiceHostHeaderOverride: reValHost,
 		NATSHostOverride:                   nb.Spec.AgentConfig.NATSHostOverride,
+		NATSAllowPlaintextTokenAuth:        nb.Spec.AgentConfig.NATSAllowPlaintextTokenAuth,
 	}
 }
 
@@ -1501,7 +1503,8 @@ func encodeAgentConfig(cfg nvcaconfig.Config, mergeCfg nvcaconfig.Config, natsUR
 func applyAgentHostOverrides(data []byte, hostOverrides agentHostOverrides) ([]byte, error) {
 	if hostOverrides.ICMSHostHeaderOverride == "" &&
 		hostOverrides.HelmReValServiceHostHeaderOverride == "" &&
-		(hostOverrides.NATSHostOverride == nil || *hostOverrides.NATSHostOverride == "") {
+		(hostOverrides.NATSHostOverride == nil || *hostOverrides.NATSHostOverride == "") &&
+		!hostOverrides.NATSAllowPlaintextTokenAuth {
 		return data, nil
 	}
 
@@ -1532,6 +1535,9 @@ func applyAgentHostOverrides(data []byte, hostOverrides agentHostOverrides) ([]b
 	if hostOverrides.NATSHostOverride != nil {
 		setYAMLString(agent, "NATSHostOverride", *hostOverrides.NATSHostOverride)
 	}
+	if hostOverrides.NATSAllowPlaintextTokenAuth {
+		setYAMLBool(agent, "NATSAllowPlaintextTokenAuth", true)
+	}
 
 	return yamlv3.Marshal(&doc)
 }
@@ -1555,6 +1561,15 @@ func setYAMLString(node *yamlv3.Node, key, value string) {
 	valueNode := yamlStringNode(value)
 	existing := getYAMLMappingValue(node, key)
 	if existing != nil {
+		*existing = *valueNode
+		return
+	}
+	node.Content = append(node.Content, yamlStringNode(key), valueNode)
+}
+
+func setYAMLBool(node *yamlv3.Node, key string, value bool) {
+	valueNode := &yamlv3.Node{Kind: yamlv3.ScalarNode, Tag: "!!bool", Value: strconv.FormatBool(value)}
+	if existing := getYAMLMappingValue(node, key); existing != nil {
 		*existing = *valueNode
 		return
 	}

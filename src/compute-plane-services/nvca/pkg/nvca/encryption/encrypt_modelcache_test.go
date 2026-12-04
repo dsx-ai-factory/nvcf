@@ -19,10 +19,16 @@ package encryption
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -93,19 +99,21 @@ func TestBuildStorageClassName(t *testing.T) {
 }
 
 func TestGenerateToken(t *testing.T) {
-	ctx := context.Background()
-
-	// Test that generated tokens are different
-	token1 := generateToken(ctx, "test1")
-	token2 := generateToken(ctx, "test2")
+	token1, err := generateToken(rand.Reader)
+	require.NoError(t, err)
+	token2, err := generateToken(rand.Reader)
+	require.NoError(t, err)
 	assert.NotEqual(t, token1, token2)
 
-	// Test that token is base64 encoded
-	assert.NotEmpty(t, token1)
+	raw, err := base64.StdEncoding.DecodeString(token1)
+	require.NoError(t, err)
+	assert.Len(t, raw, KEY_BYTES)
 
-	// Test fallback to base64 encoded name
-	token3 := generateToken(ctx, "test3")
-	assert.NotEmpty(t, token3)
+	_, err = generateToken(iotest.ErrReader(errors.New("no entropy")))
+	require.Error(t, err, "entropy failure must not fall back to a derived key")
+
+	_, err = generateToken(strings.NewReader("short"))
+	require.Error(t, err, "a short read must not produce a key")
 }
 
 func TestSetupEncryption(t *testing.T) {

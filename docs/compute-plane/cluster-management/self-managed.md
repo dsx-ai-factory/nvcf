@@ -205,6 +205,16 @@ selfManaged:
 `selfManaged.identitySource` is retained for CLI teardown and is not consumed
 by the NVCA Operator chart.
 
+NVCA authenticates to NATS with its projected service account token. NVCA
+refuses to send that token over a plaintext `nats://` or `ws://` URL whose host
+is outside the cluster. Fully qualified in-cluster service names (`*.svc` or
+`*.svc.cluster.local`) and loopback hosts are allowed. Single-label names are
+refused because resolver search domains can send them outside the cluster.
+For a compute plane that reaches NATS through a gateway, use a `tls://` or
+`wss://` `natsURL`. To keep a plaintext gateway URL, set
+`selfManaged.natsAllowPlaintextTokenAuth: true` and accept that the token can
+be read on the network path.
+
 The `template`, `install`, and `apply` targets copy this file into `out/` before
 running Helmfile.
 
