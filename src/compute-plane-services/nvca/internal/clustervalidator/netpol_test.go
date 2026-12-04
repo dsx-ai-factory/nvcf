@@ -994,15 +994,48 @@ func TestPodIPs(t *testing.T) {
 		assert.Equal(t, []string{"10.244.1.5"}, podIPs(pod))
 	})
 
-	t.Run("returns nothing for pods that are not running", func(t *testing.T) {
-		for _, phase := range []corev1.PodPhase{corev1.PodPending, corev1.PodFailed, corev1.PodSucceeded} {
-			pod := &corev1.Pod{Status: corev1.PodStatus{
-				Phase:  phase,
-				PodIPs: []corev1.PodIP{{IP: "10.244.1.6"}},
-			}}
-			assert.Empty(t, podIPs(pod), phase)
-		}
+	t.Run("keeps allocated IPs for pods that are not running yet", func(t *testing.T) {
+		pod := &corev1.Pod{Status: corev1.PodStatus{
+			Phase:  corev1.PodPending,
+			PodIPs: []corev1.PodIP{{IP: "10.244.1.6"}},
+		}}
+		assert.Equal(t, []string{"10.244.1.6"}, podIPs(pod))
 	})
+
+	t.Run("falls back to PodIP when PodIPs is empty", func(t *testing.T) {
+		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending, PodIP: "10.244.1.7"}}
+		assert.Equal(t, []string{"10.244.1.7"}, podIPs(pod))
+	})
+
+	t.Run("returns nothing without an allocated IP", func(t *testing.T) {
+		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodPending}}
+		assert.Empty(t, podIPs(pod))
+	})
+}
+
+func TestCheckDirection_IPBlockUsesPendingPodIPs(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	apiSel := map[string]string{"app": "api"}
+	pending := makeRunningPod("agent-0", "src-ns", agentSel)
+	pending.Status.Phase = corev1.PodPending
+	pending.Status.PodIP = "10.1.0.7"
+	pending.Status.PodIPs = []corev1.PodIP{{IP: "10.1.0.7"}}
+	allowFromCIDR := makeNetworkPolicy("allow-cidr", "dst-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		[]networkingv1.NetworkPolicyIngressRule{{
+			From: []networkingv1.NetworkPolicyPeer{{
+				IPBlock: &networkingv1.IPBlock{CIDR: "10.1.0.0/16"},
+			}},
+		}}, nil)
+	client := fake.NewSimpleClientset(
+		makeNamespace("src-ns"), makeNamespace("dst-ns"),
+		pending, makeRunningPod("api-0", "dst-ns", apiSel), allowFromCIDR,
+	)
+
+	got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", apiSel, 8080, corev1.ProtocolTCP)
+	assert.True(t, got.IngressAllowed, got.Reason)
+	assert.True(t, got.Allowed, got.Reason)
 }
 
 func TestCheckDirection_IPBlockUsesRemotePodIPs(t *testing.T) {

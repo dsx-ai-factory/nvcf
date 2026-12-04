@@ -518,18 +518,20 @@ func ipBlockMatchesAnyIP(ipBlock *networkingv1.IPBlock, podIPs []string) bool {
 	return false
 }
 
-// podIPs returns the IPs of a running pod. Reads Status.PodIPs to capture all
-// addresses (IPv4 and IPv6 in dual-stack clusters) rather than just the
-// primary Status.PodIP. Pods that are not running have no usable IPs.
+// podIPs returns the IPs allocated to a pod. Reads Status.PodIPs to capture
+// all addresses (IPv4 and IPv6 in dual-stack clusters) and falls back to
+// Status.PodIP. A pod can have an allocated IP before it is Running, for
+// example while init containers run, so the phase is not checked here.
+// Callers skip finished pods.
 func podIPs(pod *corev1.Pod) []string {
-	if pod.Status.Phase != corev1.PodRunning {
-		return nil
-	}
 	var ips []string
 	for _, podIP := range pod.Status.PodIPs {
 		if podIP.IP != "" {
 			ips = append(ips, podIP.IP)
 		}
+	}
+	if len(ips) == 0 && pod.Status.PodIP != "" {
+		ips = append(ips, pod.Status.PodIP)
 	}
 	return ips
 }
