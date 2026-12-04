@@ -1068,12 +1068,13 @@ static int open_all(const int *pids, int n)
     return bad ? -1 : 0;
 }
 
-/* NCCL's verbs (libnvsnap_ibv.so): its queue pairs and keys have new
- * numbers after "load", and their peers here need them. Without
- * --fabric-map the peers are all among pids: merge their lists into a
- * directory of the workload's user (they write their parts) and pass the
- * merged list to "remap" at once. Nothing to do when no pid has NCCL's
- * verbs open (an older library answers "err unknown command"). */
+/* NCCL's verbs (libnvsnap_ibv.so) and UCX (NIXL): queue pairs, keys and
+ * UCX worker addresses have new values after "load", and their peers here
+ * need them. Without --fabric-map the peers are all among pids: merge
+ * their lists into a directory of the workload's user (they write their
+ * parts) and pass the merged list to "remap" at once. Nothing to do when
+ * no pid has NCCL's verbs open or uses UCX (an older library answers "err
+ * unknown command"). */
 static int local_exchange(const int *pids, int n, char *remap, size_t len)
 {
     char rep[GPUSHARE_REPLY_MAX];
@@ -1081,6 +1082,7 @@ static int local_exchange(const int *pids, int n, char *remap, size_t len)
     for (int i = 0; i < n && !any; i++) {
         int d = 0;
         any = ctl_rep(pids[i], "ibv", rep, sizeof(rep), 1) == 0 && sscanf(rep, "ok ibv %d", &d) == 1 && d > 0;
+        any = any || (ctl_rep(pids[i], "ucx", rep, sizeof(rep), 1) == 0 && sscanf(rep, "ok ucx %d", &d) == 1 && d > 0);
     }
     if (!any) return 0;
     char path[64];
@@ -1146,7 +1148,7 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
     close(dfd);
     if (r < 0) return -1;
     if (fabric_dir == local_dir) {  /* local_exchange: every peer is here */
-        printf("verbs map: %d line(s) in %s\n", nh, out);
+        printf("verbs and UCX map: %d line(s) in %s\n", nh, out);
         snprintf(remap, len, "remap %s", out);
         return 0;
     }
