@@ -507,3 +507,15 @@ func TestKeptPartDropsAHintThatIsNotItsFieldsShape(t *testing.T) {
 		`"multimodal_kept_parts":1`)
 	requireJSON(t, "record", got.Record, want)
 }
+
+// An audio hint on the part is not erased by an image hint closer to the
+// media.
+func TestKeepKeepsAnOuterAudioHintOverAnInnerImageHint(t *testing.T) {
+	calls := 0
+	part := `{"type":"file","mime_type":"audio/pcm","file":{"mime_type":"image/png","data":"data:image/png;base64,` + headerless.b64 + `"}}`
+	got := Keep(decodeJSON(t, chat(part)), verifier(covered("screened", headerless), &calls), imagesOnly())
+	if got.Kept != 0 {
+		t.Fatalf("kept %d parts with an audio hint", got.Kept)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 1})
+}

@@ -146,7 +146,8 @@ func someMIME(value string) mimeType { return mimeType{value: value, set: true, 
 // keep policy redacted it; obj is the marker object once placed, so a later
 // reason change reaches it. rawMIME is the type the earlier uploader would
 // have written, which keep decisions classify by, except that an audio or
-// video hint beside a data URL of another type is kept.
+// video hint is never replaced by a closer hint or data URL of another type
+// (see rawHint).
 type marker struct {
 	kind    string
 	mime    mimeType
@@ -201,12 +202,7 @@ func newMarker(text, kind string, mime mimeType) marker {
 	switch kind {
 	case "data_url":
 		if own, ok := dataURLMIME(text); ok {
-			// The data URL's own type wins, as in the earlier uploader,
-			// unless only the hint says audio or video: then the hint is
-			// kept, so the keep decision still sees audio or video.
-			if !namesAudioOrVideo(raw) || namesAudioOrVideo(own) {
-				raw = own
-			}
+			raw = rawHint(raw, own)
 			if isMediaType(own) {
 				mime = someMIME(own)
 			}
@@ -522,7 +518,7 @@ func (w *walker) mediaValueMarker(value *jsonvalue.Value, field string, mime mim
 		mime.value, mime.set = hint.value, true
 	}
 	if hint.raw != "" {
-		mime.raw = hint.raw
+		mime.raw = rawHint(mime.raw, hint.raw)
 	}
 	for _, key := range mediaStringKeys {
 		if text, ok := value.Get(key).String(); ok {

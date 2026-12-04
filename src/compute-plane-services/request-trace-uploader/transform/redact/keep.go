@@ -365,6 +365,17 @@ func isAudioOrVideo(modality string) bool {
 	return modality == modalityAudio || modality == modalityVideo
 }
 
+// rawHint is the raw MIME type a keep decision reads when closer is found
+// nearer the media than current: closer wins, as in the earlier uploader,
+// unless only current names audio or video. Audio or video stated anywhere
+// on the way to the media is never erased.
+func rawHint(current, closer string) string {
+	if namesAudioOrVideo(current) && !namesAudioOrVideo(closer) {
+		return current
+	}
+	return closer
+}
+
 // namesAudioOrVideo reports whether a MIME type as sent has an audio or
 // video major type, compared in lower case.
 func namesAudioOrVideo(mime string) bool {
