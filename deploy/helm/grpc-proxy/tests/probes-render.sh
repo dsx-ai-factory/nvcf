@@ -14,9 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Liveness must use /livez on the admin port. The client port's /health fails
-# while NATS is reconnecting or nvcf-api is unreachable, so using it for
-# liveness restarts every grpc-proxy pod during a shared dependency outage.
+# Liveness must use /livez on the dedicated health port. The client port's
+# /health fails while NATS is reconnecting or nvcf-api is unreachable, so using
+# it for liveness restarts every grpc-proxy pod during a shared dependency
+# outage.
 
 set -euo pipefail
 
@@ -33,7 +34,7 @@ fail() {
 }
 
 # check_probes MODE KIND [helm args...] renders the chart and checks the
-# workload's probes and the admin port the liveness probe names.
+# workload's probes and the health port the liveness probe names.
 check_probes() {
   local mode="$1" kind="$2"
   shift 2
@@ -43,13 +44,13 @@ check_probes() {
   container="select(.kind == \"${kind}\") | .spec.template.spec.containers[0]"
 
   actual="$(yq -r "${container} | .livenessProbe.httpGet.port + \" \" + .livenessProbe.httpGet.path" "${manifest}")"
-  [[ "${actual}" == "metrics /livez" ]] || fail "${mode}: liveness: expected 'metrics /livez', got '${actual}'"
+  [[ "${actual}" == "health /livez" ]] || fail "${mode}: liveness: expected 'health /livez', got '${actual}'"
 
   actual="$(yq -r "${container} | .readinessProbe.httpGet.port + \" \" + .readinessProbe.httpGet.path" "${manifest}")"
   [[ "${actual}" == "client /health" ]] || fail "${mode}: readiness: expected 'client /health', got '${actual}'"
 
-  actual="$(yq -r "${container} | .ports[] | select(.name == \"metrics\") | .containerPort" "${manifest}")"
-  [[ "${actual}" == "10083" ]] || fail "${mode}: port 'metrics': expected 10083, got '${actual}'"
+  actual="$(yq -r "${container} | .ports[] | select(.name == \"health\") | .containerPort" "${manifest}")"
+  [[ "${actual}" == "10082" ]] || fail "${mode}: port 'health': expected 10082, got '${actual}'"
 }
 
 check_probes deployment Deployment
@@ -58,4 +59,4 @@ check_probes http3 Deployment \
   --set grpcproxy.http3.enabled=true \
   --set grpcproxy.http3.tls.secretName=worker-callback-tls
 
-echo "PASS: grpc-proxy liveness uses /livez on the admin port, readiness uses /health on the client port"
+echo "PASS: grpc-proxy liveness uses /livez on the health port, readiness uses /health on the client port"
