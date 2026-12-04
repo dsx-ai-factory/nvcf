@@ -181,6 +181,9 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		// tier). Best-effort; failures are logged and don't roll back the
 		// capture.
 		PostCommit: a.postCaptureCommit,
+		// The tenant scope the webhook checks an explicit restore-from
+		// hash against: the same scope a CRIU capture records.
+		TenantScope: a.criuGroupScope,
 	}
 	if criuIsDefault() {
 		// CRIU captures the whole process; the cachedir capture watcher
