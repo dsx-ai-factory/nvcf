@@ -70,10 +70,11 @@ const (
 	llmReadinessPath    = "/ready"
 )
 
-// The first Pylon release with /ready, including its prereleases. An older
-// Pylon answers 404 there, so its worker never becomes Ready, and it rejects
-// --readiness-gate.
-var pylonReadinessGateMinVersion = semver.MustParse("0.33.0-0")
+// The first Pylon release that gets the readiness gate by default, including
+// its prereleases. Pylon serves /ready from 0.33.0, but the default was
+// validated with 0.34.0; an explicit PYLON_READINESS_GATE=true still works from
+// 0.33.0. An older Pylon answers 404 on /ready and rejects --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.34.0-0")
 
 // The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
 // such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
@@ -223,7 +224,7 @@ func canPylonParseHealthCheck(envSet map[string]string) bool {
 
 // canPylonImageServeReady reports whether the image tag, with any digest
 // removed, is a semver version at or above pylonReadinessGateMinVersion. Other
-// tags, such as a git SHA, latest, or v0.33.0, report false. With a digest the
+// tags, such as a git SHA, latest, or v0.34.0, report false. With a digest the
 // kubelet runs the digest, so the tag must name the same build.
 func canPylonImageServeReady(image string) bool {
 	reference, _, _ := strings.Cut(image, "@")
