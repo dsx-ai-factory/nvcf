@@ -285,17 +285,20 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 		if modality == modalityFile {
 			modality = modalityOther
 		}
-		decisions[Decision{OutcomeRedacted, modality, ReasonResponseMedia}]++
+		var digest string
+		var head []byte
+		decoded := false
 		if o.isString && (o.m.kind == "data_url" || o.m.kind == "inline") {
-			if digest, head, ok := decodedDigest(o.text); ok {
-				own := ownModality(o.m, head, true, o.hint+" "+o.field+" "+o.slot)
-				if own == "" && isAudioOrVideo(modality) {
-					own = modality
-				}
-				if own != "" && vetoed[digest] == "" {
-					vetoed[digest] = own
-				}
-			}
+			digest, head, decoded = decodedDigest(o.text)
+		}
+		// Audio or video stated or sniffed anywhere about the part is what
+		// it is reported and vetoed as.
+		if own := ownModality(o.m, head, decoded, o.hint+" "+o.field+" "+o.slot); own != "" {
+			modality = own
+		}
+		decisions[Decision{OutcomeRedacted, modality, ReasonResponseMedia}]++
+		if decoded && isAudioOrVideo(modality) && vetoed[digest] == "" {
+			vetoed[digest] = modality
 		}
 		return false
 	}

@@ -558,6 +558,25 @@ func TestKeepRequestOnlyVetoesRequestBytesTheResponseSentAsAudio(t *testing.T) {
 	})
 }
 
+// A response part sent as audio is reported as audio, the modality it is
+// vetoed as, even when its data URL says image; an ordinary response image
+// is still reported as an image.
+func TestKeepRequestOnlyReportsAResponsePartAsTheModalityItIsVetoedAs(t *testing.T) {
+	calls := 0
+	text := `{"event_type":"request_payload","payload":{"request":{"messages":[{"role":"user","content":[` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + headerless.b64 + `"}}]}]},` +
+		`"response":{"content":[{"type":"input_audio","input_audio":{"data":"data:image/png;base64,` + headerless.b64 + `"}},` +
+		`{"type":"image_url","image_url":{"url":"` + testPNG.dataURL + `"}}]}}}`
+	options := imagesOnly()
+	options.RequestOnly = true
+	got := Keep(decodeJSON(t, text), verifier(covered("screened", headerless), &calls), options)
+	requireDecisions(t, got.Decisions, map[Decision]int{
+		{"redacted", "audio", "modality_not_allowed"}: 1,
+		{"redacted", "audio", "response_media"}:       1,
+		{"redacted", "image", "response_media"}:       1,
+	})
+}
+
 // An audio type in any MIME key of a part marks it audio, whichever key is
 // read first for the marker.
 func TestKeepNeverKeepsAPartWithAnAudioTypeInAnyMIMEKey(t *testing.T) {
