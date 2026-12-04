@@ -169,9 +169,10 @@ func (r *Reconciler) doCleanupModelCacheNVMesh(ctx context.Context, st *nvcav1ne
 // the same models shares one writer job, lease and claim. Only the request that
 // holds the init lease runs that writer, so a teardown or failure of any other
 // request must leave the objects alone. A missing or unheld lease means no
-// writer is in flight and the objects are free to remove. A waiting request
-// takes the lease over when its holder is gone, so removing the holder's
-// objects never strands the cache.
+// writer is in flight and the objects are free to remove. A request waiting on
+// a holder that is removed takes the lease over but does not restart the
+// download: it fails with a job-not-found error and its function continues
+// without a cache. That limit predates this check and is not changed here.
 func (r *Reconciler) ownsInitObjects(ctx context.Context, st *nvcav1new.StorageRequest) (bool, error) {
 	lease := &coordv1.Lease{}
 	key := client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: buildInitLeaseName(st.Spec.ModelCache.CacheHandle)}
@@ -196,8 +197,6 @@ func (r *Reconciler) ownsInitObjects(ctx context.Context, st *nvcav1new.StorageR
 func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
 	log := logf.FromContext(ctx)
 
-	log.V(1).Info("Cleaning up model cache init objects", "retainWriterPVC", retainWriterPVC)
-
 	owns, err := r.ownsInitObjects(ctx, st)
 	if err != nil {
 		log.Error(err, "Failed to read the init lease, manual cleanup may be needed")
@@ -207,6 +206,16 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 		log.V(1).Info("Another request holds the init lease for this cache handle, leaving its init objects")
 		return nil
 	}
+	return r.removeInitObjects(ctx, st, retainWriterPVC)
+}
+
+// removeInitObjects deletes the init objects without checking ownership. Call it
+// only from the lease holder, such as the writer success path, which has just
+// acquired the lease and must not skip cleanup because of a lease read error.
+func (r *Reconciler) removeInitObjects(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
+	log := logf.FromContext(ctx)
+
+	log.V(1).Info("Cleaning up model cache init objects", "retainWriterPVC", retainWriterPVC)
 
 	listOpts := []client.ListOption{
 		client.MatchingLabels(map[string]string{
