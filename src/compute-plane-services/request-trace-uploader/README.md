@@ -68,8 +68,9 @@ volume, so every step survives a restart.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
    never submitted again under that id. A job whose status cannot be read or
-   is not one the core knows, past the max job age, is kept as stranded and
-   polled less often; a job the backend has no record of is kept as stranded
+   is not one the core knows, or that is still pending while the pending job
+   limit is off, past the max job age, is kept as stranded and polled less
+   often; a job the backend has no record of is kept as stranded
    at once. A job that failed in a way that may still have landed (class
    `uncertain`, such as an upload the destination could not confirm), or
    that stayed pending past the pending job limit, has its work sent again
@@ -431,9 +432,11 @@ Optional, with defaults:
   minimum wait plus the quiet window must fit within the drain timeout, or
   startup fails.
 - `REQUEST_TRACE_UPLOADER_MAX_JOB_AGE`: how long a job that has an id may
-  stay unresolved, still pending or with a status that cannot be read or is
-  unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
-  stranded job is kept and polled less often.
+  stay unresolved, with a status that cannot be read or is unknown, before
+  it is reported stranded; default `6h`, from `1m` to `168h`. A stranded job
+  is kept and polled less often. A job still pending reaches the pending job
+  limit first and is handled there; only with that limit off is a pending
+  job stranded at the max job age.
 - `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
   before it is treated as a job that may have landed: its work is sent again
   once as a new job, counted in `submits_ambiguous`, and a job whose work was
