@@ -21,4 +21,10 @@ const (
 	// process's memory, so it is restored only into a pod of the same
 	// scope.
 	CRIUScopeMetaKey = "criu_scope"
+	// TenantScopeMetaKey records the tenant scope of the namespace a
+	// rootfs or cachedir capture was taken in (SourcePodMeta), the same
+	// value CRIUScopeMetaKey holds for a CRIU capture. A capture holds its
+	// tenant's caches and model, so the webhook restores an explicit
+	// nvsnap.io/restore-from hash only into a pod of that scope.
+	TenantScopeMetaKey = "tenant_scope"
 )

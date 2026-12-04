@@ -476,3 +476,47 @@ func TestCapture_StampedHashOverridesComposition(t *testing.T) {
 		t.Error("capture must not also land under the recomposed hash")
 	}
 }
+
+// The capture records its namespace's tenant scope, which the webhook
+// checks an explicit restore-from hash against; a failed lookup records
+// none rather than failing the capture.
+func TestCapture_RecordsTenantScope(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope func(context.Context, string) (string, error)
+		want  string
+	}{
+		{"scope recorded", func(_ context.Context, ns string) (string, error) { return "function-version/fv-" + ns, nil }, "function-version/fv-ns"},
+		{"lookup fails", func(context.Context, string) (string, error) { return "", errors.New("apiserver down") }, ""},
+		{"no resolver", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newOrchTestEnv(t)
+			env.addProc(t, env.upperdirMountinfo())
+			env.addUpperdirContent(t)
+			c := env.capturer()
+			c.TenantScope = tc.scope
+			m, err := c.Capture(context.Background(), CaptureRequest{
+				PodUID: env.podUID, Namespace: "ns", Name: "p",
+				Spec: pod("vllm/x", nil, nil),
+				HashInput: checkpointstore.HashInput{
+					ImageDigest: "x", ModelID: "y", CUDADriverMajor: 1,
+					CaptureFormatVersion: checkpointstore.CaptureFormatVersion,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored, err := env.backend.Stat(context.Background(), m.Hash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := stored.SourcePodMeta[checkpointstore.TenantScopeMetaKey]; got != tc.want {
+				t.Errorf("recorded scope = %q, want %q", got, tc.want)
+			}
+			if got := stored.SourcePodMeta["namespace"]; got != "ns" {
+				t.Errorf("recorded namespace = %q, want ns", got)
+			}
+		})
+	}
+}

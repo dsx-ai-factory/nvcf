@@ -33,11 +33,16 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
+// ownNamespaceMeta is the source metadata of a capture taken in the
+// namespace of podWithAnnotation's pod, which may restore it by an
+// explicit hash (restore_tenant.go).
+func ownNamespaceMeta() map[string]string { return map[string]string{"namespace": "default"} }
+
 // putHash is a helper: makes a small tree, Puts it under hash, returns
 // the hash and the populated Manifest.
 func putHash(t *testing.T, b *checkpointstore.Local, hash string, vols []checkpointstore.VolumeMeta) checkpointstore.Manifest {
 	t.Helper()
-	m := checkpointstore.Manifest{Volumes: vols}
+	m := checkpointstore.Manifest{Volumes: vols, SourcePodMeta: ownNamespaceMeta()}
 	stored, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m)
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +248,7 @@ func TestMutate_RootfsExtractPaths_Injected(t *testing.T) {
 	b := newBackend(t)
 	hash := "1111111111111111111111111111111111111111111111111111111111111111"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
 		},
@@ -300,6 +306,7 @@ func TestMutate_Rootfs_InjectsRunAsRootNotPrivileged(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		CaptureMethod: "rootfs",
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
@@ -355,6 +362,7 @@ func TestMutate_RootfsExtractPath_CustomerConflictWins(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: t.TempDir()}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		RootfsExtractPaths: []checkpointstore.ExtractPath{
 			{Path: "/root/.cache/huggingface", Category: "hf-cache",
 				SizeBytes: 16 * 1 << 30, FileCount: 4},
@@ -447,7 +455,8 @@ func TestMutate_HashCanonicalization_ShortToFull(t *testing.T) {
 	b := canonicalizingBackend{
 		fullHash: fullHash,
 		manifest: checkpointstore.Manifest{
-			Hash: fullHash,
+			SourcePodMeta: ownNamespaceMeta(),
+			Hash:          fullHash,
 			Volumes: []checkpointstore.VolumeMeta{
 				{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", FileCount: 4, SizeBytes: 1532542883},
 			},
@@ -561,6 +570,7 @@ func TestMutate_OverlayCoversAllVolumes(t *testing.T) {
 	b := newBackend(t)
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		// Section 1 entries: hostPath user-data volume captured into
 		// tree/volumes/<name>/. This is what DeepSeek-V4-Flash's
 		// hf-cache hostPath looked like on GCP-H100-a 2026-06-05.
@@ -627,6 +637,7 @@ func TestMutate_OverlayFailureFallsBackToROBind(t *testing.T) {
 	b := newBackend(t)
 	hash := "4444444444444444444444444444444444444444444444444444444444444444"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -660,6 +671,7 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 	b := newBackend(t)
 	hash := "5555555555555555555555555555555555555555555555555555555555555555"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -745,6 +757,7 @@ func TestMutate_InitContainerStrategy_NeedsImage(t *testing.T) {
 	b := newBackend(t)
 	hash := "6666666666666666666666666666666666666666666666666666666666666666"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: ownNamespaceMeta(),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},

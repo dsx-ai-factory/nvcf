@@ -145,6 +145,14 @@ type Capturer struct {
 	// but do not roll back the capture — tier-2 peer fetch keeps
 	// working regardless.
 	PostCommit func(ctx context.Context, hash string) error
+
+	// TenantScope returns the tenant scope of a namespace (the agent's
+	// function-version or namespace scope), recorded in the manifest under
+	// checkpointstore.TenantScopeMetaKey. The webhook restores an explicit
+	// restore-from hash only into a pod of the recorded scope. Nil, or an
+	// error, records none: the capture then restores by explicit hash only
+	// into the namespace it was taken in.
+	TenantScope func(ctx context.Context, namespace string) (string, error)
 }
 
 // Layout under a committed capture's tree directory:
@@ -380,6 +388,13 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 	}
 	if c.NodeName != "" {
 		manifest.CapturedOnNodes = []string{c.NodeName}
+	}
+	if c.TenantScope != nil {
+		if scope, serr := c.TenantScope(ctx, req.Namespace); serr != nil {
+			log.WithError(serr).Warn("capture records no tenant scope; it restores by explicit hash only in its own namespace")
+		} else if scope != "" {
+			manifest.SourcePodMeta[checkpointstore.TenantScopeMetaKey] = scope
+		}
 	}
 
 	putCtx, putSpan := tracing.Tracer().Start(ctx, "rootfs.backend_put")

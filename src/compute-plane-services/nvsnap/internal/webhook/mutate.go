@@ -54,6 +54,10 @@ import (
 //	"auto"           webhook computes the hash from the pod spec
 //	"<hash>"         pin to a specific full sha256 hex (rollback / debug)
 //	"<short-hash>"   12-hex-char prefix; resolved by the backend
+//
+// An explicit hash restores only a capture of the pod's own tenant scope;
+// another tenant's capture is refused and the pod starts cold
+// (restore_tenant.go).
 const RestoreFromAnnotation = "nvsnap.io/restore-from"
 
 // InjectLabel on a pod (or, via the registration's namespaceSelector, on
@@ -729,18 +733,6 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 
 	span.SetAttributes(attribute.Bool("nvsnap.restore", true))
-	resolveCtx, resolveSpan := tracing.Tracer().Start(ctx, "webhook.resolve_hash")
-	hash, err := m.resolveHash(resolveCtx, pod, raw)
-	if err != nil {
-		resolveSpan.RecordError(err)
-		resolveSpan.End()
-		return nil, fmt.Errorf("resolve hash: %w", err)
-	}
-	resolveSpan.End()
-	if hash == "" {
-		return nil, nil
-	}
-	span.SetAttributes(attribute.String("nvsnap.hash", hash))
 
 	// coldStart admits a stamped pod that restores nothing: it keeps the
 	// placement every cold pod gets, its model download seeding from the
@@ -752,6 +744,26 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		}
 		return mergePatchPlan(patches), nil
 	}
+
+	resolveCtx, resolveSpan := tracing.Tracer().Start(ctx, "webhook.resolve_hash")
+	hash, err := m.resolveHash(resolveCtx, pod, raw)
+	if errors.Is(err, errRestoreRefused) {
+		// The explicit hash names another tenant's capture: start cold,
+		// before any restore path below can mount it.
+		resolveSpan.End()
+		span.SetAttributes(attribute.Bool("nvsnap.restore_refused", true))
+		return coldStart()
+	}
+	if err != nil {
+		resolveSpan.RecordError(err)
+		resolveSpan.End()
+		return nil, fmt.Errorf("resolve hash: %w", err)
+	}
+	resolveSpan.End()
+	if hash == "" {
+		return nil, nil
+	}
+	span.SetAttributes(attribute.String("nvsnap.hash", hash))
 
 	// A CRIU capture: the pod becomes the placeholder the agent restores
 	// the captured process into.
@@ -799,6 +811,13 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		return nil, fmt.Errorf("backend stat: %w", statErr)
 	}
 	haveManifest := statErr == nil
+	// The capture may have been recorded after resolveHash missed it: the
+	// manifest every path below mounts from passes the same tenant check.
+	if haveManifest && raw != "auto" {
+		if err := m.refuseExplicitRestore(ctx, pod, hash, manifest); err != nil {
+			return coldStart()
+		}
+	}
 	// A CRIU capture that criuRestoreFor did not restore (it failed to
 	// restore before, belongs to another scope, or the pod opted out)
 	// leaves a cold start. Its record holds no volumes to mount, only the
@@ -964,6 +983,14 @@ func (m *Mutator) resolveHash(ctx context.Context, pod *corev1.Pod, raw string) 
 	// the pod unchanged for the rootfs path while restore-bundle
 	// patches still fire.
 	if manifest, err := m.Backend.Stat(ctx, seed); err == nil {
+		// An explicit hash is the pod author's to write: it restores only
+		// a capture of the pod's own tenant scope (restore_tenant.go).
+		// "auto" is composed from the pod itself and is not checked here.
+		if raw != "auto" {
+			if err := m.refuseExplicitRestore(ctx, pod, manifest.Hash, manifest); err != nil {
+				return "", err
+			}
+		}
 		return manifest.Hash, nil
 	} else if !errors.Is(err, checkpointstore.ErrNotFound) {
 		return "", err

@@ -500,6 +500,7 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 | With `agent.auth.enabled`, the agent API checks a bearer token: `required` rejects a call without it, `permissive` logs and counts the failure and serves the call (the rollout state). The chart default is `enabled: false`, which checks nothing | `internal/agent/auth.go` `tokenGuard`, `ParseAuthMode` |
 | Every route variable is checked before it reaches a path or selector (namespace and pod names by Kubernetes' rules, others as one path segment) | `internal/agent/pathsafe.go` `pathVarGuard`, `validRouteVar` |
 | A pod restores only a CRIU capture from its own tenant scope, recorded at capture time; the restore-from annotation is the pod author's to write | `internal/webhook/criu_restore.go` `criuScopeMismatch`; `internal/agent/criu_group_scope.go` |
+| An explicit restore-from hash restores a rootfs or cachedir capture only into a pod of the tenant scope recorded at capture time (`tenant_scope`); a capture without one restores only into the namespace it was taken in. A refused pod starts cold and nothing of the capture is mounted. `auto` is composed from the pod and not checked | `internal/webhook/restore_tenant.go` `explicitRestoreRefusal`; `internal/rootfsonly/orchestrator.go` `Capturer.TenantScope` |
 | A fetched node bundle is installed only with the digest its staging agents recorded | `internal/agent/bundle_digest.go` `verifyBundle` |
 | A stamped hash is honoured only when the election vouches for it | `internal/rootfsonly/watcher.go` `StampVerifier` |
 
