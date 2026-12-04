@@ -24,6 +24,9 @@ func TestLoadDefaultsForPipelineSettings(t *testing.T) {
 	if cfg.MaxJobAge != 6*time.Hour {
 		t.Fatalf("max job age = %v, want the design's 6 h", cfg.MaxJobAge)
 	}
+	if cfg.PendingJobLimit != 30*time.Minute {
+		t.Fatalf("pending job limit = %v, want 30m", cfg.PendingJobLimit)
+	}
 	if cfg.QuarantineTrip != 5 || cfg.QuarantineResume != time.Hour {
 		t.Fatalf("quarantine trip %d resume %v, want 5 and 1 h", cfg.QuarantineTrip, cfg.QuarantineResume)
 	}
@@ -202,7 +205,7 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 		EnvObjectStoreBucket, EnvObjectStoreDryRun, EnvObjectStoreEndpoint,
 		EnvObjectStoreKeyPrefix, EnvObjectStorePathStyle, EnvObjectStoreRegion,
 		EnvObjectStoreResponseTimeout,
-		EnvOperationTimeout, EnvPrepareMemoryBytes, EnvPrepareWorkers,
+		EnvOperationTimeout, EnvPendingJobLimit, EnvPrepareMemoryBytes, EnvPrepareWorkers,
 		EnvQuarantineDir, EnvQuarantineMaxAge, EnvQuarantineMaxFraction,
 		EnvQuarantineResume, EnvQuarantineTrip, EnvRecordMaxBytes,
 		EnvRedactMultimodal,

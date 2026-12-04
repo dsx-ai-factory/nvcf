@@ -80,6 +80,11 @@ logic into `dsl/`.
   scenario under a `# Beta decision routes` comment, which `TestLLMRoutingFeaturesRejectIncompleteAndMisroutedResponses`
   uses to stop its slice; their wiring test is
   `TestDecisionRouteScenariosRejectBrokenGateways`.
+- The gRPC acquisition wait scenario (`@grpc-acquisition-wait`) in the
+  multi-cluster Helmfile feature is opt-in: `TestMultiClusterHelmfile`
+  excludes it unless `BDD_GRPC_ACQUISITION_WAIT` is set, because it needs a
+  gRPC proxy that reads `nvcf-poll-seconds`. Its wiring test is
+  `TestGrpcAcquisitionWaitScenarioIsOptIn`.
 - The BYOO feature reads its task sample from `SAMPLE_BYOO_TASK_IMAGE` and its
   function sample from `SAMPLE_BYOO_FUNCTION_IMAGE`. Tag every BYOO
   scenario that installs, upgrades, or removes a release with `@stack-change`

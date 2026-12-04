@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -270,7 +269,18 @@ func NewNVCFProxy(logger *logs.ZapLogger, config Config) (*NVCFProxy, error) {
 		},
 	}
 
-	serverPairs := []servers.ServerFuncPair{http2ServerPair}
+	probeServer := newProbeServer(probeAddr, natsConns)
+	probeServerPair := servers.ServerFuncPair{
+		Execute: func() error {
+			zap.L().Info("", zap.String("transport", "probe"), zap.String("addr", probeServer.Addr))
+			return probeServer.ListenAndServe()
+		},
+		Interrupt: func(error) {
+			_ = probeServer.Shutdown(ctx)
+		},
+	}
+
+	serverPairs := []servers.ServerFuncPair{http2ServerPair, probeServerPair}
 	if config.EnableHTTP1Connect {
 		serverPairs = append(serverPairs, http1ServerPair)
 	}
@@ -318,7 +328,6 @@ func NewNVCFProxy(logger *logs.ZapLogger, config Config) (*NVCFProxy, error) {
 			servers.WithLogger(logger),
 			servers.WithRegisterServer(func(server *grpc.Server) {}),
 			servers.WithHttpHealthEndpoints("/health"),
-			servers.WithAdditionalHTTPHandlers(map[string]http.Handler{"/livez": livenessHandler(natsConns)}),
 			servers.WithAdditionalServers(serverPairs...),
 		),
 	}, nil

@@ -123,6 +123,10 @@ type Config struct {
 	// MaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded.
 	MaxJobAge time.Duration
+	// PendingJobLimit is how long a job may stay pending before its work is
+	// sent again once, as for a job that may have landed. Zero turns it off,
+	// and a pending job is then stranded at MaxJobAge.
+	PendingJobLimit time.Duration
 	// StatusInterval is how often every open job is polled.
 	StatusInterval time.Duration
 	// QuarantineTrip is how many segments quarantined in a row stop intake.
@@ -294,6 +298,10 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 	if err != nil {
 		return Config{}, nil, err
 	}
+	pendingJobLimit, err := pendingLimit(lookup, maxJobAge)
+	if err != nil {
+		return Config{}, nil, err
+	}
 	pollInterval, err := strictDuration(lookup, EnvStatusInterval, DefaultPollInterval, time.Second, time.Hour)
 	if err != nil {
 		return Config{}, nil, err
@@ -348,16 +356,17 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 			MaximumBackoff:   maximumBackoff,
 			Multiplier:       multiplier,
 		},
-		ObjectStore:    objectStore,
-		DebugVerbosity: debugVerbosity,
-		Suppression:    suppression,
-		AuditPrefix:    auditPrefix,
-		SkipRedaction:  !redactMultimodal,
-		DrainTimeout:   drainTimeout,
-		DrainQuiet:     drainQuiet,
-		DrainMinWait:   drainMinWait,
-		MaxJobAge:      maxJobAge,
-		StatusInterval: pollInterval,
+		ObjectStore:     objectStore,
+		DebugVerbosity:  debugVerbosity,
+		Suppression:     suppression,
+		AuditPrefix:     auditPrefix,
+		SkipRedaction:   !redactMultimodal,
+		DrainTimeout:    drainTimeout,
+		DrainQuiet:      drainQuiet,
+		DrainMinWait:    drainMinWait,
+		MaxJobAge:       maxJobAge,
+		PendingJobLimit: pendingJobLimit,
+		StatusInterval:  pollInterval,
 
 		QuarantineTrip:   quarantineTrip,
 		QuarantineResume: quarantineResume,

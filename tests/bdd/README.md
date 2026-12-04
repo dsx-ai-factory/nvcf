@@ -165,6 +165,7 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_HELM_FUNCTION_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
   SAMPLE_HELM_TASK_CHART=<chart-url-or-oci-reference> \
   SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  BDD_GRPC_ACQUISITION_WAIT=<optional-set-to-run-grpc-acquisition-wait> \
   go test -run '^TestMultiClusterHelmfile$' -timeout 90m -v
 
 # Multi-cluster last-cluster affinity feature: control plane on
@@ -472,6 +473,10 @@ If a new step is genuinely needed:
   invocations resolve.
 - For the Helmfile feature: `NGC_API_KEY`, `SAMPLE_NGC_ORG`,
   `SAMPLE_NGC_TEAM` env vars set.
+- For the multi-cluster gRPC acquisition wait scenario: set
+  `BDD_GRPC_ACQUISITION_WAIT=1` to opt in, and install a gRPC proxy that reads
+  `nvcf-poll-seconds`. The scenario needs `grpcurl` and `python3` on `PATH` and
+  holds a worker with `scripts/grpc-echo-delay-call.sh`.
 - For the upstream-image feature: outbound cluster access to
   `docker.io/natsio` and `docker.io/alpine`.
 

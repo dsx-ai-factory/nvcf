@@ -88,6 +88,12 @@ const (
 	// segment every other destination confirmed, before its files are
 	// deleted.
 	PointGivenUp = "given-up"
+	// PointReleaseResolved is after a release request for every stranded
+	// batch is rewritten to the batches it names, before any is released.
+	PointReleaseResolved = "release-resolved"
+	// PointStrandedReleased is after an operator release of stranded
+	// batches is recorded and before its request is removed.
+	PointStrandedReleased = "stranded-released"
 )
 
 // Options tunes an Uploader beyond its configuration.
@@ -256,8 +262,8 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 	if cfg.MaxJobAge == 0 {
 		cfg.MaxJobAge = config.DefaultMaxJobAge
 	}
-	if cfg.ScanInterval < 0 || cfg.MaxJobAge < 0 {
-		return nil, errors.New("scan interval and max job age must not be negative")
+	if cfg.ScanInterval < 0 || cfg.MaxJobAge < 0 || cfg.PendingJobLimit < 0 {
+		return nil, errors.New("scan interval, max job age and pending job limit must not be negative")
 	}
 	caps := client.Capabilities()
 	batchConfig, batchLimits, err := batchSettings(cfg, caps)
@@ -455,6 +461,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 		defer restLoops.Done()
 		u.loop(rest, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
 			u.reportUptime(readyAt)
+			// Job ages come from the journal, so they keep moving while a
+			// poll round waits on slow status calls.
+			u.observeJobAges(u.now())
 			return u.checkSpool(ctx)
 		}, nil, nil)
 	}()
