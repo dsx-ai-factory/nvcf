@@ -235,11 +235,14 @@ The S3 proxy cache validates access on every request using `lua-access.lua`. The
 
 Key behaviors:
 
-- Cache key: `bucket_region | bucket_name | method | URI | versionId | If-Match | filtered_args | range`. This ensures different buckets, versions, and byte ranges are cached independently.
-- Presigned URLs: Cached until their `X-Amz-Expires` time minus a 10-second safety margin. This avoids serving content after the presigned URL has expired.
-- HEAD auth caching: HEAD results are cached in shared memory with a configurable TTL. This dramatically reduces upstream calls during burst traffic (e.g., hundreds of pods starting simultaneously and checking the same S3 object).
+- Cache key: `s3 | auth scope | bucket_region | bucket_name | method | URI | versionId | If-Match | filtered_args | range`. This ensures different buckets, versions, and byte ranges are cached independently. The auth scope is `public` only for a request with no credentials, so an unsigned request is never served an object that was fetched with a signature.
+- Presigned URLs: A verified presigned GET decision is cached only when at least 10 seconds of the URL's validity remain, and the entry expires 2 seconds before the URL does. This avoids serving content after the presigned URL has expired.
+- HEAD auth caching: HEAD results are cached in shared memory with a configurable TTL, capped for a presigned URL at the time it stays valid. This dramatically reduces upstream calls during burst traffic (e.g., hundreds of pods starting simultaneously and checking the same S3 object).
+- Decision key: a cached access decision for a presigned URL or an unsigned request is keyed on the scheme, host and full request URI (signature included), the raw `Host` header (port included), every `x-amz-*` request header (such as the session token, the SSE-C headers and `x-amz-expected-bucket-owner`), and the headers the URL lists in `X-Amz-SignedHeaders`. `User-Agent`, `Referer` and `Date` are not part of it unless the URL lists them in `X-Amz-SignedHeaders`, so the range requests for one presigned URL share one decision.
+- Header-signed requests: a request with an `Authorization` header is checked upstream every time and never reuses a cached decision, because each one carries its own signature and the proxy does not verify signatures. After the upstream allows it, the object is still served from and stored in the cache.
+- Limitation: a bucket policy condition on `aws:UserAgent` or `aws:Referer` is not re-checked for a presigned URL that the upstream already allowed from another client, or for a public object served from the cache.
 - Public S3 objects: If a request has no `Authorization` header and no `X-Amz-Signature` query parameter, it is treated as public. No upstream auth check is performed, and the cached object is shared across all users.
-- Locking: Concurrent requests for the same URI are serialized using a lock (`resty.lock`) to avoid thundering herd -- only one request performs the upstream auth check, and subsequent requests use the cached result.
+- Locking: Concurrent requests with the same decision key are serialized using a lock (`resty.lock`) to avoid thundering herd -- only one request performs the upstream auth check, and subsequent requests use the cached result. Header-signed requests take no lock.
 - Stale cache resilience: On upstream errors (500/502/503/504), stale cached content is served rather than returning an error to the client.
 - If-Match / ETag: The `If-Match` header is preserved end-to-end (S3 normally expects it for content integrity) and is included in the cache key to avoid serving mismatched content.
 - Last-Modified validation: On cache HIT, the proxy compares the cached `Last-Modified` timestamp against the upstream value. If upstream is newer, the stale entry is purged and a 429 is returned so the client retries and gets fresh content.
@@ -561,6 +564,14 @@ After reviewing the planned resources, run the same upgrade with all required
 values files and overrides, omitting `--dry-run`. If you use `--reuse-values`,
 review and update the image versions explicitly because it retains old chart
 defaults too.
+
+This release changes the proxy cache keys: every key now starts with its
+location's namespace (`s3|`, `lft|`, `nucleus|`, `ngc|`, `hf|`, `hfcdn|`), the
+S3 key includes the auth scope, and the registry keys include the registry
+host. Existing cache entries are not found under the new keys, and chunks are
+re-sharded across owner pods, so every cluster refills from the origin once.
+Roll the upgrade out ring by ring rather than to the whole fleet at once, and
+expect higher origin traffic while each ring refills.
 
 If Docker Hub throttles exporter pulls when monitoring is enabled, provide
 Docker Hub credentials through `images.secrets` or set `images.exporter` to
