@@ -26,6 +26,8 @@ import (
 	"time"
 
 	rc "ai-api-gateway-service/internal/reloadableconfig"
+
+	"github.com/google/uuid"
 )
 
 type SessionTimeoutSeconds int
@@ -643,6 +645,16 @@ func (c *GatewayConfig) Validate() error {
 	for sectionName, entries := range c.modelSections() {
 		if err := validateModelSection(sectionName, entries); err != nil {
 			return err
+		}
+		if !c.OpenAI.HideFunctionIDInResponses || !strings.HasPrefix(sectionName, "openai.") {
+			continue
+		}
+		for modelKey, entry := range entries {
+			// The ID is replaced anywhere in the response, model output
+			// included, so it must be one that text cannot hold by chance.
+			if entry.TargetsLLMGateway() && uuid.Validate(entry.FunctionID) != nil {
+				return fmt.Errorf("%s.%s: functionID %q must be a UUID when openai.hideFunctionIDInResponses is set", sectionName, modelKey, entry.FunctionID)
+			}
 		}
 	}
 

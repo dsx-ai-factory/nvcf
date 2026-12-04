@@ -80,6 +80,18 @@ func TestGatewayConfigValidateRejectsVanityHostMatchingOpenAIHost(t *testing.T) 
 	assert.ErrorContains(t, err, `vanity.example.host "api.example.com" conflicts with openai.host`)
 }
 
+func TestGatewayConfigValidateHideFunctionIDNeedsUUID(t *testing.T) {
+	cfg := &GatewayConfig{}
+	cfg.OpenAI.HideFunctionIDInResponses = true
+	cfg.OpenAI.ChatCompletions = map[string]ModelFunctionDetails{
+		"llm": {ModelName: "meta/llama", FunctionID: "llm", FunctionType: FunctionTypeLLM},
+	}
+	assert.ErrorContains(t, cfg.Validate(), `openai.chatCompletions.llm: functionID "llm" must be a UUID`)
+
+	cfg.OpenAI.ChatCompletions["llm"] = ModelFunctionDetails{ModelName: "meta/llama", FunctionID: "00000000-0000-0000-0000-000000000001", FunctionType: FunctionTypeLLM}
+	require.NoError(t, cfg.Validate())
+}
+
 func TestGatewayConfigValidateAcceptsOpenAIShadowDefaults(t *testing.T) {
 	cfg := &GatewayConfig{}
 	cfg.OpenAI.ChatCompletions = map[string]ModelFunctionDetails{

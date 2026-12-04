@@ -501,7 +501,9 @@ For LLM routes in `openai` sections, the gateway then filters every response
 body, streamed or not, as it passes through: `functionID/` and `functionID\/`
 are removed, so the routed model reads as the public name, and a bare
 `functionID`, for example in a relayed upstream error message, becomes the
-public model name. Matching ignores ASCII case. Streamed events are not
+public model name, escaped for a JSON string. Matching ignores ASCII case, and
+every LLM route's `functionID` in `openai` must then be a UUID, since the ID is
+replaced anywhere in the body, model output included. Streamed events are not
 delayed. `anthropicMessages` and `typesafeSystemOne` routes are not filtered,
 and neither are response headers. The response has no `Content-Length`, except
 a 429 whose message `tooManyRequestsMessage` extends. The gateway asks the LLM

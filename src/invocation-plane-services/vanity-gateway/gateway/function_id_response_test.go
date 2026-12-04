@@ -268,3 +268,11 @@ func TestOpenAIDirector_HideFunctionIDMidStreamErrorNoPartialID(t *testing.T) {
 		assert.Equal(t, "data: ok\n\ndata: ", rec.Body.String(), "partial ID of length %d", i)
 	}
 }
+
+func TestFunctionIDFilterEscapesPublicModel(t *testing.T) {
+	f := newFunctionIDFilter(io.NopCloser(strings.NewReader(`{"error":"`+llmFunctionID+` down"}`)), llmFunctionID, `a"b\c`)
+	defer f.Close()
+	out, err := io.ReadAll(f)
+	require.NoError(t, err)
+	assert.Equal(t, `{"error":"a\"b\\c down"}`, string(out))
+}

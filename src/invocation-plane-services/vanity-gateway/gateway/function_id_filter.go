@@ -28,7 +28,8 @@ import (
 
 // functionIDFilter streams an LLM Gateway response with the route's function
 // ID taken out. "<id>/" and "<id>\/" (the routed model prefix) are removed and
-// a bare "<id>" becomes the public model name. Matching ignores ASCII case:
+// a bare "<id>" becomes the public model name, escaped for the JSON string it
+// sits in. Matching ignores ASCII case:
 // the LLM Gateway lowercases UUID routing keys, so the ID can come back in
 // either case. It holds back at most len(id)+1 bytes, and only while they
 // could still start a match, so a streamed event that ends in "\n\n" goes out
@@ -37,7 +38,7 @@ type functionIDFilter struct {
 	src     io.ReadCloser
 	id      []byte // lowercase
 	held    []byte // id + `\/`: the longest form a match can take
-	model   []byte
+	model   []byte // JSON-escaped, without quotes
 	buf     []byte // from pool.ByteSlice, returned on Close
 	pending []byte // bytes read but not yet filtered
 	lower   []byte // pending in lowercase, for matching
@@ -48,11 +49,12 @@ type functionIDFilter struct {
 
 func newFunctionIDFilter(body io.ReadCloser, functionID, publicModel string) io.ReadCloser {
 	id := strings.ToLower(functionID)
+	model, _ := encodeModelValue(publicModel) // a string always encodes
 	return &functionIDFilter{
 		src:   body,
 		id:    []byte(id),
 		held:  []byte(id + `\/`),
-		model: []byte(publicModel),
+		model: model[1 : len(model)-1],
 		buf:   pool.ByteSlice.Get(),
 	}
 }
