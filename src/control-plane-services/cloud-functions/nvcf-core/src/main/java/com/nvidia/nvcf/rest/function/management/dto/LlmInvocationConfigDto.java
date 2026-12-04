@@ -37,8 +37,7 @@ public record LlmInvocationConfigDto(
         @Nullable
         @Schema(description = "When true, each new worker measures its models' input token rate "
                 + "before it takes traffic, instead of starting at a fixed rate; this adds "
-                + "startup time. When absent, the cluster setting applies. A cluster "
-                + "PYLON_DO_CALIBRATION setting wins over this value.",
+                + "startup time.",
                 example = "true")
         Boolean calibrateInputRate) {
 
