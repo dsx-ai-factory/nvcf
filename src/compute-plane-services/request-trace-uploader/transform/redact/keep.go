@@ -570,22 +570,30 @@ func (w *headWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var keptHintValue = regexp.MustCompile(`^[A-Za-z0-9.+/_-]{1,64}$`)
+var (
+	// keptWordHint is a detail or format value, such as high or png.
+	keptWordHint = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
+	// keptMIMEHint is a MIME type, such as image/png, with one slash.
+	keptMIMEHint = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$`)
+)
 
-var keptHintKeys = func() map[string]bool {
-	keys := map[string]bool{"detail": true, "format": true}
+var keptHintKeys = func() map[string]*regexp.Regexp {
+	keys := map[string]*regexp.Regexp{"detail": keptWordHint, "format": keptWordHint}
 	for _, key := range mimeHintKeys {
-		keys[key] = true
+		keys[key] = keptMIMEHint
 	}
 	return keys
 }()
 
-// keptHints are the short hint fields kept beside kept media: detail,
-// format and MIME type keys holding a plain token, so no URL rides along.
+// keptHints are the short hint fields kept beside kept media: detail and
+// format holding a plain word, and MIME type keys holding a type/subtype,
+// so no URL or path rides along. (The earlier uploader took any of
+// A-Za-z0-9.+/_- in every field, so //host/path passed.)
 func keptHints(container *jsonvalue.Value) []jsonvalue.Member {
 	var hints []jsonvalue.Member
 	for _, member := range container.Members() {
-		if text, ok := member.Value.String(); ok && keptHintKeys[member.Key] && keptHintValue.MatchString(text) {
+		shape := keptHintKeys[member.Key]
+		if text, ok := member.Value.String(); ok && shape != nil && len(text) <= keptHintMaxLen && shape.MatchString(text) {
 			hints = append(hints, member)
 		}
 	}

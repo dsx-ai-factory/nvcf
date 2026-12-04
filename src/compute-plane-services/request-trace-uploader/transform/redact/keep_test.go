@@ -492,3 +492,18 @@ func TestKeepRequestOnlyRedactsTheResponseBesideAScalarEvent(t *testing.T) {
 		{"redacted", "image", "response_media"}: 1,
 	})
 }
+
+// Hints beside kept media are checked by field: detail and format are plain
+// words and MIME fields a type/subtype, so a path-like value is dropped.
+func TestKeptPartDropsAHintThatIsNotItsFieldsShape(t *testing.T) {
+	calls := 0
+	record := decodeJSON(t, chat(`{"type":"image","detail":"//example.com/private","format":"png",`+
+		`"media_type":"image/png","mime_type":"//example.com/x","source":{"type":"base64","media_type":"image/png","data":"`+testPNG.b64+`"}}`))
+	got := Keep(record, verifier(covered("screened", testPNG), &calls), imagesOnly())
+	if got.Kept != 1 {
+		t.Fatalf("kept %d, want 1", got.Kept)
+	}
+	want := withCounts(chat(`{"type":"image","format":"png","media_type":"image/png","source":{"media_type":"image/png","data":"`+testPNG.b64+`"}}`),
+		`"multimodal_kept_parts":1`)
+	requireJSON(t, "record", got.Record, want)
+}
