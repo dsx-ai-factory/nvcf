@@ -21,9 +21,10 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 # A PATH holding the stubs plus the system tools setup.sh uses, and no bazel.
+# touch is for the stub download's run marker.
 STUB="${WORK}/stub"
 mkdir -p "${STUB}"
-for tool in bash sh cat cut tr uname mkdir mktemp chmod mv rm grep basename dirname env sha256sum shasum; do
+for tool in bash sh cat cut tr uname mkdir mktemp chmod mv rm grep basename dirname env sha256sum shasum touch; do
     if path="$(command -v "${tool}" 2>/dev/null)"; then
         ln -sf "${path}" "${STUB}/${tool}"
     fi
@@ -99,8 +100,12 @@ else
         fail "match: bazel was not installed"
     elif ! grep -q 'sha256 verified' "${home}/out.log"; then
         fail "match: install did not report verification: $(cat "${home}/out.log")"
+    elif [ ! -e "${home}/ran" ]; then
+        # setup.sh runs bazel --version after installing. Without the marker
+        # here, case 1 cannot tell whether a download was run.
+        fail "match: the installed download left no run marker: $(cat "${home}/out.log")"
     else
-        pass "match: verified download installed"
+        pass "match: verified download installed and run"
     fi
 fi
 
