@@ -58,6 +58,9 @@ class JwksUrlPolicyTest {
                 .isInstanceOf(UnauthorizedException.class);
     }
 
+    // URI.getHost() keeps the brackets of an IPv6 literal and InetAddress.getAllByName accepts
+    // them. If it did not, the lookup would fail with UnknownHostException and check() would
+    // let these URLs through.
     @ParameterizedTest
     @ValueSource(strings = {"http://[fd00:ec2::254%250]/jwks", "http://[fd00:ec2::253]/jwks",
             "http://[::ffff:a9fe:a9fe]/jwks", "http://[64:ff9b::a9fe:a9fe]:8080/jwks",

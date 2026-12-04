@@ -112,10 +112,12 @@ public class JwksUrlPolicy {
     }
 
     /**
-     * Resolves a host and returns its addresses, or throws if any of them is blocked.
+     * Resolves a host and returns its addresses, or throws if any of them is blocked. The host
+     * may be a bracketed IPv6 literal, as {@link URI#getHost} returns it;
+     * {@link InetAddress#getAllByName} accepts that form.
      */
     public InetAddress[] resolveAllowed(String host) throws UnknownHostException {
-        var addresses = resolver.resolve(stripBrackets(host));
+        var addresses = resolver.resolve(host);
         for (var address : addresses) {
             if (isBlocked(address.getAddress())) {
                 throw new UnauthorizedException("host resolves to a blocked address");
@@ -159,11 +161,6 @@ public class JwksUrlPolicy {
             }
         }
         return true;
-    }
-
-    private static String stripBrackets(String host) {
-        return host.startsWith("[") && host.endsWith("]")
-                ? host.substring(1, host.length() - 1) : host;
     }
 
     private static UnauthorizedException reject(String jwksUrl, String reason) {
