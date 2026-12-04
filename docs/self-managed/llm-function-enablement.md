@@ -107,10 +107,10 @@ the gate off. `pylon` serves `/ready` from 0.33.0, so an explicit `"true"`
 also works with 0.33.x. NVCA also keeps the gate off when `pylon` would reject
 the declared health port, expected status, or timeout, or when the health path
 has a query string. Set `"false"` to turn the gate off. Any value other than
-`true` or `false` stops `pylon`. Set the value as a quoted string, for example
-with `helm --set-string`; an unquoted `false` stops NVCA. In the self-managed
-stack, set it in `global.nvcaOperator.agent.functionEnvOverrides` of the
-compute-plane environment file.
+`true` or `false` stops `pylon`. Override values must be strings: quote them, or
+use `helm --set-string`. The chart rejects a bool or a number. In the
+self-managed stack, set it in `global.nvcaOperator.agent.functionEnvOverrides`
+of the compute-plane environment file, which passes each value as a string.
 
 With the gate on, `pylon` waits for the declared check, with its path, port,
 expected status, and timeout, before it calibrates and registers. NVCA adds a
