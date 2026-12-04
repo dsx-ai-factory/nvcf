@@ -179,7 +179,9 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
-            http_client: upstream_http_client(),
+            // Follows redirects only within the upstream origin. A redirect
+            // status it returns is refused before relay.
+            http_client: crate::upstream_url::upstream_http_client(),
             inference_server_id,
             upstream_http_base_url,
             max_request_body_bytes: forwarding.max_request_body_bytes,
@@ -1558,33 +1560,6 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
         "detail": detail.into(),
     })
     .to_string()
-}
-
-/// Maximum number of same-origin redirects followed for one upstream request.
-const MAX_UPSTREAM_REDIRECTS: usize = 10;
-
-/// Builds the upstream HTTP client. Redirects are followed only while they stay
-/// on the origin of the original request. A cross-origin redirect fails the
-/// request instead of being returned, because callers on the other side of the
-/// tunnel (for example llm-api-gateway) may follow a returned `Location`.
-pub(super) fn upstream_http_client() -> Client {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
-        let same_origin = attempt
-            .previous()
-            .first()
-            .is_some_and(|original| original.origin() == attempt.url().origin());
-        if !same_origin {
-            attempt.error("cross-origin upstream redirect")
-        } else if attempt.previous().len() > MAX_UPSTREAM_REDIRECTS {
-            attempt.error("too many upstream redirects")
-        } else {
-            attempt.follow()
-        }
-    });
-    Client::builder()
-        .redirect(policy)
-        .build()
-        .expect("upstream HTTP client configuration is valid")
 }
 
 pub(super) fn join_base_path(base: &str, path_and_query: &str) -> Result<url::Url> {
