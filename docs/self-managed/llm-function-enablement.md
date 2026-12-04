@@ -99,11 +99,12 @@ pods created after NVCA picks up the new values.
 
 NVCA turns on the readiness gate by default. It sets
 `PYLON_READINESS_GATE: "true"` when `agent.functionEnvOverrides` does not set
-it, the health check is HTTP, and the `pylon` image tag is a version of 0.33.0
+it, the health check is HTTP, and the `pylon` image tag is a version of 0.34.0
 or later, its prereleases included. The control plane sets the image with
 `nvcf.sidecars.llm-router-client-image`. Other tags, such as `latest` or
-`v0.33.0`, and the built-in image that NVCA uses when that key is empty keep
-the gate off. NVCA also keeps it off when `pylon` would reject the declared
+`v0.34.0`, and the built-in image that NVCA uses when that key is empty keep
+the gate off. `pylon` serves `/ready` from 0.33.0, so an explicit `"true"`
+also works with 0.33.x. NVCA also keeps it off when `pylon` would reject the declared
 health port, expected status, or timeout. Set `"false"` to turn the gate off.
 Any value other than `true` or `false` stops `pylon`. Set the value as a quoted
 string, for example with `helm --set-string`; an unquoted `false` stops NVCA.
