@@ -103,8 +103,8 @@ func (u *Uploader) Poll(ctx context.Context) error {
 }
 
 // drain scans the spool one last time, so a segment that closed after the
-// last scan is not left behind, submits what is prepared, polls once more
-// and cleans up. ctx carries the drain timeout; what it cuts short stays in
+// last scan is not left behind, submits what is prepared and what is due
+// again, polls once more and cleans up. ctx carries the drain timeout; what it cuts short stays in
 // the journal and on the spool for the next start.
 func (u *Uploader) drain(ctx context.Context) error {
 	return errors.Join(
@@ -114,12 +114,14 @@ func (u *Uploader) drain(ctx context.Context) error {
 	)
 }
 
-// takeClosed reads every closed segment, draining or not, and submits what
-// is prepared.
+// takeClosed reads every closed segment, draining or not, submits what is
+// prepared, and sends again what is due. The scan loop that resends has
+// stopped by the drain, so a create that failed transiently during the
+// drain is retried here once its delay has passed.
 func (u *Uploader) takeClosed(ctx context.Context) error {
 	return errors.Join(
 		u.locked(&u.intakeMu, func() error { return u.intake(ctx, true) }),
-		u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) }),
+		u.locked(&u.submitMu, func() error { return errors.Join(u.submitPrepared(ctx), u.resend(ctx)) }),
 	)
 }
 

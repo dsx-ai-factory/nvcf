@@ -312,3 +312,21 @@ func TestDrainStopsAPollStillRunningWhenTheWaitEnds(t *testing.T) {
 		t.Fatal("the segment was left on the spool: the hung poll held the final pass until the drain timeout")
 	}
 }
+
+// A create that fails transiently during the drain is sent again once its
+// retry delay has passed, within the drain.
+func TestDrainSendsAgainASegmentWhoseCreateFailedTransiently(t *testing.T) {
+	spool, fake, active, _, done := startDraining(t, "10s", "3s")
+	fake.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeSegment, Reason: backend.ReasonRejected}})
+
+	time.Sleep(500 * time.Millisecond)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("after-sigterm", 2)).Bytes())
+	waitRun(t, done, 15*time.Second)
+
+	if got := fake.SubmitCalls(); got != 3 {
+		t.Fatalf("submit calls = %d, want 3: the first create, the one that failed, and its retry", got)
+	}
+	if !gone(active) {
+		t.Fatal("the segment whose create failed transiently during the drain was left on the spool")
+	}
+}

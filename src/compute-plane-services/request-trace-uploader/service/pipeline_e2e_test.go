@@ -598,7 +598,8 @@ func TestStartupDoesNotWarnWhenDefaultBatchLimitsExceedTheBackend(t *testing.T) 
 func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 	cases := []struct {
 		name string
-		// slow holds the second create past the drain timeout.
+		// slow holds every create after the first past the drain timeout,
+		// the resend of the one the wait for quiet cut off included.
 		slow bool
 		// drain leaves the fast case room for the final intake, submit,
 		// poll and cleanup under load; the slow case must run out.
@@ -614,7 +615,7 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 			lastActive := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
 			fake := backendtest.NewFake()
 			if tc.slow {
-				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute})
+				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute})
 			}
 			listener, _ := listen(t)
 			uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
