@@ -98,6 +98,8 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	log := &eventLog{}
 	task := &spoolTask{log: log}
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
 		log.add("post-start")
@@ -126,6 +128,9 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
+	// Runs first: a handler still blocked when the test fails is released,
+	// and stopping Run then waits for it to return.
+	t.Cleanup(releaseHandler)
 	waitFor(t, "two flushes", func() bool { return log.count("flush") >= 2 })
 	posted := make(chan error, 1)
 	go func() {
@@ -140,7 +145,7 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	// A segment closes after the last scan, so only the final intake reads it.
 	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("next-active", 3)).Bytes())
 	cancel()
-	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	time.AfterFunc(100*time.Millisecond, releaseHandler)
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v", err)
 	}
