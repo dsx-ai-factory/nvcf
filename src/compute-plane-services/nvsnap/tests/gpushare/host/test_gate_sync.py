@@ -62,6 +62,18 @@ CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __AT
 static CUresult unexported(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuGetProcAddress_v2(const char *s, void **p, int v, unsigned long long f, void *q)
 { (void)s; (void)v; (void)f; (void)q; *p = (void *)unexported; return 0; }
+/* cuMemRetainAllocationHandle stays in the driver (stub_in_retain = 1)
+ * until stub_retain_go, at most 5 s; every handle is 0x77. */
+int stub_in_retain, stub_retain_go;
+CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
+{
+    (void)a;
+    *h = 0x77;
+    __atomic_store_n(&stub_in_retain, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&stub_retain_go, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    return 0;
+}
+CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
 CUresult cuCtxSynchronize(void)
 {
     const char *e = getenv("SYNC_MS");
@@ -129,10 +141,49 @@ static CUresult (*batch_fn)(CUdeviceptr *, CUdeviceptr *, size_t *, size_t, CUme
                             size_t, size_t *, CUstream);
 static void *batcher(void *arg) { (void)arg; batch_fn(NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL); return NULL; }
 
+extern int stub_in_retain, stub_retain_go;
+static int c_done, c_eligible;
+static void *retainer(void *arg) { CUmemGenericAllocationHandle h; w_retain(&h, (void *)(uintptr_t)0x100000); (void)arg; return NULL; }
+static void *releaser(void *arg) { w_release(0x77); __atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST); return NULL; }
+static void *save_check(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&mu);
+    c_eligible = xd_eligible(0);
+    pthread_mutex_unlock(&mu);
+    __atomic_store_n(&c_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     CUresult r;
     char rep[256];
+    if (argc > 1 && !strcmp(argv[1], "retainrace")) {
+        /* The app made allocation 0x77 at 0x100000 and retained one handle
+         * of it before. Thread A retains another: its driver call has
+         * succeeded (the driver holds the reference). Meanwhile B releases
+         * the first retained handle, and the save check runs. The check
+         * must still see a retained handle: none may leave the allocation
+         * eligible while the driver holds A's reference. */
+        PUSH(lmaps, ((struct lmap){ .va = 0x100000, .size = 2 << 20, .h = 0x77 }));
+        PUSH(retained, ((struct ret_ref){ 0x77, 1 }));
+        pthread_t a, b, c;
+        int b_done = 0;
+        pthread_create(&a, NULL, retainer, NULL);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        if (!stub_in_retain) { printf("no_retain=1\n"); return 9; }
+        pthread_create(&b, NULL, releaser, &b_done);
+        for (int i = 0; i < 1000 && !__atomic_load_n(&b_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        pthread_create(&c, NULL, save_check, NULL);
+        for (int i = 0; i < 1000 && !__atomic_load_n(&c_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int during = __atomic_load_n(&c_done, __ATOMIC_SEQ_CST);  /* the check ran while A was in the driver */
+        __atomic_store_n(&stub_retain_go, 1, __ATOMIC_SEQ_CST);
+        pthread_join(a, NULL), pthread_join(b, NULL), pthread_join(c, NULL);
+        int left = n_retained ? retained[0].n : 0;
+        printf("check_during_retain=%d eligible=%d retained_left=%d\n", during, c_eligible, left);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "permit")) {
         /* A "step" permit not taken yet (the waiter has not run). */
         lgate.closed = 1;
@@ -456,6 +507,16 @@ class GateSync(unittest.TestCase):
                            env=dict(os.environ, SYNC_MS=str(sync_ms), **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for line in p.stdout.split("\n") for kv in line.split() if "=" in kv)
+
+    def test_save_check_sees_a_retain_still_in_the_driver(self):
+        # A retain the driver has accepted is counted before a release of
+        # the same handle or the save check can run: the check never finds
+        # the allocation free of retained handles while one is held.
+        out = self.probe("retainrace")
+        self.assertEqual(out["eligible"], "0",
+                         "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
+        self.assertEqual(out["check_during_retain"], "0", out)
+        self.assertEqual(out["retained_left"], "1", out)
 
     def test_untaken_permit_is_busy_and_revoked(self):
         out = self.probe("permit")

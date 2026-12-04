@@ -3501,13 +3501,19 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
 
 static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 
-/* Remember which VA a retained handle came from (see do_export). */
+/* Remember which VA a retained handle came from (see do_export). The
+ * driver call runs under mu, as w_release's: a reference the driver has
+ * accepted is counted (retained) before a release of the same handle or
+ * the save check (xd_eligible) can run. */
 static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
-    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
-    if (r != CUDA_SUCCESS) return r;
-    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     pthread_mutex_lock(&mu);
+    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;
     int i = 0;
