@@ -812,10 +812,10 @@ func TestGiveUpDestinationsGivesUpSeveralHeldDestinationsAtOnce(t *testing.T) {
 	}
 }
 
-// OldestSubmitted gives the earliest submit time per asked state, from
+// OldestJobAges gives the age of the oldest job per asked state, from
 // batches with a job id only, so a batch still being created or one that
 // finished never sets a job age.
-func TestOldestSubmittedGivesTheEarliestJobPerState(t *testing.T) {
+func TestOldestJobAgesGivesTheOldestJobPerState(t *testing.T) {
 	h := newHarness(t)
 	store := h.open()
 	ids, transports := preparedSegments(t, h, store, 5, "primary")
@@ -829,7 +829,7 @@ func TestOldestSubmittedGivesTheEarliestJobPerState(t *testing.T) {
 		h.clock.Advance(time.Minute)
 		return at
 	}
-	confirmedAt := submit("confirmed", 0)
+	submit("confirmed", 0)
 	strandedAt := submit("stranded", 1)
 	firstAt := submit("first", 2)
 	submit("second", 3)
@@ -841,14 +841,10 @@ func TestOldestSubmittedGivesTheEarliestJobPerState(t *testing.T) {
 		t.Fatalf("ConfirmBatch: %v", err)
 	}
 
-	got := store.OldestSubmitted(journal.StateSubmitted, journal.StateStranded, journal.StateAmbiguous)
-	want := map[journal.State]time.Time{journal.StateSubmitted: firstAt, journal.StateStranded: strandedAt}
-	if len(got) != len(want) {
-		t.Fatalf("OldestSubmitted = %v, want %v", got, want)
-	}
-	for state, at := range want {
-		if !got[state].Equal(at) {
-			t.Fatalf("oldest %s = %v, want %v (confirmed batch submitted at %v)", state, got[state], at, confirmedAt)
-		}
+	now := h.clock.Now()
+	got := store.OldestJobAges(now, journal.StateSubmitted, journal.StateStranded, journal.StateAmbiguous)
+	want := map[journal.State]time.Duration{journal.StateSubmitted: now.Sub(firstAt), journal.StateStranded: now.Sub(strandedAt)}
+	if len(got) != len(want) || got[journal.StateSubmitted] != want[journal.StateSubmitted] || got[journal.StateStranded] != want[journal.StateStranded] {
+		t.Fatalf("OldestJobAges = %v, want %v", got, want)
 	}
 }

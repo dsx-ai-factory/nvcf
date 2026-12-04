@@ -66,13 +66,13 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 // stuck job shows by itself and not only as a rising oldest_pending_age.
 func (u *Uploader) observeJobAges(now time.Time) {
 	ages := map[string]time.Duration{"submitted": 0, "stranded": 0}
-	oldest := u.store.OldestSubmitted(journal.StateSubmitted, journal.StateAmbiguous, journal.StateStranded)
-	for state, at := range oldest {
+	oldest := u.store.OldestJobAges(now, journal.StateSubmitted, journal.StateAmbiguous, journal.StateStranded)
+	for state, age := range oldest {
 		status := "submitted"
 		if state == journal.StateStranded {
 			status = "stranded"
 		}
-		ages[status] = max(ages[status], now.Sub(at))
+		ages[status] = max(ages[status], age)
 	}
 	for status, age := range ages {
 		u.metrics.Set(telemetry.OldestJobAge, age.Seconds(), telemetry.Labels{"status": status})

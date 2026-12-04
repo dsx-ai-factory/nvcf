@@ -172,20 +172,23 @@ func (s *Store) Batches() []journal.Batch {
 	return out
 }
 
-// OldestSubmitted returns, for each of states, the earliest SubmittedAt of
-// a batch in that state with a receipt; a state with none is absent. It
-// reads the entries in place, without copying or sorting them, so a gauge
-// can call it on every round.
-func (s *Store) OldestSubmitted(states ...journal.State) map[journal.State]time.Time {
+// OldestJobAges returns, for each of states, the age at now of the oldest
+// job in that state: the largest now minus SubmittedAt of a batch with a
+// receipt. A state with none is absent. Each age is taken per batch, as a
+// caller would from a copy, so a time read in this process keeps its
+// monotonic reading. It reads the entries in place, without copying or
+// sorting them, so a gauge can call it on every round.
+func (s *Store) OldestJobAges(now time.Time, states ...journal.State) map[journal.State]time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make(map[journal.State]time.Time, len(states))
+	out := make(map[journal.State]time.Duration, len(states))
 	for _, b := range s.batches {
 		if b.Receipt == nil || b.SubmittedAt.IsZero() || !slices.Contains(states, b.State) {
 			continue
 		}
-		if oldest, ok := out[b.State]; !ok || b.SubmittedAt.Before(oldest) {
-			out[b.State] = b.SubmittedAt
+		age := now.Sub(b.SubmittedAt)
+		if oldest, ok := out[b.State]; !ok || age > oldest {
+			out[b.State] = age
 		}
 	}
 	return out
