@@ -21,6 +21,7 @@ on:
     paths: &paths
       - 'src/compute-plane-services/nvsnap/deploy/**'
       - 'src/compute-plane-services/nvsnap/scripts/test-helm-chart.sh'
+      - 'src/compute-plane-services/nvsnap/scripts/nvsnap-data-cleanup*.sh'
       - '.github/workflows/nvsnap-chart.yml'
   pull_request:
     branches: [main, 'release-**']
@@ -73,3 +74,7 @@ jobs:
 
       - name: Run the chart checks
         run: bash src/compute-plane-services/nvsnap/scripts/test-helm-chart.sh
+
+      # The node data cleanup after agent.dataRoot moves (docs/operate/INSTALL.md).
+      - name: Run the data cleanup script checks
+        run: bash src/compute-plane-services/nvsnap/scripts/nvsnap-data-cleanup-test.sh

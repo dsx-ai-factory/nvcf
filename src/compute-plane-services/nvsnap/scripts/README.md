@@ -44,6 +44,10 @@ Install and clusters:
 - `bringup-cluster.sh`: prepares a fresh GKE cluster for nvsnap.
 - `cleanup-nodes.sh`†: frees checkpoint and containerd disk space on every
   node.
+- `nvsnap-data-cleanup.sh`: frees one node's old nvsnap data directories
+  after `agent.dataRoot` moves, keeping what its pods mount
+  (docs/operate/INSTALL.md, "Moving data"); `nvsnap-data-cleanup-test.sh`
+  tests it against a fake `kubectl` (the `nvsnap chart` workflow).
 
 CI and docs:
 
