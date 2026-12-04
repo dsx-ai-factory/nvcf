@@ -237,7 +237,7 @@ LLM invocation requests use `model: "<function-id>/<model-name>"`. The function 
 | `--llm-model-update SPEC` | LLM model update; format `name=<model>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>`; repeatable. Routing methods match `--llm-model`. Token limit example: `1000-S`. Use input JSON for combined token limits. | - |
 | `--llm-default-priority PRIORITY` | Replace the function-level priority configuration with this default and any supplied per-account overrides. | - |
 | `--llm-per-account-priority NCA-ID:PRIORITY` | Per-account priority override; repeatable; supports up to 64 distinct NCA ID overrides. Requires a default priority. | - |
-| `--llm-calibrate-input-rate=true\|false` | Set input rate calibration for new workers. Like the priority flags, it replaces the whole function-level LLM configuration, so give the priority flags too to keep the priority. | - |
+| `--llm-calibrate-input-rate=true\|false` | Set input rate calibration for new workers. Like the priority flags, it replaces the whole function-level LLM configuration: give the priority flags too to keep the priority, and a stored termination grace period is cleared. | - |
 
 In JSON, `function update` accepts `modelUpdates[]` entries with `modelName` and `llmConfig.routingMethod` and/or `llmConfig.tokenRateLimit`. `uris` are create-time model metadata and are not part of model updates.
 

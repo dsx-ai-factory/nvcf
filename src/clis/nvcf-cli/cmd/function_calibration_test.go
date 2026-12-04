@@ -133,7 +133,7 @@ func TestCalibrateInputRateFlag_Omitted_KeepsInputFileValue(t *testing.T) {
 	}
 }
 
-func TestPrintCalibrateInputRate_PrintsOnlyASetValue(t *testing.T) {
+func TestPrintCalibrateInputRate_SetOrUnset_PrintsOnlyASetValue(t *testing.T) {
 	t.Parallel()
 
 	on, off := true, false

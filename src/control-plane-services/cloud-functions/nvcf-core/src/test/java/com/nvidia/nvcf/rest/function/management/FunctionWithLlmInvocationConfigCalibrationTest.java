@@ -183,6 +183,18 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
         assertThat(stored(inherited.versionId()).calibrateInputRate()).isNull();
     }
 
+    @Test
+    void versionCreateWithAConfigWithoutTheFieldClearsAllVersions() {
+        var name = uniqueName("version-clear");
+        var created = createLlmFunction(name, calibration(true));
+
+        var added = addLlmVersion(created.id(), name,
+                                  new LlmInvocationConfigDto(new PriorityDto(7L, null)));
+
+        assertThat(stored(added.versionId()).calibrateInputRate()).isNull();
+        assertThat(stored(created.versionId()).calibrateInputRate()).isNull();
+    }
+
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"\"yes\"", "{}", "[]"})
     void nonBooleanValueIsRejectedAndKeepsTheStoredChoice(String value) {

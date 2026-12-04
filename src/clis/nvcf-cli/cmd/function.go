@@ -647,7 +647,7 @@ func init() {
 	updateCmd.Flags().StringArrayVar(&updateFlags.llmModelUpdates, "llm-model-update", []string{}, "LLM model update (format: name=<model>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>; parameters: see LLM Request Router Load Balancing docs)")
 	updateCmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "Function-level default request priority (lower is higher; range: 0-4294967295; replaces existing priority config)")
 	updateCmd.Flags().StringArray(llmPerAccountPriorityFlag, []string{}, "Per-account request priority override (format: <nca-id>:<priority>; requires default priority; lower is higher; range: 0-4294967295; repeatable; supports up to 64 distinct NCA ID overrides)")
-	updateCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins); replaces existing LLM config)")
+	updateCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins; replaces existing LLM config)")
 }
 
 // ============================================================================
