@@ -6,8 +6,6 @@ package manager
 
 import (
 	"bytes"
-	"compress/lzw"
-	"encoding/gob"
 	"fmt"
 	"log"
 	"path"
@@ -18,6 +16,7 @@ import (
 
 	"github.com/hashicorp/consul-template/config"
 	dep "github.com/hashicorp/consul-template/dependency"
+	"github.com/hashicorp/consul-template/manager/internal/dedupdata"
 	"github.com/hashicorp/consul-template/template"
 	"github.com/hashicorp/consul-template/version"
 	consulapi "github.com/hashicorp/consul/api"
@@ -43,16 +42,9 @@ const (
 	templateNoDataStr = "__NO_DATA__"
 )
 
-// templateData is GOB encoded share the dependency values
-type templateData struct {
-	// Version is the version of Consul Template which created this template data.
-	// This is important because users may be running multiple versions of CT
-	// with the same templates. This provides a nicer upgrade path.
-	Version string
-
-	// Data is the actual template data.
-	Data map[string]interface{}
-}
+// maxDedupDataSize bounds the decompressed size of shared dependency data.
+// It is a variable so tests can lower it.
+var maxDedupDataSize = dedupdata.DefaultMaxDecodedSize
 
 func templateNoData() []byte {
 	return []byte(templateNoDataStr)
@@ -216,7 +208,7 @@ func (d *DedupManager) UpdateDeps(t *template.Template, deps []dep.Dependency) e
 	dataPath := path.Join(*d.config.Prefix, t.ID(), "data")
 
 	// Package up the dependency data
-	td := templateData{
+	td := dedupdata.TemplateData{
 		Version: version.Version,
 		Data:    make(map[string]interface{}),
 	}
@@ -251,18 +243,15 @@ func (d *DedupManager) UpdateDeps(t *template.Template, deps []dep.Dependency) e
 	}
 
 	// Encode via GOB and LZW compress
-	var buf bytes.Buffer
-	compress := lzw.NewWriter(&buf, lzw.LSB, 8)
-	enc := gob.NewEncoder(compress)
-	if err := enc.Encode(&td); err != nil {
-		return fmt.Errorf("encode failed: %v", err)
+	encoded, err := dedupdata.Encode(&td)
+	if err != nil {
+		return err
 	}
-	compress.Close()
 
 	// Write the KV update
 	kvPair := consulapi.KVPair{
 		Key:   dataPath,
-		Value: buf.Bytes(),
+		Value: encoded,
 		Flags: consulapi.LockFlagValue,
 	}
 	client := d.clients.Consul()
@@ -423,15 +412,9 @@ START:
 
 // parseData is used to update brain from a KV data pair
 func (d *DedupManager) parseData(path string, raw []byte) {
-	// Setup the decompression and decoders
-	r := bytes.NewReader(raw)
-	decompress := lzw.NewReader(r, lzw.LSB, 8)
-	defer decompress.Close()
-	dec := gob.NewDecoder(decompress)
-
-	// Decode the data
-	var td templateData
-	if err := dec.Decode(&td); err != nil {
+	// Decompress and decode the data within a size bound
+	td, err := dedupdata.Decode(raw, maxDedupDataSize)
+	if err != nil {
 		log.Printf("[ERR] (dedup) failed to decode '%s': %v",
 			path, err)
 		return

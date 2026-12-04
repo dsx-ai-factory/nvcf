@@ -76,6 +76,14 @@ Please note that no Vault data will be stored in the compressed template.
 Because ACLs around Vault are typically more closely controlled than those ACLs
 around Consul's KV, Consul Template will still request the secret from Vault on
 each iteration.
+Followers also ignore any shared value for a dependency that cannot be
+shared, so data in the Consul K/V store cannot replace values fetched from
+Vault.
+
+Any client that can write under the de-duplication prefix can take the
+leader lock or replace the shared data for Consul and Nomad dependencies.
+Restrict write access to that prefix with Consul ACLs to the instances that
+take part in de-duplication.
 
 When running in de-duplication mode, it is important that local template
 functions resolve correctly. For example, you may have a local template function

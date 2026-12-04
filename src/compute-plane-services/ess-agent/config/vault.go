@@ -126,7 +126,7 @@ type VaultConfig struct {
 	// Value of an account token for k8s auth method.
 	//
 	// This can also be set via the ESS_K8S_SERVICE_ACCOUNT_TOKEN.
-	K8SServiceAccountToken *string `mapstructure:"k8s_service_account_token"`
+	K8SServiceAccountToken *string `mapstructure:"k8s_service_account_token" json:"-"`
 	// K8SServiceMountPath is a part of k8s login path, by default the value is
 	// "kubernetes". In this case a full path will be "auth/kubernetes/login".
 	//
