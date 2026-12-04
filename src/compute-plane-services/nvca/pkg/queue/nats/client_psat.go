@@ -71,24 +71,58 @@ func buildAuthCalloutToken(account, pluginName, jwt string) string {
 	return base64.RawURLEncoding.EncodeToString(jsonBytes)
 }
 
-// plaintextRemoteHost returns the server host of an established connection
-// that is not TLS and goes to a host outside the cluster. The token was sent
-// in plaintext on such a connection. A nats:// URL that the server upgraded
-// to TLS does not count.
-func plaintextRemoteHost(nc *nats.Conn) (string, bool) {
+// connectionTransportKind is how an established NATS connection carried the
+// cluster identity token.
+type connectionTransportKind int
+
+const (
+	// transportUnknown means the connection closed before it could be
+	// inspected.
+	transportUnknown connectionTransportKind = iota
+	// transportSecureOrLocal means TLS, or a host inside the cluster.
+	transportSecureOrLocal
+	// transportPlaintextRemote means no TLS to a host outside the cluster.
+	transportPlaintextRemote
+)
+
+// connectionTransport inspects an established connection. A nats:// URL that
+// the server upgraded to TLS is secure. The connection state is read when this
+// is called, so a connection that has already closed is unknown.
+func connectionTransport(nc *nats.Conn) (string, connectionTransportKind) {
 	u, err := url.Parse(nc.ConnectedUrl())
-	if err != nil || u.Hostname() == "" || isClusterLocalHost(u.Hostname()) {
-		return "", false
+	if err != nil || u.Hostname() == "" {
+		return "", transportUnknown
 	}
-	if _, err := nc.TLSConnectionState(); !errors.Is(err, nats.ErrConnectionNotTLS) {
-		return "", false
+	if isClusterLocalHost(u.Hostname()) {
+		return u.Hostname(), transportSecureOrLocal
 	}
-	return u.Hostname(), true
+	_, err = nc.TLSConnectionState()
+	switch {
+	case err == nil:
+		return u.Hostname(), transportSecureOrLocal
+	case errors.Is(err, nats.ErrConnectionNotTLS):
+		return u.Hostname(), transportPlaintextRemote
+	default:
+		return u.Hostname(), transportUnknown
+	}
 }
 
-// reportPlaintextTokenTransport logs a warning and increments the metric for
-// one connect or reconnect that sent the token in plaintext to host.
-func reportPlaintextTokenTransport(m *nvcametrics.Metrics, clusterID, host string, policy TokenTransportPolicy) {
+// reportConnectionTransport reports one connect or reconnect. A plaintext
+// connection to a host outside the cluster logs a warning and increments
+// nvca_nats_plaintext_token_transport_total. A connection that closed before
+// it could be inspected is logged at debug level and not counted.
+func reportConnectionTransport(nc *nats.Conn, m *nvcametrics.Metrics, clusterID string, policy TokenTransportPolicy) {
+	host, transport := connectionTransport(nc)
+	switch transport {
+	case transportSecureOrLocal:
+		return
+	case transportUnknown:
+		log.WithField("cluster_id", clusterID).
+			Debug("NATS connection transport could not be checked because the connection closed first; " +
+				"it is not counted in nvca_nats_plaintext_token_transport_total")
+		return
+	case transportPlaintextRemote:
+	}
 	m.RecordNATSPlaintextTokenTransport()
 	entry := log.WithFields(log.Fields{
 		"cluster_id":                   clusterID,
@@ -179,19 +213,19 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 		// configured URLs are used.
 		opts = append(opts, nats.IgnoreDiscoveredServers())
 	}
+	// nats.go runs the reconnect handler asynchronously, so a connection that
+	// closes right after reconnecting is reported as unknown. The initial
+	// connect is inspected as soon as Connect returns.
 	metrics := nvcametrics.FromContext(ctx)
-	reportIfPlaintext := func(nc *nats.Conn) {
-		if host, ok := plaintextRemoteHost(nc); ok {
-			reportPlaintextTokenTransport(metrics, clusterID, host, policy)
-		}
-	}
-	opts = append(opts, nats.ReconnectHandler(reportIfPlaintext))
+	opts = append(opts, nats.ReconnectHandler(func(nc *nats.Conn) {
+		reportConnectionTransport(nc, metrics, clusterID, policy)
+	}))
 
 	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
-	reportIfPlaintext(nc)
+	reportConnectionTransport(nc, metrics, clusterID, policy)
 
 	js, err := jetstream.New(nc)
 	if err != nil {

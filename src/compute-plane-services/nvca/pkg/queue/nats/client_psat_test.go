@@ -439,7 +439,7 @@ func TestNewClientWithTokenFetcher_ReportsEachPlaintextRemoteConnect(t *testing.
 		"a reconnect sends the token again and must count")
 }
 
-func TestPlaintextRemoteHost(t *testing.T) {
+func TestConnectionTransport(t *testing.T) {
 	ip := nonLoopbackIPv4(t)
 
 	t.Run("plaintext connection to a remote host", func(t *testing.T) {
@@ -447,8 +447,8 @@ func TestPlaintextRemoteHost(t *testing.T) {
 		nc, err := nats.Connect(srv.ClientURL())
 		require.NoError(t, err)
 		t.Cleanup(nc.Close)
-		host, ok := plaintextRemoteHost(nc)
-		assert.True(t, ok)
+		host, transport := connectionTransport(nc)
+		assert.Equal(t, transportPlaintextRemote, transport)
 		assert.Equal(t, ip, host)
 	})
 
@@ -459,8 +459,8 @@ func TestPlaintextRemoteHost(t *testing.T) {
 		nc, err := nats.Connect(url, nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}))
 		require.NoError(t, err)
 		t.Cleanup(nc.Close)
-		_, ok := plaintextRemoteHost(nc)
-		assert.False(t, ok, "a TLS connection does not send the token in plaintext")
+		_, transport := connectionTransport(nc)
+		assert.Equal(t, transportSecureOrLocal, transport, "a TLS connection does not send the token in plaintext")
 	})
 
 	t.Run("plaintext connection to loopback", func(t *testing.T) {
@@ -468,7 +468,39 @@ func TestPlaintextRemoteHost(t *testing.T) {
 		nc, err := nats.Connect(srv.ClientURL())
 		require.NoError(t, err)
 		t.Cleanup(nc.Close)
-		_, ok := plaintextRemoteHost(nc)
-		assert.False(t, ok)
+		_, transport := connectionTransport(nc)
+		assert.Equal(t, transportSecureOrLocal, transport)
 	})
+}
+
+func TestReportConnectionTransport_ClosedConnectionIsUnknown(t *testing.T) {
+	ip := nonLoopbackIPv4(t)
+	srv := runRemoteLookingServer(t, ip, nil)
+	nc, err := nats.Connect(srv.ClientURL())
+	require.NoError(t, err)
+	// The connection closes before the reconnect handler can inspect it.
+	nc.Close()
+
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	level := log.GetLevel()
+	log.SetLevel(log.DebugLevel)
+	t.Cleanup(func() { log.SetLevel(level) })
+	reg := prometheus.NewRegistry()
+	ctx := nvcametrics.WithDefaultMetrics(context.Background(), "nca", "cluster", "group", "v1",
+		nvcametrics.WithRegisterer(reg))
+	m := nvcametrics.FromContext(ctx)
+	t.Cleanup(m.Destroy)
+
+	reportConnectionTransport(nc, m, "cluster", TokenTransportPolicy{})
+
+	assert.Zero(t, testutil.ToFloat64(m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...)))
+	var unknown []*log.Entry
+	for _, e := range hook.AllEntries() {
+		if e.Level == log.DebugLevel && strings.Contains(e.Message, "could not be checked") {
+			unknown = append(unknown, e)
+		}
+	}
+	require.Len(t, unknown, 1, "an uninspectable connection must be reported as unknown, not dropped silently")
+	assert.Equal(t, "cluster", unknown[0].Data["cluster_id"])
 }
