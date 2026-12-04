@@ -586,8 +586,9 @@ func TestSetPylonReadinessGateDefault(t *testing.T) {
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0.5M"}},
 		{name: "malformed seconds", image: "nvcf/pylon:0.33.0",
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.2.3S"}},
-		// The timeout cases below are those of Pylon's
-		// iso8601_duration_parses_the_control_plane_timeout_format test.
+		// The timeout cases below come from Pylon's
+		// iso8601_duration_parses_the_control_plane_timeout_format test; PT and
+		// P1D are above, and the 2^64 cases match Pylon's Duration range.
 		{name: "Pylon accepts PT10S", image: "nvcf/pylon:0.33.0",
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT10S"}, wantGate: "true"},
 		{name: "Pylon accepts PT1M30S", image: "nvcf/pylon:0.33.0",
