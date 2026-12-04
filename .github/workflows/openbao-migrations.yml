@@ -93,6 +93,9 @@ jobs:
       - name: Test ICMS API Keys signing grant
         run: bash migrations/openbao/tests/icms-api-keys-signing-test.sh
 
+      - name: Test nvcf-ui token scopes are read-only
+        run: bash migrations/openbao/tests/nvcf-ui-scopes-test.sh
+
       - name: Test JWT auth role policy merge
         run: bash migrations/openbao/tests/merge-jwt-role-policies-test.sh
 

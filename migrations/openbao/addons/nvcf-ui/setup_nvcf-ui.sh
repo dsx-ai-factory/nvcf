@@ -62,7 +62,9 @@ NVCF_API_SERVICE_NAME="api"
 NVCF_API_SERVICE_ACCOUNT_NAME="nvcf-api"
 NVCF_API_SECRET_BASE_PATH="services/${NVCF_API_SERVICE_ACCOUNT_NAME}"
 NVCF_API_SECRET_POLICY_PATH="services-${NVCF_API_SERVICE_ACCOUNT_NAME}"
-SCOPES="invoke_function,account_setup,admin:queue_details,admin:delete_function,admin:deploy_function,admin:list_cluster_groups,admin:list_functions,admin:update_function,admin:list_functions_details,admin:manage_registries,admin:manage_telemetries,admin:register_function,admin:update_secrets,admin:manage_registry_credentials"
+# Only the scopes the UI's read-only NVCF calls need. nvcf-api requires
+# account_setup to list accounts and admin:deploy_function to read deployments.
+SCOPES="account_setup,admin:list_functions,admin:list_functions_details,admin:deploy_function"
 
 # Issuer: http://api.nvcf.svc.cluster.local
 jwt_secret_role=$(generate_jwt_secret_role "${NVCF_API_SERVICE_ACCOUNT_NAMESPACE}" "${NVCF_API_SERVICE_NAME}" "${SERVICE_ACCOUNT_NAME}" "${SCOPES}")
@@ -89,7 +91,9 @@ NVCT_API_SERVICE_NAME="nvct-api"
 NVCT_API_SERVICE_ACCOUNT_NAME="nvct-api"
 NVCT_API_SECRET_BASE_PATH="services/${NVCT_API_SERVICE_ACCOUNT_NAME}"
 NVCT_API_SECRET_POLICY_PATH="services-${NVCT_API_SERVICE_ACCOUNT_NAME}"
-SCOPES="admin:cancel_task,admin:delete_task,admin:launch_task,admin:list_tasks,admin:task_details,admin:update_secrets,admin:list_events,admin:list_results"
+# The UI makes no NVCT calls, so its NVCT token carries no scopes. The role
+# remains only because released UI charts still render an NVCT token.
+SCOPES=""
 
 # Create the NVCT JWT secret engine (mounted only when the UI addon runs)
 enable_secrets_mount "${NVCT_API_SECRET_BASE_PATH}/jwt" "vault-plugin-secrets-jwt"

@@ -13,9 +13,12 @@ proxies it upstream, and serves the SPA itself.
 
 `backend/` is a Go module with its own `go.mod` and builds two binaries:
 
-- `cmd/server`, the BFF. It reverse proxies to the NVCF and NVCT APIs, applies
-  middleware, refreshes credentials through `internal/token-watcher`, and
-  serves the SPA as static files.
+- `cmd/server`, the BFF. It reverse proxies to the NVCF and cluster APIs,
+  applies middleware, refreshes credentials through `internal/token-watcher`,
+  and serves the SPA as static files. It forwards only the read operations in
+  `spec/`, listed in `cmd/server/main.go`. Add a route there in the same change
+  that adds an endpoint to `spec/`; any other path under a proxied API prefix
+  returns 404.
 - `cmd/control-plane`, a monitor driven by a components manifest. The same
   binary is the Kubernetes exec liveness probe when run with `-liveness`.
 
