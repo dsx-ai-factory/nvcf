@@ -198,6 +198,44 @@ func TestWatchResources_FiltersOutOfNamespace(t *testing.T) {
 	<-done
 }
 
+func TestWatchResources_ListsWorkloadsOnlyInWatchedNamespaces(t *testing.T) {
+	nsList := []string{"sis", "nvcf"}
+	kubeClient := fake.NewSimpleClientset()
+	apiextClient := apiextfake.NewSimpleClientset()
+	sink := &recordingSink{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- WatchResources(ctx, kubeClient, apiextClient, nsList, 4, "apply-cp", sink)
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(sink.lastByResource()) == 5
+	}, 3*time.Second, 50*time.Millisecond, "did not see initial emits")
+	cancel()
+	<-done
+
+	workload := map[string]bool{"deployments": true, "statefulsets": true, "jobs": true}
+	seen := map[string]map[string]bool{}
+	for _, a := range kubeClient.Actions() {
+		res := a.GetResource().Resource
+		if !workload[res] || (a.GetVerb() != "list" && a.GetVerb() != "watch") {
+			continue
+		}
+		assert.Contains(t, nsList, a.GetNamespace(), "%s %s must be scoped to a watched namespace", a.GetVerb(), res)
+		if seen[res] == nil {
+			seen[res] = map[string]bool{}
+		}
+		seen[res][a.GetNamespace()] = true
+	}
+	for res := range workload {
+		for _, ns := range nsList {
+			assert.True(t, seen[res][ns], "expected %s to be listed in %s", res, ns)
+		}
+	}
+}
+
 func TestWatchResources_DebouncesEventStorms(t *testing.T) {
 	// Construct fake clients with no initial objects, start the watcher,
 	// then add a deployment. Confirm we see exactly ONE PhaseProgress for

@@ -132,6 +132,7 @@ var (
 
 func init() {
 	rootCmd.AddCommand(apikeyCmd)
+	client.SetEventLedgerKeyBinding(eventLedgerKeyBinding)
 
 	// Add all subcommands
 	apikeyCmd.AddCommand(apikeyGenerateCmd)
@@ -158,29 +159,18 @@ func init() {
 	apikeyClearAllCmd.Flags().BoolVar(&clearForce, "force", false, "Skip confirmation prompt")
 }
 
-// A saved API key is bound to the account and to the route it is sent to:
-// the URLs and Host overrides its client uses. init keeps a key only while
-// that binding still matches, so a key is never sent to another deployment.
+// A saved API key is bound to the account and to the route it is sent to.
+// See client.KeyBinding.
 func functionKeyBinding(c *client.Config) string {
-	return keyBinding(c.ClientID, c.BaseHTTPURL, c.APIHost, c.BaseInvokeURL, c.InvokeHost, c.BaseGRPCURL)
+	return client.FunctionKeyBinding(c)
 }
 
 func taskKeyBinding(c *client.Config) string {
-	return keyBinding(c.ClientID, c.BaseNVCTURL, c.NVCTHost)
+	return client.TaskKeyBinding(c)
 }
 
 func eventLedgerKeyBinding(c *client.Config) string {
-	return keyBinding(c.ClientID, resolveEventLedgerURL(c.BaseHTTPURL), viper.GetString("event_ledger_host"))
-}
-
-// keyBinding ignores trailing slashes: the clients trim them before building
-// request URLs, so they do not change where a key is sent.
-func keyBinding(parts ...string) string {
-	trimmed := make([]string, len(parts))
-	for i, p := range parts {
-		trimmed[i] = strings.TrimRight(p, "/")
-	}
-	return strings.Join(trimmed, "|")
+	return client.KeyBinding(c.ClientID, resolveEventLedgerURL(c.BaseHTTPURL), viper.GetString("event_ledger_host"))
 }
 
 func runAPIKeyGenerate(cmd *cobra.Command, args []string) error {

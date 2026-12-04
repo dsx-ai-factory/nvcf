@@ -199,6 +199,12 @@ client_id: "nvcf-default"
 		t.Fatalf("load state: %v", err)
 	}
 	SetCurrentTokens("admin-token", "", time.Now().Add(time.Hour), time.Time{})
+	// Record the binding the way init does, from the active configuration.
+	initConfig, err := client.LoadConfigWithoutAuth()
+	if err != nil {
+		t.Fatalf("load config without auth: %v", err)
+	}
+	GetStateManagerForCurrentCommand().SetTokenBinding(client.AdminTokenBinding(initConfig))
 	if err := SaveStateForCurrentCommand(); err != nil {
 		t.Fatalf("save state: %v", err)
 	}

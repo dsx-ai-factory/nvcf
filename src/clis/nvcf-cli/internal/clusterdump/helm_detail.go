@@ -88,39 +88,74 @@ func (pc *PlaneCollector) collectHelmDetails(ctx context.Context) ([]HelmRelease
 	return out, warns
 }
 
-// redactValues recursively masks values whose key looks sensitive.
+// redactValues recursively masks values whose key looks sensitive. Everything
+// beneath a sensitive key is masked, and so is the "value" of an entry whose
+// "name" or "key" looks sensitive (the env-var and secret-list shape).
 func redactValues(v map[string]interface{}, opts DumpOptions) map[string]interface{} {
 	if v == nil || !opts.redactSecrets() {
 		return v
 	}
-	if m, ok := redactValueTree("", v).(map[string]interface{}); ok {
+	if m, ok := redactValueTree(v, false).(map[string]interface{}); ok {
 		return m
 	}
 	return v
 }
 
-func redactValueTree(key string, val interface{}) interface{} {
+func redactValueTree(val interface{}, sensitive bool) interface{} {
 	switch t := val.(type) {
 	case map[string]interface{}:
+		namedSensitive := namesSensitiveEntry(t)
 		m := make(map[string]interface{}, len(t))
 		for k, v := range t {
-			m[k] = redactValueTree(k, v)
+			childSensitive := sensitive || sensitiveKeyRe.MatchString(k) ||
+				(namedSensitive && strings.EqualFold(k, "value"))
+			m[k] = redactValueTree(v, childSensitive)
 		}
 		return m
 	case []interface{}:
 		s := make([]interface{}, len(t))
 		for i, v := range t {
-			s[i] = redactValueTree(key, v)
+			s[i] = redactValueTree(v, sensitive)
 		}
 		return s
 	case string:
-		if sensitiveKeyRe.MatchString(key) {
+		if sensitive {
 			return maskValue(t)
 		}
 		return t
+	case bool, nil:
+		return val
 	default:
+		if sensitive {
+			return maskValue(fmt.Sprint(t))
+		}
 		return val
 	}
+}
+
+// namesSensitiveEntry reports whether a map is a name/value entry, such as an
+// environment variable, whose name looks sensitive. Field names are matched
+// without regard to case.
+func namesSensitiveEntry(m map[string]interface{}) bool {
+	hasValue := false
+	for k := range m {
+		if strings.EqualFold(k, "value") {
+			hasValue = true
+			break
+		}
+	}
+	if !hasValue {
+		return false
+	}
+	for k, v := range m {
+		if !strings.EqualFold(k, "name") && !strings.EqualFold(k, "key") {
+			continue
+		}
+		if n, ok := v.(string); ok && sensitiveKeyRe.MatchString(n) {
+			return true
+		}
+	}
+	return false
 }
 
 // redactManifest masks Secret data inside a rendered multi-document manifest by

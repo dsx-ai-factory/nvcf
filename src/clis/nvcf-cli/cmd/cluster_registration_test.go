@@ -1211,3 +1211,26 @@ func TestGetHTTPString(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckICMSURLTokenBinding(t *testing.T) {
+	newCmd := func(flag string) *cobra.Command {
+		cmd := &cobra.Command{}
+		cmd.Flags().String(clusterFlagICMSURL, "", "")
+		if flag != "" {
+			require.NoError(t, cmd.Flags().Set(clusterFlagICMSURL, flag))
+		}
+		return cmd
+	}
+	t.Setenv("NVCF_ICMS_URL", "")
+	cfg := &client.Config{Token: "saved", TokenFromState: true, ICMSURL: "https://icms.example"}
+
+	assert.NoError(t, checkICMSURLTokenBinding(newCmd(""), cfg))
+	assert.NoError(t, checkICMSURLTokenBinding(newCmd("https://icms.example/"), cfg))
+	assert.Error(t, checkICMSURLTokenBinding(newCmd("https://icms.other.example"), cfg),
+		"saved token must not be sent to an ICMS URL given only on the command line")
+
+	explicit := *cfg
+	explicit.TokenFromState = false
+	assert.NoError(t, checkICMSURLTokenBinding(newCmd("https://icms.other.example"), &explicit),
+		"an explicitly provided token is not restricted")
+}
