@@ -307,7 +307,7 @@ nats:
     #   tls:
     #     enabled: true
     #     secretName: nats-server-tls   # cert-manager-issued; SAN = external NATS hostname
-  # The server defaults to docker.io/synadia/nats-server:2.15.3-alpine3.22.
+  # The server defaults to docker.io/synadia/nats-server:2.14.10-alpine3.22.
   # Set container.image.registry, repository, and tag together for a mirror.
   # CPU and memory for each NATS server container. The chart sets none, so the
   # servers run as BestEffort and nats-server sizes its Go runtime to every
