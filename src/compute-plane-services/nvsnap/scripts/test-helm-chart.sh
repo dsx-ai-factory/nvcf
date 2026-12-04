@@ -373,11 +373,13 @@ ALLOW=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set agent.dataRoot
   || fail "agent.allowDataOnImageFs=true should let a dataRoot on the image filesystem render"
 grep -A1 'name: NVSNAP_ALLOW_DATA_ON_IMAGE_FS' <<<"$ALLOW" | grep -q '"true"' \
   || fail "agent.allowDataOnImageFs=true does not reach the agent"
-# Backward compatibility, and `helm upgrade --reuse-values`: that reuses the
-# previous release's values, the old chart's defaults included, and ignores
-# the new defaults. Those old defaults set every per-path key, so the render
-# keeps the old paths (nothing moves) and needs no dataRoot; the agent's
-# startup guard then judges them on the node.
+# `helm upgrade --reuse-values` reuses the previous release's values, the
+# old chart's defaults included, and ignores the new defaults: every
+# per-path key set to a path under /var/lib/containerd or
+# /var/lib/containers. Each per-path key gets the same refusal as dataRoot,
+# so that upgrade fails with the key named (nothing moves, nothing renders
+# onto the image filesystem); the escape hatch renders the old paths as
+# they were, consistently.
 OLD_DEFAULTS=$(mktemp)
 trap 'rm -f "$OLD_DEFAULTS"' EXIT
 cat >"$OLD_DEFAULTS" <<'EOF'
@@ -390,9 +392,27 @@ agent:
     nvsnapStaging: /var/lib/containerd/nvsnap-staging
     nvsnapOverlays: /var/lib/containerd/nvsnap-overlays
 EOF
-OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$OLD_DEFAULTS" \
-  --set agent.auth.enabled=true --set agent.auth.mode=required --set agent.nodeModelCache.enabled=true) \
-  || fail "the previous chart's default paths (helm upgrade --reuse-values) should still render"
+MC=(--set agent.auth.enabled=true --set agent.auth.mode=required --set agent.nodeModelCache.enabled=true)
+if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$OLD_DEFAULTS" "${MC[@]}" 2>&1); then
+  fail "the previous chart's default paths (helm upgrade --reuse-values) rendered onto the image storage"
+fi
+grep -q "agent.hostPaths.checkpoints" <<<"$OUT" || fail "--reuse-values render failed without naming the key: $OUT"
+# Each key alone, on CRI-O and containerd storage paths, and spelt oddly.
+for kv in agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
+          agent.hostPaths.nvsnapCache=/var/lib/containerd//nvsnap-cache \
+          agent.hostPaths.nvsnapStaging=/var/lib/containers/storage/x \
+          agent.hostPaths.nvsnapOverlays=/var/lib/containerd \
+          agent.hostPaths.nvsnapModels=/var/lib/containerd/nvsnap-models/ \
+          agent.nodeModelCache.root=/var/lib/containers/nvsnap-model-cache \
+          agent.hostPaths.checkpoints=relative/ckpt; do
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set "$kv" 2>&1); then
+    fail "$kv rendered; it must be refused"
+  fi
+  grep -qF "${kv%%=*}" <<<"$OUT" || fail "$kv failed the render without naming the key: $OUT"
+done
+OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$OLD_DEFAULTS" "${MC[@]}" \
+  --set agent.allowDataOnImageFs=true) \
+  || fail "with agent.allowDataOnImageFs=true the previous default paths should render"
 python3 -c "$DATA_PATHS_CHECK" - "$BASE_VOLS,nvsnap-model-cache" <<<"$OVR" >/dev/null \
   || fail "the previous chart's default paths render inconsistently"
 for want in '--checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints' \
@@ -402,13 +422,13 @@ for want in '--checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints' \
             '--node-model-cache-root=/var/lib/containers/nvsnap-model-cache'; do
   grep -qF -- "$want" <<<"$OVR" || fail "previous default paths render lacks: $want"
 done
-# One explicit key, the rest derived.
+# One explicit key off the image storage, the rest derived.
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
-  --set agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints) \
+  --set agent.hostPaths.checkpoints=/mnt/nvme/nvsnap-checkpoints) \
   || fail "an explicit per-path override should render"
-for want in 'path: /var/lib/containers/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache'; do
+for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache'; do
   grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
 done
-pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, never land on the image filesystem in the examples; old explicit paths and --reuse-values still render; probes fit the startup guard"
+pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, and never render onto the image storage (dataRoot or any per-path key, --reuse-values included) without the escape hatch; probes fit the startup guard"
 
 echo "OK — all helm chart checks passed"

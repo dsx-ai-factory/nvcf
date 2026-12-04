@@ -380,8 +380,10 @@ agent:
   hostPaths:
     # nvsnap data directories. Empty = derived from agent.dataRoot
     # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models). Set one
-    # only to keep an existing cluster's path; a path on the runtime's image
-    # filesystem stops the agent becoming ready (see agent.dataRoot).
+    # only to keep an existing cluster's path; one under /var/lib/containerd,
+    # /var/lib/containers or containerdStorage fails the render, and one on
+    # the image filesystem of a node stops the agent becoming ready (see
+    # agent.dataRoot and allowDataOnImageFs).
     checkpoints: ""
     # Bind root for completed model volumes (agent.modelVolume); Bidirectional
     # in the agent at the same path.

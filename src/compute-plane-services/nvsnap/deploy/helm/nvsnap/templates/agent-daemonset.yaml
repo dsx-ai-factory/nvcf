@@ -13,8 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 {{- if .Values.agent.enabled }}
-{{- /* Validates agent.dataRoot, when set, even when every per-path key is set. */ -}}
-{{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataRoot" (dict "root" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
+{{- /* Validates agent.dataRoot and every per-path key that is set, even
+       those of features turned off, so a value on the image storage fails
+       now rather than when the feature is turned on. */ -}}
+{{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.dataRoot" "path" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
+{{- $hp := .Values.agent.hostPaths }}
+{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" }}
+{{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
+{{- end }}
+{{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
