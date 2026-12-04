@@ -53,7 +53,9 @@ public class AuthProperties {
      * Provider-reserved address ranges (CIDR, IPv4 or IPv6) that JWKS URLs must not resolve to,
      * such as cloud instance metadata endpoints. IPv4 ranges also match IPv4-mapped,
      * IPv4-compatible and NAT64 IPv6 addresses. Unspecified, link-local and loopback addresses
-     * are always blocked, whatever this list holds. Setting this list replaces the default.
+     * are always blocked, whatever this list holds. Setting this list replaces the default; an
+     * empty list blocks no provider ranges, and ESS logs a warning at startup. Write IPv4 ranges
+     * in IPv4 notation: IPv4-mapped and IPv4-compatible IPv6 entries are rejected.
      */
     private List<String> blockedJwksRanges = new ArrayList<>(DEFAULT_BLOCKED_JWKS_RANGES);
 }

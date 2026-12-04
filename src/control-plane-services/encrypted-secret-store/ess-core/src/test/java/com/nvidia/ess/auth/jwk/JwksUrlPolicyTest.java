@@ -94,6 +94,42 @@ class JwksUrlPolicyTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"::ffff:0:0/96", "::ffff:0:0/16", "::ffff:10.0.0.0/104",
+            "::10.0.0.0/104", "::a00:0/104"})
+    void rejectsIpv4MappedAndCompatibleRanges(String range) {
+        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range),
+                InetAddress::getAllByName))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("IPv4 notation");
+    }
+
+    @Test
+    void warnsWhenNoProviderRangesAreConfigured() {
+        var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory
+                .getLogger(JwksUrlPolicy.class);
+        var appender = new ch.qos.logback.core.read.ListAppender<
+                ch.qos.logback.classic.spi.ILoggingEvent>();
+        appender.start();
+        // Other tests in the same JVM may have changed logging levels; make WARN visible.
+        var level = logger.getLevel();
+        logger.setLevel(ch.qos.logback.classic.Level.WARN);
+        logger.addAppender(appender);
+        try {
+            new JwksUrlPolicy(false, List.of(), InetAddress::getAllByName);
+            new JwksUrlPolicy(false, List.of("203.0.113.0/24"), InetAddress::getAllByName);
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(level);
+        }
+
+        org.assertj.core.api.Assertions.assertThat(appender.list)
+                .filteredOn(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN)
+                .singleElement()
+                .satisfies(e -> org.assertj.core.api.Assertions.assertThat(e.getFormattedMessage())
+                        .contains("blocked-jwks-ranges is empty"));
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"203.0.113.7", "::ffff:203.0.113.7", "64:ff9b::cb00:7107",
             "2001:db8:1::5", "2001:db8:1:ffff::1"})
     void rejectsConfiguredRanges(String address) {

@@ -212,7 +212,9 @@ ess:
     # Provider-reserved ranges (CIDR) that JWKS URLs may not resolve to. IPv4
     # ranges also match IPv4-mapped and NAT64 IPv6 forms. Unspecified,
     # link-local (including 169.254.169.254) and loopback addresses are always
-    # blocked. Setting this list replaces the default, so keep the entries you need.
+    # blocked. Setting this list replaces the default, so keep the entries you need;
+    # an empty list blocks no provider ranges and logs a warning at startup. Write
+    # IPv4 ranges in IPv4 notation, not as IPv4-mapped IPv6.
     blocked-jwks-ranges:
       - "100.100.100.200/32" # Alibaba Cloud instance metadata
       - "fd00:ec2::/32" # AWS-reserved: IMDS, VPC DNS, NTP, EKS Pod Identity

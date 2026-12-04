@@ -86,7 +86,10 @@ public class JwksUrlPolicy {
         if (!allowLoopback) {
             ranges.addAll(LOOPBACK);
         }
-        if (blockedRanges != null) {
+        if (blockedRanges == null || blockedRanges.isEmpty()) {
+            log.warn("ess.auth.blocked-jwks-ranges is empty: no provider-reserved ranges, such as "
+                    + "cloud metadata endpoints, are blocked for JWKS URLs");
+        } else {
             blockedRanges.stream().map(AddressRange::parse).forEach(ranges::add);
         }
         this.blocked = List.copyOf(ranges);
@@ -210,6 +213,13 @@ public class JwksUrlPolicy {
                 network = InetAddress.getByName(literal).getAddress();
             } catch (UnknownHostException e) {
                 throw invalid(cidr);
+            }
+            // The JDK turns ::ffff:a.b.c.d into an IPv4 address, which would change what the
+            // prefix means. IPv4 ranges already cover the mapped and compatible forms.
+            if (literal.indexOf(':') >= 0 && (network.length == 4 || embedsIpv4(network))) {
+                throw new IllegalArgumentException("ess.auth.blocked-jwks-ranges entry " + cidr
+                        + " is an IPv4-mapped or IPv4-compatible IPv6 range; write it in IPv4"
+                        + " notation, which also covers those IPv6 forms");
             }
             int bits = network.length * 8;
             int prefixLength;
