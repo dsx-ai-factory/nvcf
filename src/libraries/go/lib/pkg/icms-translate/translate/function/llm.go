@@ -188,6 +188,11 @@ func setPylonReadinessGateDefault(envSet map[string]string, pylonImage string) {
 // values that only the gate reads. Pylon exits at startup on a value it
 // rejects, so the default stays off instead of stopping every new worker.
 func canPylonParseHealthCheck(envSet map[string]string) bool {
+	// Pylon builds the gate URL from the path only, so a query string is sent
+	// as %3F and the check never passes.
+	if strings.Contains(envSet["INFERENCE_HEALTH_ENDPOINT"], "?") {
+		return false
+	}
 	if port := strings.TrimSpace(envSet["INFERENCE_HEALTH_PORT"]); port != "" {
 		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 			return false
