@@ -116,6 +116,11 @@ type Options struct {
 	// Volume, when set, reports the spool's size instead of the file system.
 	// Only tests set it.
 	Volume diskguard.Volume
+	// Extension adds a linked module's parts to the pipeline.
+	Extension Extension
+	// ExtraListener serves Extension.Handler instead of a listener on
+	// Extension.Addr. Tests pass one bound to a free port.
+	ExtraListener net.Listener
 }
 
 // Uploader runs the export pipeline against a durable journal. Each pass
@@ -144,6 +149,8 @@ type Uploader struct {
 	quarantine *diskguard.Quarantine
 	volume     diskguard.Volume
 	listener   net.Listener
+	ext        Extension
+	extraLn    net.Listener
 	holder     string
 	point      func(string)
 	now        func() time.Time
@@ -224,12 +231,16 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 	if err != nil {
 		return nil, err
 	}
+	if err := checkExtension(cfg, opts.Extension); err != nil {
+		return nil, err
+	}
 	prepareConfig := transform.DefaultConfig()
 	prepareConfig.Suppression = cfg.Suppression
 	prepareConfig.Redact = !cfg.SkipRedaction
 	// A longer record is drained to the reject file without being held or
 	// parsed, so one huge line cannot exhaust the pod's memory.
 	prepareConfig.RawLineMax = cmp.Or(cfg.RecordMaxBytes, config.DefaultRecordMaxBytes)
+	prepareConfig.Media = opts.Extension.Media
 	preparer, err := transform.NewWithOptions(prepareConfig, transform.Options{
 		LineMemory: func(ctx context.Context) record.LineMemory { return budget.Lease(ctx) },
 	})
@@ -332,6 +343,8 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 		quarantine:   diskguard.NewQuarantine(cfg.QuarantineDir),
 		volume:       opts.Volume,
 		listener:     opts.Listener,
+		ext:          opts.Extension,
+		extraLn:      opts.ExtraListener,
 		holder:       holder,
 		point:        point,
 		now:          now,
@@ -377,6 +390,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 			return fmt.Errorf("listen for uploader health checks: %w", err)
 		}
 	}
+	// Health binds first, so an extension address that overlaps it fails
+	// as an extension listener does, never health.
+	stopExtra := u.serveExtra()
 	server := newHTTPServer(u.cfg.HealthAddr, u.Handler())
 	serveErr := make(chan error, 1)
 	go func() {
@@ -396,6 +412,13 @@ func (u *Uploader) Run(ctx context.Context) error {
 			slog.Warn("release the spool", "error", safeError(err))
 		}
 	}()
+	// Deferred after the release, so it runs before it: on every return
+	// the extension's requests end, within a bound, while the spool is held.
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		stopExtra(stopCtx)
+	}()
 
 	err := u.health.Start(ctx, health.Step{Name: "open the spool", Run: u.start})
 	switch {
@@ -409,6 +432,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	case err != nil:
 		return err
 	}
+	u.sweepSpool(ctx)
 	slog.Info("request trace uploader ready", "backend", u.name)
 	readyAt := u.now()
 	u.reportUptime(readyAt)
@@ -423,6 +447,13 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// It also runs once when the first scan has submitted what it found.
 	scanned := make(chan struct{})
 	var loops sync.WaitGroup
+	if u.ext.Spool != nil {
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			u.loop(work, stop, u.ext.Spool.FlushInterval(), u.flushSpool, nil, nil)
+		}()
+	}
 	loops.Add(3)
 	go func() {
 		defer loops.Done()
@@ -448,6 +479,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 		close(stop)
 		stopWork()
 		loops.Wait()
+		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		u.stopExtension(flushCtx, stopExtra)
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
@@ -457,6 +491,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 	defer drainTimer.Stop()
 	close(stop)
 	loops.Wait()
+	// The extension's requests finish and its last flush lands before the
+	// final intake, so what they wrote is read.
+	u.stopExtension(work, stopExtra)
 	if err := u.drain(work); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))
 	}
@@ -594,7 +631,7 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 	if err := u.reprepareStale(); err != nil {
 		return fmt.Errorf("discard transports prepared under another policy: %w", err)
 	}
-	u.cleaner = cleanup.New(cleanupJournal{store: store, point: u.point}, spoolIndex{dir: u.cfg.SourceDir}, cleanup.Options{Counter: counterFor(u.metrics)})
+	u.cleaner = cleanup.New(cleanupJournal{store: store, point: u.point}, spoolIndex{dir: u.cfg.SourceDir, sides: u.ext.SidePrefixes}, cleanup.Options{Counter: counterFor(u.metrics)})
 	u.batcher, err = batch.New(u.batchConfig, u.batchLimits, batch.Options{Metrics: batchMetrics{u.metrics}})
 	if err != nil {
 		return err

@@ -176,13 +176,13 @@ func unbatched(seg journal.Segment) bool {
 	return true
 }
 
-// spoolSegments is what the disk guard may evict: closed segments that are
-// not in any batch, oldest first by the guard. The active (highest index)
-// segment of each prefix is never listed.
+// spoolSegments is what the disk guard may evict: closed segments and side
+// files that are not in any batch, oldest first by the guard. The active
+// (highest index) segment of each segment prefix is never listed.
 type spoolSegments struct{ u *Uploader }
 
 func (s spoolSegments) Evictable() ([]diskguard.Candidate, error) {
-	scan, err := segment.ScanDir(s.u.cfg.SourceDir, s.u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(s.u.cfg.SourceDir, s.u.families())
 	if err != nil {
 		return nil, fmt.Errorf("scan the spool: %w", err)
 	}

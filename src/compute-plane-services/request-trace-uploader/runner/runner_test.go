@@ -6,6 +6,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry/otlp"
 
@@ -251,6 +253,12 @@ func TestRunStaysUpAndRetriesOnABadConfiguration(t *testing.T) {
 			opts:  []Option{WithRequiredSettings(config.EnvSuppressNCAIDs)},
 			named: config.EnvSuppressNCAIDs,
 		},
+		"extension refused": {
+			opts: []Option{WithExtension(func(Setup) (service.Extension, error) {
+				return service.Extension{}, errors.New("TEST_EXTENSION_KEY must be set")
+			})},
+			named: "TEST_EXTENSION_KEY",
+		},
 		"metrics endpoint without protocol": {
 			env:   map[string]string{otlp.EnvMetricsEndpoint: "http://" + marker + ":4318/v1/metrics"},
 			named: otlp.EnvMetricsProtocol,
@@ -445,5 +453,57 @@ func TestRunStopsPromptlyWhileWaitingToRetry(t *testing.T) {
 	case <-exited:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("run waited out the %v backoff after shutdown", startRetryFirst)
+	}
+}
+
+// An extension is built from the loaded configuration and its own settings,
+// and its listener serves while the uploader runs.
+func TestRunServesTheExtensionItBuilds(t *testing.T) {
+	env := validEnv(t)
+	env["TEST_EXTENSION_ADDR"] = freeAddr(t)
+	var got Setup
+	build := func(setup Setup) (service.Extension, error) {
+		got = setup
+		addr, _ := setup.Lookup("TEST_EXTENSION_ADDR")
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /hook", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+		return service.Extension{Addr: addr, Handler: mux}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exited := make(chan int, 1)
+	go func() {
+		exited <- run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		request, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+env["TEST_EXTENSION_ADDR"]+"/hook", nil)
+		if response, err := http.DefaultClient.Do(request); err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusNoContent {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("extension not served after 10 s")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if code := <-exited; code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if got.Config.SourceDir != env[config.EnvSourceDir] || got.Metrics == nil || got.Context == nil {
+		t.Fatalf("setup = %+v, want the loaded config, a recorder and a context", got)
+	}
+}
+
+// A setting a linked module reads is declared, so strict loading accepts it
+// instead of refusing it as unknown.
+func TestRunAcceptsSettingsALinkedModuleDeclares(t *testing.T) {
+	env := validEnv(t)
+	env["REQUEST_TRACE_UPLOADER_TEST_EXTENSION_SETTING"] = "on"
+	if code := serve(t, env, "test-build", WithDefaultBackend(config.BackendDebug), WithSettings("REQUEST_TRACE_UPLOADER_TEST_EXTENSION_SETTING")); code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
 	}
 }

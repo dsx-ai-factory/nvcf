@@ -35,6 +35,7 @@ go_test(
     deps = [
         "//src/compute-plane-services/request-trace-uploader/backend/debug",
         "//src/compute-plane-services/request-trace-uploader/config",
+        "//src/compute-plane-services/request-trace-uploader/service",
         "//src/compute-plane-services/request-trace-uploader/telemetry",
         "//src/compute-plane-services/request-trace-uploader/telemetry/otlp",
         "//src/compute-plane-services/request-trace-uploader/uploadertest",

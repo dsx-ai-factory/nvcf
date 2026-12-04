@@ -1,0 +1,384 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package service_test
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
+)
+
+// eventLog records what happened, in order, from several goroutines.
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *eventLog) add(event string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *eventLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.events)
+}
+
+func (l *eventLog) count(event string) int {
+	n := 0
+	for _, e := range l.all() {
+		if e == event {
+			n++
+		}
+	}
+	return n
+}
+
+// spoolTask records its calls and whether two Flush calls ever overlapped.
+type spoolTask struct {
+	log      *eventLog
+	flushing atomic.Int32
+	overlap  atomic.Bool
+}
+
+func (s *spoolTask) Sweep(context.Context) error {
+	s.log.add("sweep")
+	return nil
+}
+
+func (s *spoolTask) Flush(context.Context) error {
+	if s.flushing.Add(1) > 1 {
+		s.overlap.Store(true)
+	}
+	defer s.flushing.Add(-1)
+	s.log.add("flush")
+	time.Sleep(time.Millisecond)
+	return nil
+}
+
+func (s *spoolTask) FlushInterval() time.Duration { return 5 * time.Millisecond }
+
+func lastIndex(events []string, event string) int {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i] == event {
+			return i
+		}
+	}
+	return -1
+}
+
+// The extension's listener serves from the start of Run. Its spool task
+// sweeps once the spool is held, flushes on its interval without overlap,
+// and flushes once more after the listener's requests finish and before the
+// final intake. Nothing runs once Run returns.
+func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
+	spool, _ := spoolWith(t)
+	log := &eventLog{}
+	task := &spoolTask{log: log}
+	release := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		log.add("post-start")
+		<-release
+		log.add("post-done")
+	})
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener:      health,
+		ExtraListener: extra,
+		Point: func(name string) {
+			if name == service.PointPrepared {
+				log.add("prepared")
+			}
+		},
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
+	}, map[string]string{
+		config.EnvScanInterval:   "1h",
+		config.EnvStatusInterval: "1h",
+		config.EnvDrainTimeout:   "10s",
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	waitFor(t, "two flushes", func() bool { return log.count("flush") >= 2 })
+	posted := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
+		if err == nil {
+			resp.Body.Close()
+		}
+		posted <- err
+	}()
+	waitFor(t, "the post to reach the handler", func() bool { return log.count("post-start") == 1 })
+
+	// A segment closes after the last scan, so only the final intake reads it.
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("next-active", 3)).Bytes())
+	cancel()
+	time.AfterFunc(100*time.Millisecond, func() { close(release) })
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if err := <-posted; err != nil {
+		t.Fatalf("post in flight at shutdown failed: %v", err)
+	}
+
+	events := log.all()
+	if events[0] != "sweep" || log.count("sweep") != 1 {
+		t.Fatalf("events = %v, want one sweep before anything else", events)
+	}
+	if task.overlap.Load() {
+		t.Fatal("two Flush calls overlapped")
+	}
+	postDone, final, prepared := lastIndex(events, "post-done"), lastIndex(events, "flush"), lastIndex(events, "prepared")
+	if !(postDone < final && final < prepared) {
+		t.Fatalf("events = %v, want the post to finish, then the final flush, then the final intake", events)
+	}
+	flushes := log.count("flush")
+	time.Sleep(30 * time.Millisecond)
+	if got := log.count("flush"); got != flushes {
+		t.Fatalf("%d flushes after Run returned", got-flushes)
+	}
+}
+
+// A listener that cannot bind is logged and counted, and the uploader runs
+// without it.
+func TestAnExtraListenerThatCannotBindIsCountedAndTheUploaderRuns(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = taken.Close() })
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	metrics := newMetrics(t)
+	health, _ := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener:  health,
+		Metrics:   metrics,
+		Extension: service.Extension{Addr: taken.Addr().String(), Handler: http.NewServeMux()},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	waitFor(t, "the segment to export", func() bool { return gone(closed[0]) })
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if got, _ := metrics.Value(telemetry.ExtraListenerFailures, nil); got != 1 {
+		t.Fatalf("extra_listener_failures = %v, want 1", got)
+	}
+}
+
+type zeroIntervalTask struct{ spoolTask }
+
+func (*zeroIntervalTask) FlushInterval() time.Duration { return 0 }
+
+func TestNewUploaderRejectsAnExtensionItCannotRun(t *testing.T) {
+	handler := http.NewServeMux()
+	cases := []struct {
+		name string
+		ext  service.Extension
+	}{
+		{"a handler without an address", service.Extension{Handler: handler}},
+		{"an address without a handler", service.Extension{Addr: "127.0.0.1:0"}},
+		{"the health address", service.Extension{Addr: config.DefaultHealthAddr, Handler: handler}},
+		{"a spool task with no interval", service.Extension{Spool: &zeroIntervalTask{}}},
+		{"the segment prefix as a side prefix", service.Extension{SidePrefixes: []string{config.DefaultSegmentPrefix}}},
+		{"a side prefix that extends the segment prefix", service.Extension{SidePrefixes: []string{config.DefaultSegmentPrefix + ".side"}}},
+		{"a side prefix with a path", service.Extension{SidePrefixes: []string{"a/b"}}},
+		{"the same side prefix twice", service.Extension{SidePrefixes: []string{"side", "side"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spool, _ := spoolWith(t)
+			cfg := loadEnv(t, spoolEnv(t, spool.Dir, nil))
+			if _, err := service.NewUploader(cfg, backendtest.NewFake(), service.Options{Extension: tc.ext}); err == nil {
+				t.Fatal("NewUploader() accepted the extension")
+			}
+		})
+	}
+}
+
+// blockedPost sends a POST to a handler that never answers on its own and
+// reports how it ended.
+func blockedPost(t *testing.T, url string) <-chan error {
+	t.Helper()
+	result := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(url, "application/json", strings.NewReader("{}"))
+		if err == nil {
+			resp.Body.Close()
+		}
+		result <- err
+	}()
+	return result
+}
+
+func stuckHandler(started *atomic.Bool, release <-chan struct{}) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		started.Store(true)
+		<-release
+	})
+	return mux
+}
+
+// A request still running when the drain runs out is cut off: Run returns
+// within the drain and the request does not outlive it.
+func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
+	spool, _ := spoolWith(t)
+	var started atomic.Bool
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	posted := blockedPost(t, extraURL+"/hook")
+	waitFor(t, "the request to start", started.Load)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after the drain timeout")
+	}
+	select {
+	case err := <-posted:
+		if err == nil {
+			t.Fatal("the stuck request got a response, want its connection closed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stuck request is still open after Run returned")
+	}
+}
+
+// An uploader that never became ready still stops its extension listener,
+// within a bound, when it is told to stop.
+func TestAnUploaderThatNeverBecameReadyStopsItsExtension(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	segments := filepath.Join(spool.Dir, "request-trace-uploader-state", "segments")
+	if err := os.MkdirAll(segments, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(segments, "no-segment-name.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var started atomic.Bool
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
+	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	posted := blockedPost(t, extraURL+"/hook")
+	waitFor(t, "the request to start", started.Load)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not return while an extension request was stuck")
+	}
+	select {
+	case err := <-posted:
+		if err == nil {
+			t.Fatal("the stuck request got a response, want its connection closed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the stuck request is still open after Run returned")
+	}
+}
+
+// Health binds first, so an extension address that overlaps it, such as
+// the wildcard on the same port, fails as an extension listener does and
+// never keeps health from serving.
+func TestAnExtensionOverlappingHealthNeverKeepsHealthFromServing(t *testing.T) {
+	port := freeAddr(t)
+	_, portOnly, _ := net.SplitHostPort(port)
+	spool, _ := spoolWith(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Extension: service.Extension{Addr: ":" + portOnly, Handler: http.NewServeMux()},
+	}, map[string]string{config.EnvHealthAddr: port, config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	waitFor(t, "health", func() bool { return statusOf("http://"+port+"/livez") == http.StatusOK })
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+	return addr
+}
+
+// A handler cut off at the drain timeout gets a short grace to return once
+// its request's context ends, so what it adds lands before the final flush.
+func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
+	spool, _ := spoolWith(t)
+	log := &eventLog{}
+	task := &spoolTask{log: log}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		log.add("post-start")
+		<-r.Context().Done()
+		time.Sleep(300 * time.Millisecond)
+		log.add("handler-done")
+	})
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	posted := blockedPost(t, extraURL+"/hook")
+	waitFor(t, "the request to start", func() bool { return log.count("post-start") == 1 })
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-posted
+	events := log.all()
+	if handler, final := lastIndex(events, "handler-done"), lastIndex(events, "flush"); handler < 0 || handler > final {
+		t.Fatalf("events = %v, want the cut-off handler to finish before the final flush", events)
+	}
+}

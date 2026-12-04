@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 // Kind is the instrument type.
@@ -131,6 +133,12 @@ const (
 	// PrepareMemoryWaits counts prepares that waited for room in the memory
 	// that concurrent prepares share for long lines.
 	PrepareMemoryWaits = "prepare_memory_waits"
+	// SegmentsHeld counts prepares stopped because a record's media decision
+	// was not ready; the segment is read again on a later pass.
+	SegmentsHeld = "segments_held"
+	// ExtraListenerFailures counts a linked module's listener that could
+	// not serve; the uploader runs without it.
+	ExtraListenerFailures = "extra_listener_failures"
 	// StartupFailures counts startup attempts that failed, by reason. The
 	// process stays up and retries, so this is how a stuck uploader shows.
 	StartupFailures = "startup_failures"
@@ -183,6 +191,10 @@ var allowedLabelKeys = map[string]bool{
 	// destination is one of the destinations a backend declares, a bounded
 	// configured set.
 	"destination": true,
+	"modality":    true,
+	"outcome":     true,
+	"cause":       true,
+	"result":      true,
 }
 
 var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
@@ -271,6 +283,8 @@ var catalog = cloneAll([]Instrument{
 	{Name: PrepareDuration, Kind: Histogram, Unit: "s", Buckets: stepBuckets},
 	{Name: ExportLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: PrepareMemoryWaits, Kind: Counter, Unit: "1"},
+	{Name: SegmentsHeld, Kind: Counter, Unit: "1"},
+	{Name: ExtraListenerFailures, Kind: Counter, Unit: "1"},
 	{Name: StartupFailures, Kind: Counter, Unit: "1", Labels: []string{"reason"},
 		Values: map[string][]string{"reason": StartupFailureReasons}},
 })
@@ -283,13 +297,107 @@ var byName = func() map[string]Instrument {
 	return index
 }()
 
+// Register adds instruments that a linked module records, such as a
+// backend's own. Call it from an init function: once the catalog has been
+// read, Register panics, as it does for an instrument outside the catalog's
+// bounds. Every label of a registered instrument must enumerate its values.
+func Register(instruments ...Instrument) {
+	registerMu.Lock()
+	defer registerMu.Unlock()
+	if catalogRead.Load() {
+		panic("telemetry: Register called after the instrument catalog was read")
+	}
+	for _, instrument := range instruments {
+		if err := checkInstrument(instrument); err != nil {
+			panic("telemetry: " + err.Error())
+		}
+		instrument = instrument.clone()
+		catalog = append(catalog, instrument)
+		byName[instrument.Name] = instrument
+	}
+}
+
+// catalogRead is set once anything reads the catalog, after which Register
+// would change it under a recorder. registerMu orders the first read after
+// any Register in progress, so a goroutine started from an init function
+// never reads a catalog being written.
+var (
+	catalogRead atomic.Bool
+	registerMu  sync.Mutex
+)
+
+func markCatalogRead() {
+	if catalogRead.Load() {
+		return
+	}
+	registerMu.Lock()
+	catalogRead.Store(true)
+	registerMu.Unlock()
+}
+
+var instrumentNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// checkInstrument reports why instrument cannot join the catalog.
+func checkInstrument(instrument Instrument) error {
+	name := instrument.Name
+	switch {
+	case !instrumentNamePattern.MatchString(name):
+		return fmt.Errorf("instrument name %q must match %s", name, instrumentNamePattern)
+	case byName[name].Name != "":
+		return fmt.Errorf("instrument %q is already in the catalog", name)
+	case instrument.Kind != Counter && instrument.Kind != Gauge && instrument.Kind != Histogram:
+		return fmt.Errorf("instrument %q has kind %v", name, instrument.Kind)
+	case instrument.Unit != "1" && instrument.Unit != "s" && instrument.Unit != "By":
+		return fmt.Errorf("instrument %q unit %q must be 1, s or By", name, instrument.Unit)
+	case (instrument.Kind == Histogram) != (len(instrument.Buckets) > 0):
+		return fmt.Errorf("instrument %q must have buckets exactly when it is a histogram", name)
+	}
+	for i, bound := range instrument.Buckets {
+		if math.IsNaN(bound) || math.IsInf(bound, 0) || (i > 0 && bound <= instrument.Buckets[i-1]) {
+			return fmt.Errorf("instrument %q buckets must be finite and ascending", name)
+		}
+	}
+	seen := map[string]bool{}
+	for _, key := range instrument.Labels {
+		if !allowedLabelKeys[key] || key == BackendLabel || key == PodLabel || seen[key] {
+			return fmt.Errorf("instrument %q label %q is not an allowed, unique label", name, key)
+		}
+		seen[key] = true
+		if len(instrument.Values[key]) == 0 {
+			return fmt.Errorf("instrument %q label %q must enumerate its values", name, key)
+		}
+		for _, value := range instrument.Values[key] {
+			if err := ValidLabelValue(value); err != nil {
+				return fmt.Errorf("instrument %q: %w", name, err)
+			}
+		}
+	}
+	for key := range instrument.Values {
+		if !seen[key] {
+			return fmt.Errorf("instrument %q enumerates values for unlisted label %q", name, key)
+		}
+	}
+	// Every combination is a series, and a recorder drops series past the
+	// cap, so an instrument whose combinations exceed it would lose counts.
+	series := 1
+	for _, key := range instrument.Labels {
+		series *= len(instrument.Values[key])
+		if series > MaxSeriesPerInstrument {
+			return fmt.Errorf("instrument %q has more label combinations than the %d series an instrument may have", name, MaxSeriesPerInstrument)
+		}
+	}
+	return nil
+}
+
 // Instruments returns copies of the catalog in a stable order.
 func Instruments() []Instrument {
+	markCatalogRead()
 	return cloneAll(catalog)
 }
 
 // Lookup returns a copy of the instrument named name.
 func Lookup(name string) (Instrument, bool) {
+	markCatalogRead()
 	instrument, ok := byName[name]
 	return instrument.clone(), ok
 }
@@ -340,6 +448,7 @@ func ValidLabelValue(value string) error {
 // Validate checks one observation against the catalog. Every recorder calls
 // it, so the bounds hold for any exporter.
 func Validate(kind Kind, name string, value float64, labels Labels) error {
+	markCatalogRead()
 	instrument, ok := byName[name]
 	if !ok {
 		return fmt.Errorf("unknown instrument %q", name)
@@ -401,6 +510,7 @@ func presetLabels(instrument Instrument) []Labels {
 // the first export already shows them. OpenFileAge starts at zero until
 // the first successful metadata scan.
 func Preset(m Metrics) {
+	markCatalogRead()
 	m.Set(OpenFileAge, 0, nil)
 	for _, instrument := range catalog {
 		if instrument.Kind != Counter {

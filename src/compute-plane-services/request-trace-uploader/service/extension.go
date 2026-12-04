@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform/redact"
+)
+
+// Extension adds a linked module's parts to the pipeline, as a backend
+// adds its destination. Every field may be left empty.
+type Extension struct {
+	// Media keeps media its decider covers instead of redacting it. A
+	// segment whose decision is not ready is skipped and read again on a
+	// later pass; the drain decides without waiting.
+	Media *transform.MediaConfig
+	// MediaDecisions, when set, gets the media decisions of each prepared
+	// segment, counted by decision. It is called from one goroutine at a
+	// time.
+	MediaDecisions func(map[redact.Decision]int)
+	// Addr and Handler serve a second HTTP listener, apart from health, for
+	// the life of Run. It serves before the spool is opened, so requests
+	// sent while the uploader starts are not lost. At shutdown it stops
+	// taking requests and lets those in flight finish before the final
+	// Spool flush. A request still running when the drain runs out is cut
+	// off, which ends its context; its handler must then return within a
+	// second, or what it adds is not flushed. One that cannot serve is
+	// logged and counted, and the uploader runs without it. Set both or
+	// neither.
+	Addr    string
+	Handler http.Handler
+	// Spool writes side files to the spool for intake to read.
+	Spool SpoolTask
+	// SidePrefixes name the families of the files Spool writes. Each must
+	// differ from the segment prefixes and every other side prefix, and
+	// none may extend another with a dot.
+	SidePrefixes []string
+}
+
+// SpoolTask writes files to the spool while the uploader holds it.
+type SpoolTask interface {
+	// Sweep tidies what an earlier process left. It is called once, after
+	// the spool lock is held and before the first Flush.
+	Sweep(ctx context.Context) error
+	// Flush writes what is pending. Calls never overlap. The last one comes
+	// after the extension's listener stops and before the drain's final
+	// intake; none comes after the spool is released.
+	Flush(ctx context.Context) error
+	// FlushInterval is the time between Flush calls. It must be positive.
+	FlushInterval() time.Duration
+}
+
+// checkExtension refuses an extension the uploader cannot run. Errors name
+// the field, never a value.
+func checkExtension(cfg config.Config, ext Extension) error {
+	switch {
+	case (ext.Addr == "") != (ext.Handler == nil):
+		return errors.New("an extension listener needs both an address and a handler")
+	case ext.Addr != "" && ext.Addr == cfg.HealthAddr:
+		return fmt.Errorf("the extension listener address must differ from %s", config.EnvHealthAddr)
+	case ext.Spool != nil && ext.Spool.FlushInterval() <= 0:
+		return errors.New("the extension spool flush interval must be positive")
+	}
+	if len(ext.SidePrefixes) > 0 {
+		if err := segment.ValidatePrefixes(append(cfg.Prefixes(), ext.SidePrefixes...)); err != nil {
+			return errors.New("extension side prefixes must have no path separator, and none may equal or extend with a dot another side or segment prefix")
+		}
+	}
+	return nil
+}
+
+// serveExtra starts the extension's listener, if it has one, and returns
+// the function that stops it: it stops taking requests and waits, within
+// ctx, for those in flight. A listener that cannot serve is logged and
+// counted.
+func (u *Uploader) serveExtra() func(context.Context) {
+	if u.ext.Handler == nil {
+		return func(context.Context) {}
+	}
+	listener := u.extraLn
+	if listener == nil {
+		var err error
+		if listener, err = net.Listen("tcp", u.ext.Addr); err != nil {
+			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
+			slog.Error("listen for the extension; running without it", "error", err)
+			return func(context.Context) {}
+		}
+	}
+	gate := &requestGate{}
+	handler := u.ext.Handler
+	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !gate.enter() {
+			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		defer gate.leave()
+		handler.ServeHTTP(w, r)
+	}))
+	// Every request's context derives from base, so cutting requests off
+	// ends their contexts whether or not a handler has read its body.
+	base, cutOff := context.WithCancel(context.Background())
+	server.BaseContext = func(net.Listener) context.Context { return base }
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
+			slog.Error("serve the extension; running without it", "error", err)
+		}
+	}()
+	stopped := false
+	return func(ctx context.Context) {
+		if stopped {
+			return
+		}
+		stopped = true
+		if err := server.Shutdown(ctx); err != nil {
+			// Requests still running when ctx ends are cut off, which ends
+			// their contexts, and their handlers get a short grace to
+			// return before the final flush.
+			_ = server.Close()
+			cutOff()
+			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(handlerGrace))
+		}
+		// No request reaches the extension from here on, even one whose
+		// connection got past the server's own shutdown check.
+		gate.closeAndWait(0)
+		cutOff()
+	}
+}
+
+// handlerGrace is how long a cut-off extension handler has to return.
+const handlerGrace = time.Second
+
+// stopExtension stops the extension's listener, letting its requests
+// finish within ctx, then flushes its spool task once more.
+func (u *Uploader) stopExtension(ctx context.Context, stopExtra func(context.Context)) {
+	stopExtra(ctx)
+	if u.ext.Spool != nil {
+		_ = u.flushSpool(ctx)
+	}
+}
+
+// sweepSpool runs the extension's sweep once the spool is held.
+func (u *Uploader) sweepSpool(ctx context.Context) {
+	if u.ext.Spool == nil {
+		return
+	}
+	if err := u.ext.Spool.Sweep(ctx); err != nil {
+		slog.Warn("sweep extension spool files", "error", safeError(err))
+	}
+}
+
+// flushSpool runs one extension flush. Its failure is logged, never
+// returned, so the loop does not log it again.
+func (u *Uploader) flushSpool(ctx context.Context) error {
+	if err := u.ext.Spool.Flush(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("flush extension spool files", "error", safeError(err))
+	}
+	return nil
+}
+
+// requestGate admits extension requests until it closes, and counts those
+// admitted and not yet returned.
+type requestGate struct {
+	mu     sync.Mutex
+	closed bool
+	active int
+}
+
+func (g *requestGate) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	g.active++
+	return true
+}
+
+func (g *requestGate) leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active--
+}
+
+// closeAndWait admits no more requests and waits up to grace for those
+// admitted to return. It returns how many are still running.
+func (g *requestGate) closeAndWait(grace time.Duration) int {
+	deadline := time.Now().Add(grace)
+	for {
+		g.mu.Lock()
+		g.closed = true
+		active := g.active
+		g.mu.Unlock()
+		if active == 0 || !time.Now().Before(deadline) {
+			return active
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

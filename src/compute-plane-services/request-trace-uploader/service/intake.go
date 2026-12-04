@@ -43,7 +43,7 @@ type fileIdentity struct {
 // at once, and recorded in spool order; intake returns once every segment
 // it started is recorded.
 func (u *Uploader) intake(ctx context.Context, final bool) error {
-	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(u.cfg.SourceDir, u.families())
 	if err != nil {
 		return fmt.Errorf("scan the spool: %w", err)
 	}
@@ -245,6 +245,9 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return fmt.Errorf("keep rejected lines: %w", err)
 	}
 	u.recordPrepared(result)
+	if u.ext.MediaDecisions != nil && len(result.MediaDecisions) > 0 {
+		u.ext.MediaDecisions(result.MediaDecisions)
+	}
 	u.recordRead(item, result)
 
 	span := job.span
@@ -254,7 +257,11 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return u.quarantineSegment(seg.ID, item.Index, result.Quarantine, item.Path)
 	case len(outputs) == 0:
 		span.SetAttributes(attrStatus("empty"))
-		return u.store.MarkEmpty(seg.ID)
+		if err := u.store.MarkEmpty(seg.ID); err != nil {
+			return err
+		}
+		mediaDone(result)
+		return nil
 	}
 	span.SetAttributes(attrStatus("prepared"))
 	transports := make(map[string]journal.Transport, len(outputs))
@@ -264,12 +271,22 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 	if err := u.store.MarkPrepared(seg.ID, u.name, transports); err != nil {
 		return err
 	}
+	mediaDone(result)
 	u.point(PointPrepared)
 	slog.Info("prepared request trace segment", "segment", item.Index, "records", result.Written)
 	if backlog := u.backlog.Load(); backlog != nil {
 		backlog.notePrepared()
 	}
 	return nil
+}
+
+// mediaDone runs each decided record's Done once the journal has recorded
+// its segment as prepared or empty, so a failed journal write or a
+// quarantine never counts a record and a retry counts it once.
+func mediaDone(result transform.Result) {
+	for _, done := range result.MediaDone {
+		done()
+	}
 }
 
 // recordSchemaVersion is the version of what the core hands a format writer

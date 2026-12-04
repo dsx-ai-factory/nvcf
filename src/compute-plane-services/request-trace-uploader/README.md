@@ -250,6 +250,12 @@ Rate, errors and duration of the export path:
   the transport the core hands it (see Traces), by the operation the
   backend names and the status class (`2xx` to `5xx`, or `error` when no
   response came back).
+- `segments_held`: prepares stopped because a linked module's media
+  decision was not ready. The segment stays unread and is prepared again on
+  a later pass; the drain decides without holding. Always zero without an
+  extension.
+- `extra_listener_failures`: times an extension's second HTTP listener
+  could not serve. The uploader keeps running without it.
 
 `prepare_duration` and `backend_call.duration` buckets run from 5 ms to 1
 hour; the other durations run from 50 ms to 24 hours. Metrics are pushed
@@ -324,6 +330,31 @@ links only the backends it imports. This binary links `debug` and
 `objectstore`. A distribution that needs another backend imports it in its own
 `main`, starts through `runner`, and reuses the `config`, `backend`, `format`,
 `telemetry`, `telemetry/otlp`, and `service` packages from this module.
+
+A distribution can also add a `service.Extension` with
+`runner.WithExtension`, built on every startup attempt. This binary adds
+none. An extension can set any of:
+
+- `Media`: a `transform.MediaConfig` whose decider decides each record that
+  suppression leaves whole. Media whose exact digest the decision covers,
+  in an allowed modality, stays inline; audio and video never do. The rest
+  is redacted with a reason. A record with kept media has its own size
+  limit, and a longer one is written with all media redacted. A decision
+  that is not ready holds its segment (see `segments_held`). A decision's
+  `Done` runs after the journal records the segment as prepared or empty,
+  at most once per record.
+- `Addr` and `Handler`: a second HTTP listener, served from startup until
+  the drain, before the final spool flush. A request still running when
+  the drain runs out is cut off and must return within a second.
+- `Spool` and `SidePrefixes`: side files written to the spool, swept once
+  after the spool lock is held and flushed on their own interval and once
+  at shutdown. Each side prefix is a family of complete files, shipped and
+  evicted like closed segments.
+
+`runner.WithSettings` declares the setting names an extension reads, so
+strict loading accepts them, and `telemetry.Register` adds its metric
+instruments before the catalog is first read, within the same label rules
+and 64 series per instrument.
 
 ## Configuration
 
