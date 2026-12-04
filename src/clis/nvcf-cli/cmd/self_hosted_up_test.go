@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	ktesting "k8s.io/client-go/testing"
 	"net/http"
 	"net/http/httptest"
@@ -2108,13 +2109,29 @@ func TestLocalImagePullSecretsUseIsolatedKubernetes(t *testing.T) {
 					_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","reason":%q,"code":%d}`, reason, code)
 					return
 				}
-				require.Equal(t, "POST", request.Method)
+				assert.Equal(t, "POST", request.Method)
 				writes++
 				body, readErr := io.ReadAll(request.Body)
-				require.NoError(t, readErr)
-				assert.Contains(t, string(body), string(corev1.SecretTypeDockerConfigJson))
-				assert.Contains(t, string(body), "nvcr-pull-secret")
-				assert.Contains(t, string(body), "fixture-pull-key")
+				if !assert.NoError(t, readErr) {
+					http.Error(w, "invalid fixture request", http.StatusBadRequest)
+					return
+				}
+				var secret corev1.Secret
+				if _, _, decodeErr := k8sscheme.Codecs.UniversalDeserializer().Decode(body, nil, &secret); !assert.NoError(t, decodeErr) {
+					http.Error(w, "invalid Secret fixture", http.StatusBadRequest)
+					return
+				}
+				assert.Equal(t, corev1.SecretTypeDockerConfigJson, secret.Type)
+				assert.Equal(t, "nvcr-pull-secret", secret.Name)
+				var config struct {
+					Auths map[string]struct{ Username, Password, Auth string }
+				}
+				if !assert.NoError(t, json.Unmarshal(secret.Data[corev1.DockerConfigJsonKey], &config)) {
+					http.Error(w, "invalid Docker credential fixture", http.StatusBadRequest)
+					return
+				}
+				assert.Equal(t, "$oauthtoken", config.Auths["nvcr.io"].Username)
+				assert.Equal(t, "fixture-pull-key", config.Auths["nvcr.io"].Password)
 				w.WriteHeader(201)
 				_, _ = io.WriteString(w, `{"kind":"Secret","apiVersion":"v1","metadata":{"name":"nvcr-pull-secret"},"type":"kubernetes.io/dockerconfigjson"}`)
 			}))

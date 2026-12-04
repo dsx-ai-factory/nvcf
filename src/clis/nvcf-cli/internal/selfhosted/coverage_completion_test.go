@@ -73,20 +73,28 @@ func TestDockerCredentialsMissingHomeMalformedEntriesAndHelperAnswers(t *testing
 func TestCredentialSettlementRegistryResponses(t *testing.T) {
 	login := registryCredential{user: "fixture", pass: "login", source: "fixture login"}
 	key := registryCredential{user: "fixture", pass: "key", source: "fixture key"}
-	for _, status := range []int{http.StatusOK, http.StatusForbidden, http.StatusUnauthorized} {
-		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
-		old := http.DefaultTransport
-		http.DefaultTransport = srv.Client().Transport
-		got, decided := settleScope(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "org/repo", nil, login, key)
-		http.DefaultTransport = old
-		srv.Close()
-		require.True(t, got.ok)
-		require.Equal(t, "login", got.cred.pass)
-		if status == http.StatusOK {
-			require.True(t, decided)
-		} else if status == http.StatusForbidden {
-			require.False(t, decided)
-		}
+	for _, tc := range []struct {
+		status      int
+		wantDecided bool
+	}{
+		{status: http.StatusOK, wantDecided: true},
+		{status: http.StatusForbidden, wantDecided: false},
+		{status: http.StatusUnauthorized, wantDecided: true},
+	} {
+		// No challenge is returned: the caller must retain the login credential.
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			old := http.DefaultTransport
+			http.DefaultTransport = srv.Client().Transport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			got, decided := settleScope(context.Background(), strings.TrimPrefix(srv.URL, "https://"), "org/repo", nil, login, key)
+			require.True(t, got.ok)
+			require.Equal(t, login, got.cred)
+			require.Equal(t, tc.wantDecided, decided)
+		})
 	}
 	challenge := "Basic realm=fixture"
 	got, decided := settleScope(context.Background(), "registry.fixture.invalid", "repo", &challenge, login, key)

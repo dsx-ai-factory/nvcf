@@ -286,8 +286,14 @@ func TestClient_DebugAndResponseErrors(t *testing.T) {
 					assert.Equal(t, "/v1/keys", r.URL.Path)
 					assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 					body, err := io.ReadAll(r.Body)
-					require.NoError(t, err)
-					require.NoError(t, json.Unmarshal(body, &payload))
+					if !assert.NoError(t, err) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					if !assert.NoError(t, json.Unmarshal(body, &payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
 					w.WriteHeader(http.StatusCreated)
 					_, _ = io.WriteString(w, `{"value":"created-key"}`)
 				})
@@ -301,20 +307,21 @@ func TestClient_DebugAndResponseErrors(t *testing.T) {
 		{
 			name: "generate debug default scopes and missing value",
 			run: func(t *testing.T) {
-				var scopes []string
+				var payload map[string]any
 				client := serverCase(t, &Config{ServiceID: "svc-id", Debug: true, DefaultScopes: []string{"configured"}}, func(w http.ResponseWriter, r *http.Request) {
 					assert.Equal(t, http.MethodPost, r.Method)
 					assert.Equal(t, "/v1/keys", r.URL.Path)
-					var payload map[string]any
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
-					scopes = scopesFrom(policyFrom(t, payload))
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
 					w.WriteHeader(http.StatusOK)
 					_, _ = io.WriteString(w, `{}`)
 				})
 				key, err := client.GenerateAPIKey(context.Background(), "description", time.Now(), nil)
 				assert.Empty(t, key)
 				require.EqualError(t, err, "API key value not found in response")
-				assert.Equal(t, []string{"configured"}, scopes)
+				assert.Equal(t, []string{"configured"}, scopesFrom(policyFrom(t, payload)))
 			},
 		},
 		{
@@ -369,7 +376,10 @@ func TestClient_DebugAndResponseErrors(t *testing.T) {
 					assert.Equal(t, http.MethodPost, r.Method)
 					assert.Equal(t, "/v1/introspect", r.URL.Path)
 					var payload map[string]string
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
 					assert.Equal(t, "svc-id", payload["audience_service_id"])
 					assert.Equal(t, "key-value", payload["key"])
 					w.WriteHeader(http.StatusUnauthorized)

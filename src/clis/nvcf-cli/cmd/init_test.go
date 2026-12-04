@@ -483,14 +483,9 @@ func assertKey(t *testing.T, keep bool, want, got string, exp time.Time) {
 func TestAdminTokenGenerationLocalResponseFormats(t *testing.T) {
 	for _, mode := range []string{"json", "plain", "invalid expiration", "empty body", "empty token", "denied", "invalid URL"} {
 		t.Run(mode, func(t *testing.T) {
-			settings := viper.AllSettings()
-			viper.Reset()
-			t.Cleanup(func() {
-				viper.Reset()
-				for key, value := range settings {
-					viper.Set(key, value)
-				}
-			})
+			isolateViperConfig(t)
+			t.Setenv("api_keys_admin_service_url", "")
+			t.Setenv("api_keys_host", "")
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, "POST", r.Method)
 				assert.Equal(t, "/v1/admin/keys", r.URL.Path)

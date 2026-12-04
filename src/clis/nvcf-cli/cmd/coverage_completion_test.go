@@ -28,9 +28,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/client"
@@ -38,6 +40,15 @@ import (
 	"nvcf-cli/internal/selfhosted"
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
 )
+
+// isolateViperConfig preserves defaults and environment bindings as well as values.
+// These tests mutate the package singleton and must not run in parallel.
+func isolateViperConfig(t *testing.T) {
+	t.Helper()
+	original := viper.GetViper()
+	viper.Reset()
+	t.Cleanup(func() { *viper.GetViper() = *original })
+}
 
 func TestClusterUtilityDecodingAndNamespaceErrors(t *testing.T) {
 	got, err := decodeBase64("Zml4dHVyZQ==")
@@ -425,7 +436,7 @@ func TestAPIKeyCommandsEmptyStateAndLocalStorageFailures(t *testing.T) {
 					return
 				}
 				if r.URL.Path == "/v1/admin/keys" {
-					_, _ = w.Write([]byte(`{"value":"fixture-token","expires_at":"2026-12-31T00:00:00Z"}`))
+					_, _ = w.Write([]byte(`{"value":"fixture-token","expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`))
 					return
 				}
 				_, _ = w.Write([]byte(`{"value":"fixture-key"}`))
@@ -658,7 +669,16 @@ func TestControlPlaneRootCALoaderUsesFixtureKubectl(t *testing.T) {
 func TestAPIKeyCommandsRejectMissingAuthBeforeNetwork(t *testing.T) {
 	for _, action := range []string{"generate", "list", "delete", "revoke", "clear all"} {
 		t.Run(action, func(t *testing.T) {
-			configureAdminTest(t, "http://127.0.0.1:1")
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(server.Close)
+			configureAdminTest(t, server.URL)
+			resetApikeyFlags(t)
+			apikeyExpiresIn = "1h"
+			apikeyFor = "function"
 			viper.Set("token", "")
 			viper.Set("api_key", "")
 			var err error
@@ -674,7 +694,8 @@ func TestAPIKeyCommandsRejectMissingAuthBeforeNetwork(t *testing.T) {
 			case "clear all":
 				err = runClearAllAPIKeys(nil, nil)
 			}
-			require.Error(t, err)
+			require.ErrorContains(t, err, "missing authentication credentials")
+			assert.Zero(t, requests, "missing credentials must be rejected before any request")
 		})
 	}
 }

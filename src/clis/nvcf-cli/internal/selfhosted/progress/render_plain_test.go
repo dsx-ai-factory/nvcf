@@ -490,10 +490,14 @@ func TestModelUpdateTickLifecycleDispatch(t *testing.T) {
 	assert.Nil(t, cmd)
 }
 
-type localCoverageFailWriter struct{ remaining int }
+type localCoverageFailWriter struct {
+	remaining int
+	failed    bool
+}
 
 func (w *localCoverageFailWriter) Write(p []byte) (int, error) {
 	if w.remaining == 0 {
+		w.failed = true
 		return 0, io.ErrClosedPipe
 	}
 	w.remaining--
@@ -518,13 +522,13 @@ func TestPlainRendererOptionalStatusFieldsAndWriteFailures(t *testing.T) {
 		assert.NotEmpty(t, buf.String())
 		// Fail each write in a multi-line event and require the original error.
 		for remaining := 0; remaining < 7; remaining++ {
-			r := newPlainRendererForTest(&localCoverageFailWriter{remaining: remaining}, time.Now)
+			writer := &localCoverageFailWriter{remaining: remaining}
+			r := newPlainRendererForTest(writer, time.Now)
 			err := r.Emit(context.Background(), event)
-			if err != nil {
-				assert.ErrorIs(t, err, io.ErrClosedPipe)
-			}
-			if remaining == 0 {
+			if writer.failed {
 				require.ErrorIs(t, err, io.ErrClosedPipe)
+			} else {
+				require.NoError(t, err)
 			}
 		}
 	}

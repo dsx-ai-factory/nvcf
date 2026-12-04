@@ -293,14 +293,8 @@ func TestSelfHostedInputHelpersEmptyAndTypedValues(t *testing.T) {
 	t.Cleanup(func() { selfHostedEnv = previous })
 	selfHostedEnv = "local"
 	for _, name := range []string{"NVCF_BASE_HTTP_URL", "NVCF_INVOKE_URL", "API_KEYS_SERVICE_URL", "API_KEYS_ADMIN_SERVICE_URL", "API_HOST", "INVOKE_HOST", "API_KEYS_HOST", "EVENT_LEDGER_URL", "EVENT_LEDGER_HOST"} {
-		value, present := os.LookupEnv(name)
-		t.Cleanup(func() {
-			if present {
-				_ = os.Setenv(name, value)
-			} else {
-				_ = os.Unsetenv(name)
-			}
-		})
+		// Record the original value for cleanup before testing an absent variable.
+		t.Setenv(name, "")
 		require.NoError(t, os.Unsetenv(name))
 	}
 	applyLocalEndpointDefaults("http://sis.fixture.localhost:8080")

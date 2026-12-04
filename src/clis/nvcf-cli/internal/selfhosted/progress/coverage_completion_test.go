@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,13 +31,20 @@ func TestTTYCancelledUnknownAndClockBoundaryEvents(t *testing.T) {
 	m := NewModel(ModelOpts{Cluster: "fixture", AsciiOnly: true, NowFunc: func() time.Time { return now }})
 	updated, _ := m.Update(spinner.TickMsg{})
 	require.IsType(t, m, updated)
-	for _, apply := range []func(Event) (interface{}, bool){
-		func(e Event) (interface{}, bool) { got, _ := m.applyInstallEvent(e); return got, true },
-		func(e Event) (interface{}, bool) { got, _ := m.applyStatusEvent(e); return got, true },
-		func(e Event) (interface{}, bool) { got, _ := m.applyCheckEvent(e); return got, true },
+	for _, tc := range []struct {
+		name  string
+		apply func(Event) (tea.Model, tea.Cmd)
+	}{
+		{name: "install", apply: m.applyInstallEvent},
+		{name: "status", apply: m.applyStatusEvent},
+		{name: "check", apply: m.applyCheckEvent},
 	} {
-		got, _ := apply(LogLine{Line: "ignored"})
-		require.IsType(t, m, got)
+		t.Run(tc.name+" ignores unrelated events", func(t *testing.T) {
+			got, cmd := tc.apply(LogLine{Line: "ignored"})
+			require.IsType(t, m, got)
+			require.Equal(t, m.View(), got.View())
+			require.Nil(t, cmd)
+		})
 	}
 	updated, _ = m.applyInstallEvent(PhaseCancelled{Num: 1, Reason: "fixture cancellation"})
 	m = updated.(Model)

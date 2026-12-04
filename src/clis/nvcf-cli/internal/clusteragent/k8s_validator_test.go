@@ -740,7 +740,7 @@ func TestCheckPodReadinessMiniServiceResolutionFailures(t *testing.T) {
 		{
 			name: "namespace missing",
 			dynamicObjects: []runtime.Object{&unstructured.Unstructured{Object: map[string]interface{}{
-				"apiVersion": "nvca.nvidia.io/v1alpha1",
+				"apiVersion": miniServiceGVR.GroupVersion().String(),
 				"kind":       "MiniService",
 				"metadata":   map[string]interface{}{"name": "inst-a"},
 				"spec":       map[string]interface{}{},
@@ -750,7 +750,7 @@ func TestCheckPodReadinessMiniServiceResolutionFailures(t *testing.T) {
 		{
 			name: "utils Pod missing",
 			dynamicObjects: []runtime.Object{&unstructured.Unstructured{Object: map[string]interface{}{
-				"apiVersion": "nvca.nvidia.io/v1alpha1",
+				"apiVersion": miniServiceGVR.GroupVersion().String(),
 				"kind":       "MiniService",
 				"metadata":   map[string]interface{}{"name": "inst-a"},
 				"spec":       map[string]interface{}{"namespace": "ms-inst-a-ns"},
@@ -762,11 +762,8 @@ func TestCheckPodReadinessMiniServiceResolutionFailures(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			v := newFakeValidator(nil, tt.dynamicObjects, tt.k8sObjects)
-			if tt.name == "namespace has wrong type" || tt.name == "namespace missing" {
+			if tt.name == "namespace has wrong type" {
 				namespaceValue := interface{}(42)
-				if tt.name == "namespace missing" {
-					namespaceValue = ""
-				}
 				v.dc.(*dynamicfake.FakeDynamicClient).PrependReactor("get", "miniservices", func(k8stesting.Action) (bool, runtime.Object, error) {
 					return true, &unstructured.Unstructured{Object: map[string]interface{}{
 						"apiVersion": "nvca.nvidia.io/v1alpha1",

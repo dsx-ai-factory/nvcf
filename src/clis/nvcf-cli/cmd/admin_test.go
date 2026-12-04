@@ -707,7 +707,10 @@ func TestAdminAccountAndSecretCommandsLocalResponses(t *testing.T) {
 					}
 					assert.Equal(t, expected, r.URL.Path)
 					var payload map[string]interface{}
-					require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
 					if action == "account" {
 						assert.Equal(t, "fixture-account", payload["name"])
 					} else {

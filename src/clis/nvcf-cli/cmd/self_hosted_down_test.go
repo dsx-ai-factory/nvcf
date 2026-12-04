@@ -699,7 +699,7 @@ func TestDown_ClusterNameUsesPersistedClusterIDBeforeCheckingRemainingClusters(t
 func TestDefaultDownClientsUseOnlyLocalFixtures(t *testing.T) {
 	configureAdminTest(t, "http://127.0.0.1:1")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/v1/accounts/account/clusters", r.URL.Path)
+		assert.Equal(t, "/v1/accounts/account/clusters", r.URL.Path)
 		_, _ = io.WriteString(w, `[{"clusterId":"cluster-1","clusterName":"fixture"}]`)
 	}))
 	defer server.Close()

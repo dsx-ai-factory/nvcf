@@ -1359,6 +1359,9 @@ func TestDiscoverComputePlaneRegisterIdentity(t *testing.T) {
 			identity, err := discoverComputePlaneRegisterIdentity(context.Background(), kubeContext)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
+				if tt.fetchErr != nil {
+					require.ErrorIs(t, err, tt.fetchErr)
+				}
 				assert.Equal(t, computePlaneClusterIdentity{}, identity)
 				return
 			}

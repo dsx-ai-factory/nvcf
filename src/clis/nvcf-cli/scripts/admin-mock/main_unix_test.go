@@ -20,16 +20,27 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
+	"context"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"testing"
 	"time"
 )
 
 func TestMockMainServesAndShutsDownOnInterrupt(t *testing.T) {
+	const helperPortEnv = "NVCF_ADMIN_MOCK_UT_HELPER_PORT"
+	if port := os.Getenv(helperPortEnv); port != "" {
+		os.Args = []string{"admin-mock", port}
+		main()
+		return
+	}
+
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -38,41 +49,74 @@ func TestMockMainServesAndShutsDownOnInterrupt(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	previous := os.Args
-	os.Args = []string{"admin-mock", strconv.Itoa(port)}
-	t.Cleanup(func() { os.Args = previous })
-	finished := make(chan struct{})
-	go func() { main(); close(finished) }()
-	client := &http.Client{Timeout: time.Second}
-	address := fmt.Sprintf("http://127.0.0.1:%d/v2/nvcf/accounts", port)
-	deadline := time.Now().Add(5 * time.Second)
-	var response *http.Response
-	for time.Now().Before(deadline) {
-		response, err = client.Get(address)
-		if err == nil {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("local mock did not start: %v", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Errorf("HTTP %d, want 200", response.StatusCode)
-	}
-	process, err := os.FindProcess(os.Getpid())
+	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The ready response proves main installed its own interrupt handler.
-	if err := process.Signal(os.Interrupt); err != nil {
+	args := []string{"-test.run=^TestMockMainServesAndShutsDownOnInterrupt$", "-test.count=1"}
+	// Let the Go test driver merge coverage written by the child process.
+	if coverageDir := flag.Lookup("test.gocoverdir"); coverageDir != nil && coverageDir.Value.String() != "" {
+		args = append(args, "-test.gocoverdir="+coverageDir.Value.String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, executable, args...)
+	command.Env = append(os.Environ(), helperPortEnv+"="+strconv.Itoa(port))
+	var logs bytes.Buffer
+	command.Stdout, command.Stderr = &logs, &logs
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = command.Wait()
+		close(finished)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+
+	client := &http.Client{Timeout: time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	address := fmt.Sprintf("http://127.0.0.1:%d/v2/nvcf/accounts", port)
+	ready := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		response, err := client.Get(address)
+		if err == nil {
+			response.Body.Close()
+			if response.StatusCode != http.StatusOK {
+				t.Fatalf("HTTP %d, want 200", response.StatusCode)
+			}
+			ready = true
+			break
+		}
+		select {
+		case <-finished:
+			t.Fatalf("mock exited before becoming ready: %v\n%s", waitErr, logs.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if !ready {
+		cancel()
+		<-finished
+		t.Fatalf("local mock did not start\n%s", logs.String())
+	}
+	// Signal only the child, leaving the UT runner's signal handlers untouched.
+	if err := command.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-finished:
+		if waitErr != nil {
+			t.Fatalf("mock exited unsuccessfully: %v\n%s", waitErr, logs.String())
+		}
+		if !bytes.Contains(logs.Bytes(), []byte("shutting down")) {
+			t.Fatalf("missing graceful-shutdown log\n%s", logs.String())
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("mock main did not shut down")
 	}
-	client.CloseIdleConnections()
 }

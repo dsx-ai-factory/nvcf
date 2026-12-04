@@ -315,7 +315,7 @@ func TestCollectLogsLocalAPIWithRestartsAndTruncation(t *testing.T) {
 				for _, name := range []string{"z-pod", "a-pod"} {
 					list.Items = append(list.Items, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init"}}, Containers: []corev1.Container{{Name: "main"}}}, Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", RestartCount: 1}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "main", RestartCount: 1}}}})
 				}
-				require.NoError(t, json.NewEncoder(w).Encode(list))
+				assert.NoError(t, json.NewEncoder(w).Encode(list))
 			}))
 			defer server.Close()
 			kube, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})

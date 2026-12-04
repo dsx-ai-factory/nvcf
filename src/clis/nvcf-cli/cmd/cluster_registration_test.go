@@ -1265,8 +1265,12 @@ esac
 			if tc.jwksFailure {
 				t.Setenv("CLI_UT_JWKS_FAILURE", "1")
 			}
+			var mutations []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+					mutations = append(mutations, r.Method+" "+r.URL.Path)
+				}
 				switch r.Method {
 				case http.MethodPost:
 					if tc.mode == "exists" || tc.mode == "missing-row" || tc.mode == "update-failed" {
@@ -1307,14 +1311,7 @@ esac
 				}
 			}))
 			defer server.Close()
-			previous := viper.AllSettings()
-			t.Cleanup(func() {
-				viper.Reset()
-				for key, value := range previous {
-					viper.Set(key, value)
-				}
-			})
-			viper.Reset()
+			isolateViperConfig(t)
 			viper.Set("token", "unit-cluster-token")
 			viper.Set("base_http_url", server.URL)
 			command := &cobra.Command{}
@@ -1343,6 +1340,18 @@ esac
 					runErr = runClusterDelete(command, nil)
 				}
 			})
+			if tc.operation != "register" {
+				confirmed := strings.EqualFold(strings.TrimSpace(tc.input), "y") || strings.EqualFold(strings.TrimSpace(tc.input), "yes")
+				if !tc.force && !confirmed {
+					assert.Empty(t, mutations, "declined or EOF confirmation must not mutate the cluster")
+				} else if !tc.kubeFailure && !tc.jwksFailure {
+					request := "PUT /v1/nvca/clusters/cluster-1/jwks"
+					if tc.operation == "delete" {
+						request = "DELETE /v1/accounts/account-1/clusters/cluster-1"
+					}
+					assert.Equal(t, []string{request}, mutations)
+				}
+			}
 			if tc.wantErr != "" {
 				require.ErrorContains(t, runErr, tc.wantErr)
 				return

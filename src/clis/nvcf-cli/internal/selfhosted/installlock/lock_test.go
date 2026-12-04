@@ -21,6 +21,7 @@ import (
 	"context"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -121,40 +122,46 @@ func TestLock_DifferentKeysDontConflict(t *testing.T) {
 func TestLeaseRenewerRefreshesAndRetainsForeignHolder(t *testing.T) {
 	for _, mode := range []string{"renew", "deleted", "foreign holder"} {
 		t.Run(mode, func(t *testing.T) {
-			kube := fake.NewSimpleClientset()
-			lock := installlock.NewLock(kube, "fixture-renew", installlock.Options{RenewPeriod: time.Millisecond})
-			require.NoError(t, lock.Acquire(context.Background()))
-			defer func() { _ = lock.Release(context.Background()) }()
-			require.Eventually(t, func() bool {
+			synctest.Test(t, func(t *testing.T) {
+				kube := fake.NewSimpleClientset()
+				lock := installlock.NewLock(kube, "fixture-renew", installlock.Options{RenewPeriod: time.Millisecond})
+				require.NoError(t, lock.Acquire(context.Background()))
+				defer func() { require.NoError(t, lock.Release(context.Background())) }()
+
+				// Advance the fake clock, then let the renewer finish its iteration.
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				updates := 0
 				for _, action := range kube.Actions() {
 					if action.GetVerb() == "update" && action.GetResource().Resource == "leases" {
-						return true
+						updates++
 					}
 				}
-				return false
-			}, time.Second, time.Millisecond)
-			leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
-			require.NoError(t, err)
-			require.Len(t, leases.Items, 1)
-			lease := leases.Items[0]
-			switch mode {
-			case "deleted":
-				require.NoError(t, kube.CoordinationV1().Leases(lease.Namespace).Delete(context.Background(), lease.Name, metav1.DeleteOptions{}))
-			case "foreign holder":
-				foreign := "fixture-other-owner"
-				lease.Spec.HolderIdentity = &foreign
-				_, err = kube.CoordinationV1().Leases(lease.Namespace).Update(context.Background(), &lease, metav1.UpdateOptions{})
+				require.Positive(t, updates, "the background renewer must refresh its lease")
+				leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
 				require.NoError(t, err)
-			}
-			if mode != "renew" {
-				before := len(kube.Actions())
-				require.Eventually(t, func() bool { return len(kube.Actions()) > before+1 }, time.Second, time.Millisecond)
-				if mode == "foreign holder" {
-					got, err := kube.CoordinationV1().Leases(lease.Namespace).Get(context.Background(), lease.Name, metav1.GetOptions{})
+				require.Len(t, leases.Items, 1)
+				lease := leases.Items[0]
+				switch mode {
+				case "deleted":
+					require.NoError(t, kube.CoordinationV1().Leases(lease.Namespace).Delete(context.Background(), lease.Name, metav1.DeleteOptions{}))
+				case "foreign holder":
+					foreign := "fixture-other-owner"
+					lease.Spec.HolderIdentity = &foreign
+					_, err = kube.CoordinationV1().Leases(lease.Namespace).Update(context.Background(), &lease, metav1.UpdateOptions{})
 					require.NoError(t, err)
-					assert.Equal(t, "fixture-other-owner", *got.Spec.HolderIdentity)
 				}
-			}
+				time.Sleep(time.Millisecond)
+				synctest.Wait()
+				got, err := kube.CoordinationV1().Leases(lease.Namespace).Get(context.Background(), lease.Name, metav1.GetOptions{})
+				if mode == "deleted" {
+					require.Error(t, err, "renewal must not recreate a deleted lease")
+				} else {
+					require.NoError(t, err)
+					require.NotNil(t, got.Spec.HolderIdentity)
+					assert.Equal(t, *lease.Spec.HolderIdentity, *got.Spec.HolderIdentity)
+				}
+			})
 		})
 	}
 }

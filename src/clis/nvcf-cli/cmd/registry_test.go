@@ -807,7 +807,10 @@ func TestRegistryCredentialAddLocalCredentialSources(t *testing.T) {
 				assert.Equal(t, "POST", r.Method)
 				assert.Equal(t, "/v2/nvcf/registry-credentials", r.URL.Path)
 				var payload client.AddRegistryCredentialRequest
-				require.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
+				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+					http.Error(w, "invalid fixture request", http.StatusBadRequest)
+					return
+				}
 				assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("user:password")), payload.Secret.Value)
 				_, _ = io.WriteString(w, `{"registryCredential":{"registryCredentialId":"credential-1","registryName":"fixture","registryHostname":"registry.example.test","description":"fixture registry","tags":["fixture"]}}`)
 			}))

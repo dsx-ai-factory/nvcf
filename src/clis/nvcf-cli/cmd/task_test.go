@@ -1066,11 +1066,15 @@ func TestRunTaskCreateRequiredFieldValidation(t *testing.T) {
 }
 
 func TestRunTaskCreateOptionalFields(t *testing.T) {
+	isolateCredentialState(t)
 	var got map[string]interface{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "/v1/nvct/tasks", r.URL.Path)
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/nvct/tasks", r.URL.Path)
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&got)) {
+			http.Error(w, "invalid fixture request", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"task":{"id":"task-created-123","name":"coverage-task","status":"QUEUED"}}`))
 	}))
@@ -1078,19 +1082,16 @@ func TestRunTaskCreateOptionalFields(t *testing.T) {
 
 	oldFlags, oldJSONOutput := taskCreateFlags, jsonOutput
 	oldCfgFile, oldManager, oldManagerKey := cfgFile, configStateManager, configStateManagerKey
-	oldViper := viper.AllSettings()
+	isolateViperConfig(t)
 	t.Cleanup(func() {
 		taskCreateFlags, jsonOutput = oldFlags, oldJSONOutput
 		cfgFile, configStateManager, configStateManagerKey = oldCfgFile, oldManager, oldManagerKey
-		viper.Reset()
-		for k, v := range oldViper {
-			viper.Set(k, v)
-		}
 	})
 	viper.Reset()
 	viper.Set("base_nvct_url", server.URL)
 	viper.Set("base_grpc_url", "localhost:50051")
 	viper.Set("nvct_api_key", "test-task-api-key")
+	viper.Set("api_key", "fixture-api-key")
 	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
 	configStateManager, configStateManagerKey = nil, ""
 	jsonOutput = true
@@ -1123,17 +1124,9 @@ func TestRunTaskCreateOptionalFields(t *testing.T) {
 		resources                      []string
 		secrets                        []string
 	}{inputFile: inputPath}
-	stdout, writer, err := os.Pipe()
-	require.NoError(t, err)
-	oldStdout := os.Stdout
-	os.Stdout = writer
-	t.Cleanup(func() { os.Stdout = oldStdout })
-	require.NoError(t, runTaskCreate(&cobra.Command{}, nil))
-	require.NoError(t, writer.Close())
-	os.Stdout = oldStdout
-	output, err := io.ReadAll(stdout)
-	require.NoError(t, err)
-	require.NoError(t, stdout.Close())
+	var runErr error
+	output := captureStdout(t, func() { runErr = runTaskCreate(&cobra.Command{}, nil) })
+	require.NoError(t, runErr)
 	assert.Contains(t, string(output), "task-created-123")
 	assert.Contains(t, string(output), "coverage-task")
 	assert.Equal(t, "coverage-task", got["name"])

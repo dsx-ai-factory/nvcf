@@ -689,7 +689,10 @@ func TestGenerateUserJWTTokenWithSubjectHandlesResponses(t *testing.T) {
 func TestTokenGenerationUsesOnlyKubectlFixtures(t *testing.T) {
 	// The fixture must never consume a mounted production service-account token.
 	_, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount/token")
-	require.True(t, os.IsNotExist(err), "this test requires a host without a mounted service-account token")
+	if err == nil {
+		t.Skip("token generation reads a fixed service-account path; do not read a runner-mounted credential")
+	}
+	require.ErrorIs(t, err, os.ErrNotExist)
 	for _, mode := range []string{"admin root", "admin jwt", "user jwt", "secret failure", "auth failure", "sign failure"} {
 		t.Run(mode, func(t *testing.T) {
 			bin := t.TempDir()

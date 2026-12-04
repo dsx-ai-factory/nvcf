@@ -36,6 +36,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMatchICMSCluster(t *testing.T) {
@@ -320,8 +322,7 @@ func TestK8sClientHTTPHelpers(t *testing.T) {
 }
 
 func TestEnrichStatusFromICMSHTTPResponses(t *testing.T) {
-	viper.Reset()
-	t.Cleanup(viper.Reset)
+	isolateViperConfig(t)
 	viper.SetEnvPrefix("NVCF")
 	viper.AutomaticEnv()
 	t.Setenv("HOME", t.TempDir())
@@ -466,12 +467,30 @@ func TestClusterAgentCommandsAgainstLocalKubernetes(t *testing.T) {
 					if runErr != nil {
 						t.Fatal(runErr)
 					}
-					want := "function-1"
-					if action == "status" {
-						want = "fixture-cluster"
-					}
-					if !strings.Contains(output, want) {
-						t.Errorf("output %q missing %q", output, want)
+					if mode == "json" {
+						switch action {
+						case "status":
+							var status clusteragent.AgentStatus
+							require.NoError(t, json.Unmarshal([]byte(output), &status))
+							assert.Equal(t, "fixture-cluster", status.ClusterName)
+						case "list":
+							var functions []clusteragent.ScheduledFunction
+							require.NoError(t, json.Unmarshal([]byte(output), &functions))
+							require.Len(t, functions, 1)
+							assert.Equal(t, "function-1", functions[0].FunctionID)
+						case "get":
+							var detail clusteragent.FunctionDetail
+							require.NoError(t, json.Unmarshal([]byte(output), &detail))
+							assert.Equal(t, "function-1", detail.FunctionID)
+						}
+					} else {
+						want := "function-1"
+						if action == "status" {
+							want = "fixture-cluster"
+						}
+						if !strings.Contains(output, want) {
+							t.Errorf("output %q missing %q", output, want)
+						}
 					}
 				}
 			})
