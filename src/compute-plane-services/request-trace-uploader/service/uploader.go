@@ -426,7 +426,12 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// export that finishes frees its space, and stop before the final pass.
 	// Their work runs on rest, which ends with the wait, so a poll still
 	// running then does not use the final pass's time.
+	// A scan in progress at SIGTERM runs on scanning, which ends at the
+	// wait's cutoff, one quiet window before the drain timeout, so a create
+	// it started and that stalls cannot use the final pass's time.
 	stopScan, stopRest := make(chan struct{}), make(chan struct{})
+	scanning, stopScanWork := context.WithCancel(work)
+	defer stopScanWork()
 	rest, stopRestWork := context.WithCancel(work)
 	defer stopRestWork()
 	// Polling runs on the status interval, apart from scans, so a slow
@@ -438,7 +443,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	restLoops.Add(2)
 	go func() {
 		defer scanLoop.Done()
-		u.loop(work, stopScan, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
+		u.loop(scanning, stopScan, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
 	}()
 	go func() {
 		defer restLoops.Done()
@@ -470,6 +475,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 	drainBegan := time.Now()
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
+	// A cancel, as in the wait, so a create cut off here is interrupted.
+	scanCutoff := time.AfterFunc(u.cfg.DrainTimeout-u.cfg.DrainQuiet, stopScanWork)
+	defer scanCutoff.Stop()
 	close(stopScan)
 	scanLoop.Wait()
 	u.awaitQuiet(work, drainBegan)

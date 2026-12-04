@@ -347,9 +347,12 @@ func TestAnUnreadableJournalKeepsTheProcessAliveButNotReady(t *testing.T) {
 func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	// The create hangs past the drain timeout, as a stalled destination
-	// would.
-	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	// Every create hangs, as a stalled destination would: the first one,
+	// which the drain cuts off one quiet window before its timeout, and
+	// the resends after it, until the drain timeout.
+	for range 10 {
+		fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	}
 	listener, base := listen(t)
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s", config.EnvDrainQuiet: "500ms"})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -374,9 +377,10 @@ func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *tes
 	if gone(closed[0]) {
 		t.Fatal("source deleted although the create never finished")
 	}
-	// The next start finds the unfinished batch and submits it again once
-	// its short retry delay has passed.
-	next := newUploader(t, spool, fake, service.Options{}, nil)
+	// The next start, with the destination working again, finds the
+	// unfinished batch and submits it again once its short retry delay has
+	// passed.
+	next := newUploader(t, spool, backendtest.NewFake(), service.Options{}, nil)
 	waitFor(t, "the next start to upload the segment", func() bool {
 		if err := next.Pass(context.Background()); err != nil {
 			t.Fatal(err)

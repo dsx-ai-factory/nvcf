@@ -332,3 +332,35 @@ func TestDrainSendsAgainASegmentWhoseCreateFailedTransiently(t *testing.T) {
 		t.Fatal("the segment whose create failed transiently during the drain was left on the spool")
 	}
 }
+
+// A create that a scan started before SIGTERM and that stalls is cut off
+// at the end of the wait for quiet too, so the final pass keeps its time
+// and sends a segment that closed while the create stalled.
+func TestDrainKeepsTheFinalPassTimeWhenACreateFromBeforeSIGTERMStalls(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	fake := backendtest.NewFake()
+	// The first create stalls until its context ends.
+	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	listener, _ := listen(t)
+	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
+		config.EnvScanInterval:   "1h",
+		config.EnvStatusInterval: "1h",
+		config.EnvDrainTimeout:   "4s",
+		config.EnvDrainQuiet:     "1s",
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	t.Cleanup(cancel)
+	waitFor(t, "the first create to start", func() bool { return fake.SubmitCalls() == 1 })
+
+	cancel()
+	// The writer rolls while the create stalls.
+	closedDuringStall := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("during-the-stall", 2)).Bytes())
+	waitRun(t, done, 10*time.Second)
+
+	if !gone(closedDuringStall) {
+		t.Fatal("the segment that closed while a create from before SIGTERM stalled was left on the spool: the final pass had no time left")
+	}
+}
