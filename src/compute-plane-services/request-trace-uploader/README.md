@@ -100,8 +100,8 @@ volume, so every step survives a restart.
    active segments have not changed for the quiet window. A pause in
    traffic during the minimum wait does not end it. Polling and the spool
    check keep their intervals meanwhile. It stops waiting one quiet window
-   before the drain timeout, and stops any submit or poll still running
-   then, keeping that time for the final pass. The final pass scans the
+   before the drain timeout, stops any submit or poll still running then,
+   and starts no new scan after it, keeping that time for the final pass. The final pass scans the
    spool one last time, submits what is prepared and what is due again,
    polls once more, and releases the spool, all within the drain timeout. What is left stays in the journal for the next
    start. The log line `drain stopped waiting for the spool to go quiet`

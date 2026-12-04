@@ -292,3 +292,58 @@ func TestOnlyADestinationFailureCountsTowardQuarantineNotAStoppedCreate(t *testi
 		})
 	}
 }
+
+// Once the wait for quiet reaches its cutoff, no round scans the spool
+// again: a scan there spends the final pass's reserved time. A scan drops
+// the fingerprint of a file that is not on the spool, so a fingerprint
+// planted after the last scan before the cutoff shows whether one ran.
+func TestTheWaitForQuietDoesNotScanTheSpoolAfterItsCutoff(t *testing.T) {
+	gone := fileIdentity{name: "not-on-the-spool"}
+	plant := func(u *Uploader) {
+		u.intakeMu.Lock()
+		defer u.intakeMu.Unlock()
+		u.fingerprints[gone] = "planted"
+	}
+	cases := []struct {
+		name string
+		// began is how long before awaitQuiet starts SIGTERM arrived.
+		began time.Duration
+		// plantAfter is when, after awaitQuiet starts, to plant the
+		// fingerprint; negative plants it before.
+		plantAfter time.Duration
+	}{
+		// The cutoff is 1 s after SIGTERM; the rounds run at 0 s and at
+		// the cutoff, so 500 ms falls between them.
+		{name: "the cutoff passes while the wait sleeps", began: 0, plantAfter: 500 * time.Millisecond},
+		// A scan in flight at the cutoff returns after it, then the wait
+		// starts.
+		{name: "the cutoff passed before the wait started", began: 2 * time.Second, plantAfter: -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			if err := u.start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			u.cfg.DrainQuiet = 4 * time.Second
+			u.cfg.DrainTimeout = 5 * time.Second
+			// The wait does not end on quiet.
+			u.cfg.DrainMinWait = time.Hour
+			if tc.plantAfter < 0 {
+				plant(u)
+			} else {
+				timer := time.AfterFunc(tc.plantAfter, func() { plant(u) })
+				t.Cleanup(func() { timer.Stop() })
+			}
+
+			u.awaitQuiet(context.Background(), time.Now().Add(-tc.began))
+
+			u.intakeMu.Lock()
+			defer u.intakeMu.Unlock()
+			if _, ok := u.fingerprints[gone]; !ok {
+				t.Fatal("the wait scanned the spool after its cutoff, spending the final pass's time")
+			}
+		})
+	}
+}
