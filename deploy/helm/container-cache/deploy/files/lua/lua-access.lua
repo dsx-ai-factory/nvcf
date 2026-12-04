@@ -71,17 +71,6 @@ local function contains(s, k)
     return s[k] ~= nil
 end
 
--- Headers that carry credentials or decide what the upstream returns for a
--- presigned URL, whether or not the URL signs them: the session token and
--- the SSE-C headers. A decision made with them must not answer a request
--- without them, or with other values.
-local CREDENTIAL_HEADERS = {
-    "x-amz-security-token",
-    "x-amz-server-side-encryption-customer-algorithm",
-    "x-amz-server-side-encryption-customer-key",
-    "x-amz-server-side-encryption-customer-key-md5",
-}
-
 -- A request with an Authorization header carries its own per-request
 -- signature (and usually x-amz-date). The proxy cannot verify a signature,
 -- so a decision for one such request never answers for another: each one is
@@ -92,15 +81,24 @@ local function is_header_signed()
     return ngx.var.http_authorization ~= nil
 end
 
--- Returns the values of the credential headers and of the headers a
--- presigned URL lists in X-Amz-SignedHeaders (other than host, which is in
--- the key already), in a fixed order, as one string. User-Agent, Referer,
--- Date and other unsigned headers are left out, so clients sharing a
--- presigned URL, and the range requests for its chunks, share one decision.
+-- Returns, in a fixed order and as one string, the request headers that
+-- decide whether the origin accepts a presigned or unsigned request:
+--   - the raw Host header, port included: the access check forwards it and S3
+--     checks it against the signature, while $host drops the port;
+--   - every x-amz-* header, such as the session token, the SSE-C headers,
+--     x-amz-expected-bucket-owner and x-amz-server-side-encryption, which can
+--     make S3 refuse a request whether or not the URL signs them;
+--   - the headers a presigned URL lists in X-Amz-SignedHeaders.
+-- User-Agent, Referer, Date and other headers are left out unless the URL
+-- signs them, so clients sharing a presigned URL, and the range requests for
+-- its chunks, share one decision.
 local function decision_header_values()
     local headers = ngx.req.get_headers(0)
-    local names = {}
-    for _, name in ipairs(CREDENTIAL_HEADERS) do names[name] = true end
+    local names = { host = true }
+    for name in pairs(headers) do
+        name = string.lower(name)
+        if name:sub(1, 6) == "x-amz-" then names[name] = true end
+    end
     local signed = ngx.req.get_uri_args(0)["X-Amz-SignedHeaders"]
     if type(signed) == "table" then signed = table.concat(signed, ";") end
     if type(signed) == "string" then
@@ -108,13 +106,17 @@ local function decision_header_values()
             names[string.lower(name)] = true
         end
     end
-    names["host"] = nil
     local sorted = {}
     for name in pairs(names) do sorted[#sorted + 1] = name end
     table.sort(sorted)
     local parts = {}
     for _, name in ipairs(sorted) do
-        local value = headers[name]
+        local value
+        if name == "host" then
+            value = ngx.var.http_host
+        else
+            value = headers[name]
+        end
         if type(value) == "table" then value = table.concat(value, ",") end
         if value ~= nil then parts[#parts + 1] = name .. ":" .. value end
     end
@@ -124,9 +126,9 @@ end
 -- Identity of a shareable authorization decision: the upstream it was made
 -- against (scheme and host), the full request URI including any presigned
 -- query (signature, credential, expiry and query session token), and the
--- values of the credential headers and of the headers the URL signs. A
--- decision for one bucket, URL, signature or credential must never answer
--- for another, so all of them are part of the key.
+-- headers from decision_header_values(). A decision for one bucket, URL,
+-- signature, credential or set of those headers must never answer for
+-- another, so all of them are part of the key.
 --
 -- Returns nil for a header-signed request, whose decision is never shared.
 -- The key is also kept in ngx.ctx so later phases of the same request can

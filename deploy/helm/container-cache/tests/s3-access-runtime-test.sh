@@ -72,8 +72,13 @@ function _M.request_uri(_, url, opts)
   local sock = ngx.socket.tcp()
   local ok, err = sock:connect(host, tonumber(port) or 80)
   if not ok then return nil, err end
+  -- Like lua-resty-http, send the caller's Host header when it gives one.
+  local host_header = host
+  for k, v in pairs(opts.headers or {}) do
+    if string.lower(k) == "host" then host_header = type(v) == "table" and v[1] or v end
+  end
   -- X-Auth-Check lets the mock origin count access checks.
-  local lines = { (opts.method or "GET") .. " " .. path .. " HTTP/1.0", "Host: " .. host, "X-Auth-Check: 1" }
+  local lines = { (opts.method or "GET") .. " " .. path .. " HTTP/1.0", "Host: " .. host_header, "X-Auth-Check: 1" }
   for k, v in pairs(opts.headers or {}) do
     local lk = string.lower(k)
     if lk ~= "host" and lk ~= "connection" then
@@ -156,6 +161,23 @@ http {
           if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
           if ngx.var.http_x_amz_security_token ~= "t1" then return ngx.exit(403) end
           ngx.print("PTOKEN")
+          return
+        end
+        if ngx.var.uri == "/owner.bin" then
+          -- A presigned URL that signs only host. S3 still refuses a wrong
+          -- expected bucket owner (403) and an SSE header on a read (400).
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          local owner = ngx.var.http_x_amz_expected_bucket_owner
+          if owner and owner ~= "111122223333" then return ngx.exit(403) end
+          if ngx.var.http_x_amz_server_side_encryption then return ngx.exit(400) end
+          ngx.print("OWNER")
+          return
+        end
+        if ngx.var.uri == "/hostsig.bin" then
+          -- The signature covers the Host header the client sent, port included.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if (ngx.var.http_host or ""):match(":8443$") then return ngx.exit(403) end
+          ngx.print("HOSTSIG")
           return
         end
         if ngx.var.uri == "/hdr.bin" then
@@ -436,5 +458,20 @@ expect "403 *" "the same URL without the session token is checked upstream" "/pt
 expect "200 *" "presigned HEAD with its session token" "/ptoken.bin?$signed=good" -I -H 'X-Amz-Security-Token: t1'
 expect "403 *" "presigned HEAD with another session token is checked again" "/ptoken.bin?$signed=good" -I \
   -H 'X-Amz-Security-Token: t2'
+
+echo "18. a presigned decision covers every x-amz-* header and the raw Host header"
+owner="/owner.bin?X-Amz-SignedHeaders=host&$signed=good"
+expect "200 MISS OWNER" "presigned GET that signs only host" "$owner"
+expect "200 HIT OWNER" "the same request again is a cache hit" "$owner"
+expect "403 *" "the same URL with another expected bucket owner is checked upstream" "$owner" \
+  -H 'x-amz-expected-bucket-owner: 444455556666'
+expect "400 *" "the same URL with an SSE header on a read is checked upstream" "$owner" \
+  -H 'x-amz-server-side-encryption: AES256'
+expect "200 HIT OWNER" "the matching expected bucket owner still gets its own decision" "$owner" \
+  -H 'x-amz-expected-bucket-owner: 111122223333'
+hostsig="/hostsig.bin?X-Amz-SignedHeaders=host&$signed=good"
+expect "200 MISS HOSTSIG" "presigned GET with the Host it was signed for" "$hostsig"
+expect "200 HIT HOSTSIG" "the same request again is a cache hit" "$hostsig"
+expect "403 *" "the same URL with another port in Host is checked upstream" "$hostsig" -H 'Host: 127.0.0.1:8443'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"
