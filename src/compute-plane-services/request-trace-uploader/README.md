@@ -256,9 +256,15 @@ Rate, errors and duration of the export path:
   extension.
 - `extra_listener_failures`: times an extension's second HTTP listener
   could not serve. The uploader keeps running without it.
+- `extra_listener_requests` (`status`) and
+  `extra_listener_request.duration` (`status`), seconds: each request on an
+  extension's second listener by status class (`2xx` to `5xx`), including
+  the `503` a request gets once the listener stops admitting requests at
+  shutdown.
 
-`prepare_duration` and `backend_call.duration` buckets run from 5 ms to 1
-hour; the other durations run from 50 ms to 24 hours. Metrics are pushed
+`prepare_duration`, `backend_call.duration` and
+`extra_listener_request.duration` buckets run from 5 ms to 1 hour; the
+other durations run from 50 ms to 24 hours. Metrics are pushed
 every 60 seconds and once more after the shutdown drain. A failed export
 never blocks an upload or changes readiness.
 

@@ -400,3 +400,54 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		t.Fatalf("events = %v, want the cut-off handler to finish before the final flush", events)
 	}
 }
+
+// Each request on the extension's listener is counted and timed by status
+// class, so a failing handler shows in the uploader's metrics.
+func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	metrics, err := telemetry.NewMemory("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("GET /fail", func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", http.StatusInternalServerError) })
+	mux.HandleFunc("GET /plain", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Metrics:       metrics,
+		Listener:      health,
+		ExtraListener: extra,
+		Extension:     service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	for _, path := range []string{"/ok", "/fail", "/plain"} {
+		waitFor(t, "a response from "+path, func() bool {
+			resp, err := http.Get(extraURL + path)
+			if err != nil {
+				return false
+			}
+			resp.Body.Close()
+			return true
+		})
+	}
+	for status, want := range map[string]float64{"2xx": 2, "5xx": 1} {
+		labels := telemetry.Labels{"status": status}
+		if got, _ := metrics.Value(telemetry.ExtraListenerRequests, labels); got != want {
+			t.Errorf("extra_listener_requests{status=%s} = %v, want %v", status, got, want)
+		}
+		if count, _, _ := metrics.Histogram(telemetry.ExtraListenerRequestDuration, labels); float64(count) != want {
+			t.Errorf("extra_listener_request.duration{status=%s} count = %d, want %v", status, count, want)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+}

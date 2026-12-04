@@ -139,6 +139,13 @@ const (
 	// ExtraListenerFailures counts a linked module's listener that could
 	// not serve; the uploader runs without it.
 	ExtraListenerFailures = "extra_listener_failures"
+	// ExtraListenerRequests and ExtraListenerRequestDuration count and time
+	// each request on a linked module's listener by status class (1xx to
+	// 5xx), including the 503 a request gets once the listener stops
+	// admitting requests at shutdown: the rate, errors and duration of that
+	// path.
+	ExtraListenerRequests        = "extra_listener_requests"
+	ExtraListenerRequestDuration = "extra_listener_request.duration"
 	// StartupFailures counts startup attempts that failed, by reason. The
 	// process stays up and retries, so this is how a stuck uploader shows.
 	StartupFailures = "startup_failures"
@@ -201,7 +208,8 @@ var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
 var outcome = map[string][]string{"status": {"success", "failure"}}
 
-// HTTPStatusClasses are the status label values of BackendCalls.
+// HTTPStatusClasses are the status label values of BackendCalls and
+// ExtraListenerRequests.
 var HTTPStatusClasses = []string{"1xx", "2xx", "3xx", "4xx", "5xx", "error"}
 
 // RecordTypes are the record_type label values of RecordsReceived: the
@@ -285,6 +293,10 @@ var catalog = cloneAll([]Instrument{
 	{Name: PrepareMemoryWaits, Kind: Counter, Unit: "1"},
 	{Name: SegmentsHeld, Kind: Counter, Unit: "1"},
 	{Name: ExtraListenerFailures, Kind: Counter, Unit: "1"},
+	{Name: ExtraListenerRequests, Kind: Counter, Unit: "1", Labels: []string{"status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}},
+	{Name: ExtraListenerRequestDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}, Buckets: stepBuckets},
 	{Name: StartupFailures, Kind: Counter, Unit: "1", Labels: []string{"reason"},
 		Values: map[string][]string{"reason": StartupFailureReasons}},
 })

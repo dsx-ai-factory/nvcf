@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -104,12 +105,15 @@ func (u *Uploader) serveExtra() func(context.Context) {
 	gate := &requestGate{}
 	handler := u.ext.Handler
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		status := &statusWriter{ResponseWriter: w}
+		defer func() { u.recordExtraRequest(status.code(), time.Since(started)) }()
 		if !gate.enter() {
-			http.Error(w, "shutting down", http.StatusServiceUnavailable)
+			http.Error(status, "shutting down", http.StatusServiceUnavailable)
 			return
 		}
 		defer gate.leave()
-		handler.ServeHTTP(w, r)
+		handler.ServeHTTP(status, r)
 	}))
 	// Every request's context derives from base, so cutting requests off
 	// ends their contexts whether or not a handler has read its body.
@@ -140,6 +144,46 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		gate.closeAndWait(0)
 		cutOff()
 	}
+}
+
+// recordExtraRequest counts and times one request on the extension's
+// listener by status class.
+func (u *Uploader) recordExtraRequest(code int, took time.Duration) {
+	labels := telemetry.Labels{"status": strconv.Itoa(code/100) + "xx"}
+	u.metrics.Add(telemetry.ExtraListenerRequests, 1, labels)
+	u.metrics.Observe(telemetry.ExtraListenerRequestDuration, took.Seconds(), labels)
+}
+
+// statusWriter remembers the final status a handler wrote.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 && code >= http.StatusOK {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the connection's writer.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// code is the status sent, or 200, which the server sends for a handler
+// that wrote nothing.
+func (w *statusWriter) code() int {
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
 }
 
 // handlerGrace is how long a cut-off extension handler has to return.
