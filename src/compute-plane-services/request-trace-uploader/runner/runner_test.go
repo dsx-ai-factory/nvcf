@@ -470,11 +470,15 @@ func TestRunServesTheExtensionItBuilds(t *testing.T) {
 		return service.Extension{Addr: addr, Handler: mux}, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	exited := make(chan int, 1)
+	var code int
+	done := make(chan struct{})
 	go func() {
-		exited <- run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
+		defer close(done)
+		code = run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
 	}()
+	// Stop run and wait for it even when the test fails before it does, so
+	// the temporary directories are not removed under it.
+	t.Cleanup(func() { cancel(); <-done })
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		request, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+env["TEST_EXTENSION_ADDR"]+"/hook", nil)
@@ -490,7 +494,8 @@ func TestRunServesTheExtensionItBuilds(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	cancel()
-	if code := <-exited; code != 0 {
+	<-done
+	if code != 0 {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 	if got.Config.SourceDir != env[config.EnvSourceDir] || got.Metrics == nil || got.Context == nil {

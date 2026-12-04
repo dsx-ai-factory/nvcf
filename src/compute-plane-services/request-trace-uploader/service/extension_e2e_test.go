@@ -118,7 +118,10 @@ func TestTheExtensionRunsForTheLifeOfRunInOrder(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "two flushes", func() bool { return log.count("flush") >= 2 })
 	posted := make(chan error, 1)
 	go func() {
@@ -177,7 +180,10 @@ func TestAnExtraListenerThatCannotBindIsCountedAndTheUploaderRuns(t *testing.T) 
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "the segment to export", func() bool { return gone(closed[0]) })
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
@@ -257,7 +263,10 @@ func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	posted := blockedPost(t, extraURL+"/hook")
 	waitFor(t, "the request to start", started.Load)
 	cancel()
@@ -298,7 +307,10 @@ func TestAnUploaderThatNeverBecameReadyStopsItsExtension(t *testing.T) {
 	}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	posted := blockedPost(t, extraURL+"/hook")
 	waitFor(t, "the request to start", started.Load)
 	cancel()
@@ -329,7 +341,10 @@ func TestAnExtensionOverlappingHealthNeverKeepsHealthFromServing(t *testing.T) {
 	}, map[string]string{config.EnvHealthAddr: port, config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "health", func() bool { return statusOf("http://"+port+"/livez") == http.StatusOK })
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
@@ -369,7 +384,10 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	posted := blockedPost(t, extraURL+"/hook")
 	waitFor(t, "the request to start", func() bool { return log.count("post-start") == 1 })
 	cancel()

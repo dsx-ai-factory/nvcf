@@ -200,7 +200,10 @@ func TestTheDrainDecidesMediaWithoutHolding(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "the first decision", func() bool { return len(decider.calls()) > 0 })
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
