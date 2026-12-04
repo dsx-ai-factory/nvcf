@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
@@ -104,6 +105,10 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		}
 	}
 	gate := &requestGate{}
+	// closed is set just before the server closes the connections of
+	// requests still running, so a handler that then returns without
+	// writing is known to send nothing.
+	var closed atomic.Bool
 	handler := u.ext.Handler
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
@@ -111,12 +116,15 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		defer func() {
 			// A handler that panics, or returns cut off before it wrote
 			// anything, sends no response: count it as an error and let
-			// the panic go on to the server.
+			// the panic go on to the server. A connection the handler
+			// took over is its own, and its response is not seen.
 			if p := recover(); p != nil {
 				u.recordExtraRequest("error", time.Since(started))
 				panic(p)
 			}
-			u.recordExtraRequest(status.class(r.Context()), time.Since(started))
+			if !status.hijacked {
+				u.recordExtraRequest(status.class(closed.Load()), time.Since(started))
+			}
 		}()
 		if !gate.enter() {
 			http.Error(status, "shutting down", http.StatusServiceUnavailable)
@@ -145,6 +153,7 @@ func (u *Uploader) serveExtra() func(context.Context) {
 			// Requests still running when ctx ends are cut off, which ends
 			// their contexts, and their handlers get a short grace to
 			// return before the final flush.
+			closed.Store(true)
 			_ = server.Close()
 			cutOff()
 			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(handlerGrace))
@@ -170,7 +179,8 @@ func (u *Uploader) recordExtraRequest(class string, took time.Duration) {
 // Unwrap.
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status   int
+	hijacked bool
 }
 
 func (w *statusWriter) WriteHeader(code int) {
@@ -186,24 +196,27 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// Flush commits an implicit 200, as the server does, then flushes.
-func (w *statusWriter) Flush() {
-	w.commit()
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
+// Flush flushes, ignoring the error, for a handler that asserts
+// http.Flusher.
+func (w *statusWriter) Flush() { _ = w.FlushError() }
+
+// FlushError flushes and returns the writer's error, so a handler using
+// ResponseController sees a failed or unsupported flush. A supported
+// flush commits an implicit 200, as the server does, even when it fails.
+func (w *statusWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if !errors.Is(err, http.ErrNotSupported) {
+		w.commit()
 	}
+	return err
 }
 
-// Hijack hands the connection to the handler, which then owns the
-// response; it is counted as 101.
+// Hijack hands the connection to the handler. Its response from then on
+// is not seen, so a request taken over before a status is not counted.
 func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hijacker, ok := w.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, http.ErrNotSupported
-	}
-	conn, rw, err := hijacker.Hijack()
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err == nil && w.status == 0 {
-		w.status = http.StatusSwitchingProtocols
+		w.hijacked = true
 	}
 	return conn, rw, err
 }
@@ -218,11 +231,12 @@ func (w *statusWriter) commit() {
 }
 
 // class is the committed status class. A handler that wrote nothing gets
-// the server's implicit 200, unless its request was cut off, when nothing
-// is sent: error.
-func (w *statusWriter) class(ctx context.Context) string {
+// the server's implicit 200, unless the server closed its connection,
+// when nothing is sent: error. A request context that ended for another
+// reason, such as a client that stopped sending, still gets the 200.
+func (w *statusWriter) class(closed bool) string {
 	if w.status == 0 {
-		if ctx.Err() != nil {
+		if closed {
 			return "error"
 		}
 		return "2xx"

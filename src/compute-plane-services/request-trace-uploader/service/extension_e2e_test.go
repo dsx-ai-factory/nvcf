@@ -4,8 +4,10 @@
 package service_test
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -363,6 +365,30 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
+// statusAfterHalfClose sends a GET, closes the client's sending side, and
+// returns the status the server still sends back.
+func statusAfterHalfClose(t *testing.T, baseURL, path string) int {
+	t.Helper()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(baseURL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read the response after a half-close: %v", err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
 // A handler cut off at the drain timeout gets a short grace to return once
 // its request's context ends, so what it adds lands before the final flush.
 func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
@@ -376,10 +402,11 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		time.Sleep(300 * time.Millisecond)
 		log.add("handler-done")
 	})
+	metrics := newMetrics(t)
 	health, _ := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
-		Listener: health, ExtraListener: extra,
+		Metrics: metrics, Listener: health, ExtraListener: extra,
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -399,6 +426,11 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 	if handler, final := lastIndex(events, "handler-done"), lastIndex(events, "flush"); handler < 0 || handler > final {
 		t.Fatalf("events = %v, want the cut-off handler to finish before the final flush", events)
 	}
+	// Its connection was closed before it wrote anything: no response.
+	waitFor(t, "the cut-off request to be counted", func() bool {
+		got, _ := metrics.Value(telemetry.ExtraListenerRequests, telemetry.Labels{"status": "error"})
+		return got == 1
+	})
 }
 
 // Each request on the extension's listener is counted and timed by status
@@ -427,6 +459,25 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	})
 	// An aborted handler sends no response.
 	mux.HandleFunc("GET /abort", func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
+	// A hijacked connection is the handler's; its response is not seen.
+	mux.HandleFunc("GET /hijacked", func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 204 No Content\r\n\r\n")
+		_ = buf.Flush()
+	})
+	// A client that stops sending ends the request's context, but the
+	// server still sends the implicit 200.
+	mux.HandleFunc("GET /waits", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
 	health, _ := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
@@ -452,12 +503,15 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	// One connection per request, so the client never retries one the
 	// handler aborted.
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	for _, path := range []string{"/fail", "/plain", "/flushed", "/flusher", "/abort"} {
+	for _, path := range []string{"/fail", "/plain", "/flushed", "/flusher", "/abort", "/hijacked"} {
 		if resp, err := client.Get(extraURL + path); err == nil {
 			resp.Body.Close()
 		}
 	}
-	for status, want := range map[string]float64{"2xx": 4, "5xx": 1, "error": 1} {
+	if got := statusAfterHalfClose(t, extraURL, "/waits"); got != http.StatusOK {
+		t.Errorf("half-closed request got status %d, want 200", got)
+	}
+	for status, want := range map[string]float64{"1xx": 0, "2xx": 5, "5xx": 1, "error": 1} {
 		labels := telemetry.Labels{"status": status}
 		if got, _ := metrics.Value(telemetry.ExtraListenerRequests, labels); got != want {
 			t.Errorf("extra_listener_requests{status=%s} = %v, want %v", status, got, want)

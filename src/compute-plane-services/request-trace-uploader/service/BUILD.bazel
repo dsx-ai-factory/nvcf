@@ -59,6 +59,7 @@ go_test(
         "diskguard_internal_test.go",
         "eviction_parallel_e2e_test.go",
         "extension_e2e_test.go",
+        "extension_internal_test.go",
         "faults_e2e_test.go",
         "fingerprint_internal_test.go",
         "health_e2e_test.go",
