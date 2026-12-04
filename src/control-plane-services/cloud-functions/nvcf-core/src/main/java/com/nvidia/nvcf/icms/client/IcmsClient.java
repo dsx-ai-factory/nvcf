@@ -494,7 +494,6 @@ public class IcmsClient {
                 envStream = Stream.concat(envStream, Stream.of(
                         Pair.of("TERMINATION_GRACE_PERIOD", terminationGracePeriod)));
             }
-            // An env line, so a cluster PYLON_DO_CALIBRATION override in NVCA still wins.
             var llmInvocationConfig = functionMapperService.toLlmInvocationConfigDto(
                     function.getLlmConfig());
             if (llmInvocationConfig != null && llmInvocationConfig.calibrateInputRate() != null) {
