@@ -64,15 +64,14 @@ type TokenTransportPolicy struct {
 	AllowPlaintext bool
 }
 
-// checkTokenTransport returns the hosts in natsURL that would receive the
-// bearer token in plaintext from outside the cluster. tls:// and wss:// URLs
-// are always accepted. nats:// and ws:// URLs to loopback names (localhost,
-// *.localhost and loopback IPs) and to in-cluster service names (*.svc and
-// *.svc.cluster.local) are not reported. It returns an error for an
-// unparseable URL or unsupported scheme, and when policy refuses a reported
-// host.
-func checkTokenTransport(natsURL string, policy TokenTransportPolicy) ([]string, error) {
-	var plaintextHosts []string
+// checkTokenTransport validates the configured NATS URLs. tls:// and wss://
+// URLs are always accepted. nats:// and ws:// URLs to loopback names
+// (localhost, *.localhost and loopback IPs) and to in-cluster service names
+// (*.svc and *.svc.cluster.local) are accepted. Other plaintext URLs are
+// refused only when policy requires secure transport and does not allow
+// plaintext. It also returns an error for an unparseable URL or an
+// unsupported scheme.
+func checkTokenTransport(natsURL string, policy TokenTransportPolicy) error {
 	for _, raw := range strings.Split(natsURLOrDefault(natsURL), ",") {
 		raw = strings.TrimSpace(raw)
 		if raw == "" {
@@ -83,7 +82,7 @@ func checkTokenTransport(natsURL string, policy TokenTransportPolicy) ([]string,
 		}
 		u, err := url.Parse(raw)
 		if err != nil {
-			return nil, fmt.Errorf("parse NATS URL: %w", err)
+			return fmt.Errorf("parse NATS URL: %w", err)
 		}
 		switch strings.ToLower(u.Scheme) {
 		case "tls", "wss":
@@ -93,17 +92,16 @@ func checkTokenTransport(natsURL string, policy TokenTransportPolicy) ([]string,
 				continue
 			}
 			if policy.RequireSecure && !policy.AllowPlaintext {
-				return nil, fmt.Errorf("refusing to send the cluster identity token over plaintext %s:// to %q "+
+				return fmt.Errorf("refusing to send the cluster identity token over plaintext %s:// to %q "+
 					"because secure token transport is required; use a tls:// or wss:// NATS URL, "+
 					"or explicitly allow plaintext token authentication",
 					u.Scheme, u.Hostname())
 			}
-			plaintextHosts = append(plaintextHosts, u.Hostname())
 		default:
-			return nil, fmt.Errorf("unsupported NATS URL scheme %q", u.Scheme)
+			return fmt.Errorf("unsupported NATS URL scheme %q", u.Scheme)
 		}
 	}
-	return plaintextHosts, nil
+	return nil
 }
 
 // hasPlaintextURL reports whether any configured NATS server URL uses a

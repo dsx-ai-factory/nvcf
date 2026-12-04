@@ -20,16 +20,26 @@ package nats
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
+	natstest "github.com/nats-io/nats-server/v2/test"
+	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	log "github.com/sirupsen/logrus"
@@ -205,7 +215,7 @@ func TestNewClientWithTokenFetcher_PlaintextRemoteURLPolicy(t *testing.T) {
 		policy      TokenTransportPolicy
 		wantRefused bool
 	}{
-		{name: "default warns and continues"},
+		{name: "default continues"},
 		{name: "allow plaintext continues", policy: TokenTransportPolicy{AllowPlaintext: true}},
 		{name: "require secure refuses", policy: TokenTransportPolicy{RequireSecure: true}, wantRefused: true},
 		{
@@ -245,10 +255,9 @@ func TestNewClientWithTokenFetcher_PlaintextRemoteURLPolicy(t *testing.T) {
 			}
 			assert.ErrorIs(t, err, errPreFlight, "the transport check must not refuse the URL")
 			assert.Equal(t, 1, fetcher.calls)
-			assert.Equal(t, float64(1), counter, "one connect must count once")
-			require.Len(t, warnings, 1, "one connect must warn once")
-			assert.Equal(t, "nats.example.test", warnings[0].Data["nats_hosts"])
-			assert.Equal(t, "cluster", warnings[0].Data["cluster_id"])
+			// Nothing was sent, so nothing is reported.
+			assert.Zero(t, counter, "a failed pre-flight fetch must not count")
+			assert.Empty(t, warnings, "a failed pre-flight fetch must not warn")
 		})
 	}
 }
@@ -332,4 +341,134 @@ func TestNewClientWithTokenFetcher_IgnoresAdvertisedServersOverPlaintext(t *test
 	for _, s := range c.nc.Servers() {
 		assert.NotContains(t, s, "203.0.113.10")
 	}
+}
+
+// nonLoopbackIPv4 returns an IPv4 address of this host that is not loopback,
+// so a server bound to it looks like a host outside the cluster.
+func nonLoopbackIPv4(t *testing.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipNet.IP.To4()
+		if ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			return ip.String()
+		}
+	}
+	t.Skip("no non-loopback IPv4 address")
+	return ""
+}
+
+func runRemoteLookingServer(t *testing.T, host string, tlsConfig *tls.Config) *server.Server {
+	t.Helper()
+	opts := &server.Options{Host: host, Port: -1}
+	if tlsConfig != nil {
+		opts.TLS = true
+		opts.TLSConfig = tlsConfig
+		opts.TLSTimeout = 5
+	}
+	srv := natstest.RunServer(opts)
+	t.Cleanup(srv.Shutdown)
+	require.True(t, srv.ReadyForConnections(10*time.Second), "NATS server not ready")
+	return srv
+}
+
+// selfSignedTLS returns a server TLS config for ip and a pool that trusts it.
+func selfSignedTLS(t *testing.T, ip string) (*tls.Config, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "nats-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP(ip)},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}, pool
+}
+
+func TestNewClientWithTokenFetcher_ReportsEachPlaintextRemoteConnect(t *testing.T) {
+	ip := nonLoopbackIPv4(t)
+	srv := runRemoteLookingServer(t, ip, nil)
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	reg := prometheus.NewRegistry()
+	ctx := nvcametrics.WithDefaultMetrics(context.Background(), "nca", "cluster", "group", "v1",
+		nvcametrics.WithRegisterer(reg))
+	m := nvcametrics.FromContext(ctx)
+	t.Cleanup(m.Destroy)
+	counter := func() float64 {
+		return testutil.ToFloat64(m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...))
+	}
+
+	qc, err := NewClientWithTokenFetcherURLAndHostOverride(ctx, srv.ClientURL(), "", "cluster",
+		&staticTokenFetcher{token: "token"}, TokenTransportPolicy{})
+	require.NoError(t, err)
+	c := qc.(*client)
+	t.Cleanup(c.nc.Close)
+
+	assert.Equal(t, float64(1), counter(), "the initial connect must count once")
+	var warnings []*log.Entry
+	for _, e := range hook.AllEntries() {
+		if e.Level == log.WarnLevel && strings.Contains(e.Message, "plaintext NATS") {
+			warnings = append(warnings, e)
+		}
+	}
+	require.Len(t, warnings, 1, "the initial connect must warn once")
+	assert.Equal(t, ip, warnings[0].Data["nats_host"])
+	assert.Equal(t, "cluster", warnings[0].Data["cluster_id"])
+
+	require.NoError(t, c.nc.ForceReconnect())
+	assert.Eventually(t, func() bool { return counter() == 2 }, 10*time.Second, 50*time.Millisecond,
+		"a reconnect sends the token again and must count")
+}
+
+func TestPlaintextRemoteHost(t *testing.T) {
+	ip := nonLoopbackIPv4(t)
+
+	t.Run("plaintext connection to a remote host", func(t *testing.T) {
+		srv := runRemoteLookingServer(t, ip, nil)
+		nc, err := nats.Connect(srv.ClientURL())
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		host, ok := plaintextRemoteHost(nc)
+		assert.True(t, ok)
+		assert.Equal(t, ip, host)
+	})
+
+	t.Run("nats URL upgraded to TLS by the server", func(t *testing.T) {
+		serverTLS, roots := selfSignedTLS(t, ip)
+		srv := runRemoteLookingServer(t, ip, serverTLS)
+		url := fmt.Sprintf("nats://%s:%d", ip, srv.Addr().(*net.TCPAddr).Port)
+		nc, err := nats.Connect(url, nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}))
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		_, ok := plaintextRemoteHost(nc)
+		assert.False(t, ok, "a TLS connection does not send the token in plaintext")
+	})
+
+	t.Run("plaintext connection to loopback", func(t *testing.T) {
+		srv := runRemoteLookingServer(t, "127.0.0.1", nil)
+		nc, err := nats.Connect(srv.ClientURL())
+		require.NoError(t, err)
+		t.Cleanup(nc.Close)
+		_, ok := plaintextRemoteHost(nc)
+		assert.False(t, ok)
+	})
 }

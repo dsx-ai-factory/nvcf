@@ -222,9 +222,14 @@ them outside the cluster. For a remote plaintext URL, NVCA does the following:
 
 | `natsRequireSecureTokenTransport` | `natsAllowPlaintextTokenAuth` | Result |
 | --- | --- | --- |
-| `false` (default) | any | Connects, logs a warning, and increments `nvca_nats_plaintext_token_transport_total`. |
+| `false` (default) | any | Connects. |
 | `true` | `false` (default) | Refuses to start the NATS client. The agent does not start. |
-| `true` | `true` | Connects, logs a warning, and increments the counter. |
+| `true` | `true` | Connects. |
+
+When NVCA connects, each connect or reconnect that is not TLS and goes to a
+host outside the cluster logs a warning and increments
+`nvca_nats_plaintext_token_transport_total`. A `nats://` URL that the server
+upgrades to TLS is not reported.
 
 `tls://` and `wss://` URLs are never affected. Use a `tls://` or `wss://`
 `natsURL` for a compute plane that reaches NATS through a gateway, and set

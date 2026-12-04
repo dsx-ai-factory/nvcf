@@ -348,8 +348,8 @@ type Metrics struct {
 	// Upstream (ICMS) request metrics
 	UpstreamRequestTotal *prometheus.CounterVec
 
-	// NATSPlaintextTokenTransportTotal counts NATS connects that send the
-	// cluster identity token in plaintext to a host outside the cluster.
+	// NATSPlaintextTokenTransportTotal counts NATS connects and reconnects
+	// established without TLS to a host outside the cluster.
 	NATSPlaintextTokenTransportTotal *prometheus.CounterVec
 
 	// Scheduler workload count metrics
@@ -916,8 +916,8 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 
 	m.NATSPlaintextTokenTransportTotal = promFactory.NewCounterVec(prometheus.CounterOpts{
 		Name: NATSPlaintextTokenTransportTotalMetricName,
-		Help: "Total number of NATS connects that send the cluster identity token in plaintext " +
-			"(nats:// or ws://) to a host outside the cluster.",
+		Help: "Total number of NATS connects and reconnects established without TLS to a host outside " +
+			"the cluster, each of which sent the cluster identity token in plaintext.",
 	}, getDefaultLabels())
 	m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...)
 

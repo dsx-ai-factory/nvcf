@@ -519,7 +519,7 @@ rate(nvca_upstream_request_total{operation="jwks-push", status="failure"}[10m]) 
 
 **Type:** Counter
 
-**Description:** Total number of NATS connects that send the cluster identity token in plaintext (`nats://` or `ws://`) to a host outside the cluster. NVCA increments it once per connect, together with a warning log, when the configured NATS URL is used for plaintext token authentication. It does not count reconnects. In-cluster service names (`*.svc`, `*.svc.cluster.local`) and loopback hosts are not counted.
+**Description:** Total number of NATS connections, initial connects and reconnects, that NVCA established without TLS to a host outside the cluster. NVCA sends its cluster identity token on every connect, so each count is one plaintext token transmission. NVCA logs a warning with each count. A `nats://` URL that the server upgrades to TLS is not counted, nor are in-cluster service names (`*.svc`, `*.svc.cluster.local`) and loopback hosts. A connect that fails before it is established is not counted.
 
 **Labels:** Default labels only.
 

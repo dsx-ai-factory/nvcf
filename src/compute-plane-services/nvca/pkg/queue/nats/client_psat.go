@@ -21,8 +21,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"net/url"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -70,21 +71,36 @@ func buildAuthCalloutToken(account, pluginName, jwt string) string {
 	return base64.RawURLEncoding.EncodeToString(jsonBytes)
 }
 
-// warnPlaintextTokenTransport reports, once per connect, that the cluster
-// identity token will be sent in plaintext to hosts outside the cluster.
-func warnPlaintextTokenTransport(ctx context.Context, clusterID string, hosts []string, policy TokenTransportPolicy) {
-	nvcametrics.FromContext(ctx).RecordNATSPlaintextTokenTransport()
+// plaintextRemoteHost returns the server host of an established connection
+// that is not TLS and goes to a host outside the cluster. The token was sent
+// in plaintext on such a connection. A nats:// URL that the server upgraded
+// to TLS does not count.
+func plaintextRemoteHost(nc *nats.Conn) (string, bool) {
+	u, err := url.Parse(nc.ConnectedUrl())
+	if err != nil || u.Hostname() == "" || isClusterLocalHost(u.Hostname()) {
+		return "", false
+	}
+	if _, err := nc.TLSConnectionState(); !errors.Is(err, nats.ErrConnectionNotTLS) {
+		return "", false
+	}
+	return u.Hostname(), true
+}
+
+// reportPlaintextTokenTransport logs a warning and increments the metric for
+// one connect or reconnect that sent the token in plaintext to host.
+func reportPlaintextTokenTransport(m *nvcametrics.Metrics, clusterID, host string, policy TokenTransportPolicy) {
+	m.RecordNATSPlaintextTokenTransport()
 	entry := log.WithFields(log.Fields{
 		"cluster_id":                   clusterID,
-		"nats_hosts":                   strings.Join(hosts, ","),
+		"nats_host":                    host,
 		"plaintext_token_auth_allowed": policy.AllowPlaintext,
 	})
 	if policy.AllowPlaintext {
-		entry.Warn("Sending the cluster identity token over plaintext NATS to a host outside the cluster " +
+		entry.Warn("Sent the cluster identity token over plaintext NATS to a host outside the cluster " +
 			"because plaintext token authentication is allowed; use a tls:// or wss:// NATS URL")
 		return
 	}
-	entry.Warn("Sending the cluster identity token over plaintext NATS to a host outside the cluster; " +
+	entry.Warn("Sent the cluster identity token over plaintext NATS to a host outside the cluster; " +
 		"use a tls:// or wss:// NATS URL, or set natsRequireSecureTokenTransport to refuse plaintext token transport")
 }
 
@@ -111,8 +127,10 @@ func NewClientWithTokenFetcherURL(ctx context.Context, natsURL, clusterID string
 
 // NewClientWithTokenFetcherURLAndHostOverride creates a JetStream-backed queue client for a configured NATS URL and optional TLS SNI host.
 // The token is a bearer credential. A plaintext nats:// or ws:// URL to a host
-// outside the cluster is used with a warning and a metric increment, or refused
-// when policy requires secure transport. See TokenTransportPolicy.
+// outside the cluster is refused when policy requires secure transport. See
+// TokenTransportPolicy. Otherwise each established connect or reconnect that
+// is not TLS and goes to such a host logs a warning and increments
+// nvca_nats_plaintext_token_transport_total.
 func NewClientWithTokenFetcherURLAndHostOverride(
 	ctx context.Context,
 	natsURL, natsHostOverride, clusterID string,
@@ -122,12 +140,8 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 	if fetcher == nil {
 		return nil, fmt.Errorf("token fetcher is required")
 	}
-	plaintextHosts, err := checkTokenTransport(natsURL, policy)
-	if err != nil {
+	if err := checkTokenTransport(natsURL, policy); err != nil {
 		return nil, err
-	}
-	if len(plaintextHosts) > 0 {
-		warnPlaintextTokenTransport(ctx, clusterID, plaintextHosts, policy)
 	}
 
 	// Pre-flight: verify the fetcher can produce a token before we dial NATS.
@@ -165,11 +179,19 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 		// configured URLs are used.
 		opts = append(opts, nats.IgnoreDiscoveredServers())
 	}
+	metrics := nvcametrics.FromContext(ctx)
+	reportIfPlaintext := func(nc *nats.Conn) {
+		if host, ok := plaintextRemoteHost(nc); ok {
+			reportPlaintextTokenTransport(metrics, clusterID, host, policy)
+		}
+	}
+	opts = append(opts, nats.ReconnectHandler(reportIfPlaintext))
 
 	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
+	reportIfPlaintext(nc)
 
 	js, err := jetstream.New(nc)
 	if err != nil {
