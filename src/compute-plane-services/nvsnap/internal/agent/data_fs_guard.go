@@ -21,6 +21,13 @@ package agent
 // single-disk node has no other place for the data, and nothing to gain by
 // refusing. A blocked agent serves /metrics, fails /health and /ready, and
 // runs nothing (ServeDataFSBlocked); --allow-data-on-image-fs lets it run.
+//
+// st_dev names a mounted filesystem, not a disk. On btrfs every subvolume
+// has its own st_dev, and on ZFS every dataset, though they share one pool's
+// space: data in another subvolume or dataset of the image filesystem's pool
+// passes this check while still competing for its space. The per-filesystem
+// sizes (nvsnap_agent_data_fs_bytes) show such a layout (equal sizes); the
+// layout check in docs/operate/INSTALL.md is the guard there.
 
 import (
 	"context"
@@ -29,6 +36,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -74,10 +82,11 @@ type DataFSCheck struct {
 	// DataDirs are the data directories, by their path in the agent
 	// container (the chart mounts each from the host).
 	DataDirs []DataDir
-	// ImageStorage are host paths of the configured runtime's image storage;
-	// those absent from the node are skipped. Only the configured runtime's:
-	// on a CRI-O node the chart's bundle hostPath creates /var/lib/containerd
-	// on the root disk, which is no image storage.
+	// ImageStorage are host paths that may hold runtime image storage
+	// (ImageStorageCandidates). One counts only if it exists and holds
+	// runtime storage (Holds): on a CRI-O node the chart's bundle hostPath
+	// creates a bare /var/lib/containerd on the root disk, which is none,
+	// while /var/lib/containers/storage is, whatever the chart says.
 	ImageStorage []string
 	// KubeletRoot is the kubelet's host root directory (/var/lib/kubelet).
 	KubeletRoot string
@@ -92,6 +101,44 @@ type DataFSCheck struct {
 	// Statfs returns the size and the space available to an unprivileged
 	// user of the filesystem holding path; nil uses statfs(2).
 	Statfs func(path string) (size, avail uint64, err error)
+	// Holds reports whether a directory holds runtime image storage; nil
+	// uses holdsRuntimeStorage.
+	Holds func(path string) bool
+}
+
+// wellKnownImageStorage are the image storage roots of containerd and
+// CRI-O, checked besides the configured one.
+var wellKnownImageStorage = []string{"/var/lib/containerd", "/var/lib/containers/storage"}
+
+// ImageStorageCandidates is the configured runtime storage path and the
+// well-known ones, without duplicates.
+func ImageStorageCandidates(configured string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range append([]string{configured}, wellKnownImageStorage...) {
+		if c := filepath.Clean(p); p != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// holdsRuntimeStorage reports whether dir holds a runtime's image storage:
+// containerd's io.containerd.* plugin directories, or containers/storage's
+// <driver>-images and <driver>-layers.
+func holdsRuntimeStorage(dir string) bool {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if strings.HasPrefix(n, "io.containerd.") || strings.HasSuffix(n, "-images") || strings.HasSuffix(n, "-layers") {
+			return true
+		}
+	}
+	return false
 }
 
 // DataFSVerdict is the outcome of CheckDataFS.
@@ -122,6 +169,10 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		stat = statDev
 	}
 	host := func(p string) string { return hostPath(c.HostRoot, p) }
+	holds := c.Holds
+	if holds == nil {
+		holds = holdsRuntimeStorage
+	}
 
 	imageDev := map[uint64]string{}
 	seen := map[string]bool{}
@@ -133,6 +184,8 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		seen[filepath.Clean(p)] = true
 		dev, err := stat(host(p))
 		switch {
+		case err == nil && !holds(host(p)):
+			// Exists, holds no runtime storage (a bare directory).
 		case err == nil:
 			if _, ok := imageDev[dev]; !ok {
 				imageDev[dev] = p
@@ -144,7 +197,7 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		}
 	}
 	if len(imageDev) == 0 && len(problems) == 0 {
-		problems = append(problems, fmt.Sprintf("no image storage directory found on the node (looked for %s under %s)",
+		problems = append(problems, fmt.Sprintf("no runtime image storage found on the node (looked in %s under %s)",
 			strings.Join(c.ImageStorage, ", "), c.HostRoot))
 	}
 
@@ -250,9 +303,13 @@ func ReportDataFSSizes(c DataFSCheck, log logrus.FieldLogger) {
 			break
 		}
 	}
+	holds := c.Holds
+	if holds == nil {
+		holds = holdsRuntimeStorage
+	}
 	for _, p := range c.ImageStorage {
-		if p != "" {
-			paths["image"] = hostPath(c.HostRoot, p)
+		if hp := hostPath(c.HostRoot, p); p != "" && holds(hp) {
+			paths["image"] = hp
 			break
 		}
 	}

@@ -28,7 +28,13 @@ import (
 type fakeFS struct {
 	dev  map[string]uint64
 	errs map[string]error
+	// bare are directories that exist but hold no runtime storage.
+	bare map[string]bool
 }
+
+func (f fakeFS) holds(p string) bool { return !f.bare[p] }
+
+func allHold(string) bool { return true }
 
 func (f fakeFS) stat(p string) (uint64, error) {
 	if err, ok := f.errs[p]; ok {
@@ -63,10 +69,11 @@ func gb300(extra map[string]uint64) fakeFS {
 func crioCheck(f fakeFS, dirs ...DataDir) DataFSCheck {
 	return DataFSCheck{
 		DataDirs:     dirs,
-		ImageStorage: []string{"/var/lib/containers/storage"},
+		ImageStorage: ImageStorageCandidates("/var/lib/containers/storage"),
 		KubeletRoot:  "/var/lib/kubelet",
 		HostRoot:     "/host",
 		Stat:         f.stat,
+		Holds:        f.holds,
 	}
 }
 
@@ -113,7 +120,7 @@ func TestCheckDataFS(t *testing.T) {
 			check: DataFSCheck{
 				DataDirs:     []DataDir{ckpt},
 				ImageStorage: []string{"/var/lib/containerd"},
-				KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
+				KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host", Holds: allHold,
 				Stat: fakeFS{dev: map[string]uint64{
 					"/host/var/lib/containerd":    devRoot,
 					"/host/var/lib/kubelet":       devRoot,
@@ -127,12 +134,45 @@ func TestCheckDataFS(t *testing.T) {
 			// (DirectoryOrCreate /var/lib/containerd/nvsnap-bundle) creates
 			// /var/lib/containerd on the root disk. Only the configured
 			// runtime's storage is image storage; that directory is not.
-			name: "only the configured runtime storage counts",
-			check: crioCheck(gb300(map[string]uint64{
-				"/host/var/lib/containerd":            devRoot,
-				"/var/lib/kubelet/nvsnap/model-cache": devRoot,
-			}), mcache),
+			name: "a runtime root holding no runtime storage does not count",
+			check: func() DataFSCheck {
+				f := gb300(map[string]uint64{
+					"/host/var/lib/containerd":            devRoot,
+					"/var/lib/kubelet/nvsnap/model-cache": devRoot,
+				})
+				f.bare = map[string]bool{"/host/var/lib/containerd": true}
+				return crioCheck(f, mcache)
+			}(),
 			wantResult: DataFSOK, wantReady: true,
+		},
+		{
+			// M2: a CRI-O node whose chart left containerdStorage at its
+			// containerd default (a bare /var/lib/containerd on the root
+			// disk, made by the bundle hostPath): the well-known CRI-O
+			// storage still counts, so an explicit model cache root on the
+			// image volume is caught.
+			name: "default containerdStorage on CRI-O still finds the image volume",
+			check: func() DataFSCheck {
+				f := gb300(map[string]uint64{
+					"/host/var/lib/containerd":               devRoot,
+					"/var/lib/containers/nvsnap-model-cache": devImage,
+				})
+				f.bare = map[string]bool{"/host/var/lib/containerd": true}
+				c := crioCheck(f, DataDir{Name: "model-cache", Path: "/var/lib/containers/nvsnap-model-cache"})
+				c.ImageStorage = ImageStorageCandidates("/var/lib/containerd")
+				return c
+			}(),
+			wantResult: DataFSOnImage, wantOn: []string{"model-cache"},
+		},
+		{
+			// Nothing holding runtime storage: the check cannot clear the data.
+			name: "no runtime storage anywhere blocks",
+			check: func() DataFSCheck {
+				f := gb300(nil)
+				f.bare = map[string]bool{"/host/var/lib/containers/storage": true}
+				return crioCheck(f, ckpt)
+			}(),
+			wantResult: DataFSUnknown,
 		},
 		{
 			name: "escape hatch runs with data on the image volume",
@@ -165,7 +205,7 @@ func TestCheckDataFS(t *testing.T) {
 			name: "no image storage on the node blocks",
 			check: DataFSCheck{
 				DataDirs: []DataDir{ckpt}, ImageStorage: []string{"/var/lib/rancher/containerd"},
-				KubeletRoot: "/var/lib/kubelet", HostRoot: "/host",
+				KubeletRoot: "/var/lib/kubelet", HostRoot: "/host", Holds: allHold,
 				Stat: fakeFS{dev: map[string]uint64{"/var/lib/nvsnap/checkpoints": devRoot, "/host/var/lib/kubelet": devRoot}}.stat,
 			},
 			wantResult: DataFSUnknown,
@@ -185,7 +225,7 @@ func TestCheckDataFS(t *testing.T) {
 			name: "unreadable kubelet root gives no shared exemption",
 			check: DataFSCheck{
 				DataDirs: []DataDir{ckpt}, ImageStorage: []string{"/var/lib/containerd"},
-				KubeletRoot: "/var/lib/kubelet", HostRoot: "/host",
+				KubeletRoot: "/var/lib/kubelet", HostRoot: "/host", Holds: allHold,
 				Stat: fakeFS{dev: map[string]uint64{
 					"/host/var/lib/containerd":    devRoot,
 					"/var/lib/nvsnap/checkpoints": devRoot,
@@ -350,6 +390,9 @@ func TestConfigDataDirs(t *testing.T) {
 // fs.ErrNotExist, which the walk to the parent relies on.
 func TestStatDevReal(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "io.containerd.content.v1.content"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	a, errA := statDev(dir)
 	b, errB := statExisting(statDev, dir+"/not/yet/created")
 	if errA != nil || errB != nil || a != b {
@@ -373,7 +416,7 @@ func TestStatDevReal(t *testing.T) {
 // root, not inside the agent container.
 func TestCheckDataFSResolvesHostSymlinksUnderHostRoot(t *testing.T) {
 	host := t.TempDir()
-	for _, d := range []string{"mnt/nvme/containerd", "var/lib/kubelet"} {
+	for _, d := range []string{"mnt/nvme/containerd/io.containerd.content.v1.content", "var/lib/kubelet"} {
 		if err := os.MkdirAll(filepath.Join(host, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -441,5 +484,37 @@ func TestReportDataFSSizes(t *testing.T) {
 	_ = metrics.DataFSSmallerThanImage.Write(&m)
 	if m.GetGauge().GetValue() != 0 {
 		t.Error("flag not cleared")
+	}
+}
+
+func TestImageStorageCandidates(t *testing.T) {
+	got := strings.Join(ImageStorageCandidates("/var/lib/rancher/k3s/agent/containerd"), ",")
+	if got != "/var/lib/rancher/k3s/agent/containerd,/var/lib/containerd,/var/lib/containers/storage" {
+		t.Errorf("candidates: %s", got)
+	}
+	if got := ImageStorageCandidates("/var/lib/containerd/"); len(got) != 2 {
+		t.Errorf("duplicate of a well-known root kept: %v", got)
+	}
+}
+
+func TestHoldsRuntimeStorage(t *testing.T) {
+	dir := t.TempDir()
+	if holdsRuntimeStorage(dir) {
+		t.Error("an empty directory holds runtime storage")
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "nvsnap-bundle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if holdsRuntimeStorage(dir) {
+		t.Error("a directory holding only nvsnap's bundle holds runtime storage")
+	}
+	for _, marker := range []string{"io.containerd.snapshotter.v1.overlayfs", "overlay-images"} {
+		d := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(d, marker), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !holdsRuntimeStorage(d) {
+			t.Errorf("%s: not recognised as runtime storage", marker)
+		}
 	}
 }

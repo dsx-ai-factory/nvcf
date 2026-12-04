@@ -334,13 +334,14 @@ func main() {
 	// The chart sets these through the environment, not flags, so that an
 	// older agent image, which has no such flags, ignores them instead of
 	// exiting on an unknown flag.
-	imageStorageDir := flag.String("image-storage-dir", envOr("NVSNAP_IMAGE_STORAGE_DIR", "/var/lib/containerd"),
+	fsEnv := dataFSEnvDefaults()
+	imageStorageDir := flag.String("image-storage-dir", fsEnv.imageStorage,
 		"Host path of the container runtime's image storage (containerd root, or /var/lib/containers/storage on CRI-O); env NVSNAP_IMAGE_STORAGE_DIR. The agent does not run while a data directory shares its filesystem, unless that is also the kubelet's.")
-	kubeletRootDir := flag.String("kubelet-root-dir", envOr("NVSNAP_KUBELET_ROOT_DIR", "/var/lib/kubelet"),
+	kubeletRootDir := flag.String("kubelet-root-dir", fsEnv.kubeletRoot,
 		"Host path of the kubelet's root directory; env NVSNAP_KUBELET_ROOT_DIR. Data on the image filesystem is accepted when the kubelet's filesystem is that one too (one disk for both).")
 	hostRootDir := flag.String("host-root", "/host",
 		"Where the host's / is mounted in the agent container; the image storage and kubelet root are read under it, their symlinks resolved within it.")
-	allowDataOnImageFS := flag.Bool("allow-data-on-image-fs", os.Getenv("NVSNAP_ALLOW_DATA_ON_IMAGE_FS") == "true",
+	allowDataOnImageFS := flag.Bool("allow-data-on-image-fs", fsEnv.allow,
 		"Run even if nvsnap data is on the container runtime's image filesystem; env NVSNAP_ALLOW_DATA_ON_IMAGE_FS=true. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
 
 	flag.Parse()
@@ -400,7 +401,7 @@ func main() {
 	// ready, so the pod shows why instead of restarting in a loop.
 	fsCheck := agent.DataFSCheck{
 		DataDirs:     config.DataDirs(),
-		ImageStorage: []string{*imageStorageDir},
+		ImageStorage: agent.ImageStorageCandidates(*imageStorageDir),
 		KubeletRoot:  *kubeletRootDir,
 		HostRoot:     *hostRootDir,
 		Allow:        *allowDataOnImageFS,
@@ -436,6 +437,21 @@ func main() {
 
 	if err := a.Run(ctx); err != nil {
 		log.WithError(err).Fatal("Agent failed")
+	}
+}
+
+// dataFSEnv is the data filesystem guard's settings from the environment,
+// the defaults of its flags.
+type dataFSEnv struct {
+	imageStorage, kubeletRoot string
+	allow                     bool
+}
+
+func dataFSEnvDefaults() dataFSEnv {
+	return dataFSEnv{
+		imageStorage: envOr("NVSNAP_IMAGE_STORAGE_DIR", "/var/lib/containerd"),
+		kubeletRoot:  envOr("NVSNAP_KUBELET_ROOT_DIR", "/var/lib/kubelet"),
+		allow:        os.Getenv("NVSNAP_ALLOW_DATA_ON_IMAGE_FS") == "true",
 	}
 }
 
