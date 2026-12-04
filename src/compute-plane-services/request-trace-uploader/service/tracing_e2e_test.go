@@ -208,15 +208,33 @@ type transportCatcher struct {
 
 func (c *transportCatcher) UseTransport(wrap telemetry.TransportWrapper) { *c.got = wrap }
 
+// pinnedRecorder records every span with fixed limits, so OTEL_TRACES_SAMPLER
+// or OTEL_SPAN_* settings in the environment cannot hide what a test checks.
+func pinnedRecorder(t *testing.T) (*tracetest.SpanRecorder, *sdktrace.TracerProvider) {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSpanProcessor(recorder),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithRawSpanLimits(sdktrace.SpanLimits{
+			AttributeValueLengthLimit:   -1,
+			AttributeCountLimit:         128,
+			EventCountLimit:             128,
+			LinkCountLimit:              128,
+			AttributePerEventCountLimit: 128,
+			AttributePerLinkCountLimit:  128,
+		}))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	return recorder, provider
+}
+
 // Each request on the extension's listener is a server span, a child of
 // the sender's W3C trace context, that the handler's own spans can join.
 // It carries the status class as the metric does, with an error status for
 // a 5xx, and only bounded attributes.
 func TestEachExtensionRequestIsAServerSpanWithItsStatus(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	recorder, provider := pinnedRecorder(t)
 	var handlerSawSpan atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /ok", func(w http.ResponseWriter, r *http.Request) {
@@ -289,9 +307,7 @@ func TestEachExtensionRequestIsAServerSpanWithItsStatus(t *testing.T) {
 // recorded, and the caller's vendor tracestate is dropped.
 func TestAnExtensionRequestSpanKeepsNoPanicTextOrTraceState(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
-	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	recorder, provider := pinnedRecorder(t)
 	const marker = "private-request-marker"
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /ok", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
