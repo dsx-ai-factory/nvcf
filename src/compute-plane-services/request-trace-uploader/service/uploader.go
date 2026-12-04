@@ -392,7 +392,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}
 	// Health binds first, so an extension address that overlaps it fails
 	// as an extension listener does, never health.
-	stopExtra := u.serveExtra()
+	stopExtra, refuseExtra := u.serveExtra()
 	server := newHTTPServer(u.cfg.HealthAddr, u.Handler())
 	serveErr := make(chan error, 1)
 	go func() {
@@ -423,6 +423,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 	err := u.health.Start(ctx, health.Step{Name: "open the spool", Run: u.start})
 	switch {
 	case errors.Is(err, errNotReady):
+		// Nothing is flushed without the spool, so the extension takes no
+		// more requests it would lose.
+		refuseExtra()
 		select {
 		case <-ctx.Done():
 			return nil
@@ -481,7 +484,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 		loops.Wait()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		u.stopExtension(flushCtx, stopExtra)
+		u.stopExtension(flushCtx, flushCtx, stopExtra)
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
@@ -492,8 +495,11 @@ func (u *Uploader) Run(ctx context.Context) error {
 	close(stop)
 	loops.Wait()
 	// The extension's requests finish and its last flush lands before the
-	// final intake, so what they wrote is read.
-	u.stopExtension(work, stopExtra)
+	// final intake, so what they wrote is read. Its requests get half the
+	// drain timeout, so the flush and the final intake keep the rest.
+	listenerCtx, stopListener := context.WithTimeout(work, u.cfg.DrainTimeout/2)
+	u.stopExtension(listenerCtx, work, stopExtra)
+	stopListener()
 	if err := u.drain(work); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))
 	}

@@ -260,9 +260,9 @@ Rate, errors and duration of the export path:
   `extra_listener_request.duration` (`status`), seconds: each request on an
   extension's second listener by status class (`1xx` to `5xx`, or `error`
   when the handler panicked, or returned without writing anything once the
-  drain timeout ran out and the listener began closing its connections),
-  including the `503` a request gets once the listener stops admitting
-  requests at shutdown. A request whose handler takes over the connection
+  listener's part of the drain timeout ran out and it began closing its
+  connections), including the `503` a request gets while the uploader
+  cannot start or once the listener stops admitting requests at shutdown. A request whose handler takes over the connection
   before sending a status, and then returns without a panic, is not
   counted.
 
@@ -354,8 +354,11 @@ none. An extension can set any of:
   `Done` runs after the journal records the segment as prepared or empty,
   at most once per record.
 - `Addr` and `Handler`: a second HTTP listener, served from startup until
-  the drain, before the final spool flush. A request still running when
-  the drain runs out is cut off and must return within a second.
+  the drain, before the final spool flush. When the spool cannot be
+  opened, it answers `503` from then on, since nothing it took would be
+  flushed. At the drain, requests in flight get half the drain timeout,
+  so the final flush and intake keep the rest; one still running then is
+  cut off and must return within a second.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. Each side prefix is a family of complete files, shipped and

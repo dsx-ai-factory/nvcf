@@ -38,13 +38,15 @@ type Extension struct {
 	MediaDecisions func(map[redact.Decision]int)
 	// Addr and Handler serve a second HTTP listener, apart from health, for
 	// the life of Run. It serves before the spool is opened, so requests
-	// sent while the uploader starts are not lost. At shutdown it stops
-	// taking requests and lets those in flight finish before the final
-	// Spool flush. A request still running when the drain runs out is cut
-	// off, which ends its context; its handler must then return within a
-	// second, or what it adds is not flushed. One that cannot serve is
-	// logged and counted, and the uploader runs without it. Set both or
-	// neither.
+	// sent while the uploader starts are not lost. When the spool cannot be
+	// opened, it answers 503 from then on, since nothing it took would be
+	// flushed. At shutdown it stops taking requests and lets those in
+	// flight finish, within half the drain timeout, before the final Spool
+	// flush, so the flush and the final intake keep the rest. A request
+	// still running then is cut off, which ends its context; its handler
+	// must then return within a second, or what it adds is not flushed.
+	// One that cannot serve is logged and counted, and the uploader runs
+	// without it. Set both or neither.
 	Addr    string
 	Handler http.Handler
 	// Spool writes side files to the spool for intake to read.
@@ -87,13 +89,14 @@ func checkExtension(cfg config.Config, ext Extension) error {
 	return nil
 }
 
-// serveExtra starts the extension's listener, if it has one, and returns
-// the function that stops it: it stops taking requests and waits, within
-// ctx, for those in flight. A listener that cannot serve is logged and
-// counted.
-func (u *Uploader) serveExtra() func(context.Context) {
+// serveExtra starts the extension's listener, if it has one. It returns
+// the function that stops it, which stops taking requests and waits,
+// within ctx, for those in flight, and the function that makes it refuse
+// new requests with 503 while it keeps serving. A listener that cannot
+// serve is logged and counted.
+func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 	if u.ext.Handler == nil {
-		return func(context.Context) {}
+		return func(context.Context) {}, func() {}
 	}
 	listener := u.extraLn
 	if listener == nil {
@@ -101,14 +104,14 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		if listener, err = net.Listen("tcp", u.ext.Addr); err != nil {
 			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
 			slog.Error("listen for the extension; running without it", "error", err)
-			return func(context.Context) {}
+			return func(context.Context) {}, func() {}
 		}
 	}
 	gate := &requestGate{}
-	// closed is set when the drain timeout runs out, just before the
-	// server closes the connections of requests still running. A handler
-	// that returns without writing from then on is counted as an error:
-	// its connection is closed or about to be.
+	// closed is set when the listener's stop deadline passes, just before
+	// the server closes the connections of requests still running. A
+	// handler that returns without writing from then on is counted as an
+	// error: its connection is closed or about to be.
 	var closed atomic.Bool
 	handler := u.ext.Handler
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +149,7 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		}
 	}()
 	stopped := false
+	refuse = func() { gate.closeAndWait(0) }
 	return func(ctx context.Context) {
 		if stopped {
 			return
@@ -164,7 +168,7 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		// connection got past the server's own shutdown check.
 		gate.closeAndWait(0)
 		cutOff()
-	}
+	}, refuse
 }
 
 // recordExtraRequest counts and times one request on the extension's
@@ -234,7 +238,7 @@ func (w *statusWriter) commit() {
 
 // class is the committed status class. A handler that wrote nothing gets
 // the server's implicit 200, unless the listener had begun closing
-// connections at the drain timeout: error. A request context that ended
+// connections at its stop deadline: error. A request context that ended
 // for another reason, such as a client that stopped sending, still gets
 // the 200.
 func (w *statusWriter) class(closed bool) string {
@@ -251,11 +255,12 @@ func (w *statusWriter) class(closed bool) string {
 const handlerGrace = time.Second
 
 // stopExtension stops the extension's listener, letting its requests
-// finish within ctx, then flushes its spool task once more.
-func (u *Uploader) stopExtension(ctx context.Context, stopExtra func(context.Context)) {
-	stopExtra(ctx)
+// finish within stopCtx, then flushes its spool task once more within
+// flushCtx.
+func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context)) {
+	stopExtra(stopCtx)
 	if u.ext.Spool != nil {
-		_ = u.flushSpool(ctx)
+		_ = u.flushSpool(flushCtx)
 	}
 }
 

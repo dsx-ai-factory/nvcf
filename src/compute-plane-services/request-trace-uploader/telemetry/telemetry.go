@@ -142,10 +142,10 @@ const (
 	// ExtraListenerRequests and ExtraListenerRequestDuration count and time
 	// each request on a linked module's listener by status class (1xx to
 	// 5xx, or error when the handler panicked, or returned without writing
-	// anything once the drain timeout ran out and the listener began closing
-	// its connections), including the 503 a request gets once the listener
-	// stops admitting requests at shutdown: the rate, errors and duration of
-	// that path. A request whose handler takes over the connection before
+	// anything once the listener's part of the drain timeout ran out and it
+	// began closing its connections), including the 503 a request gets
+	// while the uploader cannot start or once the listener stops admitting
+	// requests at shutdown: the rate, errors and duration of that path. A request whose handler takes over the connection before
 	// sending a status, and then returns without a panic, is not counted.
 	ExtraListenerRequests        = "extra_listener_requests"
 	ExtraListenerRequestDuration = "extra_listener_request.duration"

@@ -19,8 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
@@ -523,5 +525,136 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+// An uploader whose journal cannot be read never flushes, so its extension
+// listener refuses requests with a retryable 503 instead of accepting what
+// it would lose.
+func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	segments := filepath.Join(spool.Dir, "request-trace-uploader-state", "segments")
+	if err := os.MkdirAll(segments, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(segments, "no-segment-name.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hook", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "liveness", func() bool { return statusOf(base+"/livez") == http.StatusOK })
+	waitFor(t, "the extension to refuse requests", func() bool {
+		return statusOf(extraURL+"/hook") == http.StatusServiceUnavailable
+	})
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+}
+
+// queueTask is a spool task that writes the records its handler queued as
+// a side file, and writes nothing once its context has ended, as a task
+// that honours cancellation does.
+type queueTask struct {
+	dir     string
+	mu      sync.Mutex
+	pending []string
+	skipped atomic.Int32
+}
+
+func (q *queueTask) add(line string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pending = append(q.pending, line)
+}
+
+func (q *queueTask) Sweep(context.Context) error { return nil }
+
+func (q *queueTask) Flush(ctx context.Context) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		q.skipped.Add(1)
+		return err
+	}
+	w, err := segment.NewSideWriter(q.dir, testSidePrefix)
+	if err != nil {
+		return err
+	}
+	raw := make([][]byte, 0, len(q.pending))
+	for _, line := range q.pending {
+		raw = append(raw, []byte(line))
+	}
+	if _, err := w.Write(raw); err != nil {
+		return err
+	}
+	q.pending = nil
+	return nil
+}
+
+func (q *queueTask) FlushInterval() time.Duration { return time.Hour }
+
+// A handler still running at shutdown leaves time for the final flush and
+// the drain: what it queued once cut off is written and submitted.
+func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
+	spool, _ := spoolWith(t)
+	task := &queueTask{dir: spool.Dir}
+	started := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		task.add(uploadertest.RequestEnd("late", 1))
+	})
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{
+		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+		Exports:         true,
+		MaxBatchFiles:   16,
+	})
+	exporter := newCapture(t, fake)
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, exporter, service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	posted := blockedPost(t, extraURL+"/hook")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not start")
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-posted
+	if n := task.skipped.Load(); n > 0 {
+		t.Errorf("the final flush ran %d times on an ended context", n)
+	}
+	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"late"`) }) {
+		t.Errorf("exported %v, want the record the cut-off handler queued", exporter.exported())
 	}
 }
