@@ -321,7 +321,7 @@ type requestGate struct {
 func (g *requestGate) open() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.opened = !g.closed
+	g.opened = !g.closed && g.stop.Err() == nil
 }
 
 func (g *requestGate) enter() bool {

@@ -23,6 +23,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
@@ -640,11 +641,17 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// The uploader names itself in the lock file when it takes the lock,
-	// just before it reads the journal.
-	waitFor(t, "the uploader to take the lock", func() bool {
-		owner, err := os.ReadFile(filepath.Join(state, "lock"))
-		return err == nil && len(owner) > 0 && !strings.Contains(string(owner), "old-uploader")
+	// Startup has failed once the uploader let the lock go again: a probe
+	// then takes it and finds the journal unreadable, as the uploader did.
+	waitFor(t, "startup to fail on the journal", func() bool {
+		probe, err := journalfs.Open(context.Background(), journalfs.Config{
+			SpoolDir: spool.Dir, StateDir: state, Holder: "probe", LockWait: time.Millisecond,
+		}, journalfs.Options{})
+		if err == nil {
+			_ = probe.Close()
+			t.Fatal("the probe read the journal the uploader could not")
+		}
+		return journal.NotReadyReason(err) != ""
 	})
 	post("after startup failed")
 	cancel()

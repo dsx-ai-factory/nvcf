@@ -375,7 +375,7 @@ extension can set any of:
   spool flush follows, before the final intake, without waiting for a
   backend call in progress. A `2xx` means a flush will run, not that the
   data is on disk: a crash before the next flush, or a flush that fails,
-  loses it.
+  can lose it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. Each side prefix is a family of complete files, shipped and
