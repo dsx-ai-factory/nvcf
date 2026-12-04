@@ -476,6 +476,9 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
 struct devname { char pci[256], name[IBV_SYSFS_NAME_MAX]; };
 static struct devname cap_devs[NVSNAP_IBV_MAX_DEVS];  /* at the last release */
 static int n_cap_devs, cap_order_known;
+/* An attempt of this restore matched devices by position: every retry does
+ * too, until the next release (a device back by then changes nothing). */
+static int by_pos_kept;
 
 static int devname_cmp(const void *a, const void *b)
 {
@@ -1321,6 +1324,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     int bad = 0, nd = 0;
     struct ibv_device **l = R.get_device_list(&nd);
     n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_order_known) : 0;
+    by_pos_kept = 0;
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
@@ -1490,8 +1494,23 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * device, also one a failed attempt already opened (by position), so a
      * retry does not open the rest by name onto a device already taken. */
     for (int i = 0; i < n_ctxs; i++) by_pos |= !(l && find_dev(l, nd, ctxs[i]->cap));
+    by_pos |= by_pos_kept;
+    if (by_pos) by_pos_kept = 1;
     if (by_pos && l) n_now = dev_order(l, nd, now, &known);
     known = known && cap_order_known;
+    /* A device an earlier attempt opened must still be the one at its
+     * position: the devices changed between the attempts otherwise. */
+    for (int i = 0; i < n_ctxs && by_pos && !bad; i++) {
+        struct vctx *c = ctxs[i];
+        if (!c->real) continue;
+        const char *name = reopen_name(c, now, n_now, by_pos, known, reply, n);
+        if (!name) bad = 1;
+        else if (strcmp(name, c->cur)) {
+            snprintf(reply, n, "err RDMA device %s was opened on %s by an earlier attempt of this restore, and %s is at "
+                     "its position now: the devices changed between attempts", c->cap, c->cur, name);
+            bad = 1;
+        }
+    }
     for (int i = 0; i < n_ctxs && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (c->real) continue;

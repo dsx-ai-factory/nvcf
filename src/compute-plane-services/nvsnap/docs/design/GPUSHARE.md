@@ -546,8 +546,10 @@ each one opens on the device at the same position among the process's
 devices, in PCI address order, that it had at `release`; `load` replies,
 for example, `rdma_vf_rail0 on rdma_vf_rail2` (substitutions that do not
 fit the reply are counted: `..., and 3 more`). The mapping holds for the
-whole restore: a retried `load` opens the remaining devices by the same
-positions. A process with fewer devices than at `release` cannot restore
+whole restore: once an attempt matches by position, every retry does
+until the next `release`, and a retry fails if a device an earlier
+attempt opened is no longer the one at its position (the devices changed
+between attempts). A process with fewer devices than at `release` cannot restore
 one past the end. When sysfs gives some devices a PCI address and not
 others (at `release` or at `load`), their order is unknown, and a device
 that is not there by name fails the restore. With no address for any

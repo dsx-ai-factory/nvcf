@@ -507,11 +507,13 @@ int main(int argc, char **argv)
         move();
         if (round == 0 && !strcmp(pod, "renamed")) nics("nicB", "nicA", 2);
         if (round == 0 && !strcmp(pod, "fewer")) nics("nicB", "nicA", 1);
-        if (round == 0 && !strcmp(pod, "kept")) {
+        if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned"))) {
             nics("fake1", "nicC", 2);
             fail_open("nicC");
             int r = restore(rep, sizeof(rep));
             printf("round=0 first: %d %s\n", r, rep);
+            /* "returned": before the retry fake0 is back and nicC gone. */
+            if (!strcmp(pod, "returned")) nics("fake0", "fake1", 2);
         }
         if (restore(rep, sizeof(rep))) { printf("restore: %s\n", rep); return 1; }
         printf("round=%d restored: %s\n", round, rep);
@@ -1867,6 +1869,15 @@ class Ibv(unittest.TestCase):
         self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on fake1, fake1 on nicC\n", p.stdout)
         done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
         self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_retry_after_the_devices_changed_fails(self):
+        # The first attempt opened fake0 on fake1 by position; fake0 is back
+        # for the retry. By name, fake1 would open on fake1 as well (two
+        # devices on one NIC); by the kept positions fake0 belongs on fake0.
+        p = self.app("returned")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and "
+                      "fake0 is at its position now: the devices changed between attempts", p.stdout)
 
     def test_restore_reply_counts_the_substitutions_it_cannot_list(self):
         out = self.probe("manymoves")
