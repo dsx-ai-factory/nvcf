@@ -164,12 +164,55 @@ func (r *Reconciler) doCleanupModelCacheNVMesh(ctx context.Context, st *nvcav1ne
 	return reconcile.Result{}, errors.Join(realErrs...)
 }
 
+// ownsInitObjects reports whether st may delete the init objects of its cache
+// handle. The handle depends only on the model list, so every request that names
+// the same models shares one writer job, lease and claim. Only the request that
+// holds the init lease runs that writer, so a teardown or failure of any other
+// request must leave the objects alone. A missing or unheld lease means no
+// writer is in flight and the objects are free to remove. A request waiting on
+// a holder that is removed takes the lease over but does not restart the
+// download: it fails with a job-not-found error and its function continues
+// without a cache. That limit predates this check and is not changed here.
+func (r *Reconciler) ownsInitObjects(ctx context.Context, st *nvcav1new.StorageRequest) (bool, error) {
+	lease := &coordv1.Lease{}
+	key := client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: buildInitLeaseName(st.Spec.ModelCache.CacheHandle)}
+	if err := r.Client.Get(ctx, key, lease); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	holder := lease.Spec.HolderIdentity
+	return holder == nil || *holder == st.Spec.ICMSRequestName, nil
+}
+
 // cleanupInitModelCache deletes the init objects (job, pods, lease, pull
-// secrets, writer PV/PVC) for the request's cache handle. retainWriterPVC
-// keeps the writer RW PVC and its volume: the shared-FS backend retains the
-// bound writer claim as the durable populated marker, but its init job and
-// lease still must not accumulate per cache handle.
+// secrets, writer PV/PVC) for the request's cache handle, but only when the
+// request owns them (see ownsInitObjects). retainWriterPVC keeps the writer RW
+// PVC and its volume: the shared-FS backend retains the bound writer claim as
+// the durable populated marker, but its init job and lease still must not
+// accumulate per cache handle. A claim already stamped populated is always
+// kept, because it is shared with every function that uses the cache and only
+// the idle garbage collector may reclaim it.
 func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
+	log := logf.FromContext(ctx)
+
+	owns, err := r.ownsInitObjects(ctx, st)
+	if err != nil {
+		log.Error(err, "Failed to read the init lease, manual cleanup may be needed")
+		return []error{err}
+	}
+	if !owns {
+		log.V(1).Info("Another request holds the init lease for this cache handle, leaving its init objects")
+		return nil
+	}
+	return r.removeInitObjects(ctx, st, retainWriterPVC)
+}
+
+// removeInitObjects deletes the init objects without checking ownership. Call it
+// only from the lease holder, such as the writer success path, which has just
+// acquired the lease and must not skip cleanup because of a lease read error.
+func (r *Reconciler) removeInitObjects(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
 	log := logf.FromContext(ctx)
 
 	log.V(1).Info("Cleaning up model cache init objects", "retainWriterPVC", retainWriterPVC)
@@ -236,7 +279,11 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 		case 0:
 		case 1:
 			pvc := pvcList.Items[0]
-			if pvc.DeletionTimestamp == nil {
+			if pvc.Labels[cachePopulatedLabelKey] == cachePopulatedLabelValue {
+				// Populated and shared by every function on this handle; the
+				// idle garbage collector reclaims it once nothing references it.
+				log.V(1).Info("Keeping populated model cache RW PVC", "pvc", pvc.Name)
+			} else if pvc.DeletionTimestamp == nil {
 				// Delete the RW PVC only once its volume has detached, but NEVER block
 				// the single reconcile worker polling for it: a single-shot check that
 				// returns a requeue sentinel when still attached (see isVolumeDetached).
