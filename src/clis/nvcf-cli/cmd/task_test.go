@@ -26,8 +26,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +35,7 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"nvcf-cli/internal/client"
 )
 
 // --- Command Structure ------------------------------------------------------
@@ -66,6 +67,41 @@ func TestTaskCommandStructure(t *testing.T) {
 		}
 	})
 
+}
+
+func TestPrintTaskCreateResultIncludesGPUAndCreatedAt(t *testing.T) {
+	resp := &client.TaskResponse{Task: client.TaskDto{
+		ID: "task-123", Name: "example-task", Status: "QUEUED",
+		GpuSpecification: &client.GpuSpecificationDto{GPU: "H100", InstanceType: "A100.1x"},
+		CreatedAt:        "2026-12-02T10:00:00Z",
+	}}
+
+	oldStdout := os.Stdout
+	readEnd, writeEnd, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = writeEnd
+	t.Cleanup(func() {
+		os.Stdout = oldStdout
+		_ = writeEnd.Close()
+		_ = readEnd.Close()
+	})
+
+	printTaskCreateResult(resp)
+	require.NoError(t, writeEnd.Close())
+	os.Stdout = oldStdout
+	output, err := io.ReadAll(readEnd)
+	require.NoError(t, err)
+	require.NoError(t, readEnd.Close())
+
+	for _, line := range []string{
+		"Task ID: task-123",
+		"Name: example-task",
+		"Status: QUEUED",
+		"GPU: H100 (A100.1x)",
+		"Created: 2026-12-02T10:00:00Z",
+	} {
+		assert.Contains(t, string(output), line)
+	}
 }
 
 func TestTaskCreateCommandFlagSurface(t *testing.T) {
@@ -523,6 +559,84 @@ func TestRunTaskListEmptyAndJSONOutput(t *testing.T) {
 	}
 }
 
+func TestTaskCommandsWrapAPIErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		wantError  string
+		run        func() error
+		setupFlags func()
+	}{
+		{name: "list", path: "/v1/nvct/tasks", wantError: "failed to list tasks", run: func() error { return runTaskList(taskListCmd, nil) }},
+		{name: "get", path: "/v1/nvct/tasks/task-test", wantError: "failed to get task", run: func() error { return runTaskGet(taskGetCmd, []string{"task-test"}) }, setupFlags: func() { taskGetFlags.timeoutSeconds = 1 }},
+		{name: "cancel", path: "/v1/nvct/tasks/task-test/cancel", wantError: "failed to cancel task", run: func() error { return runTaskCancel(taskCancelCmd, []string{"task-test"}) }},
+		{name: "events", path: "/v1/nvct/tasks/task-test/events", wantError: "failed to get task events", run: func() error { return runTaskEvents(taskEventsCmd, []string{"task-test"}) }, setupFlags: func() { taskPaginationFlags.timeoutSeconds = 1 }},
+		{name: "results", path: "/v1/nvct/tasks/task-test/results", wantError: "failed to get task results", run: func() error { return runTaskResults(taskResultsCmd, []string{"task-test"}) }, setupFlags: func() { taskResultsPaginationFlags.timeoutSeconds = 1 }},
+		{name: "delete", path: "/v1/nvct/tasks/task-test", wantError: "failed to delete task", run: func() error { return runTaskDelete(taskDeleteCmd, []string{"task-test"}) }},
+		{name: "update secrets", path: "/v1/nvct/secrets/tasks/task-test", wantError: "failed to update task secrets", run: func() error { return runTaskUpdateSecrets(taskUpdateSecretsCmd, []string{"task-test"}) }, setupFlags: func() { taskUpdateSecretsFlags.secrets = []string{"API_TOKEN=test"} }},
+	}
+	oldCfgFile := cfgFile
+	oldStateManager, oldStateManagerKey := configStateManager, configStateManagerKey
+	oldListFlags, oldGetFlags := taskListFlags, taskGetFlags
+	oldPaginationFlags, oldResultsFlags := taskPaginationFlags, taskResultsPaginationFlags
+	oldSecretsFlags := taskUpdateSecretsFlags
+	oldJSONOutput := jsonOutput
+	t.Cleanup(func() {
+		cfgFile = oldCfgFile
+		configStateManager, configStateManagerKey = oldStateManager, oldStateManagerKey
+		taskListFlags, taskGetFlags = oldListFlags, oldGetFlags
+		taskPaginationFlags, taskResultsPaginationFlags = oldPaginationFlags, oldResultsFlags
+		taskUpdateSecretsFlags = oldSecretsFlags
+		jsonOutput = oldJSONOutput
+		viper.Reset()
+	})
+	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
+	configStateManager, configStateManagerKey = nil, ""
+	jsonOutput = false
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.path, r.URL.Path)
+				http.Error(w, "request rejected", http.StatusInternalServerError)
+			}))
+			defer server.Close()
+			viper.Reset()
+			viper.Set("base_nvct_url", server.URL)
+			viper.Set("base_grpc_url", "localhost:50051")
+			viper.Set("api_key", "test-function-api-key")
+			viper.Set("nvct_api_key", "test-task-api-key")
+			taskListFlags = struct {
+				limit          int
+				status, cursor string
+			}{}
+			taskGetFlags = struct {
+				includeSecrets bool
+				timeoutSeconds int
+			}{}
+			taskPaginationFlags = struct {
+				limit          int
+				cursor         string
+				timeoutSeconds int
+			}{}
+			taskResultsPaginationFlags = struct {
+				limit          int
+				cursor         string
+				timeoutSeconds int
+			}{}
+			taskUpdateSecretsFlags = struct {
+				inputFile string
+				secrets   []string
+			}{}
+			if tt.setupFlags != nil {
+				tt.setupFlags()
+			}
+			err := tt.run()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, tt.wantError)
+		})
+	}
+}
+
 func TestRunTaskGetFormatsDetailedTask(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/v1/nvct/tasks/task-get-details", r.URL.Path)
@@ -951,6 +1065,88 @@ func TestRunTaskCreateRequiredFieldValidation(t *testing.T) {
 	}
 }
 
+func TestRunTaskCreateOptionalFields(t *testing.T) {
+	var got map[string]interface{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/v1/nvct/tasks", r.URL.Path)
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"task":{"id":"task-created-123","name":"coverage-task","status":"QUEUED"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	oldFlags, oldJSONOutput := taskCreateFlags, jsonOutput
+	oldCfgFile, oldManager, oldManagerKey := cfgFile, configStateManager, configStateManagerKey
+	oldViper := viper.AllSettings()
+	t.Cleanup(func() {
+		taskCreateFlags, jsonOutput = oldFlags, oldJSONOutput
+		cfgFile, configStateManager, configStateManagerKey = oldCfgFile, oldManager, oldManagerKey
+		viper.Reset()
+		for k, v := range oldViper {
+			viper.Set(k, v)
+		}
+	})
+	viper.Reset()
+	viper.Set("base_nvct_url", server.URL)
+	viper.Set("base_grpc_url", "localhost:50051")
+	viper.Set("nvct_api_key", "test-task-api-key")
+	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
+	configStateManager, configStateManagerKey = nil, ""
+	jsonOutput = true
+
+	input := `{"name":"coverage-task","gpuSpecification":{"gpu":"H100","instanceType":"GPU.H100_1x","helmValidationPolicy":{"name":"policy","extraKubernetesTypes":[{"group":"example.io","version":"v1","kind":"Widget"}]}},"models":[{"name":"model","version":"1","uri":"s3://models/model"}],"resources":[{"name":"resource","version":"2","uri":"s3://resources/data"}],"secrets":[{"name":"API_TOKEN","value":"secret-value"}],"telemetries":{"logsTelemetryId":"logs-id","metricsTelemetryId":"metrics-id","tracesTelemetryId":"traces-id"}}`
+	inputPath := filepath.Join(t.TempDir(), "task.json")
+	require.NoError(t, os.WriteFile(inputPath, []byte(input), 0o600))
+	taskCreateFlags = struct {
+		inputFile                      string
+		name                           string
+		gpu                            string
+		instanceType                   string
+		backend                        string
+		clusters                       []string
+		containerImage                 string
+		containerArgs                  string
+		containerEnvironment           []string
+		tags                           []string
+		description                    string
+		maxRuntimeDuration             string
+		maxQueuedDuration              string
+		terminationGracePeriodDuration string
+		resultHandlingStrategy         string
+		resultsLocation                string
+		helmChart                      string
+		logsTelemetryId                string
+		metricsTelemetryId             string
+		tracesTelemetryId              string
+		models                         []string
+		resources                      []string
+		secrets                        []string
+	}{inputFile: inputPath}
+	stdout, writer, err := os.Pipe()
+	require.NoError(t, err)
+	oldStdout := os.Stdout
+	os.Stdout = writer
+	t.Cleanup(func() { os.Stdout = oldStdout })
+	require.NoError(t, runTaskCreate(&cobra.Command{}, nil))
+	require.NoError(t, writer.Close())
+	os.Stdout = oldStdout
+	output, err := io.ReadAll(stdout)
+	require.NoError(t, err)
+	require.NoError(t, stdout.Close())
+	assert.Contains(t, string(output), "task-created-123")
+	assert.Contains(t, string(output), "coverage-task")
+	assert.Equal(t, "coverage-task", got["name"])
+	assert.NotEmpty(t, got["models"])
+	assert.NotEmpty(t, got["resources"])
+	assert.Equal(t, "API_TOKEN", got["secrets"].([]interface{})[0].(map[string]interface{})["name"])
+	assert.Equal(t, "secret-value", got["secrets"].([]interface{})[0].(map[string]interface{})["value"])
+	assert.Equal(t, "logs-id", got["telemetries"].(map[string]interface{})["logsTelemetryId"])
+	policy := got["gpuSpecification"].(map[string]interface{})["helmValidationPolicy"].(map[string]interface{})
+	assert.Equal(t, "policy", policy["name"])
+	assert.Equal(t, "Widget", policy["extraKubernetesTypes"].([]interface{})[0].(map[string]interface{})["kind"])
+}
+
 func TestTaskCommandOutputBranches(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1030,4 +1226,98 @@ func TestTaskCommandOutputBranches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTaskEmptyPagesAndDeleteClearsState(t *testing.T) {
+	var requestMu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestMu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		requestMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/nvct/tasks/task-empty/events", "GET /v1/nvct/tasks/task-empty/results":
+			_, _ = w.Write([]byte(`{}`))
+		case "DELETE /v1/nvct/tasks/task-empty":
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	oldCfgFile, oldManager, oldManagerKey := cfgFile, configStateManager, configStateManagerKey
+	oldSettings := viper.AllSettings()
+	oldJSONOutput, oldStdout := jsonOutput, os.Stdout
+	oldEventsFlags, oldResultsFlags := taskPaginationFlags, taskResultsPaginationFlags
+	originalStateManager := GetStateManagerForCurrentCommand()
+	originalState := *originalStateManager.GetState()
+	t.Cleanup(func() {
+		cfgFile, configStateManager, configStateManagerKey = oldCfgFile, oldManager, oldManagerKey
+		*originalStateManager.GetState() = originalState
+		jsonOutput, os.Stdout = oldJSONOutput, oldStdout
+		taskPaginationFlags, taskResultsPaginationFlags = oldEventsFlags, oldResultsFlags
+		viper.Reset()
+		for key, value := range oldSettings {
+			viper.Set(key, value)
+		}
+	})
+
+	viper.Reset()
+	viper.Set("base_nvct_url", server.URL)
+	viper.Set("base_grpc_url", "localhost:50051")
+	viper.Set("nvct_api_key", "test-task-api-key")
+	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
+	configStateManager, configStateManagerKey = nil, ""
+	jsonOutput = false
+	taskPaginationFlags = struct {
+		limit          int
+		cursor         string
+		timeoutSeconds int
+	}{}
+	taskResultsPaginationFlags = struct {
+		limit          int
+		cursor         string
+		timeoutSeconds int
+	}{}
+
+	cases := []struct {
+		name   string
+		invoke func() error
+		want   string
+	}{
+		{name: "empty events", invoke: func() error { return runTaskEvents(taskEventsCmd, []string{"task-empty"}) }, want: "No events found."},
+		{name: "empty results", invoke: func() error { return runTaskResults(taskResultsCmd, []string{"task-empty"}) }, want: "No results found."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readEnd, writeEnd, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writeEnd
+			err = tc.invoke()
+			closeErr := writeEnd.Close()
+			os.Stdout = oldStdout
+			output, readErr := io.ReadAll(readEnd)
+			_ = readEnd.Close()
+			require.NoError(t, err)
+			require.NoError(t, closeErr)
+			require.NoError(t, readErr)
+			assert.Contains(t, string(output), tc.want)
+		})
+	}
+
+	manager := GetStateManagerForCurrentCommand()
+	manager.SetTask("task-empty", "empty-task")
+	require.NoError(t, manager.Save())
+	require.NoError(t, runTaskDelete(taskDeleteCmd, []string{"task-empty"}))
+	assert.Empty(t, GetCurrentState().TaskID)
+	requestMu.Lock()
+	gotRequests := append([]string(nil), requests...)
+	requestMu.Unlock()
+	assert.Equal(t, []string{
+		"GET /v1/nvct/tasks/task-empty/events",
+		"GET /v1/nvct/tasks/task-empty/results",
+		"DELETE /v1/nvct/tasks/task-empty",
+	}, gotRequests)
 }

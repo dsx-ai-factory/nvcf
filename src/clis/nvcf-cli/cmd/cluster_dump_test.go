@@ -298,3 +298,42 @@ func TestClusterDump_BundleDirectory(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, json.Valid(data), "dump.json must be valid JSON")
 }
+
+func TestDumpCollectorBuildsIsolatedPlaneClients(t *testing.T) {
+	for _, mode := range []string{"control", "both", "compute", "missing context"} {
+		t.Run(mode, func(t *testing.T) {
+			resetDumpFlags(t)
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			content := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\ncontexts:\n- name: control\n  context:\n    cluster: fixture\n    user: fixture\n- name: compute\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: control\nusers:\n- name: fixture\n  user: {}\n"
+			require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly = "control", "", false
+			dumpInclude, dumpRedact, dumpLogTail, dumpMaxLogBytes = nil, "secrets", 10, 1024
+			if mode == "both" {
+				dumpComputePlaneCtx = "compute"
+			}
+			if mode == "compute" {
+				dumpComputeOnly, dumpComputePlaneCtx = true, "compute"
+			}
+			if mode == "missing context" {
+				dumpControlPlaneCtx = "missing"
+			}
+			got, err := loadDumpCollector()
+			if mode == "missing context" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			if mode != "compute" {
+				require.NotNil(t, got.Control)
+				assert.Equal(t, "control", got.Control.Context)
+			} else {
+				assert.Nil(t, got.Control)
+			}
+			if mode == "both" || mode == "compute" {
+				require.NotNil(t, got.Compute)
+				assert.Equal(t, "compute", got.Compute.Context)
+			}
+		})
+	}
+}

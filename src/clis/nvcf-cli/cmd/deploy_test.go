@@ -274,6 +274,22 @@ func TestLoadDeployConfig(t *testing.T) {
 	})
 }
 
+func TestLoadDeployConfigInputFileReadError(t *testing.T) {
+	previousInputFile := deployFlags.inputFile
+	t.Cleanup(func() { deployFlags.inputFile = previousInputFile })
+
+	inputFile := filepath.Join(t.TempDir(), "missing-deploy.json")
+	deployFlags.inputFile = inputFile
+
+	_, err := loadDeployConfig(&cobra.Command{})
+	if err == nil {
+		t.Fatal("loadDeployConfig succeeded for a missing input file")
+	}
+	if !strings.Contains(err.Error(), "failed to read input file") || !strings.Contains(err.Error(), inputFile) {
+		t.Fatalf("loadDeployConfig() error = %q, want read failure naming %q", err, inputFile)
+	}
+}
+
 func TestLoadDeployConfigChangedFlags(t *testing.T) {
 	previousFlags := deployFlags
 	t.Cleanup(func() { deployFlags = previousFlags })
@@ -613,6 +629,100 @@ func TestRunDeployUpdateHTTPPaths(t *testing.T) {
 			}
 			if patchSeen != tc.wantPatch {
 				t.Errorf("PATCH seen = %t, want %t", patchSeen, tc.wantPatch)
+			}
+		})
+	}
+}
+
+func TestRunDeployRemovePaths(t *testing.T) {
+	previousSettings := viper.GetViper().AllSettings()
+	previousFunctionID, previousVersionID := deployRemoveFunctionID, deployRemoveVersionID
+	t.Cleanup(func() {
+		viper.Reset()
+		for key, value := range previousSettings {
+			viper.Set(key, value)
+		}
+		deployRemoveFunctionID, deployRemoveVersionID = previousFunctionID, previousVersionID
+	})
+
+	cases := []struct {
+		name       string
+		functionID string
+		versionID  string
+		status     int
+		body       string
+		wantErr    string
+		wantCall   bool
+	}{
+		{name: "missing function ID", versionID: "version-456", wantErr: "function ID and version ID required"},
+		{name: "missing version ID", functionID: "function-123", wantErr: "function ID and version ID required"},
+		{name: "successful undeploy", functionID: "function-123", versionID: "version-456", status: http.StatusOK, wantCall: true},
+		{name: "API failure", functionID: "function-123", versionID: "version-456", status: http.StatusInternalServerError, body: "undeploy unavailable", wantErr: "undeploy API call failed", wantCall: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requestCount := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestCount++
+				if r.Method != http.MethodDelete || r.URL.Path != "/v2/nvcf/deployments/functions/function-123/versions/version-456" {
+					t.Errorf("request = %s %s, want deployment DELETE", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer server.Close()
+
+			viper.Reset()
+			viper.Set("base_http_url", server.URL)
+			viper.Set("token", "deploy-test-token")
+			deployRemoveFunctionID, deployRemoveVersionID = tc.functionID, tc.versionID
+
+			err := runDeployRemove(deployRemoveCmd, nil)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("runDeployRemove() error = %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("runDeployRemove() error = %v, want context %q", err, tc.wantErr)
+			}
+			if tc.name == "API failure" && !strings.Contains(err.Error(), tc.body) {
+				t.Errorf("runDeployRemove() error = %v, want API response body %q", err, tc.body)
+			}
+			if (requestCount > 0) != tc.wantCall {
+				t.Errorf("request count = %d, want request = %t", requestCount, tc.wantCall)
+			}
+		})
+	}
+}
+
+func TestDeployCreateLocalDeploymentLifecycle(t *testing.T) {
+	for _, mode := range []string{"active", "failed", "request rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			previous := deployFlags
+			t.Cleanup(func() { deployFlags = previous })
+			input := filepath.Join(t.TempDir(), "deployment.json")
+			data := `{"functionId":"function-1","versionId":"version-1","deploymentSpecifications":[{"gpu":"H100","instanceType":"gpu.small","minInstances":1,"maxInstances":2,"backend":"fixture","configuration":{"replicas":2}}]}`
+			if err := os.WriteFile(input, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			deployFlags.inputFile = input
+			status, body := http.StatusOK, `{"function":{"id":"function-1","versionId":"version-1","status":"ACTIVE"}}`
+			if mode == "failed" {
+				body = `{"function":{"status":"FAILED"}}`
+			}
+			if mode == "request rejected" {
+				status, body = http.StatusForbidden, "fixture rejection"
+			}
+			output, err := runLocalCoverageHTTPCommand(t, status, body, false, runDeployCreate, nil)
+			if mode == "active" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(output, "deployed successfully") {
+					t.Fatalf("missing deployment success: %s", output)
+				}
+			} else if err == nil {
+				t.Fatal("expected deployment failure")
 			}
 		})
 	}

@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 )
 
 func TestInstall_WritesPublicUserSkills(t *testing.T) {
@@ -186,5 +187,53 @@ func TestInstall_MultipleTargets(t *testing.T) {
 		if _, err := os.Stat(vp); err != nil {
 			t.Errorf("expected .version in %s: %v", dir, err)
 		}
+	}
+}
+func TestSkillInstallIntoReportsLocalFilesystemFailures(t *testing.T) {
+	for _, mode := range []string{"target", "missing data", "parent", "destination", "missing manifest", "manifest destination", "version destination"} {
+		t.Run(mode, func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "target")
+			manifest := &Manifest{SchemaVersion: 1, TotalFiles: 1, Files: []ManifestFile{{Path: "fixture/SKILL.md"}}}
+			files := fstest.MapFS{"data/fixture/SKILL.md": &fstest.MapFile{Data: []byte("fixture")}, "data/manifest.json": &fstest.MapFile{Data: []byte(`{"schemaVersion":1,"totalFiles":0}`)}}
+			if mode == "target" {
+				if err := os.WriteFile(target, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.MkdirAll(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "missing data":
+				delete(files, "data/fixture/SKILL.md")
+			case "parent":
+				if err := os.WriteFile(filepath.Join(target, "fixture"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "destination":
+				if err := os.MkdirAll(filepath.Join(target, "fixture", "SKILL.md"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "missing manifest":
+				delete(files, "data/manifest.json")
+			case "manifest destination":
+				if err := os.Mkdir(filepath.Join(target, manifestMarker), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case "version destination":
+				if err := os.Mkdir(filepath.Join(target, versionMarker), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := installInto(context.Background(), files, target, manifest); err == nil {
+				t.Fatal("invalid installation destination was accepted")
+			}
+		})
+	}
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Install(context.Background(), []string{parent}); err == nil {
+		t.Fatal("install must return destination failures")
 	}
 }

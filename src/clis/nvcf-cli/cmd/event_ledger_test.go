@@ -179,3 +179,35 @@ func TestEventLedgerCommandsRejectNonUUIDFunctionVersionID(t *testing.T) {
 	err = stagesEventsListCmd.RunE(stagesEventsListCmd, nil)
 	require.ErrorContains(t, err, "must be a UUID")
 }
+
+func TestEventLedgerClientUsesSavedVersionAndRejectsInvalidScope(t *testing.T) {
+	for _, mode := range []string{"saved", "invalid version", "missing version", "missing service"} {
+		t.Run(mode, func(t *testing.T) {
+			configureAdminTest(t, "http://127.0.0.1:1")
+			previous := eventLedgerFunctionVersionFlag
+			t.Cleanup(func() { eventLedgerFunctionVersionFlag = previous })
+			eventLedgerFunctionVersionFlag = ""
+			viper.Set("event_ledger_url", "http://127.0.0.1:1")
+			viper.Set("event_ledger_api_key", "fixture-ledger-key")
+			GetCurrentState().VersionID = testFunctionVersionID
+			if mode == "missing version" {
+				GetCurrentState().VersionID = ""
+			}
+			if mode == "invalid version" {
+				GetCurrentState().VersionID = "not-a-UUID"
+			}
+			if mode == "missing service" {
+				viper.Set("event_ledger_url", "")
+			}
+			require.NoError(t, SaveStateForCurrentCommand())
+			c, version, _, err := newEventLedgerClient()
+			if mode == "saved" {
+				require.NoError(t, err)
+				require.NotNil(t, c)
+				assert.Equal(t, testFunctionVersionID, version)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}

@@ -20,6 +20,8 @@ package progress
 import (
 	"bytes"
 	"context"
+	"io"
+	"os"
 	"testing"
 	"time"
 
@@ -486,4 +488,64 @@ func TestModelUpdateTickLifecycleDispatch(t *testing.T) {
 	unrelated := updated.(Model)
 	assert.Equal(t, model.now, unrelated.now)
 	assert.Nil(t, cmd)
+}
+
+type localCoverageFailWriter struct{ remaining int }
+
+func (w *localCoverageFailWriter) Write(p []byte) (int, error) {
+	if w.remaining == 0 {
+		return 0, io.ErrClosedPipe
+	}
+	w.remaining--
+	return len(p), nil
+}
+
+func TestPlainRendererOptionalStatusFieldsAndWriteFailures(t *testing.T) {
+	events := []Event{
+		PhaseFailed{Name: "fixture", Remediation: []string{"first", "second"}},
+		Planned{Cluster: "fixture", Phases: []PlannedPhase{{Num: 1, Name: "one", ETASec: 2}}},
+		Final{Cancelled: true}, Final{Verdict: "warning", TotalChecks: 2, WarningCount: 1},
+		ComponentHealth{Name: "service", Cluster: "cluster", Role: "control", Message: "not ready", Healthy: false},
+		ComponentHealth{Name: "service", Cluster: "cluster"}, ComponentHealth{Name: "service", Role: "compute"},
+		ClusterRow{Name: "cluster", Context: "fixture-context", IsCurrent: true},
+		RecentEvent{Name: "fixture", Kind: "Pod", Status: "Pending", Version: "v1"},
+		CheckCompleted{ID: "fixture", Category: "system", Passed: false, Severity: "warning", Message: "fixture-message", Detail: "fixture-detail", HintURL: "https://example.test/help"},
+	}
+	for _, event := range events {
+		var buf bytes.Buffer
+		renderer := newPlainRendererForTest(&buf, time.Now)
+		require.NoError(t, renderer.Emit(context.Background(), event))
+		assert.NotEmpty(t, buf.String())
+		// Fail each write in a multi-line event and require the original error.
+		for remaining := 0; remaining < 7; remaining++ {
+			r := newPlainRendererForTest(&localCoverageFailWriter{remaining: remaining}, time.Now)
+			err := r.Emit(context.Background(), event)
+			if err != nil {
+				assert.ErrorIs(t, err, io.ErrClosedPipe)
+			}
+			if remaining == 0 {
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+			}
+		}
+	}
+}
+
+func TestCheckOneShotDefaultAndExplicitModes(t *testing.T) {
+	for _, mode := range []RenderMode{0, ModeCheck} {
+		var output bytes.Buffer
+		renderer := NewCheckOneShotRenderer(&output, ModelOpts{Mode: mode, AsciiOnly: true})
+		require.NoError(t, renderer.Emit(context.Background(), CheckCompleted{ID: "fixture", Category: "system", Passed: true, Message: "fixture passed"}))
+		require.NoError(t, renderer.Emit(context.Background(), Final{Success: true, Verdict: "healthy", TotalChecks: 1, PassedCount: 1}))
+		assert.NotEmpty(t, output.String())
+		require.NoError(t, renderer.Close())
+	}
+	require.Nil(t, detectTerminalSize(&bytes.Buffer{}))
+	file, err := os.CreateTemp(t.TempDir(), "not-terminal")
+	require.NoError(t, err)
+	defer file.Close()
+	require.Nil(t, detectTerminalSize(file))
+	renderer := NewCheckOneShotRenderer(file, ModelOpts{})
+	require.NoError(t, renderer.Emit(context.Background(), Final{Success: true}))
+	failed := NewCheckOneShotRenderer(&localCoverageFailWriter{}, ModelOpts{})
+	require.Error(t, failed.Emit(context.Background(), Final{Success: true}))
 }

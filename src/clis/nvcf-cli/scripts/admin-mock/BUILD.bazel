@@ -1,4 +1,4 @@
-load("@rules_go//go:def.bzl", "go_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
 
 go_library(
     name = "admin-mock_lib",
@@ -11,4 +11,13 @@ go_binary(
     name = "admin-mock",
     embed = [":admin-mock_lib"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "admin-mock_test",
+    srcs = [
+        "main_test.go",
+        "main_unix_test.go",
+    ],
+    embed = [":admin-mock_lib"],
 )

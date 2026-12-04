@@ -19,6 +19,10 @@ package clusterdump
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -31,7 +35,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 func icmsListKinds() map[schema.GroupVersionResource]string {
@@ -288,4 +294,77 @@ func TestCollectStuckNamespaces(t *testing.T) {
 	for _, a := range dc.Actions() {
 		assert.Equal(t, "list", a.GetVerb())
 	}
+}
+
+func TestCollectLogsLocalAPIWithRestartsAndTruncation(t *testing.T) {
+	for _, mode := range []string{"success", "log failure"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if strings.HasSuffix(request.URL.Path, "/log") {
+					if mode == "log failure" {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, "denied")
+						return
+					}
+					_, _ = io.WriteString(w, "fixture logs are deliberately longer than the configured limit")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				ns := strings.Split(request.URL.Path, "/")[4]
+				list := corev1.PodList{TypeMeta: metav1.TypeMeta{Kind: "PodList", APIVersion: "v1"}}
+				for _, name := range []string{"z-pod", "a-pod"} {
+					list.Items = append(list.Items, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Spec: corev1.PodSpec{InitContainers: []corev1.Container{{Name: "init"}}, Containers: []corev1.Container{{Name: "main"}}}, Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "init", RestartCount: 1}}, ContainerStatuses: []corev1.ContainerStatus{{Name: "main", RestartCount: 1}}}})
+				}
+				require.NoError(t, json.NewEncoder(w).Encode(list))
+			}))
+			defer server.Close()
+			kube, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+			require.NoError(t, err)
+			pc := &PlaneCollector{Kube: kube, Options: DumpOptions{LogTail: 2, MaxLogBytes: 7}}
+			logs, warnings := pc.collectLogsIn(context.Background(), []string{"z-namespace", "a-namespace"})
+			if mode == "log failure" {
+				assert.Empty(t, logs)
+				assert.NotEmpty(t, warnings)
+				return
+			}
+			assert.Empty(t, warnings)
+			require.Len(t, logs, 16)
+			assert.Equal(t, "a-namespace", logs[0].Namespace)
+			assert.Equal(t, "a-pod", logs[0].Pod)
+			assert.Equal(t, "init", logs[0].Container)
+			assert.False(t, logs[0].Previous)
+			assert.True(t, logs[1].Previous)
+			for _, log := range logs {
+				assert.Len(t, log.Body, 7)
+				assert.True(t, log.Truncated)
+			}
+		})
+	}
+}
+
+func TestStuckNamespaceDiagnosticsIncludeConditionsAndSortedBlockers(t *testing.T) {
+	timestamp := metav1.Now()
+	a := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "a", DeletionTimestamp: &timestamp}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating, Conditions: []corev1.NamespaceCondition{{Type: corev1.NamespaceDeletionContentFailure, Message: "fixture blocked"}}}}
+	z := a.DeepCopy()
+	z.Name = "z"
+	objects := []runtime.Object{}
+	for _, name := range []string{"z", "a"} {
+		object := unstructuredObj("v1", "ConfigMap", "a", name, nil)
+		object.SetFinalizers([]string{"fixture/finalizer"})
+		objects = append(objects, object)
+	}
+	secret := unstructuredObj("v1", "Secret", "a", "secret", nil)
+	secret.SetFinalizers([]string{"fixture/finalizer"})
+	objects = append(objects, secret)
+	dc := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), icmsListKinds(), objects...)
+	pc := &PlaneCollector{Role: RoleComputePlane, Kube: k8sfake.NewSimpleClientset(z, a), Dynamic: dc}
+	namespaces, warnings := pc.collectStuckNamespaces(context.Background())
+	require.Empty(t, warnings)
+	require.Len(t, namespaces, 2)
+	assert.Equal(t, "a", namespaces[0].Name)
+	assert.NotEmpty(t, namespaces[0].DeletionTimestamp)
+	require.Len(t, namespaces[0].RemainingObjects, 3)
+	assert.Equal(t, "a", namespaces[0].RemainingObjects[0].Name)
+	assert.Contains(t, renderStuckNamespace(namespaces[0]), "fixture blocked")
+	assert.Contains(t, renderStuckNamespace(StuckNamespace{Name: "empty"}), "no captured objects hold finalizers")
 }

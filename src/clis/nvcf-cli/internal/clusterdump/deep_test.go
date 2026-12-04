@@ -22,6 +22,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -310,4 +312,201 @@ func TestRenderTextPlaneOptionalSections(t *testing.T) {
 	require.Contains(t, text, "event starts here")
 	eventLine := strings.Split(strings.Split(text, "event starts here")[1], "\n")[0]
 	assert.LessOrEqual(t, len(eventLine), 80)
+}
+
+func TestDumpTreeOptionalSectionsAndSinkFailures(t *testing.T) {
+	compute := &PlaneSnapshot{
+		Role:            RoleComputePlane,
+		Resources:       []CapturedResource{{Namespace: "unit", Resource: "configmaps", Name: "sample", YAML: []byte("kind: ConfigMap\n")}},
+		PodLogs:         []PodLog{{Namespace: "unit", Pod: "pod-1", Container: "main", Previous: true, Truncated: true, Body: []byte("log-body")}},
+		ICMSRequests:    []ICMSRequestSummary{{Name: "request-1", Namespace: "unit", Type: "helm", FunctionID: "function-1", RequestStatus: "Failed", Failed: true}},
+		GPU:             &GPUReconciliation{NodeCapacity: 4, NodeAllocatedByPods: 1, MiniServiceReserved: 1, BackendCapacity: 4, BackendAllocated: 3, BackendAvailable: 1, Notes: []string{"allocation mismatch"}, Cliques: []CliqueGPU{{Clique: "clique-a", Nodes: 1, Capacity: 4, Allocated: 1, Available: 3}}},
+		StuckNamespaces: []StuckNamespace{{Name: "unit", Conditions: []string{"content remains"}, RemainingObjects: []StuckObject{{Kind: "Pod", Name: "pod-1", Finalizers: []string{"example.test/finalizer"}}}}},
+		HelmDetails:     []HelmReleaseDetail{{Name: "release-1", Namespace: "unit", Manifest: "kind: ConfigMap\n", Values: map[string]any{"image": "example/image:test"}}},
+		Warnings:        []string{"fixture warning"},
+	}
+	dump := Dump{CollectedAt: fixedNow, ControlPlane: &PlaneSnapshot{Role: RoleControlPlane, GPU: &GPUReconciliation{Match: true}}, ComputePlane: compute}
+	files := map[string][]byte{}
+	err := writeDumpTree(dump, func(name string, body []byte) error { files[name] = append([]byte(nil), body...); return nil })
+	require.NoError(t, err)
+	assert.Contains(t, string(files["compute-plane/gpu-reconciliation.txt"]), "Status: MISMATCH")
+	assert.Contains(t, string(files["control-plane/gpu-reconciliation.txt"]), "Status: MATCH")
+	assert.Contains(t, string(files["upload.txt"]), "allocation mismatch")
+	assert.Contains(t, string(files["upload.txt"]), "fixture warning")
+	assert.Equal(t, "log-body", string(compute.PodLogs[0].Body), "rendering must not mutate captured logs")
+	for name, body := range files {
+		if strings.HasSuffix(name, ".previous.log") {
+			assert.Contains(t, string(body), truncationNotice)
+		}
+	}
+	sentinel := errors.New("fixture sink failure")
+	for name := range files {
+		t.Run(name, func(t *testing.T) {
+			err := writeDumpTree(dump, func(path string, _ []byte) error {
+				if path == name {
+					return sentinel
+				}
+				return nil
+			})
+			require.ErrorIs(t, err, sentinel)
+		})
+	}
+	bad := Dump{ControlPlane: &PlaneSnapshot{HelmDetails: []HelmReleaseDetail{{Values: map[string]any{"invalid": make(chan int)}}}}}
+	err = writeDumpTree(bad, func(string, []byte) error { t.Error("invalid dump must fail before writing"); return nil })
+	require.ErrorContains(t, err, "marshal dump.json")
+}
+
+type localCoverageHelmDetails struct {
+	fakeHelm
+	manifestErr, errorValues error
+}
+
+func (h *localCoverageHelmDetails) GetManifest(context.Context, string, string, string) (string, error) {
+	return "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: sample\n", h.manifestErr
+}
+
+func (h *localCoverageHelmDetails) GetValues(context.Context, string, string, string) (map[string]any, error) {
+	return map[string]any{"password": "fixture-secret", "replicas": 2}, h.errorValues
+}
+
+func TestHelmDetailCollectionLocalFailures(t *testing.T) {
+	sentinel := errors.New("fixture detail error")
+	for _, tc := range []struct {
+		name                            string
+		listErr, manifestErr, valuesErr error
+		wantWarnings                    int
+	}{
+		{name: "success"}, {name: "list error", listErr: sentinel, wantWarnings: 1},
+		{name: "manifest error", manifestErr: sentinel, wantWarnings: 1},
+		{name: "values error", valuesErr: sentinel, wantWarnings: 1},
+		{name: "both detail errors", manifestErr: sentinel, valuesErr: sentinel, wantWarnings: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &localCoverageHelmDetails{fakeHelm: fakeHelm{releases: []HelmRelease{{Name: "release-1", Namespace: "unit"}}, err: tc.listErr}, manifestErr: tc.manifestErr, errorValues: tc.valuesErr}
+			collector := &PlaneCollector{Helm: h, Context: "local"}
+			details, warnings := collector.collectHelmDetails(context.Background())
+			require.Len(t, warnings, tc.wantWarnings)
+			if tc.listErr != nil {
+				require.Empty(t, details)
+				return
+			}
+			require.Len(t, details, 1)
+			if tc.manifestErr == nil {
+				assert.Contains(t, details[0].Manifest, "ConfigMap")
+			}
+			if tc.valuesErr == nil {
+				assert.NotEqual(t, "fixture-secret", details[0].Values["password"])
+				assert.Equal(t, 2, details[0].Values["replicas"])
+			}
+		})
+	}
+	collector := &PlaneCollector{Helm: &fakeHelm{}}
+	details, warnings := collector.collectHelmDetails(context.Background())
+	assert.Empty(t, details)
+	assert.Empty(t, warnings)
+}
+
+func TestHelmRunnerWithLocalExecutable(t *testing.T) {
+	for _, mode := range []string{"success", "invalid", "failure", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			if mode != "missing" {
+				script := `#!/bin/sh
+if [ "$1" = --kube-context ]; then shift 2; fi
+case "$1 $2" in
+  "list -A") echo '[{"name":"release","namespace":"fixture","chart":"chart-1","app_version":"1.2","status":"deployed","updated":"now"}]' ;;
+  "get manifest") echo 'apiVersion: v1' ;;
+  "get values") echo '{"replicas":3}' ;;
+  *) exit 2 ;;
+esac
+`
+				if mode == "invalid" {
+					script = "#!/bin/sh\necho '{'\n"
+				}
+				if mode == "failure" {
+					script = "#!/bin/sh\nexit 1\n"
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "helm"), []byte(script), 0o755))
+			}
+			runner := &execHelmRunner{}
+			for _, kubeCtx := range []string{"", "fixture-context"} {
+				releases, listErr := runner.ListReleases(context.Background(), kubeCtx)
+				manifest, manifestErr := runner.GetManifest(context.Background(), kubeCtx, "release", "fixture")
+				values, valuesErr := runner.GetValues(context.Background(), kubeCtx, "release", "fixture")
+				if mode == "success" {
+					require.NoError(t, listErr)
+					require.Len(t, releases, 1)
+					assert.Equal(t, "release", releases[0].Name)
+					assert.Equal(t, "1.2", releases[0].AppVersion)
+					require.NoError(t, manifestErr)
+					assert.Contains(t, manifest, "apiVersion: v1")
+					require.NoError(t, valuesErr)
+					assert.Equal(t, float64(3), values["replicas"])
+				} else {
+					require.Error(t, listErr)
+					require.Error(t, valuesErr)
+					if mode != "invalid" {
+						require.Error(t, manifestErr)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMiniServiceGPUReservationsMixedRequests(t *testing.T) {
+	makeRequest := func(instance map[string]interface{}, count interface{}, includeCount bool) unstructured.Unstructured {
+		info := map[string]interface{}{}
+		if includeCount {
+			info["requestedGPUCount"] = count
+		}
+		return unstructured.Unstructured{Object: map[string]interface{}{
+			"spec":   map[string]interface{}{"creationMsgInfo": info},
+			"status": map[string]interface{}{"instances": map[string]interface{}{"instance": instance, "ignored": "not a map"}},
+		}}
+	}
+	requests := []unstructured.Unstructured{
+		{},
+		makeRequest(map[string]interface{}{"instanceType": "MiniService"}, int64(4), true),
+		makeRequest(map[string]interface{}{"type": "MiniService"}, nil, false),
+		makeRequest(map[string]interface{}{"type": "MiniService"}, int64(0), true),
+		makeRequest(map[string]interface{}{"type": "Function"}, int64(9), true),
+	}
+	assert.Equal(t, int64(5), miniServiceReservedGPU(requests))
+}
+
+func TestHelmRedactionCollectionsAndEmptyDocuments(t *testing.T) {
+	got := redactValueTree("password", []interface{}{"dummy", map[string]interface{}{"token": "secret"}})
+	require.Len(t, got, 2)
+	require.NotContains(t, fmt.Sprint(got), "dummy")
+	require.Equal(t, "fixture", redactManifest("fixture", DumpOptions{Redact: RedactNone}))
+	require.Empty(t, redactManifest("", DumpOptions{}))
+	require.Equal(t, "[", redactYAMLDoc([]byte("["), DumpOptions{}))
+	require.Equal(t, "- a\n- b", redactYAMLDoc([]byte("- a\n- b"), DumpOptions{}))
+	require.Equal(t, "plain", redactYAMLDoc([]byte("plain"), DumpOptions{}))
+}
+
+type archiveFailureWriter struct{}
+
+func (archiveFailureWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestArchiveWriterFailureAndZeroCollectionTime(t *testing.T) {
+	require.Error(t, RenderArchive(archiveFailureWriter{}, Dump{}))
+	var out bytes.Buffer
+	require.NoError(t, RenderArchive(&out, Dump{}))
+	gz, err := gzip.NewReader(&out)
+	require.NoError(t, err)
+	defer gz.Close()
+	entry, err := tar.NewReader(gz).Next()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), entry.ModTime.Unix())
+	// Random-looking deterministic content prevents gzip buffering all payload
+	// until Close, so an underlying writer error reaches the tar write path.
+	var body strings.Builder
+	for i := 0; i < 20000; i++ {
+		fmt.Fprintf(&body, "%08x", uint32(i)*2654435761)
+	}
+	d := Dump{ControlPlane: &PlaneSnapshot{Context: body.String()}}
+	require.Error(t, RenderArchive(archiveFailureWriter{}, d))
 }

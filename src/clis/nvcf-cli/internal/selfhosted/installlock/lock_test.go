@@ -19,6 +19,7 @@ package installlock_test
 
 import (
 	"context"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"testing"
 	"time"
 
@@ -116,4 +117,44 @@ func TestLock_DifferentKeysDontConflict(t *testing.T) {
 
 	require.NoError(t, b.Acquire(context.Background()), "distinct keys must not conflict")
 	defer func() { _ = b.Release(context.Background()) }()
+}
+func TestLeaseRenewerRefreshesAndRetainsForeignHolder(t *testing.T) {
+	for _, mode := range []string{"renew", "deleted", "foreign holder"} {
+		t.Run(mode, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			lock := installlock.NewLock(kube, "fixture-renew", installlock.Options{RenewPeriod: time.Millisecond})
+			require.NoError(t, lock.Acquire(context.Background()))
+			defer func() { _ = lock.Release(context.Background()) }()
+			require.Eventually(t, func() bool {
+				for _, action := range kube.Actions() {
+					if action.GetVerb() == "update" && action.GetResource().Resource == "leases" {
+						return true
+					}
+				}
+				return false
+			}, time.Second, time.Millisecond)
+			leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, leases.Items, 1)
+			lease := leases.Items[0]
+			switch mode {
+			case "deleted":
+				require.NoError(t, kube.CoordinationV1().Leases(lease.Namespace).Delete(context.Background(), lease.Name, metav1.DeleteOptions{}))
+			case "foreign holder":
+				foreign := "fixture-other-owner"
+				lease.Spec.HolderIdentity = &foreign
+				_, err = kube.CoordinationV1().Leases(lease.Namespace).Update(context.Background(), &lease, metav1.UpdateOptions{})
+				require.NoError(t, err)
+			}
+			if mode != "renew" {
+				before := len(kube.Actions())
+				require.Eventually(t, func() bool { return len(kube.Actions()) > before+1 }, time.Second, time.Millisecond)
+				if mode == "foreign holder" {
+					got, err := kube.CoordinationV1().Leases(lease.Namespace).Get(context.Background(), lease.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					assert.Equal(t, "fixture-other-owner", *got.Spec.HolderIdentity)
+				}
+			}
+		})
+	}
 }

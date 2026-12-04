@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1297,4 +1298,72 @@ releases:
     version: 1.11.1
 `), 0o644))
 	return stackDir
+}
+
+func TestDiscoverComputePlaneRegisterIdentity(t *testing.T) {
+	tests := []struct {
+		name         string
+		issuer       string
+		jwks         string
+		source       string
+		fetchErr     error
+		wantErr      string
+		wantIdentity computePlaneClusterIdentity
+	}{
+		{
+			name:     "fetch error is wrapped",
+			fetchErr: fmt.Errorf("cluster unavailable"),
+			wantErr:  "discovering target cluster identity: cluster unavailable",
+		},
+		{
+			name:    "blank issuer",
+			issuer:  "  ",
+			jwks:    `{"keys":[]}`,
+			wantErr: "discovering target cluster identity: OIDC issuer is empty",
+		},
+		{
+			name:    "blank JWKS",
+			issuer:  "https://issuer.example",
+			jwks:    "\t",
+			wantErr: "discovering target cluster identity: JWKS is empty",
+		},
+		{
+			name:   "defaults empty identity source",
+			issuer: "https://issuer.example",
+			jwks:   `{"keys":[]}`,
+			wantIdentity: computePlaneClusterIdentity{
+				OIDCIssuer: "https://issuer.example", JWKS: `{"keys":[]}`, IdentitySource: "psat",
+			},
+		},
+		{
+			name:   "preserves explicit identity source",
+			issuer: "https://issuer.example",
+			jwks:   `{"keys":[{"kid":"key-1"}]}`,
+			source: "workload-identity",
+			wantIdentity: computePlaneClusterIdentity{
+				OIDCIssuer: "https://issuer.example", JWKS: `{"keys":[{"kid":"key-1"}]}`, IdentitySource: "workload-identity",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const kubeContext = "compute-plane-context"
+			prevFetcher := fetchClusterIdentity
+			t.Cleanup(func() { fetchClusterIdentity = prevFetcher })
+			fetchClusterIdentity = func(_ context.Context, gotContext string) (string, string, string, error) {
+				assert.Equal(t, kubeContext, gotContext)
+				return tt.issuer, tt.jwks, tt.source, tt.fetchErr
+			}
+
+			identity, err := discoverComputePlaneRegisterIdentity(context.Background(), kubeContext)
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				assert.Equal(t, computePlaneClusterIdentity{}, identity)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantIdentity, identity)
+		})
+	}
 }

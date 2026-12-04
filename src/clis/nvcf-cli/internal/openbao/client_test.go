@@ -685,3 +685,89 @@ func TestGenerateUserJWTTokenWithSubjectHandlesResponses(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenGenerationUsesOnlyKubectlFixtures(t *testing.T) {
+	// The fixture must never consume a mounted production service-account token.
+	_, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	require.True(t, os.IsNotExist(err), "this test requires a host without a mounted service-account token")
+	for _, mode := range []string{"admin root", "admin jwt", "user jwt", "secret failure", "auth failure", "sign failure"} {
+		t.Run(mode, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			token := "fixture-jwt"
+			if mode == "admin root" {
+				token = "s.fixture"
+			}
+			script := "#!/bin/sh\ncase \"$*\" in\n*'get secret'*) "
+			if mode == "secret failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '" + base64.StdEncoding.EncodeToString([]byte(token)) + "'"
+			}
+			script += ";;\n*openbao-auth*) "
+			if mode == "auth failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '{\"auth\":{\"client_token\":\"s.fixture\"}}'"
+			}
+			script += ";;\n*) "
+			if mode == "sign failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '{\"data\":{\"token\":\"signed-fixture\"}}'"
+			}
+			script += ";;\nesac\n"
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0700))
+			c := NewClient(&Config{Debug: true, OpenBaoURL: "http://fixture.invalid", OpenBaoSecretName: "fixture"}, nil)
+			var got string
+			var expiry time.Time
+			if mode == "user jwt" {
+				got, expiry, err = c.GenerateUserToken(context.Background(), "fixture-user")
+			} else {
+				got, expiry, err = c.GenerateAdminToken(context.Background())
+			}
+			if strings.Contains(mode, "failure") {
+				require.Error(t, err)
+				require.Empty(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "signed-fixture", got)
+				require.WithinDuration(t, time.Now().Add(24*time.Hour), expiry, 5*time.Second)
+			}
+			if mode == "secret failure" || mode == "auth failure" || mode == "sign failure" {
+				_, _, err = c.GenerateUserToken(context.Background(), "fixture-user")
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestReadPKICertificateRetryBoundaries(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, kind := range []string{"missing status", "http error", "bad json", "no attempts"} {
+		calls := 0
+		read := func(context.Context) (pkiCertificateHTTPResponse, error) {
+			calls++
+			switch kind {
+			case "missing status":
+				return pkiCertificateHTTPResponse{}, errPKICertificateHTTPStatusMissing
+			case "http error":
+				return pkiCertificateHTTPResponse{StatusCode: 503, Body: `{"errors":["unavailable"]}`}, nil
+			default:
+				return pkiCertificateHTTPResponse{StatusCode: 200, Body: "{"}, nil
+			}
+		}
+		attempts := 2
+		if kind == "no attempts" {
+			attempts = 0
+		}
+		_, err := readPKICertificatePEM(cancelled, attempts, time.Hour, read)
+		require.Error(t, err)
+		if attempts > 0 {
+			require.Equal(t, 1, calls)
+		} else {
+			require.Zero(t, calls)
+		}
+	}
+}

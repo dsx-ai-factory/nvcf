@@ -24,7 +24,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -682,4 +684,51 @@ func TestInotifyProbeMemory_CarriesEachOutcomeToTheNextPoll(t *testing.T) {
 	assert.False(t, got["own"].OutOfBudget)
 	assert.False(t, got["cut"].OutOfBudget, "stopped part way again although it went first")
 	assert.True(t, got["unreached"].OutOfBudget, "still never reached")
+}
+func TestNodeProbeAndValidatorFactoriesLocalKubeconfig(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		t.Run(fmt.Sprint(invalid), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == "GET" && r.URL.Path == "/api/v1/nodes" {
+					_, _ = io.WriteString(w, `{"kind":"NodeList","apiVersion":"v1","items":[]}`)
+					return
+				}
+				w.WriteHeader(403)
+				_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`)
+			}))
+			defer server.Close()
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			content := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: %s\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n", server.URL)
+			if invalid {
+				content = "invalid: ["
+			}
+			require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			got, err := NewInotifyProber("fixture-image")(context.Background(), "fixture")
+			if invalid {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Empty(t, got)
+			}
+			result := NewClusterValidator()(context.Background(), ClusterValidatorParams{KubeContext: "fixture", Image: "fixture-image"})
+			require.Error(t, result.Err)
+		})
+	}
+}
+
+func TestProbePodFailureMessagesUseContainerAndPodReasons(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		status corev1.PodStatus
+		want   string
+	}{
+		{"terminated", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", Message: "fixture terminated"}}}}}, "Error fixture terminated"},
+		{"waiting", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PullBackOff", Message: "fixture waiting"}}}}}, "PullBackOff fixture waiting"},
+		{"pod reason", corev1.PodStatus{Reason: "Failed", Message: "fixture pod"}, "Failed fixture pod"},
+		{"unknown", corev1.PodStatus{}, "unknown"},
+	} {
+		t.Run(row.name, func(t *testing.T) { assert.Equal(t, row.want, podFailureMessage(&corev1.Pod{Status: row.status})) })
+	}
 }

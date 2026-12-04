@@ -20,15 +20,22 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/clusteragent"
+	"nvcf-cli/internal/k8s"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
 func TestMatchICMSCluster(t *testing.T) {
@@ -220,4 +227,272 @@ func captureClusterAgentStdout(t *testing.T, fn func()) string {
 	}
 	os.Stdout = old
 	return <-done
+}
+
+func TestK8sClientHTTPHelpers(t *testing.T) {
+	type apiResponse struct {
+		status int
+		body   any
+	}
+	responses := map[string]apiResponse{}
+	writeJSON := func(w http.ResponseWriter, status int, body any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.URL.Path
+		if key == "/api/v1/namespaces" {
+			key = "namespaces"
+		}
+		resp, ok := responses[key]
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "NotFound", "code": 404, "message": "not found"})
+			return
+		}
+		writeJSON(w, resp.status, resp.body)
+	}))
+	defer server.Close()
+
+	responses["/api/v1/namespaces/test/secrets/values"] = apiResponse{http.StatusOK, map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "values", "namespace": "test"},
+		// Secret.data values use base64 on the Kubernetes JSON wire. The
+		// encoded value is itself base64 text because GetBase64SecretData
+		// decodes the bytes returned by GetSecretData.
+		"data": map[string]string{"plain": "cGxhaW4tdmFsdWU=", "encoded": "WW1sdVlYSjVMWFpoYkhWbA==", "invalid": "JSUl"},
+	}}
+	responses["/api/v1/namespaces/test/pods/worker"] = apiResponse{http.StatusOK, map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "worker", "namespace": "test"}}}
+	responses["namespaces"] = apiResponse{http.StatusOK, map[string]any{"apiVersion": "v1", "kind": "NamespaceList", "items": []any{}}}
+
+	kubeconfig := filepath.Join(t.TempDir(), "config")
+	contents := fmt.Sprintf("apiVersion: v1\nkind: Config\ncurrent-context: local\nclusters:\n- name: local\n  cluster:\n    server: %s\n    insecure-skip-tls-verify: true\nusers:\n- name: local\n  user: {}\ncontexts:\n- name: local\n  context:\n    cluster: local\n    user: local\n", server.URL)
+	if err := os.WriteFile(kubeconfig, []byte(contents), 0600); err != nil {
+		t.Fatalf("write kubeconfig: %v", err)
+	}
+	c, err := k8s.NewClient(&k8s.ClientConfig{KubeconfigPath: kubeconfig, Debug: true})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if c.Clientset() == nil || c.Dynamic() == nil {
+		t.Fatal("expected typed and dynamic clients")
+	}
+	ctx := context.Background()
+	if got, err := c.GetSecretData(ctx, "test", "values", "plain"); err != nil || got != "plain-value" {
+		t.Errorf("GetSecretData = %q, %v; want plain-value", got, err)
+	}
+	if got, err := c.GetBase64SecretData(ctx, "test", "values", "encoded"); err != nil || got != "binary-value" {
+		t.Errorf("GetBase64SecretData = %q, %v; want binary-value", got, err)
+	}
+	if exists, err := c.CheckPodExists(ctx, "test", "worker"); err != nil || !exists {
+		t.Errorf("CheckPodExists = %v, %v; want true", exists, err)
+	}
+	if err := c.TestConnection(ctx); err != nil {
+		t.Errorf("TestConnection: %v", err)
+	}
+
+	checks := []struct {
+		name  string
+		check func() (bool, error)
+		want  string
+	}{
+		{"missing secret", func() (bool, error) { _, e := c.GetSecret(ctx, "test", "missing"); return false, e }, "failed to get secret test/missing"},
+		{"missing key", func() (bool, error) { _, e := c.GetSecretData(ctx, "test", "values", "absent"); return false, e }, "key absent not found"},
+		{"invalid base64", func() (bool, error) { _, e := c.GetBase64SecretData(ctx, "test", "values", "invalid"); return false, e }, "failed to base64 decode"},
+		{"missing pod", func() (bool, error) { return c.CheckPodExists(ctx, "test", "missing") }, "not found"},
+		{"failed namespace list", func() (bool, error) {
+			responses["namespaces"] = apiResponse{http.StatusInternalServerError, map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure", "reason": "InternalError", "code": 500, "message": "list failed"}}
+			return false, c.TestConnection(ctx)
+		}, "failed to test Kubernetes connection"},
+	}
+	for _, tt := range checks {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.check()
+			if got {
+				t.Errorf("unexpected true result")
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want context %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestEnrichStatusFromICMSHTTPResponses(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.SetEnvPrefix("NVCF")
+	viper.AutomaticEnv()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NVCF_TOKEN", "test-token")
+	t.Setenv("NVCF_ICMS_URL", "")
+
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		available  bool
+		wantFields []string
+		wantNote   string
+	}{
+		{
+			name:       "matching cluster enrichment",
+			statusCode: http.StatusOK,
+			body:       `[{"clusterId":"cluster-1","clusterName":"edge","nvcaVersion":"1.2.3","status":"Ready","nvcaLastConnected":"2026-12-02T00:00:00Z"}]`,
+			available:  true,
+			wantFields: []string{"1.2.3", "Ready", "2026-12-02T00:00:00Z"},
+		},
+		{
+			name:       "matching cluster with empty enrichment fields",
+			statusCode: http.StatusOK,
+			body:       `[{"clusterId":"cluster-1","clusterName":"edge"}]`,
+			available:  false,
+			wantNote:   "no enrichment fields",
+		},
+		{
+			name:       "listing without matching cluster",
+			statusCode: http.StatusOK,
+			body:       `[{"clusterId":"other","clusterName":"other"}]`,
+			available:  false,
+			wantNote:   "cluster not found",
+		},
+		{
+			name:       "non-200 response",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"message":"unavailable"}`,
+			available:  false,
+			wantNote:   "ICMS enrichment failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/accounts/nca-1/clusters" {
+					t.Errorf("request = %s %s, want GET /v1/accounts/nca-1/clusters", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tt.statusCode)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+			t.Setenv("NVCF_ICMS_URL", server.URL)
+
+			cmd := &cobra.Command{}
+			addClusterICMSURLFlags(cmd)
+			status := &clusteragent.AgentStatus{ClusterID: "cluster-1", ClusterName: "edge"}
+			got := enrichStatusFromICMS(cmd, context.Background(), "nca-1", status)
+			if got.Available != tt.available {
+				t.Fatalf("Available = %v, want %v; info = %+v", got.Available, tt.available, got)
+			}
+			for _, field := range tt.wantFields {
+				if !strings.Contains(got.NVCAVersion+" "+got.ClusterStatus+" "+got.NVCALastConnected, field) {
+					t.Errorf("enrichment fields %+v do not contain %q", got, field)
+				}
+			}
+			if tt.wantNote != "" && !strings.Contains(got.Note, tt.wantNote) {
+				t.Errorf("Note = %q, want substring %q", got.Note, tt.wantNote)
+			}
+		})
+	}
+}
+
+func TestClusterAgentCommandsAgainstLocalKubernetes(t *testing.T) {
+	for _, action := range []string{"status", "list", "get"} {
+		for _, mode := range []string{"human", "json", "api error", "invalid kubeconfig"} {
+			t.Run(action+"/"+mode, func(t *testing.T) {
+				previousJSON, previousFlags := jsonOutput, clusterAgentFlags
+				t.Cleanup(func() { jsonOutput = previousJSON; clusterAgentFlags = previousFlags })
+				jsonOutput = mode == "json"
+				clusterAgentFlags.ncaID, clusterAgentFlags.phase = "", ""
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					if mode == "api error" {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`)
+						return
+					}
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/nvcfbackends"):
+						_, _ = io.WriteString(w, `{"apiVersion":"nvcf.nvidia.io/v1","kind":"NVCFBackendList","items":[{"apiVersion":"nvcf.nvidia.io/v1","kind":"NVCFBackend","metadata":{"name":"backend"},"spec":{"version":"1.2.3","clusterConfig":{"clusterId":"c1","clusterName":"fixture-cluster"}},"status":{"agentStatus":"Ready"}}]}`)
+					case strings.HasSuffix(r.URL.Path, "/icmsrequests"):
+						_, _ = io.WriteString(w, `{"apiVersion":"nvca.nvcf.nvidia.io/v2beta1","kind":"ICMSRequestList","items":[{"apiVersion":"nvca.nvcf.nvidia.io/v2beta1","kind":"ICMSRequest","metadata":{"name":"request","namespace":"fixture"},"spec":{"functionDetails":{"functionId":"function-1","functionVersionId":"version-1"},"action":"Create"},"status":{"requestStatus":"Ready"}}]}`)
+					default:
+						t.Errorf("unexpected Kubernetes request %s", r.URL.Path)
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer server.Close()
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				config := filepath.Join(home, "kubeconfig")
+				data := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: %s\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n", server.URL)
+				if mode == "invalid kubeconfig" {
+					data = "invalid: ["
+				}
+				if err := os.WriteFile(config, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				command := &cobra.Command{}
+				command.Flags().String(flagKubeconfig, config, "")
+				command.Flags().String(flagComputePlaneContext, "fixture", "")
+				command.Flags().String(flagNamespace, "fixture", "")
+				command.Flags().String(flagNVCAURL, server.URL, "")
+				validator, validatorErr := loadAgentValidator(command)
+				maintainer, maintainerErr := loadAgentMaintainer(command)
+				if mode == "invalid kubeconfig" {
+					if validatorErr == nil || maintainerErr == nil {
+						t.Fatal("expected factory configuration errors")
+					}
+				} else if validatorErr != nil || maintainerErr != nil || validator == nil || maintainer == nil {
+					t.Fatalf("factory errors: %v, %v", validatorErr, maintainerErr)
+				}
+				var runErr error
+				output := captureClusterAgentStdout(t, func() {
+					switch action {
+					case "status":
+						runErr = runClusterAgentStatus(command, nil)
+					case "list":
+						runErr = runClusterAgentListFunctions(command, nil)
+					case "get":
+						runErr = runClusterAgentGetFunction(command, []string{"function-1", "version-1"})
+					}
+				})
+				if mode == "api error" || mode == "invalid kubeconfig" {
+					if runErr == nil {
+						t.Fatal("expected local fixture error")
+					}
+				} else {
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+					want := "function-1"
+					if action == "status" {
+						want = "fixture-cluster"
+					}
+					if !strings.Contains(output, want) {
+						t.Errorf("output %q missing %q", output, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestDeploymentValidationOutputIncludesAllCheckStates(t *testing.T) {
+	for _, version := range []string{"", "version-1"} {
+		var output bytes.Buffer
+		command := &cobra.Command{}
+		command.SetOut(&output)
+		result := &clusteragent.DeploymentValidation{FunctionID: "function-1", FunctionVersionID: version, Checks: []clusteragent.CheckResult{
+			{Name: "pass", Status: clusteragent.CheckPassed}, {Name: "warning", Status: clusteragent.CheckWarning},
+			{Name: "fail", Status: clusteragent.CheckFailed}, {Name: "skip", Status: clusteragent.CheckSkipped},
+		}}
+		printDeploymentValidation(command, result)
+		for _, value := range []string{"function-1", "1 passed", "1 warning", "1 failed", "1 skipped"} {
+			if !strings.Contains(output.String(), value) {
+				t.Errorf("missing %q in %s", value, output.String())
+			}
+		}
+	}
 }

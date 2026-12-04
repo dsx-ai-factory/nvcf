@@ -1317,3 +1317,159 @@ func TestResolveClusterAppliesNamespaceDefaults(t *testing.T) {
 		t.Errorf("identity = %s/%s, want %s/%s", target.ClusterID, target.ClusterName, testClusterID, testCluster)
 	}
 }
+
+func TestGetAgentConfigReadErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		configMap *corev1.ConfigMap
+		getErr    error
+		wantError string
+	}{
+		{
+			name:      "not found",
+			wantError: "agent-config ConfigMap not found in namespace " + testSystemNS,
+		},
+		{
+			name:      "forbidden",
+			getErr:    apierrors.NewForbidden(corev1.Resource("configmaps"), agentConfigConfigMapName, errors.New("denied")),
+			wantError: "not permitted to read the agent-config ConfigMap in namespace " + testSystemNS,
+		},
+		{
+			name:      "generic read error",
+			getErr:    errors.New("temporary API failure"),
+			wantError: "failed to read agent-config ConfigMap in namespace " + testSystemNS,
+		},
+		{
+			name:      "missing config key",
+			configMap: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: agentConfigConfigMapName, Namespace: testSystemNS}},
+			wantError: "agent-config ConfigMap " + testSystemNS + "/" + agentConfigConfigMapName + " is missing the \"config.yaml\" key",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var k8sObjs []runtime.Object
+			if tt.configMap != nil {
+				k8sObjs = append(k8sObjs, tt.configMap)
+			}
+			m, _, cs := newFakeMaintainer(nil, k8sObjs)
+			if tt.getErr != nil {
+				getErr := tt.getErr
+				cs.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, getErr
+				})
+			}
+
+			cm, config, err := m.getAgentConfig(context.Background(), testSystemNS)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %v, want context containing %q", err, tt.wantError)
+			}
+			if cm != nil || config != "" {
+				t.Errorf("getAgentConfig returned ConfigMap/config = %v/%q, want nil/empty on error", cm, config)
+			}
+		})
+	}
+}
+
+func TestMaintenanceMalformedCRDAndReadFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, label := range []ClusterTarget{{ClusterName: "name"}, {ClusterID: "id"}, {}} {
+		if clusterLabel(&label) == "" {
+			t.Fatal("missing cluster label")
+		}
+	}
+	for _, mode := range []string{"list failure", "bad overrides", "bad base flags", "dry no change", "patch failure", "request list failure"} {
+		t.Run(mode, func(t *testing.T) {
+			obj := defaultBackend()
+			if mode == "bad overrides" {
+				obj.Object["spec"].(map[string]interface{})["overrides"] = map[string]interface{}{"featureGate": map[string]interface{}{"values": "bad"}}
+			}
+			if mode == "bad base flags" {
+				obj.Object["spec"].(map[string]interface{})["featureGate"] = map[string]interface{}{"values": "bad"}
+			}
+			m, dc, _ := newFakeMaintainer([]runtime.Object{obj}, nil)
+			failure := errors.New("fixture failure")
+			if mode == "list failure" || mode == "request list failure" {
+				resource := "nvcfbackends"
+				if mode == "request list failure" {
+					resource = "icmsrequests"
+				}
+				dc.PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, failure })
+			}
+			if mode == "patch failure" {
+				dc.PrependReactor("update", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, failure })
+			}
+			switch mode {
+			case "bad overrides":
+				if _, err := m.nvcfBackendHasMaintenanceFlag(ctx, testBackendNS); err == nil {
+					t.Fatal("expected override error")
+				}
+				if _, err := m.patchMaintenanceFeatureFlag(ctx, testBackendNS, true); err == nil {
+					t.Fatal("expected patch error")
+				}
+			case "bad base flags":
+				if err := m.checkMaintenanceConflict(ctx, testBackendNS, true); err == nil {
+					t.Fatal("expected base flag error")
+				}
+			case "dry no change":
+				r, err := m.Undrain(ctx, DrainOptions{BackendNS: testBackendNS, DryRun: true})
+				if err != nil || r.ConfigChanged {
+					t.Fatalf("result=%+v error=%v", r, err)
+				}
+			case "request list failure":
+				if _, err := m.KillAll(ctx, KillOptions{BackendNS: testBackendNS}); err == nil {
+					t.Fatal("expected request error")
+				}
+				if _, err := m.KillFunction(ctx, "f", "v", KillOptions{BackendNS: testBackendNS}); err == nil {
+					t.Fatal("expected request error")
+				}
+			default:
+				if _, err := m.Drain(ctx, DrainOptions{BackendNS: testBackendNS}); err == nil {
+					t.Fatal("expected drain error")
+				}
+				if mode == "list failure" {
+					if _, err := m.KillAll(ctx, KillOptions{BackendNS: testBackendNS}); err == nil {
+						t.Fatal("expected resolution error")
+					}
+					if _, err := m.KillFunction(ctx, "f", "v", KillOptions{BackendNS: testBackendNS}); err == nil {
+						t.Fatal("expected resolution error")
+					}
+					if _, err := m.nvcfBackendHasMaintenanceFlag(ctx, testBackendNS); err == nil {
+						t.Fatal("expected missing backend")
+					}
+					if _, err := m.patchMaintenanceFeatureFlag(ctx, testBackendNS, true); err == nil {
+						t.Fatal("expected missing backend")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestInstanceEvictionAndFinalizerMissingObjects(t *testing.T) {
+	ctx := context.Background()
+	m, dc, _ := newFakeMaintainer(nil, nil)
+	for _, status := range []map[string]interface{}{nil, {}, {"bad": "not an instance"}, {"pod": map[string]interface{}{"instanceType": "Pod"}}} {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "gone"}}}
+		if status != nil {
+			_ = unstructured.SetNestedMap(obj.Object, status, "status", "instances")
+		}
+		err := m.evictInstances(ctx, testRequestsNS, obj)
+		if _, bad := status["bad"]; bad {
+			if err == nil {
+				t.Fatal("expected malformed record error")
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.stripFinalizers(ctx, testRequestsNS, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("fixture forbidden")
+	})
+	if err := m.stripFinalizers(ctx, testRequestsNS, "gone"); err == nil {
+		t.Fatal("expected get error")
+	}
+}
