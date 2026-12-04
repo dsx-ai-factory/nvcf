@@ -86,8 +86,10 @@ volume, so every step survives a restart.
 7. Shutdown: on SIGTERM the uploader lets work in progress finish, scans
    the spool one last time so a segment that closed after the last scan is
    not left behind, submits what is prepared, polls once more, and releases
-   the spool, all within the drain timeout. What is left stays in
-   the journal for the next start.
+   the spool, all within the drain timeout. An extension's listener stops
+   taking requests at SIGTERM, and its last spool flush runs while work in
+   progress finishes, before that last scan. What is left stays in the
+   journal for the next start.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
    or upload never delays it, the uploader measures the spool, updates the
    spool gauges, and deletes quarantine entries older than 7 days, then the
@@ -261,8 +263,8 @@ Rate, errors and duration of the export path:
   extension's second listener by status class (`1xx` to `5xx`, or `error`
   when the handler panicked, or returned without writing anything once the
   listener's part of the drain timeout ran out and it began closing its
-  connections), including the `503` a request gets while the uploader
-  cannot start or once the listener stops admitting requests at shutdown. A request whose handler takes over the connection
+  connections), including the `503` a request gets until the uploader
+  holds the spool, while it cannot start, and from SIGTERM on. A request whose handler takes over the connection
   before sending a status, and then returns without a panic, is not
   counted.
 
@@ -358,14 +360,19 @@ extension can set any of:
   be prepared again later, as after a settings or backend change before it
   was sent, and `Done` runs again then; an effect that must happen once
   keys on an id from the record, such as the request id.
-- `Addr` and `Handler`: a second HTTP listener, served from startup until
-  the drain, before the final spool flush. When the spool cannot be
-  opened, it answers `503` from then on, since nothing it took would be
-  flushed; what it took before that is lost. At the drain, requests in
-  flight get the first half of the drain timeout, so the final flush and
-  intake keep the rest; one still running then is cut off and must return
+- `Addr` and `Handler`: a second HTTP listener. Its handler is reached
+  only while the uploader holds the spool and is not stopping; until the
+  spool is open, while it cannot be opened, and from SIGTERM on, a request
+  gets `503`, so every request the handler takes is followed by a spool
+  flush. On a normal start that wait is milliseconds; it is longer while
+  another uploader holds the spool lock. At SIGTERM, requests in flight get
+  the first half of the drain timeout, while work in progress finishes
+  apart from them; one still running then is cut off and must return
   promptly: it gets up to a second, less when little of the listener's
-  half is left, and what it adds after that is not flushed.
+  half is left, and what it adds after that is not flushed. The final
+  spool flush follows, before the final intake, without waiting for a
+  backend call in progress. A `2xx` means a flush will run, not that the
+  data is on disk: a crash before the next flush loses it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. Each side prefix is a family of complete files, shipped and

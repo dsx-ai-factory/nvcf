@@ -392,7 +392,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}
 	// Health binds first, so an extension address that overlaps it fails
 	// as an extension listener does, never health.
-	stopExtra, refuseExtra := u.serveExtra()
+	admitExtra, stopExtra := u.serveExtra()
 	server := newHTTPServer(u.cfg.HealthAddr, u.Handler())
 	serveErr := make(chan error, 1)
 	go func() {
@@ -420,12 +420,17 @@ func (u *Uploader) Run(ctx context.Context) error {
 		stopExtra(stopCtx)
 	}()
 
-	err := u.health.Start(ctx, health.Step{Name: "open the spool", Run: u.start})
+	// The extension takes requests only once the spool is held, since
+	// nothing it takes is flushed before then, and before the uploader
+	// reports ready.
+	err := u.health.Start(ctx,
+		health.Step{Name: "open the spool", Run: u.start},
+		health.Step{Name: "admit extension requests", Run: func(context.Context) error {
+			admitExtra()
+			return nil
+		}})
 	switch {
 	case errors.Is(err, errNotReady):
-		// Nothing is flushed without the spool, so the extension takes no
-		// more requests it would lose.
-		refuseExtra()
 		select {
 		case <-ctx.Done():
 			return nil
@@ -449,11 +454,13 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// submit never holds back the confirmation of jobs already created.
 	// It also runs once when the first scan has submitted what it found.
 	scanned := make(chan struct{})
-	var loops sync.WaitGroup
+	// The flush loop is joined apart from the pipeline, so the final flush
+	// waits for it alone.
+	var flushLoop, loops sync.WaitGroup
 	if u.ext.Spool != nil {
-		loops.Add(1)
+		flushLoop.Add(1)
 		go func() {
-			defer loops.Done()
+			defer flushLoop.Done()
 			u.loop(work, stop, u.ext.Spool.FlushInterval(), u.flushSpool, nil, nil)
 		}()
 	}
@@ -481,28 +488,30 @@ func (u *Uploader) Run(ctx context.Context) error {
 	case err := <-serveErr:
 		close(stop)
 		stopWork()
-		loops.Wait()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		listenerCtx, stopListener := context.WithTimeout(flushCtx, 5*time.Second/2)
 		defer stopListener()
-		u.stopExtension(listenerCtx, flushCtx, stopExtra)
+		extDone := u.stopExtension(listenerCtx, flushCtx, stopExtra, &flushLoop)
+		loops.Wait()
+		<-extDone
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
 	u.health.SetReady(false)
 	u.draining.Store(true)
-	drainStarted := time.Now()
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
 	close(stop)
+	// The extension stops taking requests now. Its requests finish and its
+	// last flush lands while the pipeline's work in progress ends, and
+	// before the final intake, so what they wrote is read. The listener
+	// stops by half the drain timeout, so the flush and the final intake
+	// keep the rest.
+	listenerCtx, stopListener := context.WithTimeout(work, u.cfg.DrainTimeout/2)
+	extDone := u.stopExtension(listenerCtx, work, stopExtra, &flushLoop)
 	loops.Wait()
-	// The extension's requests finish and its last flush lands before the
-	// final intake, so what they wrote is read. The listener stops by half
-	// the drain timeout, counted from the drain's start, so the flush and
-	// the final intake keep the rest.
-	listenerCtx, stopListener := context.WithDeadline(work, drainStarted.Add(u.cfg.DrainTimeout/2))
-	u.stopExtension(listenerCtx, work, stopExtra)
+	<-extDone
 	stopListener()
 	if err := u.drain(work); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))

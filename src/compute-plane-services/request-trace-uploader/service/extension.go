@@ -39,16 +39,17 @@ type Extension struct {
 	// time.
 	MediaDecisions func(map[redact.Decision]int)
 	// Addr and Handler serve a second HTTP listener, apart from health, for
-	// the life of Run. It serves before the spool is opened, so requests
-	// sent while the uploader starts are not lost. When the spool cannot be
-	// opened, it answers 503 from then on, since nothing it took would be
-	// flushed; what it took before that is lost. At shutdown it stops
-	// taking requests and lets those in flight finish within the first
-	// half of the drain timeout, before the final Spool flush, so the flush
-	// and the final intake keep the rest. A request still running then is
-	// cut off, which ends its context; its handler must then return
-	// promptly. It gets up to a second, less when little of the listener's
-	// half is left, and what it adds after that is not flushed.
+	// the life of Run. Its handler is reached only while the spool is held
+	// and the uploader is not stopping: until the spool is open, and from
+	// the stop request on, a request gets 503, so every request the handler
+	// takes is followed by a Spool flush. At the stop request it stops
+	// taking requests and lets those in flight finish within the first half
+	// of the drain timeout, while the pipeline's work in progress ends
+	// apart from it. A request still running then is cut off, which ends
+	// its context; its handler must then return promptly. It gets up to a
+	// second, less when little of the listener's half is left, and what it
+	// adds after that is not flushed. The final Spool flush follows within
+	// the drain timeout, before the final intake.
 	// One that cannot serve is logged and counted, and the uploader runs
 	// without it. Set both or neither.
 	Addr    string
@@ -68,7 +69,8 @@ type SpoolTask interface {
 	Sweep(ctx context.Context) error
 	// Flush writes what is pending. Calls never overlap. The last one comes
 	// after the extension's listener stops and before the drain's final
-	// intake; none comes after the spool is released.
+	// intake, without waiting for a backend call in progress; none comes
+	// after the spool is released.
 	Flush(ctx context.Context) error
 	// FlushInterval is the time between Flush calls. It must be positive.
 	FlushInterval() time.Duration
@@ -93,14 +95,14 @@ func checkExtension(cfg config.Config, ext Extension) error {
 	return nil
 }
 
-// serveExtra starts the extension's listener, if it has one. It returns
-// the function that stops it, which stops taking requests and waits,
-// within ctx, for those in flight, and the function that makes it refuse
-// new requests with 503 while it keeps serving. A listener that cannot
-// serve is logged and counted.
-func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
+// serveExtra starts the extension's listener, if it has one. It answers
+// 503 until admit is called. It returns that function, which does nothing
+// once stop began, and the function that stops the listener: it refuses
+// new requests at once and waits, within ctx, for those in flight. A
+// listener that cannot serve is logged and counted.
+func (u *Uploader) serveExtra() (admit func(), stop func(context.Context)) {
 	if u.ext.Handler == nil {
-		return func(context.Context) {}, func() {}
+		return func() {}, func(context.Context) {}
 	}
 	listener := u.extraLn
 	if listener == nil {
@@ -108,7 +110,7 @@ func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 		if listener, err = net.Listen("tcp", u.ext.Addr); err != nil {
 			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
 			slog.Error("listen for the extension; running without it", "error", err)
-			return func(context.Context) {}, func() {}
+			return func() {}, func(context.Context) {}
 		}
 	}
 	gate := &requestGate{}
@@ -136,7 +138,7 @@ func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 			}
 		}()
 		if !gate.enter() {
-			http.Error(status, "shutting down", http.StatusServiceUnavailable)
+			http.Error(status, "not accepting requests", http.StatusServiceUnavailable)
 			return
 		}
 		defer gate.leave()
@@ -152,13 +154,13 @@ func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 			slog.Error("serve the extension; running without it", "error", err)
 		}
 	}()
-	stopped := false
-	refuse = func() { gate.closeAndWait(0) }
-	return func(ctx context.Context) {
-		if stopped {
+	// The stop runs once, on whichever goroutine calls it first.
+	var stopped atomic.Bool
+	return gate.open, func(ctx context.Context) {
+		if !stopped.CompareAndSwap(false, true) {
 			return
 		}
-		stopped = true
+		gate.closeAndWait(0)
 		// Requests still running at the cutoff are cut off, which ends
 		// their contexts, and their handlers get a short grace to return.
 		// The grace comes out of ctx, so the stop ends by its deadline.
@@ -176,11 +178,8 @@ func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 			cutOff()
 			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(grace))
 		}
-		// No request reaches the extension from here on, even one whose
-		// connection got past the server's own shutdown check.
-		gate.closeAndWait(0)
 		cutOff()
-	}, refuse
+	}
 }
 
 // recordExtraRequest counts and times one request on the extension's
@@ -267,13 +266,21 @@ func (w *statusWriter) class(closed bool) string {
 const handlerGrace = time.Second
 
 // stopExtension stops the extension's listener, letting its requests
-// finish within stopCtx, then flushes its spool task once more within
-// flushCtx.
-func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context)) {
-	stopExtra(stopCtx)
-	if u.ext.Spool != nil {
-		_ = u.flushSpool(flushCtx)
-	}
+// finish within stopCtx, then waits for the flush loop and flushes its
+// spool task once more within flushCtx. It runs apart from the pipeline's
+// join, so a backend call in progress does not hold it back, and the
+// returned channel closes when it is done.
+func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), flushLoop *sync.WaitGroup) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stopExtra(stopCtx)
+		flushLoop.Wait()
+		if u.ext.Spool != nil {
+			_ = u.flushSpool(flushCtx)
+		}
+	}()
+	return done
 }
 
 // sweepSpool runs the extension's sweep once the spool is held.
@@ -295,18 +302,26 @@ func (u *Uploader) flushSpool(ctx context.Context) error {
 	return nil
 }
 
-// requestGate admits extension requests until it closes, and counts those
-// admitted and not yet returned.
+// requestGate admits extension requests from when it opens until it
+// closes, and counts those admitted and not yet returned. It never opens
+// again once closed.
 type requestGate struct {
 	mu     sync.Mutex
+	opened bool
 	closed bool
 	active int
+}
+
+func (g *requestGate) open() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.opened = !g.closed
 }
 
 func (g *requestGate) enter() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.closed {
+	if !g.opened || g.closed {
 		return false
 	}
 	g.active++

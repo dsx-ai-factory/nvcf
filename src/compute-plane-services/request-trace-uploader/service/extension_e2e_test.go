@@ -22,6 +22,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
@@ -264,7 +265,7 @@ func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
 	var started atomic.Bool
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Listener: health, ExtraListener: extra,
@@ -276,6 +277,7 @@ func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	posted := blockedPost(t, extraURL+"/hook")
 	waitFor(t, "the request to start", started.Load)
 	cancel()
@@ -294,47 +296,101 @@ func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
 	}
 }
 
-// An uploader that never became ready still stops its extension listener,
-// within a bound, when it is told to stop.
-func TestAnUploaderThatNeverBecameReadyStopsItsExtension(t *testing.T) {
+// While another uploader holds the spool, nothing would flush what the
+// extension takes, so a request gets a 503 and never reaches the handler,
+// and a stop during the lock wait ends Run promptly with nothing taken.
+func TestAnExtensionRefusesRequestsWhileAnotherUploaderHoldsTheSpool(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
-	segments := filepath.Join(spool.Dir, "request-trace-uploader-state", "segments")
-	if err := os.MkdirAll(segments, 0o750); err != nil {
+	holder, err := journalfs.Open(context.Background(), journalfs.Config{
+		SpoolDir: spool.Dir,
+		StateDir: filepath.Join(spool.Dir, "request-trace-uploader-state"),
+		Holder:   "old-uploader",
+		LockWait: time.Second,
+	}, journalfs.Options{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(segments, "no-segment-name.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = holder.Close() })
 	var started atomic.Bool
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Listener: health, ExtraListener: extra,
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
-	}, nil)
+	}, map[string]string{config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
-	posted := blockedPost(t, extraURL+"/hook")
-	waitFor(t, "the request to start", started.Load)
+	waitFor(t, "liveness", func() bool { return statusOf(base+"/livez") == http.StatusOK })
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || started.Load() {
+		t.Fatalf("status %d, reached the handler %v; want 503 before the spool is held", resp.StatusCode, started.Load())
+	}
 	cancel()
 	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Fatal("Run did not return while an extension request was stuck")
-	}
-	select {
-	case err := <-posted:
-		if err == nil {
-			t.Fatal("the stuck request got a response, want its connection closed")
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the stuck request is still open after Run returned")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop during the spool lock wait")
+	}
+}
+
+// A record the extension queued is written to a side file at shutdown even
+// while a backend call holds the pipeline: the final flush does not wait
+// for it.
+func TestAQueuedRecordIsWrittenWhileABackendCallHoldsTheDrain(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	task := &queueTask{dir: spool.Dir}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		task.add(uploadertest.RequestEnd("queued", 2))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	fake := backendtest.NewFake()
+	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, fake, service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "2s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	waitFor(t, "the submit to hang", func() bool { return fake.SubmitCalls() == 1 })
+	resp, err := http.Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status %d, want 204 while running", resp.StatusCode)
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if n := task.skipped.Load(); n > 0 {
+		t.Errorf("the final flush ran %d times on an ended context", n)
+	}
+	sides, _ := filepath.Glob(filepath.Join(spool.Dir, testSidePrefix+".*"))
+	if len(sides) == 0 {
+		t.Fatal("no side file holds the queued record after Run returned")
 	}
 }
 
@@ -410,7 +466,7 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		log.add("handler-done")
 	})
 	metrics := newMetrics(t)
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Metrics: metrics, Listener: health, ExtraListener: extra,
@@ -422,6 +478,7 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	posted := blockedPost(t, extraURL+"/hook")
 	waitFor(t, "the request to start", func() bool { return log.count("post-start") == 1 })
 	cancel()
@@ -485,7 +542,7 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 		case <-time.After(5 * time.Second):
 		}
 	})
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Metrics:       metrics,
@@ -499,14 +556,10 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
-	waitFor(t, "the extension to serve", func() bool {
-		resp, err := http.Get(extraURL + "/ok")
-		if err != nil {
-			return false
-		}
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	if resp, err := http.Get(extraURL + "/ok"); err == nil {
 		resp.Body.Close()
-		return true
-	})
+	}
 	// One connection per request, so the client never retries one the
 	// handler aborted.
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
@@ -533,9 +586,9 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	}
 }
 
-// An uploader whose journal cannot be read never flushes, so its extension
-// listener refuses requests with a retryable 503 instead of accepting what
-// it would lose.
+// An uploader whose journal cannot be read never takes an extension
+// request, since nothing it took would be flushed: every request gets a
+// 503 without reaching the handler, and a stop ends Run promptly.
 func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	segments := filepath.Join(spool.Dir, "request-trace-uploader-state", "segments")
@@ -545,13 +598,14 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(segments, "no-segment-name.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /hook", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	var started atomic.Bool
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
 	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Listener: health, ExtraListener: extra,
-		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
 	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -560,12 +614,24 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "liveness", func() bool { return statusOf(base+"/livez") == http.StatusOK })
-	waitFor(t, "the extension to refuse requests", func() bool {
-		return statusOf(extraURL+"/hook") == http.StatusServiceUnavailable
-	})
+	for range 3 {
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable || started.Load() {
+			t.Fatalf("status %d, reached the handler %v; want 503 from an uploader that cannot start", resp.StatusCode, started.Load())
+		}
+	}
 	cancel()
-	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run() error = %v", err)
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop promptly")
 	}
 }
 
@@ -633,7 +699,7 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 		MaxBatchFiles:   16,
 	})
 	exporter := newCapture(t, fake)
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, exporter, service.Options{
 		Listener: health, ExtraListener: extra,
@@ -645,6 +711,7 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	posted := blockedPost(t, extraURL+"/hook")
 	select {
 	case <-started:
@@ -685,7 +752,7 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 		MaxBatchFiles:   16,
 	})
 	exporter := newCapture(t, fake)
-	health, _ := listen(t)
+	health, base := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, exporter, service.Options{
 		Listener: health, ExtraListener: extra,
@@ -697,6 +764,7 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	posted := blockedPost(t, extraURL+"/hook")
 	select {
 	case <-started:
