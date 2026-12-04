@@ -154,13 +154,24 @@ func keepRecord(record *jsonvalue.Value, verify Verifier, opts KeepOptions, deci
 		return copyResult
 	}
 	covered := p.coverage.Covered
+	// Bytes sent as audio or video anywhere in the record are never kept,
+	// however another occurrence spells them (raw base64 or a data URL).
+	vetoed := map[string]string{}
+	for _, part := range p.parts {
+		if modality := part.modality(covered); part.hasDigest && isAudioOrVideo(modality) && vetoed[part.digest] == "" {
+			vetoed[part.digest] = modality
+		}
+	}
 	// Kept media is matched by its text, so a text is audio or video if any
 	// of its occurrences is: the same bytes in an image slot must not keep
 	// them.
 	modalities := map[string]string{}
 	for _, part := range p.parts {
 		modality := part.modality(covered)
-		if current := modalities[part.m.sha256]; current != modalityAudio && current != modalityVideo {
+		if veto := vetoed[part.digest]; part.hasDigest && veto != "" && !isAudioOrVideo(modality) {
+			modality = veto
+		}
+		if current := modalities[part.m.sha256]; !isAudioOrVideo(current) {
 			modalities[part.m.sha256] = modality
 		}
 	}
@@ -346,7 +357,11 @@ func setCounts(record *jsonvalue.Value, redacted, kept int) {
 }
 
 func (o KeepOptions) mayKeep(modality string) bool {
-	return o.Modalities[modality] && modality != modalityAudio && modality != modalityVideo
+	return o.Modalities[modality] && !isAudioOrVideo(modality)
+}
+
+func isAudioOrVideo(modality string) bool {
+	return modality == modalityAudio || modality == modalityVideo
 }
 
 // probe records every occurrence of the first walk and keeps nothing.

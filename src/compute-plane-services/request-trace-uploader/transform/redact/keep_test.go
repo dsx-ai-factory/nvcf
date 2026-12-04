@@ -439,3 +439,18 @@ func TestKeptDecisionsAreUnscreenedWhenTheCheckSaysNothing(t *testing.T) {
 	got := Keep(record, verifier(covered("", testPNG), &calls), imagesOnly())
 	requireDecisions(t, got.Decisions, map[Decision]int{{"kept", "image", "unscreened"}: 1})
 }
+
+// Bytes sent as audio are never kept, even when another occurrence spells
+// them differently, such as raw base64 in one part and a data URL in another.
+func TestKeepRedactsAudioBytesSpelledDifferentlyInAnImageSlot(t *testing.T) {
+	calls := 0
+	record := decodeJSON(t, chat(
+		`{"type":"input_audio","input_audio":{"data":"`+headerless.b64+`","format":"pcm16"}}`,
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,`+headerless.b64+`"}}`,
+	))
+	got := Keep(record, verifier(covered("screened", headerless), &calls), imagesOnly())
+	if got.Kept != 0 {
+		t.Fatalf("kept %d parts whose bytes were also sent as audio", got.Kept)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 2})
+}
