@@ -454,3 +454,22 @@ func TestKeepRedactsAudioBytesSpelledDifferentlyInAnImageSlot(t *testing.T) {
 	}
 	requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 2})
 }
+
+// An audio MIME hint next to a data URL marks the media audio, whichever of
+// the two names a type.
+func TestKeepNeverKeepsADataURLWhoseHintOrOwnTypeSaysAudio(t *testing.T) {
+	cases := map[string]string{
+		"audio hint, image data URL": `{"type":"image","media_type":"audio/pcm","data":"data:image/png;base64,` + headerless.b64 + `"}`,
+		"image hint, audio data URL": `{"type":"image","media_type":"image/png","data":"data:audio/pcm;base64,` + headerless.b64 + `"}`,
+	}
+	for name, part := range cases {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			got := Keep(decodeJSON(t, chat(part)), verifier(covered("screened", headerless), &calls), imagesOnly())
+			if got.Kept != 0 {
+				t.Fatalf("kept %d parts with an audio type", got.Kept)
+			}
+			requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 1})
+		})
+	}
+}

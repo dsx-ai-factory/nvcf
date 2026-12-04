@@ -364,6 +364,13 @@ func isAudioOrVideo(modality string) bool {
 	return modality == modalityAudio || modality == modalityVideo
 }
 
+// namesAudioOrVideo reports whether a MIME type as sent has an audio or
+// video major type, compared in lower case.
+func namesAudioOrVideo(mime string) bool {
+	major, _, _ := strings.Cut(mime, "/")
+	return isAudioOrVideo(pyLower(major))
+}
+
 // probe records every occurrence of the first walk and keeps nothing.
 type probe struct {
 	verify   Verifier

@@ -145,7 +145,8 @@ func someMIME(value string) mimeType { return mimeType{value: value, set: true, 
 // marker describes one redacted media value. reason, when set, says why a
 // keep policy redacted it; obj is the marker object once placed, so a later
 // reason change reaches it. rawMIME is the type the earlier uploader would
-// have written, which keep decisions classify by.
+// have written, which keep decisions classify by, except that an audio or
+// video hint beside a data URL of another type is kept.
 type marker struct {
 	kind    string
 	mime    mimeType
@@ -200,7 +201,12 @@ func newMarker(text, kind string, mime mimeType) marker {
 	switch kind {
 	case "data_url":
 		if own, ok := dataURLMIME(text); ok {
-			raw = own
+			// The data URL's own type wins, as in the earlier uploader,
+			// unless only the hint says audio or video: then the hint is
+			// kept, so the keep decision still sees audio or video.
+			if !namesAudioOrVideo(raw) || namesAudioOrVideo(own) {
+				raw = own
+			}
 			if isMediaType(own) {
 				mime = someMIME(own)
 			}
