@@ -631,15 +631,24 @@ func (w *headWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-var (
-	// keptWordHint is a detail or format value, such as high or png.
-	keptWordHint = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`)
-	// keptMIMEHint is a MIME type, such as image/png, with one slash.
-	keptMIMEHint = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.+_-]*/[A-Za-z0-9][A-Za-z0-9.+_-]*$`)
-)
+// keptWordHint is a detail or format value, such as high or png.
+var keptWordHint = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}$`).MatchString
 
-var keptHintKeys = func() map[string]*regexp.Regexp {
-	keys := map[string]*regexp.Regexp{"detail": keptWordHint, "format": keptWordHint}
+// keptMIMEHint is a media type the uploader knows from the bytes it sniffs,
+// such as image/png. Any other value, even one shaped as type/subtype such
+// as a host and path, is not kept.
+func keptMIMEHint(text string) bool { return knownMIME[strings.ToLower(text)] }
+
+var knownMIME = func() map[string]bool {
+	known := map[string]bool{}
+	for _, magic := range magicMIME {
+		known[magic.mime] = true
+	}
+	return known
+}()
+
+var keptHintKeys = func() map[string]func(string) bool {
+	keys := map[string]func(string) bool{"detail": keptWordHint, "format": keptWordHint}
 	for _, key := range mimeHintKeys {
 		keys[key] = keptMIMEHint
 	}
@@ -647,14 +656,15 @@ var keptHintKeys = func() map[string]*regexp.Regexp {
 }()
 
 // keptHints are the short hint fields kept beside kept media: detail and
-// format holding a plain word, and MIME type keys holding a type/subtype,
-// so no URL or path rides along. (The earlier uploader took any of
-// A-Za-z0-9.+/_- in every field, so //host/path passed.)
+// format holding a plain word, and MIME type keys holding a media type the
+// uploader knows, so no URL, path or other value rides along. (The earlier
+// uploader took any of A-Za-z0-9.+/_- in every field, so //host/path
+// passed.)
 func keptHints(container *jsonvalue.Value) []jsonvalue.Member {
 	var hints []jsonvalue.Member
 	for _, member := range container.Members() {
 		shape := keptHintKeys[member.Key]
-		if text, ok := member.Value.String(); ok && shape != nil && len(text) <= keptHintMaxLen && shape.MatchString(text) {
+		if text, ok := member.Value.String(); ok && shape != nil && len(text) <= keptHintMaxLen && shape(text) {
 			hints = append(hints, member)
 		}
 	}

@@ -508,6 +508,26 @@ func TestKeptPartDropsAHintThatIsNotItsFieldsShape(t *testing.T) {
 	requireJSON(t, "record", got.Record, want)
 }
 
+// A MIME hint beside kept media is kept only when it is a media type the
+// uploader knows; a type/subtype shaped value such as a host and path, or
+// an unknown type, is dropped.
+func TestKeptPartKeepsOnlyAKnownMIMEHint(t *testing.T) {
+	for _, hint := range []string{"example.com/private", "image/x-private-marker", "text/plain"} {
+		t.Run(hint, func(t *testing.T) {
+			calls := 0
+			record := decodeJSON(t, chat(`{"type":"image","media_type":"image/png","mime_type":"`+hint+`",`+
+				`"source":{"type":"base64","media_type":"image/png","data":"`+testPNG.b64+`"}}`))
+			got := Keep(record, verifier(covered("screened", testPNG), &calls), imagesOnly())
+			if got.Kept != 1 {
+				t.Fatalf("kept %d, want 1", got.Kept)
+			}
+			want := withCounts(chat(`{"type":"image","media_type":"image/png","source":{"media_type":"image/png","data":"`+testPNG.b64+`"}}`),
+				`"multimodal_kept_parts":1`)
+			requireJSON(t, "record", got.Record, want)
+		})
+	}
+}
+
 // An audio hint on the part is not erased by an image hint closer to the
 // media.
 func TestKeepKeepsAnOuterAudioHintOverAnInnerImageHint(t *testing.T) {
