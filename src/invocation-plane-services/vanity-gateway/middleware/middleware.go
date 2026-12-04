@@ -50,8 +50,8 @@ const (
 	// GatewayProxyOutcomeUpstreamStatus marks a non-2xx response passed through
 	// from the upstream service.
 	GatewayProxyOutcomeUpstreamStatus GatewayProxyOutcome = "upstream_status"
-	// GatewayProxyOutcomeUpstreamOverloaded marks an upstream capacity overload
-	// that the gateway returned as 429 for an overloadAs429 route.
+	// GatewayProxyOutcomeUpstreamOverloaded marks an upstream 529 that the
+	// gateway returned as 429 for an overloadAs429 route.
 	GatewayProxyOutcomeUpstreamOverloaded GatewayProxyOutcome = "upstream_overloaded"
 )
 

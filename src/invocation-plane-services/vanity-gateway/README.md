@@ -1234,7 +1234,7 @@ Gateway server metric (`http_server_request_duration_seconds`) and as the
 - `gateway_proxy_error`: another ReverseProxy ErrorHandler failure (`502`).
 - `upstream_status`: a non-2xx status passed through from the upstream,
   including `429` responses whose body the gateway rewrites.
-- `upstream_overloaded`: an upstream capacity overload returned as `429` on an
+- `upstream_overloaded`: an upstream `529` returned as `429` on an
   `overloadAs429` route.
 
 Responses with a labeled outcome also carry an `NVCF-Error-Source` header with
