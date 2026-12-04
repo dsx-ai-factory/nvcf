@@ -245,9 +245,6 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return fmt.Errorf("keep rejected lines: %w", err)
 	}
 	u.recordPrepared(result)
-	if u.ext.MediaDecisions != nil && len(result.MediaDecisions) > 0 {
-		u.ext.MediaDecisions(result.MediaDecisions)
-	}
 	u.recordRead(item, result)
 
 	span := job.span
@@ -260,7 +257,7 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		if err := u.store.MarkEmpty(seg.ID); err != nil {
 			return err
 		}
-		mediaDone(result)
+		u.mediaRecorded(result)
 		return nil
 	}
 	span.SetAttributes(attrStatus("prepared"))
@@ -271,7 +268,7 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 	if err := u.store.MarkPrepared(seg.ID, u.name, transports); err != nil {
 		return err
 	}
-	mediaDone(result)
+	u.mediaRecorded(result)
 	u.point(PointPrepared)
 	slog.Info("prepared request trace segment", "segment", item.Index, "records", result.Written)
 	if backlog := u.backlog.Load(); backlog != nil {
@@ -280,10 +277,14 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 	return nil
 }
 
-// mediaDone runs each decided record's Done once the journal has recorded
-// its segment as prepared or empty, so a failed journal write or a
-// quarantine never counts a record and a retry counts it once.
-func mediaDone(result transform.Result) {
+// mediaRecorded reports the segment's media decisions and runs each decided
+// record's Done once the journal has recorded the segment as prepared or
+// empty, so a failed journal write or a quarantine never counts a record
+// and a retry counts it once.
+func (u *Uploader) mediaRecorded(result transform.Result) {
+	if u.ext.MediaDecisions != nil && len(result.MediaDecisions) > 0 {
+		u.ext.MediaDecisions(result.MediaDecisions)
+	}
 	for _, done := range result.MediaDone {
 		done()
 	}

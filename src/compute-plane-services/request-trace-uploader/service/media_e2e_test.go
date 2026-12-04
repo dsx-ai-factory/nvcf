@@ -272,7 +272,11 @@ func TestDoneWaitsUntilTheJournalRecordsThePreparedSegment(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { _ = os.Chmod(segments, 0o700) })
-	uploader := newUploader(t, spool, newCapture(t, backendtest.NewFake()), service.Options{Extension: service.Extension{Media: mediaOptions(decider)}}, nil)
+	var reported atomic.Int64
+	uploader := newUploader(t, spool, newCapture(t, backendtest.NewFake()), service.Options{Extension: service.Extension{
+		Media:          mediaOptions(decider),
+		MediaDecisions: func(map[redact.Decision]int) { reported.Add(1) },
+	}}, nil)
 
 	_ = uploader.Pass(context.Background())
 	if !broken.Load() {
@@ -280,6 +284,9 @@ func TestDoneWaitsUntilTheJournalRecordsThePreparedSegment(t *testing.T) {
 	}
 	if got := decider.done.Load(); got != 0 {
 		t.Fatalf("Done ran %d times though the journal did not record the segment, want none", got)
+	}
+	if got := reported.Load(); got != 0 {
+		t.Fatalf("decisions reported %d times though the journal did not record the segment, want none", got)
 	}
 	if err := os.Chmod(segments, 0o700); err != nil {
 		t.Fatal(err)
@@ -293,6 +300,9 @@ func TestDoneWaitsUntilTheJournalRecordsThePreparedSegment(t *testing.T) {
 	if got := decider.done.Load(); got != 1 {
 		t.Fatalf("Done ran %d times after the retry, want 1", got)
 	}
+	if got := reported.Load(); got != 1 {
+		t.Fatalf("decisions reported %d times after the retry, want 1", got)
+	}
 }
 
 // A segment quarantined after its records were decided exports nothing, so
@@ -305,7 +315,11 @@ func TestDoneDoesNotRunForAQuarantinedSegment(t *testing.T) {
 	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 1)).Bytes())
 	decider := &heldDecider{}
 	decider.released.Store(true)
-	uploader := newUploader(t, spool, newCapture(t, backendtest.NewFake()), service.Options{Extension: service.Extension{Media: mediaOptions(decider)}}, nil)
+	var reported atomic.Int64
+	uploader := newUploader(t, spool, newCapture(t, backendtest.NewFake()), service.Options{Extension: service.Extension{
+		Media:          mediaOptions(decider),
+		MediaDecisions: func(map[redact.Decision]int) { reported.Add(1) },
+	}}, nil)
 
 	_ = uploader.Pass(context.Background())
 	if err := uploader.Close(); err != nil {
@@ -316,5 +330,8 @@ func TestDoneDoesNotRunForAQuarantinedSegment(t *testing.T) {
 	}
 	if got := decider.done.Load(); got != 0 {
 		t.Fatalf("Done ran %d times for a quarantined segment, want none", got)
+	}
+	if got := reported.Load(); got != 0 {
+		t.Fatalf("decisions reported %d times for a quarantined segment, want none", got)
 	}
 }

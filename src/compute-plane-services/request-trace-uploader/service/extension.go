@@ -28,9 +28,10 @@ type Extension struct {
 	// segment whose decision is not ready is skipped and read again on a
 	// later pass; the drain decides without waiting.
 	Media *transform.MediaConfig
-	// MediaDecisions, when set, gets the media decisions of each prepared
-	// segment, counted by decision. It is called from one goroutine at a
-	// time.
+	// MediaDecisions, when set, gets the media decisions of each segment
+	// the journal records as prepared or empty, counted by decision, once
+	// per segment. It is not called for a segment that holds, fails or is
+	// quarantined. It is called from one goroutine at a time.
 	MediaDecisions func(map[redact.Decision]int)
 	// Addr and Handler serve a second HTTP listener, apart from health, for
 	// the life of Run. It serves before the spool is opened, so requests
