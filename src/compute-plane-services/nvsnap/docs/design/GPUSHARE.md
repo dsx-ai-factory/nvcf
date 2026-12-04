@@ -673,10 +673,14 @@ rollback.
 - Memory plan, the same check before any process releases: once the
   processes are quiesced, and before this node votes `ok`, `suspend` asks
   each for what `release` would save (`plan`: its `cuMemAlloc` allocations
-  and the app's own device allocations it would drop). It subtracts that
-  from NVML's figure and compares the result with the same headroom. If it
+  and the app's own device allocations it would drop). With `--store` it
+  subtracts that from NVML's figure; without one, `release` keeps what it
+  saves in host memory, so all of NVML's figure counts. It compares the
+  result with the same headroom, after every successful `quiesce` (a
+  retried vote lets the processes allocate between attempts). If it
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
-  copy N MiB ...: H MiB held, S MiB saved by release; nothing released`.
+  copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
+  released` (`... kept in host memory by release (no --store)` without one).
   With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
   count it. It then gives up, and the driver ends the session for the
   other members as for any member that fails. Nothing has been released or

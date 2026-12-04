@@ -1730,8 +1730,10 @@ static int host_room(int pid, long long *room, long long *cache)
 }
 
 /* Before any process releases, while the vote can still stop every node
- * at no cost: what the driver checkpoint will copy into host memory is the
- * GPU memory the pids hold (NVML) less what "release" saves ("plan").
+ * at no cost: what the checkpoint will put into host memory is the GPU
+ * memory the pids hold (NVML) less what "release" saves ("plan") to the
+ * store. Without --store, release keeps what it saves in host memory too
+ * (valloc_save, xdrop_save_all), so all of it counts.
  * Refuse (-1) if it would not fit the container's headroom less
  * GUARD_MARGIN; in a --fabric-map session too, as nothing is released yet.
  * Without NVML, a limit, or a library that answers "plan" (an older one),
@@ -1755,18 +1757,19 @@ static int plan_guard(const int *pids, int n)
         }
         saves += (long long)b;
     }
-    long long need = held > saves ? held - saves : 0;
+    long long need = !store_dir ? held : held > saves ? held - saves : 0;
+    const char *saved = store_dir ? "saved to the store by release" : "kept in host memory by release (no --store)";
     int h = host_room(pids[0], &room, &cache);
     if (h == 1) { printf("memory plan: checkpoint will copy %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
     if (h < 0) { printf("memory plan: no cgroup v2 memory limit readable for pid %d; checked after release\n", pids[0]); return 0; }
     if (need + GUARD_MARGIN <= room) {
-        printf("memory plan: checkpoint will copy %lld MiB into host memory (%lld MiB held, %lld MiB saved by release); "
-               "%lld MiB headroom\n", need >> 20, held >> 20, saves >> 20, room >> 20);
+        printf("memory plan: checkpoint will copy %lld MiB into host memory (%lld MiB held, %lld MiB %s); "
+               "%lld MiB headroom\n", need >> 20, held >> 20, saves >> 20, saved, room >> 20);
         return 0;
     }
     printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
-           "%lld MiB headroom (less a %lld MiB margin): %lld MiB held, %lld MiB saved by release; nothing released\n",
-           need >> 20, room >> 20, GUARD_MARGIN >> 20, held >> 20, saves >> 20);
+           "%lld MiB headroom (less a %lld MiB margin): %lld MiB held, %lld MiB %s; nothing released\n",
+           need >> 20, room >> 20, GUARD_MARGIN >> 20, held >> 20, saves >> 20, saved);
     return -1;
 }
 
@@ -1832,7 +1835,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     /* --timeout-ms 0 waits forever, on one node only: main refuses it with
      * --fabric-map. */
     double deadline = timeout_ms ? now_ms() + timeout_ms + (fabric_dir ? 60000 : 0) : 1e300;
-    int catchup = 1, holding = 0, nudge = 0, planned = 0;
+    int catchup = 1, holding = 0, nudge = 0;
     for (int tries = 0;; tries++) {
         int r = -3;
         if (catchup) {
@@ -1844,12 +1847,14 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (!catchup) r = ctl_all(pids, n, "quiesce");
         nudge = 0;
         if (r < 0 && r != -2) { resume_all(pids, n); goto out; }
-        /* Once quiesced, before voting "ok": every process's allocations
-         * are known and none is released. A refusal votes "busy", so no
-         * "go" counts this node, then gives up: the driver aborts the
-         * other nodes (a member that fails ends the session). */
-        if (r >= 0 && !planned) {
-            planned = 1;
+        /* Each time quiesced, before voting "ok": every process's
+         * allocations are known and none is released. Every quiesce, not
+         * the first only: between attempts the processes run (or keep
+         * running host code while held) and may allocate more. A refusal
+         * votes "busy", so no "go" counts this node, then gives up: the
+         * driver aborts the other nodes (a member that fails ends the
+         * session). */
+        if (r >= 0) {
             if (plan_guard(pids, n) < 0) {
                 if (fabric_dir) {
                     char q[512], tmp[520];

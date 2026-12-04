@@ -44,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -77,6 +78,31 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t d, unsigned *n
     return NVML_SUCCESS;
 }
 """
+
+
+class RetryOnce(Driver):
+    """A driver that answers "retry" to the node's first vote, then "go"."""
+
+    def run(self):
+        first = None
+        handed = False
+        while not self.stop.is_set():
+            out = self.read("out")  # as Driver: a node that went on gets its fabric map back
+            if out is not None and not handed:
+                with open(os.path.join(self.fabric, "in"), "w") as f:
+                    f.write(out)
+                handed = True
+            q = self.read("q")
+            if q:
+                attempt = q.split()[0]
+                if first is None:
+                    first = attempt
+                    with open(os.path.join(self.fabric, "d"), "w") as f:
+                        f.write("%s retry\n" % attempt)
+                elif attempt != first:
+                    with open(os.path.join(self.fabric, "d"), "w") as f:
+                        f.write("%s go\n" % attempt)
+            time.sleep(0.02)
 
 
 class MemoryGuard(unittest.TestCase):
@@ -148,15 +174,15 @@ class MemoryGuard(unittest.TestCase):
         with open(self.log) as f:
             return [l.rstrip("\n").split(" ", 1)[1] for l in f]
 
-    def refused(self, mib):
-        s = self.tool_run(mib, "suspend")
+    def refused(self, mib, *args):
+        s = self.tool_run(mib, *args, "suspend")
         if s.returncode == 0:  # not refused: let the holder go before failing
             self.tool_run(mib, "resume")
         self.assertNotEqual(s.returncode, 0, s.stdout)
         return s
 
-    def suspend_and_resume(self, mib):
-        s = self.tool_run(mib, "suspend")
+    def suspend_and_resume(self, mib, *args):
+        s = self.tool_run(mib, *args, "suspend")
         self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
         r = self.tool_run(mib, "resume")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -275,13 +301,18 @@ class MemoryGuard(unittest.TestCase):
         self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
         self.assertNotIn("lock=", s.stdout)
 
+    def store(self):
+        """--store and --ckpt-dir: release saves to a chunk store, not host memory."""
+        d = tempfile.mkdtemp(dir=self.tmp)
+        return ["--store", os.path.join(d, "store"), "--ckpt-dir", d]
+
     def test_refused_before_release_when_what_release_leaves_does_not_fit(self):
         self.start_rank("plan=1024")  # release saves 1 GiB of the 10 GiB held
         self.limit(8 * GIB, 1 * GIB)
-        s = self.refused(10240)
+        s = self.refused(10240, *self.store())
         self.assertIn("refused: the checkpoint would copy 9216 MiB of GPU memory into host memory, over the "
-                      "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 1024 MiB saved by "
-                      "release; nothing released", s.stdout)
+                      "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 1024 MiB saved to "
+                      "the store by release; nothing released", s.stdout)
         cmds = [c.split(" ")[0] for c in self.commands()]
         self.assertNotIn("release", cmds)
         self.assertEqual(cmds[-1], "resume", cmds)
@@ -289,11 +320,42 @@ class MemoryGuard(unittest.TestCase):
     def test_goes_on_when_release_saves_enough(self):
         self.start_rank("plan=9216")
         self.limit(8 * GIB, 1 * GIB)
-        s = self.suspend_and_resume(10240)
+        s = self.suspend_and_resume(10240, *self.store())
         self.assertIn("memory plan: checkpoint will copy 1024 MiB into host memory (10240 MiB held, 9216 MiB "
-                      "saved by release); 7168 MiB headroom", s.stdout)
+                      "saved to the store by release); 7168 MiB headroom", s.stdout)
         self.assertIn("memory guard: checkpoint copies 1024 MiB into host memory", s.stdout)
         self.assertIn("checkpoint=", s.stdout)
+
+    def test_saves_kept_in_host_memory_count_without_a_store(self):
+        # Without --store, release keeps what it saves in host memory: 9 GiB
+        # saved there and 1 GiB copied by the driver do not fit 7 GiB.
+        self.start_rank("plan=9216")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 9216 MiB kept in "
+                      "host memory by release (no --store); nothing released", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_plan_is_checked_again_after_a_retried_vote(self):
+        # Round 1: release would save 9 GiB of 10, so it fits; the driver
+        # answers "retry". Before round 2 the process allocated memory
+        # release cannot save: the plan must be made again and refuse.
+        self.start_rank("plan=9216,0")
+        self.limit(8 * GIB, 1 * GIB)
+        fabric = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(fabric, "members"), "w") as f:
+            f.write("2\n")
+        driver = RetryOnce(fabric, None)
+        driver.start()
+        self.addCleanup(driver.stop.set)
+        s = self.tool_run(10240, *self.store(), "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+            self.fail("not refused:\n" + s.stdout)
+        self.assertIn("memory plan: checkpoint will copy 1024 MiB", s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
 
     def test_a_multi_node_suspend_is_refused_before_release(self):
         # Nothing is released yet: the node votes "busy" (no "go" can count
