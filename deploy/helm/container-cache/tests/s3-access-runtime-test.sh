@@ -17,7 +17,9 @@
 #
 # Requires docker. Skips cleanly when docker is unavailable. The OpenResty test
 # image has no lua-resty-http, so a minimal HTTP/1.0 client stands in for it;
-# the access decisions under test are all in lua-access.lua.
+# the access decisions under test are all in lua-access.lua. The stand-in
+# marks its requests, so the mock origin can count the access checks it gets
+# per path; PORT_STATS reports the count.
 set -euo pipefail
 CHART_DIR="$(cd "$(dirname "$0")/.." && pwd)/deploy"
 LUA_SRC="$CHART_DIR/files/lua/lua-access.lua"
@@ -27,6 +29,7 @@ NGINX_CONF="$CHART_DIR/files/nginx.conf"
 IMAGE="${OPENRESTY_IMAGE:-openresty/openresty:alpine}"
 PORT_PROXY=18194
 PORT_LFT=18195
+PORT_STATS=18196
 
 command -v docker >/dev/null 2>&1 || { echo "SKIP: docker not available"; exit 0; }
 docker info >/dev/null 2>&1 || { echo "SKIP: docker daemon not reachable"; exit 0; }
@@ -69,7 +72,8 @@ function _M.request_uri(_, url, opts)
   local sock = ngx.socket.tcp()
   local ok, err = sock:connect(host, tonumber(port) or 80)
   if not ok then return nil, err end
-  local lines = { (opts.method or "GET") .. " " .. path .. " HTTP/1.0", "Host: " .. host }
+  -- X-Auth-Check lets the mock origin count access checks.
+  local lines = { (opts.method or "GET") .. " " .. path .. " HTTP/1.0", "Host: " .. host, "X-Auth-Check: 1" }
   for k, v in pairs(opts.headers or {}) do
     local lk = string.lower(k)
     if lk ~= "host" and lk ~= "connection" then
@@ -101,6 +105,7 @@ http {
   lua_shared_dict head_request_cache 1m;
   lua_shared_dict presigned_url_cache 1m;
   lua_shared_dict lock_by_request_uri_table 1m;
+  lua_shared_dict checks 1m;
   proxy_cache_path /tmp/cache levels=1:2 keys_zone=proxy_s3:10m use_temp_path=off;
   access_log off;
 
@@ -110,6 +115,7 @@ http {
     listen 80;
     location / {
       content_by_lua_block {
+        if ngx.var.http_x_auth_check then ngx.shared.checks:incr(ngx.var.uri, 1, 0) end
         local args = ngx.req.get_uri_args()
         local sig = args["X-Amz-Signature"]
         if ngx.var.host == "127.0.0.2" then
@@ -126,6 +132,8 @@ http {
           if ngx.var.http_x_amz_server_side_encryption_customer_key ~= "k1" then
             return ngx.exit(400)
           end
+          local md5 = ngx.var.http_x_amz_server_side_encryption_customer_key_md5
+          if md5 and md5 ~= "m1" then return ngx.exit(400) end
           ngx.print("SSEC")
           return
         end
@@ -136,12 +144,24 @@ http {
           ngx.print("SIGNEDHDR")
           return
         end
-        if ngx.var.uri == "/policy.bin" then
-          -- A bucket policy that allows only a given Referer and User-Agent.
+        if ngx.var.uri == "/ranged.bin" then
+          -- A large object fetched in range chunks through one presigned URL.
           if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
-          if ngx.var.http_referer ~= "https://app.example/" then return ngx.exit(403) end
-          if ngx.var.http_user_agent ~= "app/1.0" then return ngx.exit(403) end
-          ngx.print("POLICY")
+          ngx.print("RANGED-OBJECT")
+          return
+        end
+        if ngx.var.uri == "/ptoken.bin" then
+          -- A presigned URL made with temporary credentials: the session
+          -- token header must be sent too.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if ngx.var.http_x_amz_security_token ~= "t1" then return ngx.exit(403) end
+          ngx.print("PTOKEN")
+          return
+        end
+        if ngx.var.uri == "/hdr.bin" then
+          -- Header-signed only.
+          if ngx.var.http_authorization ~= "AWS4-HMAC-SHA256 good" then return ngx.exit(403) end
+          ngx.print("HDR")
           return
         end
         if ngx.var.uri == "/expiring.bin" then
@@ -171,7 +191,8 @@ http {
         end
         if ngx.var.uri == "/scoped.bin" then
           -- Exists only for the good credential; anyone else gets 404.
-          if ngx.var.http_authorization == "AWS4-HMAC-SHA256 good" then
+          if ngx.var.http_authorization == "AWS4-HMAC-SHA256 good"
+              or (sig == "good" and args["X-Amz-Date"]) then
             ngx.print("SCOPED")
             return
           end
@@ -185,6 +206,16 @@ http {
           return
         end
         return ngx.exit(403)
+      }
+    }
+  }
+
+  # Reports how many access checks the mock origin got for ?path=.
+  server {
+    listen $PORT_STATS;
+    location / {
+      content_by_lua_block {
+        ngx.print(ngx.shared.checks:get(ngx.var.arg_path) or 0)
       }
     }
   }
@@ -228,6 +259,7 @@ $key_lines
 NGINX
 
 docker run --rm -d --name "$CONT" -p "127.0.0.1:$PORT_PROXY:$PORT_PROXY" -p "127.0.0.1:$PORT_LFT:$PORT_LFT" \
+  -p "127.0.0.1:$PORT_STATS:$PORT_STATS" \
   -v "$TMP/nginx.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro" \
   -v "$TMP/lua:/etc/lua:ro" "$IMAGE" >/dev/null
 
@@ -264,6 +296,15 @@ expect() { # want, why, path, curl args...
     $want) printf '   ok  %-60s -> %s\n' "$1" "$got" ;;
     *) fail "$1: expected [$want], got [$got] -- $why" ;;
   esac
+}
+
+# checks <path> -> the number of access checks the origin got for path
+checks() { curl -sS "http://127.0.0.1:$PORT_STATS/?path=$1"; }
+expect_checks() { # path, want, why
+  local got
+  got="$(checks "$1")"
+  [ "$got" = "$2" ] || fail "$1: expected $2 access checks upstream, got $got -- $3"
+  printf '   ok  %-60s -> %s checks\n' "$1" "$got"
 }
 
 echo "1. a valid presigned request is served and cached"
@@ -310,7 +351,12 @@ echo "   ok  a key part containing | bypasses the cache"
 echo "8. a cached HEAD 404 decision still keeps the request away from the cache"
 expect "200 *" "HEAD with the good credential is stored" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
 expect "404 *" "first HEAD the origin answers 404 bypasses the cache" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
-expect "404 *" "repeat HEAD reuses the 404 decision and still bypasses" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
+expect "404 *" "repeat header-signed HEAD is checked again and bypasses" "/scoped.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 other'
+expect "200 *" "presigned HEAD with the good signature" "/scoped.bin?$signed=good" -I
+expect "404 *" "presigned HEAD the origin answers 404 bypasses the cache" "/scoped.bin?$signed=other" -I
+before="$(checks /scoped.bin)"
+expect "404 *" "repeat presigned HEAD reuses the 404 decision and still bypasses" "/scoped.bin?$signed=other" -I
+expect_checks /scoped.bin "$before" "the repeat presigned HEAD must reuse the cached 404 decision"
 
 echo "9. an Authorization header after 100 other headers is still seen"
 many=()
@@ -348,19 +394,47 @@ expect "403 *" "HEAD with another content hash is checked again" "/sha.bin" -I \
 expect "403 *" "HEAD with another Date is checked again" "/sha.bin" -I \
   -H 'Authorization: AWS4-HMAC-SHA256 good' -H 'x-amz-content-sha256: v1' -H 'Date: d2'
 
-echo "14. a decision covers the headers a bucket policy can test"
-expect "200 MISS POLICY" "presigned GET with the allowed Referer and User-Agent" "/policy.bin?$signed=good" \
-  -H 'Referer: https://app.example/' -A 'app/1.0'
-expect "200 HIT POLICY" "the same request again is a cache hit" "/policy.bin?$signed=good" \
-  -H 'Referer: https://app.example/' -A 'app/1.0'
-expect "403 *" "the same URL without the Referer is checked upstream" "/policy.bin?$signed=good" -A 'app/1.0'
-expect "403 *" "the same URL with another User-Agent is checked upstream" "/policy.bin?$signed=good" \
-  -H 'Referer: https://app.example/' -A 'other/2.0'
+echo "14. range GETs of one presigned URL share one decision"
+# The decision is keyed on the URL (signature included), the session token
+# and the SSE-C headers, not on User-Agent, Referer or Date, so the chunks
+# of one object share it whichever client sends them. A bucket policy that
+# tests aws:UserAgent or aws:Referer is therefore not re-checked for a
+# presigned URL that already passed (a documented limitation).
+expect "20[06] *" "first range GET of the presigned URL is checked upstream" "/ranged.bin?$signed=good" \
+  -H 'Range: bytes=0-5' -A 'client/1' -H 'Date: Thu, 03 Dec 2026 10:00:00 GMT'
+expect "20[06] *" "second range GET from another client reuses the decision" "/ranged.bin?$signed=good" \
+  -H 'Range: bytes=6-12' -A 'client/2' -H 'Date: Thu, 03 Dec 2026 10:00:01 GMT' -H 'Referer: https://other.example/'
+expect "20[06] *" "a HEAD for the same presigned URL is checked once" "/ranged.bin?$signed=good" -I -A 'client/1'
+expect "20[06] *" "a second HEAD from another client reuses that decision" "/ranged.bin?$signed=good" -I -A 'client/2'
+expect_checks /ranged.bin 2 "one check for the GETs and one for the HEADs"
 
 echo "15. a presigned HEAD decision does not outlive the URL"
 short="X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=$(date -u +%Y%m%dT%H%M%SZ)&X-Amz-Expires=5&X-Amz-Signature=good"
 expect "200 *" "HEAD with a URL valid for 5 seconds" "/expiring.bin?$short" -I
 sleep 6
 expect "403 *" "the same HEAD 6 seconds later is checked upstream" "/expiring.bin?$short" -I
+
+echo "16. header-signed requests are each checked upstream"
+expect "200 *" "HEAD with a valid Authorization header" "/hdr.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect "200 *" "the same HEAD again is checked again" "/hdr.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect_checks /hdr.bin 2 "a header-signed HEAD decision must not be reused"
+expect "200 MISS HDR" "header-signed GET is checked, then fetched and cached" "/hdr.bin" -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect "200 HIT HDR" "the same GET is checked again, then served from the cache" "/hdr.bin" -H 'Authorization: AWS4-HMAC-SHA256 good'
+expect_checks /hdr.bin 4 "every header-signed request goes upstream"
+expect "403 *" "a bad Authorization header is refused" "/hdr.bin" -I -H 'Authorization: AWS4-HMAC-SHA256 bad'
+
+echo "17. a presigned decision is tied to its SSE-C key MD5 and session token"
+expect "200 * SSEC" "presigned SSE-C GET with the key and its MD5" "/ssec.bin?$signed=good" \
+  -H 'x-amz-server-side-encryption-customer-key: k1' -H 'x-amz-server-side-encryption-customer-key-md5: m1'
+expect "400 *" "the same URL with another key MD5 is checked upstream" "/ssec.bin?$signed=good" \
+  -H 'x-amz-server-side-encryption-customer-key: k1' -H 'x-amz-server-side-encryption-customer-key-md5: m2'
+expect "200 MISS PTOKEN" "presigned GET with its session token" "/ptoken.bin?$signed=good" -H 'X-Amz-Security-Token: t1'
+expect "200 HIT PTOKEN" "the same request again is a cache hit" "/ptoken.bin?$signed=good" -H 'X-Amz-Security-Token: t1'
+expect "403 *" "the same URL with another session token is checked upstream" "/ptoken.bin?$signed=good" \
+  -H 'X-Amz-Security-Token: t2'
+expect "403 *" "the same URL without the session token is checked upstream" "/ptoken.bin?$signed=good"
+expect "200 *" "presigned HEAD with its session token" "/ptoken.bin?$signed=good" -I -H 'X-Amz-Security-Token: t1'
+expect "403 *" "presigned HEAD with another session token is checked again" "/ptoken.bin?$signed=good" -I \
+  -H 'X-Amz-Security-Token: t2'
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"

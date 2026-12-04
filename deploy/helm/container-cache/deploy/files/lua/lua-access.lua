@@ -71,9 +71,10 @@ local function contains(s, k)
     return s[k] ~= nil
 end
 
--- Headers that carry credentials or decide what the upstream returns, so a
--- decision made with them must not answer a request without them (or with
--- other values), whether or not the request signs them.
+-- Headers that carry credentials or decide what the upstream returns for a
+-- presigned URL, whether or not the URL signs them: the session token and
+-- the SSE-C headers. A decision made with them must not answer a request
+-- without them, or with other values.
 local CREDENTIAL_HEADERS = {
     "x-amz-security-token",
     "x-amz-server-side-encryption-customer-algorithm",
@@ -81,55 +82,35 @@ local CREDENTIAL_HEADERS = {
     "x-amz-server-side-encryption-customer-key-md5",
 }
 
--- Headers S3 uses when it verifies a signature whether or not they are
--- listed as signed: the host, the request dates, and the headers SigV2 signs
--- implicitly. Every x-amz-* header is added as well.
-local IMPLICITLY_SIGNED_HEADERS = {
-    "host",
-    "date",
-    "content-md5",
-    "content-type",
-    -- Not signed, but S3 bucket policies can test them (aws:Referer and
-    -- aws:UserAgent). The other request-based policy keys come from x-amz-*
-    -- headers, the scheme or the client address, which the key already
-    -- covers or which is the proxy's own address for every request.
-    "referer",
-    "user-agent",
-}
+-- A request with an Authorization header carries its own per-request
+-- signature (and usually x-amz-date). The proxy cannot verify a signature,
+-- so a decision for one such request never answers for another: each one is
+-- checked upstream. The object it fetches is still cached after an allow.
+local function is_header_signed()
+    -- Read the nginx variable: ngx.req.get_headers() stops at 100 headers and
+    -- would miss a later Authorization header that nginx still forwards.
+    return ngx.var.http_authorization ~= nil
+end
 
--- Returns the lowercased names of the headers that can decide the upstream's
--- answer: those a SigV4 request lists as signed, from the X-Amz-SignedHeaders
--- query argument of a presigned URL or the SignedHeaders field of an
--- Authorization header, the implicitly signed headers and the headers bucket
--- policies can test, every x-amz-* header (including x-amz-content-sha256 and
--- x-amz-date), and the credential headers.
-local function signed_header_names(headers)
+-- Returns the values of the credential headers and of the headers a
+-- presigned URL lists in X-Amz-SignedHeaders (other than host, which is in
+-- the key already), in a fixed order, as one string. User-Agent, Referer,
+-- Date and other unsigned headers are left out, so clients sharing a
+-- presigned URL, and the range requests for its chunks, share one decision.
+local function decision_header_values()
+    local headers = ngx.req.get_headers(0)
     local names = {}
-    local function add(list)
-        if type(list) == "table" then list = table.concat(list, ";") end
-        if type(list) ~= "string" then return end
-        for name in list:gmatch("[^;,%s]+") do
+    for _, name in ipairs(CREDENTIAL_HEADERS) do names[name] = true end
+    local signed = ngx.req.get_uri_args(0)["X-Amz-SignedHeaders"]
+    if type(signed) == "table" then signed = table.concat(signed, ";") end
+    if type(signed) == "string" then
+        for name in signed:gmatch("[^;,%s]+") do
             names[string.lower(name)] = true
         end
     end
-    add(ngx.req.get_uri_args(0)["X-Amz-SignedHeaders"])
-    local auth = ngx.var.http_authorization
-    if auth then add(auth:match("SignedHeaders=([^,%s]+)")) end
-    for _, name in ipairs(CREDENTIAL_HEADERS) do names[name] = true end
-    for _, name in ipairs(IMPLICITLY_SIGNED_HEADERS) do names[name] = true end
-    for name in pairs(headers) do
-        name = string.lower(name)
-        if name:sub(1, 6) == "x-amz-" then names[name] = true end
-    end
-    return names
-end
-
--- Returns the signed and credential header names and values, in a fixed
--- order, as one string.
-local function signed_header_values()
-    local headers = ngx.req.get_headers(0)
+    names["host"] = nil
     local sorted = {}
-    for name in pairs(signed_header_names(headers)) do sorted[#sorted + 1] = name end
+    for name in pairs(names) do sorted[#sorted + 1] = name end
     table.sort(sorted)
     local parts = {}
     for _, name in ipairs(sorted) do
@@ -140,19 +121,24 @@ local function signed_header_values()
     return table.concat(parts, "\n")
 end
 
--- Returns true if content caching is disabled (Cache-Control: no-cache).
--- Identity of an authorization decision: the upstream it was made against
--- (scheme and host), the full request URI including any presigned query, the
--- Authorization header, and the values of every signed header and every
--- credential header (session token and SSE-C key). A decision for one bucket,
--- credential or set of signed headers must never answer for another, so all
--- of them are part of the key. The key is also kept in ngx.ctx so later
--- phases of the same request can invalidate the entry.
+-- Identity of a shareable authorization decision: the upstream it was made
+-- against (scheme and host), the full request URI including any presigned
+-- query (signature, credential, expiry and query session token), and the
+-- values of the credential headers and of the headers the URL signs. A
+-- decision for one bucket, URL, signature or credential must never answer
+-- for another, so all of them are part of the key.
+--
+-- Returns nil for a header-signed request, whose decision is never shared.
+-- The key is also kept in ngx.ctx so later phases of the same request can
+-- invalidate the entry.
 local function auth_decision_key()
-    local auth = ngx.var.http_authorization or ""
-    local material = auth .. "\n" .. signed_header_values()
+    if is_header_signed() then
+        ngx.ctx.auth_decision_key = nil
+        return nil
+    end
+    local material = decision_header_values()
     local auth_id = ""
-    if material ~= "\n" then
+    if material ~= "" then
         auth_id = ngx.encode_base64(ngx.sha1_bin(material))
     end
     local key = ngx.var.scheme .. "://" .. (ngx.var.host or "") .. ngx.var.request_uri .. "|" .. auth_id
@@ -160,6 +146,7 @@ local function auth_decision_key()
     return key
 end
 
+-- Returns true if content caching is disabled (Cache-Control: no-cache).
 local function is_cache_disabled()
     return ngx.var.disable_cache ~= nil and ngx.var.disable_cache == "1"
 end
@@ -184,16 +171,20 @@ local function with_lock(func, timeout)
     local cache_key = auth_decision_key()
     local lock_acquired = false
 
-    -- Try to create lock.
-    local lock_obj, err = lock:new("lock_by_request_uri_table", { timeout = timeout })
-    if lock_obj then
-        local elapsed, err = lock_obj:lock(cache_key)
-        lock_acquired = (elapsed ~= nil)
-        if not lock_acquired then
-            ngx.log(ngx.WARN, "Lock not acquired: ", err)
+    -- Try to create lock. A header-signed request has no shared decision
+    -- to wait for (cache_key is nil), so it takes no lock.
+    local lock_obj, err
+    if cache_key then
+        lock_obj, err = lock:new("lock_by_request_uri_table", { timeout = timeout })
+        if lock_obj then
+            local elapsed, lock_err = lock_obj:lock(cache_key)
+            lock_acquired = (elapsed ~= nil)
+            if not lock_acquired then
+                ngx.log(ngx.WARN, "Lock not acquired: ", lock_err)
+            end
+        else
+            ngx.log(ngx.WARN, "Failed to create lock: ", err)
         end
-    else
-        ngx.log(ngx.WARN, "Failed to create lock: ", err)
     end
 
     -- Execute function regardless of lock status.
@@ -317,10 +308,13 @@ end
 local function check_head_auth_cache()
     local head_cache = ngx.shared.head_request_cache
     if not head_cache then return nil end
+    -- A header-signed request never reuses a decision.
+    local key = auth_decision_key()
+    if not key then return nil end
     -- An expired presigned URL never reuses a decision; it is checked
     -- upstream again, which refuses it.
     if not head_decision_ttl() then return nil end
-    return head_cache:get(auth_decision_key())
+    return head_cache:get(key)
 end
 
 -- Applies a cached HEAD decision. Only a cached 200 confirms access; a cached
@@ -346,14 +340,18 @@ local function check_and_cache_head_auth()
     if status == ngx.HTTP_OK or status == ngx.HTTP_NOT_FOUND then
         local head_cache = ngx.shared.head_request_cache
         if not head_cache then return end
+        local key = auth_decision_key()
+        if not key then return end
         local ttl = head_decision_ttl()
         if not ttl then return end
-        head_cache:set(auth_decision_key(), status, ttl)
+        head_cache:set(key, status, ttl)
     end
 end
 
 -- Determines whether the current request is for a presigned URL. If so,
--- it calculates the expiration time. Otherwise, it returns nil.
+-- it returns its decision key and expiration time. Otherwise, or when the
+-- request also carries an Authorization header (and so has no shared
+-- decision), it returns nil.
 function try_get_presigned_url_expiration()
     -- 0 reads every argument; the default stops at 100.
     local args = ngx.req.get_uri_args(0)
@@ -430,9 +428,7 @@ end
 local function is_public_url()
     -- Check if the request doesn't contain an Authorization header:
     -- https://docs.aws.amazon.com/en_us/AmazonS3/latest/API/sigv4-auth-using-authorization-header.html
-    -- Read the nginx variable: ngx.req.get_headers() stops at 100 headers and
-    -- would miss a later Authorization header that nginx still forwards.
-    if ngx.var.http_authorization then return false end
+    if is_header_signed() then return false end
 
     -- Double check if this may be a presigned URL. 0 reads every argument.
     if ngx.req.get_uri_args(0)["X-Amz-Signature"] then return false end

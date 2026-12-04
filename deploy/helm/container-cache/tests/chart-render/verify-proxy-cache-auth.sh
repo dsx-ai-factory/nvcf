@@ -42,6 +42,10 @@ if grep -F -q 'head_request_cache:delete(ngx.var.request_uri)' "${OUT_FILE}"; th
   fail "HEAD invalidation still deletes by request URI"
 fi
 
+echo "Checking header-signed S3 requests never share an access decision..."
+has 'if is_header_signed() then'
+has 'local key = auth_decision_key()'
+
 echo "Checking authenticated Nucleus forward-proxy responses are not stored..."
 has 'proxy_cache_bypass $http_authorization_present $cache_key_unsafe;'
 has 'proxy_no_cache $http_authorization_present $cache_key_unsafe;'
