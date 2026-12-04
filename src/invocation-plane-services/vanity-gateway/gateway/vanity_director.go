@@ -135,7 +135,10 @@ func requestProxy(base *httputil.ReverseProxy, request *http.Request, proxyErr *
 	rp.ModifyResponse = func(resp *http.Response) error {
 		middleware.DropUpstreamRequestIDHeaders(request.Context(), resp.Header)
 		markUpstreamResponse(request, resp)
-		return modifyTooManyRequestsResponse(resp)
+		err := modifyTooManyRequestsResponse(resp)
+		// After the message hook, so tooManyRequestsMessage stays on real rate limits.
+		rewriteOverloadAs429(request, resp)
+		return err
 	}
 	rp.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
 		if proxyErr != nil {
@@ -421,6 +424,25 @@ func setPollingHeaderIfNotPresent(request *http.Request, sessionTimeout config.S
 		}
 		request.Header.Set(NVCFPollSeconds, strconv.Itoa(int(sessionTimeout)))
 	}
+}
+
+const overloadAs429Key contextKey = nativeProtocolKey + 1
+
+// rewriteOverloadAs429 turns an upstream 529 into 429 with Retry-After on
+// routes with overloadAs429, so the caller retries elsewhere instead of
+// counting a failure. The body is kept. Every 529 is rewritten, including one
+// from an outage, because the upstream does not say why it sent it.
+func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
+	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on || resp.StatusCode != statusOverloaded {
+		return
+	}
+	resp.StatusCode = http.StatusTooManyRequests
+	resp.Status = "429 Too Many Requests"
+	if resp.Header.Get("Retry-After") == "" {
+		resp.Header.Set("Retry-After", "1")
+	}
+	addGatewayProxyOutcome(request, middleware.GatewayProxyOutcomeUpstreamOverloaded)
+	resp.Header.Set(middleware.ErrorSourceHeader, string(middleware.GatewayProxyOutcomeUpstreamOverloaded))
 }
 
 func modifyTooManyRequestsResponse(resp *http.Response) error {
