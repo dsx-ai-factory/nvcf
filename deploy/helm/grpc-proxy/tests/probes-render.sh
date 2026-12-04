@@ -59,4 +59,20 @@ check_probes http3 Deployment \
   --set grpcproxy.http3.enabled=true \
   --set grpcproxy.http3.tls.secretName=worker-callback-tls
 
+# An override of the ports list that omits health must still get it.
+cat > "${tmp_dir}/ports-override-values.yaml" <<'VALUES'
+grpcproxy:
+  ports:
+    - name: client
+      containerPort: 10081
+      protocol: TCP
+    - name: worker-tcp
+      containerPort: 10086
+      protocol: TCP
+    - name: metrics
+      containerPort: 10083
+      protocol: TCP
+VALUES
+check_probes ports-override Deployment --values "${tmp_dir}/ports-override-values.yaml"
+
 echo "PASS: grpc-proxy liveness uses /livez on the health port, readiness uses /health on the client port"

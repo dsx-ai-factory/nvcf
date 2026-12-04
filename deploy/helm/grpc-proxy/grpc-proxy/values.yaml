@@ -121,6 +121,8 @@ grpcproxy:
     - name: metrics
       containerPort: 10083
       protocol: TCP
+    # Required by the liveness probe. The chart adds it when an override of
+    # this list omits it.
     - name: health
       containerPort: 10082
       protocol: TCP
