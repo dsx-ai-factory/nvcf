@@ -248,6 +248,17 @@ pods restart when it changes.
 Password and empty-password login are disabled. The container exits if no key
 is mounted.
 
+The key comes from Helm's `genPrivateKey` at render time, so it has these
+limits:
+
+- Each render, including an upgrade or a redeploy, rotates the key and restarts
+  the pods.
+- The private key is part of the rendered manifest. Anyone who can read the
+  rendered output or the stored Helm release can read the key.
+
+This is acceptable for a sample. A production chart should read the key from
+an existing Secret that you create and rotate yourself.
+
 ## Notes
 
 - NCCL tests come from here: https://github.com/NVIDIA/nccl-tests
