@@ -202,6 +202,11 @@ func netpolDirectionFix(label, srcNS, dstNS string, d directionResult) string {
 		// missing) — surface that cause verbatim rather than blaming a policy.
 		return fmt.Sprintf("%s: %s", label, d.Reason)
 	}
+	if d.EgressAllowed && d.IngressAllowed {
+		// Each side allows some pods, but not the same pod pair.
+		return fmt.Sprintf("%s blocked: no source and destination pod pair is allowed by both egress from %q and ingress into %q",
+			label, srcNS, dstNS)
+	}
 	var sides []string
 	if !d.EgressAllowed {
 		sides = append(sides, fmt.Sprintf("egress from %q", srcNS))
@@ -262,12 +267,22 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 	srcPods := endpointPodLabels(ctx, client, srcNS, srcSelector)
 	dstPods := endpointPodLabels(ctx, client, dstNS, dstSelector)
 
-	egressOK := egressAllowsTraffic(ctx, client,
-		srcNS, srcPods, dstNSObj.Labels, dstPods, port, proto)
-	ingressOK := ingressAllowsTraffic(ctx, client,
-		dstNS, dstPods, srcNSObj.Labels, srcPods, port, proto)
+	egress := egressPairCheck(ctx, client, srcNS, dstNSObj.Labels, port, proto)
+	ingress := ingressPairCheck(ctx, client, dstNS, srcNSObj.Labels, port, proto)
 
-	if egressOK && ingressOK {
+	// Traffic flows only when egress and ingress allow the same (source,
+	// destination) pod pair, so the direction is decided per pair. The
+	// per-side results use the same quantifiers and only say which side
+	// blocks when the direction fails.
+	allowed := pairsAllowed(srcPods, dstPods, func(src, dst podLabels) bool {
+		return egress(src, dst) && ingress(dst, src)
+	})
+	egressOK := pairsAllowed(srcPods, dstPods, egress)
+	ingressOK := pairsAllowed(srcPods, dstPods, func(src, dst podLabels) bool {
+		return ingress(dst, src)
+	})
+
+	if allowed {
 		return directionResult{Allowed: true, EgressAllowed: true, IngressAllowed: true, Evaluated: true}
 	}
 
@@ -282,12 +297,16 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 		(!ingressOK && !allPodsHaveIPs(srcPods.Pods) && hasIPBlockPeers(ctx, client, dstNS, networkingv1.PolicyTypeIngress))
 
 	var reason string
-	if !egressOK && !ingressOK {
+	switch {
+	case !egressOK && !ingressOK:
 		reason = "blocked by both egress and ingress policies"
-	} else if !egressOK {
+	case !egressOK:
 		reason = "blocked by egress policy in " + srcNS
-	} else {
+	case !ingressOK:
 		reason = "blocked by ingress policy in " + dstNS
+	default:
+		reason = fmt.Sprintf("no source and destination pod pair is allowed by both egress from %q and ingress into %q",
+			srcNS, dstNS)
 	}
 
 	return directionResult{
@@ -302,8 +321,7 @@ func checkDirection(ctx context.Context, client kubernetes.Interface,
 
 // egressAllowsTraffic returns true when the source pods in srcPods are
 // permitted to send traffic to the destination pods in dstPods on port/proto.
-// See policiesAllowTraffic for how endpoints without a pod selector are
-// quantified.
+// See pairsAllowed for how endpoints without a pod selector are quantified.
 //
 // Kubernetes semantics: if no egress policy selects the pod, all egress is
 // allowed. Once any egress policy selects the pod, only explicitly allowed
@@ -316,7 +334,17 @@ func egressAllowsTraffic(
 	dstNSLabels map[string]string, dstPods endpointPods,
 	port int, proto corev1.Protocol,
 ) bool {
-	return policiesAllowTraffic(ctx, client, srcNS, srcPods, dstPods,
+	return pairsAllowed(srcPods, dstPods, egressPairCheck(ctx, client, srcNS, dstNSLabels, port, proto))
+}
+
+// egressPairCheck returns the egress decision for one (source, destination)
+// pod pair, from the NetworkPolicies in srcNS.
+func egressPairCheck(
+	ctx context.Context, client kubernetes.Interface,
+	srcNS string, dstNSLabels map[string]string,
+	port int, proto corev1.Protocol,
+) pairCheck {
+	return policyPairCheck(ctx, client, srcNS,
 		networkingv1.PolicyTypeEgress, func(np *networkingv1.NetworkPolicy, remote podLabels) bool {
 			for _, rule := range np.Spec.Egress {
 				if peersMatch(rule.To, srcNS, dstNSLabels, remote) &&
@@ -330,8 +358,7 @@ func egressAllowsTraffic(
 
 // ingressAllowsTraffic returns true when the destination pods in dstPods are
 // permitted to receive traffic from the source pods in srcPods on port/proto.
-// See policiesAllowTraffic for how endpoints without a pod selector are
-// quantified.
+// See pairsAllowed for how endpoints without a pod selector are quantified.
 //
 // Kubernetes semantics: if no ingress policy selects the pod, all ingress is
 // allowed. Once any ingress policy selects the pod, only explicitly allowed
@@ -344,7 +371,18 @@ func ingressAllowsTraffic(
 	srcNSLabels map[string]string, srcPods endpointPods,
 	port int, proto corev1.Protocol,
 ) bool {
-	return policiesAllowTraffic(ctx, client, dstNS, dstPods, srcPods,
+	ingress := ingressPairCheck(ctx, client, dstNS, srcNSLabels, port, proto)
+	return pairsAllowed(srcPods, dstPods, func(src, dst podLabels) bool { return ingress(dst, src) })
+}
+
+// ingressPairCheck returns the ingress decision for one (destination, source)
+// pod pair, from the NetworkPolicies in dstNS.
+func ingressPairCheck(
+	ctx context.Context, client kubernetes.Interface,
+	dstNS string, srcNSLabels map[string]string,
+	port int, proto corev1.Protocol,
+) pairCheck {
+	return policyPairCheck(ctx, client, dstNS,
 		networkingv1.PolicyTypeIngress, func(np *networkingv1.NetworkPolicy, remote podLabels) bool {
 			for _, rule := range np.Spec.Ingress {
 				if peersMatch(rule.From, dstNS, srcNSLabels, remote) &&
@@ -356,32 +394,44 @@ func ingressAllowsTraffic(
 		})
 }
 
-// policiesAllowTraffic is the shared logic for both egress and ingress
-// checks. It lists NetworkPolicies in the namespace once and evaluates
-// (local, remote) pod pairs. An endpoint with a pod selector requires every
-// one of its pods to be allowed. An endpoint without a pod selector stands for
-// the whole namespace and passes when any one of its pods is allowed. For one
-// local pod and one remote pod, traffic is allowed when either:
-//   - no policy of policyType can select the pod (not isolated), or
-//   - a policy that definitely selects the pod has a rule matched by
+// pairCheck reports whether one side's NetworkPolicies allow traffic between
+// a local endpoint pod and a remote endpoint pod.
+type pairCheck func(local, remote podLabels) bool
+
+// pairsAllowed applies the endpoint quantifiers to (source, destination) pod
+// pairs. An endpoint with a pod selector requires every one of its pods to
+// pass. An endpoint without a pod selector stands for its whole namespace and
+// passes when any one of its pods passes. Sources are quantified first, so
+// with a destination namespace endpoint each source pod needs one destination
+// pod that it can reach.
+func pairsAllowed(srcPods, dstPods endpointPods, allowed func(src, dst podLabels) bool) bool {
+	return srcPods.allowed(func(src podLabels) bool {
+		return dstPods.allowed(func(dst podLabels) bool { return allowed(src, dst) })
+	})
+}
+
+// policyPairCheck lists the NetworkPolicies in ns once and returns the
+// decision for one (local, remote) pod pair. Traffic is allowed when either:
+//   - no policy of policyType can select the local pod (not isolated), or
+//   - a policy that definitely selects the local pod has a rule matched by
 //     ruleAllows for the remote pod.
 //
 // A policy that only possibly selects the pod (its selector depends on labels
 // the configured endpoint selector does not pin down) still isolates it, but
-// its allow rules are not credited, so an unknown result fails closed.
-func policiesAllowTraffic(
+// its allow rules are not credited, so an unknown result fails closed. When
+// the policies cannot be listed, every pair is denied.
+func policyPairCheck(
 	ctx context.Context, client kubernetes.Interface,
-	ns string, localPods, remotePods endpointPods,
-	policyType networkingv1.PolicyType,
+	ns string, policyType networkingv1.PolicyType,
 	ruleAllows func(*networkingv1.NetworkPolicy, podLabels) bool,
-) bool {
+) pairCheck {
 	policies, err := client.NetworkingV1().NetworkPolicies(ns).List(
 		ctx, metav1.ListOptions{})
 	if err != nil {
-		return false
+		return func(podLabels, podLabels) bool { return false }
 	}
 
-	return localPods.allowed(func(local podLabels) bool {
+	return func(local, remote podLabels) bool {
 		isolated := false
 		var selecting []*networkingv1.NetworkPolicy
 		for i := range policies.Items {
@@ -401,10 +451,8 @@ func policiesAllowTraffic(
 		if !isolated {
 			return true
 		}
-		return remotePods.allowed(func(remote podLabels) bool {
-			return anyPolicyAllows(selecting, remote, ruleAllows)
-		})
-	})
+		return anyPolicyAllows(selecting, remote, ruleAllows)
+	}
 }
 
 func anyPolicyAllows(

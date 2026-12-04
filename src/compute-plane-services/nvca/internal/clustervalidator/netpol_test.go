@@ -1406,3 +1406,55 @@ func TestCheckDirection_EmptyEndpointSelectorPassesWhenAnyPodIsAllowed(t *testin
 		})
 	}
 }
+
+func TestCheckDirection_EmptySelectorNeedsOnePodPairAllowedByBothSides(t *testing.T) {
+	ctx := context.Background()
+	agentSel := map[string]string{"app": "agent"}
+	withIP := func(pod *corev1.Pod, ip string) *corev1.Pod {
+		pod.Status.PodIP = ip
+		pod.Status.PodIPs = []corev1.PodIP{{IP: ip}}
+		return pod
+	}
+	// Egress from the source allows only d1's IP. d1 denies all ingress, and
+	// d2 allows ingress from the source namespace. Each side has a witness,
+	// but no single destination pod is allowed by both sides.
+	egressToD1 := makeNetworkPolicy("egress-d1", "src-ns", nil,
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+		[]networkingv1.NetworkPolicyEgressRule{{
+			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.3.0.1/32"}}},
+		}})
+	d1DenyIngress := makeNetworkPolicy("d1-deny", "dst-ns", map[string]string{"pod": "d1"},
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, nil, nil)
+	d2AllowFromSrc := makeNetworkPolicy("d2-allow", "dst-ns", map[string]string{"pod": "d2"},
+		[]networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		[]networkingv1.NetworkPolicyIngressRule{{
+			From: []networkingv1.NetworkPolicyPeer{{NamespaceSelector: nsSelector("src-ns")}},
+		}}, nil)
+	d1 := withIP(makeRunningPod("d1", "dst-ns", map[string]string{"pod": "d1"}), "10.3.0.1")
+	d2 := withIP(makeRunningPod("d2", "dst-ns", map[string]string{"pod": "d2"}), "10.3.0.2")
+	src := withIP(makeRunningPod("agent-0", "src-ns", agentSel), "10.1.0.1")
+
+	t.Run("disjoint egress and ingress witnesses fail the direction", func(t *testing.T) {
+		client := fake.NewSimpleClientset(makeNamespace("src-ns"), makeNamespace("dst-ns"),
+			src, d1, d2, egressToD1, d1DenyIngress, d2AllowFromSrc)
+		got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", nil, 8080, corev1.ProtocolTCP)
+		assert.True(t, got.Evaluated, got.Reason)
+		assert.False(t, got.Allowed, "no destination pod is allowed by both egress and ingress")
+		assert.True(t, got.EgressAllowed, "egress alone allows d1")
+		assert.True(t, got.IngressAllowed, "ingress alone allows d2")
+		assert.Contains(t, got.Reason, "no source and destination pod pair")
+		assert.Contains(t, netpolDirectionFix("A→B", "src-ns", "dst-ns", got), "no source and destination pod pair")
+	})
+
+	t.Run("one pod pair allowed by both sides passes", func(t *testing.T) {
+		d2AllowedByEgress := makeNetworkPolicy("egress-d1", "src-ns", nil,
+			[]networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, nil,
+			[]networkingv1.NetworkPolicyEgressRule{{
+				To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: "10.3.0.0/30"}}},
+			}})
+		client := fake.NewSimpleClientset(makeNamespace("src-ns"), makeNamespace("dst-ns"),
+			src, d1, d2, d2AllowedByEgress, d1DenyIngress, d2AllowFromSrc)
+		got := checkDirection(ctx, client, "src-ns", agentSel, "dst-ns", nil, 8080, corev1.ProtocolTCP)
+		assert.True(t, got.Allowed, got.Reason)
+	})
+}
