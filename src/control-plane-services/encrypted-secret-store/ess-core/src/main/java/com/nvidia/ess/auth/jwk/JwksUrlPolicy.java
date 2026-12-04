@@ -42,9 +42,12 @@ import org.springframework.stereotype.Component;
  * {@code ess.auth.blocked-jwks-ranges}. IPv4 rules also apply to IPv4 addresses embedded in
  * IPv6 (IPv4-mapped, IPv4-compatible and NAT64).
  *
- * <p>Addresses are compared by their bytes, so zone IDs and alternate textual forms do not
- * matter. {@link #resolveAllowed} is also used as the JWKS client's DNS resolver, so the
- * connection goes to an address that passed this check.
+ * <p>Addresses are compared by their bytes, so alternate textual forms do not matter. A host
+ * with an IPv6 zone ID is rejected, and so is a host that does not resolve: the client parses
+ * IP literals itself, so a literal the JDK cannot parse must not pass unchecked.
+ * {@link #resolveAllowed} is also used as the JWKS client's DNS resolver, so the connection
+ * goes to an address that passed this check, and {@link ConnectAddressGuard} checks the
+ * address of every connection the client opens, including literals that skip the resolver.
  */
 @Slf4j
 @Component
@@ -105,7 +108,9 @@ public class JwksUrlPolicy {
         try {
             resolveAllowed(uri.getHost());
         } catch (UnknownHostException e) {
-            // The fetch fails the same way; nothing internal can be reached.
+            // Fail closed. The client parses IP literals itself, so a literal the JDK rejects
+            // (a named zone, an ambiguous IPv4 form) could still be connected to.
+            throw reject(jwksUrl, "host does not resolve");
         } catch (UnauthorizedException e) {
             throw reject(jwksUrl, e.getMessage());
         }
@@ -117,6 +122,10 @@ public class JwksUrlPolicy {
      * {@link InetAddress#getAllByName} accepts that form.
      */
     public InetAddress[] resolveAllowed(String host) throws UnknownHostException {
+        if (host.indexOf('%') >= 0) {
+            // A zone ID never belongs in a JWKS URL, and the client drops an unknown one.
+            throw new UnauthorizedException("host has an IPv6 zone ID");
+        }
         var addresses = resolver.resolve(host);
         for (var address : addresses) {
             if (isBlocked(address.getAddress())) {
@@ -124,6 +133,11 @@ public class JwksUrlPolicy {
             }
         }
         return addresses;
+    }
+
+    /** Whether a connection to this address is allowed. */
+    boolean allows(InetAddress address) {
+        return !isBlocked(address.getAddress());
     }
 
     private boolean isBlocked(byte[] address) {
@@ -146,12 +160,20 @@ public class JwksUrlPolicy {
     // The IPv4 address in an IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96, other than
     // :: and ::1) or NAT64 (64:ff9b::/96) IPv6 address, or null.
     private static byte[] embeddedIpv4(byte[] address) {
+        var nat64 = Arrays.equals(Arrays.copyOf(address, 12), NAT64_PREFIX);
+        return embedsIpv4(address) || nat64 ? Arrays.copyOfRange(address, 12, 16) : null;
+    }
+
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96, other than :: and ::1).
+    private static boolean embedsIpv4(byte[] address) {
+        if (address.length != 16) {
+            return false;
+        }
         var mapped = isZero(address, 0, 10)
                 && (address[10] & 0xff) == 0xff && (address[11] & 0xff) == 0xff;
         var compatible = isZero(address, 0, 12)
                 && !(isZero(address, 12, 15) && (address[15] & 0xff) <= 1);
-        var nat64 = Arrays.equals(Arrays.copyOf(address, 12), NAT64_PREFIX);
-        return mapped || compatible || nat64 ? Arrays.copyOfRange(address, 12, 16) : null;
+        return mapped || compatible;
     }
 
     private static boolean isZero(byte[] bytes, int from, int to) {

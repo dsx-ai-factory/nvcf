@@ -71,6 +71,28 @@ class JwksUrlPolicyTest {
         assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
     }
 
+    // The JDK cannot resolve an unknown named zone, while the HTTP client drops the zone and
+    // connects to the literal, so these must be rejected rather than skipped.
+    @ParameterizedTest
+    @ValueSource(strings = {"http://[::1%doesnotexist]/jwks", "http://[fd00:ec2::254%x]/jwks",
+            "http://[::ffff:169.254.169.254%x]/jwks", "http://[fe80::1%doesnotexist]:8080/jwks",
+            "http://[2001:db8::1%doesnotexist]/jwks"})
+    void rejectsZoneScopedLiterals(String url) {
+        var policy = new JwksUrlPolicy(true, InetAddress::getAllByName);
+
+        assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
+    }
+
+    @Test
+    void failsClosedWhenTheHostDoesNotResolve() {
+        var policy = new JwksUrlPolicy(false, host -> {
+            throw new java.net.UnknownHostException(host);
+        });
+
+        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"203.0.113.7", "::ffff:203.0.113.7", "64:ff9b::cb00:7107",
             "2001:db8:1::5", "2001:db8:1:ffff::1"})
@@ -141,6 +163,25 @@ class JwksUrlPolicyTest {
                     .verify(Duration.ofSeconds(20));
             org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
             org.assertj.core.api.Assertions.assertThat(lookups.get()).isGreaterThan(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void jwkSetServiceChecksLiteralDestinationsAtConnect() throws Exception {
+        var hits = new AtomicInteger();
+        var server = server(hits, false);
+        try {
+            // The pre-check is told the host is public, but the client parses the literal
+            // itself and never asks the resolver. The connection must still be refused.
+            var service = service(new JwksUrlPolicy(false, host -> new InetAddress[] {
+                    InetAddress.getByName("10.255.255.1")}));
+
+            StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
+                    .expectError(UnauthorizedException.class)
+                    .verify(Duration.ofSeconds(20));
+            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
         } finally {
             server.stop(0);
         }

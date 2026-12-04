@@ -53,10 +53,14 @@ public class JwkSetService {
                          JwksUrlPolicy jwksUrlPolicy) {
         this.telemetryComponents = telemetryComponents;
         this.jwksUrlPolicy = jwksUrlPolicy;
-        // Connect only to addresses the policy accepted when the name was resolved.
+        // Connect only to addresses the policy accepted when the name was resolved, and check
+        // the address of every connection, which also covers IP literals the resolver never sees.
+        var connectGuard = new ConnectAddressGuard(jwksUrlPolicy);
         this.webClient = webClientBuilder
-                .clientConnector(new ReactorClientHttpConnector(
-                        HttpClient.create().resolver(new PinnedAddressResolverGroup(jwksUrlPolicy))))
+                .clientConnector(new ReactorClientHttpConnector(HttpClient.create()
+                        .resolver(new PinnedAddressResolverGroup(jwksUrlPolicy))
+                        .doOnChannelInit((observer, channel, remoteAddress) ->
+                                channel.pipeline().addFirst(connectGuard))))
                 .build();
         var jwkCacheStats = new CaffeineStatsCounter(meterRegistry, "jwkCache");
         this.jwkCache = Caffeine.newBuilder()
