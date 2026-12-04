@@ -84,6 +84,10 @@ const (
 	// PointEvicted follows the record of an evicted segment, before its
 	// files are deleted.
 	PointEvicted = "evicted"
+	// PointGivenUp follows the record that a held destination gave up a
+	// segment every other destination confirmed, before its files are
+	// deleted.
+	PointGivenUp = "given-up"
 )
 
 // Options tunes an Uploader beyond its configuration.
@@ -264,6 +268,18 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 	policy, err := retry.NewPolicy(faults, nil)
 	if err != nil {
 		return nil, err
+	}
+	// Each destination of a backend that writes to several holds apart, so
+	// one that fails every job does not stop the others.
+	lanes := make([]string, 0, len(caps.Destinations))
+	for _, destination := range caps.Destinations {
+		lanes = append(lanes, string(destination))
+	}
+	policy.IsolateLanes(lanes)
+	if len(lanes) > 1 {
+		for _, lane := range lanes {
+			metrics.Add(telemetry.SegmentsGivenUp, 0, telemetry.Labels{"destination": lane})
+		}
 	}
 	telemetry.Preset(metrics)
 	rules.preset(metrics)

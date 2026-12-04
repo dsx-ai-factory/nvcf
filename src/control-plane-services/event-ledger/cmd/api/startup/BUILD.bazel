@@ -50,6 +50,7 @@ alias(
 go_test(
     name = "startup_test",
     srcs = [
+        "compression_test.go",
         "info_test.go",
         "root_cmd_test.go",
     ],
@@ -58,6 +59,7 @@ go_test(
         "//src/control-plane-services/event-ledger/cmd/api/service",
         "//src/control-plane-services/event-ledger/internal/config",
         "@com_github_gorilla_mux//:mux",
+        "@com_github_klauspost_compress//zstd",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/version",
         "@com_github_spf13_cobra//:cobra",
         "@com_github_stretchr_testify//assert",

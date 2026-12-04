@@ -1133,6 +1133,14 @@ apigw
 
 ## Health and Metrics
 
+`nvcf_vanity_gateway_caller_request_ids_replaced_total` counts caller request
+IDs replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked.
+
 ```shell
 curl -v localhost:10081/health
 curl -v -H 'Host: api.example.com' localhost:10081/health

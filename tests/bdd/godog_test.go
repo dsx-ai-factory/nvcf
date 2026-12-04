@@ -786,16 +786,6 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	}
 	assertAPIKeyScenariosWiring(t, suite.Runner.(*fakeRunner).runs, clusterGroups)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
-		"api-key generate --for function",
-		"--description bdd-load-tester-supreme") {
-		t.Fatal("HTTP sample function API key was not generated for the function service")
-	}
-	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
-		"api-key generate --for function",
-		"--description bdd-grpc-load-tester-supreme") {
-		t.Fatal("gRPC sample function API key was not generated for the function service")
-	}
-	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"function create --name bdd-helm-function",
 		"--helm-chart https://charts.example.test/inference-test.tgz",
 		"--helm-chart-service entrypoint",
@@ -1293,12 +1283,19 @@ func observabilityComputeHelmListJSON() string {
 // local context and verifies that one shared stack serves both monitor sets.
 func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 	const (
-		registryLoginCommand   = "helm registry login nvcr.io --username '$oauthtoken' --password-stdin"
-		serviceMonitorCommand  = "kubectl get servicemonitor/nvcf-default-monitors-state-metrics --namespace monitoring --context k3d-ncp-local -o name"
-		podMonitorCommand      = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
-		collectorValuesCommand = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
-		collectorYAMLCommand   = "kubectl get opentelemetrycollector/nvcf-observability --namespace monitoring --context k3d-ncp-local -o yaml"
-		serviceKeyCommand      = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
+		stateMetricsPolicyCommand = "kubectl get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf --context k3d-ncp-local -o yaml"
+		registryLoginCommand      = "helm registry login nvcr.io --username '$oauthtoken' --password-stdin"
+		serviceMonitorCommand     = "kubectl get servicemonitor/nvcf-default-monitors-state-metrics --namespace monitoring --context k3d-ncp-local -o name"
+		podMonitorCommand         = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
+		collectorValuesCommand    = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
+		collectorYAMLCommand      = "kubectl get opentelemetrycollector/nvcf-observability --namespace collector-system --context k3d-ncp-local -o yaml"
+		collectorPeerPodsCommand  = `bash -c 'set -eo pipefail; instance=$(kubectl --context k3d-ncp-local` +
+			` get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf` +
+			` -o jsonpath="{.spec.ingress[0].from[1].podSelector.matchLabels.app\.kubernetes\.io/instance}");` +
+			` test -n "$instance"; kubectl --context k3d-ncp-local get pods --namespace collector-system` +
+			` --selector "app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance=$instance"` +
+			` -o json | jq -e ".items | length > 0"'`
+		serviceKeyCommand = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
 			` kubectl --context k3d-ncp-local create secret generic ngc-service-api-key` +
 			` --namespace nvca-system --from-file=ngc-service-api-key=/dev/stdin --dry-run=client -o yaml |` +
 			` kubectl --context k3d-ncp-local apply -f -'`
@@ -1324,8 +1321,21 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand:          {ExitCode: 0},
 		podMonitorCommand:              {ExitCode: 0},
 		collectorValuesCommand:         {ExitCode: 0, Stdout: "selfManaged:\n  otelCollector:\n    enabled: true\n    imageRepository: nvcr.io/test-org/test-team/nvcf-otel-collector\n"},
-		serviceKeyCommand:              {ExitCode: 0},
-		restartNVCACommand:             {ExitCode: 0},
+		collectorPeerPodsCommand:       {ExitCode: 0},
+		stateMetricsPolicyCommand: {ExitCode: 0, Stdout: `spec:
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: collector-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: opentelemetry-collector
+              app.kubernetes.io/instance: collector-system.nvcf-observability
+`},
+		serviceKeyCommand:  {ExitCode: 0},
+		restartNVCACommand: {ExitCode: 0},
 		"helm list --all-namespaces --kube-context k3d-ncp-local -o json": {
 			ExitCode: 0,
 			Stdout:   observabilityAllHelmListJSON(),
@@ -1388,6 +1398,7 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand,
 		podMonitorCommand,
 		collectorValuesCommand,
+		collectorPeerPodsCommand,
 		serviceKeyCommand,
 		restartNVCACommand,
 	} {
@@ -1450,6 +1461,9 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		want  string
 	}{
 		{stack: "nvcf-compute-plane", key: "global.nvcaOperator.selfManaged.otelCollector.enabled", want: "true"},
+		{stack: "self-managed", key: "collector.namespace", want: "collector-system"},
+		{stack: "observability", key: "collector.namespace", want: "collector-system"},
+		{stack: "nvcf-compute-plane", key: "collector.namespace", want: "collector-system"},
 	}
 	for _, assertion := range assertions {
 		environmentPath := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", assertion.stack, "environments", "local-bdd-observability-all.yaml")
@@ -1468,12 +1482,25 @@ func observabilityAllHelmListJSON() string {
 {"name":"prometheus-operator-crds","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"opentelemetry-operator","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"victoria-metrics","namespace":"monitoring","revision":"1","status":"deployed"},
-{"name":"otel-collector","namespace":"monitoring","revision":"1","status":"deployed"},
+{"name":"otel-collector","namespace":"collector-system","revision":"1","status":"deployed"},
 {"name":"default-monitors","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"function-autoscaler","namespace":"nvcf","revision":"1","status":"deployed"},
 {"name":"nvca-operator","namespace":"nvca-operator","revision":"1","status":"deployed"}
 ]`
 }
+
+// grpcAcquisitionWaitHolderLogCommand reads back the background worker holder
+// in the multi-cluster gRPC acquisition wait scenario.
+const (
+	grpcAcquisitionWaitHolderLog        = "tests/bdd/out/grpc-acquisition-wait-holder.log"
+	grpcAcquisitionWaitWaiterStart      = "tests/bdd/out/grpc-acquisition-wait-waiter-start"
+	grpcAcquisitionWaitDurationCommand  = `/bin/bash -c 'waited=$(( $(date +%s) - $(cat ` + grpcAcquisitionWaitWaiterStart + `) )); ` +
+		`echo "waiter-waited=$waited"; test "$waited" -ge 40'`
+	grpcAcquisitionWaitHolderLogCommand = `/bin/bash -c 'for attempt in $(seq 1 15); do ` +
+		`if grep -q "^holder-finished " ` + grpcAcquisitionWaitHolderLog + `; ` +
+		`then cat ` + grpcAcquisitionWaitHolderLog + `; exit 0; fi; sleep 1; done; ` +
+		`cat ` + grpcAcquisitionWaitHolderLog + ` >&2; exit 1'`
+)
 
 // TestMultiClusterHelmfileFeatureFileWiresToSteps runs
 // multi-cluster-helmfile.feature against a fake runner. The same
@@ -1549,6 +1576,20 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			" --request-body '{\"message\":\"bdd-grpc-echo\"}' --timeout 120 --poll-duration 5": {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-echo\"}\n",
+		},
+		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
+			" --grpc --grpc-plaintext --grpc-service Echo --grpc-method EchoMessage" +
+			" --request-body '{\"message\":\"bdd-grpc-acquisition-wait\"}' --timeout 180 --poll-duration 120": {
+			ExitCode: 0,
+			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-acquisition-wait\"}\n",
+		},
+		grpcAcquisitionWaitDurationCommand: {
+			ExitCode: 0,
+			Stdout:   "waiter-waited=55\n",
+		},
+		grpcAcquisitionWaitHolderLogCommand: {
+			ExitCode: 0,
+			Stdout:   "{\n  \"message\": \"bdd-grpc-worker-holder\"\n}\nholder-finished delay=60 elapsed=60\n",
 		},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
 			" --inference-url /v1/chat/completions --model-name openai-compatible-sample" +
@@ -1725,8 +1766,21 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			cleanupCount++
 		}
 	}
-	if cleanupCount != 5 {
-		t.Fatalf("function deployment cleanup commands = %d, want 5", cleanupCount)
+	if cleanupCount != 6 {
+		t.Fatalf("function deployment cleanup commands = %d, want 6", cleanupCount)
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"bash tests/bdd/scripts/grpc-echo-delay-call.sh",
+		`"function-1" "version-1" 60 bdd-grpc-worker-holder`) {
+		t.Fatal("gRPC acquisition wait scenario did not hold the worker for the selected function")
+	}
+	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "date +%s > "+grpcAcquisitionWaitWaiterStart) ||
+		!commandRanExactly(suite.Runner.(*fakeRunner).runs, grpcAcquisitionWaitDurationCommand) {
+		t.Fatal("gRPC acquisition wait scenario did not check that the call waited past the default")
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"function deploy create", "--max-request-concurrency 1") {
+		t.Fatal("gRPC acquisition wait scenario did not limit the worker to one request")
 	}
 	const multiLocalConfig = "/repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml"
 	assertTaskLifecycle(t, suite.Runner.(*fakeRunner).runs, taskLifecycleExpectation{
@@ -1755,7 +1809,7 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			"--instance-type NCP.GPU.H100_1x", "--backend ncp-local-compute-1",
 		},
 	})
-	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 5)
+	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 6)
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregionFeatureFileWiresToSteps
@@ -3488,7 +3542,43 @@ func TestMultiClusterHelmfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live run skipped under -short")
 	}
-	runLiveFeature(t, "multi-cluster-helmfile.feature")
+	tags := multiClusterHelmfileTags()
+	if tags == "" {
+		// The gRPC acquisition wait scenario holds a worker with grpcurl.
+		if err := harness.CheckExternalTools([]string{"grpcurl"}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Logf("%s is not set, so the @grpc-acquisition-wait scenario is skipped", grpcAcquisitionWaitEnv)
+	}
+	runLiveFeatureTags(t, "multi-cluster-helmfile.feature", tags)
+}
+
+// grpcAcquisitionWaitEnv opts in to the gRPC acquisition wait scenario. It
+// needs a gRPC proxy that reads nvcf-poll-seconds, which the stack-pinned
+// release may not, so it runs only when an operator sets this variable.
+const grpcAcquisitionWaitEnv = "BDD_GRPC_ACQUISITION_WAIT"
+
+// multiClusterHelmfileTags excludes the gRPC acquisition wait scenario unless
+// BDD_GRPC_ACQUISITION_WAIT is set.
+func multiClusterHelmfileTags() string {
+	if os.Getenv(grpcAcquisitionWaitEnv) == "" {
+		return "~@grpc-acquisition-wait"
+	}
+	return ""
+}
+
+// TestGrpcAcquisitionWaitScenarioIsOptIn keeps the scenario away from a
+// default live run against the stack-pinned proxy.
+func TestGrpcAcquisitionWaitScenarioIsOptIn(t *testing.T) {
+	t.Setenv(grpcAcquisitionWaitEnv, "")
+	if got := multiClusterHelmfileTags(); got != "~@grpc-acquisition-wait" {
+		t.Fatalf("tags without %s = %q, want the scenario excluded", grpcAcquisitionWaitEnv, got)
+	}
+	t.Setenv(grpcAcquisitionWaitEnv, "1")
+	if got := multiClusterHelmfileTags(); got != "" {
+		t.Fatalf("tags with %s set = %q, want every scenario", grpcAcquisitionWaitEnv, got)
+	}
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregion is the live entry point
@@ -4876,11 +4966,21 @@ func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 	}
 }
 
-// assertAPIKeyScenariosWiring checks the cluster-groups and init key retention
-// scenarios: their keys are generated, the second init runs before the list
-// request, and no command that prints a secret keeps its stdout.
+// assertAPIKeyScenariosWiring checks sample function keys, cluster-groups keys,
+// and init key retention. The second init must precede the list request,
+// and commands that print secrets must discard stdout.
 func assertAPIKeyScenariosWiring(t *testing.T, runs []string, clusterGroups *clusterGroupsHTTPFake) {
 	t.Helper()
+	if !commandRanThatContainsAll(runs,
+		"api-key generate --for function",
+		"--description bdd-load-tester-supreme") {
+		t.Fatal("HTTP sample function API key was not generated for the function service")
+	}
+	if !commandRanThatContainsAll(runs,
+		"api-key generate --for function",
+		"--description bdd-grpc-load-tester-supreme") {
+		t.Fatal("gRPC sample function API key was not generated for the function service")
+	}
 	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-init-keeps-api-keys") {
 		t.Fatal("init key retention scenario did not generate its function API key")
 	}

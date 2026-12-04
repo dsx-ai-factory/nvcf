@@ -114,6 +114,11 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 			if dest.State != journal.StatePrepared || dest.BatchID != "" || dest.Transport.Policy != u.prepPolicy {
 				continue
 			}
+			if u.laneHeld(now, lane) {
+				// It stays prepared and in no batch until its lane's hold
+				// ends; the other lanes keep sending.
+				continue
+			}
 			preparedAt := seg.PreparedAt
 			if preparedAt.IsZero() {
 				preparedAt = now
@@ -140,7 +145,12 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 		batches = append(batches, batcher.Due(now.Add(batch.DefaultMaxWait))...)
 	}
 	for _, b := range batches {
-		if err := u.submit(ctx, b, false); err != nil {
+		if u.laneHeld(time.Now(), b.Destination) {
+			// A hold that began in this round: nothing is recorded yet,
+			// so the members stay prepared for a later round.
+			continue
+		}
+		if err := u.submit(ctx, b, false, false); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -165,11 +175,14 @@ func (u *Uploader) resend(ctx context.Context) error {
 			}
 			continue
 		case b.State == journal.StateAmbiguous && b.Receipt == nil:
-			u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 		default:
 			continue
 		}
-		if err := u.submit(ctx, toBatch(b), true); err != nil {
+		if u.laneHeld(now, b.Destination) {
+			continue
+		}
+		ambiguous := b.State == journal.StateAmbiguous
+		if err := u.submit(ctx, toBatch(b), true, ambiguous); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -234,10 +247,19 @@ func toBatch(b journal.Batch) batch.Batch {
 
 // submit waits for the create budget and any hold, records the batch (a new
 // one) or moves it back to Submitting (a resend), sends it, and saves the job
-// id before it looks at the error.
-func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend bool) error {
-	if err := u.policy.WaitSubmit(ctx); err != nil {
+// id before it looks at the error. ambiguous counts a resend of a submit
+// that may have landed. When the batch's destination becomes held during
+// the wait, nothing is recorded or counted: a new batch's members stay
+// prepared and a resend stays waiting, for a later round.
+func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) error {
+	if err := u.policy.WaitSubmit(ctx, b.Destination); err != nil {
+		if errors.Is(err, retry.ErrLaneHeld) {
+			return nil
+		}
 		return err
+	}
+	if ambiguous {
+		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 	}
 	j := batchJournal{store: u.store, point: u.point, exports: u.caps.Exports}
 	if resend {
@@ -341,9 +363,9 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 	stored, _ := u.store.Batch(b.ID)
 	fault := backend.Classify(u.client, err)
 	u.countAuth(fault)
-	decision, countErr := u.decideFailure(stored, retry.Failure{Key: failureKey(stored.Members), Stage: retry.StageSubmit, Fault: fault}, now)
+	decision, countErr := u.decideFailure(stored, retry.Failure{Key: failureKey(stored.Members), Lane: stored.Destination, Stage: retry.StageSubmit, Fault: fault}, now)
 	class := errorClass(fault)
-	slog.Warn("submit failed", "batch", shortID(b.ID), "segments", len(b.Members), "fault", faultText(fault), "action", decision.Action)
+	slog.Warn("submit failed", "batch", shortID(b.ID), "destination", b.Destination, "segments", len(b.Members), "fault", faultText(fault), "action", decision.Action)
 	switch decision.Action {
 	case retry.ActionResubmit:
 		return errors.Join(countErr, u.store.MarkBatchAmbiguous(b.ID, class))
@@ -369,14 +391,15 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 
 // decideFailure applies the fault policy to a failure of b and then counts it
 // toward each member segment's quarantine threshold in the journal, unless
-// its scope turned out to be the whole backend, or it names no segment scope
-// and arrived while an earlier fault held the backend: a failure while the
-// backend is held says nothing about the segments. The policy sees the
-// highest member count, with this failure included when it counts. The
-// count lives on the segment entry, so it carries over to a new batch and
-// across restarts. The send count, Attempts, still sets the backoff.
+// its scope turned out to be the whole backend or the whole destination, or
+// it names no segment scope and arrived while an earlier fault held the
+// backend or its destination: a failure while held says nothing about the
+// segments. The policy sees the highest member count, with this failure
+// included when it counts. The count lives on the segment entry, so it
+// carries over to a new batch and across restarts. The send count,
+// Attempts, still sets the backoff.
 func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time) (retry.Decision, error) {
-	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Gate().Hold(now).Active(now)
+	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Held(now, f.Lane).Active(now)
 	f.Attempts = u.segmentFaults(b.Members)
 	if !held {
 		f.Attempts++
@@ -390,6 +413,13 @@ func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time
 		ids = append(ids, m.SegmentID)
 	}
 	return decision, u.store.CountFaults(ids)
+}
+
+// laneHeld reports whether lane is under a hold of its own at now: its
+// destination failed alike on several items while the others may still
+// work. A hold on the whole backend is waited out in WaitSubmit instead.
+func (u *Uploader) laneHeld(now time.Time, lane string) bool {
+	return u.policy.LaneHold(now, lane).Active(now)
 }
 
 func (u *Uploader) retryDelay(attempts int) time.Duration {

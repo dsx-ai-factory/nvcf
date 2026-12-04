@@ -25,7 +25,7 @@ use url::Url;
 
 use crate::bringup::{
     BringupConfig, BringupError, BringupTaskConfig, CalibrationConfig, check_readiness_gate,
-    check_upstream_health, run_bringup_task, run_calibration,
+    check_upstream_health, run_bringup_task, run_calibration, warm_up_for_calibration,
 };
 use crate::model_discovery::{ModelDiscoveryConfig, ModelDiscoveryError, discover_model_ids};
 use crate::runtime_state::{ModelGeneration, PylonRuntimeState};
@@ -661,18 +661,26 @@ impl ModelLifecycleSupervisor {
     }
 }
 
+/// Records one calibration phase, the warm-up or the ramp, once: with its outcome
+/// when it ends, or as cancelled when the attempt is dropped first.
 struct CalibrationAttemptTimer {
     metrics: Option<Arc<PylonMetrics>>,
     model_id: String,
     started_at: Instant,
+    observe: fn(&PylonMetrics, &str, Duration, CalibrationOutcome),
 }
 
 impl CalibrationAttemptTimer {
-    fn start(metrics: Option<Arc<PylonMetrics>>, model_id: &str) -> Self {
+    fn start(
+        metrics: Option<Arc<PylonMetrics>>,
+        model_id: &str,
+        observe: fn(&PylonMetrics, &str, Duration, CalibrationOutcome),
+    ) -> Self {
         Self {
             metrics,
             model_id: model_id.to_string(),
             started_at: Instant::now(),
+            observe,
         }
     }
 
@@ -688,11 +696,7 @@ impl CalibrationAttemptTimer {
         let Some(metrics) = self.metrics.take() else {
             return;
         };
-        metrics.observe_model_calibration_duration(
-            &self.model_id,
-            self.started_at.elapsed(),
-            outcome,
-        );
+        (self.observe)(&metrics, &self.model_id, self.started_at.elapsed(), outcome);
     }
 }
 
@@ -716,7 +720,28 @@ async fn initialization_attempt(
         return Err(BringupError::UnhealthyUpstream.into());
     }
     if let ModelInitialization::Calibration(calibration) = &config.initialization {
-        let mut timer = CalibrationAttemptTimer::start(metrics, generation.model_id());
+        let mut warmup_timer = CalibrationAttemptTimer::start(
+            metrics.clone(),
+            generation.model_id(),
+            PylonMetrics::observe_model_calibration_warmup_duration,
+        );
+        let warmed_up = warm_up_for_calibration(
+            &http_client,
+            &config.upstream_http_base_url,
+            &generation,
+            calibration,
+        )
+        .await;
+        warmup_timer.record(if warmed_up {
+            CalibrationOutcome::Completed
+        } else {
+            CalibrationOutcome::Error
+        });
+        let mut timer = CalibrationAttemptTimer::start(
+            metrics,
+            generation.model_id(),
+            PylonMetrics::observe_model_calibration_duration,
+        );
         let result = run_calibration(
             &http_client,
             &config.upstream_http_base_url,
@@ -1228,6 +1253,7 @@ mod tests {
                 calibration_prompt_units: 256,
                 calibration_max_concurrency: 1,
                 calibration_timeout,
+                warmup_timeout: calibration_timeout.min(Duration::from_secs(1)),
                 fallback_input_tps: None,
             }),
             ..discovery_config(base_url)
@@ -1591,6 +1617,7 @@ mod tests {
                         calibration_prompt_units: 1024,
                         calibration_max_concurrency: 1,
                         calibration_timeout: Duration::from_secs(30),
+                        warmup_timeout: Duration::from_secs(1),
                         fallback_input_tps: None,
                     }),
                     bringup: BringupConfig {
@@ -1702,6 +1729,7 @@ mod tests {
                 calibration_prompt_units: 256,
                 calibration_max_concurrency: 1,
                 calibration_timeout,
+                warmup_timeout: calibration_timeout.min(Duration::from_secs(1)),
                 fallback_input_tps: Some(FALLBACK_INPUT_TPS),
             }),
             ..discovery_config(base_url)
@@ -2360,7 +2388,13 @@ mod tests {
 
     #[tokio::test]
     async fn removal_cancels_blocked_calibration_without_publication() {
-        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let mut upstream = TestUpstream::spawn(
+            &[],
+            CompletionBehavior::SaturateAfter {
+                completed_requests_per_generation: 1,
+            },
+        )
+        .await;
         let metrics = PylonMetrics::new().expect("metrics should initialize");
         let stats_config = StatsCollectorConfig::default();
         let (runtime_state, observations) = PylonRuntimeState::observed(
@@ -2380,6 +2414,8 @@ mod tests {
         .expect("empty initial discovery should start");
 
         upstream.set_models(&["model-a"]).await;
+        // The warm-up request completes; the blocked request is the ramp's.
+        upstream.next_calibration().await;
         let retired = upstream.next_calibration().await;
         assert!(runtime_state.advertised_model_ids().is_empty());
         upstream.set_models(&[]).await;
@@ -2410,6 +2446,50 @@ mod tests {
         assert_ne!(retired, replacement);
         upstream.set_models(&[]).await;
         wait_for_generation_retirement(&runtime_state, "model-a").await;
+
+        lifecycle.shutdown().await;
+        stats.shutdown().await;
+        upstream.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn removal_during_the_warmup_records_a_cancelled_warmup() {
+        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let metrics = PylonMetrics::new().expect("metrics should initialize");
+        let stats_config = StatsCollectorConfig::default();
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &[],
+            stats_config.observation_channel_capacity,
+            None,
+        );
+        let stats = start_stats_collector(stats_config, observations, runtime_state.clone());
+        let mut config = calibration_discovery_config(&upstream.base_url, Duration::from_secs(60));
+        if let ModelInitialization::Calibration(calibration) = &mut config.initialization {
+            calibration.warmup_timeout = Duration::from_secs(60);
+        }
+        let lifecycle =
+            start_model_lifecycle(config, runtime_state.clone(), &stats, Some(metrics.clone()))
+                .await
+                .expect("empty initial discovery should start");
+
+        upstream.set_models(&["model-a"]).await;
+        upstream.next_calibration().await;
+        upstream.set_models(&[]).await;
+        wait_for_generation_retirement(&runtime_state, "model-a").await;
+
+        wait_for("the cancelled warm-up should be recorded", || {
+            metrics.gather_text().expect("metrics should encode").contains(
+                r#"pylon_model_calibration_warmup_duration_ms_count{model="model-a",outcome="cancelled"} 1"#,
+            )
+        })
+        .await;
+        assert!(
+            !metrics
+                .gather_text()
+                .expect("metrics should encode")
+                .contains(r#"pylon_model_calibration_duration_ms_count{model="model-a""#)
+        );
 
         lifecycle.shutdown().await;
         stats.shutdown().await;
@@ -2461,33 +2541,30 @@ mod tests {
         upstream.set_models(&["model-a", "model-b"]).await;
         let first_attempt = upstream.next_calibration().await;
         assert_eq!(first_attempt.model_id(), "model-b");
-        let mut error_observed = false;
-        for _ in 0..100 {
-            let body = metrics.gather_text().expect("metrics should encode");
-            if body.contains(
-                r#"pylon_model_calibration_duration_ms_count{model="model-b",outcome="error"} 1"#,
-            ) {
-                error_observed = true;
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            error_observed,
-            "the first failed attempt should be recorded"
-        );
-        assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
-        let second_attempt = upstream.next_calibration().await;
-        assert_eq!(second_attempt.model_id(), "model-b");
-        assert_eq!(first_attempt, second_attempt);
+        wait_for_calibration_count(&metrics, "model-b", "error", 1).await;
         assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
         wait_for_calibration_count(&metrics, "model-b", "error", 2).await;
+        assert_eq!(runtime_state.advertised_model_ids(), ["model-a"]);
+        // Both attempts, warm-ups included, used the same generation.
+        let mut retried_generations = 0;
+        while let Ok(generation) = upstream.calibrations.try_recv() {
+            assert_eq!(generation, first_attempt);
+            retried_generations += 1;
+        }
+        assert!(retried_generations >= 2, "the retry should send requests");
 
         failing.store(false, Ordering::SeqCst);
         wait_for_model_ids(&runtime_state, &["model-a", "model-b"]).await;
         let completed_metrics = metrics.gather_text().expect("metrics should encode");
         assert!(completed_metrics.contains(
             r#"pylon_model_calibration_duration_ms_count{model="model-b",outcome="completed"} 1"#
+        ));
+        // The warm-up has its own series: it failed while the model failed, then completed.
+        assert!(completed_metrics.contains(
+            r#"pylon_model_calibration_warmup_duration_ms_count{model="model-b",outcome="completed"} 1"#
+        ));
+        assert!(completed_metrics.contains(
+            r#"pylon_model_calibration_warmup_duration_ms_count{model="model-b",outcome="error"}"#
         ));
 
         lifecycle.shutdown().await;
@@ -2518,7 +2595,13 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_active_calibration_without_completing_it() {
-        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let mut upstream = TestUpstream::spawn(
+            &[],
+            CompletionBehavior::SaturateAfter {
+                completed_requests_per_generation: 1,
+            },
+        )
+        .await;
         let metrics = PylonMetrics::new().expect("metrics should initialize");
         let stats_config = StatsCollectorConfig::default();
         let (runtime_state, observations) = PylonRuntimeState::observed(
@@ -2538,6 +2621,8 @@ mod tests {
         .expect("empty initial discovery should start");
 
         upstream.set_models(&["model-a"]).await;
+        // The warm-up request completes; the blocked request is the ramp's.
+        upstream.next_calibration().await;
         let generation = upstream.next_calibration().await;
         lifecycle.shutdown().await;
 
@@ -2734,7 +2819,13 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cancels_blocked_discovery_during_active_calibration() {
-        let mut upstream = TestUpstream::spawn(&[], CompletionBehavior::Pending).await;
+        let mut upstream = TestUpstream::spawn(
+            &[],
+            CompletionBehavior::SaturateAfter {
+                completed_requests_per_generation: 1,
+            },
+        )
+        .await;
         let metrics = PylonMetrics::new().expect("metrics should initialize");
         let stats_config = StatsCollectorConfig::default();
         let (runtime_state, observations) = PylonRuntimeState::observed(
@@ -2754,6 +2845,8 @@ mod tests {
             .expect("empty initial discovery should start");
 
         upstream.set_models(&["model-a"]).await;
+        // The warm-up request completes; the blocked request is the ramp's.
+        upstream.next_calibration().await;
         upstream.next_calibration().await;
         upstream.set_discovery_blocked(true);
         let polls = upstream.discovery_polls.load(Ordering::SeqCst);
@@ -2876,7 +2969,13 @@ mod tests {
 
     #[tokio::test]
     async fn initial_removal_cancels_blocked_calibration_before_publication() {
-        let mut upstream = TestUpstream::spawn(&["model-a"], CompletionBehavior::Pending).await;
+        let mut upstream = TestUpstream::spawn(
+            &["model-a"],
+            CompletionBehavior::SaturateAfter {
+                completed_requests_per_generation: 1,
+            },
+        )
+        .await;
         let metrics = PylonMetrics::new().expect("metrics should initialize");
         let stats_config = StatsCollectorConfig::default();
         let (runtime_state, observations) = PylonRuntimeState::observed(
@@ -2895,6 +2994,8 @@ mod tests {
             (result, stats)
         });
 
+        // The warm-up request completes; the blocked request is the ramp's.
+        upstream.next_calibration().await;
         let retired = upstream.next_calibration().await;
         upstream.set_models(&[]).await;
         let (lifecycle, stats) = tokio::time::timeout(Duration::from_secs(2), start)

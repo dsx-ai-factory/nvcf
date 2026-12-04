@@ -71,10 +71,11 @@ On every route it removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`,
 and `Cookie`, because caller credentials authorize NVCF, not the model server.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
-accept `prompt_cache_key` and return the selected session value in
+accept `prompt_cache_key` and return the selected session value, trimmed, in
 `x-multi-turn-session-id`. Clients can send the same `prompt_cache_key` or
 persist the response header and send it on later requests for the same
-conversation. The gateway preserves the raw body field for the model backend.
+conversation, in the header or in a body field; both give the same affinity
+key. The gateway preserves the raw body field for the model backend.
 It forwards only a SHA-256-derived value in the internal
 `x-cache-affinity-key` header to Stargate.
 
@@ -328,6 +329,15 @@ Useful overrides:
 - `OTEL_METRICS_EXPORTER=otlp|none` to enable metric export
 
 ## Metrics
+
+`llm_api_gateway_caller_request_ids_replaced_total` counts caller request IDs
+replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked. This counter has no
+`function_id` label.
 
 Request-facing metrics include a `function_id` label. The value comes from the
 request routing key. Requests without a function, such as health checks, use

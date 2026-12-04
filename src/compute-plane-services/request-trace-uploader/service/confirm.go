@@ -62,7 +62,7 @@ func (u *Uploader) applyStatus(b journal.Batch, status backend.Status, err error
 		// and keep the job for an operator once it is past the max job age.
 		fault := backend.Classify(u.client, err)
 		u.countAuth(fault)
-		u.policy.Failed(now, u.caps, retry.Failure{Key: b.ID, Stage: retry.StageStatus, Fault: fault, JobID: true, Attempts: b.Attempts + 1})
+		u.policy.Failed(now, u.caps, retry.Failure{Key: b.ID, Lane: b.Destination, Stage: retry.StageStatus, Fault: fault, JobID: true, Attempts: b.Attempts + 1})
 		slog.Warn("read job status", "batch", shortID(b.ID), "fault", faultText(fault))
 		if u.pastMaxAge(b, now) {
 			return u.strand(b, "job status unreadable past the max job age; it is kept and polled less often")
@@ -96,11 +96,11 @@ func (u *Uploader) applyStatus(b journal.Batch, status backend.Status, err error
 		}
 		fault := backend.Classify(u.client, err)
 		u.countAuth(fault)
-		decision, countErr := u.decideFailure(b, retry.Failure{Key: failureKey(b.Members), Stage: retry.StageJob, Fault: fault, JobID: true}, now)
+		decision, countErr := u.decideFailure(b, retry.Failure{Key: failureKey(b.Members), Lane: b.Destination, Stage: retry.StageJob, Fault: fault, JobID: true}, now)
 		if countErr != nil {
 			slog.Warn("count a job failure", "batch", shortID(b.ID), "error", safeError(countErr))
 		}
-		slog.Warn("job failed", "batch", shortID(b.ID), "fault", faultText(fault), "action", decision.Action)
+		slog.Warn("job failed", "batch", shortID(b.ID), "destination", b.Destination, "fault", faultText(fault), "action", decision.Action)
 		switch decision.Action {
 		case retry.ActionQuarantine:
 			return u.split(b, errorClass(fault))
@@ -172,7 +172,7 @@ func (u *Uploader) confirmed(b journal.Batch, now time.Time) {
 	delete(u.lastPolled, b.ID)
 	u.stateMu.Unlock()
 	u.policy.Breaker().Succeeded()
-	u.policy.Succeeded(now, failureKey(b.Members))
+	u.policy.Succeeded(now, b.Destination, failureKey(b.Members))
 	u.metrics.Add(telemetry.Uploads, 1, telemetry.Labels{"status": "success"})
 	u.metrics.Add(telemetry.TransportBytes, float64(bytes), nil)
 	u.metrics.Set(telemetry.LastSuccessTimestamp, float64(now.Unix()), nil)
@@ -190,7 +190,7 @@ func (u *Uploader) confirmed(b journal.Batch, now time.Time) {
 func (u *Uploader) observeConfirmedSegments(b journal.Batch) {
 	for _, m := range b.Members {
 		seg, ok := u.store.Segment(m.SegmentID)
-		if !ok || seg.ConfirmedAt.IsZero() {
+		if !ok || seg.ConfirmedAt.IsZero() || !confirmedEverywhere(seg) {
 			continue
 		}
 		u.metrics.Add(telemetry.RecordsUploaded, float64(m.Rows), nil)
@@ -260,4 +260,16 @@ func jobArgs(client backend.Client, id string) []any {
 		return []any{"job", logged}
 	}
 	return nil
+}
+
+// confirmedEverywhere reports whether every destination confirmed seg. A
+// segment confirmed because a held destination gave it up is not: its
+// records never reached that destination.
+func confirmedEverywhere(seg journal.Segment) bool {
+	for _, dest := range seg.Destinations {
+		if dest.State != journal.StateConfirmed {
+			return false
+		}
+	}
+	return len(seg.Destinations) > 0
 }

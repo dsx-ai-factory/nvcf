@@ -175,6 +175,39 @@ jobs:
       - name: Run self-managed Helmfile render tests
         run: make -C deploy/stacks/self-managed test
 
+      - name: Test the pinned state-metrics chart NetworkPolicy
+        if: >-
+          github.event_name != 'pull_request' ||
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          NGC_KEY: ${{ secrets.NGC_NCP_DEV_KEY }}
+          REGISTRY: ${{ secrets.NCP_DEV_REGISTRY }}
+        run: |
+          set -euo pipefail
+          : "${NGC_KEY:?NGC_NCP_DEV_KEY is required for the published chart check}"
+          : "${REGISTRY:?NCP_DEV_REGISTRY is required for the published chart check}"
+          registry_base="${REGISTRY%/}"
+          export NVCF_PUBLISHED_CHART_REGISTRY="${registry_base%%/*}"
+          export NVCF_PUBLISHED_CHART_REPOSITORY="${registry_base#*/}"
+          if [ "$NVCF_PUBLISHED_CHART_REGISTRY" = "$NVCF_PUBLISHED_CHART_REPOSITORY" ]; then
+            echo "::error::NCP_DEV_REGISTRY must contain a registry host and repository path"
+            exit 1
+          fi
+          registry_config="$(mktemp -d)"
+          trap 'rm -rf "$registry_config"' EXIT
+          export HELM_REGISTRY_CONFIG="$registry_config/config.json"
+          printf '%s' "$NGC_KEY" | helm registry login "$NVCF_PUBLISHED_CHART_REGISTRY" \
+            -u '$oauthtoken' --password-stdin
+          unset NGC_KEY
+          make -C deploy/stacks/self-managed test-state-metrics-published-network-policy
+
+      - name: Report the published chart check for fork pull requests
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "::notice::The published state-metrics chart check requires registry credentials. It runs on trusted repository branches and merge groups. Fork pull requests run the offline render tests."
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: tools/go-toolchain/go.mod
@@ -207,6 +240,9 @@ jobs:
 
       - name: Test grpc-proxy HTTP/3 chart rendering
         run: bash deploy/helm/grpc-proxy/tests/http3-render.sh
+
+      - name: Test grpc-proxy chart probes
+        run: bash deploy/helm/grpc-proxy/tests/probes-render.sh
 
       - name: Run Stargate dev stack render tests
         run: python3 -m unittest discover -s deploy/stacks/stargate-dev/tests
