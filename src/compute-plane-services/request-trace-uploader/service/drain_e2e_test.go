@@ -54,6 +54,21 @@ func startDrainingAfter(t *testing.T, env map[string]string, beforeStop func(*up
 		settings[name] = value
 	}
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, settings)
+	cancel, done := startRun(t, uploader)
+	waitFor(t, "the first submit", func() bool { return len(fake.Jobs()) == 1 })
+	if beforeStop != nil {
+		beforeStop(spool)
+	}
+	cancel()
+	return spool, fake, active, time.Now(), done
+}
+
+// startRun starts Run and returns the cancel that stands for SIGTERM
+// and the channel Run's result arrives on. Cleanups run last in, first
+// out, so a failed test waits for Run to return before newUploader's
+// cleanup closes the uploader.
+func startRun(t *testing.T, uploader *service.Uploader) (context.CancelFunc, <-chan error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	finished := make(chan struct{})
@@ -61,18 +76,11 @@ func startDrainingAfter(t *testing.T, env map[string]string, beforeStop func(*up
 		defer close(finished)
 		done <- uploader.Run(ctx)
 	}()
-	// Cleanups run last in, first out, so a failed test waits here for Run
-	// to return before newUploader's cleanup closes the uploader.
 	t.Cleanup(func() {
 		cancel()
 		<-finished
 	})
-	waitFor(t, "the first submit", func() bool { return len(fake.Jobs()) == 1 })
-	if beforeStop != nil {
-		beforeStop(spool)
-	}
-	cancel()
-	return spool, fake, active, time.Now(), done
+	return cancel, done
 }
 
 func waitRun(t *testing.T, done <-chan error, within time.Duration) {
@@ -301,10 +309,7 @@ func TestDrainStopsAPollStillRunningWhenTheWaitEnds(t *testing.T) {
 		config.EnvDrainTimeout:   "4s",
 		config.EnvDrainQuiet:     "1s",
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
-	t.Cleanup(cancel)
+	cancel, done := startRun(t, uploader)
 	// The poll that runs after the first scan hangs.
 	waitFor(t, "the first status call", func() bool { return len(fake.Jobs()) == 1 && fake.Jobs()[0].StatusCalls == 1 })
 	cancel()
@@ -348,10 +353,7 @@ func TestDrainKeepsTheFinalPassTimeWhenACreateFromBeforeSIGTERMStalls(t *testing
 		config.EnvDrainTimeout:   "4s",
 		config.EnvDrainQuiet:     "1s",
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- uploader.Run(ctx) }()
-	t.Cleanup(cancel)
+	cancel, done := startRun(t, uploader)
 	waitFor(t, "the first create to start", func() bool { return fake.SubmitCalls() == 1 })
 
 	cancel()
