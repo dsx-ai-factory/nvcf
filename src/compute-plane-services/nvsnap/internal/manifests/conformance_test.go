@@ -237,3 +237,52 @@ spec:
 		t.Error("threshold 120 was accepted but not applied to the placeholder")
 	}
 }
+
+// M3: the placeholder mounts the checkpoints, the bundle and the gpushare
+// store from the node paths it is given (the cluster's agent.dataRoot and
+// bundle root), not from a hardcoded /var/lib/containerd.
+func TestRenderRestoreUsesTheGivenNodePaths(t *testing.T) {
+	src := []byte(`apiVersion: v1
+kind: Pod
+metadata:
+  name: w
+  annotations:
+    nvsnap.io/path: criu
+    nvsnap.io/port: "8000"
+    nvsnap.io/gpushare: "true"
+spec:
+  containers:
+    - name: c
+      image: img:1
+      args: ["nohup setsid srv > /w.out 2>&1 < /dev/null &"]
+`)
+	out, err := RenderRestoreWith(src, RestorePaths{CheckpointRoot: "/mnt/nvme/nvsnap/checkpoints", BundleRoot: "/opt/nvsnap-bundle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"path: /mnt/nvme/nvsnap/checkpoints\n",
+		"path: /opt/nvsnap-bundle/nvsnap\n",
+		"path: /mnt/nvme/nvsnap/checkpoints/__CHECKPOINT_ID__/gpushare\n",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("placeholder lacks %q", want)
+		}
+	}
+	if strings.Contains(string(out), "/var/lib/containerd") {
+		t.Error("placeholder still names /var/lib/containerd")
+	}
+	// Without paths: the documented defaults (the recommended
+	// agent.dataRoot, and the bundle root, which did not move).
+	def, err := RenderRestore(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(def), "path: "+DefaultRestorePaths.CheckpointRoot+"\n") ||
+		DefaultRestorePaths.CheckpointRoot != "/var/lib/kubelet/nvsnap/checkpoints" {
+		t.Errorf("default checkpoint root: %s", DefaultRestorePaths.CheckpointRoot)
+	}
+	if _, err := RenderRestoreWith(src, RestorePaths{CheckpointRoot: "relative", BundleRoot: "/b"}); err == nil {
+		t.Error("a relative checkpoint root was accepted")
+	}
+}
