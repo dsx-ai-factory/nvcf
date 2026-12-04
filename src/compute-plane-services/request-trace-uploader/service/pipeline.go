@@ -133,14 +133,21 @@ const drainTick = time.Second
 // minimum wait has passed since SIGTERM and the active segments have not
 // changed for the quiet window. It stops waiting a
 // quiet window before the drain timeout, keeping that time for the final
-// pass, or when ctx ends. Run keeps polling on the status interval
-// meanwhile.
+// pass, or when ctx ends. A take or submit still running at that deadline
+// is cut off there, so it cannot use the final pass's time. Run keeps
+// polling on the status interval meanwhile.
 func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 	quiet := u.cfg.DrainQuiet
 	if quiet <= 0 {
 		return
 	}
 	deadline := began.Add(u.cfg.DrainTimeout - quiet)
+	// A cancel, not a context deadline: a call cut off here is reported as
+	// interrupted, as at the drain timeout, not as a destination timeout.
+	wait, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := time.AfterFunc(time.Until(deadline), cancel)
+	defer stop.Stop()
 	// A pause in traffic while the frontend still serves is not quiet.
 	earliest := began.Add(u.cfg.DrainMinWait)
 	tick := min(drainTick, quiet/2)
@@ -148,11 +155,14 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 	still.observe(u.activeState())
 	until := "deadline"
 	for {
-		if err := u.takeClosed(ctx); err != nil && ctx.Err() == nil {
+		if err := u.takeClosed(wait); err != nil && wait.Err() == nil {
 			slog.Warn("take segments closed during the drain", "error", safeError(err))
 		}
 		if ctx.Err() != nil {
 			until = "cut_short"
+			break
+		}
+		if wait.Err() != nil {
 			break
 		}
 		still.observe(u.activeState())
@@ -167,7 +177,7 @@ func (u *Uploader) awaitQuiet(ctx context.Context, began time.Time) {
 		untilQuiet := max(quiet-still.stillFor(now), earliest.Sub(now))
 		timer := time.NewTimer(min(tick, deadline.Sub(now), untilQuiet))
 		select {
-		case <-ctx.Done():
+		case <-wait.Done():
 		case <-timer.C:
 		}
 		timer.Stop()

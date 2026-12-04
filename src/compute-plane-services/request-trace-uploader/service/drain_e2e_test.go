@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
@@ -248,5 +249,66 @@ func TestDrainDoesNotEndOnQuietWhileTheSpoolCannotBeScanned(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"until":"deadline"`) {
 		t.Fatalf("logs = %s, want the wait to end at its deadline, not on quiet", logs)
+	}
+}
+
+// A submit that stalls near the end of the wait for quiet is cut off at the
+// wait's deadline, so the final pass keeps its time and sends a segment
+// that closed while the submit stalled.
+func TestDrainKeepsTheFinalPassTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing.T) {
+	logs := captureLogs(t)
+	spool, fake, _, _, done := startDrainingWith(t, map[string]string{
+		config.EnvDrainTimeout: "6s",
+		config.EnvDrainQuiet:   "2s",
+		config.EnvDrainMinWait: "3s",
+	})
+	// The next create stalls until its context ends.
+	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+
+	// The wait for quiet ends 4 s after SIGTERM. This roll, inside the
+	// minimum wait, restarts the quiet window, so the wait runs to that
+	// deadline, and its round at about 3 s starts the stalled create.
+	time.Sleep(2500 * time.Millisecond)
+	stalled := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stalled", 2)).Bytes())
+	// This segment closes while that create stalls.
+	time.Sleep(time.Second)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("during-the-stall", 3)).Bytes())
+	waitRun(t, done, 15*time.Second)
+
+	if !gone(stalled) {
+		t.Fatal("the segment that closed while a create stalled was left on the spool: the final pass had no time left")
+	}
+	// The uploader stopped the create, so it is not a destination timeout,
+	// which would count toward holding the destination.
+	if !strings.Contains(logs.String(), "reason=interrupted") || strings.Contains(logs.String(), "reason=timeout") {
+		t.Fatalf("logs = %s, want the stopped create reported as interrupted, not as a timeout", logs)
+	}
+}
+
+// A poll still running when the wait for quiet ends is stopped then, so
+// the final pass polls again with its own time and confirms the job.
+func TestDrainStopsAPollStillRunningWhenTheWaitEnds(t *testing.T) {
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	fake := backendtest.NewFake()
+	// The first status call hangs until its context ends; the next succeeds.
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Delay: time.Hour}, {Status: backend.StatusSucceeded}}})
+	listener, _ := listen(t)
+	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
+		config.EnvScanInterval:   "1h",
+		config.EnvStatusInterval: "1h",
+		config.EnvDrainTimeout:   "4s",
+		config.EnvDrainQuiet:     "1s",
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- uploader.Run(ctx) }()
+	t.Cleanup(cancel)
+	// The poll that runs after the first scan hangs.
+	waitFor(t, "the first status call", func() bool { return len(fake.Jobs()) == 1 && fake.Jobs()[0].StatusCalls == 1 })
+	cancel()
+	waitRun(t, done, 10*time.Second)
+
+	if !gone(closed[0]) {
+		t.Fatal("the segment was left on the spool: the hung poll held the final pass until the drain timeout")
 	}
 }

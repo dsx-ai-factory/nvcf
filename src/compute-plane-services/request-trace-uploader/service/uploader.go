@@ -424,7 +424,11 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// The scan loop stops when the drain starts. Polling and the spool
 	// check keep running while the drain waits for a quiet spool, so an
 	// export that finishes frees its space, and stop before the final pass.
+	// Their work runs on rest, which ends with the wait, so a poll still
+	// running then does not use the final pass's time.
 	stopScan, stopRest := make(chan struct{}), make(chan struct{})
+	rest, stopRestWork := context.WithCancel(work)
+	defer stopRestWork()
 	// Polling runs on the status interval, apart from scans, so a slow
 	// submit never holds back the confirmation of jobs already created.
 	// It also runs once when the first scan has submitted what it found.
@@ -438,13 +442,13 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}()
 	go func() {
 		defer restLoops.Done()
-		u.loop(work, stopRest, u.pollInterval(), u.Poll, scanned, nil)
+		u.loop(rest, stopRest, u.pollInterval(), u.Poll, scanned, nil)
 	}()
 	// The spool check runs on its own interval, so a long prepare or submit
 	// never delays it.
 	go func() {
 		defer restLoops.Done()
-		u.loop(work, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
+		u.loop(rest, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
 			u.reportUptime(readyAt)
 			return u.checkSpool(ctx)
 		}, nil, nil)
@@ -469,6 +473,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	close(stopScan)
 	scanLoop.Wait()
 	u.awaitQuiet(work, drainBegan)
+	stopRestWork()
 	close(stopRest)
 	restLoops.Wait()
 	if err := u.drain(work); err != nil && work.Err() == nil {
