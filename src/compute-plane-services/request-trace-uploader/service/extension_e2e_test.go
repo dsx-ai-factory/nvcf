@@ -641,8 +641,15 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Startup has failed once the uploader let the lock go again: a probe
-	// then takes it and finds the journal unreadable, as the uploader did.
+	// The uploader names itself in the lock file when it takes the lock.
+	// No probe has run yet, so a new name there is the uploader's.
+	waitFor(t, "the uploader to take the lock", func() bool {
+		owner, err := os.ReadFile(filepath.Join(state, "lock"))
+		return err == nil && len(owner) > 0 && !strings.Contains(string(owner), "old-uploader")
+	})
+	// A running uploader keeps the lock, so a probe takes it only once the
+	// uploader's startup failed and let it go; the probe then finds the
+	// journal unreadable, as the uploader did.
 	waitFor(t, "startup to fail on the journal", func() bool {
 		probe, err := journalfs.Open(context.Background(), journalfs.Config{
 			SpoolDir: spool.Dir, StateDir: state, Holder: "probe", LockWait: time.Millisecond,
