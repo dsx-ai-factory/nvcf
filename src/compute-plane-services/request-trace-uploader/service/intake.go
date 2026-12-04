@@ -21,6 +21,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/record"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
@@ -254,27 +255,33 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return u.quarantineSegment(seg.ID, item.Index, result.Quarantine, item.Path)
 	case len(outputs) == 0:
 		span.SetAttributes(attrStatus("empty"))
-		if err := u.store.MarkEmpty(seg.ID); err != nil {
-			return err
-		}
-		u.mediaRecorded(result)
-		return nil
+		return u.recorded(u.store.MarkEmpty(seg.ID), result)
 	}
 	span.SetAttributes(attrStatus("prepared"))
 	transports := make(map[string]journal.Transport, len(outputs))
 	for _, output := range outputs {
 		transports[laneOf(output.Destination)] = journal.Transport{Path: output.Path, SHA256: output.SHA256, Rows: output.Rows, Bytes: output.Bytes, Policy: u.prepPolicy}
 	}
-	if err := u.store.MarkPrepared(seg.ID, u.name, transports); err != nil {
+	if err := u.recorded(u.store.MarkPrepared(seg.ID, u.name, transports), result); err != nil {
 		return err
 	}
-	u.mediaRecorded(result)
 	u.point(PointPrepared)
 	slog.Info("prepared request trace segment", "segment", item.Index, "records", result.Written)
 	if backlog := u.backlog.Load(); backlog != nil {
 		backlog.notePrepared()
 	}
 	return nil
+}
+
+// recorded finishes the journal transition that err is the result of. Once
+// the transition took effect, the segment's media is reported, even when
+// only its directory sync failed (journalfs.ErrNotSynced: the record is in
+// place and the segment is not prepared again); err is returned as is.
+func (u *Uploader) recorded(err error, result transform.Result) error {
+	if err == nil || errors.Is(err, journalfs.ErrNotSynced) {
+		u.mediaRecorded(result)
+	}
+	return err
 }
 
 // mediaRecorded reports the segment's media decisions and runs each decided
