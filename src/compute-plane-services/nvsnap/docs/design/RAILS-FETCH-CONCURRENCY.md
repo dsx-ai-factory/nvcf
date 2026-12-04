@@ -14,6 +14,7 @@ Scope: those files and the agent chart's `rails.*` values.
 - [1. The problem](#1-the-problem)
 - [2. Why the transfers wait](#2-why-the-transfers-wait)
   - [2.1 Host NICs](#21-host-nics)
+  - [2.2 Device-plugin NICs](#22-device-plugin-nics)
 - [3. Design](#3-design)
   - [3.1 Small checkpoints: the peer tier, on clusters with no L2](#31-small-checkpoints-the-peer-tier-on-clusters-with-no-l2)
   - [3.2 One rails pod per node, shared by every transfer](#32-one-rails-pod-per-node-shared-by-every-transfer)
@@ -56,7 +57,55 @@ With `agent.rails.nicMode=host` the rails pod claims no NIC. It runs in the host
 to open the devices, on `agent.rails.devices` (bedrock-peer `--devices`: names, or `netns` for every active device
 of the host namespace). It uses the physical functions while the workers keep the virtual functions, and the copy
 shares the port bandwidth with the workers' traffic. During a restore the destination node serves nothing yet, so
-the sharing is on the source nodes. `railsPod` (`internal/agent/rails_fetch.go`) builds both modes.
+the sharing is on the source nodes. `railsPod` (`internal/agent/rails_fetch.go`) builds every mode.
+
+Host NICs need physical functions with addresses in the host's network namespace. On the OCI GB300 cluster ct4
+they have none: the rails `rdma_rail0..3` carry no GIDs there, and RDMA from the host network fails with
+`GID index -1` (found 2026-11-30 with NCCL and NIXL on that cluster). Section 2.2 covers that cluster.
+
+### 2.2 Device-plugin NICs
+
+With `agent.rails.nicMode=resource` the rails pod requests the NICs as a worker does: the device-plugin resource
+`agent.rails.nicResource.name`, and the network attachment `agent.rails.nicResource.network` once per NIC in its
+`k8s.v1.cni.cncf.io/networks` annotation. It is not privileged and not on the host network; it keeps `IPC_LOCK`
+only, and bedrock-peer takes the NICs of its own network namespace (`--devices netns`).
+
+How a ct4 worker gets its NICs (read on 2026-12-04 from a running decode worker of function
+`bf301010-c927-44d7-8b24-4fdc659e6d26` on node 7.252.1.51):
+
+- Its main container requests `nvidia.com/mlnxnics: 4` beside `nvidia.com/gpu: 4`, with capability `IPC_LOCK`
+  and no privilege; the pod is not on the host network.
+- Its annotation names `network-operator/sriov-net` four times. That attachment is the `host-device` CNI with no
+  IPAM, tied to `nvidia.com/mlnxnics`; the SR-IOV device plugin selects Mellanox VFs (`15b3`, `101a`/`101e`) with
+  RDMA. The pod gets four VFs, `rdma_vf_rail0..3` as `net1..net4`, ACTIVE at 200 Gb/s, with
+  `/dev/infiniband/uverbs4..7` and `rdma_cm`.
+- Each VF has a RoCE v2 GID from SLAAC, one /64 per node inside one prefix per rail (`fdcd:8200:3957:40xx::/64`
+  is rail 0; rails 1 to 3 are `...3a57...`, `...3b57...`, `...3c57...`), and a router-advertised default route
+  per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape bedrock-peer pairs by plane
+  ([nvstor peer-copy.md](../../../nvstor/docs/peer-copy.md), "Rails, pairing and routes").
+
+The cost is that NICs a rails pod holds are not free for workers. On ct4 every GPU node has 4 NICs and 4 GPUs,
+and every worker read on 2026-12-04 requested one NIC per GPU, so a node has free NICs only when it has idle
+GPUs. On that day 33 of 34 GPU nodes had all 4 NICs requested. So:
+
+- A rails pod takes only NICs no pod on its node requests, up to `nicResource.count`, at least one
+  (`railsFreeNICs` counts them as the scheduler does: allocatable less the requests of the pods bound to the
+  node that have not ended). It never takes a NIC a worker already holds.
+- Before creating any pod, a fetch checks that this node and at least one source either run a rails pod or have
+  a NIC free (`railsNodeUsable`). Otherwise it creates nothing and returns at once, after one node read and one
+  pod list per node, and the restore goes to the next tier. Sources without either are dropped.
+- A worker scheduled to a node while the node's rails pod runs finds those NICs taken, for as long as the pod
+  is wanted: the ready wait (3 min), the copy's budget (1 s per GiB plus 5 min) and 1 min; about 17 min for a
+  400 GB checkpoint at most, then the reaper deletes the pod. A copy at full rate ends long before.
+- The scheduler that places the rails pod is the default one. A cluster whose workers use another scheduler can
+  have both place pods on the same free NICs at once; the kubelet then refuses one of them. A refused rails pod
+  ends the fetch at once (it is ended, not pending); a pod the scheduler cannot place is given up after 15 s.
+
+A restore's own pod requests its NICs before the restore fetches, so a worker that takes every NIC of its node
+(a 4-GPU decode worker on ct4) leaves none for the destination's rails pod, and its checkpoint comes over HTTP as
+before. The rails help there when the restoring pod leaves NICs free (a smaller worker on a node of its own) or
+the node already runs a rails pod. Fetching through the restoring pod's own NICs would remove this limit; it is
+not built.
 
 ## 3. Design
 
@@ -158,7 +207,11 @@ pod is created once, reused on `AlreadyExists`, not reused while terminating, an
 handed to it; the reaper deletes only after `wanted-until` with no fetch listing the node, and a precondition
 conflict leaves the pod; source ranking; `--prefix` in the job's arguments and a cancelled job stopped before
 the wait returns; the pod never Ready, the job never started, or bedrock-peer exiting non-zero each fall
-through to the next tier, while a cancelled fetch that may still run does not; the start-up sweep.
+through to the next tier, while a cancelled fetch that may still run does not; the start-up sweep. With
+device-plugin NICs (`rails_nic_resource_test.go`): the pod's resource, attachments and privileges; validation;
+free NICs counted as the scheduler counts them; a pod asking for the free NICs only; no pod on any node when this
+node or every source has none free; a node's running rails pod used whatever its NICs. The chart check
+(`scripts/test-helm-chart.sh`, 8) covers the flags each mode renders and the values it refuses.
 
 ## 6. Not addressed here
 

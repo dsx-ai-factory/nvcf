@@ -117,6 +117,13 @@ spec:
             - --rails-fetch-memory={{ .fetch.memory }}
             - --rails-keep-free-percent={{ .keepFreePercent }}
             - --rails-nic-mode={{ .nicMode | default "claim" }}
+            {{- if eq (.nicMode | default "claim") "resource" }}
+            - --rails-nic-resource={{ .nicResource.name }}
+            - --rails-nic-count={{ .nicResource.count }}
+            {{- with .nicResource.network }}
+            - --rails-nic-network={{ . }}
+            {{- end }}
+            {{- end }}
             {{- with .devices }}
             - --rails-devices={{ . }}
             {{- end }}

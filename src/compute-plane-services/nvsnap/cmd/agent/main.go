@@ -324,9 +324,15 @@ func main() {
 	flag.StringVar(&config.Rails.FetchCPU, "rails-fetch-cpu", "32", "CPU request and limit of a rails fetch pod.")
 	flag.StringVar(&config.Rails.FetchMemory, "rails-fetch-memory", "64Gi", "Memory request and limit of a rails fetch pod.")
 	flag.StringVar(&config.Rails.NICMode, "rails-nic-mode", "claim",
-		"How a rails pod gets its node's RDMA NICs: claim (every NIC, through DRA) or host (none claimed; the --rails-devices in the host's network namespace).")
+		"How a rails pod gets its node's RDMA NICs: claim (every NIC, through DRA), host (none claimed; the --rails-devices in the host's network namespace) or resource (the device-plugin --rails-nic-resource, up to --rails-nic-count of the node's free ones).")
+	flag.StringVar(&config.Rails.NICResource, "rails-nic-resource", "",
+		"Extended resource of a node's RDMA NICs (nvidia.com/mlnxnics), with --rails-nic-mode=resource.")
+	flag.IntVar(&config.Rails.NICCount, "rails-nic-count", 0,
+		"Most NICs a rails pod requests with --rails-nic-mode=resource; it takes the node's free ones, at least one.")
+	flag.StringVar(&config.Rails.NICNetwork, "rails-nic-network", "",
+		"Network attachment (namespace/name) named once per NIC in a rails pod's k8s.v1.cni.cncf.io/networks annotation, with --rails-nic-mode=resource.")
 	flag.StringVar(&config.Rails.Devices, "rails-devices", "",
-		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host NICs).")
+		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 

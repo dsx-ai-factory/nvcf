@@ -23,6 +23,7 @@ default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
+- [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
 
@@ -207,6 +208,23 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
+
+## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
+
+On a cluster whose RDMA NICs are a device-plugin resource (ct4: `nvidia.com/mlnxnics`, 4 per node), a rails
+pod requests free NICs only. A restore that found none copies over HTTP, and the agent logs which node had none:
+
+```
+kubectl -n nvsnap-system logs <agent pod on the restoring node> | grep -E 'rails: (fetch|source node cannot)|every nvidia.com/mlnxnics'
+kubectl -n nvsnap-system get pods -l app.kubernetes.io/component=rails-serve -o wide
+```
+
+`nvsnap_restore_fetches_total{source="rails"}` against `{source="peer"}` shows how many large copies took the
+rails. A rails pod holds its NICs until its node's agent reaps it (at most about 17 min for a 400 GB copy); a
+worker pending on `Insufficient nvidia.com/mlnxnics` on a node with a rails pod waits for that. To give the
+NICs back at once, delete the pod: its copy falls over to HTTP. A lower `agent.rails.nicResource.count` leaves
+more of a node's free NICs to the next worker; `agent.rails.enabled: false` turns the rails tier off. See
+[RAILS-FETCH-CONCURRENCY.md, 2.2](../design/RAILS-FETCH-CONCURRENCY.md#22-device-plugin-nics).
 
 ## Node model cache
 

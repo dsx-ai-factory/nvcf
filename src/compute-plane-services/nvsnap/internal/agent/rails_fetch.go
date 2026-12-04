@@ -102,27 +102,48 @@ type RailsConfig struct {
 	// (ClaimTemplate); RailsNICsHost claims none and uses Devices in the
 	// host's network namespace, for clusters whose NICs are a
 	// device-plugin resource the workers take whole, where the physical
-	// functions stay on the host and the workers hold the virtual ones.
+	// functions stay on the host and the workers hold the virtual ones;
+	// RailsNICsResource requests the device-plugin resource NICResource,
+	// as a worker does, up to NICCount of the ones free on the node.
 	NICMode string
+	// NICResource is the extended resource of a node's RDMA NICs
+	// ("nvidia.com/mlnxnics"), with RailsNICsResource.
+	NICResource string
+	// NICCount is the most NICs a rails pod requests with
+	// RailsNICsResource. It takes the ones free on its node, at least one.
+	NICCount int
+	// NICNetwork is the network attachment (namespace/name) that puts one
+	// NIC in the pod's network namespace. With RailsNICsResource the pod's
+	// k8s.v1.cni.cncf.io/networks annotation names it once per NIC
+	// requested. Empty: no annotation.
+	NICNetwork string
 	// Devices is bedrock-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
-	// claimed NICs (the claim holds only them), "netns" on host NICs.
+	// claimed NICs (the claim holds only them), "netns" on host NICs and
+	// device-plugin NICs (the pod's own virtual functions).
 	Devices string
 }
 
 // Rails NIC modes.
 const (
-	RailsNICsClaim = "claim"
-	RailsNICsHost  = "host"
+	RailsNICsClaim    = "claim"
+	RailsNICsHost     = "host"
+	RailsNICsResource = "resource"
 )
 
+// railsNetworksAnnotation is the Multus annotation that attaches a pod to
+// secondary networks, one entry per interface.
+const railsNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+
 func (c RailsConfig) hostNICs() bool { return c.NICMode == RailsNICsHost }
+
+func (c RailsConfig) resourceNICs() bool { return c.NICMode == RailsNICsResource }
 
 func (c RailsConfig) devices() string {
 	switch {
 	case c.Devices != "":
 		return c.Devices
-	case c.hostNICs():
+	case c.hostNICs(), c.resourceNICs():
 		return "netns"
 	}
 	return "all"
@@ -192,15 +213,23 @@ func (c RailsConfig) Validate() error {
 		}
 	}
 	switch c.NICMode {
-	case "", RailsNICsClaim, RailsNICsHost:
+	case "", RailsNICsClaim, RailsNICsHost, RailsNICsResource:
 	default:
-		return fmt.Errorf("rails: NIC mode %q: want %q or %q", c.NICMode, RailsNICsClaim, RailsNICsHost)
+		return fmt.Errorf("rails: NIC mode %q: want %q, %q or %q", c.NICMode, RailsNICsClaim, RailsNICsHost, RailsNICsResource)
 	}
-	if c.Namespace == "" || c.SecretName == "" || (!c.hostNICs() && c.ClaimTemplate == "") {
-		return errors.New("rails: namespace and secret, and a claim template unless on host NICs, are required")
+	if c.resourceNICs() != (c.NICResource != "") {
+		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
+	}
+	if c.resourceNICs() && c.NICCount < 1 {
+		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)
+	}
+	if c.Namespace == "" || c.SecretName == "" || (c.claimNICs() && c.ClaimTemplate == "") {
+		return errors.New("rails: namespace and secret, and a claim template when claiming NICs, are required")
 	}
 	return nil
 }
+
+func (c RailsConfig) claimNICs() bool { return !c.hostNICs() && !c.resourceNICs() }
 
 func (a *Agent) railsEnabled() bool {
 	return a.config.Rails.Image != "" && a.kubeClient != nil && a.config.NodeName != ""
@@ -291,6 +320,25 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 			removeRailsEntries(localDir)
 		}
 	}()
+
+	// Device-plugin NICs: no pod anywhere unless this node and a source
+	// can run one. A pod that cannot schedule would hold up the restore,
+	// and one that can would hold NICs for a fetch that cannot run.
+	if err := a.railsNodeUsable(ctx, a.config.NodeName); err != nil {
+		return fmt.Errorf("this node's rails pod: %w", err)
+	}
+	usable := sources[:0:0]
+	for _, node := range sources {
+		if err := a.railsNodeUsable(ctx, node); err != nil {
+			log.WithError(err).WithField("source_node", node).Info("rails: source node cannot run a rails pod; dropping that source")
+			continue
+		}
+		usable = append(usable, node)
+	}
+	if len(usable) == 0 {
+		return fmt.Errorf("%w: no source node can run a rails pod", errRailsUnavailable)
+	}
+	sources = usable
 
 	// The claims cover the wait for the pods and the whole fetch: a source
 	// node's agent deletes its rails pod only once every claim has passed.
@@ -744,7 +792,26 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 			}},
 		},
 	}
-	if cfg.hostNICs() {
+	switch {
+	case cfg.resourceNICs():
+		// The device-plugin resource, as a worker requests it, and the
+		// network attachment that moves each NIC (a virtual function)
+		// into the pod's network namespace. Unprivileged: the device
+		// plugin hands over the RDMA device files, and bedrock-peer
+		// takes the NICs of its own namespace (--devices netns).
+		pod.Spec.ResourceClaims = nil
+		c := &pod.Spec.Containers[0]
+		c.Resources.Claims = nil
+		n := *resource.NewQuantity(int64(cfg.NICCount), resource.DecimalSI)
+		c.Resources.Requests[corev1.ResourceName(cfg.NICResource)] = n
+		c.Resources.Limits = c.Resources.Requests.DeepCopy()
+		if cfg.NICNetwork != "" {
+			if pod.Annotations == nil {
+				pod.Annotations = map[string]string{}
+			}
+			pod.Annotations[railsNetworksAnnotation] = strings.Join(slices.Repeat([]string{cfg.NICNetwork}, cfg.NICCount), ",")
+		}
+	case cfg.hostNICs():
 		// No claim: the host's network namespace, where the physical
 		// functions are, and privileged to open their device files (a
 		// container is denied device files it was not given). Privileged

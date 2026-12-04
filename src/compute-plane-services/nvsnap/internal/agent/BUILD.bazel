@@ -282,6 +282,7 @@ go_test(
         "prewarm_test.go",
         "rails_fetch_test.go",
         "rails_jobs_test.go",
+        "rails_nic_resource_test.go",
         "rails_serve_test.go",
         "range_fetch_test.go",
         "rbac_test.go",

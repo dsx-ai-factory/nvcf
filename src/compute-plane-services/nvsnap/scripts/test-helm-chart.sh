@@ -247,4 +247,38 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
+# 8. Rails NIC modes. Device-plugin NICs (nicMode=resource) pass the
+# resource, count and attachment to the agent and render no DRA claim
+# template; the chart refuses resource mode without a resource name or with
+# a count under 1, a resource name in another mode, and an unknown mode.
+RAILS=(--set agent.rails.enabled=true)
+RES=("${RAILS[@]}" --set agent.rails.nicMode=resource
+  --set agent.rails.nicResource.name=nvidia.com/mlnxnics
+  --set agent.rails.nicResource.network=network-operator/sriov-net)
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
+  || fail "rails with device-plugin NICs does not render"
+for flag in --rails-nic-mode=resource --rails-nic-resource=nvidia.com/mlnxnics \
+  --rails-nic-count=4 --rails-nic-network=network-operator/sriov-net; do
+  grep -q -- "- $flag\$" <<<"$OUT" || fail "rails resource mode: agent lacks $flag"
+done
+grep -q '^kind: ResourceClaimTemplate' <<<"$OUT" \
+  && fail "rails resource mode rendered a DRA claim template"
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}") \
+  || fail "rails with DRA NICs does not render"
+grep -q '^kind: ResourceClaimTemplate' <<<"$OUT" \
+  || fail "rails claim mode rendered no DRA claim template"
+grep -q -- '--rails-nic-resource' <<<"$OUT" \
+  && fail "rails claim mode passed a NIC resource"
+for bad in "--set agent.rails.nicMode=resource" \
+  "--set agent.rails.nicMode=resource --set agent.rails.nicResource.name=x --set agent.rails.nicResource.count=0" \
+  "--set agent.rails.nicResource.name=nvidia.com/mlnxnics" \
+  "--set agent.rails.nicMode=host --set agent.rails.nicResource.name=nvidia.com/mlnxnics" \
+  "--set agent.rails.nicMode=bogus"; do
+  # shellcheck disable=SC2086 # $bad is a list of flags
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
+    fail "rails values should fail the render: $bad"
+  fi
+done
+pass "rails NIC modes render, and bad NIC values fail the render"
+
 echo "OK — all helm chart checks passed"

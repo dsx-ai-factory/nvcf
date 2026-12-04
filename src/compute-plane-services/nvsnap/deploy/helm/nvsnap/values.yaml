@@ -616,9 +616,28 @@ agent:
     # whose NICs are a device-plugin resource the workers take whole, with
     # the physical functions left on the host (the workers hold virtual
     # functions): the copy shares the ports with the workers' traffic.
+    # "resource": the device-plugin resource `nicResource`, requested as a
+    # worker requests it, unprivileged, on the pod's own virtual functions
+    # (an OCI GB300 cluster: nvidia.com/mlnxnics through the SR-IOV
+    # attachment network-operator/sriov-net). A rails pod takes only NICs
+    # no pod on its node requests, so it never holds one a worker already
+    # has; a node with none free gets no rails pod and the copy goes to
+    # the next tier at once. While it runs, a worker scheduled to its node
+    # finds those NICs taken. See docs/design/RAILS-FETCH-CONCURRENCY.md,
+    # 2.2.
     nicMode: claim
+    # With nicMode=resource only (the chart refuses it otherwise).
+    nicResource:
+      # Extended resource of the NICs, e.g. nvidia.com/mlnxnics.
+      name: ""
+      # Most NICs one rails pod requests; it takes the free ones, at least 1.
+      count: 4
+      # Network attachment (namespace/name) named once per NIC in the
+      # pod's k8s.v1.cni.cncf.io/networks annotation, as the workers name
+      # it. Empty: no annotation.
+      network: ""
     # bedrock-peer --devices: all, netns, or comma-separated RDMA device
-    # names. Empty: all when claiming, netns on host NICs.
+    # names. Empty: all when claiming, netns on host or device-plugin NICs.
     devices: ""
 
 # ─── NvSnap Server (REST API + UI) ───────────────────────────────────────
