@@ -151,6 +151,51 @@ jobs:
       - run: echo "${{ format('}}{0}', inputs.tag) }}"
 EOF
 
+expect fail tojson-inputs 'toJSON(inputs)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(inputs) }}'
+EOF
+
+expect fail tojson-event 'toJSON(github.event)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.event) }}'
+EOF
+
+expect fail tojson-github 'toJSON( GitHub )' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON( GitHub ) }}'
+EOF
+
+expect fail github-object-filter 'toJSON(github.*)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.*) }}'
+EOF
+
+expect fail tojson-event-object 'toJSON(github.event.pull_request)' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo '${{ toJSON(github.event.pull_request) }}'
+EOF
+
+expect fail bare-inputs '${{ inputs }}' <<'EOF'
+jobs:
+  a:
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const all = ${{ inputs }};
+EOF
+
 expect fail uppercase-context 'INPUTS.tag' <<'EOF'
 jobs:
   a:
@@ -211,6 +256,7 @@ jobs:
           gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files"
           echo "${{ matrix.subtree.id }} ${{ github.event_name }} ${{ vars.CA }}"
       - run: echo "${{ github.event.workflow_run.id }}"
+      - run: echo '${{ toJSON(github.event.pull_request.number) }} ${{ toJSON(matrix) }} ${{ toJSON(steps) }}'
 EOF
 
 expect pass block-ends-at-dedent <<'EOF'
