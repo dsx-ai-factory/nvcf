@@ -6,6 +6,7 @@ package journalfs
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -168,6 +169,25 @@ func (s *Store) Batches() []journal.Batch {
 		}
 		return out[i].ID < out[j].ID
 	})
+	return out
+}
+
+// OldestSubmitted returns, for each of states, the earliest SubmittedAt of
+// a batch in that state with a receipt; a state with none is absent. It
+// reads the entries in place, without copying or sorting them, so a gauge
+// can call it on every round.
+func (s *Store) OldestSubmitted(states ...journal.State) map[journal.State]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[journal.State]time.Time, len(states))
+	for _, b := range s.batches {
+		if b.Receipt == nil || b.SubmittedAt.IsZero() || !slices.Contains(states, b.State) {
+			continue
+		}
+		if oldest, ok := out[b.State]; !ok || b.SubmittedAt.Before(oldest) {
+			out[b.State] = b.SubmittedAt
+		}
+	}
 	return out
 }
 

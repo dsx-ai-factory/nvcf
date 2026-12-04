@@ -811,3 +811,44 @@ func TestGiveUpDestinationsGivesUpSeveralHeldDestinationsAtOnce(t *testing.T) {
 		}
 	}
 }
+
+// OldestSubmitted gives the earliest submit time per asked state, from
+// batches with a job id only, so a batch still being created or one that
+// finished never sets a job age.
+func TestOldestSubmittedGivesTheEarliestJobPerState(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 5, "primary")
+	submit := func(batchID string, i int) time.Time {
+		t.Helper()
+		createBatch(t, store, batchFor(batchID, "primary", ids[i:i+1], transports[i:i+1]))
+		if err := store.SetReceipt(batchID, journal.Receipt{Backend: "fake", ID: "job-" + batchID}); err != nil {
+			t.Fatalf("SetReceipt: %v", err)
+		}
+		at := h.clock.Now()
+		h.clock.Advance(time.Minute)
+		return at
+	}
+	confirmedAt := submit("confirmed", 0)
+	strandedAt := submit("stranded", 1)
+	firstAt := submit("first", 2)
+	submit("second", 3)
+	createBatch(t, store, batchFor("unsent", "primary", ids[4:5], transports[4:5]))
+	if err := store.MarkBatchStranded("stranded"); err != nil {
+		t.Fatalf("MarkBatchStranded: %v", err)
+	}
+	if err := store.ConfirmBatch("confirmed"); err != nil {
+		t.Fatalf("ConfirmBatch: %v", err)
+	}
+
+	got := store.OldestSubmitted(journal.StateSubmitted, journal.StateStranded, journal.StateAmbiguous)
+	want := map[journal.State]time.Time{journal.StateSubmitted: firstAt, journal.StateStranded: strandedAt}
+	if len(got) != len(want) {
+		t.Fatalf("OldestSubmitted = %v, want %v", got, want)
+	}
+	for state, at := range want {
+		if !got[state].Equal(at) {
+			t.Fatalf("oldest %s = %v, want %v (confirmed batch submitted at %v)", state, got[state], at, confirmedAt)
+		}
+	}
+}

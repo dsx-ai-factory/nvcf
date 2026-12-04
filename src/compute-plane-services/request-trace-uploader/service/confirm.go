@@ -65,22 +65,16 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 // and for jobs kept for an operator, each zero when there is none, so a
 // stuck job shows by itself and not only as a rising oldest_pending_age.
 func (u *Uploader) observeJobAges(now time.Time) {
-	oldest := map[string]time.Duration{"submitted": 0, "stranded": 0}
-	for _, b := range u.store.Batches() {
-		if b.Receipt == nil || b.SubmittedAt.IsZero() {
-			continue
-		}
+	ages := map[string]time.Duration{"submitted": 0, "stranded": 0}
+	oldest := u.store.OldestSubmitted(journal.StateSubmitted, journal.StateAmbiguous, journal.StateStranded)
+	for state, at := range oldest {
 		status := "submitted"
-		switch {
-		case unresolved(b):
-		case b.State == journal.StateStranded:
+		if state == journal.StateStranded {
 			status = "stranded"
-		default:
-			continue
 		}
-		oldest[status] = max(oldest[status], now.Sub(b.SubmittedAt))
+		ages[status] = max(ages[status], now.Sub(at))
 	}
-	for status, age := range oldest {
+	for status, age := range ages {
 		u.metrics.Set(telemetry.OldestJobAge, age.Seconds(), telemetry.Labels{"status": status})
 	}
 }
