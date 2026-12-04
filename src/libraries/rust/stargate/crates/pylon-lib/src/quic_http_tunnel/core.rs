@@ -1483,9 +1483,9 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
 const MAX_UPSTREAM_REDIRECTS: usize = 10;
 
 /// Builds the upstream HTTP client. Redirects are followed only while they stay
-/// on the origin of the original request, so an upstream response cannot send
-/// a tunnel request to another host. A cross-origin redirect is returned to the
-/// caller unchanged.
+/// on the origin of the original request. A cross-origin redirect fails the
+/// request instead of being returned, because callers on the other side of the
+/// tunnel (for example llm-api-gateway) may follow a returned `Location`.
 pub(super) fn upstream_http_client() -> Client {
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         let same_origin = attempt
@@ -1493,7 +1493,7 @@ pub(super) fn upstream_http_client() -> Client {
             .first()
             .is_some_and(|original| original.origin() == attempt.url().origin());
         if !same_origin {
-            attempt.stop()
+            attempt.error("cross-origin upstream redirect")
         } else if attempt.previous().len() > MAX_UPSTREAM_REDIRECTS {
             attempt.error("too many upstream redirects")
         } else {
@@ -1691,11 +1691,11 @@ mod tests {
             )
         };
 
-        let cross = send("/cross")
-            .await
-            .expect("cross-origin redirect response");
-        assert_eq!(cross.status(), StatusCode::TEMPORARY_REDIRECT);
-        assert_eq!(cross.url().as_str(), format!("{}/cross", upstream.as_str()));
+        let cross = send("/cross").await;
+        assert!(
+            cross.is_err(),
+            "a cross-origin redirect must fail the request, not be returned"
+        );
 
         let same = send("/same").await.expect("same-origin redirect response");
         assert_eq!(same.status(), StatusCode::OK);
