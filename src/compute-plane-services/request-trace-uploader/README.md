@@ -86,14 +86,15 @@ volume, so every step survives a restart.
 7. Shutdown: on SIGTERM the uploader turns not ready and lets work in
    progress finish. The frontend keeps serving, and writing segments, for a
    while after the pod starts to stop, so the uploader keeps reading and
-   submitting each segment that closes, every second, until the minimum
-   wait has passed since SIGTERM and the active segments have not changed
-   for the quiet window. A pause in traffic during the minimum wait does
-   not end it. Polling and the spool check keep their intervals meanwhile.
-   It stops waiting one quiet window before the drain timeout, keeping that
-   time for the final pass. The final pass scans the spool one last time,
-   submits what is prepared, polls once more, and releases the spool, all
-   within the drain timeout. What is left stays in the journal for the next
+   submitting each segment that closes, and sending again what is due,
+   every second, until the minimum wait has passed since SIGTERM and the
+   active segments have not changed for the quiet window. A pause in
+   traffic during the minimum wait does not end it. Polling and the spool
+   check keep their intervals meanwhile. It stops waiting one quiet window
+   before the drain timeout, and stops any submit or poll still running
+   then, keeping that time for the final pass. The final pass scans the
+   spool one last time, submits what is prepared and what is due again,
+   polls once more, and releases the spool, all within the drain timeout. What is left stays in the journal for the next
    start. The log line `drain stopped waiting for the spool to go quiet`
    says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
    in progress used up the drain timeout.
