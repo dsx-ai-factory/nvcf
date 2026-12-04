@@ -61,9 +61,11 @@ int main(int argc, char **argv)
     int ucx_cumem = -1, app_cumem = -1;
     int ur = ucx(&ucx_cumem);
     int ar = probe_alloc(&app_cumem);
-    printf("UCX's allocation: SYNC_MEMOPS %s, %s\n", ur ? "refused" : "set", ucx_cumem ? "cuMem" : "cuMemAlloc");
-    printf("the app's allocation: SYNC_MEMOPS %s, %s\n", ar ? "refused" : "set", app_cumem ? "cuMem" : "cuMemAlloc");
-    int ok = ur == 0 && !ucx_cumem && app_cumem;
+    /* -1: the allocation itself failed (probe_alloc did not get to the check). */
+    static const char *kind[] = { "cuMemAlloc", "cuMem", "allocation failed" };
+    printf("UCX's allocation: SYNC_MEMOPS %s, %s\n", ur ? "refused" : "set", kind[ucx_cumem < 0 ? 2 : ucx_cumem]);
+    printf("the app's allocation: SYNC_MEMOPS %s, %s\n", ar ? "refused" : "set", kind[app_cumem < 0 ? 2 : app_cumem]);
+    int ok = ur == 0 && ucx_cumem == 0 && app_cumem == 1;
     printf("%s\n", ok ? "PASS" : "FAIL");
     return !ok;
 }
