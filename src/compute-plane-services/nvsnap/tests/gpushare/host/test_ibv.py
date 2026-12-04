@@ -1042,6 +1042,37 @@ int main(int argc, char **argv)
                fake_qp_sgid(((struct vqp *)qe)->real), got[0], got[1]);
         return 0;
     }
+    if (!strcmp(c, "gidunused")) {
+        /* NCCL read index 4 (IPv4, RoCE v1) but no queue pair used it at the
+         * capture; queue pairs use index 3 (RoCE v2). On the new node:
+         * "moved", the types swapped (3 v1, 4 v2): a connection made after
+         * the restore with index 4 gets 3; "gone", 4 is RoCE v2 too and no
+         * IPv4 RoCE v1 entry is left: the connection is refused. */
+        int nd;
+        ibv_get_device_list(&nd);
+        fakes();
+        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V1);
+        up(1);
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 4, &gid);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        int gone = argc > 2 && !strcmp(argv[2], "gone");
+        if (!gone) fake_gid(3, 1 + IBV_GID_TYPE_ROCE_V1);
+        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
+        if (cycle()) return 1;
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *q = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        ibv_modify_qp(q, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = qa->qp_num,
+                                 .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                              .grh = { .dgid = gid, .sgid_index = 4 } } };
+        int r = ibv_modify_qp(q, &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+        printf("modify=%d sgid=%d state=%d\n", r, fake_qp_sgid(((struct vqp *)q)->real), fake_qp_state(((struct vqp *)q)->real));
+        return 0;
+    }
     if (!strcmp(c, "peeronly")) {
         /* This process had no queue pair at the capture (it connects
          * lazily), so the remap reconnects nothing; another process on the
@@ -2052,6 +2083,16 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["restored_a"], out["restored_e"]), ("4", "3"), out)
         self.assertEqual((out["new_from_3"], out["new_from_4"]), ("4", "3"),
                          "a connection made after the restore got a GID index of another RoCE type: %s" % out)
+
+    def test_gid_entry_no_queue_pair_used_is_looked_up_at_the_connection(self):
+        out = self.probe("gidunused", "moved")
+        self.assertEqual((out["modify"], out["sgid"]), ("0", "3"),
+                         "a connection after the restore used an entry's index from before it: %s" % out)
+
+    def test_connection_with_no_gid_of_its_type_left_is_refused(self):
+        out = self.probe("gidunused", "gone")
+        self.assertNotEqual(out["modify"], "0", out)
+        self.assertNotEqual(out["state"], str(2), out)  # IBV_QPS_RTR: never reached
 
     def test_remap_publishing_only_a_peer_table_checks_its_key_rows(self):
         self.assertEqual(self.probe("peeronly", "ok")["connect"], "0", self.probe_stdout)

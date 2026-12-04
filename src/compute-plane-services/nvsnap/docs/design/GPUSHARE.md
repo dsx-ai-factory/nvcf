@@ -513,7 +513,10 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     peer's rkeys are translated on that connection as on a reconnected
     one. The local GID index is translated once, from NCCL's index, so
     two entries whose indexes swapped (3 to 4, 4 to 3) each get the
-    entry of their own RoCE type. When the peer is not in the table (one
+    entry of their own RoCE type. The restore looks up only the entries
+    a queue pair uses; an entry NCCL read but no queue pair used is
+    looked up when a connection names it, and with no entry of its
+    address family and type left, `ibv_modify_qp` fails (`EINVAL`). When the peer is not in the table (one
     not restored with this process), its destination GID, LID and queue
     pair number go to the provider unchanged; the local GID index is
     still translated.

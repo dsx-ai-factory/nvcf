@@ -134,7 +134,10 @@ struct u32tab { int cap, used; uint32_t *k, *v; };
 struct u32map { struct u32tab *t; };
 /* type: the entry's enum ibv_gid_type (IB, RoCE v1, RoCE v2) when NCCL read
  * it, -1 if the provider could not tell. */
-struct vgid { uint8_t port; int index; union ibv_gid old, cur; int cur_index; int type; };
+/* stale: cur and cur_index are from before the last release; the restore
+ * refreshes only the entries a queue pair uses, a connection made after it
+ * the one it names (ibv_modify_qp). */
+struct vgid { uint8_t port; int index; union ibv_gid old, cur; int cur_index; int type; int stale; };
 struct vport { uint8_t port; uint16_t old_lid, cur_lid; int queried; };
 struct vctx {
     struct ibv_context v;
@@ -758,6 +761,9 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
     return &q->v;
 }
 
+static int pick_gid(struct vctx *c, struct vgid *g);
+static const char *gid_type_name(int t);
+
 EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
     struct vqp *q = (struct vqp *)qp;
@@ -790,14 +796,27 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         if (t.ah_attr.is_global) {
             struct vctx *c = q->pd->c;
             int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
-            /* Once, from NCCL's index: two entries may have swapped (3 -> 4, 4 -> 3). */
+            /* Once, from NCCL's index: two entries may have swapped (3 -> 4, 4 -> 3).
+             * An entry no queue pair used at the restore is looked for now;
+             * none of its address family and type here fails the connection. */
+            int none = 0;
             pthread_mutex_lock(&omu);
             for (int g = 0; g < c->n_gids; g++)
                 if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) {
-                    t.ah_attr.grh.sgid_index = c->gids[g].cur_index;
+                    struct vgid *e = &c->gids[g];
+                    if (e->stale && c->real && pick_gid(c, e)) {
+                        none = 1;
+                        logf_("%s port %d: no GID of the address family and type (%s) index %d had: connection refused",
+                              c->dev.name, port, gid_type_name(e->type), e->index);
+                    }
+                    t.ah_attr.grh.sgid_index = e->cur_index;
                     break;
                 }
             pthread_mutex_unlock(&omu);
+            if (none) {
+                leave();
+                return EINVAL;
+            }
         }
     }
     int r = R.modify_qp(q->real, (struct ibv_qp_attr *)pa, mask);
@@ -1387,6 +1406,8 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     }
     __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < n_ctxs; i++)
+        for (int k = 0; k < ctxs[i]->n_gids; k++) ctxs[i]->gids[k].stale = 1;
     int bad = 0;
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
@@ -1500,12 +1521,12 @@ static int pick_gid(struct vctx *c, struct vgid *g)
 {
     union ibv_gid x;
     if (gid_like(c, g, g->index, &x)) {
-        g->cur = x, g->cur_index = g->index;
+        g->cur = x, g->cur_index = g->index, g->stale = 0;
         return 0;
     }
     for (int i = 0; i < 256; i++)
         if (gid_like(c, g, i, &x)) {
-            g->cur = x, g->cur_index = i;
+            g->cur = x, g->cur_index = i, g->stale = 0;
             return 0;
         }
     return -1;
@@ -1539,7 +1560,8 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         /* NCCL reads many GID entries to choose one (some empty); only the
          * ones a queue pair uses must exist again, and only those are
-         * looked for (map and connect read no other). A device that fails
+         * looked for (map and connect read no other; a connection NCCL
+         * makes later looks for its own entry, see ibv_modify_qp). A device that fails
          * the check is closed again, so a retry checks it again. */
         for (int k = 0; k < c->n_gids && !bad; k++)
             if (gid_used(c, &c->gids[k]) && pick_gid(c, &c->gids[k])) {
