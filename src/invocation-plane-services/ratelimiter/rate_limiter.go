@@ -32,8 +32,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/auth0/go-jwt-middleware/v2/jwks"
-	"github.com/auth0/go-jwt-middleware/v2/validator"
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/auth"
@@ -861,19 +859,7 @@ func MakeGrpcServer(rateLimiter *RateLimiter, listener net.Listener, logger logg
 	if err != nil {
 		return nil, err
 	}
-	provider := jwks.NewCachingProvider(issuer, 12*time.Hour, jwks.WithCustomJWKSURI(jwkUrl))
-	jwtValidator, err := validator.New(
-		provider.KeyFunc,
-		validator.ES256,
-		issuer.String(),
-		[]string{rateLimiterConfig.Audience},
-		validator.WithCustomClaims(
-			func() validator.CustomClaims {
-				return &CustomClaims{}
-			},
-		),
-		validator.WithAllowedClockSkew(10*time.Second),
-	)
+	jwtValidator, err := newJWTValidator(issuer, jwkUrl, rateLimiterConfig.Audience, jwksCacheTTL)
 	if err != nil {
 		zap.L().Error("Failed to create jwt validator", zap.Error(err))
 		return nil, err
