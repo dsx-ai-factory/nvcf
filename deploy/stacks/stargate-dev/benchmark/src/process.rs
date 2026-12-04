@@ -119,7 +119,33 @@ impl Drop for Process {
     }
 }
 
-pub async fn capture(mut command: Command, timeout: Duration) -> Result<Output> {
+/// Most bytes kept from each of a captured command's stdout and stderr. The
+/// command is stopped and the capture fails if either stream exceeds it.
+const MAX_CAPTURED_BYTES: u64 = 64 * 1024 * 1024;
+
+pub async fn capture(command: Command, timeout: Duration) -> Result<Output> {
+    capture_limited(command, timeout, MAX_CAPTURED_BYTES).await
+}
+
+async fn read_capped(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    buffer: &mut Vec<u8>,
+    limit: u64,
+    name: &str,
+) -> Result<()> {
+    let read = stream
+        .take(limit.saturating_add(1))
+        .read_to_end(buffer)
+        .await
+        .with_context(|| format!("read command {name}"))?;
+    ensure!(
+        u64::try_from(read).unwrap_or(u64::MAX) <= limit,
+        "command {name} exceeded {limit} bytes"
+    );
+    Ok(())
+}
+
+async fn capture_limited(mut command: Command, timeout: Duration, limit: u64) -> Result<Output> {
     let program = command
         .as_std()
         .get_program()
@@ -136,18 +162,8 @@ pub async fn capture(mut command: Command, timeout: Duration) -> Result<Output> 
     let mut errors = Vec::new();
     let io = async {
         let (_, _, status) = tokio::try_join!(
-            async {
-                stdout
-                    .read_to_end(&mut output)
-                    .await
-                    .context("read command stdout")
-            },
-            async {
-                stderr
-                    .read_to_end(&mut errors)
-                    .await
-                    .context("read command stderr")
-            },
+            read_capped(&mut stdout, &mut output, limit, "stdout"),
+            read_capped(&mut stderr, &mut errors, limit, "stderr"),
             process.wait(),
         )?;
         Ok::<_, anyhow::Error>(status)
@@ -267,6 +283,41 @@ mod tests {
         assert_eq!(output.stderr.len(), 131072 + b"diagnostic".len());
         assert!(output.stderr[..131072].iter().all(|byte| *byte == 0));
         assert_eq!(&output.stderr[131072..], b"diagnostic");
+    }
+
+    #[tokio::test]
+    async fn output_beyond_the_limit_stops_the_command() {
+        for stream in ["", ">&2"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("pid");
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                &format!("printf '%s' $$ > \"$1\"; head -c 4096 /dev/zero {stream}; exec sleep 30"),
+                "--",
+            ]);
+            command.arg(&path);
+            let error = capture_limited(command, Duration::from_secs(5), 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("exceeded 1024 bytes"),
+                "{error:#}"
+            );
+            let pid = std::fs::read_to_string(path).unwrap();
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn output_at_the_limit_is_captured() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 1024 /dev/zero; head -c 1024 /dev/zero >&2"]);
+        let output = capture_limited(command, Duration::from_secs(5), 1024)
+            .await
+            .unwrap();
+        assert_eq!(output.stdout.len(), 1024);
+        assert_eq!(output.stderr.len(), 1024);
     }
 
     #[tokio::test]
