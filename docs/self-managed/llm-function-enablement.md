@@ -72,10 +72,10 @@ logs a warning. `pylon` before 0.31.0 ignores the setting and starts at 100.
 To turn calibration on or off for one function, set
 `llmInvocationConfig.calibrateInputRate` to `true` or `false` when you create
 or update the function (`nvcf-cli` flag `--llm-calibrate-input-rate`). The
-value applies to every version of the function and to workers started after
-the change. nvcf-api passes it to `pylon` as `PYLON_DO_CALIBRATION`. A function
-update that sends `llmInvocationConfig` without `calibrateInputRate` clears the
-choice.
+value applies to every version of the function and to instances requested
+after the change. nvcf-api passes it to `pylon` as `PYLON_DO_CALIBRATION`. A
+function update or a new version that sends `llmInvocationConfig` without
+`calibrateInputRate` clears the choice.
 
 To choose for every LLM function on a cluster, set
 `PYLON_DO_CALIBRATION: "true"` or `"false"` in `agent.functionEnvOverrides` of

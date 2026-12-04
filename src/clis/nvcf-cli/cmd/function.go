@@ -601,7 +601,7 @@ func init() {
 	createCmd.Flags().StringArrayVar(&createFlags.llmModels, "llm-model", []string{}, "LLM model config (format: name=<model>,uris=<uri>|<uri>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>; parameters: see LLM Request Router Load Balancing docs)")
 	createCmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "Function-level default request priority (lower is higher; range: 0-4294967295)")
 	createCmd.Flags().StringArray(llmPerAccountPriorityFlag, []string{}, "Per-account request priority override (format: <nca-id>:<priority>; requires default priority; lower is higher; range: 0-4294967295; repeatable; supports up to 64 distinct NCA ID overrides)")
-	createCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins)")
+	addCalibrateInputRateFlag(createCmd, "true or false: measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; needs pylon 0.31.0 or later; a cluster PYLON_DO_CALIBRATION override wins)")
 	createCmd.Flags().StringSliceVar(&createFlags.resources, "resources", []string{}, "Resource artifacts (format: name:version:uri)")
 	createCmd.Flags().StringVar(&createFlags.rateLimit, "rate-limit", "", "Rate limit pattern (e.g., '100-S', '50-M', '10-H', '5-D')")
 	createCmd.Flags().StringSliceVar(&createFlags.rateLimitExempted, "rate-limit-exempted", []string{}, "NCA IDs exempted from rate limiting")
@@ -647,7 +647,7 @@ func init() {
 	updateCmd.Flags().StringArrayVar(&updateFlags.llmModelUpdates, "llm-model-update", []string{}, "LLM model update (format: name=<model>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>; parameters: see LLM Request Router Load Balancing docs)")
 	updateCmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "Function-level default request priority (lower is higher; range: 0-4294967295; replaces existing priority config)")
 	updateCmd.Flags().StringArray(llmPerAccountPriorityFlag, []string{}, "Per-account request priority override (format: <nca-id>:<priority>; requires default priority; lower is higher; range: 0-4294967295; repeatable; supports up to 64 distinct NCA ID overrides)")
-	updateCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins; replaces existing LLM config)")
+	addCalibrateInputRateFlag(updateCmd, "true or false: measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; needs pylon 0.31.0 or later; a cluster PYLON_DO_CALIBRATION override wins; replaces existing LLM config)")
 }
 
 // ============================================================================
@@ -1186,6 +1186,12 @@ func mergeRequestPriorityFlagOverrides(
 	return mergedConfig, nil
 }
 
+// addCalibrateInputRateFlag registers a flag that requires a value. A Bool flag
+// would read "--llm-calibrate-input-rate false" as true plus a stray argument.
+func addCalibrateInputRateFlag(cmd *cobra.Command, usage string) {
+	cmd.Flags().String(llmCalibrateInputRateFlag, "", usage)
+}
+
 // mergeCalibrateInputRateFlag applies --llm-calibrate-input-rate over the input
 // file value without changing the caller's config.
 func mergeCalibrateInputRateFlag(
@@ -1196,9 +1202,13 @@ func mergeCalibrateInputRateFlag(
 	if !flags.Changed(llmCalibrateInputRateFlag) {
 		return current, nil
 	}
-	value, err := flags.GetBool(llmCalibrateInputRateFlag)
+	text, err := flags.GetString(llmCalibrateInputRateFlag)
 	if err != nil {
 		return nil, err
+	}
+	value, err := strconv.ParseBool(text)
+	if err != nil {
+		return nil, fmt.Errorf("--%s must be true or false, got %q", llmCalibrateInputRateFlag, text)
 	}
 	merged := &LLMInvocationConfigInput{}
 	if current != nil {
@@ -2234,6 +2244,8 @@ func printCalibrateInputRate(w io.Writer, config *client.LLMInvocationConfigDto)
 	if config == nil || config.CalibrateInputRate == nil {
 		return
 	}
+	fmt.Fprintln(w, "\nInput Rate Calibration:")
+	fmt.Fprintln(w, "=======================")
 	fmt.Fprintf(w, "Calibrate Input Rate: %t\n", *config.CalibrateInputRate)
 }
 

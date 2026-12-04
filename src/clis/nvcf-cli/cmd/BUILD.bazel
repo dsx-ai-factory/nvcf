@@ -118,6 +118,7 @@ go_test(
         "deploy_test.go",
         "event_ledger_test.go",
         "exit_code_error_test.go",
+        "function_calibration_test.go",
         "function_create_test.go",
         "function_invoke_test.go",
         "function_llm_model_test.go",

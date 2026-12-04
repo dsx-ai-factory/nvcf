@@ -143,9 +143,9 @@ func TestPrintCalibrateInputRate_SetOrUnset_PrintsOnlyASetValue(t *testing.T) {
 		want   string
 	}{
 		{name: "on", config: &client.LLMInvocationConfigDto{CalibrateInputRate: &on},
-			want: "Calibrate Input Rate: true\n"},
+			want: "\nInput Rate Calibration:\n=======================\nCalibrate Input Rate: true\n"},
 		{name: "off", config: &client.LLMInvocationConfigDto{CalibrateInputRate: &off},
-			want: "Calibrate Input Rate: false\n"},
+			want: "\nInput Rate Calibration:\n=======================\nCalibrate Input Rate: false\n"},
 		{name: "unset", config: &client.LLMInvocationConfigDto{}, want: ""},
 		{name: "no config", config: nil, want: ""},
 	}
@@ -161,9 +161,57 @@ func TestPrintCalibrateInputRate_SetOrUnset_PrintsOnlyASetValue(t *testing.T) {
 	}
 }
 
+func TestCalibrateInputRateFlag_CommandLineValue_ParsesOrRejects(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		args    []string
+		want    bool
+		wantErr bool
+	}{
+		{name: "equals true", args: []string{"--llm-calibrate-input-rate=true"}, want: true},
+		// A space-separated value must not be left behind as a positional argument.
+		{name: "space false", args: []string{"--llm-calibrate-input-rate", "false"}, want: false},
+		{name: "space true", args: []string{"--llm-calibrate-input-rate", "true"}, want: true},
+		{name: "upper case", args: []string{"--llm-calibrate-input-rate=FALSE"}, want: false},
+		{name: "not a boolean", args: []string{"--llm-calibrate-input-rate", "maybe"}, wantErr: true},
+		{name: "no value", args: []string{"--llm-calibrate-input-rate"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := &cobra.Command{}
+			addCalibrateInputRateFlag(cmd, "")
+
+			err := cmd.ParseFlags(tt.args)
+			var merged *LLMInvocationConfigInput
+			if err == nil {
+				merged, err = mergeCalibrateInputRateFlag(cmd, nil)
+			}
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("err = nil, want an error; config = %#v", merged)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parse or merge: %v", err)
+			}
+			if got := cmd.Flags().Args(); len(got) != 0 {
+				t.Fatalf("positional args = %q, want none", got)
+			}
+			if merged == nil || merged.CalibrateInputRate == nil || *merged.CalibrateInputRate != tt.want {
+				t.Fatalf("calibrateInputRate = %#v, want %v", merged, tt.want)
+			}
+		})
+	}
+}
+
 func newCalibrationFlagTestCommand() *cobra.Command {
 	cmd := newPriorityFlagTestCommand()
-	cmd.Flags().Bool(llmCalibrateInputRateFlag, false, "")
+	addCalibrateInputRateFlag(cmd, "")
 	return cmd
 }
 
