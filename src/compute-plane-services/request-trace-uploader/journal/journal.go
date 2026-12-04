@@ -216,6 +216,11 @@ type Batch struct {
 	// without a job id. A batch without it was only ever refused, so its
 	// members can be released and prepared again.
 	MayHaveLanded bool `json:"may_have_landed,omitempty"`
+	// Resend marks a release that sends the work again as a new job. The
+	// resend is counted on each member in the same write that frees it from
+	// the batch, so a stop between the writes never leaves a count without
+	// its release, nor a freed member without its count.
+	Resend bool `json:"resend,omitempty"`
 	// LastErrorClass is a bounded error class, never error text.
 	LastErrorClass string    `json:"last_error_class,omitempty"`
 	CreatedAt      time.Time `json:"created_at,omitzero"`

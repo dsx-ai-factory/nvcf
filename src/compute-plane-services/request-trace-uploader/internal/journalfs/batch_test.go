@@ -528,6 +528,119 @@ func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 	}
 }
 
+// releasesForResend are the two releases that count a resend: the
+// automatic one of a job past the pending limit or failed in a way that may
+// have landed, and an operator's release of a stranded job.
+var releasesForResend = []struct {
+	name    string
+	from    journal.State
+	release func(*Store, string) error
+}{
+	{"resend", journal.StateSubmitted, (*Store).ReleaseForResend},
+	{"operator release", journal.StateStranded, (*Store).ReleaseStranded},
+}
+
+// submittedForResend creates batch b1 over n segments for primary, with a
+// receipt, in the state the release starts from.
+func submittedForResend(t *testing.T, h *harness, store *Store, n int, from journal.State) ([]string, []map[string]journal.Transport) {
+	t.Helper()
+	ids, transports := preparedSegments(t, h, store, n, "primary", "secondary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if from == journal.StateStranded {
+		if err := store.MarkBatchStranded("b1"); err != nil {
+			t.Fatalf("MarkBatchStranded: %v", err)
+		}
+	}
+	return ids, transports
+}
+
+// A stop before the release of a resend is written leaves no resend
+// counted, so the job is sent again later instead of being kept for an
+// operator as work already sent again.
+func TestAStopBeforeAResendIsReleasedCountsNoResend(t *testing.T) {
+	for _, tc := range releasesForResend {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			store := h.open()
+			ids, _ := submittedForResend(t, h, store, 2, tc.from)
+			store.hooks.beforeRename = func(file string) error {
+				if file == batchFileName("b1") {
+					return errCrash
+				}
+				return nil
+			}
+			if err := tc.release(store, "b1"); err == nil {
+				t.Fatal("release hid the failed batch write")
+			}
+
+			store = h.restart(store)
+			if err := store.SettleBatches(); err != nil {
+				t.Fatalf("SettleBatches: %v", err)
+			}
+			mustBatch(t, store, "b1", tc.from)
+			for _, id := range ids {
+				seg, _ := store.Segment(id)
+				if got := seg.ResendsTo("primary"); got != 0 {
+					t.Fatalf("primary resends = %d with the release not written, want none", got)
+				}
+			}
+			if err := tc.release(store, "b1"); err != nil {
+				t.Fatalf("release after restart: %v", err)
+			}
+			for _, id := range ids {
+				seg, _ := store.Segment(id)
+				if got := seg.ResendsTo("primary"); got != 1 {
+					t.Fatalf("primary resends = %d after the release, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+// A stop after the release of a resend is written and before its members
+// are updated leaves the members held by the released batch, so none is
+// batched again before its resend is counted. Settling the batch counts
+// the resend once, however often it runs.
+func TestAStopAfterAResendIsReleasedCountsTheResendOnce(t *testing.T) {
+	for _, tc := range releasesForResend {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			store := h.open()
+			ids, transports := submittedForResend(t, h, store, 2, tc.from)
+			store.hooks.beforeRename = func(file string) error {
+				if file != batchFileName("b1") {
+					return errCrash
+				}
+				return nil
+			}
+			if err := tc.release(store, "b1"); err == nil {
+				t.Fatal("release hid the failed member writes")
+			}
+
+			store = h.restart(store)
+			mustBatch(t, store, "b1", journal.StateReleased)
+			if err := store.CreateBatch(batchFor("b2", "primary", ids, transports)); err == nil {
+				t.Fatal("a member was batched again before its resend was counted")
+			}
+			for range 2 {
+				if err := store.SettleBatches(); err != nil {
+					t.Fatalf("SettleBatches: %v", err)
+				}
+			}
+			store = h.restart(store)
+			for _, id := range ids {
+				seg := mustState(t, store, id, journal.StatePrepared)
+				if seg.Destinations["primary"].BatchID != "" || seg.ResendsTo("primary") != 1 || seg.ResendsTo("secondary") != 0 || seg.UnconfirmedResends != 1 {
+					t.Fatalf("member %+v, want released with one primary resend counted", seg)
+				}
+			}
+		})
+	}
+}
+
 // An operator release is the one way out of Stranded other than a late
 // success: it counts one more resend on every member and releases the
 // batch, so its members are batched and sent again.

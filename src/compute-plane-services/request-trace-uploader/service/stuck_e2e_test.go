@@ -6,6 +6,8 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -122,6 +124,66 @@ func TestAJobPendingPastTheLimitIsSentAgainOnce(t *testing.T) {
 	}
 	if got := batchesIn(t, spool, journal.StateStranded); got != 0 {
 		t.Fatalf("stranded batches = %d, want none", got)
+	}
+}
+
+// A resend whose release could not be written is not counted, so the
+// uploader that starts next still sends the work again once instead of
+// keeping the job for an operator as one already sent again.
+func TestAResendWhoseReleaseWasNotWrittenIsStillSent(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a directory with no write permission")
+	}
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	fake := backendtest.NewFake()
+	fake.Script(stuckPendingJob(), backendtest.SubmitStep{})
+	clock, offset := offsetClock()
+	uploader := newUploader(t, spool, fake, service.Options{Now: clock}, nil)
+	for range 3 {
+		_ = uploader.Pass(context.Background())
+	}
+	if got := fake.SubmitCalls(); got != 1 {
+		t.Fatalf("submits = %d before the limit, want the pending job only polled", got)
+	}
+
+	// The batch record cannot be written while the job is sent again, as
+	// if the process stopped before that write.
+	batches := filepath.Join(stateDir(spool), "batches")
+	if err := os.Chmod(batches, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(batches, 0o700) })
+	offset.Store(int64(config.DefaultPendingJobLimit + time.Minute))
+	_ = uploader.Pass(context.Background())
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(batches, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.SubmitCalls(); got != 1 {
+		t.Fatalf("submits = %d while the release could not be written, want none sent again yet", got)
+	}
+
+	metrics := newMetrics(t)
+	restarted := newUploader(t, spool, fake, service.Options{Metrics: metrics, Now: clock}, nil)
+	for range 5 {
+		_ = restarted.Pass(context.Background())
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := batchesIn(t, spool, journal.StateStranded); got != 0 {
+		t.Fatalf("stranded batches = %d, want the job sent again, not kept as already sent again", got)
+	}
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d, want the stuck job and one resend", got)
+	}
+	if got, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil); got != 1 {
+		t.Fatalf("submits_ambiguous = %v, want the resend counted once", got)
+	}
+	if !gone(closed[0]) {
+		t.Fatal("source kept, want it deleted after the resend landed")
 	}
 }
 
