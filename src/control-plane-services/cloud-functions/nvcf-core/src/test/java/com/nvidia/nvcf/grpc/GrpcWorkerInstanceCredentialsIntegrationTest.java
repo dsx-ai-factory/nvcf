@@ -51,8 +51,11 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.test.context.TestPropertySource;
 
 @Slf4j
+// The mock ICMS instance has no deployment; WorkerNotaryServiceTest covers instance binding.
+@TestPropertySource(properties = "nvcf.worker.instance-credentials.require-instance-binding=false")
 class GrpcWorkerInstanceCredentialsIntegrationTest extends BaseFunctionInvocationTest {
 
     private WireMockServer mockIcmsServer;

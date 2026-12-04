@@ -290,6 +290,8 @@ public interface IcmsStubService {
 
             String instanceId;
             List<String> instanceIps;
+            @Nullable
+            UUID deploymentId;
         }
     }
 

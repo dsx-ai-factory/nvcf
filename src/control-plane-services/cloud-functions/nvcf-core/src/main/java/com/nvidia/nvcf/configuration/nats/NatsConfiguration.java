@@ -170,6 +170,11 @@ public class NatsConfiguration {
         // webhook accepts and assigns only this account.
         private String authCalloutWorkerAccount = AuthCalloutService.API_USER_ACCOUNT;
 
+        // When true, worker JetStream permissions name only the request streams and consumers
+        // of the worker's own function version in the configured regions. Off by default so
+        // existing workers keep their current permissions until the rollout is verified.
+        private boolean authCalloutScopedWorkerPermissions;
+
         public record OAuth2Properties(boolean enabled, String baseUrl, String clientId,
                                        String secretId) {
 
