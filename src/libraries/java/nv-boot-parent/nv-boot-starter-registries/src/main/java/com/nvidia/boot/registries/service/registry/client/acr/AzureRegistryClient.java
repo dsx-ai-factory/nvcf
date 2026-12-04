@@ -26,7 +26,6 @@ import static com.nvidia.boot.registries.service.registry.RegistryMapperService.
 import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.registries.service.registry.client.oci.OciRegistryClient;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.time.Duration;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -76,17 +75,7 @@ public class AzureRegistryClient extends OciRegistryClient {
             return;
         }
 
-        String host = null;
-        try {
-            var uri = new URI("https://" + registryHost);
-            if (uri.getRawUserInfo() == null) {
-                host = uri.getHost();
-            }
-        } catch (URISyntaxException e) {
-            // Leave host unset so the registry host is rejected below.
-        }
-
-        if (!isAzureRegistryHostname(host)) {
+        if (!isAzureRegistryHostname(registryHost)) {
             var mesg = MESG_NOT_AN_AZURE_REGISTRY_HOST.formatted(registryHost);
             log.error(mesg);
             throw new BadRequestException(mesg);

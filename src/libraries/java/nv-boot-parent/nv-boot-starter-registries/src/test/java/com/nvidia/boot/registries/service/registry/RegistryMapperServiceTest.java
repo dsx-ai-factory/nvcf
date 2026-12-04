@@ -224,6 +224,7 @@ class RegistryMapperServiceTest {
             "myregistry-azurecr.io",
             "azurecr.iox",
             "myregistry.azurecr.io.example.com:443",
+            "example.com#.azurecr.io",
             "user@myregistry.azurecr.io",
             "myregistry.azurecr.io:443/path"
     })
