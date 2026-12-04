@@ -1450,9 +1450,6 @@ static void do_quiesce(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
-    /* A permanent refusal first, before the gates change: a drain that
-     * timed out would otherwise report "busy" instead (checked again below,
-     * for a list made meanwhile). */
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
