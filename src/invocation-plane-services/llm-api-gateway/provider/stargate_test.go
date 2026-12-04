@@ -1665,44 +1665,67 @@ func TestStargateProviderRedirectErrorsOmitTheLocation(t *testing.T) {
 
 	// Built from parts so no literal user:password@host sits in the source
 	// for a secret scanner to report.
-	location := "https://" + "redirect-user" + ":" + "redirect-secret" + "@198.51.100.9:8443/elsewhere?token=redirect-token"
-	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Location", location)
-		w.WriteHeader(http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(stargate.Close)
-
-	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
-	require.NoError(t, err)
-	var logs bytes.Buffer
-	ctx := zerolog.New(&logs).WithContext(context.Background())
-	reqCtx := &requestctx.RequestContext{RequestID: "req-redirect-log", RoutingKey: "fn-redirect"}
-	chat := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
-		Model: "redirect-model",
-		Messages: &[]models.ChatMessage{
-			{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+	userinfo := "redirect-user" + ":" + "redirect-secret"
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+	}{
+		"valid Location": {
+			status:   http.StatusTemporaryRedirect,
+			location: "https://" + userinfo + "@198.51.100.9:8443/elsewhere?token=redirect-token",
 		},
-	}}
+		// net/http fails to parse this Location before CheckRedirect runs
+		// and quotes it in the error it returns.
+		"malformed Location": {
+			status:   http.StatusFound,
+			location: "https://" + userinfo + "@198.51.100.9/%zz?token=redirect-token",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	_, completeErr := provider.Complete(ctx, reqCtx, chat)
-	response, proxyErr := provider.Proxy(ctx, reqCtx, &ProxyRequest{
-		Method: http.MethodPost,
-		Path:   "/v1/embeddings",
-		Body:   io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
-	})
-	if response != nil {
-		_ = response.Body.Close()
-	}
+			stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(stargate.Close)
 
-	for name, err := range map[string]error{"Complete": completeErr, "Proxy": proxyErr} {
-		require.ErrorIs(t, err, errStargateRedirect, name)
-		require.Contains(t, err.Error(), "status 307", name)
-	}
-	logged := logs.String()
-	require.Contains(t, logged, "completed upstream request")
-	for _, leaked := range []string{"redirect-secret", "redirect-token", "redirect-user", "198.51.100.9"} {
-		require.NotContains(t, completeErr.Error(), leaked)
-		require.NotContains(t, proxyErr.Error(), leaked)
-		require.NotContains(t, logged, leaked)
+			provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+			require.NoError(t, err)
+			var logs bytes.Buffer
+			ctx := zerolog.New(&logs).WithContext(context.Background())
+			reqCtx := &requestctx.RequestContext{RequestID: "req-redirect-log", RoutingKey: "fn-redirect"}
+			chat := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+				Model: "redirect-model",
+				Messages: &[]models.ChatMessage{
+					{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+				},
+			}}
+
+			_, completeErr := provider.Complete(ctx, reqCtx, chat)
+			_, streamErr := provider.Stream(ctx, reqCtx, chat)
+			response, proxyErr := provider.Proxy(ctx, reqCtx, &ProxyRequest{
+				Method: http.MethodPost,
+				Path:   "/v1/embeddings",
+				Body:   io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
+			})
+			if response != nil {
+				_ = response.Body.Close()
+			}
+
+			errs := map[string]error{"Complete": completeErr, "Stream": streamErr, "Proxy": proxyErr}
+			for op, err := range errs {
+				require.ErrorIs(t, err, errStargateRedirect, op)
+				require.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.status), op)
+			}
+			logged := logs.String()
+			require.Contains(t, logged, "completed upstream request")
+			for _, leaked := range []string{"redirect-secret", "redirect-token", "redirect-user", "198.51.100.9"} {
+				for op, err := range errs {
+					require.NotContains(t, err.Error(), leaked, op)
+				}
+				require.NotContains(t, logged, leaked)
+			}
+		})
 	}
 }
