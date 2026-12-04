@@ -23,6 +23,7 @@ default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
+- [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
 
@@ -183,14 +184,14 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
 ## Checkpoint disk (`agent.captureDiskKeepPercent`)
 
 A capture writes each rank's host memory, tmpfs and the GPU memory its processes use to the node's checkpoint directory
-(`internal/agent/capture_disk.go`). On the kubelet's image filesystem, filling it past the eviction threshold evicts
-every pod on the node.
+(`internal/agent/capture_disk.go`), under `agent.dataRoot` on the kubelet volume. Filling that filesystem past the
+kubelet's eviction threshold evicts every pod on the node.
 
 - **Before a capture:** each member's node estimates what the capture writes (memory, tmpfs, GPU memory, archives). It
   is refused (finding `disk`) when that would leave less than `agent.captureDiskKeepPercent` (20) free, or when the
   estimate cannot be made.
 - **When short:** the reaper retires unnamed checkpoints after 15 min instead of 3 h, and records are retired (below).
-- **Check:** `kubectl -n nvsnap-system exec <agent> -c agent -- nsenter -t 1 -m -- df -h /var/lib/containers`, and the
+- **Check:** `kubectl -n nvsnap-system exec <agent> -c agent -- df -h /var/lib/nvsnap/checkpoints`, and the
   `disk` findings of `GET /v1/capture-preflight/<namespace>/<rank 0 pod>` on any agent (changes nothing).
 - **Free space now:** delete the record; the reaper removes its checkpoints on every node, their L2 copies and catalog
   rows.
@@ -207,6 +208,22 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
+
+## Agent not ready: data on the image filesystem
+
+Not an alert. **Means:** `nvsnap_agent_data_fs_check{result="on_image_fs"}` (or `unknown`) is 1 on an agent, and its
+pod is running but not ready. The agent found an nvsnap data directory on the container runtime's image filesystem, a
+filesystem separate from the kubelet's, and runs nothing: its node's pods are not captured or restored, and the webhook
+Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
+
+- **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
+  kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/ready`, gives the reason.
+- **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
+  `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
+  `agent.dataRoot` at another local disk, then upgrade and clean the old directories
+  ([Moving data to the kubelet volume](INSTALL.md#moving-data-to-the-kubelet-volume)).
+- **`unknown`:** a data directory or the image storage could not be read; the log names it.
+- **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
 
 ## Node model cache
 
