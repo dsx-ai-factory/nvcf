@@ -117,6 +117,23 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
+// captureLiveLogs sends the default logger to a buffer the test can read
+// while the uploader still writes to it.
+func captureLiveLogs(t *testing.T) *lockedWriter {
+	t.Helper()
+	w := &lockedWriter{w: &bytes.Buffer{}}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(w, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return w
+}
+
+func (l *lockedWriter) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.String()
+}
+
 type lockedWriter struct {
 	mu sync.Mutex
 	w  *bytes.Buffer

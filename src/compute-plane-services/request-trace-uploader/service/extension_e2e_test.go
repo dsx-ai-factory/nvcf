@@ -596,6 +596,7 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 // startup still waits gets a 503 without reaching the handler, and so does
 // one after startup failed. A stop then ends Run promptly.
 func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
+	logs := captureLiveLogs(t)
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	state := filepath.Join(spool.Dir, "request-trace-uploader-state")
 	// Another holder keeps startup waiting before it reads the journal, so
@@ -643,23 +644,10 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	if err := holder.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// The uploader names itself in the lock file when it takes the lock.
-	waitFor(t, "the uploader to take the lock", func() bool {
-		owner, err := os.ReadFile(filepath.Join(state, "lock"))
-		return err == nil && strings.Contains(string(owner), `"new-uploader"`)
-	})
-	// A running uploader keeps the lock, so a probe takes it only once the
-	// uploader's startup failed and let it go; the probe then finds the
-	// journal unreadable, as the uploader did.
+	// The uploader logs why it is not ready as it stops startup on the
+	// unreadable journal, so the admission step never runs after that.
 	waitFor(t, "startup to fail on the journal", func() bool {
-		probe, err := journalfs.Open(context.Background(), journalfs.Config{
-			SpoolDir: spool.Dir, StateDir: state, Holder: "probe", LockWait: time.Millisecond,
-		}, journalfs.Options{})
-		if err == nil {
-			_ = probe.Close()
-			t.Fatal("the probe read the journal the uploader could not")
-		}
-		return journal.NotReadyReason(err) != ""
+		return strings.Contains(logs.String(), `"reason":"`+journal.NotReadyUnreadableState+`"`)
 	})
 	post("after startup failed")
 	cancel()
