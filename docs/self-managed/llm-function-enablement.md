@@ -66,10 +66,18 @@ container's own shutdown output after the pause may not be sent.
 
 A new worker registers with `llm-request-router` at a fixed 100 input tokens
 per second. To start it at a measured rate instead, set
-`PYLON_DO_CALIBRATION: "true"` in `agent.functionEnvOverrides` of the
-`nvca-operator` chart values. `pylon` then measures each model's input rate
-before it registers. Older `pylon` versions ignore this variable and start at
-100. A model whose calibration fails starts at 100 and logs a warning.
+`llmInvocationConfig.calibrateInputRate` to `true` when you create or update
+the function (`nvcf-cli` flag `--llm-calibrate-input-rate`). The value applies
+to every version of the function, and to workers started after the change.
+nvcf-api then passes `PYLON_DO_CALIBRATION` to the function's `pylon`. To
+choose for every LLM function on a cluster, set `PYLON_DO_CALIBRATION: "true"`
+or `"false"` in `agent.functionEnvOverrides` of the `nvca-operator` chart
+values. A cluster value wins over the function's choice; the function's choice
+applies only when the cluster sets none. `pylon` then measures each model's
+input rate before it registers. Older `pylon` versions ignore this variable and
+start at 100. A model whose calibration fails starts at 100 and logs a warning.
+A function update that sends `llmInvocationConfig` without
+`calibrateInputRate` clears the function's choice.
 The measurement adds about 5 to 15 seconds per model name to worker startup,
 and the warm-up below adds more on a new engine. Unless `PYLON_READINESS_GATE`
 is on, the worker pod can be Ready during that time. If the function has no

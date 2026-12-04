@@ -795,6 +795,16 @@ API key, which `api-key generate` mints automatically alongside the function key
   --llm-default-priority 7 \
   --llm-per-account-priority "nca-a:3" \
   --llm-per-account-priority "nca-b:5"
+
+# Create an LLM function whose new workers measure their input rate before registering
+./nvcf-cli function create \
+  --name "my-calibrated-llm-function" \
+  --image "nvcr.io/example/openai-compatible:latest" \
+  --inference-url "/" \
+  --inference-port 8000 \
+  --function-type LLM \
+  --llm-model "name=dummy-model,uris=/v1/chat/completions" \
+  --llm-calibrate-input-rate=true
 ```
 
 All `function create` flags:

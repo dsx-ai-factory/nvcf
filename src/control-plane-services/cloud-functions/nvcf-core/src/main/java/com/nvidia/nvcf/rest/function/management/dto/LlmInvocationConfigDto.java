@@ -32,9 +32,21 @@ public record LlmInvocationConfigDto(
         @Schema(description = "ISO 8601 duration allowed for an LLM function to terminate. "
                 + "When absent, NVCF sends the configured minimum (PT1M by default) to ICMS at launch.",
                 example = "PT3M")
-        Duration terminationGracePeriodDuration) {
+        Duration terminationGracePeriodDuration,
+
+        @Nullable
+        @Schema(description = "When true, each new worker measures its models' input token rate "
+                + "before it takes traffic, instead of starting at a fixed rate; this adds "
+                + "startup time. When absent, the cluster setting applies. A cluster "
+                + "PYLON_DO_CALIBRATION setting wins over this value.",
+                example = "true")
+        Boolean calibrateInputRate) {
 
     public LlmInvocationConfigDto(PriorityDto priority) {
-        this(priority, null);
+        this(priority, null, null);
+    }
+
+    public LlmInvocationConfigDto(PriorityDto priority, Duration terminationGracePeriodDuration) {
+        this(priority, terminationGracePeriodDuration, null);
     }
 }

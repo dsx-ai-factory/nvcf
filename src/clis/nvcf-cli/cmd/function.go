@@ -49,6 +49,7 @@ const (
 	inputFileFlag             = "input-file"
 	llmDefaultPriorityFlag    = "llm-default-priority"
 	llmPerAccountPriorityFlag = "llm-per-account-priority"
+	llmCalibrateInputRateFlag = "llm-calibrate-input-rate"
 )
 
 // ============================================================================
@@ -268,9 +269,10 @@ var updateCmd = &cobra.Command{
 This allows you to modify mutable fields of an existing function version
 without affecting the function's code or deployment configuration. LLM model
 updates support routingMethod and tokenRateLimit. Function-level LLM request
-priority can be configured with command-line flags. To clear it, use an input
-file containing an empty llmInvocationConfig object. A priority update replaces
-the existing function-level priority configuration. Specify every value to retain.
+priority and input rate calibration can be configured with command-line flags.
+To clear them, use an input file containing an empty llmInvocationConfig object.
+A priority or calibration update replaces the whole function-level LLM
+configuration. Specify every value to retain.
 
 For updating deployments, use: nvcf-cli function deploy update
 
@@ -383,7 +385,8 @@ type LLMConfigInput struct {
 
 // LLMInvocationConfigInput represents function-level LLM invocation configuration.
 type LLMInvocationConfigInput struct {
-	Priority *PriorityInput `json:"priority,omitempty"`
+	Priority           *PriorityInput `json:"priority,omitempty"`
+	CalibrateInputRate *bool          `json:"calibrateInputRate,omitempty"`
 }
 
 // PriorityInput represents default and per-account request priorities.
@@ -598,6 +601,7 @@ func init() {
 	createCmd.Flags().StringArrayVar(&createFlags.llmModels, "llm-model", []string{}, "LLM model config (format: name=<model>,uris=<uri>|<uri>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>; parameters: see LLM Request Router Load Balancing docs)")
 	createCmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "Function-level default request priority (lower is higher; range: 0-4294967295)")
 	createCmd.Flags().StringArray(llmPerAccountPriorityFlag, []string{}, "Per-account request priority override (format: <nca-id>:<priority>; requires default priority; lower is higher; range: 0-4294967295; repeatable; supports up to 64 distinct NCA ID overrides)")
+	createCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins)")
 	createCmd.Flags().StringSliceVar(&createFlags.resources, "resources", []string{}, "Resource artifacts (format: name:version:uri)")
 	createCmd.Flags().StringVar(&createFlags.rateLimit, "rate-limit", "", "Rate limit pattern (e.g., '100-S', '50-M', '10-H', '5-D')")
 	createCmd.Flags().StringSliceVar(&createFlags.rateLimitExempted, "rate-limit-exempted", []string{}, "NCA IDs exempted from rate limiting")
@@ -643,6 +647,7 @@ func init() {
 	updateCmd.Flags().StringArrayVar(&updateFlags.llmModelUpdates, "llm-model-update", []string{}, "LLM model update (format: name=<model>,routingMethod=<method>[;<param>=<value>...],tokenRateLimit=<limit>; parameters: see LLM Request Router Load Balancing docs)")
 	updateCmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "Function-level default request priority (lower is higher; range: 0-4294967295; replaces existing priority config)")
 	updateCmd.Flags().StringArray(llmPerAccountPriorityFlag, []string{}, "Per-account request priority override (format: <nca-id>:<priority>; requires default priority; lower is higher; range: 0-4294967295; repeatable; supports up to 64 distinct NCA ID overrides)")
+	updateCmd.Flags().Bool(llmCalibrateInputRateFlag, false, "Measure each model's input token rate before a new worker registers, instead of starting at the fixed seed rate (adds startup time; a cluster PYLON_DO_CALIBRATION override wins); replaces existing LLM config)")
 }
 
 // ============================================================================
@@ -1123,6 +1128,10 @@ func applyCreateFlagOverrides(cmd *cobra.Command, config *CreateConfig) error {
 	if err != nil {
 		return err
 	}
+	mergedConfig, err = mergeCalibrateInputRateFlag(cmd, mergedConfig)
+	if err != nil {
+		return err
+	}
 	config.LLMInvocationConfig = mergedConfig
 
 	if err := applyCreateContainerEnvFlag(cmd, config); err != nil {
@@ -1175,6 +1184,28 @@ func mergeRequestPriorityFlagOverrides(
 		return nil, err
 	}
 	return mergedConfig, nil
+}
+
+// mergeCalibrateInputRateFlag applies --llm-calibrate-input-rate over the input
+// file value without changing the caller's config.
+func mergeCalibrateInputRateFlag(
+	cmd *cobra.Command,
+	current *LLMInvocationConfigInput,
+) (*LLMInvocationConfigInput, error) {
+	flags := cmd.Flags()
+	if !flags.Changed(llmCalibrateInputRateFlag) {
+		return current, nil
+	}
+	value, err := flags.GetBool(llmCalibrateInputRateFlag)
+	if err != nil {
+		return nil, err
+	}
+	merged := &LLMInvocationConfigInput{}
+	if current != nil {
+		*merged = *current
+	}
+	merged.CalibrateInputRate = &value
+	return merged, nil
 }
 
 func applyCreateRequiredFlagOverrides(cmd *cobra.Command, config *CreateConfig) {
@@ -1318,7 +1349,7 @@ func llmInvocationConfigToClient(config *LLMInvocationConfigInput) *client.LLMIn
 		return nil
 	}
 
-	result := &client.LLMInvocationConfigDto{}
+	result := &client.LLMInvocationConfigDto{CalibrateInputRate: config.CalibrateInputRate}
 	if config.Priority == nil {
 		return result
 	}
@@ -1564,6 +1595,10 @@ func loadUpdateConfig(cmd *cobra.Command) (*UpdateConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	mergedConfig, err = mergeCalibrateInputRateFlag(cmd, mergedConfig)
+	if err != nil {
+		return nil, err
+	}
 	config.LLMInvocationConfig = mergedConfig
 
 	return config, nil
@@ -1577,7 +1612,7 @@ func validateUpdateConfig(config *UpdateConfig) error {
 		return fmt.Errorf("version ID is required (use --version-id or specify in JSON file)")
 	}
 	if len(config.Tags) == 0 && len(config.ModelUpdates) == 0 && config.LLMInvocationConfig == nil {
-		return fmt.Errorf("at least one update is required (use --tags, --llm-model-update, an LLM priority flag, or specify an update in JSON file)")
+		return fmt.Errorf("at least one update is required (use --tags, --llm-model-update, an LLM priority or calibration flag, or specify an update in JSON file)")
 	}
 	return validateLLMInvocationConfig(config.LLMInvocationConfig)
 }
@@ -2154,6 +2189,7 @@ func runGetFunction(cmd *cobra.Command, args []string) error {
 	}
 
 	printRequestPriority(os.Stdout, result.LLMInvocationConfig)
+	printCalibrateInputRate(os.Stdout, result.LLMInvocationConfig)
 
 	if len(result.Secrets) > 0 {
 		fmt.Printf("\nSecrets:\n")
@@ -2192,6 +2228,13 @@ func runGetFunction(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+func printCalibrateInputRate(w io.Writer, config *client.LLMInvocationConfigDto) {
+	if config == nil || config.CalibrateInputRate == nil {
+		return
+	}
+	fmt.Fprintf(w, "Calibrate Input Rate: %t\n", *config.CalibrateInputRate)
 }
 
 func printRequestPriority(w io.Writer, config *client.LLMInvocationConfigDto) {
