@@ -84,6 +84,7 @@ global:
       functionEnvOverrides:
         PYLON_READINESS_GATE: false
         PYLON_BRINGUP_WARMUP_TIMEOUT_MS: 60000
+        INFERENCE_HEALTH_TIMEOUT: "PT30S"
       workerCallbackCaPem: |
 $(printf '%s\n' "${pem}" | sed 's/^/        /')
 EOF
@@ -91,12 +92,14 @@ overrides_values="${work_dir}/overrides.yaml"
 render_values "${overrides_values}" --state-values-file "${work_dir}/overrides-values.yaml"
 test "$(yq -r '.agent.functionEnvOverrides.PYLON_READINESS_GATE | tag + " " + .' "${overrides_values}")" = "!!str false" ||
   fail "a YAML bool override must render as the string false"
+test "$(yq -r '.agent.functionEnvOverrides.INFERENCE_HEALTH_TIMEOUT' "${overrides_values}")" = "PT30S" ||
+  fail "a quoted string override must pass through unchanged"
 test "$(yq -r '.agent.functionEnvOverrides.PYLON_BRINGUP_WARMUP_TIMEOUT_MS | tag + " " + .' "${overrides_values}")" = "!!str 60000" ||
   fail "a YAML number override must render as a string"
 decoded="$(yq -r '.agent.functionEnvOverrides.NVCF_PROXY_CA_PEM' "${overrides_values}" | jq -r '.')"
 test "${decoded}" = "${pem}" || fail "user overrides must keep NVCF_PROXY_CA_PEM"
 
-for value in '' '[a, b]' '{a: b}'; do
+for value in '' '[a, b]' '{a: b}' '2026-12-03'; do
   printf 'global:\n  nvcaOperator:\n    agent:\n      functionEnvOverrides:\n        PYLON_READINESS_GATE: %s\n' "${value}" \
     >"${work_dir}/bad-override-values.yaml"
   if render_values "${work_dir}/bad-override.yaml" --state-values-file "${work_dir}/bad-override-values.yaml" \

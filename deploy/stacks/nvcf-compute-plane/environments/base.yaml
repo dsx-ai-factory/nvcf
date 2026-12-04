@@ -145,8 +145,8 @@ global:
       workerCallbackCaPem: ""
       # Environment overrides for function workloads, passed to the NVCA chart
       # as agent.functionEnvOverrides. Each value must be a string, number, or
-      # bool; NVCA receives it as text. Only function pods created after the
-      # change receive it.
+      # bool; NVCA receives it as text. Quote a value to pass it unchanged. Only
+      # function pods created after the change receive it.
       # functionEnvOverrides:
       #   PYLON_READINESS_GATE: "false"
 

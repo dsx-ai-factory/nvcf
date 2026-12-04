@@ -414,8 +414,8 @@ releases:
                  is passed as its text. */}}
           {{- $functionEnvOverrides := dict }}
           {{- range $key, $value := dig "functionEnvOverrides" dict $agent }}
-          {{- if or (kindIs "invalid" $value) (kindIs "map" $value) (kindIs "slice" $value) }}
-          {{- fail (printf "global.nvcaOperator.agent.functionEnvOverrides.%s must be a string, number, or bool" $key) }}
+          {{- if not (has (kindOf $value) (list "string" "bool" "int" "int64" "float64")) }}
+          {{- fail (printf "global.nvcaOperator.agent.functionEnvOverrides.%v must be a string, number, or bool" $key) }}
           {{- end }}
           {{- $_ := set $functionEnvOverrides $key ($value | toString) }}
           {{- end }}
