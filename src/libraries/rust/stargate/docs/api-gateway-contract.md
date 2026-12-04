@@ -215,6 +215,10 @@ Stargate forwards upstream status, body, and allowed headers, then adds:
 
 Treat them as internal unless the public API chooses to expose them.
 
+Pylon follows model server redirects only within the model server's origin.
+It never relays a redirect status, and it drops `Location` from every relayed
+response.
+
 Every error that Stargate or Pylon generates carries
 `x-stargate-error-code`. A non-2xx response without it came from the model
 server and is relayed unchanged, including after Stargate exhausts its
@@ -230,6 +234,7 @@ Common errors:
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |
 | `502` | `upstream_unreachable` | Tunnel or transport failure. | Treat as serving failure. |
+| `502` | `upstream_redirect_refused` | The model server answered with a redirect that Pylon does not follow: another origin, an unusable `Location`, or too many hops. Not retryable. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |

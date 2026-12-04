@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::{Buf, BufMut};
 use futures::TryStreamExt;
 use reqwest::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use reqwest::{Client, Error as ReqwestError, Method, Response, StatusCode};
 use sonic_rs::JsonValueTrait;
@@ -31,7 +31,8 @@ use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
     RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
     RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
-    RETRY_REASON_UPSTREAM_UNAVAILABLE, is_internal_control_header,
+    RETRY_REASON_UPSTREAM_REDIRECT_REFUSED, RETRY_REASON_UPSTREAM_UNAVAILABLE,
+    is_internal_control_header,
 };
 use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
@@ -896,6 +897,27 @@ pub(super) async fn forward_tunnel_request(
             return Err(anyhow!("tunnel peer stopped the response stream"));
         }
     };
+    let refused_redirect = match &upstream_result {
+        Ok(response) if is_redirect_status(response.status()) => Some(format!(
+            "upstream answered {} and the redirect was not followed",
+            response.status().as_u16()
+        )),
+        Err(UpstreamRequestError::Send(source)) => refused_redirect_cause(source),
+        Err(UpstreamRequestError::Build(_)) | Ok(_) => None,
+    };
+    if let Some(cause) = refused_redirect {
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.fail();
+        }
+        let status = record_upstream_redirect_refused(app, &cause);
+        return send_complete_response(
+            transport,
+            status,
+            upstream_redirect_refused_headers(),
+            problem_details_body(status, "upstream redirect refused"),
+        )
+        .await;
+    }
     let response = match upstream_result {
         Ok(response) => response,
         Err(error) if matches!(&error, UpstreamRequestError::Send(source) if source.is_connect()) =>
@@ -1418,6 +1440,65 @@ pub(super) fn model_generation_unavailable_headers(app: &TunnelServerApp) -> Hea
     headers
 }
 
+/// Statuses that HTTP clients follow. The upstream client already follows
+/// every same-origin redirect it can resolve, so one that still reaches Pylon
+/// was refused, had no usable `Location`, or had a body that could not be
+/// replayed. Relaying it would let the caller on the other side of the tunnel
+/// follow it instead.
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Why the upstream client refused a redirect, or `None` for any other send
+/// failure. Policy refusals are redirect errors; their message is kept without
+/// the URL that the outer error adds. A `Location` that resolves as a URI
+/// reference but not as a URL fails as a builder error carrying the URL parse
+/// error. The request URL was parsed before sending, so that error can only
+/// come from a redirect.
+fn refused_redirect_cause(error: &ReqwestError) -> Option<String> {
+    let source = std::error::Error::source(error);
+    if error.is_redirect() {
+        return Some(
+            source.map_or_else(|| "redirect policy error".to_string(), ToString::to_string),
+        );
+    }
+    let parse_error = source?.downcast_ref::<url::ParseError>()?;
+    error
+        .is_builder()
+        .then(|| format!("invalid redirect location: {parse_error}"))
+}
+
+pub(super) fn upstream_redirect_refused_headers() -> HeaderMap {
+    let mut headers = problem_response_headers(RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    insert_retry_metadata(&mut headers, false, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    headers
+}
+
+fn record_upstream_redirect_refused(app: &TunnelServerApp, cause: &str) -> StatusCode {
+    tracing::warn!(
+        inference_server_id = %app.inference_server_id,
+        cause,
+        "refused an upstream redirect"
+    );
+    // Another instance of the same model server would answer the same way.
+    let status = StatusCode::BAD_GATEWAY;
+    record_failure_metric(
+        app.metrics.as_deref(),
+        &app.inference_server_id,
+        status,
+        false,
+        RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    );
+    status
+}
+
 pub(super) fn record_local_connect_failure(
     app: &TunnelServerApp,
     error: &UpstreamRequestError,
@@ -1532,8 +1613,11 @@ pub(super) fn should_forward_header(name: &HeaderName) -> bool {
         )
 }
 
+/// `Location` is dropped from every relayed response. It names an address on
+/// the model server's side of the tunnel, which callers cannot reach and
+/// must not be pointed at; redirects themselves never get this far.
 pub(super) fn should_forward_response_header(name: &HeaderName) -> bool {
-    !is_tunnel_control_header(name) && name != CONTENT_LENGTH
+    !is_tunnel_control_header(name) && name != CONTENT_LENGTH && name != LOCATION
 }
 
 fn is_tunnel_control_header(name: &HeaderName) -> bool {
