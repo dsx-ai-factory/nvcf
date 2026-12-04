@@ -5,12 +5,16 @@ package server
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
@@ -112,8 +116,11 @@ func TestDeleteL2Artifacts_ReclaimsSharedVolumeStorage(t *testing.T) {
 			t.Errorf("view PV %s survived", v)
 		}
 	}
-	if ok, policy := pvState(t, s, "pvc-primary"); ok && policy != corev1.PersistentVolumeReclaimDelete {
-		t.Errorf("primary PV kept with reclaim %s: its storage is never freed", policy)
+	// The fake client runs no provisioner: a reclaimed PV is still there,
+	// with policy Delete. Gone would mean its object was deleted, which
+	// leaves a Retain volume's storage allocated.
+	if ok, policy := pvState(t, s, "pvc-primary"); !ok || policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("primary PV: exists=%v reclaim=%s, want it kept with Delete so the provisioner frees its storage", ok, policy)
 	}
 	if ok, policy := pvState(t, s, "pvc-other"); !ok || policy != corev1.PersistentVolumeReclaimRetain {
 		t.Errorf("another checkpoint's PV changed: exists=%v reclaim=%s", ok, policy)
@@ -141,10 +148,63 @@ func TestDeleteL2Artifacts_ReclaimsUnpromotedWriterStorage(t *testing.T) {
 	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(context.Background(), "rwx-"+short, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("writer claim survived (err=%v)", err)
 	}
-	if ok, policy := pvState(t, s, "pvc-writer"); ok && policy != corev1.PersistentVolumeReclaimDelete {
-		t.Errorf("writer PV kept with reclaim %s: its storage is never freed", policy)
+	if ok, policy := pvState(t, s, "pvc-writer"); !ok || policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("writer PV: exists=%v reclaim=%s, want it kept with Delete so the provisioner frees its storage", ok, policy)
 	}
 	if res.L2PVCs < 1 {
 		t.Errorf("L2PVCs=%d, want the writer claim counted", res.L2PVCs)
+	}
+}
+
+// A delete interrupted after the views went (the promoter finds the
+// primary only through a view) is retried: the Released primary still
+// names the writer claim it was bound to, and is handed back.
+func TestDeleteL2Artifacts_RetryReclaimsAnOrphanedPrimary(t *testing.T) {
+	hash := "ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-c"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rox-"+short, metav1.DeleteOptions{})
+	primary := l2PV("pvc-orphan", "zone:csi-orphan:uuid4:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+	primary.Status.Phase = corev1.VolumeReleased
+	other := l2PV("pvc-elsewhere", "zone:csi-x:uuid5:other", corev1.PersistentVolumeReclaimRetain, nil, "other", "rwx-"+short)
+	other.Status.Phase = corev1.VolumeReleased
+	mustCreate(t, s, primary, other)
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if ok, policy := pvState(t, s, "pvc-orphan"); !ok || policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("orphaned primary: exists=%v reclaim=%s, want Delete", ok, policy)
+	}
+	if _, policy := pvState(t, s, "pvc-elsewhere"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("a PV of another namespace's claim of that name changed to %s", policy)
+	}
+}
+
+// A lookup failure must not lose the volumes: the claims stay (and the
+// catalog row with them, through the error) so the delete can be retried.
+func TestDeleteL2Artifacts_LookupFailureKeepsTheClaims(t *testing.T) {
+	hash := "12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-d"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-w", "zone:csi-w:uuid6:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
+		boundClaim(ns, "rwx-"+short, "pvc-w", nil),
+	)
+	s.kubeClient.(*kubefake.Clientset).PrependReactor("get", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the catalog row would be dropped with the volume still allocated")
+	}
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(context.Background(), "rwx-"+short, metav1.GetOptions{}); err != nil {
+		t.Errorf("writer claim deleted although its volume could not be read: %v", err)
 	}
 }

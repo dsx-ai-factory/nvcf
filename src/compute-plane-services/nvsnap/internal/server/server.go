@@ -1372,10 +1372,24 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	leaseName := "nvsnap-promote-" + short
 
 	// The L2 storage class keeps volumes (reclaim Retain), so a deleted
-	// claim leaves its PV Released with the storage still allocated.
-	// Read the volumes behind the two claims before they go, to hand
-	// them back to their provisioner below.
-	provisioned := s.l2ProvisionedVolumes(ctx, namespace, roxName, rwxName)
+	// claim leaves its PV Released with the storage still allocated. Hand
+	// the volumes provisioned for the two claims (an unpromoted writer's,
+	// or a rox restored from a snapshot) back to their provisioner first,
+	// while the claims still name them: once a claim is gone a retry could
+	// not find its volume. On any failure the claims stay, and the catalog
+	// row with them (the cascade keeps rows when a tier fails), so the
+	// delete can be retried.
+	provisioned, err := s.l2ProvisionedVolumes(ctx, namespace, roxName, rwxName)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	for _, pv := range provisioned {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claims kept for a retry", pv, err))
+			return
+		}
+	}
 
 	for _, name := range []string{roxName, rwxName} {
 		err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).
@@ -1402,15 +1416,15 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	if err := promoter.Delete(ctx, hash, namespace); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v", short, err))
 	}
-	// Volumes provisioned for the claims themselves: an unpromoted
-	// writer's, or a rox restored from a snapshot.
-	for _, pv := range provisioned {
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v", pv, err))
-		}
+	// The promoter finds the primary only through a view PV. A delete
+	// interrupted after the views went would leave it Retain for good; a
+	// Released primary still names the writer claim it was bound to, so
+	// find it by that too.
+	if err := s.reclaimReleasedL2Volumes(ctx, namespace, rwxName, roxName); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
 	}
 
-	err := s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
+	err = s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
 		Delete(ctx, snapName, metav1.DeleteOptions{})
 	switch {
 	case err == nil:
