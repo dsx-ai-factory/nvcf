@@ -16,12 +16,10 @@
 
 # ReVal server image.
 #
-# Some dependencies (github.com/NVIDIA/*) are private and require a GitHub token.
-# Pass it as a BuildKit secret so it never appears in image layers:
+# All Go dependencies resolve from public module sources, so the build needs
+# no credentials:
 #
-#   DOCKER_BUILDKIT=1 docker build \
-#     --secret id=github_token,src=<(echo $GITHUB_TOKEN) \
-#     -f docker/Dockerfile -t reval-server:local .
+#   DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile -t reval-server:local .
 
 FROM golang:1.26.10-bookworm AS builder
 
@@ -31,17 +29,11 @@ ARG TARGETARCH
 ARG TARGETOS
 
 ENV CGO_ENABLED=0
-ENV GOPRIVATE="github.com/NVIDIA"
 ENV GOPROXY=https://proxy.golang.org,direct
 WORKDIR /app
 
 COPY go.mod go.sum ./
-# TODO: remove secret mount and git credential rewrite once this repo is open-sourced.
-# at that point this becomes a plain `RUN go mod download`.
-RUN --mount=type=secret,id=github_token \
-    GITHUB_TOKEN=$(cat /run/secrets/github_token) && \
-    git config --global url."https://oauth2:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/" && \
-    go mod download
+RUN go mod download
 
 COPY cmd/ ./cmd/
 COPY pkg/ ./pkg/
