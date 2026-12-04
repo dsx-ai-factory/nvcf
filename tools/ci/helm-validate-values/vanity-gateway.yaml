@@ -12,6 +12,7 @@ vanityGateway:
         host: api.example.com
         # A non-route key under openai, so the schema keeps accepting it.
         modelDiscoveryFormat: minimal
+        hideFunctionIDInResponses: true
         chatCompletions:
           meta_llama-3_3-70b:
             modelName: meta/llama-3.3-70b

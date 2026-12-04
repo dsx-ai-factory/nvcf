@@ -487,6 +487,27 @@ the model it was given, so the `model` field of the response, and of every
 streamed chunk, carries `functionID/modelName` back to the caller.
 `/v1/responses` and `/v1/embeddings` return the public model name instead.
 
+To keep function IDs out of responses on a host, set
+`hideFunctionIDInResponses: true` under `openai`:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    hideFunctionIDInResponses: true
+```
+
+For LLM routes in `openai` sections, the gateway then filters every response
+body, streamed or not, as it passes through: `functionID/` and `functionID\/`
+are removed, so the routed model reads as the public name, and a bare
+`functionID`, for example in a relayed upstream error message, becomes the
+public model name. Streamed events are not delayed. `anthropicMessages` and
+`typesafeSystemOne` routes are not filtered. The response has no
+`Content-Length`. The caller's `Accept-Encoding` is not forwarded, so the
+response reaches the caller uncompressed; an encoded upstream response that
+cannot be filtered gets 502 instead of passing through. The option is off by
+default, and a gateway image without it ignores the key.
+
 `function-id`, `function-version-id`, and `nvcf-function-id` are stripped from
 these requests. The LLM Gateway resolves the function from the model, so the
 gateway sets none of them, and a caller-supplied value is removed rather than
