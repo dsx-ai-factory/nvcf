@@ -35,11 +35,9 @@ public record LlmInvocationConfigDto(
         Duration terminationGracePeriodDuration,
 
         @Nullable
-        @Schema(description = "When true, each new worker measures its models' input token rate "
-                + "before it takes traffic, instead of starting at a fixed rate; this adds "
-                + "startup time.",
-                example = "true")
-        Boolean calibrateInputRate) {
+        @Valid
+        @Schema(description = "Input token rate calibration of new workers.")
+        InputRateCalibrationDto inputRateCalibration) {
 
     public LlmInvocationConfigDto(PriorityDto priority) {
         this(priority, null, null);

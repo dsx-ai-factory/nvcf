@@ -19,6 +19,7 @@ package com.nvidia.nvcf.service.function;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.nvidia.nvcf.configuration.JacksonConfiguration;
+import com.nvidia.nvcf.rest.function.management.dto.InputRateCalibrationDto;
 import com.nvidia.nvcf.rest.function.management.dto.LlmInvocationConfigDto;
 import com.nvidia.nvcf.rest.function.management.dto.PriorityDto;
 import org.junit.jupiter.api.Test;
@@ -39,15 +40,17 @@ class FunctionMapperServiceLlmCalibrationTest {
                 .isEqualTo(new LlmInvocationConfigDto(new PriorityDto(5L, null)));
     }
 
-    @ParameterizedTest(name = "calibrateInputRate={0}")
+    @ParameterizedTest(name = "enabled={0}")
     @NullSource
     @ValueSource(booleans = {true, false})
-    void calibrationChoiceIsStoredAndReadBack(Boolean calibrateInputRate) {
+    void calibrationChoiceIsStoredAndReadBack(Boolean enabled) {
+        // A null enabled stands for an absent inputRateCalibration object.
+        var calibration = enabled == null ? null : new InputRateCalibrationDto(enabled);
         var json = mapper.toLlmInvocationConfigJson(
-                new LlmInvocationConfigDto(null, null, calibrateInputRate));
+                new LlmInvocationConfigDto(null, null, calibration));
 
-        assertThat(json.contains("calibrateInputRate")).isEqualTo(calibrateInputRate != null);
-        assertThat(mapper.toLlmInvocationConfigDto(json).calibrateInputRate())
-                .isEqualTo(calibrateInputRate);
+        assertThat(json.contains("inputRateCalibration")).isEqualTo(enabled != null);
+        assertThat(mapper.toLlmInvocationConfigDto(json).inputRateCalibration())
+                .isEqualTo(calibration);
     }
 }

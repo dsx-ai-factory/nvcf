@@ -36,6 +36,7 @@ import com.nvidia.nvcf.persistence.function.entity.GpuSpecificationEntity;
 import com.nvidia.nvcf.persistence.function.entity.GpuSpecificationKey;
 import com.nvidia.nvcf.rest.account.TestAccountService;
 import com.nvidia.nvcf.rest.function.deployment.TestDeploymentService;
+import com.nvidia.nvcf.rest.function.management.dto.InputRateCalibrationDto;
 import com.nvidia.nvcf.rest.function.management.dto.LlmInvocationConfigDto;
 import com.nvidia.nvcf.rest.queue.TestQueueService;
 import com.nvidia.nvcf.service.common.TestCommonService;
@@ -128,20 +129,24 @@ class IcmsClientLlmCalibrationTest {
         testQueueService.clearQueues();
     }
 
+    private static LlmInvocationConfigDto calibration(boolean enabled) {
+        return new LlmInvocationConfigDto(null, null, new InputRateCalibrationDto(enabled));
+    }
+
     Stream<Arguments> calibrationCases() {
         return Stream.of(
                 Arguments.of("on", FunctionType.LLM,
-                             new LlmInvocationConfigDto(null, null, true),
+                             calibration(true),
                              List.of("PYLON_DO_CALIBRATION=true")),
                 Arguments.of("off", FunctionType.LLM,
-                             new LlmInvocationConfigDto(null, null, false),
+                             calibration(false),
                              List.of("PYLON_DO_CALIBRATION=false")),
                 Arguments.of("unset in a stored config", FunctionType.LLM,
                              new LlmInvocationConfigDto(null), List.of()),
                 Arguments.of("no stored config", FunctionType.LLM, null, List.of()),
                 // The API rejects llmInvocationConfig on other types; a stored value is ignored.
                 Arguments.of("not an LLM function", FunctionType.DEFAULT,
-                             new LlmInvocationConfigDto(null, null, true), List.of()));
+                             calibration(true), List.of()));
     }
 
     @ParameterizedTest(name = "{0}")

@@ -69,11 +69,11 @@ per second. With calibration on, `pylon` first measures each model's input
 rate. A model whose calibration fails starts at 100 and logs a warning. `pylon`
 before 0.31.0 ignores the setting.
 
-To choose for one function, set `llmInvocationConfig.calibrateInputRate` to
-`true` or `false` in the function API. The value applies to all versions and to
-instances requested after the change. A request that sends
-`llmInvocationConfig` without the field clears it. To choose for all LLM
-functions on a cluster, set `PYLON_DO_CALIBRATION` in
+To choose for one function, set `llmInvocationConfig.inputRateCalibration` to
+`{"enabled": true}` or `{"enabled": false}` in the function API. The value
+applies to all versions and to instances requested after the change. A request
+that sends `llmInvocationConfig` without `inputRateCalibration` clears it. To
+choose for all LLM functions on a cluster, set `PYLON_DO_CALIBRATION` in
 `agent.functionEnvOverrides` of the `nvca-operator` chart values. The cluster
 value wins.
 

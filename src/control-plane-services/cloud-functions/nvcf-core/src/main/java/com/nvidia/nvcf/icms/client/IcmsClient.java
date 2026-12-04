@@ -496,9 +496,10 @@ public class IcmsClient {
             }
             var llmInvocationConfig = functionMapperService.toLlmInvocationConfigDto(
                     function.getLlmConfig());
-            if (llmInvocationConfig != null && llmInvocationConfig.calibrateInputRate() != null) {
+            if (llmInvocationConfig != null && llmInvocationConfig.inputRateCalibration() != null) {
                 envStream = Stream.concat(envStream, Stream.of(
-                        Pair.of("PYLON_DO_CALIBRATION", llmInvocationConfig.calibrateInputRate())));
+                        Pair.of("PYLON_DO_CALIBRATION",
+                                llmInvocationConfig.inputRateCalibration().enabled())));
             }
         }
         if (function.getFunctionType() == FunctionType.STREAMING) {

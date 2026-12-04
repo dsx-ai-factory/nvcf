@@ -40,6 +40,7 @@ import com.nvidia.nvcf.rest.function.management.dto.FunctionDto;
 import com.nvidia.nvcf.rest.function.management.dto.FunctionModelDto;
 import com.nvidia.nvcf.rest.function.management.dto.FunctionResponse;
 import com.nvidia.nvcf.rest.function.management.dto.FunctionTypeEnum;
+import com.nvidia.nvcf.rest.function.management.dto.InputRateCalibrationDto;
 import com.nvidia.nvcf.rest.function.management.dto.LlmInvocationConfigDto;
 import com.nvidia.nvcf.rest.function.management.dto.PriorityDto;
 import com.nvidia.nvcf.rest.function.management.dto.UpdateFunctionRequest;
@@ -148,8 +149,8 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
     @Test
     void createStoresTheChoiceAndGetReturnsIt() {
         var created = createLlmFunction(uniqueName("create"), calibration(true));
-        assertThat(created.llmInvocationConfig().calibrateInputRate()).isTrue();
-        assertThat(stored(created.versionId()).calibrateInputRate()).isTrue();
+        assertThat(created.llmInvocationConfig().inputRateCalibration().enabled()).isTrue();
+        assertThat(storedEnabled(created.versionId())).isTrue();
 
         var token = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
                                                     List.of(SCOPE_LIST_FUNCTIONS), 100);
@@ -159,8 +160,8 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
                 .build();
         var response = testRestTemplate.exchange(entity, FunctionResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(response.getBody().function().llmInvocationConfig().calibrateInputRate())
-                .isTrue();
+        assertThat(response.getBody().function().llmInvocationConfig().inputRateCalibration())
+                .isEqualTo(new InputRateCalibrationDto(true));
     }
 
     @Test
@@ -168,19 +169,19 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
         var name = uniqueName("update");
         var created = createLlmFunction(name, calibration(true));
         var inherited = addLlmVersion(created.id(), name, null);
-        assertThat(stored(inherited.versionId()).calibrateInputRate()).isTrue();
+        assertThat(storedEnabled(inherited.versionId())).isTrue();
 
         var off = updateLlmInvocationConfig(created.id(), created.versionId(), calibration(false));
         assertThat(off.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(stored(created.versionId()).calibrateInputRate()).isFalse();
-        assertThat(stored(inherited.versionId()).calibrateInputRate()).isFalse();
+        assertThat(storedEnabled(created.versionId())).isFalse();
+        assertThat(storedEnabled(inherited.versionId())).isFalse();
 
         // llmInvocationConfig is replaced as a whole, so a priority-only update clears the choice.
         var priorityOnly = new LlmInvocationConfigDto(new PriorityDto(7L, null));
         var cleared = updateLlmInvocationConfig(created.id(), created.versionId(), priorityOnly);
         assertThat(cleared.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(stored(created.versionId()).calibrateInputRate()).isNull();
-        assertThat(stored(inherited.versionId()).calibrateInputRate()).isNull();
+        assertThat(storedEnabled(created.versionId())).isNull();
+        assertThat(storedEnabled(inherited.versionId())).isNull();
     }
 
     @Test
@@ -191,31 +192,21 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
         var added = addLlmVersion(created.id(), name,
                                   new LlmInvocationConfigDto(new PriorityDto(7L, null)));
 
-        assertThat(stored(added.versionId()).calibrateInputRate()).isNull();
-        assertThat(stored(created.versionId()).calibrateInputRate()).isNull();
+        assertThat(storedEnabled(added.versionId())).isNull();
+        assertThat(storedEnabled(created.versionId())).isNull();
     }
 
     @ParameterizedTest(name = "{0}")
-    @ValueSource(strings = {"\"yes\"", "{}", "[]"})
-    void nonBooleanValueIsRejectedAndKeepsTheStoredChoice(String value) {
+    @ValueSource(strings = {
+            "{}", "{\"enabled\":null}", "{\"enabled\":\"\"}", "{\"enabled\":\"yes\"}", "true"})
+    void invalidValueIsRejectedAndKeepsTheStoredChoice(String value) {
         var created = createLlmFunction(uniqueName("invalid"), calibration(true));
 
         var response = putRawLlmInvocationConfig(
-                created.id(), created.versionId(), "{\"calibrateInputRate\":" + value + "}");
+                created.id(), created.versionId(), "{\"inputRateCalibration\":" + value + "}");
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(stored(created.versionId()).calibrateInputRate()).isTrue();
-    }
-
-    @Test
-    void emptyStringReadsAsUnset() {
-        var created = createLlmFunction(uniqueName("empty"), calibration(true));
-
-        var response = putRawLlmInvocationConfig(
-                created.id(), created.versionId(), "{\"calibrateInputRate\":\"\"}");
-
-        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(stored(created.versionId()).calibrateInputRate()).isNull();
+        assertThat(storedEnabled(created.versionId())).isTrue();
     }
 
     private ResponseEntity<String> putRawLlmInvocationConfig(
@@ -273,6 +264,11 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
         return functionMapperService.toLlmInvocationConfigDto(entity.getLlmConfig());
     }
 
+    private Boolean storedEnabled(UUID versionId) {
+        var calibration = stored(versionId).inputRateCalibration();
+        return calibration == null ? null : calibration.enabled();
+    }
+
     private static CreateFunctionRequest llmFunctionRequest(
             String name, LlmInvocationConfigDto llmConfig) {
         return CreateFunctionRequest.builder()
@@ -286,8 +282,8 @@ class FunctionWithLlmInvocationConfigCalibrationTest {
                 .build();
     }
 
-    private static LlmInvocationConfigDto calibration(boolean calibrateInputRate) {
-        return new LlmInvocationConfigDto(null, null, calibrateInputRate);
+    private static LlmInvocationConfigDto calibration(boolean enabled) {
+        return new LlmInvocationConfigDto(null, null, new InputRateCalibrationDto(enabled));
     }
 
     private static String uniqueName(String suffix) {
