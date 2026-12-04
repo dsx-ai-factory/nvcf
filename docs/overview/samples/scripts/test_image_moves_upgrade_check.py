@@ -104,11 +104,16 @@ class ImageMoveChecks(unittest.TestCase):
         self.assertIn("AMBIGUOUS nats-server", result.stdout)
         self.assertIn("team-a/other/c", result.stdout)
 
-    def test_a_new_repository_in_the_render_is_not_a_move(self):
-        self.write_before(("api", "registry.example/a/api:2.0.0"))
-        self.write_render("registry.example/a/api:2.1.0", "registry.example/b/api:1.0.0")
+    def test_a_rendered_repository_the_cluster_does_not_run_stops_the_check(self):
+        # The render keeps nvcr.io/a/svc:1.2.0 but adds the mirror at 1.0.0.
+        # The running workload may be moving to the mirror, so stop.
+        self.write_before(("svc", "nvcr.io/a/svc:1.2.0"))
+        self.write_render("nvcr.io/a/svc:1.2.0", "mirror.example.com/a/svc:1.0.0")
         result = self.run_script("compare", str(self.before), str(self.render))
-        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn("No image moves to an older version", result.stdout)
+        self.assertIn("AMBIGUOUS svc", result.stdout)
+        self.assertIn("ns/svc/c", result.stdout)
 
     def test_docker_hub_spellings_are_one_repository(self):
         self.write_before(("alpine", "docker.io/alpine:3.20"),
@@ -121,7 +126,8 @@ class ImageMoveChecks(unittest.TestCase):
     def test_a_colliding_name_does_not_hide_a_backward_move(self):
         # The newest tag across two repositories (b/api:99.0.0) must not mask
         # a/api moving from 2.0.0 to 1.0.0.
-        self.write_before(("api", "registry.example/a/api:2.0.0"))
+        self.write_before(("api", "registry.example/a/api:2.0.0"),
+                          ("other", "registry.example/b/api:99.0.0"))
         self.write_render("registry.example/a/api:1.0.0", "registry.example/b/api:99.0.0")
         result = self.run_script("compare", str(self.before), str(self.render))
         self.assertEqual(result.returncode, 1, result.stdout)
