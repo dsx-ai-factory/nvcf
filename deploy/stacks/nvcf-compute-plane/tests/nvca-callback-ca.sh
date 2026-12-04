@@ -83,7 +83,7 @@ global:
     agent:
       functionEnvOverrides:
         PYLON_READINESS_GATE: false
-        INFERENCE_READY_TIMEOUT: 3600
+        PYLON_BRINGUP_WARMUP_TIMEOUT_MS: 60000
       workerCallbackCaPem: |
 $(printf '%s\n' "${pem}" | sed 's/^/        /')
 EOF
@@ -91,7 +91,7 @@ overrides_values="${work_dir}/overrides.yaml"
 render_values "${overrides_values}" --state-values-file "${work_dir}/overrides-values.yaml"
 test "$(yq -r '.agent.functionEnvOverrides.PYLON_READINESS_GATE | tag + " " + .' "${overrides_values}")" = "!!str false" ||
   fail "a YAML bool override must render as the string false"
-test "$(yq -r '.agent.functionEnvOverrides.INFERENCE_READY_TIMEOUT | tag + " " + .' "${overrides_values}")" = "!!str 3600" ||
+test "$(yq -r '.agent.functionEnvOverrides.PYLON_BRINGUP_WARMUP_TIMEOUT_MS | tag + " " + .' "${overrides_values}")" = "!!str 60000" ||
   fail "a YAML number override must render as a string"
 decoded="$(yq -r '.agent.functionEnvOverrides.NVCF_PROXY_CA_PEM' "${overrides_values}" | jq -r '.')"
 test "${decoded}" = "${pem}" || fail "user overrides must keep NVCF_PROXY_CA_PEM"
