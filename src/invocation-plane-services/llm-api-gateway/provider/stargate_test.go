@@ -18,6 +18,7 @@ limitations under the License.
 package provider
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -33,6 +34,7 @@ import (
 	"time"
 
 	echo "github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -1656,4 +1658,49 @@ func TestStargateProviderRejectsRedirectStatusWithoutLocation(t *testing.T) {
 	}
 	require.ErrorIs(t, err, errStargateRedirect)
 	require.Nil(t, response)
+}
+
+func TestStargateProviderRedirectErrorsOmitTheLocation(t *testing.T) {
+	t.Parallel()
+
+	const location = "https://redirect-user:redirect-secret@198.51.100.9:8443/elsewhere?token=redirect-token"
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+	require.NoError(t, err)
+	var logs bytes.Buffer
+	ctx := zerolog.New(&logs).WithContext(context.Background())
+	reqCtx := &requestctx.RequestContext{RequestID: "req-redirect-log", RoutingKey: "fn-redirect"}
+	chat := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+		Model: "redirect-model",
+		Messages: &[]models.ChatMessage{
+			{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+		},
+	}}
+
+	_, completeErr := provider.Complete(ctx, reqCtx, chat)
+	response, proxyErr := provider.Proxy(ctx, reqCtx, &ProxyRequest{
+		Method: http.MethodPost,
+		Path:   "/v1/embeddings",
+		Body:   io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
+	})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+
+	for name, err := range map[string]error{"Complete": completeErr, "Proxy": proxyErr} {
+		require.ErrorIs(t, err, errStargateRedirect, name)
+		require.Contains(t, err.Error(), "status 307", name)
+	}
+	logged := logs.String()
+	require.Contains(t, logged, "completed upstream request")
+	for _, leaked := range []string{"redirect-secret", "redirect-token", "redirect-user", "198.51.100.9"} {
+		require.NotContains(t, completeErr.Error(), leaked)
+		require.NotContains(t, proxyErr.Error(), leaked)
+		require.NotContains(t, logged, leaked)
+	}
 }

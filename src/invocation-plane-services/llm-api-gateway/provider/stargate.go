@@ -134,8 +134,8 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 			// Fail instead of returning the 3xx (http.ErrUseLastResponse):
 			// Proxy relays response headers, so a returned redirect would
 			// hand its Location to the caller. See also do.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errStargateRedirect
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				return redirectStatusError(req.Response)
 			},
 		},
 		requestTimeout:          cfg.RequestTimeout,
@@ -150,13 +150,28 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 	resp, err := p.client.Do(req)
 	if err != nil {
+		// A refused redirect comes back as a *url.Error naming the redirect
+		// target, which can carry credentials or tokens. Return the
+		// URL-free cause so it never reaches logs or callers.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, errStargateRedirect) {
+			return nil, urlErr.Err
+		}
 		return nil, err
 	}
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("%w: status %d", errStargateRedirect, resp.StatusCode)
+		return nil, redirectStatusError(resp)
 	}
 	return resp, nil
+}
+
+// redirectStatusError reports a redirect by status only, never by Location.
+func redirectStatusError(resp *http.Response) error {
+	if resp == nil {
+		return errStargateRedirect
+	}
+	return fmt.Errorf("%w: status %d", errStargateRedirect, resp.StatusCode)
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
