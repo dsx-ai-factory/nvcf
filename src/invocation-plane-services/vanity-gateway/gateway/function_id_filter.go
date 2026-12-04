@@ -26,37 +26,52 @@ import (
 	"ai-api-gateway-service/pool"
 )
 
-// functionIDFilter streams an LLM Gateway response with the route's function
-// ID taken out. "<id>/" and "<id>\/" (the routed model prefix) are removed and
-// a bare "<id>" becomes the public model name, escaped for the JSON string it
-// sits in. Matching ignores ASCII case:
-// the LLM Gateway lowercases UUID routing keys, so the ID can come back in
-// either case. It holds back at most len(id)+1 bytes, and only while they
+// functionIDFilter streams an LLM Gateway response with the model's function
+// ID taken out. The routed model "<id>/<model>", also with every "/" sent as
+// "\/", becomes the override name, and so does any other "<id>". The name goes
+// in escaped for the JSON string it sits in. Matching ignores ASCII case: the
+// LLM Gateway lowercases UUID routing keys, so the ID can come back in either
+// case. It holds back at most one routed model's bytes, and only while they
 // could still start a match, so a streamed event that ends in "\n\n" goes out
 // as soon as it arrives. Its buffers are reused across reads.
 type functionIDFilter struct {
 	src     io.ReadCloser
-	id      []byte // lowercase
-	held    []byte // id + `\/`: the longest form a match can take
-	model   []byte // JSON-escaped, without quotes
-	buf     []byte // from pool.ByteSlice, returned on Close
-	pending []byte // bytes read but not yet filtered
-	lower   []byte // pending in lowercase, for matching
-	out     []byte // filtered bytes, read from outPos
+	id      []byte    // lowercase
+	routed  [2][]byte // "/<model>" and its `\/` form, JSON-escaped, lowercase
+	name    []byte    // JSON-escaped, without quotes
+	buf     []byte    // from pool.ByteSlice, returned on Close
+	pending []byte    // bytes read but not yet filtered
+	lower   []byte    // pending in lowercase, for matching
+	out     []byte    // filtered bytes, read from outPos
 	outPos  int
 	err     error
 }
 
-func newFunctionIDFilter(body io.ReadCloser, functionID, publicModel string) io.ReadCloser {
-	id := strings.ToLower(functionID)
-	model, _ := encodeModelValue(publicModel) // a string always encodes
+func newFunctionIDFilter(body io.ReadCloser, functionID, model, name string) io.ReadCloser {
+	routed := "/" + string(appendLower(nil, jsonEscaped(model)))
 	return &functionIDFilter{
-		src:   body,
-		id:    []byte(id),
-		held:  []byte(id + `\/`),
-		model: model[1 : len(model)-1],
-		buf:   pool.ByteSlice.Get(),
+		src:    body,
+		id:     appendLower(nil, []byte(functionID)),
+		routed: [2][]byte{[]byte(routed), []byte(strings.ReplaceAll(routed, "/", `\/`))},
+		name:   jsonEscaped(name),
+		buf:    pool.ByteSlice.Get(),
 	}
+}
+
+// jsonEscaped is s as it reads inside a JSON string.
+func jsonEscaped(s string) []byte {
+	v, _ := encodeModelValue(s) // a string always encodes
+	return v[1 : len(v)-1]
+}
+
+func appendLower(dst, src []byte) []byte {
+	for _, c := range src {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
 }
 
 func (f *functionIDFilter) Read(p []byte) (int, error) {
@@ -87,42 +102,45 @@ func (f *functionIDFilter) Close() error {
 
 func (f *functionIDFilter) process(atEOF bool) {
 	rest := f.pending
-	f.lower = f.lower[:0]
-	for _, c := range rest {
-		if 'A' <= c && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		f.lower = append(f.lower, c)
-	}
+	f.lower = appendLower(f.lower[:0], rest)
 	low := f.lower
+	keep := 0
 	for {
 		i := bytes.Index(low, f.id)
 		if i < 0 {
+			if !atEOF {
+				keep = heldSuffixLen(low, f.id)
+			}
 			break
 		}
 		end := i + len(f.id)
-		// Up to two more bytes tell "/", `\/` and a bare ID apart.
-		if !atEOF && len(rest)-end < 2 && bytes.HasPrefix([]byte(`\/`), rest[end:]) {
+		n, undecided := f.routedLen(low[end:])
+		if undecided && !atEOF {
+			// Too few bytes yet to tell the routed model from another ID.
+			keep = len(low) - i
 			break
 		}
 		f.out = append(f.out, rest[:i]...)
-		switch {
-		case bytes.HasPrefix(rest[end:], []byte("/")):
-			end++
-		case bytes.HasPrefix(rest[end:], []byte(`\/`)):
-			end += 2
-		default:
-			f.out = append(f.out, f.model...)
-		}
-		rest, low = rest[end:], low[end:]
-	}
-	keep := 0
-	if !atEOF {
-		keep = heldSuffixLen(low, f.held)
+		f.out = append(f.out, f.name...)
+		rest, low = rest[end+n:], low[end+n:]
 	}
 	f.out = append(f.out, rest[:len(rest)-keep]...)
 	// rest is the tail of pending; copy moves it to the front in place.
 	f.pending = f.pending[:copy(f.pending, rest[len(rest)-keep:])]
+}
+
+// routedLen is the length of the routed model that tail starts with, or 0.
+// undecided is true while tail is a proper prefix of one.
+func (f *functionIDFilter) routedLen(tail []byte) (n int, undecided bool) {
+	for _, r := range f.routed {
+		if bytes.HasPrefix(tail, r) {
+			return len(r), false
+		}
+		if len(tail) < len(r) && bytes.HasPrefix(r, tail) {
+			undecided = true
+		}
+	}
+	return 0, undecided
 }
 
 // heldSuffixLen is the length of the longest suffix of data that is a proper

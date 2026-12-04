@@ -422,9 +422,6 @@
             "minimal"
           ]
         },
-        "hideFunctionIDInResponses": {
-          "type": "boolean"
-        },
         "chatCompletions": {
           "$ref": "#/definitions/openAIStickyEndpointRoutes"
         },
@@ -497,6 +494,9 @@
           "type": "string"
         },
         "tooManyRequestsMessage": {
+          "type": "string"
+        },
+        "overrideName": {
           "type": "string"
         },
         "shadowModelName": {

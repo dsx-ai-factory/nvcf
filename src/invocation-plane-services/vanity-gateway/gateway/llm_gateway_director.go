@@ -45,10 +45,12 @@ type LLMGatewayRequest struct {
 	CustomHeaders  config.CustomHeaders
 	EOL            time.Time
 	OfflineMessage string
-	// HideFunctionID, when set, is taken out of the response body, and a bare
-	// one becomes PublicModel.
+	// HideFunctionID, when set, is taken out of the response body: the routed
+	// HideFunctionID/PublicModel, and any other HideFunctionID, becomes
+	// OverrideName.
 	HideFunctionID string
 	PublicModel    string
+	OverrideName   string
 }
 
 func NewLLMGatewayDirector(endpoint string, transport http.RoundTripper) (*LLMGatewayDirector, error) {
@@ -135,7 +137,7 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 					return fmt.Errorf("LLM Gateway response is encoded; cannot hide the function ID: content-encoding %q, function %s", encoding, id)
 				}
 			}
-			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel)
+			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel, target.OverrideName)
 			resp.ContentLength = -1
 			resp.Header.Del("Content-Length")
 			return modify(resp)

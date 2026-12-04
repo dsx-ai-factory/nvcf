@@ -38,12 +38,15 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-const routedModelJSON = `"model":"` + llmFunctionID + "/" + publicModel + `"`
+const (
+	routedModelJSON = `"model":"` + llmFunctionID + "/" + publicModel + `"`
+	// overrideModel differs from publicModel, so a test sees which one it got.
+	overrideModel = "nvidia/llama-3.3-70b"
+)
 
 func hiddenMappings(entry config.ModelFunctionDetails) *config.GatewayConfig {
-	mappings := llmMappings(entry)
-	mappings.OpenAI.HideFunctionIDInResponses = true
-	return mappings
+	entry.OverrideName = overrideModel
+	return llmMappings(entry)
 }
 
 // serveHidden sends one chat completion through the gateway to an upstream
@@ -70,7 +73,7 @@ func TestOpenAIDirector_HideFunctionIDNonStreamed(t *testing.T) {
 	}, nil)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, `{"id":"x","model":"`+publicModel+`"}`, rec.Body.String())
+	assert.Equal(t, `{"id":"x","model":"`+overrideModel+`"}`, rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
 	assert.NotEqual(t, strconv.Itoa(len(upstreamBody)), rec.Header().Get("Content-Length"))
 }
@@ -85,8 +88,8 @@ func TestOpenAIDirector_HideFunctionIDStreamed(t *testing.T) {
 	}, nil)
 
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
-	assert.Contains(t, rec.Body.String(), `"model":"`+publicModel+`","n":2`)
-	assert.Contains(t, rec.Body.String(), "function "+publicModel+" unavailable")
+	assert.Contains(t, rec.Body.String(), `"model":"`+overrideModel+`","n":2`)
+	assert.Contains(t, rec.Body.String(), "function "+overrideModel+" unavailable")
 }
 
 func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
@@ -120,7 +123,7 @@ func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
 	reader := bufio.NewReader(resp.Body)
 	line, err := reader.ReadString('\n')
 	require.NoError(t, err)
-	assert.Equal(t, `data: {"model":"`+publicModel+`"}`+"\n", line, "first event must arrive, rewritten, before the upstream finishes")
+	assert.Equal(t, `data: {"model":"`+overrideModel+`"}`+"\n", line, "first event must arrive, rewritten, before the upstream finishes")
 }
 
 func TestOpenAIDirector_HideFunctionIDOn429(t *testing.T) {
@@ -173,9 +176,10 @@ func TestOpenAIDirector_HideFunctionIDSkipsAnthropicMessages(t *testing.T) {
 	upstream := captureServer(t, requests, func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(upstreamBody))
 	})
+	// Config validation rejects overrideName here; the director must still
+	// leave native Anthropic responses alone.
 	mappings := hiddenMappings(llmModelEntry())
-	mappings.OpenAI.ChatCompletions = nil
-	mappings.AnthropicMessages = map[string]config.ModelFunctionDetails{"llm": llmModelEntry()}
+	mappings.AnthropicMessages, mappings.OpenAI.ChatCompletions = mappings.OpenAI.ChatCompletions, nil
 	rec := httptest.NewRecorder()
 	openAIMux(t, mappings, "http://nvcf.invalid", upstream.URL).
 		ServeHTTP(rec, openAIRequest(t, "/v1/messages", `{"model":"`+publicModel+`"}`))
@@ -234,22 +238,23 @@ func serveChunks(t *testing.T, chunks []string, readErr error) *httptest.Respons
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	_ = director.ServeProxy(LLMGatewayRequest{HideFunctionID: llmFunctionID, PublicModel: publicModel}, rec, req)
+	_ = director.ServeProxy(LLMGatewayRequest{HideFunctionID: llmFunctionID, PublicModel: publicModel, OverrideName: overrideModel}, rec, req)
 	return rec
 }
 
 // hiddenBodies maps an upstream body to what the caller receives.
 var hiddenBodies = map[string][2]string{
-	"prefixed":       {routedModelJSON, `"model":"` + publicModel + `"`},
-	"escaped slash":  {`"model":"` + llmFunctionID + `\/` + publicModel + `"`, `"model":"` + publicModel + `"`},
-	"upper prefixed": {strings.ToUpper(llmFunctionID) + "/" + publicModel, publicModel},
-	"bare":           {"function " + llmFunctionID + " unavailable", "function " + publicModel + " unavailable"},
-	"upper bare":     {"function " + strings.ToUpper(llmFunctionID) + " unavailable", "function " + publicModel + " unavailable"},
-	"bare at EOF":    {"id " + llmFunctionID, "id " + publicModel},
-	"bare then bs":   {llmFunctionID + `\n`, publicModel + `\n`},
-	"two in one":     {llmFunctionID + "/a " + llmFunctionID + "/b", "a b"},
-	"partial only":   {llmFunctionID[:5] + " end", llmFunctionID[:5] + " end"},
-	"no match":       {"data: {\"x\":1}\n\n", "data: {\"x\":1}\n\n"},
+	"routed":        {routedModelJSON, `"model":"` + overrideModel + `"`},
+	"escaped slash": {`"model":"` + llmFunctionID + `\/` + strings.ReplaceAll(publicModel, "/", `\/`) + `"`, `"model":"` + overrideModel + `"`},
+	"upper routed":  {strings.ToUpper(llmFunctionID + "/" + publicModel), overrideModel},
+	"routed cut":    {llmFunctionID + "/meta", overrideModel + "/meta"},
+	"other path":    {"functions/" + llmFunctionID + "/versions/v1", "functions/" + overrideModel + "/versions/v1"},
+	"bare":          {"function " + llmFunctionID + " unavailable", "function " + overrideModel + " unavailable"},
+	"upper bare":    {"function " + strings.ToUpper(llmFunctionID) + " unavailable", "function " + overrideModel + " unavailable"},
+	"bare then bs":  {llmFunctionID + `\n`, overrideModel + `\n`},
+	"two in one":    {llmFunctionID + "/" + publicModel + " " + llmFunctionID, overrideModel + " " + overrideModel},
+	"partial only":  {llmFunctionID[:5] + " end", llmFunctionID[:5] + " end"},
+	"no match":      {"data: {\"x\":1}\n\n", "data: {\"x\":1}\n\n"},
 }
 
 func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamReads(t *testing.T) {
@@ -263,14 +268,15 @@ func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamReads(t *testing.T) {
 }
 
 func TestOpenAIDirector_HideFunctionIDMidStreamErrorNoPartialID(t *testing.T) {
-	for i := 1; i < len(llmFunctionID); i++ {
-		rec := serveChunks(t, []string{"data: ok\n\n", "data: " + llmFunctionID[:i]}, errors.New("connection reset"))
-		assert.Equal(t, "data: ok\n\ndata: ", rec.Body.String(), "partial ID of length %d", i)
+	routed := llmFunctionID + "/" + publicModel
+	for i := 1; i < len(routed); i++ {
+		rec := serveChunks(t, []string{"data: ok\n\n", "data: " + routed[:i]}, errors.New("connection reset"))
+		assert.Equal(t, "data: ok\n\ndata: ", rec.Body.String(), "partial routed model of length %d", i)
 	}
 }
 
-func TestFunctionIDFilterEscapesPublicModel(t *testing.T) {
-	f := newFunctionIDFilter(io.NopCloser(strings.NewReader(`{"error":"`+llmFunctionID+` down"}`)), llmFunctionID, `a"b\c`)
+func TestFunctionIDFilterEscapesOverrideName(t *testing.T) {
+	f := newFunctionIDFilter(io.NopCloser(strings.NewReader(`{"error":"`+llmFunctionID+` down"}`)), llmFunctionID, publicModel, `a"b\c`)
 	defer f.Close()
 	out, err := io.ReadAll(f)
 	require.NoError(t, err)

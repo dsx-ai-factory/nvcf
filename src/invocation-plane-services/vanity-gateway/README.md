@@ -261,6 +261,7 @@ v2config:
 | `eol` | No | RFC3339 timestamp. Future dates add a `Deprecation` header; past dates return `410 Gone` and hide the model from `/v1/models`. |
 | `offlineMessage` | No | Non-empty value returns `503 Service Unavailable` with this message. |
 | `tooManyRequestsMessage` | No | Message appended to upstream `429 Too Many Requests` responses for this model. Recognizes an OpenAI error object, an RFC 7807 problem document, and a bare `{"message": "..."}`. Any other body is returned unchanged. Rejected on the decision routes. |
+| `overrideName` | No | LLM models only. Responses show this name in place of `functionID/modelName` and any other function ID. See [LLM Function Models](#llm-function-models). |
 | `shadows` | No | List of per-target shadow configs. It must be a list; `null` is rejected, and so is `null` for any field inside an entry. It cannot be combined with any legacy top-level shadow field. Not supported for multipart image edit or variation endpoints. |
 | `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. Every caller of the primary model must be able to invoke the target function with the credential header it sent, because a copy carries the caller's credentials. See Shadow Traffic Support. |
 | `shadows[].percentage` | No | Percentage of primary requests sent to this target, from `1` to `100`. Defaults to `100`. |
@@ -487,35 +488,40 @@ the model it was given, so the `model` field of the response, and of every
 streamed chunk, carries `functionID/modelName` back to the caller.
 `/v1/responses` and `/v1/embeddings` return the public model name instead.
 
-To keep function IDs out of responses on a host, set
-`hideFunctionIDInResponses: true` under `openai`:
+To keep the function ID out of a model's responses, set `overrideName` on it:
 
 ```yaml
 v2config:
   openai:
     host: api.example.com
-    hideFunctionIDInResponses: true
+    chatCompletions:
+      meta_llama-3_3-70b:
+        modelName: meta/llama-3.3-70b
+        functionID: 00000000-0000-0000-0000-000000000001
+        functionType: LLM
+        overrideName: meta/llama-3.3-70b
 ```
 
-For LLM routes in `openai` sections, the gateway then filters every response
-body, streamed or not, as it passes through: `functionID/` and `functionID\/`
-are removed, so the routed model reads as the public name, and a bare
-`functionID`, for example in a relayed upstream error message, becomes the
-public model name, escaped for a JSON string. Any `functionID/` is removed, not
-only the one in the model, so an error path like `functions/<id>/versions/<vid>`
-reads `functions/versions/<vid>`; function version IDs are not hidden. Matching
-ignores ASCII case, and every LLM route's `functionID` in `openai` must then be
-a UUID, since the ID is replaced anywhere in the body, model output included.
-Streamed events are not delayed. Not filtered: `openai` routes without
-`functionType: LLM`, which go to NVCF directly, `anthropicMessages` and
-`typesafeSystemOne` routes, and response headers. A host that must never show a
-function ID needs every route on it to be an LLM route in `openai`. The response
-has no `Content-Length`, except
-a 429 whose message `tooManyRequestsMessage` extends. The gateway asks the LLM
-Gateway for `Accept-Encoding: identity`, so the response reaches the caller
-uncompressed; an encoded upstream response that cannot be filtered gets 502
-instead of passing through. The option is off by default, and a gateway image
-without it ignores the key.
+The request does not change: it still reaches the LLM Gateway as
+`functionID/modelName`. Every response body for the model, streamed or not, is
+filtered on its way to the caller:
+
+- `functionID/modelName`, also with every `/` sent as `\/`, becomes `overrideName`.
+- Any other `functionID`, for example in a relayed upstream error message, also
+  becomes `overrideName`. A path like `functions/<id>/versions/<vid>` reads
+  `functions/<overrideName>/versions/<vid>`; version IDs are not hidden.
+- `overrideName` goes in escaped for a JSON string. Matching ignores ASCII case.
+- Only LLM models in `openai` sections accept the field, and their `functionID`
+  must be a UUID, since it is replaced anywhere in the body, model output included.
+- Streamed events are not delayed. The response has no `Content-Length`, except a
+  429 whose message `tooManyRequestsMessage` extends.
+- The gateway asks the LLM Gateway for `Accept-Encoding: identity`, so the
+  response reaches the caller uncompressed. An encoded upstream response that
+  cannot be filtered gets 502 instead of passing through.
+- Response headers are not filtered. Models without `functionType: LLM` go to
+  NVCF directly and cannot be filtered.
+- A gateway image without the field ignores it, so the ID shows until the image
+  is updated.
 
 `function-id`, `function-version-id`, and `nvcf-function-id` are stripped from
 these requests. The LLM Gateway resolves the function from the model, so the

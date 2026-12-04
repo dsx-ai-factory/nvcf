@@ -102,7 +102,6 @@ type ModelDirector struct {
 	sections      []endpointModelMapping // every model section with its path, in listing order
 
 	minimalModelDiscovery bool // modelDiscoveryFormat minimal: the list carries no object
-	hideFunctionID        bool // openai.hideFunctionIDInResponses
 
 	// Cache for filtered models
 	filteredModelsCache        []ModelInfo
@@ -147,6 +146,7 @@ type FunctionInfo struct {
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
+	overrideName           string
 }
 
 func (f FunctionInfo) targetsLLMGateway() bool {
@@ -219,6 +219,7 @@ type ModelNameToFunctionIdVersionId struct {
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
+	OverrideName           string
 }
 
 type openAIRequestBody struct {
@@ -342,6 +343,7 @@ func buildModelMapping(
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
+			overrideName:           entry.OverrideName,
 		}
 
 		// build the modelInfo list and modelName to modelInfo map
@@ -504,7 +506,6 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 	}
 	d.sections = endpoints
 	d.minimalModelDiscovery = minimal
-	d.hideFunctionID = mapping.OpenAI.HideFunctionIDInResponses
 	d.privateIndex = indexPrivateModels(allPrivateModels, d.allMappings()...)
 	return d, nil
 }
@@ -591,6 +592,7 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
+			OverrideName:           entry.OverrideName,
 		}
 	}
 
@@ -1109,12 +1111,13 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 		EOL:            resolved.functionInfo.eol,
 		OfflineMessage: resolved.functionInfo.offlineMessage,
 	}
-	// The option is under openai, so native Anthropic and SystemOne routes,
-	// which share this director, keep their responses as they are.
-	if protocol := requestProtocol(resolved.request); d.hideFunctionID &&
+	// overrideName is an openai option, so native Anthropic and SystemOne
+	// requests, which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); resolved.functionInfo.overrideName != "" &&
 		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
 		target.HideFunctionID = resolved.functionInfo.functionId
 		target.PublicModel = resolved.modelName
+		target.OverrideName = resolved.functionInfo.overrideName
 	}
 	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
