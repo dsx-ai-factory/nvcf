@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 {{- if .Values.agent.enabled }}
-{{- /* Validates agent.dataRoot even when every per-path key is set. */ -}}
-{{- $_ := include "nvsnap.agent.dataRoot" . }}
+{{- /* Validates agent.dataRoot, when set, even when every per-path key is set. */ -}}
+{{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataRoot" (dict "root" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -100,14 +100,6 @@ spec:
             # for the capture-write writer Job. MUST match the hostPath
             # mount below.
             - --checkpoint-host-dir={{ include "nvsnap.agent.checkpointsPath" . }}
-            # Data on the image filesystem guard (internal/agent/data_fs_guard.go):
-            # the agent stays not ready, and runs nothing, while a data
-            # directory shares a filesystem with the runtime's image storage
-            # on a node whose kubelet volume is separate.
-            - --image-storage-dir={{ .Values.agent.hostPaths.containerdStorage }}
-            {{- if .Values.agent.allowDataOnImageFs }}
-            - --allow-data-on-image-fs
-            {{- end }}
             {{- with .Values.agent.rails }}
             {{- if .enabled }}
             # Rails tier of the restore fetch (templates/rails.yaml).
@@ -352,6 +344,16 @@ spec:
             # unset, the agent assumes the old /var/lib/containerd default.
             - name: NVSNAP_CHECKPOINT_HOST_PATH
               value: {{ include "nvsnap.agent.checkpointsPath" . | quote }}
+            # Data on the image filesystem guard (internal/agent/data_fs_guard.go):
+            # the agent stays not ready, and runs nothing, while a data
+            # directory shares a filesystem with the runtime's image storage
+            # on a node whose kubelet volume is separate. Env, not flags: an
+            # agent image older than the guard ignores them instead of
+            # exiting on an unknown flag.
+            - name: NVSNAP_IMAGE_STORAGE_DIR
+              value: {{ .Values.agent.hostPaths.containerdStorage | quote }}
+            - name: NVSNAP_ALLOW_DATA_ON_IMAGE_FS
+              value: {{ .Values.agent.allowDataOnImageFs | default false | toString | quote }}
             - name: PATH
               value: "/criu-bundle:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             {{- $method := .Values.agent.captureMethod | default "cachedir" }}
@@ -476,20 +478,20 @@ spec:
               mountPath: /etc/nvsnap/webhook
               readOnly: true
             {{- end }}
+          # Liveness is TCP: an agent the startup guard blocks keeps serving
+          # (its /health fails), so it is not restarted in a loop. Readiness
+          # is /health, which every agent image serves, so an image older
+          # than the guard still becomes ready.
           livenessProbe:
-            httpGet:
-              path: /health
+            tcpSocket:
               port: 8081
             initialDelaySeconds: 10
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 10
-          # /ready fails while the agent refuses to run because its data is on
-          # the image filesystem; /health (liveness) does not, so the pod
-          # stays up, not ready, instead of restarting in a loop.
           readinessProbe:
             httpGet:
-              path: /ready
+              path: /health
               port: 8081
             initialDelaySeconds: 5
             periodSeconds: 10

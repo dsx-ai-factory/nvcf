@@ -7,6 +7,8 @@
 # (docs/operate/INSTALL.md, "Node data paths"). scripts/test-helm-chart.sh
 # renders this file and fails if a data path lands outside /var/lib/kubelet.
 agent:
+  # Checked against the nodes' disks first (INSTALL.md, Node data paths).
+  dataRoot: /var/lib/kubelet/nvsnap
   runtime: containerd
   hostPaths:
     containerdSock: /run/containerd/containerd.sock

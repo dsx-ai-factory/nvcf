@@ -179,8 +179,8 @@ agent:
   # enabled with mode required; not with modelVolume.
   nodeModelCache:
     enabled: false
-    # Host directory of the cache. Empty = <agent.dataRoot>/model-cache, on
-    # the kubelet volume; set it only to keep an existing cluster's path.
+    # Host directory of the cache. Empty = <agent.dataRoot>/model-cache; set
+    # it only to keep an existing cluster's path.
     root: ""
     # Most of root's filesystem the cache may use, in percent. 10% of the
     # filesystem always stays free.
@@ -262,17 +262,21 @@ agent:
   runtime: containerd
 
   # Node directory every nvsnap data directory derives from: checkpoints,
-  # cache, models, overlays, staging and model-cache under it. On the kubelet
-  # volume, for containerd and CRI-O alike, never on the runtime's image
-  # filesystem (/var/lib/containerd, /var/lib/containers): image pulls and
-  # nvsnap's writes would share one disk, and filling it (a restore copies
-  # hundreds of GB) puts the node in DiskPressure, which evicts the agent.
-  # Point it at a dedicated local NVMe mount if the node has one. The
+  # cache, models, overlays, staging and model-cache under it. Required,
+  # with no default, so that an upgrade never moves a cluster's bulk data by
+  # itself. Before setting it, check the nodes' disks (findmnt; see
+  # docs/operate/INSTALL.md, "Node data paths"): it must not be on the
+  # runtime's image filesystem (/var/lib/containerd, /var/lib/containers),
+  # where image pulls and nvsnap's writes would share one disk and filling it
+  # (a restore copies hundreds of GB) puts the node in DiskPressure, which
+  # evicts the agent; and it should be on the node's large local disk.
+  # /var/lib/kubelet/nvsnap keeps it on the kubelet volume; a dedicated local
+  # NVMe mount is better where the kubelet volume is a small boot disk. The
   # hostPaths.* data keys and nodeModelCache.root override one path each;
-  # empty derives it from here. Changing this or those keys on a running
-  # cluster orphans what the old paths hold: see docs/operate/INSTALL.md,
-  # "Node data paths".
-  dataRoot: /var/lib/kubelet/nvsnap
+  # when all are set, dataRoot is not needed. Changing where data lives on a
+  # running cluster orphans what the old paths hold: see "Moving data" in
+  # the same document.
+  dataRoot: ""
   # Escape hatch for dev setups only. False: the chart refuses a dataRoot
   # under the image storage, and the agent stays not ready, running nothing,
   # while a data directory is on the image filesystem of a node whose

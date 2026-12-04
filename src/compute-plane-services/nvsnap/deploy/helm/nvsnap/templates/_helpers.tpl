@@ -155,20 +155,31 @@ imagePullSecrets:
 {{- end }}
 
 {{- /* nvsnap node data paths. Every directory nvsnap writes bulk data to
-       on a node derives from agent.dataRoot, on the kubelet volume
-       (/var/lib/kubelet/nvsnap by default, whatever the runtime). It
-       never goes on the container runtime's image filesystem
+       on a node derives from agent.dataRoot. It has no default: the
+       operator sets it after checking the node's disks
+       (docs/operate/INSTALL.md, "Node data paths"), so that an upgrade never
+       moves a cluster's bulk data by itself (containerd's root is often the
+       large local NVMe and /var/lib/kubelet a small boot disk). It must
+       never be the container runtime's image filesystem
        (/var/lib/containerd, /var/lib/containers): image pulls and these
        writes then share one disk, and filling it puts the node in
        DiskPressure, which evicts the agent (CRI-O GB300, 634 GB restore
        copies on the 4 TB image volume). A per-path key, when set, still
-       wins, so a cluster that sets explicit paths renders as before; the
-       agent refuses to become ready if one of them is on the image
-       filesystem of a node whose kubelet volume is separate
-       (internal/agent/data_fs_guard.go), unless agent.allowDataOnImageFs.
-       scripts/test-helm-chart.sh, check 8, holds the chart to this. */ -}}
+       wins and needs no dataRoot, so a cluster that sets explicit paths,
+       or an upgrade with --reuse-values (which carries the previous chart's
+       default paths), renders as before; the agent then refuses to become
+       ready if one of them is on the image filesystem of a node whose
+       kubelet volume is separate (internal/agent/data_fs_guard.go), unless
+       agent.allowDataOnImageFs. scripts/test-helm-chart.sh, check 8, holds
+       the chart to this. */ -}}
 {{- define "nvsnap.agent.dataRoot" -}}
-{{- $root := required "agent.dataRoot is required: the node directory all nvsnap data derives from, e.g. /var/lib/kubelet/nvsnap" .Values.agent.dataRoot | trimSuffix "/" -}}
+{{- $root := required "agent.dataRoot is required: the node directory all nvsnap data derives from. Check the nodes' disks first (docs/operate/INSTALL.md, Node data paths); /var/lib/kubelet/nvsnap keeps it on the kubelet volume" .Values.agent.dataRoot | trimSuffix "/" -}}
+{{- include "nvsnap.agent.validateDataRoot" (dict "root" $root "Values" .Values) -}}
+{{- $root -}}
+{{- end }}
+
+{{- define "nvsnap.agent.validateDataRoot" -}}
+{{- $root := .root -}}
 {{- if not (hasPrefix "/" $root) -}}
 {{- fail (printf "agent.dataRoot must be an absolute path, got %q" $root) -}}
 {{- end -}}
@@ -176,33 +187,38 @@ imagePullSecrets:
 {{- $storage := .Values.agent.hostPaths.containerdStorage | default "" | trimSuffix "/" -}}
 {{- range $img := list "/var/lib/containerd" "/var/lib/containers" $storage -}}
 {{- if and $img (or (eq $root $img) (hasPrefix (printf "%s/" $img) $root)) -}}
-{{- fail (printf "agent.dataRoot %q is on the container runtime's image storage (%s); keep nvsnap data on the kubelet volume (default /var/lib/kubelet/nvsnap), or set agent.allowDataOnImageFs=true for a dev setup" $root $img) -}}
+{{- fail (printf "agent.dataRoot %q is on the container runtime's image storage (%s); keep nvsnap data off it (e.g. /var/lib/kubelet/nvsnap, or a dedicated local disk), or set agent.allowDataOnImageFs=true for a dev setup" $root $img) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- $root -}}
+{{- end }}
+
+{{- /* A per-path key, else <dataRoot>/<sub>. if/else, not `default`:
+       default evaluates its fallback, which requires dataRoot. */ -}}
+{{- define "nvsnap.agent.dataPath" -}}
+{{- if .path -}}{{ .path }}{{- else -}}{{ printf "%s/%s" (include "nvsnap.agent.dataRoot" .ctx) .sub }}{{- end -}}
 {{- end }}
 
 {{- define "nvsnap.agent.checkpointsPath" -}}
-{{- .Values.agent.hostPaths.checkpoints | default (printf "%s/checkpoints" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.checkpoints "sub" "checkpoints" "ctx" .) -}}
 {{- end }}
 
 {{- define "nvsnap.agent.cachePath" -}}
-{{- .Values.agent.hostPaths.nvsnapCache | default (printf "%s/cache" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapCache "sub" "cache" "ctx" .) -}}
 {{- end }}
 
 {{- define "nvsnap.agent.stagingPath" -}}
-{{- .Values.agent.hostPaths.nvsnapStaging | default (printf "%s/staging" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapStaging "sub" "staging" "ctx" .) -}}
 {{- end }}
 
 {{- define "nvsnap.agent.overlaysPath" -}}
-{{- .Values.agent.hostPaths.nvsnapOverlays | default (printf "%s/overlays" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapOverlays "sub" "overlays" "ctx" .) -}}
 {{- end }}
 
 {{- define "nvsnap.agent.modelsPath" -}}
-{{- .Values.agent.hostPaths.nvsnapModels | default (printf "%s/models" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "ctx" .) -}}
 {{- end }}
 
 {{- define "nvsnap.agent.modelCachePath" -}}
-{{- (.Values.agent.nodeModelCache | default dict).root | default (printf "%s/model-cache" (include "nvsnap.agent.dataRoot" .)) -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" (.Values.agent.nodeModelCache | default dict).root "sub" "model-cache" "ctx" .) -}}
 {{- end }}
