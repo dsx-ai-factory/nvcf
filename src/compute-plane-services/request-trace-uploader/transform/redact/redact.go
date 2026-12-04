@@ -545,7 +545,8 @@ func (w *walker) mediaValueMarker(value *jsonvalue.Value, field string, mime mim
 // For audio, a "format" such as "wav" gives audio/wav. A hint that is not a
 // media type is treated as absent, so the marker never carries its text.
 //
-// raw is the first non-empty hint as sent, as the earlier uploader read it.
+// raw is the first non-empty hint as sent, as the earlier uploader read it,
+// unless a later key holds an audio or video type: then that one.
 func mimeHint(container *jsonvalue.Value, audio bool) mimeType {
 	out := mimeType{}
 	for _, key := range mimeHintKeys {
@@ -553,7 +554,9 @@ func mimeHint(container *jsonvalue.Value, audio bool) mimeType {
 		if !ok || text == "" {
 			continue
 		}
-		if out.raw == "" {
+		// The first key wins, as in the earlier uploader, but an audio or
+		// video type under a later key is not lost.
+		if out.raw == "" || (!namesAudioOrVideo(out.raw) && namesAudioOrVideo(text)) {
 			out.raw = text
 		}
 		if !out.set && isMediaType(text) {

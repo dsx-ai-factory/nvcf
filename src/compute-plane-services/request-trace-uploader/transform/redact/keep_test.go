@@ -557,3 +557,15 @@ func TestKeepRequestOnlyVetoesRequestBytesTheResponseSentAsAudio(t *testing.T) {
 		{"redacted", "audio", "response_media"}:       1,
 	})
 }
+
+// An audio type in any MIME key of a part marks it audio, whichever key is
+// read first for the marker.
+func TestKeepNeverKeepsAPartWithAnAudioTypeInAnyMIMEKey(t *testing.T) {
+	calls := 0
+	part := `{"type":"file","media_type":"image/png","mime_type":"audio/pcm","data":"data:image/png;base64,` + headerless.b64 + `"}`
+	got := Keep(decodeJSON(t, chat(part)), verifier(covered("screened", headerless), &calls), imagesOnly())
+	if got.Kept != 0 {
+		t.Fatalf("kept %d parts with an audio type", got.Kept)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 1})
+}
