@@ -162,7 +162,7 @@ binary.
 | `NVSNAP_CAPTURE_PLAN` |  | cmd/agent/capture_write.go |
 | `NVSNAP_CATALOG_URL` | yes | cmd/agent/main.go |
 | `NVSNAP_CHECKPOINT_HASH` |  | cmd/nvsnap-l2-wait/main.go |
-| `NVSNAP_CHECKPOINT_HOST_PATH` |  | internal/cuda/checkpoint.go |
+| `NVSNAP_CHECKPOINT_HOST_PATH` | yes | internal/cuda/checkpoint.go |
 | `NVSNAP_CRIU_CAPTURE_OPT_IN` | yes | cmd/agent/main.go |
 | `NVSNAP_CRIU_V2` |  | internal/agent/checkpoint_v2.go |
 | `NVSNAP_DEFAULT_CAPTURE_PATH` | yes | internal/agent/checkpoint.go, internal/agent/nim_backend.go |

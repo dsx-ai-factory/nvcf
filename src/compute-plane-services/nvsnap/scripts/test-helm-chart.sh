@@ -247,4 +247,103 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
+# 8. nvsnap host data never lands on the container runtime's image
+# filesystem (/var/lib/containerd for containerd, /var/lib/containers for
+# CRI-O). On a CRI-O GB300 cluster the chart put checkpoints under
+# /var/lib/containers, the 4 TB image volume; restore copies filled it, the
+# kubelet reported DiskPressure and evicted the agent mid-restore. Every data
+# path (hostPath volume, agent flag, env) derives from agent.dataRoot on the
+# kubelet volume, for the defaults and for both runtime examples. The node
+# bundle root (agent.l2.hostBundleRoot) is not bulk data: it holds the tools
+# and is left out on purpose (values.yaml says why).
+DATA_PATHS_CHECK='
+import sys, yaml
+root, want = sys.argv[1].rstrip("/") + "/", set(sys.argv[2].split(","))
+image_roots = ("/var/lib/containerd", "/var/lib/containers")
+volumes = {"checkpoints", "nvsnap-cache", "nvsnap-staging", "nvsnap-overlays",
+           "nvsnap-models", "nvsnap-model-cache"}
+flags = ("--checkpoint-host-dir=", "--rootfs-cache-dir=", "--overlay-root=",
+         "--model-volume-host-root=", "--node-model-cache-root=")
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+ds = [d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"]
+if len(ds) != 1:
+    sys.exit("want one nvsnap-agent DaemonSet, got %d" % len(ds))
+spec = ds[0]["spec"]["template"]["spec"]
+agent = [c for c in spec["containers"] if c["name"] == "agent"][0]
+paths, seen = [], set()
+for v in spec.get("volumes", []):
+    if v["name"] in volumes:
+        seen.add(v["name"])
+        paths.append(("volume " + v["name"], v["hostPath"]["path"]))
+for m in agent.get("volumeMounts", []):
+    # checkpoints is mounted at a fixed in-container path; the others at
+    # their host path, which kubelet and the webhook rely on.
+    if m["name"] in volumes and m["name"] != "checkpoints":
+        paths.append(("mount " + m["name"], m["mountPath"]))
+for a in agent.get("args", []):
+    for f in flags:
+        if a.startswith(f):
+            paths.append(("flag " + f.rstrip("="), a[len(f):]))
+for e in agent.get("env", []):
+    if e["name"] == "NVSNAP_CHECKPOINT_HOST_PATH":
+        paths.append(("env " + e["name"], e.get("value", "")))
+missing = want - seen
+if missing:
+    sys.exit("data volumes missing from the render (renamed? update this check): %s" % sorted(missing))
+bad = [(w, p) for w, p in paths
+       if not p.startswith(root) or p.startswith("/var/lib/kubelet/pods/")
+       or any(p == r or p.startswith(r + "/") for r in image_roots)]
+if bad:
+    sys.exit("nvsnap data paths outside %s or on the image filesystem:\n  %s"
+             % (root, "\n  ".join("%s: %s" % b for b in bad)))
+print("%d data paths under %s" % (len(paths), root))
+'
+EXAMPLES="$REPO_ROOT/deploy/helm/examples"
+BASE_VOLS=checkpoints,nvsnap-cache,nvsnap-staging,nvsnap-overlays
+check_data_paths() { # <name> <root> <volumes> [helm args...]
+  local name=$1 root=$2 vols=$3 out
+  shift 3
+  out=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "$@") \
+    || fail "$name: helm template failed"
+  python3 -c "$DATA_PATHS_CHECK" "$root" "$vols" <<<"$out" \
+    || fail "$name: nvsnap data must live under $root (agent.dataRoot), never on the image filesystem"
+}
+check_data_paths "default values" /var/lib/kubelet/nvsnap "$BASE_VOLS"
+check_data_paths "default values, every data feature on" /var/lib/kubelet/nvsnap \
+  "$BASE_VOLS,nvsnap-model-cache" \
+  --set agent.auth.enabled=true --set agent.auth.mode=required \
+  --set agent.nodeModelCache.enabled=true --set agent.nodeModelCache.singleFlight=true
+check_data_paths "CRI-O example" /var/lib/kubelet/nvsnap "$BASE_VOLS,nvsnap-model-cache" \
+  -f "$EXAMPLES/values-crio.yaml"
+check_data_paths "containerd example" /var/lib/kubelet/nvsnap "$BASE_VOLS,nvsnap-models" \
+  -f "$EXAMPLES/values-containerd.yaml"
+check_data_paths "agent.dataRoot moved" /mnt/nvme/nvsnap "$BASE_VOLS,nvsnap-model-cache" \
+  -f "$EXAMPLES/values-crio.yaml" --set agent.dataRoot=/mnt/nvme/nvsnap/
+# A dataRoot on the image filesystem, or relative, fails the render; the
+# escape hatch (dev setups) lets it through.
+for bad in /var/lib/containers/nvsnap /var/lib/containerd/nvsnap /var/lib/containers/storage/nvsnap var/lib/kubelet/nvsnap; do
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set "agent.dataRoot=$bad" 2>&1); then
+    fail "agent.dataRoot=$bad should fail the render but didn't"
+  fi
+  grep -q "agent.dataRoot" <<<"$OUT" || fail "agent.dataRoot=$bad failed the render for another reason: $OUT"
+done
+helm template "$RELEASE" "$CHART" --namespace "$NS" --set agent.dataRoot=/var/lib/containerd/nvsnap \
+  --set agent.allowDataOnImageFs=true >/dev/null \
+  || fail "agent.allowDataOnImageFs=true should let a dataRoot on the image filesystem render"
+# Backward compatibility: a cluster that sets a per-path key keeps that path
+# everywhere it is used; the paths it does not set derive from dataRoot.
+OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
+  --set agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
+  --set agent.nodeModelCache.root=/var/lib/containers/nvsnap-model-cache) \
+  || fail "explicit per-path overrides should still render"
+for want in '--checkpoint-host-dir=/var/lib/containers/nvsnap-checkpoints' \
+            'path: /var/lib/containers/nvsnap-checkpoints' \
+            'value: "/var/lib/containers/nvsnap-checkpoints"' \
+            '--node-model-cache-root=/var/lib/containers/nvsnap-model-cache' \
+            'path: /var/lib/containers/nvsnap-model-cache' \
+            '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache'; do
+  grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
+done
+pass "nvsnap data paths derive from agent.dataRoot on the kubelet volume (defaults, CRI-O and containerd examples); explicit per-path overrides still render"
+
 echo "OK — all helm chart checks passed"
