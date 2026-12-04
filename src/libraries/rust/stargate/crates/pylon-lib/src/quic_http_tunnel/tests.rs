@@ -549,11 +549,7 @@ fn pylon_otel_parent_attribute_uses_traceparent_header() {
 #[test]
 fn pylon_response_header_filter_strips_internal_headers_case_insensitively()
 -> std::result::Result<(), reqwest::header::InvalidHeaderName> {
-    for name in [
-        b"Connection".as_slice(),
-        b"X-Stargate-Retryable",
-        b"Location",
-    ] {
+    for name in [b"Connection".as_slice(), b"X-Stargate-Retryable"] {
         assert!(!should_forward_response_header(&HeaderName::from_bytes(
             name
         )?));
@@ -2216,17 +2212,15 @@ async fn quic_tunnel_follows_same_origin_redirects_with_the_request_body() {
     );
 }
 
-#[tokio::test]
-async fn quic_tunnel_strips_location_from_relayed_responses() {
+async fn relayed_location(status: StatusCode, request_id: &str) -> Option<HeaderValue> {
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|| async {
-            let mut response = Response::new(Body::from(r#"{"error":"bad"}"#));
-            *response.status_mut() = StatusCode::BAD_REQUEST;
-            response.headers_mut().insert(
-                "location",
-                HeaderValue::from_static("http://198.51.100.7/elsewhere"),
-            );
+        post(move || async move {
+            let mut response = Response::new(Body::from(r#"{"id":"created"}"#));
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert("location", HeaderValue::from_static("/v1/items/created"));
             response
         }),
     );
@@ -2235,13 +2229,37 @@ async fn quic_tunnel_strips_location_from_relayed_responses() {
         .send_json(
             "/v1/chat/completions",
             "model-a",
-            "req-location-stripped",
+            request_id,
             br#"{"messages":[],"stream":true}"#,
         )
         .await;
-    let response = tunnel.response(StatusCode::BAD_REQUEST).await;
-    assert!(response.headers.get("location").is_none());
-    assert_eq!(response.body, br#"{"error":"bad"}"#);
+    let response = tunnel.response(status).await;
+    assert_eq!(response.body, br#"{"id":"created"}"#);
+    response.headers.get("location").cloned()
+}
+
+#[tokio::test]
+async fn quic_tunnel_relays_location_on_non_redirect_responses() {
+    for (status, request_id) in [
+        (StatusCode::CREATED, "req-location-201"),
+        (StatusCode::ACCEPTED, "req-location-202"),
+    ] {
+        assert_eq!(
+            relayed_location(status, request_id).await,
+            Some(HeaderValue::from_static("/v1/items/created")),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_strips_location_from_relayed_3xx_responses() {
+    // 300 is not followed by clients or refused as a redirect, but a 3xx
+    // never carries a Location through the tunnel.
+    assert_eq!(
+        relayed_location(StatusCode::MULTIPLE_CHOICES, "req-location-300").await,
+        None
+    );
 }
 
 #[tokio::test]

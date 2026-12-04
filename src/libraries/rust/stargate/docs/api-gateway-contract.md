@@ -216,8 +216,8 @@ Stargate forwards upstream status, body, and allowed headers, then adds:
 Treat them as internal unless the public API chooses to expose them.
 
 Pylon follows model server redirects only within the model server's origin.
-It never relays a redirect status, and it drops `Location` from every relayed
-response.
+It never relays a redirect status or a `Location` on a `3xx` response. Other
+responses, such as `201 Created`, keep their `Location`.
 
 Every error that Stargate or Pylon generates carries
 `x-stargate-error-code`. A non-2xx response without it came from the model

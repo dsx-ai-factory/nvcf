@@ -1329,8 +1329,14 @@ pub(super) fn build_response_headers(
         }
     }
     let connection_headers = connection_header_names(response_headers);
+    // Redirect statuses are refused before relay. As defense in depth, no 3xx
+    // carries a Location through the tunnel, where a caller could follow it.
+    let drop_location = status.is_redirection();
     for (name, value) in response_headers {
-        if should_forward_response_header(name) && !connection_headers.contains(name) {
+        if should_forward_response_header(name)
+            && !connection_headers.contains(name)
+            && !(drop_location && name == LOCATION)
+        {
             header_frame.append(name, value.clone());
         }
     }
@@ -1588,11 +1594,8 @@ pub(super) fn should_forward_header(name: &HeaderName) -> bool {
         )
 }
 
-/// `Location` is dropped from every relayed response. It names an address on
-/// the model server's side of the tunnel, which callers cannot reach and
-/// must not be pointed at; redirects themselves never get this far.
 pub(super) fn should_forward_response_header(name: &HeaderName) -> bool {
-    !is_tunnel_control_header(name) && name != CONTENT_LENGTH && name != LOCATION
+    !is_tunnel_control_header(name) && name != CONTENT_LENGTH
 }
 
 fn is_tunnel_control_header(name: &HeaderName) -> bool {
