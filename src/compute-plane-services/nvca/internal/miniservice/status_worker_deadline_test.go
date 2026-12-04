@@ -1,0 +1,704 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package mscontroller
+
+import (
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice/chartcache"
+	nvcak8sutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
+)
+
+const deadlineTestNamespace = "test-deadline-ns"
+
+// notReadyPod returns a scheduled, running, initialized pod whose single container is running but not ready.
+// The pod started at started and its PodReady=False condition last transitioned at notReadySince. When
+// notReadySince equals started, the pod has never been ready.
+func notReadyPod(name, container string, restartPolicy corev1.RestartPolicy, started, notReadySince time.Time) *corev1.Pod {
+	return &corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: deadlineTestNamespace},
+		Spec: corev1.PodSpec{
+			RestartPolicy: restartPolicy,
+			Containers:    []corev1.Container{{Name: container}},
+		},
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodRunning,
+			StartTime: &metav1.Time{Time: started},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+				{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
+				{Type: corev1.ContainersReady, Status: corev1.ConditionFalse, Reason: "ContainersNotReady"},
+				{
+					Type:               corev1.PodReady,
+					Status:             corev1.ConditionFalse,
+					Reason:             "ContainersNotReady",
+					LastTransitionTime: metav1.Time{Time: notReadySince},
+				},
+			},
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  container,
+				Ready: false,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{
+					StartedAt: metav1.Time{Time: started},
+				}},
+			}},
+		},
+	}
+}
+
+// notReadyUtilsPod returns the utils pod built by notReadyPod.
+func notReadyUtilsPod(restartPolicy corev1.RestartPolicy, started, notReadySince time.Time) *corev1.Pod {
+	return notReadyPod(common.UtilsPodName, common.UtilsContainerName, restartPolicy, started, notReadySince)
+}
+
+// readyUtilsPod returns a running utils pod that has been ready since readySince.
+func readyUtilsPod(restartPolicy corev1.RestartPolicy, started, readySince time.Time) *corev1.Pod {
+	pod := notReadyUtilsPod(restartPolicy, started, readySince)
+	for i := range pod.Status.Conditions {
+		switch pod.Status.Conditions[i].Type {
+		case corev1.ContainersReady, corev1.PodReady:
+			pod.Status.Conditions[i].Status = corev1.ConditionTrue
+			pod.Status.Conditions[i].Reason = ""
+		}
+	}
+	pod.Status.ContainerStatuses[0].Ready = true
+	return pod
+}
+
+// statusCheck describes one status check of a MiniService in the deadline test namespace.
+type statusCheck struct {
+	// workerReadiness selects doStatusByWorkerReadiness instead of doStatusAggressive.
+	workerReadiness bool
+	// maxQueuedDuration makes the request a task when set.
+	maxQueuedDuration string
+	// pods are the live pods in the namespace, including the utils pod.
+	pods []*corev1.Pod
+	// renderedPods are the pods in pods that the workload chart rendered.
+	renderedPods []*corev1.Pod
+	// conditions are the MiniService conditions before the check.
+	conditions []metav1.Condition
+	now        time.Time
+}
+
+func (sc statusCheck) icmsRequest() *nvcav2beta1.ICMSRequest {
+	icmsReq := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "deadline-test-icms", Namespace: "nvcf-backend"},
+		Spec:       nvcav2beta1.ICMSRequestSpec{Action: common.RequestICMSInstances},
+	}
+	if sc.maxQueuedDuration != "" {
+		icmsReq.Spec.Action = common.RequestICMSInstancesForTask
+		icmsReq.Spec.CreationMsgInfo.TaskLaunchSpecification = &task.LaunchSpecification{
+			MaxQueuedDuration:  sc.maxQueuedDuration,
+			MaxRuntimeDuration: "PT8H",
+		}
+	}
+	return icmsReq
+}
+
+// newDeadlineTestReconciler returns a reconciler whose clock reads now and whose client holds the deadline test
+// namespace and pods.
+func newDeadlineTestReconciler(t *testing.T, now time.Time, pods ...*corev1.Pod) *Reconciler {
+	t.Helper()
+	objs := []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: deadlineTestNamespace}}}
+	for _, pod := range pods {
+		objs = append(objs, pod)
+	}
+	c, _ := newFakeClient(mgrScheme, objs...)
+	cache := chartcache.New(t.TempDir())
+	require.NoError(t, cache.Start(newTestContext()))
+
+	r := &Reconciler{
+		ControllerOptions:     ControllerOptions{K8sTimeConfig: (&nvcak8sutil.TimeConfig{}).Complete()},
+		Client:                c,
+		Decoder:               serializer.NewCodecFactory(mgrScheme).UniversalDeserializer(),
+		chartCache:            cache,
+		newPermissionsChecker: newFakePermissionsChecker,
+		now:                   func() time.Time { return now },
+	}
+	r.statusCheckers = r.makeStatusCheckers()
+	return r
+}
+
+func (sc statusCheck) run(t *testing.T) (*v1alpha1.MiniService, reconcile.Result, error) {
+	t.Helper()
+	ctx := newTestContext()
+	ms := &v1alpha1.MiniService{
+		ObjectMeta: metav1.ObjectMeta{Name: "deadline-test-ms", UID: "deadline-test-uid"},
+		Spec: v1alpha1.MiniServiceSpec{
+			Namespace:       deadlineTestNamespace,
+			ICMSRequestName: "deadline-test-icms",
+		},
+		Status: v1alpha1.MiniServiceStatus{
+			Phase:      v1alpha1.MiniServiceInstalled,
+			Conditions: sc.conditions,
+		},
+	}
+	if sc.workerReadiness {
+		ms.Spec.WorkloadConfig = &v1alpha1.WorkloadConfig{
+			FeatureFlags: map[string]bool{featureflag.StatusByWorkerReadiness: true},
+		}
+	}
+
+	r := newDeadlineTestReconciler(t, sc.now, sc.pods...)
+	rendered := make([]json.RawMessage, 0, len(sc.renderedPods))
+	for _, pod := range sc.renderedPods {
+		raw, err := json.Marshal(pod)
+		require.NoError(t, err)
+		rendered = append(rendered, raw)
+	}
+	renderedData, err := json.Marshal(rendered)
+	require.NoError(t, err)
+	require.NoError(t, r.saveRenderedData(ctx, ms, renderedData))
+
+	res, err := r.doStatus(ctx, ms, sc.icmsRequest())
+	return ms, res, err
+}
+
+// assertRequeueNear checks that the status check requeues for want from now. Stored pod times are truncated
+// to whole seconds, so the deadline can be up to a second earlier than requested.
+func assertRequeueNear(t *testing.T, want time.Duration, res reconcile.Result) {
+	t.Helper()
+	assert.Greater(t, res.RequeueAfter, want-2*time.Second, "requeued too early")
+	assert.LessOrEqual(t, res.RequeueAfter, want+2*time.Second, "requeued too late")
+}
+
+// TestDoStatusByWorkerReadiness_ScheduledWorkerIsStarting checks that a scheduled worker that is not ready
+// yet moves the MiniService to Starting with a message saying it is scheduled, without moving the transition
+// time of the WorkersHealthy condition that the pending timeout is measured from.
+func TestDoStatusByWorkerReadiness_ScheduledWorkerIsStarting(t *testing.T) {
+	now := time.Now()
+	waitingSince := metav1.NewTime(now.Add(-time.Hour))
+
+	ms, _, err := statusCheck{
+		workerReadiness: true,
+		pods:            []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, now.Add(-time.Minute), now.Add(-time.Minute))},
+		conditions: []metav1.Condition{{
+			Type:               v1alpha1.MiniServiceConditionWorkersHealthy,
+			Status:             metav1.ConditionFalse,
+			Reason:             v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
+			Message:            "Worker pod is not scheduled",
+			LastTransitionTime: waitingSince,
+		}},
+		now: now,
+	}.run(t)
+	require.NoError(t, err)
+
+	assert.Equal(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+	cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+	require.NotNil(t, cond)
+	assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+	assert.Contains(t, cond.Message, "Worker pod is scheduled, waiting on readiness")
+	assert.True(t, waitingSince.Equal(&cond.LastTransitionTime), "condition transition time moved")
+}
+
+// TestDoStatus_RequeuesAtWorkerDeadline checks that a status check that finds a pod that is not ready requeues
+// for the moment that pod's degradation deadline passes, when the pod is one the status path judges for
+// degradation. Otherwise a pod that stays not ready without changing is failed only at the next scheduling
+// requeue. For tasks, only the utils pod's deadline after it was ready is used.
+func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	wdp := timeConfig.WorkerDegradationTimeout
+	startup := timeConfig.WorkerStartupTimeout
+	schedulingTimeout := timeConfig.PodScheduledThreshold
+	now := time.Now()
+	started := now.Add(-time.Hour)
+	const taskMQD, taskMQDDuration = "PT24H", 24 * time.Hour
+
+	chartPod := func(notReadySince time.Time) *corev1.Pod {
+		return notReadyPod("chart-pod", "app", corev1.RestartPolicyAlways, started, notReadySince)
+	}
+	readyUtils := func() *corev1.Pod { return readyUtilsPod(corev1.RestartPolicyAlways, started, started) }
+	readyTaskUtils := func() *corev1.Pod { return readyUtilsPod(corev1.RestartPolicyNever, started, started) }
+
+	tests := []struct {
+		name         string
+		check        statusCheck
+		wantPhase    v1alpha1.MiniServicePhase
+		wantRequeue  time.Duration
+		wantCondType string
+	}{
+		{
+			name: "worker readiness, function worker not ready after being ready",
+			check: statusCheck{
+				workerReadiness: true,
+				pods:            []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-wdp+5*time.Minute))},
+			},
+			wantRequeue: 5 * time.Minute,
+		},
+		{
+			name: "worker readiness, function worker never ready",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways,
+					now.Add(-startup+3*time.Minute), now.Add(-startup+3*time.Minute))},
+			},
+			wantRequeue: 3 * time.Minute,
+		},
+		{
+			name: "worker readiness, function deadline after the scheduling requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods:            []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
+			},
+			wantRequeue: schedulingTimeout,
+		},
+		{
+			name: "worker readiness, task worker not ready after being ready",
+			check: statusCheck{
+				workerReadiness:   true,
+				maxQueuedDuration: taskMQD,
+				pods:              []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever, started, now.Add(-time.Minute))},
+			},
+			wantRequeue: wdp - time.Minute,
+		},
+		{
+			name: "worker readiness, task worker never ready gets no startup deadline",
+			check: statusCheck{
+				workerReadiness:   true,
+				maxQueuedDuration: taskMQD,
+				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever,
+					now.Add(-startup+3*time.Minute), now.Add(-startup+3*time.Minute))},
+			},
+			wantRequeue: taskMQDDuration,
+		},
+		{
+			name: "aggressive, function utils not ready after being ready",
+			check: statusCheck{
+				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-wdp+5*time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  5 * time.Minute,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, function chart pod never ready",
+			check: statusCheck{
+				pods:         []*corev1.Pod{readyUtils(), notReadyPod("chart-pod", "app", corev1.RestartPolicyAlways, now.Add(-startup+4*time.Minute), now.Add(-startup+4*time.Minute))},
+				renderedPods: []*corev1.Pod{notReadyPod("chart-pod", "app", corev1.RestartPolicyAlways, now.Add(-startup+4*time.Minute), now.Add(-startup+4*time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  4 * time.Minute,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, function chart pod not ready after being ready",
+			check: statusCheck{
+				pods:         []*corev1.Pod{readyUtils(), chartPod(now.Add(-wdp + 4*time.Minute))},
+				renderedPods: []*corev1.Pod{chartPod(now.Add(-wdp + 4*time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  4 * time.Minute,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, function pod the chart did not render",
+			check: statusCheck{
+				pods: []*corev1.Pod{
+					notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute)),
+					chartPod(now.Add(-wdp + 4*time.Minute)),
+				},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  schedulingTimeout,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, task utils not ready after being ready",
+			check: statusCheck{
+				maxQueuedDuration: taskMQD,
+				pods:              []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever, started, now.Add(-time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  wdp - time.Minute,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, task utils never ready gets no startup deadline",
+			check: statusCheck{
+				maxQueuedDuration: taskMQD,
+				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever,
+					now.Add(-startup+3*time.Minute), now.Add(-startup+3*time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  taskMQDDuration,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+		{
+			name: "aggressive, task chart pod keeps the scheduling requeue",
+			check: statusCheck{
+				maxQueuedDuration: taskMQD,
+				pods:              []*corev1.Pod{readyTaskUtils(), chartPod(now.Add(-wdp + 4*time.Minute))},
+				renderedPods:      []*corev1.Pod{chartPod(now.Add(-wdp + 4*time.Minute))},
+			},
+			wantPhase:    v1alpha1.MiniServiceStarting,
+			wantRequeue:  taskMQDDuration,
+			wantCondType: v1alpha1.MiniServiceConditionObjectsHealthy,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check.now = now
+			ms, res, err := tt.check.run(t)
+			require.NoError(t, err)
+
+			condType := tt.wantCondType
+			if condType == "" {
+				condType = v1alpha1.MiniServiceConditionWorkersHealthy
+			}
+			cond := meta.FindStatusCondition(ms.Status.Conditions, condType)
+			require.NotNil(t, cond)
+			assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+			if tt.wantPhase != "" {
+				assert.Equal(t, tt.wantPhase, ms.Status.Phase)
+			}
+			assertRequeueNear(t, tt.wantRequeue, res)
+		})
+	}
+}
+
+// TestDoStatus_FailsWorkerAtDeadline checks the status check that the deadline requeue runs: a worker past its
+// deadline fails as degraded, even when the health condition is older than the pending timeout, and a worker
+// that became ready before its deadline is running. In the aggressive path, a chart-rendered Pod past its
+// deadline fails the workload while utils is healthy. Task chart Pods get no deadline requeue, but any status
+// check that runs after their deadline still fails them as before.
+func TestDoStatus_FailsWorkerAtDeadline(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	wdp := timeConfig.WorkerDegradationTimeout
+	now := time.Now()
+	started := now.Add(-5 * time.Hour)
+	pastDeadline := now.Add(-wdp - time.Second)
+	// Older than MaxRunningTimeout, so a pending check would time out.
+	longAgo := metav1.NewTime(now.Add(-4 * time.Hour))
+	waiting := func(condType string) []metav1.Condition {
+		return []metav1.Condition{{
+			Type:               condType,
+			Status:             metav1.ConditionFalse,
+			Reason:             v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
+			LastTransitionTime: longAgo,
+		}}
+	}
+	expiredChartPod := func() *corev1.Pod {
+		return notReadyPod("chart-pod", "app", corev1.RestartPolicyAlways, started, pastDeadline)
+	}
+
+	tests := []struct {
+		name       string
+		check      statusCheck
+		condType   string
+		wantReason string
+		wantPhase  v1alpha1.MiniServicePhase
+		wantErr    bool
+	}{
+		{
+			name: "worker readiness, function past its deadline",
+			check: statusCheck{
+				workerReadiness: true,
+				pods:            []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, pastDeadline)},
+				conditions:      waiting(v1alpha1.MiniServiceConditionWorkersHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionWorkersHealthy,
+			wantReason: "WorkerTerminalBadState",
+			wantErr:    true,
+		},
+		{
+			name: "worker readiness, task past its deadline",
+			check: statusCheck{
+				workerReadiness:   true,
+				maxQueuedDuration: "PT24H",
+				pods:              []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever, started, pastDeadline)},
+				conditions:        waiting(v1alpha1.MiniServiceConditionWorkersHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionWorkersHealthy,
+			wantReason: "WorkerTerminalBadState",
+			wantErr:    true,
+		},
+		{
+			name: "aggressive, function past its deadline",
+			check: statusCheck{
+				pods:       []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, pastDeadline)},
+				conditions: waiting(v1alpha1.MiniServiceConditionObjectsHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionObjectsHealthy,
+			wantReason: v1alpha1.MiniServiceStatusReasonDegradedWorker,
+			wantErr:    true,
+		},
+		{
+			name: "aggressive, task past its deadline",
+			check: statusCheck{
+				maxQueuedDuration: "PT24H",
+				pods:              []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever, started, pastDeadline)},
+				conditions:        waiting(v1alpha1.MiniServiceConditionObjectsHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionObjectsHealthy,
+			wantReason: v1alpha1.MiniServiceStatusReasonDegradedWorker,
+			wantErr:    true,
+		},
+		{
+			name: "aggressive, function chart pod past its deadline with healthy utils",
+			check: statusCheck{
+				pods:         []*corev1.Pod{readyUtilsPod(corev1.RestartPolicyAlways, started, started), expiredChartPod()},
+				renderedPods: []*corev1.Pod{expiredChartPod()},
+				conditions:   waiting(v1alpha1.MiniServiceConditionObjectsHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionObjectsHealthy,
+			wantReason: v1alpha1.MiniServiceStatusReasonDegradedWorker,
+			wantErr:    true,
+		},
+		{
+			name: "aggressive, task chart pod past its deadline with healthy utils",
+			check: statusCheck{
+				maxQueuedDuration: "PT24H",
+				pods:              []*corev1.Pod{readyUtilsPod(corev1.RestartPolicyNever, started, started), expiredChartPod()},
+				renderedPods:      []*corev1.Pod{expiredChartPod()},
+				conditions:        waiting(v1alpha1.MiniServiceConditionObjectsHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionObjectsHealthy,
+			wantReason: v1alpha1.MiniServiceStatusReasonDegradedWorker,
+			wantErr:    true,
+		},
+		{
+			name: "worker readiness, function ready again before its deadline",
+			check: statusCheck{
+				workerReadiness: true,
+				pods:            []*corev1.Pod{readyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
+				conditions:      waiting(v1alpha1.MiniServiceConditionWorkersHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionWorkersHealthy,
+			wantReason: "WorkersReady",
+			wantPhase:  v1alpha1.MiniServiceRunning,
+		},
+		{
+			name: "aggressive, function ready again before its deadline",
+			check: statusCheck{
+				pods:       []*corev1.Pod{readyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
+				conditions: waiting(v1alpha1.MiniServiceConditionObjectsHealthy),
+			},
+			condType:   v1alpha1.MiniServiceConditionObjectsHealthy,
+			wantReason: "ObjectsReady",
+			wantPhase:  v1alpha1.MiniServiceRunning,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check.now = now
+			ms, res, err := tt.check.run(t)
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Zero(t, res.RequeueAfter)
+			}
+
+			cond := meta.FindStatusCondition(ms.Status.Conditions, tt.condType)
+			require.NotNil(t, cond)
+			assert.Equal(t, tt.wantReason, cond.Reason)
+			if tt.wantPhase != "" {
+				assert.Equal(t, tt.wantPhase, ms.Status.Phase)
+			}
+		})
+	}
+}
+
+// TestWaitingStatusRequeueAfter checks how the next status check is chosen from the scheduling requeue and the
+// degradation deadlines of the pods a status path judges.
+func TestWaitingStatusRequeueAfter(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	schedulingTimeout := timeConfig.PodScheduledThreshold
+	// Stored pod times are truncated to whole seconds, so start from a whole second to compare exact delays.
+	now := time.Now().Truncate(time.Second)
+	const taskMQD = 24 * time.Hour
+
+	utilsPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: common.UtilsPodName, Namespace: deadlineTestNamespace}}
+	chartPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chart-pod", Namespace: deadlineTestNamespace}}
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "chart-pod", Namespace: deadlineTestNamespace}}
+	withDeadline := func(obj client.Object, in time.Duration, kind nvcak8sutil.DegradationDeadlineKind) ObjectStatus {
+		return ObjectStatus{
+			Object:              obj,
+			Status:              statusStarting,
+			Pending:             true,
+			DegradationDeadline: &nvcak8sutil.DegradationDeadline{At: now.Add(in), Kind: kind},
+		}
+	}
+	const (
+		startupKind     = nvcak8sutil.DegradationDeadlineStartup
+		degradationKind = nvcak8sutil.DegradationDeadlineDegradation
+	)
+
+	tests := []struct {
+		name       string
+		task       bool
+		pods       []*corev1.Pod
+		candidates ObjectStatuses
+		want       time.Duration
+	}{
+		{
+			name: "no deadline keeps the scheduling requeue",
+			candidates: ObjectStatuses{{
+				Object: utilsPod, Status: statusStarting, Pending: true,
+			}},
+			want: schedulingTimeout,
+		},
+		{
+			name:       "deadline before the scheduling requeue",
+			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, degradationKind)},
+			want:       3*time.Minute + podDegradationRequeueSlack,
+		},
+		{
+			name: "earliest deadline wins",
+			candidates: ObjectStatuses{
+				withDeadline(utilsPod, 7*time.Minute, startupKind),
+				withDeadline(chartPod, 2*time.Minute, degradationKind),
+			},
+			want: 2*time.Minute + podDegradationRequeueSlack,
+		},
+		{
+			name:       "deadline after the scheduling requeue",
+			candidates: ObjectStatuses{withDeadline(utilsPod, schedulingTimeout+time.Minute, degradationKind)},
+			want:       schedulingTimeout,
+		},
+		{
+			name:       "deadline at the scheduling requeue",
+			candidates: ObjectStatuses{withDeadline(utilsPod, schedulingTimeout-podDegradationRequeueSlack, degradationKind)},
+			want:       schedulingTimeout,
+		},
+		{
+			name:       "deadline already passed requeues after the slack",
+			candidates: ObjectStatuses{withDeadline(utilsPod, -time.Minute, degradationKind)},
+			want:       podDegradationRequeueSlack,
+		},
+		{
+			name:       "deadline now requeues after the slack",
+			candidates: ObjectStatuses{withDeadline(utilsPod, 0, degradationKind)},
+			want:       podDegradationRequeueSlack,
+		},
+		{
+			name: "earlier unscheduled pod deadline wins",
+			pods: []*corev1.Pod{{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "unscheduled",
+					Namespace:         deadlineTestNamespace,
+					CreationTimestamp: metav1.NewTime(now.Add(-schedulingTimeout + 30*time.Second)),
+				},
+				Status: corev1.PodStatus{Phase: corev1.PodPending},
+			}},
+			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, degradationKind)},
+			want:       30*time.Second + podSchedulingRequeueSlack,
+		},
+		{
+			name: "child pod deadline is ignored",
+			candidates: ObjectStatuses{{
+				Object:       deployment,
+				Status:       statusStarting,
+				Pending:      true,
+				ChildObjects: ObjectStatuses{withDeadline(chartPod, 3*time.Minute, degradationKind)},
+			}},
+			want: schedulingTimeout,
+		},
+		{
+			name:       "task utils degradation deadline",
+			task:       true,
+			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, degradationKind)},
+			want:       3*time.Minute + podDegradationRequeueSlack,
+		},
+		{
+			name:       "task utils startup deadline is ignored",
+			task:       true,
+			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, startupKind)},
+			want:       taskMQD,
+		},
+		{
+			name:       "task chart pod deadline is ignored",
+			task:       true,
+			candidates: ObjectStatuses{withDeadline(chartPod, 3*time.Minute, degradationKind)},
+			want:       taskMQD,
+		},
+		{
+			name:       "task object named utils that is not a pod is ignored",
+			task:       true,
+			candidates: ObjectStatuses{withDeadline(&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: common.UtilsPodName}}, 3*time.Minute, degradationKind)},
+			want:       taskMQD,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newDeadlineTestReconciler(t, now, tt.pods...)
+			sc := statusCheck{}
+			if tt.task {
+				sc.maxQueuedDuration = "PT24H"
+			}
+			got := r.waitingStatusRequeueAfter(newTestContext(), deadlineTestNamespace, sc.icmsRequest(), tt.candidates)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestGetPodStatus_RecordsDegradationDeadline checks that only a running pod that is not ready and not degraded
+// carries its degradation deadline.
+func TestGetPodStatus_RecordsDegradationDeadline(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	wdp := timeConfig.WorkerDegradationTimeout
+	now := time.Now()
+	started := now.Add(-time.Hour)
+
+	t.Run("not ready after being ready", func(t *testing.T) {
+		notReadySince := now.Add(-time.Minute)
+		status := getPodStatus(notReadyUtilsPod(corev1.RestartPolicyAlways, started, notReadySince), timeConfig, time.Hour)
+		require.NotNil(t, status.DegradationDeadline)
+		assert.Equal(t, nvcak8sutil.DegradationDeadlineDegradation, status.DegradationDeadline.Kind)
+		assert.True(t, notReadySince.Add(wdp).Equal(status.DegradationDeadline.At))
+		assert.True(t, status.Pending)
+	})
+	t.Run("ready", func(t *testing.T) {
+		status := getPodStatus(readyUtilsPod(corev1.RestartPolicyAlways, started, started), timeConfig, time.Hour)
+		assert.Nil(t, status.DegradationDeadline)
+	})
+	t.Run("degraded", func(t *testing.T) {
+		status := getPodStatus(notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-wdp-time.Minute)), timeConfig, time.Hour)
+		assert.True(t, status.TerminalBad)
+		assert.Nil(t, status.DegradationDeadline)
+	})
+	t.Run("not initialized", func(t *testing.T) {
+		pod := notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))
+		for i := range pod.Status.Conditions {
+			if pod.Status.Conditions[i].Type == corev1.PodInitialized {
+				pod.Status.Conditions[i].Status = corev1.ConditionFalse
+			}
+		}
+		status := getPodStatus(pod, timeConfig, time.Hour)
+		assert.True(t, status.Pending)
+		assert.Nil(t, status.DegradationDeadline)
+	})
+}
