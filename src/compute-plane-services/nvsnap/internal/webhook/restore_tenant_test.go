@@ -238,7 +238,13 @@ func TestRestoreFrom_AutoUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(patches) == 0 {
-		t.Fatal("auto: expected the capture to be restored")
+	// A cold start also returns patches (the admitted configuration), so
+	// look for the capture itself: its hash is in the hostPath.
+	raw, err := json.Marshal(patches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), hash) {
+		t.Fatalf("auto: expected the capture to be restored; patches=%s", raw)
 	}
 }
