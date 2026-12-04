@@ -4,6 +4,7 @@
 package service
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -107,7 +108,16 @@ func (u *Uploader) serveExtra() func(context.Context) {
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		status := &statusWriter{ResponseWriter: w}
-		defer func() { u.recordExtraRequest(status.code(), time.Since(started)) }()
+		defer func() {
+			// A handler that panics, or returns cut off before it wrote
+			// anything, sends no response: count it as an error and let
+			// the panic go on to the server.
+			if p := recover(); p != nil {
+				u.recordExtraRequest("error", time.Since(started))
+				panic(p)
+			}
+			u.recordExtraRequest(status.class(r.Context()), time.Since(started))
+		}()
 		if !gate.enter() {
 			http.Error(status, "shutting down", http.StatusServiceUnavailable)
 			return
@@ -148,42 +158,76 @@ func (u *Uploader) serveExtra() func(context.Context) {
 
 // recordExtraRequest counts and times one request on the extension's
 // listener by status class.
-func (u *Uploader) recordExtraRequest(code int, took time.Duration) {
-	labels := telemetry.Labels{"status": strconv.Itoa(code/100) + "xx"}
+func (u *Uploader) recordExtraRequest(class string, took time.Duration) {
+	labels := telemetry.Labels{"status": class}
 	u.metrics.Add(telemetry.ExtraListenerRequests, 1, labels)
 	u.metrics.Observe(telemetry.ExtraListenerRequestDuration, took.Seconds(), labels)
 }
 
-// statusWriter remembers the final status a handler wrote.
+// statusWriter remembers the status the server commits for a request. It
+// keeps the writer's Flusher and Hijacker, so a handler that asserts them
+// works as without it, and ResponseController reaches the rest through
+// Unwrap.
 type statusWriter struct {
 	http.ResponseWriter
 	status int
 }
 
 func (w *statusWriter) WriteHeader(code int) {
-	if w.status == 0 && code >= http.StatusOK {
+	// 1xx codes other than 101 are interim; the final status follows.
+	if w.status == 0 && (code >= http.StatusOK || code == http.StatusSwitchingProtocols) {
 		w.status = code
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *statusWriter) Write(b []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
+	w.commit()
 	return w.ResponseWriter.Write(b)
+}
+
+// Flush commits an implicit 200, as the server does, then flushes.
+func (w *statusWriter) Flush() {
+	w.commit()
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Hijack hands the connection to the handler, which then owns the
+// response; it is counted as 101.
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hijacker, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err == nil && w.status == 0 {
+		w.status = http.StatusSwitchingProtocols
+	}
+	return conn, rw, err
 }
 
 // Unwrap lets http.ResponseController reach the connection's writer.
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// code is the status sent, or 200, which the server sends for a handler
-// that wrote nothing.
-func (w *statusWriter) code() int {
+func (w *statusWriter) commit() {
 	if w.status == 0 {
-		return http.StatusOK
+		w.status = http.StatusOK
 	}
-	return w.status
+}
+
+// class is the committed status class. A handler that wrote nothing gets
+// the server's implicit 200, unless its request was cut off, when nothing
+// is sent: error.
+func (w *statusWriter) class(ctx context.Context) string {
+	if w.status == 0 {
+		if ctx.Err() != nil {
+			return "error"
+		}
+		return "2xx"
+	}
+	return strconv.Itoa(w.status/100) + "xx"
 }
 
 // handlerGrace is how long a cut-off extension handler has to return.

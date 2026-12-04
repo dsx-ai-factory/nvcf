@@ -258,9 +258,10 @@ Rate, errors and duration of the export path:
   could not serve. The uploader keeps running without it.
 - `extra_listener_requests` (`status`) and
   `extra_listener_request.duration` (`status`), seconds: each request on an
-  extension's second listener by status class (`2xx` to `5xx`), including
-  the `503` a request gets once the listener stops admitting requests at
-  shutdown.
+  extension's second listener by status class (`1xx` to `5xx`, or `error`
+  when the handler panicked or was cut off before it sent anything),
+  including the `503` a request gets once the listener stops admitting
+  requests at shutdown.
 
 `prepare_duration`, `backend_call.duration` and
 `extra_listener_request.duration` buckets run from 5 ms to 1 hour; the

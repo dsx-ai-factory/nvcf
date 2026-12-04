@@ -141,7 +141,8 @@ const (
 	ExtraListenerFailures = "extra_listener_failures"
 	// ExtraListenerRequests and ExtraListenerRequestDuration count and time
 	// each request on a linked module's listener by status class (1xx to
-	// 5xx), including the 503 a request gets once the listener stops
+	// 5xx, or error when the handler panicked or was cut off before it sent
+	// anything), including the 503 a request gets once the listener stops
 	// admitting requests at shutdown: the rate, errors and duration of that
 	// path.
 	ExtraListenerRequests        = "extra_listener_requests"

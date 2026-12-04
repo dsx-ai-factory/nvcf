@@ -413,6 +413,20 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	mux.HandleFunc("GET /ok", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("GET /fail", func(w http.ResponseWriter, r *http.Request) { http.Error(w, "no", http.StatusInternalServerError) })
 	mux.HandleFunc("GET /plain", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	// A flush commits an implicit 200; the later 500 is never sent.
+	mux.HandleFunc("GET /flushed", func(w http.ResponseWriter, r *http.Request) {
+		_ = http.NewResponseController(w).Flush()
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("GET /flusher", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := w.(http.Flusher); !ok {
+			http.Error(w, "no flusher", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// An aborted handler sends no response.
+	mux.HandleFunc("GET /abort", func(w http.ResponseWriter, r *http.Request) { panic(http.ErrAbortHandler) })
 	health, _ := listen(t)
 	extra, extraURL := listen(t)
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
@@ -427,17 +441,23 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	go func() { defer close(exited); done <- uploader.Run(ctx) }()
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
-	for _, path := range []string{"/ok", "/fail", "/plain"} {
-		waitFor(t, "a response from "+path, func() bool {
-			resp, err := http.Get(extraURL + path)
-			if err != nil {
-				return false
-			}
+	waitFor(t, "the extension to serve", func() bool {
+		resp, err := http.Get(extraURL + "/ok")
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return true
+	})
+	// One connection per request, so the client never retries one the
+	// handler aborted.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	for _, path := range []string{"/fail", "/plain", "/flushed", "/flusher", "/abort"} {
+		if resp, err := client.Get(extraURL + path); err == nil {
 			resp.Body.Close()
-			return true
-		})
+		}
 	}
-	for status, want := range map[string]float64{"2xx": 2, "5xx": 1} {
+	for status, want := range map[string]float64{"2xx": 4, "5xx": 1, "error": 1} {
 		labels := telemetry.Labels{"status": status}
 		if got, _ := metrics.Value(telemetry.ExtraListenerRequests, labels); got != want {
 			t.Errorf("extra_listener_requests{status=%s} = %v, want %v", status, got, want)
