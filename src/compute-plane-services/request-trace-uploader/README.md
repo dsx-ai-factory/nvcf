@@ -386,7 +386,9 @@ extension can set any of:
   can lose it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
-  at shutdown. Each side prefix is a family of complete files, shipped and
+  at shutdown. A periodic flush still running when the listener stops is
+  cut off, so the last flush keeps its time; a task should keep what a
+  cut-off flush did not write. Each side prefix is a family of complete files, shipped and
   evicted like closed segments.
 
 `runner.WithSettings` declares the setting names an extension reads, so

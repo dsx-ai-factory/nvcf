@@ -869,3 +869,121 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 		t.Errorf("no bounded panic line naming the panic's type:\n%s", out)
 	}
 }
+
+// snapshotTask takes its pending records at the start of a flush and
+// writes them as a side file. Its first flush with records then waits for
+// its context to end, as one stuck on slow I/O does, and puts them back.
+type snapshotTask struct {
+	dir         string
+	mu          sync.Mutex
+	pending     []string
+	blocked     atomic.Bool
+	snapshotted chan struct{}
+}
+
+func (q *snapshotTask) add(line string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pending = append(q.pending, line)
+}
+
+func (q *snapshotTask) putBack(batch []string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pending = append(batch, q.pending...)
+}
+
+func (q *snapshotTask) Sweep(context.Context) error { return nil }
+
+func (q *snapshotTask) Flush(ctx context.Context) error {
+	q.mu.Lock()
+	batch := q.pending
+	q.pending = nil
+	q.mu.Unlock()
+	if len(batch) == 0 {
+		return nil
+	}
+	if q.blocked.CompareAndSwap(false, true) {
+		close(q.snapshotted)
+		<-ctx.Done()
+		q.putBack(batch)
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		q.putBack(batch)
+		return err
+	}
+	w, err := segment.NewSideWriter(q.dir, testSidePrefix)
+	if err != nil {
+		return err
+	}
+	raw := make([][]byte, 0, len(batch))
+	for _, line := range batch {
+		raw = append(raw, []byte(line))
+	}
+	_, err = w.Write(raw)
+	return err
+}
+
+func (q *snapshotTask) FlushInterval() time.Duration { return 20 * time.Millisecond }
+
+// A periodic flush stuck on slow I/O is cut off once the listener has
+// stopped, so the final flush keeps its time: a record acknowledged after
+// that flush took its batch still reaches a side file and is exported in
+// the drain, and so is the batch it put back.
+func TestAStuckPeriodicFlushLeavesTheFinalFlushItsTime(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	task := &snapshotTask{dir: spool.Dir, snapshotted: make(chan struct{})}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook/{id}", func(w http.ResponseWriter, r *http.Request) {
+		task.add(uploadertest.RequestEnd(r.PathValue("id"), 2))
+		w.WriteHeader(http.StatusNoContent)
+	})
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{
+		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+		Exports:         true,
+		MaxBatchFiles:   16,
+	})
+	exporter := newCapture(t, fake)
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, exporter, service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	post := func(id string) {
+		t.Helper()
+		resp, err := http.Post(extraURL+"/hook/"+id, "application/json", strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("%s: status %d, want 204", id, resp.StatusCode)
+		}
+	}
+	post("first-record")
+	select {
+	case <-task.snapshotted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no periodic flush took the first record")
+	}
+	post("second-record")
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	for _, id := range []string{"first-record", "second-record"} {
+		if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"`+id+`"`) }) {
+			t.Errorf("%s was not exported in the drain", id)
+		}
+	}
+}

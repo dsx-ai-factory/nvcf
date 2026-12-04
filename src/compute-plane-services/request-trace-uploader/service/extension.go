@@ -77,10 +77,12 @@ type SpoolTask interface {
 	// Sweep tidies what an earlier process left. It is called once, after
 	// the spool lock is held and before the first Flush.
 	Sweep(ctx context.Context) error
-	// Flush writes what is pending. Calls never overlap. The last one comes
-	// after the extension's listener stops and before the drain's final
-	// intake, without waiting for a backend call in progress; none comes
-	// after the spool is released.
+	// Flush writes what is pending. Calls never overlap. A periodic call
+	// still running when the extension's listener stops has its context
+	// ended, so it should keep what it did not write for the next call. The
+	// last one comes after that and before the drain's final intake,
+	// without waiting for a backend call in progress; none comes after the
+	// spool is released.
 	Flush(ctx context.Context) error
 	// FlushInterval is the time between Flush calls. It must be positive.
 	FlushInterval() time.Duration
@@ -322,16 +324,17 @@ func (w *statusWriter) class(closed bool) string {
 const handlerGrace = time.Second
 
 // stopExtension stops the extension's listener, letting its requests
-// finish within stopCtx, then waits for the flush loop and flushes its
-// spool task once more within flushCtx. It runs apart from the pipeline's
+// finish within stopCtx, then ends the flush loop, cutting off a periodic
+// flush still running, and flushes its spool task once more within
+// flushCtx. It runs apart from the pipeline's
 // join, so a backend call in progress does not hold it back, and the
 // returned channel closes when it is done.
-func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), flushLoop *sync.WaitGroup) <-chan struct{} {
+func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), endFlushLoop func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		stopExtra(stopCtx)
-		flushLoop.Wait()
+		endFlushLoop()
 		if u.ext.Spool != nil {
 			_ = u.flushSpool(flushCtx)
 		}

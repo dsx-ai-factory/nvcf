@@ -455,13 +455,21 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// It also runs once when the first scan has submitted what it found.
 	scanned := make(chan struct{})
 	// The flush loop is joined apart from the pipeline, so the final flush
-	// waits for it alone.
+	// waits for it alone. It has its own context, which ends once the
+	// listener has stopped, so a periodic flush stuck on slow I/O does not
+	// take the final flush's time.
 	var flushLoop, loops sync.WaitGroup
+	periodic, stopPeriodic := context.WithCancel(work)
+	defer stopPeriodic()
+	endFlushLoop := func() {
+		stopPeriodic()
+		flushLoop.Wait()
+	}
 	if u.ext.Spool != nil {
 		flushLoop.Add(1)
 		go func() {
 			defer flushLoop.Done()
-			u.loop(work, stop, u.ext.Spool.FlushInterval(), u.flushSpool, nil, nil)
+			u.loop(periodic, stop, u.ext.Spool.FlushInterval(), u.flushSpool, nil, nil)
 		}()
 	}
 	loops.Add(3)
@@ -492,7 +500,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 		defer cancel()
 		listenerCtx, stopListener := context.WithTimeout(flushCtx, 5*time.Second/2)
 		defer stopListener()
-		extDone := u.stopExtension(listenerCtx, flushCtx, stopExtra, &flushLoop)
+		extDone := u.stopExtension(listenerCtx, flushCtx, stopExtra, endFlushLoop)
 		loops.Wait()
 		<-extDone
 		return fmt.Errorf("serve uploader health checks: %w", err)
@@ -509,7 +517,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// stops by half the drain timeout, so the flush and the final intake
 	// keep the rest.
 	listenerCtx, stopListener := context.WithTimeout(work, u.cfg.DrainTimeout/2)
-	extDone := u.stopExtension(listenerCtx, work, stopExtra, &flushLoop)
+	extDone := u.stopExtension(listenerCtx, work, stopExtra, endFlushLoop)
 	loops.Wait()
 	<-extDone
 	stopListener()
