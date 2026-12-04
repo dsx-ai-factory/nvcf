@@ -807,6 +807,11 @@
         "path",
         "functionID"
       ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/noOverloadAs429"
+        }
+      ],
       "additionalProperties": true
     },
     "openAILLMModelRoute": {

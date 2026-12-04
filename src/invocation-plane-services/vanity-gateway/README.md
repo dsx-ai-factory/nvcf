@@ -1235,7 +1235,9 @@ Gateway server metric (`http_server_request_duration_seconds`) and as the
 - `upstream_status`: a non-2xx status passed through from the upstream,
   including `429` responses whose body the gateway rewrites.
 - `upstream_overloaded`: an upstream `529` returned as `429` on an
-  `overloadAs429` route.
+  `overloadAs429` route. This includes a full upstream outage, so error
+  monitors on these routes must count this outcome, not only 5xx or
+  `upstream_status`.
 
 Responses with a labeled outcome also carry an `NVCF-Error-Source` header with
 the same value. Some non-2xx responses are not labeled and have no header (router

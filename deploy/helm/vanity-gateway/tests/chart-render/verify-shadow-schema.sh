@@ -325,6 +325,24 @@ write_anthropic_values '            functionType: LLM
             overloadAs429: true'
 assert_rejected "overloadAs429" "overloadAs429 is rejected in anthropicMessages"
 
+cat > "${VALUES}" <<EOF
+vanityGateway:
+  image:
+    registry: example.com
+    repository: foo/bar
+  mappingConfig:
+    v2config:
+      vanity:
+        example:
+          host: ai.example.com
+          paths:
+            sample:
+              path: /v1/example/infer
+              functionID: 00000000-0000-0000-0000-000000000001
+              overloadAs429: true
+EOF
+assert_rejected "overloadAs429" "overloadAs429 is rejected on vanity paths"
+
 write_anthropic_values "            promptCacheKeyHeaders:
               - x-session-id
             shadows:

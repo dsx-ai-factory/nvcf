@@ -377,6 +377,7 @@ type PathFunctionDetails struct {
 	ShadowFunctionVersionID string                 `json:"shadowFunctionVersionID,omitempty"`
 	ShadowPercentage        *int                   `json:"shadowPercentage,omitempty"` // unsupported on vanity routes; rejected during validation
 	ShadowSamplingMethod    ShadowSamplingMethod   `json:"shadowSamplingMethod,omitempty"`
+	OverloadAs429           bool                   `json:"overloadAs429,omitempty"` // unsupported on vanity routes; rejected during validation
 	sessionTimeoutPresent   bool
 	modelInfoFieldsPresent  bool
 }
@@ -922,6 +923,9 @@ func (c *GatewayConfig) validateVanityConfig() error {
 			location := "vanity." + vanityName + ".paths." + pathKey
 			if path.modelInfoFieldsPresent {
 				return fmt.Errorf("%s: modelInfoFields is unsupported for vanity routes", location)
+			}
+			if path.OverloadAs429 {
+				return fmt.Errorf("%s: overloadAs429 is unsupported for vanity routes", location)
 			}
 			if path.sessionTimeoutPresent || path.SessionTimeout != nil {
 				return fmt.Errorf("%s: sessionTimeout is unsupported for vanity routes", location)
