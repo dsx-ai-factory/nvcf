@@ -212,8 +212,9 @@ class MemoryGuard(unittest.TestCase):
         def feed():
             for v in values:
                 with open(path, "w") as f:
-                    os.mkfifo(path + ".next")
-                    os.rename(path + ".next", path)
+                    staging = "%s.%s" % (path, os.urandom(8).hex())
+                    os.mkfifo(staging)
+                    os.rename(staging, path)
                     f.write(v)
         threading.Thread(target=feed, daemon=True).start()
 
