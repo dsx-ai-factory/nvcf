@@ -46,6 +46,7 @@ type AuthHandler struct {
 	logger        *zap.Logger
 	signingKey    nkeys.KeyPair
 	tracer        trace.Tracer
+	now           func() time.Time
 }
 
 // NewAuthHandler creates a new authentication handler
@@ -55,6 +56,7 @@ func NewAuthHandler(pm *plugins.Manager, logger *zap.Logger, signingKey nkeys.Ke
 		logger:        logger,
 		signingKey:    signingKey,
 		tracer:        otel.Tracer(tracerName),
+		now:           time.Now,
 	}
 }
 
@@ -83,7 +85,7 @@ func (ah *AuthHandler) HandleAuthRequest(ctx context.Context, req *jwt.Authoriza
 	ar, err := parseRequest(req)
 	if err != nil {
 		ah.logger.Error("Failed to parse auth request", zap.Error(err))
-		recordError(span, nil, nil, err)
+		ah.recordError(span, nil, nil, err)
 		return "", err
 	}
 
@@ -101,7 +103,7 @@ func (ah *AuthHandler) HandleAuthRequest(ctx context.Context, req *jwt.Authoriza
 			zap.String("account", ar.Account),
 			zap.String("plugin_name", ar.PluginName),
 		)
-		recordError(span, ar, nil, err)
+		ah.recordError(span, ar, nil, err)
 		return "", err
 	}
 
@@ -114,7 +116,7 @@ func (ah *AuthHandler) HandleAuthRequest(ctx context.Context, req *jwt.Authoriza
 	// Generate JWT
 	token, err := ah.generateJWTFromResult(req, result)
 	if err != nil {
-		recordError(span, ar, result, err)
+		ah.recordError(span, ar, result, err)
 		return "", err
 	}
 
@@ -124,7 +126,7 @@ func (ah *AuthHandler) HandleAuthRequest(ctx context.Context, req *jwt.Authoriza
 		zap.String("account", result.Account),
 		zap.String("plugin_name", ar.PluginName),
 	)
-	RecordAuthSuccess(ar.PluginName, result.Account)
+	RecordAuthSuccess(ah.pluginManager.MetricLabels(ar.PluginName, result.Account))
 
 	return token, nil
 }
@@ -162,11 +164,20 @@ func (ah *AuthHandler) generateJWTFromResult(req *jwt.AuthorizationRequest, resu
 		uc.Name = result.UserID
 	}
 
-	// Set expiration
-	now := time.Now()
+	// Set expiration. The session ends at the earlier of TTL from now and the
+	// absolute expiry the plugin reported, rounded down to whole seconds.
+	now := ah.now()
 	uc.IssuedAt = now.Unix()
 	if result.TTL > 0 {
 		uc.Expires = now.Add(result.TTL).Unix()
+	}
+	if !result.ExpiresAt.IsZero() {
+		if expires := result.ExpiresAt.Unix(); uc.Expires == 0 || expires < uc.Expires {
+			uc.Expires = expires
+		}
+		if uc.Expires <= now.Unix() {
+			return "", types.NewAuthError(types.ErrTypeUnauthorized, "credential expired", 401)
+		}
 	}
 	uc.NotBefore = now.Unix()
 
@@ -218,7 +229,7 @@ func decodeB64Token(token string) (*types.Request, error) {
 	return &ar, nil
 }
 
-func recordError(span trace.Span, ar *types.Request, result *types.Result, err error) {
+func (ah *AuthHandler) recordError(span trace.Span, ar *types.Request, result *types.Result, err error) {
 	span.RecordError(err)
 	appError := &types.Error{}
 	cause := CauseServer
@@ -232,8 +243,8 @@ func recordError(span trace.Span, ar *types.Request, result *types.Result, err e
 	} else {
 		span.SetStatus(codes.Ok, "client caused error")
 	}
-	pluginName := "unknown"
-	account := "unknown"
+	pluginName := plugins.UnknownLabel
+	account := plugins.UnknownLabel
 	if ar != nil {
 		pluginName = ar.PluginName
 		account = ar.Account
@@ -241,5 +252,6 @@ func recordError(span trace.Span, ar *types.Request, result *types.Result, err e
 	if result != nil {
 		account = result.Account
 	}
+	pluginName, account = ah.pluginManager.MetricLabels(pluginName, account)
 	RecordAuthFailure(pluginName, account, cause)
 }

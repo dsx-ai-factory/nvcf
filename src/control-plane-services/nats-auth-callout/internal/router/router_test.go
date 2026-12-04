@@ -234,3 +234,40 @@ func TestPrometheusMiddleware_ProbePaths_CountedExceptHealthz(t *testing.T) {
 		})
 	}
 }
+
+func TestPrometheusMiddleware_UnmatchedPathsShareOneSeries(t *testing.T) {
+	router := New(zap.NewNop(), &Config{ServiceName: "test-service", Metrics: &MetricsConfig{Enabled: true}})
+
+	unmatched := RequestCounter.WithLabelValues(unmatchedRouteLabel, http.MethodGet, "404")
+	before := testutil.ToFloat64(unmatched)
+	seriesBefore := testutil.CollectAndCount(RequestCounter)
+
+	for _, path := range []string{"/no-such-path-a", "/no-such-path-b", "/v1/no-such-path-c"} {
+		router.engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil))
+	}
+
+	if got := testutil.ToFloat64(unmatched) - before; got != 3 {
+		t.Errorf("unmatched counter increased by %v, want 3", got)
+	}
+	if got := testutil.CollectAndCount(RequestCounter); got > seriesBefore+1 {
+		t.Errorf("requests_total series grew from %d to %d, want at most one new series", seriesBefore, got)
+	}
+}
+
+func TestPrometheusMiddleware_UsesRouteTemplateAndBoundedMethod(t *testing.T) {
+	router := New(zap.NewNop(), &Config{ServiceName: "test-service", Metrics: &MetricsConfig{Enabled: true}})
+
+	swagger := RequestCounter.WithLabelValues("/swagger/*any", http.MethodGet, "404")
+	before := testutil.ToFloat64(swagger)
+	router.engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/swagger/unique-file-name", nil))
+	if got := testutil.ToFloat64(swagger) - before; got != 1 {
+		t.Errorf("route template counter increased by %v, want 1", got)
+	}
+
+	other := RequestCounter.WithLabelValues(unmatchedRouteLabel, otherMethodLabel, "404")
+	before = testutil.ToFloat64(other)
+	router.engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("CUSTOMVERB", "/v1/ping", nil))
+	if got := testutil.ToFloat64(other) - before; got != 1 {
+		t.Errorf("non-standard method counter increased by %v, want 1", got)
+	}
+}

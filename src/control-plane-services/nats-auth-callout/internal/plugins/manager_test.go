@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/oauth/test_helpers"
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/types"
 	"go.uber.org/zap/zaptest"
 )
@@ -74,4 +75,83 @@ func pluginKeys(m map[PluginKey]types.AuthPlugin) []PluginKey {
 		ks = append(ks, k)
 	}
 	return ks
+}
+
+func sharedOAuthConfig(t *testing.T, accountClaim string, accounts ...string) *config.ServiceConfig {
+	t.Helper()
+	server := test_helpers.CreateMockJWKSServer(t)
+	oauthConfig := map[string]any{
+		"jwks_endpoint_url": server.URL + "/.well-known/jwks.json",
+		"issuer":            "https://test-issuer.example.com",
+		"audience":          "test-account",
+	}
+	if accountClaim != "" {
+		oauthConfig["account_claim"] = accountClaim
+	}
+	cfg := &config.ServiceConfig{
+		AccountConfigs: map[string]config.AccountConfig{},
+		PluginConfigs: map[string]config.PluginConfig{
+			"oauth": {PluginType: "oauth", Config: oauthConfig},
+		},
+	}
+	for _, account := range accounts {
+		cfg.AccountConfigs[account] = config.AccountConfig{
+			EnabledPlugins: []config.EnabledPlugin{{ID: "oauth"}},
+		}
+	}
+	return cfg
+}
+
+func TestInitializePlugins_SharedOAuthWithoutAccountClaimIsSkipped(t *testing.T) {
+	pm := NewManager(sharedOAuthConfig(t, "", "APP", "OTHER"), zaptest.NewLogger(t))
+
+	for _, account := range []string{"APP", "OTHER"} {
+		if _, ok := pm.plugins[PluginKey{AccountName: account, PluginName: "oauth"}]; ok {
+			t.Errorf("unbound oauth plugin shared across accounts was registered for %s", account)
+		}
+	}
+}
+
+func TestInitializePlugins_OAuthRegisteredWhenSingleAccountOrBound(t *testing.T) {
+	single := NewManager(sharedOAuthConfig(t, "", "APP"), zaptest.NewLogger(t))
+	if _, ok := single.plugins[PluginKey{AccountName: "APP", PluginName: "oauth"}]; !ok {
+		t.Errorf("oauth plugin for a single account was not registered; got keys %v", pluginKeys(single.plugins))
+	}
+
+	bound := NewManager(sharedOAuthConfig(t, "nats_accounts", "APP", "OTHER"), zaptest.NewLogger(t))
+	for _, account := range []string{"APP", "OTHER"} {
+		if _, ok := bound.plugins[PluginKey{AccountName: account, PluginName: "oauth"}]; !ok {
+			t.Errorf("bound oauth plugin was not registered for %s; got keys %v", account, pluginKeys(bound.plugins))
+		}
+	}
+}
+
+func TestMetricLabels_UnknownNamesShareOneLabel(t *testing.T) {
+	cfg := &config.ServiceConfig{
+		AccountConfigs: map[string]config.AccountConfig{
+			"APP": {EnabledPlugins: []config.EnabledPlugin{{ID: "webhook", Alias: "webhook"}}},
+		},
+		PluginConfigs: map[string]config.PluginConfig{
+			"webhook": {PluginType: "webhook", Config: map[string]any{"url": "https://example.com/hook"}},
+		},
+	}
+	pm := NewManager(cfg, zaptest.NewLogger(t))
+
+	cases := []struct {
+		plugin, account         string
+		wantPlugin, wantAccount string
+	}{
+		{"webhook", "APP", "webhook", "APP"},
+		{"webhook", "attacker-chosen-account", "webhook", UnknownLabel},
+		{"attacker-chosen-plugin", "APP", UnknownLabel, "APP"},
+		{"attacker-chosen-plugin", "attacker-chosen-account", UnknownLabel, UnknownLabel},
+		{"", "", UnknownLabel, UnknownLabel},
+	}
+	for _, c := range cases {
+		gotPlugin, gotAccount := pm.MetricLabels(c.plugin, c.account)
+		if gotPlugin != c.wantPlugin || gotAccount != c.wantAccount {
+			t.Errorf("MetricLabels(%q, %q) = (%q, %q), want (%q, %q)",
+				c.plugin, c.account, gotPlugin, gotAccount, c.wantPlugin, c.wantAccount)
+		}
+	}
 }

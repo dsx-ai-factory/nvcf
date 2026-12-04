@@ -19,7 +19,9 @@ package oauth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/config"
@@ -36,6 +38,10 @@ type Config struct {
 	Issuer           string                        `mapstructure:"issuer"                      yaml:"issuer"`
 	Audience         string                        `mapstructure:"audience"                    yaml:"audience"`
 	ScopePermissions map[string]*types.Permissions `mapstructure:"scope_permissions,omitempty" yaml:"scope_permissions"`
+	// AccountClaim names a JWT claim (string or array of strings) that lists
+	// the NATS accounts the token holder may use. When set, the requested
+	// account must appear in the claim.
+	AccountClaim string `mapstructure:"account_claim,omitempty" yaml:"account_claim,omitempty"`
 }
 
 // OAuthPlugin implements OAuth2 JWT Bearer token authentication.
@@ -50,6 +56,43 @@ type OAuthPlugin struct {
 type Claims struct {
 	jwt.RegisteredClaims
 	Scopes []string `json:"scopes"`
+
+	// all holds every claim in the token, for configurable claim lookups.
+	all map[string]any
+}
+
+// UnmarshalJSON decodes the typed claims and keeps the full claim set.
+func (c *Claims) UnmarshalJSON(data []byte) error {
+	type typedClaims Claims
+	var typed typedClaims
+	if err := json.Unmarshal(data, &typed); err != nil {
+		return err
+	}
+	var all map[string]any
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	*c = Claims(typed)
+	c.all = all
+	return nil
+}
+
+// claimStrings returns the string values of a string or string-array claim.
+func (c *Claims) claimStrings(name string) []string {
+	switch v := c.all[name].(type) {
+	case string:
+		return []string{v}
+	case []any:
+		values := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				values = append(values, s)
+			}
+		}
+		return values
+	default:
+		return nil
+	}
 }
 
 // NewPlugin creates a new OAuth JWT plugin instance.
@@ -95,16 +138,47 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 		return nil, err
 	}
 
+	if p.config.AccountClaim != "" && !slices.Contains(claims.claimStrings(p.config.AccountClaim), request.Account) {
+		p.logger.Warn("Requested account not permitted by token",
+			zap.String("user_id", claims.Subject),
+			zap.String("account", request.Account),
+			zap.String("account_claim", p.config.AccountClaim),
+		)
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "account not permitted", 403)
+	}
+
 	permissions, err := p.buildPermissions(claims)
 	if err != nil {
 		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid claims", 403)
 	}
 
+	// The parser accepts a token up to its leeway past exp. The session must
+	// still end no later than the token, so an already expired token gets none.
+	ttl := sessionTTL(claims.ExpiresAt.Time, time.Now())
+	if ttl <= 0 {
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "token expired", 401)
+	}
+
 	return &types.Result{
 		UserID:      claims.Subject,
-		Account:     request.Account, // Use account from request
+		Account:     request.Account,
 		Permissions: permissions,
+		TTL:         ttl,
+		ExpiresAt:   claims.ExpiresAt.Time,
 	}, nil
+}
+
+// BindsAccount reports whether the requested account is checked against a
+// token claim.
+func (p *OAuthPlugin) BindsAccount() bool {
+	return p.config.AccountClaim != ""
+}
+
+// sessionTTL returns the time left before the OAuth token expires, rounded
+// down to whole seconds because the NATS user JWT records exp in seconds. A
+// session issued with it never outlives the token.
+func sessionTTL(expiresAt, now time.Time) time.Duration {
+	return expiresAt.Sub(now).Truncate(time.Second)
 }
 
 // validateJWT validates the JWT token using keyfunc and parser options.

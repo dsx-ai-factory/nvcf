@@ -138,6 +138,10 @@ config:
   jwks_endpoint_url: "https://auth.provider.com/.well-known/jwks.json"
   issuer: "https://auth.provider.com"
   audience: "nats-cluster"
+  # Optional. Claim (string or array of strings) that lists the NATS accounts
+  # the token holder may use. Required when one OAuth configuration is
+  # enabled for more than one account.
+  account_claim: "nats_accounts"
   scope_permissions:
     read:
       subscribe:
@@ -154,8 +158,15 @@ config:
 1. Client provides JWT token in request payload
 2. Plugin validates JWT signature using JWKS
 3. Plugin verifies issuer, audience, and expiration
-4. Plugin maps OAuth2 scopes to NATS permissions
-5. Returns user identity and permissions
+4. If `account_claim` is set, plugin checks that the requested account is listed in that claim
+5. Plugin maps OAuth2 scopes to NATS permissions
+6. Returns user identity and permissions, with a NATS user JWT that expires with the OAuth token
+
+The plugin manager does not register an OAuth configuration that is enabled for
+more than one account unless `account_claim` is set, because the account comes
+from the client request. NATS sessions end no later than the OAuth token
+expires, and a token that has already expired is rejected even inside the
+validation leeway, so clients must present a fresh token when they reconnect.
 
 **Key Features**:
 

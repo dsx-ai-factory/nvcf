@@ -37,6 +37,10 @@ type Result struct {
 	Account     string        `json:"account"`
 	Permissions *Permissions  `json:"permissions"`
 	TTL         time.Duration `json:"ttl"`
+	// ExpiresAt, when set, is the absolute time the session must end by, such
+	// as the expiry of the credential the plugin verified. The issued NATS JWT
+	// never expires after it.
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
 }
 
 // Permissions defines the permissions for a plugin.

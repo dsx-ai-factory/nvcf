@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "plugins",
@@ -34,4 +34,16 @@ alias(
     name = "go_default_library",
     actual = ":plugins",
     visibility = ["//src/control-plane-services/nats-auth-callout:__subpackages__"],
+)
+
+go_test(
+    name = "plugins_test",
+    srcs = ["manager_test.go"],
+    embed = [":plugins"],
+    deps = [
+        "//src/control-plane-services/nats-auth-callout/internal/config",
+        "//src/control-plane-services/nats-auth-callout/internal/plugins/oauth/test_helpers",
+        "//src/control-plane-services/nats-auth-callout/internal/plugins/types",
+        "@org_uber_go_zap//zaptest",
+    ],
 )
