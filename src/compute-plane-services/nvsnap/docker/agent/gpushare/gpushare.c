@@ -3580,10 +3580,25 @@ static CUmemAllocationProp valloc_prop(CUdevice dev)
     return p;
 }
 
-static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+/* Whether code at addr is UCX's own (libucs, libuct and its modules,
+ * libucp, libucm; any copy, e.g. NIXL's bundled libuct-<hash>.so). */
+static int ucx_code(void *addr)
+{
+    Dl_info di;
+    if (!addr || !dladdr(addr, &di) || !di.dli_fname) return 0;
+    const char *b = strrchr(di.dli_fname, '/');
+    b = b ? b + 1 : di.dli_fname;
+    return !strncmp(b, "libuc", 5) && strchr("stpm", b[5]) && (b[6] == '-' || b[6] == '.' || b[6] == '_');
+}
+
+/* UCX's own GPU memory (its rc_gda channel pools, staging buffers) stays
+ * cuMemAlloc memory: UCX sets CU_POINTER_ATTRIBUTE_SYNC_MEMOPS on it, which
+ * cuMem allocations do not support, and UCX frees it when it is released
+ * (nvsnap_ucx.c, "release"), so nothing of it is left to save. */
+static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
 {
     CUdevice dev;
-    if (size < VMM_MIN || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
+    if (size < VMM_MIN || ucx_code(caller) || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
         return REAL(r_alloc, "cuMemAlloc_v2")(dptr, size);
     CUmemAllocationProp p = valloc_prop(dev);
     size_t gran = 0;
@@ -3614,6 +3629,11 @@ free_va:
 free_h:
     REAL(r_release, "cuMemRelease")(h);
     return r;
+}
+
+static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+{
+    return w_alloc_at(dptr, size, __builtin_return_address(0));
 }
 
 /* On Grace (driver 610) the checkpoint of a TP worker fails (OUT_OF_MEMORY)
@@ -4747,7 +4767,9 @@ EXPORT(CUresult, cuMemImportFromShareableHandle, w_import, (CUmemGenericAllocati
 EXPORT(CUresult, cuMemExportToShareableHandle, w_export, (void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t, unsigned long long f), (sh, h, t, f))
 EXPORT(CUresult, cuMemRetainAllocationHandle, w_retain, (CUmemGenericAllocationHandle *h, void *a), (h, a))
 EXPORT(CUresult, cuMemGetAllocationPropertiesFromHandle, w_props, (CUmemAllocationProp *p, CUmemGenericAllocationHandle h), (p, h))
-EXPORT(CUresult, cuMemAlloc_v2, w_alloc, (CUdeviceptr *p, size_t s), (p, s))
+/* Its own caller: UCX links libcuda and calls this one (see w_alloc_at). */
+CUresult cuMemAlloc_v2_export(CUdeviceptr *p, size_t s) __asm__("cuMemAlloc_v2") __attribute__((visibility("default")));
+CUresult cuMemAlloc_v2_export(CUdeviceptr *p, size_t s) { return w_alloc_at(p, s, __builtin_return_address(0)); }
 EXPORT(CUresult, cuMemFree_v2, w_free, (CUdeviceptr p), (p))
 EXPORT(CUresult, cuIpcGetMemHandle, w_ipc_get, (CUipcMemHandle *h, CUdeviceptr p), (h, p))
 EXPORT(CUresult, cuIpcOpenMemHandle_v2, w_ipc_open, (CUdeviceptr *p, CUipcMemHandle h, unsigned f), (p, h, f))
