@@ -27,9 +27,15 @@ assert_equal "$(yq -r '.dependencies[0].version' "$chart/Chart.lock")" \
   "$selected_version" "wrapper lock"
 assert_equal "v$(yq -r '.appVersion' "$chart/Chart.yaml")" \
   "$selected_version" "wrapper app version"
+# The stack must pin a wrapper release that bundles the upstream version above.
+# Chart.yaml records the wrapper version that last moved the bundle; later
+# releases are tagged without editing it and reach the stack through the stack
+# pin bump workflow, so the pin may be newer than Chart.yaml but never older.
 stack_chart_version="$(awk '$0 == "  - name: cert-manager" {getline; print $2; exit}' "$stack_dir/helmfile.d/01-dependencies.yaml.gotmpl")"
-assert_equal "$stack_chart_version" "$(yq -r '.version' "$chart/Chart.yaml")" \
-  "stack wrapper version"
+wrapper_chart_version="$(yq -r '.version' "$chart/Chart.yaml")"
+test -n "$stack_chart_version" || fail "stack wrapper version: no cert-manager pin found"
+assert_equal "$(printf '%s\n' "$wrapper_chart_version" "$stack_chart_version" | sort -V | head -n1)" \
+  "$wrapper_chart_version" "stack wrapper version $stack_chart_version older than Chart.yaml"
 write_values() {
   HELMFILE_ENV=cert-images-test HELMFILE_CACHE_HOME="$work_dir/cache" \
     helmfile -f "$work_dir/self-managed/helmfile.d/01-dependencies.yaml.gotmpl" \
