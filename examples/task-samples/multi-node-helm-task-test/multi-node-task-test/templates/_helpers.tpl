@@ -83,3 +83,13 @@ Create the name of the service account to use
 {{- printf "{\"auths\":{\"%s\":{\"username\":\"%s\",\"password\":\"%s\",\"email\":\"%s\",\"auth\":\"%s\"}}}" .registry .username .password .email (printf "%s:%s" .username .password | b64enc) | b64enc }}
 {{- end }}
 {{- end }}
+
+{{/*
+One SSH private key per render, shared by the Secret and the pod checksum.
+*/}}
+{{- define "multi-node-task-test.sshPrivateKey" -}}
+{{- if not (hasKey .Values "_sshPrivateKey") -}}
+{{- $_ := set .Values "_sshPrivateKey" (genPrivateKey "ecdsa") -}}
+{{- end -}}
+{{- .Values._sshPrivateKey -}}
+{{- end -}}

@@ -236,6 +236,30 @@ curl --request POST \
 
 To list available testcases, you can run `nvbandwidth -l` in the container.
 
+## SSH between pods
+
+The pods reach each other over SSH as root with key-only login. The chart
+generates an ECDSA private key on every render, stores it in the
+`<name>-ssh-key` Kubernetes Secret in the release namespace, and mounts it
+read-only at `/etc/ssh-key`. `<name>` is `nameOverride` if set, otherwise the
+chart name, so the default Secret is `multi-node-test-ssh-key`. Anyone who can read
+Secrets in that namespace can read the key. Every render writes a new key, and
+pods restart when it changes.
+Password and empty-password login are disabled. The container exits if no key
+is mounted.
+
+The key comes from Helm's `genPrivateKey` at render time, so it has these
+limits:
+
+- Each render, including an upgrade or a redeploy, generates a new key. The
+  new key changes the pod template checksum, so applying the render replaces
+  the pods.
+- The private key is part of the rendered manifest. Anyone who can read the
+  rendered output or the stored Helm release can read the key.
+
+This is acceptable for a sample. A production chart should read the key from
+an existing Secret that you create and rotate yourself.
+
 ## Notes
 
 - NCCL tests come from here: https://github.com/NVIDIA/nccl-tests
