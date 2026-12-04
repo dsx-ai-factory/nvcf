@@ -23,12 +23,18 @@ import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.Future;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import reactor.core.scheduler.Schedulers;
 
 class PinnedAddressResolverGroupTest {
 
@@ -80,6 +86,103 @@ class PinnedAddressResolverGroupTest {
             assertThat(result.await(10, TimeUnit.SECONDS)).isTrue();
             assertThat(result.cause()).isInstanceOf(UnauthorizedException.class);
             assertThat(eventLoop.inEventLoop(lookupThread.get())).isFalse();
+        }
+    }
+
+    @Test
+    void failsALookupTheSchedulerDropsAfterAcceptingIt() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var busy = new CountDownLatch(1);
+        executor.submit(() -> {
+            busy.await();
+            return null;
+        });
+        var scheduler = Schedulers.fromExecutorService(executor);
+        try (var group = new PinnedAddressResolverGroup(policyResolvingTo("10.0.0.5"), scheduler,
+                Duration.ofMillis(300))) {
+            var resolver = group.getResolver(eventLoop);
+            Future<InetSocketAddress> result = onEventLoop(() -> resolver.resolve(
+                    InetSocketAddress.createUnresolved("idp.example", 443)));
+
+            // The lookup was accepted and queued; shutting down drops it without running it.
+            executor.shutdownNow();
+
+            assertThat(result.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(result.cause()).isInstanceOf(UnknownHostException.class);
+            assertThat(lookupThread.get()).isNull();
+        } finally {
+            scheduler.dispose();
+        }
+    }
+
+    @Test
+    void failsPendingLookupsWhenTheResolverCloses() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var busy = new CountDownLatch(1);
+        executor.submit(() -> {
+            busy.await();
+            return null;
+        });
+        var scheduler = Schedulers.fromExecutorService(executor);
+        try {
+            var group = new PinnedAddressResolverGroup(policyResolvingTo("10.0.0.5"), scheduler,
+                    Duration.ofMinutes(1));
+            var resolver = group.getResolver(eventLoop);
+            Future<InetSocketAddress> result = onEventLoop(() -> resolver.resolve(
+                    InetSocketAddress.createUnresolved("idp.example", 443)));
+
+            group.close();
+
+            assertThat(result.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(result.isSuccess()).isFalse();
+            busy.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(lookupThread.get()).isNull();
+        } finally {
+            busy.countDown();
+            scheduler.dispose();
+        }
+    }
+
+    @Test
+    void failsAtOnceWhenTheSchedulerRejectsTheLookup() throws Exception {
+        var scheduler = Schedulers.newSingle("jwks-test-disposed");
+        scheduler.dispose();
+        try (var group = new PinnedAddressResolverGroup(policyResolvingTo("10.0.0.5"), scheduler,
+                Duration.ofMinutes(1))) {
+            var resolver = group.getResolver(eventLoop);
+            Future<InetSocketAddress> result = onEventLoop(() -> resolver.resolve(
+                    InetSocketAddress.createUnresolved("idp.example", 443)));
+
+            assertThat(result.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(result.cause()).isInstanceOf(RejectedExecutionException.class);
+        }
+    }
+
+    @Test
+    void aCancelledLookupDoesNotRun() throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        var busy = new CountDownLatch(1);
+        executor.submit(() -> {
+            busy.await();
+            return null;
+        });
+        var scheduler = Schedulers.fromExecutorService(executor);
+        try {
+            var resolver = new PinnedAddressResolverGroup.CheckedNameResolver(eventLoop,
+                    policyResolvingTo("10.0.0.5"), scheduler, Duration.ofMinutes(1));
+            Future<InetAddress> result = onEventLoop(() -> resolver.resolve("idp.example"));
+
+            assertThat(result.cancel(false)).isTrue();
+            busy.countDown();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+
+            assertThat(lookupThread.get()).isNull();
+        } finally {
+            busy.countDown();
+            scheduler.dispose();
         }
     }
 
