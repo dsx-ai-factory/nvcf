@@ -473,3 +473,22 @@ func TestKeepNeverKeepsADataURLWhoseHintOrOwnTypeSaysAudio(t *testing.T) {
 		})
 	}
 }
+
+// A scalar "event" member is not the event, so the response is still split
+// off and redacted under RequestOnly.
+func TestKeepRequestOnlyRedactsTheResponseBesideAScalarEvent(t *testing.T) {
+	calls := 0
+	text := `{"event_type":"request_payload","event":"x","payload":{"request":{"messages":[{"role":"user","content":[` +
+		`{"type":"image_url","image_url":{"url":"` + testPNG.dataURL + `"}}]}]},` +
+		`"response":{"content":"` + testPNG.dataURL + `"}}}`
+	options := imagesOnly()
+	options.RequestOnly = true
+	got := Keep(decodeJSON(t, text), verifier(covered("screened", testPNG), &calls), options)
+	if got.Kept != 1 || got.Redacted != 1 {
+		t.Fatalf("kept %d redacted %d, want 1 1", got.Kept, got.Redacted)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{
+		{"kept", "image", "screened"}:           1,
+		{"redacted", "image", "response_media"}: 1,
+	})
+}

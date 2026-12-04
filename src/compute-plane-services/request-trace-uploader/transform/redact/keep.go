@@ -319,12 +319,13 @@ func responseHolder(record *jsonvalue.Value, inPayload bool) *jsonvalue.Value {
 	return nil
 }
 
-// keepEvent picks the event as the earlier uploader's keep path did: the
-// record's "event" member when it has one, whatever its type, else the
-// record. Record picks differently (see recordEvent); records Dynamo writes
-// have no "event" member, so the two agree on them.
+// keepEvent picks the event: the record's "event" member when it is an
+// object, else the record. (The earlier uploader took the member whatever
+// its type, so a scalar one skipped the response split.) Record picks
+// differently (see recordEvent); records Dynamo writes have no "event"
+// member, so the two agree on them.
 func keepEvent(record *jsonvalue.Value) *jsonvalue.Value {
-	if event := record.Get("event"); event != nil {
+	if event := record.Get("event"); event != nil && event.Kind() == jsonvalue.Object {
 		return event
 	}
 	return record
