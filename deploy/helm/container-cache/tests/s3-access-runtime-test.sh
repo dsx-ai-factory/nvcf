@@ -82,8 +82,10 @@ function _M.request_uri(_, url, opts)
   for k, v in pairs(opts.headers or {}) do
     local lk = string.lower(k)
     if lk ~= "host" and lk ~= "connection" then
-      if type(v) == "table" then v = v[1] end
-      lines[#lines + 1] = k .. ": " .. v
+      -- Repeated headers are sent as they came, one line per value.
+      for _, one in ipairs(type(v) == "table" and v or { v }) do
+        lines[#lines + 1] = k .. ": " .. one
+      end
     end
   end
   sock:send(table.concat(lines, "\r\n") .. "\r\n\r\n")
@@ -178,6 +180,13 @@ http {
           if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
           if (ngx.var.http_host or ""):match(":8443$") then return ngx.exit(403) end
           ngx.print("HOSTSIG")
+          return
+        end
+        if ngx.var.uri == "/dup.bin" then
+          -- Accepts x-amz-test sent once, refuses it sent twice.
+          if sig ~= "good" or not args["X-Amz-Date"] then return ngx.exit(403) end
+          if type(ngx.req.get_headers()["x-amz-test"]) == "table" then return ngx.exit(403) end
+          ngx.print("DUP")
           return
         end
         if ngx.var.uri == "/hdr.bin" then
@@ -473,5 +482,13 @@ hostsig="/hostsig.bin?X-Amz-SignedHeaders=host&$signed=good"
 expect "200 MISS HOSTSIG" "presigned GET with the Host it was signed for" "$hostsig"
 expect "200 HIT HOSTSIG" "the same request again is a cache hit" "$hostsig"
 expect "403 *" "the same URL with another port in Host is checked upstream" "$hostsig" -H 'Host: 127.0.0.1:8443'
+
+echo "19. a repeated header does not share a decision with one comma-joined value"
+dup="/dup.bin?$signed=good"
+expect "200 MISS DUP" "presigned GET with one x-amz-test value a,b" "$dup" -H 'x-amz-test: a,b'
+expect "200 HIT DUP" "the same request again is a cache hit" "$dup" -H 'x-amz-test: a,b'
+before="$(checks /dup.bin)"
+expect "403 *" "x-amz-test sent twice as a and b is checked upstream" "$dup" -H 'x-amz-test: a' -H 'x-amz-test: b'
+expect_checks /dup.bin "$((before + 1))" "the repeated header must not reuse the comma-joined decision"
 
 echo "PASS: the S3 cache serves cached objects only to requests the origin accepts"

@@ -92,6 +92,14 @@ end
 -- User-Agent, Referer, Date and other headers are left out unless the URL
 -- signs them, so clients sharing a presigned URL, and the range requests for
 -- its chunks, share one decision.
+--
+-- Every name and value is length-prefixed and a repeated header keeps each of
+-- its values, so no two different sets of headers encode alike (joining the
+-- values with commas would make "a" and "b" equal to one value "a,b").
+local function length_prefixed(s)
+    return #s .. ":" .. s
+end
+
 local function decision_header_values()
     local headers = ngx.req.get_headers(0)
     local names = { host = true }
@@ -117,10 +125,13 @@ local function decision_header_values()
         else
             value = headers[name]
         end
-        if type(value) == "table" then value = table.concat(value, ",") end
-        if value ~= nil then parts[#parts + 1] = name .. ":" .. value end
+        if value ~= nil then
+            local values = type(value) == "table" and value or { value }
+            parts[#parts + 1] = length_prefixed(name) .. #values .. "#"
+            for _, v in ipairs(values) do parts[#parts + 1] = length_prefixed(v) end
+        end
     end
-    return table.concat(parts, "\n")
+    return table.concat(parts)
 end
 
 -- Identity of a shareable authorization decision: the upstream it was made
