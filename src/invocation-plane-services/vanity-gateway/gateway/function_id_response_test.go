@@ -20,13 +20,12 @@ package gateway
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
-	"time"
 
 	config "ai-api-gateway-service/gateway_config"
 
@@ -150,7 +149,7 @@ func TestOpenAIDirector_HideFunctionIDDropsAcceptEncoding(t *testing.T) {
 		_, _ = w.Write([]byte("{" + routedModelJSON + "}"))
 	}, http.Header{"Accept-Encoding": {"br"}})
 
-	assert.NotContains(t, upstream.headers.Get("Accept-Encoding"), "br")
+	assert.Equal(t, "identity", upstream.headers.Get("Accept-Encoding"))
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
 }
 
@@ -208,46 +207,35 @@ func TestOpenAIDirector_HideFunctionIDEncodedLogsOnce(t *testing.T) {
 	assert.Contains(t, logged, llmFunctionID)
 }
 
-func TestOpenAIDirector_HideFunctionIDDecodesGzip(t *testing.T) {
-	rec, upstream := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "gzip", r.Header.Get("Accept-Encoding"))
-		w.Header().Set("Content-Encoding", "gzip")
-		zw := gzip.NewWriter(w)
-		_, _ = zw.Write([]byte("{" + routedModelJSON + "}"))
-		_ = zw.Close()
-	}, http.Header{"Accept-Encoding": {"br"}})
-
-	assert.Equal(t, "gzip", upstream.headers.Get("Accept-Encoding"))
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, `{"model":"`+publicModel+`"}`, rec.Body.String())
+// serveChunks proxies one request through ServeProxy to an upstream whose
+// body returns one chunk per Read, then readErr (EOF when nil), so every split
+// reaches the filter as its own read.
+func serveChunks(t *testing.T, chunks []string, readErr error) *httptest.ResponseRecorder {
+	t.Helper()
+	director, err := NewLLMGatewayDirector("http://llm.test", roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       &chunkReader{chunks: append([]string(nil), chunks...), err: readErr},
+			Request:    req,
+		}, nil
+	}))
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	_ = director.ServeProxy(LLMGatewayRequest{
+		HideFunctionID: &FunctionIDRewrite{FunctionID: llmFunctionID, PublicModel: publicModel},
+	}, rec, req)
+	return rec
 }
 
-// flushedUpstream writes each part as its own flushed chunk, then, if
-// breakAfter, drops the connection without finishing the response.
-func flushedUpstream(parts []string, breakAfter bool) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		for _, part := range parts {
-			_, _ = w.Write([]byte(part))
-			w.(http.Flusher).Flush()
-			time.Sleep(time.Millisecond)
-		}
-		if breakAfter {
-			conn, _, err := w.(http.Hijacker).Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
-		}
-	}
-}
-
-func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamWrites(t *testing.T) {
+func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamReads(t *testing.T) {
 	for _, event := range []string{
 		"data: {" + routedModelJSON + "}\n\n",
 		`data: {"model":"` + llmFunctionID + `\/` + publicModel + `"}` + "\n\n",
 	} {
 		for i := 1; i < len(event); i++ {
-			rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), flushedUpstream([]string{event[:i], event[i:]}, false), nil)
+			rec := serveChunks(t, []string{event[:i], event[i:]}, nil)
 			require.Equal(t, `data: {"model":"`+publicModel+`"}`+"\n\n", rec.Body.String(), "split at %d", i)
 		}
 	}
@@ -255,9 +243,7 @@ func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamWrites(t *testing.T) {
 
 func TestOpenAIDirector_HideFunctionIDMidStreamErrorNoPartialID(t *testing.T) {
 	for i := 1; i < len(llmFunctionID); i++ {
-		rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()),
-			flushedUpstream([]string{"data: ok\n\ndata: " + llmFunctionID[:i]}, true), nil)
-		assert.NotContains(t, rec.Body.String(), llmFunctionID[:i], "partial ID of length %d", i)
-		assert.Contains(t, rec.Body.String(), "data: ok\n\n")
+		rec := serveChunks(t, []string{"data: ok\n\n", "data: " + llmFunctionID[:i]}, errors.New("connection reset"))
+		assert.Equal(t, "data: ok\n\ndata: ", rec.Body.String(), "partial ID of length %d", i)
 	}
 }

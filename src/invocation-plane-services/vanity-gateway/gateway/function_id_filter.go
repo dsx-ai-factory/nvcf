@@ -21,36 +21,45 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strings"
+
+	"ai-api-gateway-service/pool"
 )
 
 // functionIDFilter streams an LLM Gateway response with the route's function
 // ID taken out. "<id>/" and "<id>\/" (the routed model prefix) are removed and
-// a bare "<id>" becomes the public model name. It holds back at most
-// len(id)+1 bytes, and only while they could still start a match, so a
-// streamed event that ends in "\n\n" goes out as soon as it arrives.
+// a bare "<id>" becomes the public model name. Matching ignores ASCII case:
+// the LLM Gateway lowercases UUID routing keys, so the ID can come back in
+// either case. It holds back at most len(id)+1 bytes, and only while they
+// could still start a match, so a streamed event that ends in "\n\n" goes out
+// as soon as it arrives. Its buffers are reused across reads.
 type functionIDFilter struct {
 	src     io.ReadCloser
-	id      []byte
+	id      []byte // lowercase
 	held    []byte // id + `\/`: the longest form a match can take
 	model   []byte
-	pending []byte
-	out     []byte
+	buf     []byte // from pool.ByteSlice, returned on Close
+	pending []byte // bytes read but not yet filtered
+	lower   []byte // pending in lowercase, for matching
+	out     []byte // filtered bytes, read from outPos
+	outPos  int
 	err     error
-	buf     []byte
 }
 
 func newFunctionIDFilter(body io.ReadCloser, functionID, publicModel string) io.ReadCloser {
+	id := strings.ToLower(functionID)
 	return &functionIDFilter{
 		src:   body,
-		id:    []byte(functionID),
-		held:  []byte(functionID + `\/`),
+		id:    []byte(id),
+		held:  []byte(id + `\/`),
 		model: []byte(publicModel),
-		buf:   make([]byte, 32<<10),
+		buf:   pool.ByteSlice.Get(),
 	}
 }
 
 func (f *functionIDFilter) Read(p []byte) (int, error) {
-	for len(f.out) == 0 {
+	for f.outPos == len(f.out) {
+		f.out, f.outPos = f.out[:0], 0
 		if f.err != nil {
 			return 0, f.err
 		}
@@ -66,22 +75,34 @@ func (f *functionIDFilter) Read(p []byte) (int, error) {
 			// The held tail may be part of an ID; drop it rather than emit it.
 			f.err = err
 			f.process(false)
-			f.pending = nil
+			f.pending = f.pending[:0]
 		}
 	}
-	n := copy(p, f.out)
-	f.out = f.out[n:]
+	n := copy(p, f.out[f.outPos:])
+	f.outPos += n
 	return n, nil
 }
 
 func (f *functionIDFilter) Close() error {
+	if f.buf != nil {
+		pool.ByteSlice.Put(f.buf)
+		f.buf = nil
+	}
 	return f.src.Close()
 }
 
 func (f *functionIDFilter) process(atEOF bool) {
 	rest := f.pending
+	f.lower = f.lower[:0]
+	for _, c := range rest {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		f.lower = append(f.lower, c)
+	}
+	low := f.lower
 	for {
-		i := bytes.Index(rest, f.id)
+		i := bytes.Index(low, f.id)
 		if i < 0 {
 			break
 		}
@@ -99,14 +120,15 @@ func (f *functionIDFilter) process(atEOF bool) {
 		default:
 			f.out = append(f.out, f.model...)
 		}
-		rest = rest[end:]
+		rest, low = rest[end:], low[end:]
 	}
 	keep := 0
 	if !atEOF {
-		keep = heldSuffixLen(rest, f.held)
+		keep = heldSuffixLen(low, f.held)
 	}
 	f.out = append(f.out, rest[:len(rest)-keep]...)
-	f.pending = append(f.pending[:0:0], rest[len(rest)-keep:]...)
+	// rest is the tail of pending; copy moves it to the front in place.
+	f.pending = f.pending[:copy(f.pending, rest[len(rest)-keep:])]
 }
 
 // heldSuffixLen is the length of the longest suffix of data that is a proper

@@ -20,6 +20,7 @@ package gateway
 import (
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,14 +66,16 @@ func filterAll(chunks ...string) (string, error) {
 }
 
 var functionIDFilterCases = map[string][2]string{
-	"prefixed":      {`"model":"` + testFID + `/GLM-5.3-Flash"`, `"model":"GLM-5.3-Flash"`},
-	"escaped slash": {`"model":"` + testFID + `\/GLM-5.3-Flash"`, `"model":"GLM-5.3-Flash"`},
-	"bare":          {`function ` + testFID + ` unavailable`, `function GLM-5.3-Flash unavailable`},
-	"bare at EOF":   {`id ` + testFID, `id GLM-5.3-Flash`},
-	"bare then bs":  {testFID + `\n`, testModel + `\n`},
-	"no match":      {"data: {\"x\":1}\n\n", "data: {\"x\":1}\n\n"},
-	"two in one":    {testFID + "/a " + testFID + "/b", "a b"},
-	"partial only":  {testFID[:10] + " end", testFID[:10] + " end"},
+	"prefixed":       {`"model":"` + testFID + `/GLM-5.3-Flash"`, `"model":"GLM-5.3-Flash"`},
+	"escaped slash":  {`"model":"` + testFID + `\/GLM-5.3-Flash"`, `"model":"GLM-5.3-Flash"`},
+	"bare":           {`function ` + testFID + ` unavailable`, `function GLM-5.3-Flash unavailable`},
+	"bare at EOF":    {`id ` + testFID, `id GLM-5.3-Flash`},
+	"bare then bs":   {testFID + `\n`, testModel + `\n`},
+	"no match":       {"data: {\"x\":1}\n\n", "data: {\"x\":1}\n\n"},
+	"two in one":     {testFID + "/a " + testFID + "/b", "a b"},
+	"partial only":   {testFID[:10] + " end", testFID[:10] + " end"},
+	"upper prefixed": {`"model":"` + strings.ToUpper(testFID) + `/GLM-5.3-Flash"`, `"model":"GLM-5.3-Flash"`},
+	"upper bare":     {`function ` + strings.ToUpper(testFID) + ` unavailable`, `function GLM-5.3-Flash unavailable`},
 }
 
 func TestFunctionIDFilterRewrites(t *testing.T) {

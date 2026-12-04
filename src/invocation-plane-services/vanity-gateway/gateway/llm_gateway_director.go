@@ -126,9 +126,9 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	stripNVCFRoutingHeaders(request)
 	applyCustomHeaders(request, target.CustomHeaders)
 	if target.HideFunctionID != nil {
-		// After the custom headers, so none can bring it back. Go's transport
-		// then asks for gzip itself and decodes it.
-		request.Header.Del("Accept-Encoding")
+		// After the custom headers, so none can override it: the filter needs
+		// an unencoded body, and Go's transport adds no gzip of its own.
+		request.Header.Set("Accept-Encoding", "identity")
 	}
 
 	if !target.EOL.IsZero() {
