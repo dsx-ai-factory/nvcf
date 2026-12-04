@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -111,9 +113,7 @@ func spoolEnv(t *testing.T, dir string, extra map[string]string) map[string]stri
 func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var buf bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&lockedWriter{w: &buf}, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	setDefaultLogger(t, &lockedWriter{w: &buf})
 	return &buf
 }
 
@@ -122,10 +122,22 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 func captureLiveLogs(t *testing.T) *lockedWriter {
 	t.Helper()
 	w := &lockedWriter{w: &bytes.Buffer{}}
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(w, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
+	setDefaultLogger(t, w)
 	return w
+}
+
+// setDefaultLogger sends slog's default logger, and with it the standard
+// logger, to w for the test. Restoring slog's built-in default does not
+// reset the standard logger, so its writer and flags are restored too.
+func setDefaultLogger(t *testing.T, w io.Writer) {
+	t.Helper()
+	previous, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(w, nil)))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
 }
 
 func (l *lockedWriter) String() string {
