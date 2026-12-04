@@ -40,7 +40,8 @@ assert_rejected() {
   if render "${tmp_dir}/${name}.yaml" "$@" 2>"${tmp_dir}/${name}.err"; then
     fail "${name}: the render must fail"
   fi
-  grep -q "Expected: string" "${tmp_dir}/${name}.err" ||
+  # Helm versions word the schema error differently.
+  grep -qE "Expected: string|want string" "${tmp_dir}/${name}.err" ||
     fail "${name}: unexpected error: $(tail -3 "${tmp_dir}/${name}.err")"
 }
 
