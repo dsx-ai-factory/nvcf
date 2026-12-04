@@ -432,13 +432,12 @@ func namespaceGroupSlotsChanged(d map[string]string, g *namespaceGroup) bool {
 	return false
 }
 
-// namespaceGroupPending returns an error while namespace group verdict "no
-// group" for pod is not final yet: the namespace could be one (an NVCF
+// namespaceGroupPending returns an error while the namespace group verdict
+// "no group" is not final yet: the namespace could be one (an NVCF
 // function namespace whose GPU pods, gpu, are all Grove PodClique pods),
 // and a PodClique with GPUs runs fewer pods than it wants, so a role may
-// still come. Bounded: once pod has been warm namespaceGroupCompleteWait,
-// the verdict is final. Fail closed: PodCliques that cannot be read leave
-// it pending.
+// still come. Fail closed: PodCliques that cannot be read leave it
+// pending. The caller bounds the wait per pod (namespaceGroupCompleteWait).
 func (a *Agent) namespaceGroupPending(ctx context.Context, pod *corev1.Pod, nsLabels map[string]string, gpu []*corev1.Pod) error {
 	if !strings.HasPrefix(criuScopeOf(pod.Namespace, nsLabels), "function-version/") {
 		return nil
@@ -450,9 +449,6 @@ func (a *Agent) namespaceGroupPending(ctx context.Context, pod *corev1.Pod, nsLa
 			return nil
 		}
 		running[s.template]++
-	}
-	if since, warm := capturehold.WarmSince(pod); warm && time.Since(since) > namespaceGroupCompleteWait {
-		return nil
 	}
 	cliques, err := a.groveCliqueReplicas(ctx, pod.Namespace)
 	if err != nil {
@@ -517,8 +513,13 @@ func (a *Agent) namespaceGroupCached(ctx context.Context, pod *corev1.Pod) (*nam
 		e.g = g
 	} else if labels, lerr := a.namespaceLabels(ctx, pod.Namespace); lerr == nil && !namespaceGroupWanted(pod.Namespace, labels, gpu) {
 		// No group, unless the namespace still comes up: then nothing is
-		// decided, and nothing cached.
+		// decided, and nothing cached. A pod warm for longer than
+		// namespaceGroupCompleteWait is decided as no group, but for
+		// itself only: the others' waits are their own.
 		if err := a.namespaceGroupPending(ctx, pod, labels, gpu); err != nil {
+			if since, warm := capturehold.WarmSince(pod); warm && time.Since(since) > namespaceGroupCompleteWait {
+				return nil, nil
+			}
 			return nil, err
 		}
 		e.g = nil

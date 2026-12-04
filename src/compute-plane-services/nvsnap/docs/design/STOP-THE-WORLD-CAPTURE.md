@@ -161,7 +161,9 @@ use NIXL, and they run more than one role (prefill and decode):
   a configuration already captured (or being captured) is not held again. It
   says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
   `<PodClique>/<index>`) and keeps the companions' configurations. Other
-  slots or companions are another configuration: the record is replaced.
+  slots or companions are another configuration: the record is replaced
+  once the 30-minute cooldown has passed, even while it is `verifying`
+  (nothing verifies it yet), but never while it is being captured.
 
 Restoring such a group is not built yet, so the switch stays off outside test
 clusters. Until it is, the capture writes its own record only: no alias from a

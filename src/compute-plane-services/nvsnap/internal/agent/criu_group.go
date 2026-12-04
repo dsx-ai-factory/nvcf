@@ -1563,10 +1563,20 @@ func recordMemberConfigs(d map[string]string, members []*corev1.Pod, ranks int, 
 // per instance rather than per deploy, or two configurations alternating
 // during a rollout, then cost at most one capture per cooldown instead of
 // one per instance.
+//
+// A namespace group's record that is verifying is the exception: nothing
+// verifies it yet (TODO(namespace group restore): its restore does), so it
+// would be verifying for good, and a changed configuration of the namespace
+// (a PodClique renamed, other companions) never captured. It is replaceable
+// after the cooldown, as an unverified record is. One being captured is not.
 func replaceableRecord(data map[string]string, now time.Time) bool {
 	switch data["state"] {
-	case criuGroupStateCapturing, criuGroupStateVerifying:
+	case criuGroupStateCapturing:
 		return false
+	case criuGroupStateVerifying:
+		if data[namespaceGroupKey] != "true" {
+			return false
+		}
 	}
 	for _, k := range []string{"verifiedAt", "startedAt"} {
 		if at, err := time.Parse(time.RFC3339, data[k]); err == nil {

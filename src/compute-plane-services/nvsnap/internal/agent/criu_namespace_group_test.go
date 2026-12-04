@@ -1254,14 +1254,24 @@ func TestNamespaceGroupSlotsChanged(t *testing.T) {
 	if !namespaceGroupSlotsChanged(renamed, g) {
 		t.Error("a record naming another slot reads as unchanged")
 	}
+	old := time.Now().Add(-recordReplaceCooldown - time.Minute).UTC().Format(time.RFC3339)
+	recent := time.Now().UTC().Format(time.RFC3339)
 	for _, tc := range []struct {
-		name     string
-		slots    map[string]string
-		captured bool
-	}{{"same slots", same, true}, {"renamed PodClique", renamed, false}} {
+		name, state, startedAt string
+		slots                  map[string]string
+		captured               bool
+	}{
+		{"same slots", criuGroupStateComplete, old, same, true},
+		{"renamed PodClique", criuGroupStateComplete, old, renamed, false},
+		// As production leaves it: verifying, with no restore to verify it.
+		{"renamed PodClique, verifying", criuGroupStateVerifying, old, renamed, false},
+		{"renamed PodClique, verifying within the cooldown", criuGroupStateVerifying, recent, renamed, true},
+		{"renamed PodClique, being captured", criuGroupStateCapturing, old, renamed, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := namespaceGroupRecordKey(g, "function-version/fv-"+ns, 610)
-			data := map[string]string{"state": criuGroupStateComplete, "size": "15", "captures": "1"}
+			data := map[string]string{"state": tc.state, "startedAt": tc.startedAt, "size": "15", "captures": "1",
+				namespaceGroupKey: "true", "sourceNamespace": ns}
 			for k, v := range tc.slots {
 				data[k] = v
 			}
@@ -1311,6 +1321,30 @@ func TestNamespaceGroupCached_PartialNamespace(t *testing.T) {
 		g, err = c.a.namespaceGroupCached(ctx, p)
 		if err != nil || g == nil || len(g.members) != 14 {
 			t.Errorf("whole namespace: group %v, err %v; want 14 members", g, err)
+		}
+	})
+	t.Run("one pod past the wait", func(t *testing.T) {
+		// A pod warm past the wait is decided for itself; a pod warm
+		// since a minute still waits.
+		const ns = "sr-ds-partial-mixed"
+		pods := make([]*corev1.Pod, 0, len(prefill))
+		for _, p := range prefill {
+			q := p.DeepCopy()
+			q.Namespace, q.UID = ns, types.UID(ns+"/"+q.Name)
+			if q.Name == dsPrefillA+"-0" {
+				q = held(*q, time.Now().Add(-namespaceGroupCompleteWait-time.Minute))
+			}
+			pods = append(pods, q)
+		}
+		c, _ := nsGroupAgent(t, true, dsCliques(), nil, objects(functionNamespace(ns), pods)...)
+		if g, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-0")); err != nil || g != nil {
+			t.Errorf("the pod past the wait: group %v, err %v; want no group", g, err)
+		}
+		if _, cached := namespaceGroupCache.Load(ns); cached {
+			t.Error("one pod's final verdict was cached for the namespace")
+		}
+		if _, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-1")); err == nil {
+			t.Error("a pod within its wait took another pod's final verdict")
 		}
 	})
 	t.Run("past the wait", func(t *testing.T) {
