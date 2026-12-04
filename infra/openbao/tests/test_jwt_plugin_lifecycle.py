@@ -17,6 +17,7 @@ VERSIONS = dict(
     if line and not line.startswith("#")
 )
 OLD = VERSIONS["JWT_PLUGIN_OLD_VERSION"]
+PREVIOUS = VERSIONS["JWT_PLUGIN_PREVIOUS_VERSION"]
 TARGET = VERSIONS["JWT_PLUGIN_TARGET_VERSION"]
 
 FAKE_BAO = r"""#!/usr/bin/env python3
@@ -62,14 +63,21 @@ class LifecycleTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.legacy = self.root / "legacy"
+        self.previous = self.root / "previous"
+        self.previous_manifest = self.root / "previous-versions.env"
         self.target = self.root / "target"
         self.legacy.write_bytes(b"previously published binary\n")
+        self.previous.write_bytes(b"previous target binary\n")
+        self.previous_manifest.write_text(
+            f"JWT_PLUGIN_OLD_VERSION={OLD}\nJWT_PLUGIN_TARGET_VERSION={PREVIOUS}\n")
         self.target.write_bytes(b"target binary\n")
         self.output = self.root / "package"
         self.env = {
             **os.environ,
             "JWT_VERSIONS_FILE": str(SOURCE / "jwt-plugin-versions.env"),
             "JWT_LEGACY_BINARY": str(self.legacy),
+            "JWT_PREVIOUS_BINARY": str(self.previous),
+            "JWT_PREVIOUS_MANIFEST": str(self.previous_manifest),
             "JWT_TARGET_BINARY": str(self.target),
             "JWT_PACKAGE_OUTPUT": str(self.output),
             "JWT_INCLUDE_LEGACY": "true",
@@ -85,11 +93,14 @@ class LifecycleTest(unittest.TestCase):
         fake.write_text(FAKE_BAO)
         fake.chmod(0o755)
         self.old_sha = hashlib.sha256(self.legacy.read_bytes()).hexdigest()
+        self.previous_sha = hashlib.sha256(self.previous.read_bytes()).hexdigest()
         self.target_sha = hashlib.sha256(self.target.read_bytes()).hexdigest()
         self.state = {
             "catalog": {
                 "": {"command": PLUGIN, "version": "", "builtin": False, "sha256": self.old_sha},
                 OLD: {"command": f"{PLUGIN}-{OLD}", "version": OLD, "builtin": False, "sha256": self.old_sha},
+                PREVIOUS: {"command": f"{PLUGIN}-{PREVIOUS}", "version": PREVIOUS, "builtin": False,
+                           "sha256": self.previous_sha},
                 TARGET: {"command": f"{PLUGIN}-{TARGET}", "version": TARGET, "builtin": False, "sha256": self.target_sha},
             },
             "mounts": {
@@ -125,6 +136,14 @@ class LifecycleTest(unittest.TestCase):
     def mount(self):
         return self.state["mounts"]["services/example/jwt/"]
 
+    def retire_rollback_binaries(self):
+        for name in (PLUGIN, f"{PLUGIN}-{OLD}", f"{PLUGIN}-{PREVIOUS}"):
+            (self.output / "plugins" / name).unlink()
+
+    def use_previous(self):
+        self.mount()["plugin_version"] = PREVIOUS
+        self.reload()
+
     def reload(self):
         version = self.mount()["plugin_version"]
         self.mount()["running_plugin_version"] = version
@@ -133,7 +152,7 @@ class LifecycleTest(unittest.TestCase):
     def test_bridge_preserves_bytes_and_architecture_specific_hashes(self):
         self.assertEqual((self.output / "plugins" / PLUGIN).read_bytes(), self.legacy.read_bytes())
         config = (self.output / "plugin-config/jwt.hcl").read_text()
-        for version, binary in ((OLD, self.legacy), (TARGET, self.target)):
+        for version, binary in ((OLD, self.legacy), (PREVIOUS, self.previous), (TARGET, self.target)):
             self.assertIn(f'command = "{PLUGIN}-{version}"', config)
             self.assertIn(hashlib.sha256(binary.read_bytes()).hexdigest(), config)
         self.assertIn("plugin_auto_register = true", config)
@@ -163,8 +182,7 @@ class LifecycleTest(unittest.TestCase):
         self.run_driver("verify")
         self.run_driver("check-cleanup")
         self.run_driver("cleanup", success=False)
-        (self.output / "plugins" / PLUGIN).unlink()
-        (self.output / "plugins" / f"{PLUGIN}-{OLD}").unlink()
+        self.retire_rollback_binaries()
         self.run_driver("cleanup")
         self.assertEqual(set(self.state["catalog"]), {TARGET})
         self.assertIn("auth-like-jwt/", self.state["mounts"])
@@ -215,6 +233,63 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual([p.name for p in (self.output / "plugins").iterdir()], [f"{PLUGIN}-{TARGET}"])
         config = (self.output / "plugin-config/jwt.hcl").read_text()
         self.assertNotIn(f'version = "{OLD}"', config)
+        self.assertNotIn(f'version = "{PREVIOUS}"', config)
+
+    def test_previous_package_requires_the_published_previous_target(self):
+        self.assertTrue(len({OLD, PREVIOUS, TARGET}) == 3)
+        self.assertEqual((self.output / "plugins" / f"{PLUGIN}-{PREVIOUS}").read_bytes(),
+                         self.previous.read_bytes())
+        self.previous_manifest.write_text(f"JWT_PLUGIN_TARGET_VERSION={TARGET}\n")
+        self.env["JWT_PACKAGE_OUTPUT"] = str(self.root / "mismatch")
+        result = subprocess.run(["sh", str(SOURCE / "scripts/package-jwt-plugins.sh")],
+                                env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"not {PREVIOUS}", result.stderr)
+
+    def test_previous_target_mounts_upgrade_roll_back_and_upgrade_again(self):
+        self.use_previous()
+        self.run_driver("bridge-preflight")
+        self.run_driver("deployment-preflight")
+        self.run_driver("preflight")
+        self.run_driver("pin-old")
+        self.assertEqual(self.state["writes"], [])
+        self.run_driver("upgrade")
+        self.assertEqual(self.mount()["plugin_version"], TARGET)
+        self.assertEqual(self.mount()["running_plugin_version"], PREVIOUS)
+        self.run_driver("verify", success=False)
+        self.reload()
+        self.run_driver("verify")
+        self.run_driver("rollback-previous")
+        self.assertEqual(self.mount()["plugin_version"], PREVIOUS)
+        self.run_driver("rollback-previous")
+        self.assertEqual(len(self.state["writes"]), 2)
+        self.reload()
+        self.assertEqual(self.mount()["running_sha256"], self.previous_sha)
+        self.run_driver("check-cleanup", success=False)
+        self.run_driver("upgrade")
+        self.reload()
+        self.run_driver("verify")
+        self.run_driver("cleanup", success=False)
+        self.retire_rollback_binaries()
+        self.run_driver("cleanup")
+        self.assertEqual(set(self.state["catalog"]), {TARGET})
+
+    def test_previous_mounts_fail_closed_on_mismatched_or_missing_bytes(self):
+        self.use_previous()
+        self.state["catalog"][PREVIOUS]["sha256"] = self.target_sha
+        for action in ("bridge-preflight", "preflight", "upgrade", "rollback-previous"):
+            with self.subTest(action=action):
+                self.run_driver(action, success=False)
+        self.state["catalog"][PREVIOUS]["sha256"] = self.previous_sha
+        (self.output / "plugins" / f"{PLUGIN}-{PREVIOUS}").unlink()
+        for action in ("image-check", "bridge-preflight", "preflight", "upgrade", "rollback-previous"):
+            with self.subTest(action=action, binary="missing"):
+                self.run_driver(action, success=False)
+        self.assertEqual(self.state["writes"], [])
+
+    def test_rollback_previous_refuses_unversioned_mounts(self):
+        self.run_driver("rollback-previous", success=False)
+        self.assertEqual(self.state["writes"], [])
 
     def test_empty_and_unidentified_inventories_fail_closed(self):
         for mounts in ({}, {"kv/": {"type": "kv"}}, {"mystery/": {"type": "plugin"}}):
@@ -237,8 +312,7 @@ class LifecycleTest(unittest.TestCase):
         self.run_driver("deployment-preflight")
         self.mount()["plugin_version"] = TARGET
         self.reload()
-        (self.output / "plugins" / PLUGIN).unlink()
-        (self.output / "plugins" / f"{PLUGIN}-{OLD}").unlink()
+        self.retire_rollback_binaries()
         self.run_driver("deployment-preflight")
         self.mount()["running_plugin_version"] = OLD
         self.run_driver("deployment-preflight", success=False)
@@ -266,8 +340,7 @@ class LifecycleTest(unittest.TestCase):
     def test_cleanup_resumes_after_failure_and_handles_missing_entries(self):
         self.mount()["plugin_version"] = TARGET
         self.reload()
-        (self.output / "plugins" / PLUGIN).unlink()
-        (self.output / "plugins" / f"{PLUGIN}-{OLD}").unlink()
+        self.retire_rollback_binaries()
         self.state["fail_delete_version"] = ""
         self.run_driver("cleanup", success=False)
         self.assertNotIn(OLD, self.state["catalog"])

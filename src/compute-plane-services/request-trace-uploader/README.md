@@ -99,7 +99,9 @@ volume, so every step survives a restart.
    the next pass, so no segment is deleted while one is being prepared. The
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
-   segments that are in no batch. Between the two watermarks nothing is
+   segments that are in no batch. A segment that every other destination
+   confirmed while one destination is held is a candidate too: that
+   destination gives it up, and only that destination loses it. Between the two watermarks nothing is
    deleted, so deletion is a backstop for a nearly full spool. A segment in
    a batch that may have been sent, and the active segment, are never
    deleted. Preparing pauses while the spool is above the high watermark,
@@ -108,7 +110,8 @@ volume, so every step survives a restart.
    for a batch; prepared work is still sent. Segments being prepared count
    toward free space. While full batches are sent during a backlog, intake
    waits at that bound for the next batch instead of stopping. Every
-   deletion is counted in `segments_evicted` or `quarantine_evicted`.
+   deletion is counted in `segments_evicted`, `quarantine_evicted` or
+   `segments_given_up`.
    On a small spool the free-space floor is lower: at most half of what
    the high watermark leaves free, 7.5% of the spool at the default 85%, so
    a spool that relief brings back down can prepare again. Below about
@@ -133,7 +136,14 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
+batch is split to find it. With several destinations, each one correlates
+its own faults: when only one destination fails alike on several segments,
+only that destination is held, the others keep sending, and its backlog is
+sent once it recovers; a source is deleted when every destination has
+confirmed it. If the spool fills before then, the held destination gives
+up its oldest segments that the others confirmed, so the others keep
+sending for the whole outage. When every destination is held, or the fault is auth or names
+the whole backend, every submit is held. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
 segments are quarantined in a row, a breaker stops intake and counts
 `quarantine_tripped`. Segments already prepared are still submitted,
 polled and cleaned up. After
@@ -180,6 +190,8 @@ it is logged.
 Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
+- `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
+- `segments_given_up` (`destination`): segments a held destination gave up to free the spool after every other destination confirmed them; they never reach that destination, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
@@ -191,6 +203,37 @@ Rate, errors and duration of the export path:
 - `records_received` (`record_type`): every line read from a segment, by
   Dynamo v1.4.0 event type, or `unknown` for an unparseable line, an older
   release's record, or an event type this build does not know.
+
+- `open_file_age`, seconds: estimated oldest wait across nonempty active
+  files, including each configured prefix and tied highest indices. The
+  first observed modification time is retained across appends. Empty,
+  removed, replaced, truncated, or rolled files reset their observation;
+  no qualifying files reports zero. Only file metadata is inspected.
+  The gauge starts at zero and refreshes with the spool gauges, including
+  the independent 10-second spool check. Failed metadata scans preserve
+  the last value and log a warning. The existing `oldest_pending_age`
+  continues to cover closed segments only, measuring age from each file's
+  last modification time recorded at discovery, not its oldest record.
+
+  This is an estimate: on restart, an existing file's last-write time can
+  understate the age of its oldest record. Nonzero size can include gzip
+  headers or a partial record. Truncation followed by regrowth between
+  checks can be missed. No record timestamp is read.
+
+  Add an `Oldest open-file age (estimate)` seconds panel beside closed
+  pending age. With conventional Prometheus translation, use
+  `max by (backend, pod) (dynamo_request_trace_open_file_age_seconds)`
+  with the dashboard's workload filters. Use max across pods, never sum.
+  An example alert for a segment that stays open too long is greater than
+  900 seconds for 5 minutes; tune it to the expected rollover interval.
+  On rollover, `open_file_age` moves to the new active file, while
+  `oldest_pending_age` measures the closed file from its last modification
+  time. A final append before rollover can make both gauges fall while old
+  records still wait, so this alert does not bound record delivery time.
+  OTLP names the gauge
+  `dynamo.request_trace.open_file_age` with unit `s`; collector naming can
+  vary. Missing telemetry needs a separate alert. This signal observes
+  waiting data and does not upload the active file.
 
 - `uptime`, seconds: time since the uploader became ready, refreshed on the
   spool check interval. It is absent while startup has not succeeded.

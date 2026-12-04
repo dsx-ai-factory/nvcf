@@ -1079,18 +1079,41 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	}
 }
 
+// A StatefulSet's name suffix is its pod's ordinal (its replicas are one
+// engine's ranks by default: a chart may start them as one engine from a
+// script, as kimi-k3 does), except for a StatefulSet of Dynamo workers with
+// no multi-node flag, whose replicas are independent: each is rank 0. A pod
+// of another controller is rank 0 whatever its name.
 func TestPodOrdinal(t *testing.T) {
+	sts := []metav1.OwnerReference{{Kind: "StatefulSet", Name: "mini-service-kimi-k3", Controller: ptrTrue()}}
+	rs := []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "vllm-7c9f8b5d4", Controller: ptrTrue()}}
+	gpu := corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
+	script := []string{"/bin/bash", "/opt/kimi-k3/start.sh"}
+	dynamo := []string{"sh", "-c", "exec python3 -m dynamo.trtllm --model /m --request-plane tcp"}
+	dynamoTP := []string{"sh", "-c", "exec python3 -m dynamo.vllm --model /m --nnodes 2 --node-rank $R"}
 	for _, tc := range []struct {
-		name string
-		lbl  string
-		want int
-	}{{"mini-service-kimi-k3-7", "", 7}, {"vllm-7c9f8b5d4-x2k9q", "", 0}, {"lws-0-3", "", 3}, {"lws-0-3", "5", 5}, {"", "", 0}} {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name}}
+		name   string
+		owners []metav1.OwnerReference
+		cmd    []string
+		lbl    string
+		want   int
+	}{
+		{"mini-service-kimi-k3-7", sts, script, "", 7},
+		{"dynamo-worker-7", sts, dynamo, "", 0},
+		{"dynamo-worker-7", sts, dynamoTP, "", 7},
+		{"vllm-7c9f8b5d4-x2k9q", rs, nil, "", 0},
+		{"worker-3", rs, script, "", 0},
+		{"lws-0-3", nil, nil, "", 0},
+		{"lws-0-3", nil, nil, "5", 5},
+		{"", nil, nil, "", 0},
+	} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name, OwnerReferences: tc.owners},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Command: tc.cmd, Resources: gpu}}}}
 		if tc.lbl != "" {
 			p.Labels = map[string]string{lwsWorkerIndexLabel: tc.lbl}
 		}
 		if got := podOrdinal(p); got != tc.want {
-			t.Errorf("%q/%q: %d want %d", tc.name, tc.lbl, got, tc.want)
+			t.Errorf("%q cmd=%v lbl=%q: %d want %d", tc.name, tc.cmd, tc.lbl, got, tc.want)
 		}
 	}
 }

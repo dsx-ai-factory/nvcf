@@ -360,6 +360,14 @@ The self-managed control-plane stack defaults to
 VictoriaMetrics, State Metrics, and the Function Autoscaler. Set the
 VictoriaMetrics storage class for the target cluster.
 
+The `control` and `all` profiles append a collector peer through the
+state-metrics chart's `stateMetrics.networkPolicy.additionalIngressPeers` value. The peer
+combines the collector namespace with the Pod identity from `collector.collectorName`.
+`collector.namespace` overrides `observability.namespace`. Without either value,
+the namespace defaults to `monitoring`. Existing peers, metrics ports, and egress rules
+remain unchanged. Entries in `stateMetrics.networkPolicy.additionalIngressPeers`
+are preserved. Set `stateMetrics.networkPolicy.enabled: false` to omit the policy.
+
 To use a customer-managed backend or change component ownership, see
 [Observability Configuration](../observability/observability.md). For autoscaler health and
 backend checks, see
@@ -777,10 +785,15 @@ printf '%s' '$oauthtoken:YOUR_NGC_API_KEY' | base64 | tr -d '\n'
 
 <Tab title="Amazon ECR">
 
-For AWS ECR, NVCF requires permanent IAM credentials. You must first create a
-dedicated IAM user with ECR permissions. See
+For AWS ECR, an NVCF registry credential requires permanent IAM credentials.
+You must first create a dedicated IAM user with ECR permissions. See
 [ecr-registry-setup](./third-party-registries.md) for complete setup
 instructions.
+
+If your organization does not allow long-lived IAM user keys, leave ECR out of
+the bootstrap list. Instead, give the cluster its own access to ECR and turn off
+ECR validation in NVCF. See
+[Turn off validation for a supported registry](./registry-validation.md).
 
 Once you have created the IAM user and obtained the access keys:
 

@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""suspend refuses a checkpoint that would not fit in the container's memory.
+
+After "release", the driver checkpoint copies the GPU memory the processes
+still hold into their host memory. When that is more than the container's
+memory limit leaves (less a 2 GiB margin), the copy gets the container
+OOM-killed, so the tool refuses before the lock: it rolls back (the
+workload runs as before) and says "refused: the checkpoint would copy ...".
+
+No GPU: the fake rank of test_sync_open answers the control socket, a stub
+libnvidia-ml.so.1 reports the rank's GPU memory, and the tool is built to
+read its cgroup files from a directory the test writes. The test checks that
+
+  * a checkpoint over the headroom is refused, after release and before any
+    lock, and the rank is loaded, remapped and resumed again;
+  * one that fits goes on, and the tool says how much it copies;
+  * when NVML does not report the memory, the guard says it did not check
+    and the suspend goes on;
+  * page cache (the file LRUs: memory.stat active_file + inactive_file)
+    counts as headroom: the kernel drops it before it OOM-kills; tmpfs and
+    mlocked pages are not on them and do not count, also when locked tmpfs
+    pages show in both shmem and unevictable;
+  * cache and usage read at different moments make the headroom err low:
+    cache reclaimed and refilled between the reads is not counted as room;
+  * NVML listing none of the pids (another pid namespace) is unknown, not 0;
+  * with --fabric-map it reports and does not refuse when the session has
+    more members, or does not say (DIR/members): a rollback after the
+    release would wait on peer handles that peers which suspended never
+    send; a session of one member refuses as on one node.
+
+Run: python3 -I tests/gpushare/host/test_memory_guard.py
+(CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_sync_open import CUDA_INC, RANK, SRC, STUB, Driver  # noqa: E402
+
+GIB = 1 << 30
+
+# One GPU; the process NVML_STUB_PID uses NVML_STUB_MIB MiB ("na": not reported).
+NVML = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <nvml.h>
+nvmlReturn_t nvmlInit_v2(void) { return NVML_SUCCESS; }
+nvmlReturn_t nvmlShutdown(void) { return NVML_SUCCESS; }
+nvmlReturn_t nvmlDeviceGetCount_v2(unsigned *n) { *n = 1; return NVML_SUCCESS; }
+nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned i, nvmlDevice_t *d) { (void)i; *d = (nvmlDevice_t)1; return NVML_SUCCESS; }
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t d, unsigned *n, nvmlProcessInfo_t *p)
+{
+    (void)d;
+    const char *mib = getenv("NVML_STUB_MIB");
+    memset(&p[0], 0, sizeof(p[0]));
+    p[0].pid = atoi(getenv("NVML_STUB_PID"));
+    p[0].usedGpuMemory = !strcmp(mib, "na") ? NVML_VALUE_NOT_AVAILABLE : strtoull(mib, NULL, 10) << 20;
+    *n = 1;
+    return NVML_SUCCESS;
+}
+"""
+
+
+class MemoryGuard(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "nvml.h")):
+            raise unittest.SkipTest("needs gcc, cuda.h and nvml.h (CUDA_INC)")
+        try:
+            with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+                if int(f.read()) > 1:
+                    raise unittest.SkipTest("Yama ptrace_scope above 1: the holder cannot freeze the fake rank")
+        except OSError:
+            pass
+        cls.tmp = tempfile.mkdtemp()
+        cls.cg = os.path.join(cls.tmp, "cg")
+        for name, text, inc in (("libcuda.so.1", STUB, []), ("libnvidia-ml.so.1", NVML, ["-I", CUDA_INC])):
+            with open(os.path.join(cls.tmp, name + ".c"), "w") as f:
+                f.write(text)
+            subprocess.run(["gcc", "-shared", "-fPIC", *inc, "-o", os.path.join(cls.tmp, name),
+                            os.path.join(cls.tmp, name + ".c")], check=True)
+        cls.tool = os.path.join(cls.tmp, "nvsnap-gpu-suspend")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", '-DGPUSHARE_CGROUP_ROOT="%s"' % cls.cg,
+                        "-I", SRC, "-I", CUDA_INC, "-o", cls.tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"),
+                        "-ldl", "-lpthread"], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        self.log = os.path.join(d, "rank.log")
+        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "ready")
+        self.pid = p.pid
+
+    def limit(self, max_, current, file=0, shmem=0, unevictable=0, lru=None):
+        """lru: the file LRU pages (active_file + inactive_file); by default
+        what file holds besides shmem and mlocked pages."""
+        if lru is None:
+            lru = max(file - shmem - unevictable, 0)
+        """The rank's cgroup, as the tool will find it."""
+        with open("/proc/%d/cgroup" % self.pid) as f:
+            path = [l.strip()[3:] for l in f if l.startswith("0::")][0]
+        d = self.cg + path
+        os.makedirs(d, exist_ok=True)
+        for name in ("memory.max", "memory.current", "memory.stat"):  # a FIFO left by serve() too
+            if os.path.lexists(os.path.join(d, name)):
+                os.unlink(os.path.join(d, name))
+        for name, v in (("memory.max", max_), ("memory.current", current)):
+            with open(os.path.join(d, name), "w") as f:
+                f.write("%s\n" % v)
+        with open(os.path.join(d, "memory.stat"), "w") as f:
+            f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\nactive_file %d\ninactive_file %d\n"
+                    "unevictable %d\n" % (current - file, file, shmem, lru // 2, lru - lru // 2, unevictable))
+
+    def tool_run(self, mib, *args, nvml_pid=None):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib))
+        return subprocess.run([self.tool, *args, str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
+
+    def commands(self):
+        with open(self.log) as f:
+            return [l.rstrip("\n").split(" ", 1)[1] for l in f]
+
+    def refused(self, mib):
+        s = self.tool_run(mib, "suspend")
+        if s.returncode == 0:  # not refused: let the holder go before failing
+            self.tool_run(mib, "resume")
+        self.assertNotEqual(s.returncode, 0, s.stdout)
+        return s
+
+    def suspend_and_resume(self, mib):
+        s = self.tool_run(mib, "suspend")
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        r = self.tool_run(mib, "resume")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return s
+
+    def test_refuses_a_checkpoint_over_the_headroom(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin)", s.stdout)
+        self.assertNotIn("lock=", s.stdout)
+        # Rolled back: the rank runs as before.
+        cmds = [c.split(" ")[0] for c in self.commands()]
+        after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")]
+        self.assertEqual(after, ["load", "remap", "resume"], cmds)
+
+    def test_the_margin_counts(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(6 * 1024)  # 6 GiB + 2 GiB margin > 7 GiB
+        self.assertIn("refused:", s.stdout)
+
+    def test_a_checkpoint_that_fits_goes_on(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.suspend_and_resume(1024)
+        self.assertIn("memory guard: checkpoint copies 1024 MiB into host memory; 7168 MiB headroom "
+                      "(0 MiB of it page cache)", s.stdout)
+
+    def test_page_cache_counts_as_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB)  # near the limit, mostly cache
+        s = self.suspend_and_resume(2048)
+        self.assertIn("memory guard: checkpoint copies 2048 MiB into host memory; 6400 MiB headroom "
+                      "(6144 MiB of it page cache)", s.stdout)
+
+    def test_tmpfs_pages_are_not_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, shmem=6 * GIB)
+        s = self.refused(2048)
+        self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_mlocked_pages_are_not_headroom(self):
+        self.limit(8 * GIB, 8 * GIB - (256 << 20), file=6 * GIB, unevictable=6 * GIB)
+        s = self.refused(2048)
+        self.assertIn("over the container's 256 MiB headroom", s.stdout)
+
+    def test_locked_tmpfs_pages_are_not_taken_off_twice(self):
+        # Locked /dev/shm pages count in shmem and in unevictable (a vLLM
+        # worker with 600 GB of locked shared memory); the page cache next to
+        # them still counts.
+        self.limit(16 * GIB, 16 * GIB - (256 << 20), file=9 * GIB, shmem=6 * GIB, unevictable=6 * GIB, lru=3 * GIB)
+        s = self.suspend_and_resume(512)
+        self.assertIn("memory guard: checkpoint copies 512 MiB into host memory; 3328 MiB headroom "
+                      "(3072 MiB of it page cache)", s.stdout)
+
+    def serve(self, name, values):
+        """Make the rank's cgroup file name a FIFO that answers each read
+        with the next of values, as a file the kernel changes between reads."""
+        with open("/proc/%d/cgroup" % self.pid) as f:
+            path = os.path.join(self.cg + [l.strip()[3:] for l in f if l.startswith("0::")][0], name)
+        os.unlink(path)
+        os.mkfifo(path)
+
+        def feed():
+            for v in values:
+                with open(path, "w") as f:
+                    f.write(v)
+        threading.Thread(target=feed, daemon=True).start()
+
+    def test_cache_reclaimed_and_refilled_between_reads_is_not_room(self):
+        # 8 GiB limit, 4 GiB anon: the cache (4 GiB) is reclaimed before the
+        # first usage read and refilled before the second cache read.
+        self.limit(8 * GIB, 8 * GIB, file=4 * GIB)
+        stat = "anon %d\nfile %d\nactive_file %d\ninactive_file %d\n" % (4 * GIB, 4 * GIB, 2 * GIB, 2 * GIB)
+        self.serve("memory.stat", [stat, stat])
+        self.serve("memory.current", ["%d\n" % (4 * GIB), "%d\n" % (8 * GIB)])
+        s = self.refused(3072)
+        self.assertIn("refused: the checkpoint would copy 3072 MiB of GPU memory into host memory, over the "
+                      "container's 4096 MiB headroom", s.stdout)
+
+    def test_nvml_listing_none_of_the_pids_is_not_checked(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.tool_run(10240, "suspend", nvml_pid=1)  # NVML's pids are another namespace's
+        if s.returncode == 0:
+            self.tool_run(10240, "resume", nvml_pid=1)
+        self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+        self.assertIn("memory guard: NVML lists none of the pids (another pid namespace?); not checked", s.stdout)
+
+    def fabric_suspend(self, members):
+        """Suspend over the headroom with --fabric-map; members: DIR/members (None: absent)."""
+        self.limit(8 * GIB, 1 * GIB)
+        fabric = tempfile.mkdtemp(dir=self.tmp)
+        if members is not None:
+            with open(os.path.join(fabric, "members"), "w") as f:
+                f.write("%d\n" % members)
+        driver = Driver(fabric, None)
+        driver.start()
+        self.addCleanup(driver.stop.set)
+        s = self.tool_run(10240, "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+        return s
+
+    def test_a_multi_node_suspend_is_not_refused(self):
+        for members, who in ((2, "2 members"), (None, "no member count (members)")):
+            s = self.fabric_suspend(members)
+            self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+            self.assertIn("memory guard: the checkpoint copies 10240 MiB of GPU memory into host memory, over the "
+                          "container's 7168 MiB headroom (less a 2048 MiB margin); not refused in a --fabric-map "
+                          "session of %s" % who, s.stdout)
+            self.assertNotIn("refused:", s.stdout)
+            self.assertIn("checkpoint=", s.stdout)
+
+    def test_a_one_member_fabric_session_is_refused(self):
+        # A group capture's only GPU pod: its rollback waits on no peer.
+        s = self.fabric_suspend(1)
+        if s.returncode == 0:
+            self.fail("not refused:\n" + s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertNotIn("lock=", s.stdout)
+
+    def test_no_limit_goes_on(self):
+        self.limit("max", 1 * GIB)
+        s = self.suspend_and_resume(10240)
+        self.assertIn("memory guard: checkpoint copies 10240 MiB into host memory; no memory limit", s.stdout)
+
+    def test_unknown_gpu_memory_is_not_checked(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.suspend_and_resume("na")
+        self.assertIn("memory guard: NVML does not report pid %d's GPU memory; not checked" % self.pid, s.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -283,3 +283,56 @@ func TestPreUpstreamProcessingShadowIsolation(t *testing.T) {
 		})
 	}
 }
+
+// Shadow health views split replays by target and upstream status, so a target
+// that refuses copies sent with other callers' credentials stays visible.
+func TestShadowReplayServerMetricRecordsTargetAndUpstreamStatus(t *testing.T) {
+	statuses := []int{
+		http.StatusOK,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusInternalServerError,
+	}
+	for _, kind := range []config.FunctionType{"", config.FunctionTypeLLM} {
+		name := string(kind)
+		if name == "" {
+			name = "DEFAULT"
+		}
+		for _, status := range statuses {
+			t.Run(name+"/"+http.StatusText(status), func(t *testing.T) {
+				reader := processingReader(t)
+				handler, shadower := processingHandler(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					code := http.StatusOK
+					if isShadowRequest(r) {
+						code = status
+					}
+					return &http.Response{StatusCode: code, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+				}), kind, "", true)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, openAIRequest(t, "/v1/chat/completions", `{"model":"example/primary"}`))
+				require.Equal(t, http.StatusOK, rec.Code)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				require.NoError(t, shadower.sem.Acquire(ctx, 2))
+				shadower.sem.Release(2)
+
+				var replays []metricdata.HistogramDataPoint[float64]
+				for _, point := range metricPoints(t, reader, "http.server.request.duration") {
+					if shadow, _ := point.Attributes.Value("nvcf.shadow"); shadow.AsBool() {
+						replays = append(replays, point)
+					}
+				}
+				require.Len(t, replays, 1)
+				require.EqualValues(t, 1, replays[0].Count)
+				attrs := replays[0].Attributes
+				model, _ := attrs.Value("openai_model_name")
+				require.Equal(t, "example/shadow", model.AsString())
+				function, _ := attrs.Value("function_id")
+				require.Equal(t, "shadow-function", function.AsString())
+				code, _ := attrs.Value("http.response.status_code")
+				require.EqualValues(t, status, code.AsInt64())
+			})
+		}
+	}
+}

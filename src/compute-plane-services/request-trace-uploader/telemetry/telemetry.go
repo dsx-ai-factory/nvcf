@@ -71,12 +71,18 @@ const (
 	LastSuccessTimestamp = "last_success_timestamp"
 	Uptime               = "uptime"
 
+	// RecordsUploaded counts rows once per segment after all destinations confirm.
+	RecordsUploaded   = "records_uploaded"
 	RecordsReceived   = "records_received"
 	RecordsUnreadable = "records_unreadable"
 	SubmitsAmbiguous  = "submits_ambiguous"
 	AuthFailures      = "auth_failures"
 	JobsStranded      = "jobs_stranded"
 	SegmentsEvicted   = "segments_evicted"
+	// SegmentsGivenUp counts segments one destination gave up to free the
+	// spool while it was held and every other destination had confirmed
+	// them, by destination. Those segments never reach that destination.
+	SegmentsGivenUp   = "segments_given_up"
 	QuarantineTripped = "quarantine_tripped"
 	// QuarantineResumed counts quarantine breaker trips that ended on their
 	// own after the resume time, so intake read new segments again.
@@ -85,9 +91,12 @@ const (
 	SpoolFreeBytes    = "spool_free_bytes"
 	PendingBytes      = "pending_bytes"
 	OldestPendingAge  = "oldest_pending_age"
-	BatchSegments     = "batch_segments"
-	BatchBytes        = "batch_bytes"
-	BatchSplits       = "batch_splits"
+	// OpenFileAge estimates the oldest wait in nonempty active files from
+	// their first observed modification time, retained across appends.
+	OpenFileAge   = "open_file_age"
+	BatchSegments = "batch_segments"
+	BatchBytes    = "batch_bytes"
+	BatchSplits   = "batch_splits"
 	// RecordsEvaluated counts records checked against suppression rules,
 	// RecordsSuppressed the records a rule acted on, and
 	// SuppressionHeaderPresent the evaluated records that carried a rule's
@@ -171,6 +180,9 @@ var allowedLabelKeys = map[string]bool{
 	"kind":        true,
 	"rule":        true,
 	"action":      true,
+	// destination is one of the destinations a backend declares, a bounded
+	// configured set.
+	"destination": true,
 }
 
 var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
@@ -215,6 +227,7 @@ var catalog = cloneAll([]Instrument{
 	{Name: UploadDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"}, Values: outcome, Buckets: secondsBuckets},
 	{Name: SourceBytes, Kind: Counter, Unit: "By"},
 	{Name: TransportBytes, Kind: Counter, Unit: "By"},
+	{Name: RecordsUploaded, Kind: Counter, Unit: "1"},
 	{Name: ConfirmLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: RecordsDropped, Kind: Counter, Unit: "1", Labels: []string{"record_type", "reason"}},
 	{Name: Deletions, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
@@ -231,12 +244,14 @@ var catalog = cloneAll([]Instrument{
 	{Name: AuthFailures, Kind: Counter, Unit: "1", Labels: []string{"stage"}, Values: map[string][]string{"stage": {"token", "api"}}},
 	{Name: JobsStranded, Kind: Counter, Unit: "1"},
 	{Name: SegmentsEvicted, Kind: Counter, Unit: "1"},
+	{Name: SegmentsGivenUp, Kind: Counter, Unit: "1", Labels: []string{"destination"}},
 	{Name: QuarantineTripped, Kind: Counter, Unit: "1"},
 	{Name: QuarantineResumed, Kind: Counter, Unit: "1"},
 	{Name: SpoolUsedBytes, Kind: Gauge, Unit: "By"},
 	{Name: SpoolFreeBytes, Kind: Gauge, Unit: "By"},
 	{Name: PendingBytes, Kind: Gauge, Unit: "By"},
 	{Name: OldestPendingAge, Kind: Gauge, Unit: "s"},
+	{Name: OpenFileAge, Kind: Gauge, Unit: "s"},
 	{Name: BatchSegments, Kind: Histogram, Unit: "1", Buckets: countBuckets},
 	{Name: BatchBytes, Kind: Histogram, Unit: "By", Buckets: bytesBuckets},
 	{Name: BatchSplits, Kind: Counter, Unit: "1"},
@@ -383,8 +398,10 @@ func presetLabels(instrument Instrument) []Labels {
 }
 
 // Preset records zero for every counter series known before any traffic, so
-// the first export already shows them.
+// the first export already shows them. OpenFileAge starts at zero until
+// the first successful metadata scan.
 func Preset(m Metrics) {
+	m.Set(OpenFileAge, 0, nil)
 	for _, instrument := range catalog {
 		if instrument.Kind != Counter {
 			continue

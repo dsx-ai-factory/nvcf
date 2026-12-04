@@ -417,6 +417,19 @@ const (
 	FunctionTypeLLM     FunctionType = "LLM"
 )
 
+// ModelDiscoveryFormat shapes the OpenAI /v1/models and /v1/models/{model}
+// responses. The empty value means openai.
+type ModelDiscoveryFormat string
+
+const (
+	// ModelDiscoveryFormatOpenAI keeps the OpenAI keys: object, owned_by,
+	// supported_endpoints and the list's object.
+	ModelDiscoveryFormatOpenAI ModelDiscoveryFormat = "openai"
+	// ModelDiscoveryFormatMinimal leaves each entry with id, created and
+	// modelInfoFields, and the list without object.
+	ModelDiscoveryFormatMinimal ModelDiscoveryFormat = "minimal"
+)
+
 // llmGatewaySections are the native protocol sections the LLM Gateway serves.
 var llmGatewaySections = []string{"chatCompletions", "responses", "embeddings", "anthropicMessages", "decisions", "typesafeSystemOne"}
 
@@ -431,6 +444,8 @@ type V2Config struct {
 		ImageEdits       map[string]ModelFunctionDetails `json:"imageEdits"`
 		ImageVariations  map[string]ModelFunctionDetails `json:"imageVariations"`
 		Decisions        map[string]ModelFunctionDetails `json:"decisions"`
+		// ModelDiscoveryFormat shapes /v1/models and /v1/models/{model}.
+		ModelDiscoveryFormat ModelDiscoveryFormat `json:"modelDiscoveryFormat"`
 	} `json:"openai"`
 	AnthropicMessages map[string]ModelFunctionDetails `json:"anthropicMessages"`
 	TypeSafeSystemOne map[string]ModelFunctionDetails `json:"typesafeSystemOne"`
@@ -617,6 +632,11 @@ func supportsRequestBodySampling(sectionName string) bool {
 }
 
 func (c *GatewayConfig) Validate() error {
+	switch c.OpenAI.ModelDiscoveryFormat {
+	case "", ModelDiscoveryFormatOpenAI, ModelDiscoveryFormatMinimal:
+	default:
+		return fmt.Errorf("openai.modelDiscoveryFormat %q: must be %q or %q", c.OpenAI.ModelDiscoveryFormat, ModelDiscoveryFormatOpenAI, ModelDiscoveryFormatMinimal)
+	}
 	for sectionName, entries := range c.modelSections() {
 		if err := validateModelSection(sectionName, entries); err != nil {
 			return err

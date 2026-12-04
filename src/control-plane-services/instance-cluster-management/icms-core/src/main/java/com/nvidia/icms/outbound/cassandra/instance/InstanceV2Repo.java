@@ -22,6 +22,8 @@ import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.stream.Stream;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
 import org.springframework.data.cassandra.repository.CassandraRepository;
 import org.springframework.data.cassandra.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -50,6 +52,10 @@ public interface InstanceV2Repo extends
      */
     @Query("SELECT instance_id FROM instances WHERE creation_bucket = :creationBucket")
     ResultSet findInstanceIdsByCreationBucket(@Param("creationBucket") Instant creationBucket);
+
+    @Query("SELECT * FROM instances WHERE creation_bucket = :creationBucket")
+    Slice<InstanceV2Entity> findInstancesByCreationBucketPaged(
+            @Param("creationBucket") Instant creationBucket, Pageable pageable);
 
     /* This index presents in DB, but before use it chat with BradV
     Stream<InstanceV2Entity> findAllByZone(String zone); */

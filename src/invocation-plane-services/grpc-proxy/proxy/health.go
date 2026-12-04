@@ -81,7 +81,28 @@ func healthManager(nvcfApiHost string, natsState natsConnState) (*health.Health,
 	}))
 }
 
-// livenessHandler serves /livez on the admin port. It fails only when the NATS
+// probeAddr is the listener for the Kubernetes liveness probe. It serves only
+// /livez, so the probe shares a port with neither client traffic nor metrics.
+const probeAddr = "0.0.0.0:10082"
+
+// probeReadTimeout bounds reading a probe request, including any body, so a
+// stalled client cannot hold the listener open.
+const probeReadTimeout = 5 * time.Second
+
+// newProbeServer returns the probe listener's server. Every path except /livez
+// returns 404.
+func newProbeServer(addr string, natsState natsConnState) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("/livez", livenessHandler(natsState))
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: probeReadTimeout,
+		ReadTimeout:       probeReadTimeout,
+	}
+}
+
+// livenessHandler serves /livez on the probe port. It fails only when the NATS
 // connection is closed: nats.go never reopens a closed connection, so a restart
 // is the only recovery. nvcf-api and a reconnecting NATS connection are left
 // to readiness, so their outages do not restart the pod.
