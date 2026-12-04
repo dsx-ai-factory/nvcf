@@ -135,6 +135,11 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	if rank && !a.gpushareEnabledFor(pod) {
 		add(container, preflightBlock, "gpushare", "a GPU rank without the gpushare library: its GPU memory cannot be saved")
 	}
+	if store := gpushareStoreOutside(pod, a.checkpointHostRoot()); store != "" {
+		add(container, preflightBlock, "gpushare-store", "the pod's gpushare store is at "+store+", outside the agent's checkpoint directory "+
+			a.checkpointHostRoot()+": the pod was admitted before nvsnap's data moved (agent.dataRoot), and the agent saves stores and "+
+			"opens fabric sessions where the pod does not see them; recreate the pod to capture it")
+	}
 	// An opted-in engine (nixlOptIn) that spans nodes is refused
 	// nixl-pause by its spec too: its processes may not show it (a fabric
 	// annotation "false", a renamed process).
@@ -768,4 +773,20 @@ func mountReadOnly(mounts []mountEntry, path string) bool {
 		}
 	}
 	return ro
+}
+
+// gpushareStoreOutside is the host path of pod's gpushare store volume
+// when it lies outside the checkpoint host root, "" otherwise (or without
+// the volume).
+func gpushareStoreOutside(pod *corev1.Pod, root string) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name != webhook.GPUShareStoreVolume || v.HostPath == nil {
+			continue
+		}
+		p, r := filepath.Clean(v.HostPath.Path), filepath.Clean(root)
+		if p != r && !strings.HasPrefix(p, r+"/") {
+			return v.HostPath.Path
+		}
+	}
+	return ""
 }
