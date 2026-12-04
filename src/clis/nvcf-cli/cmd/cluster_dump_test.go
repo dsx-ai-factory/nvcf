@@ -22,6 +22,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,6 +33,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"nvcf-cli/internal/clusterdump"
 )
@@ -303,8 +308,55 @@ func TestDumpCollectorBuildsIsolatedPlaneClients(t *testing.T) {
 	for _, mode := range []string{"control", "both", "compute", "missing context"} {
 		t.Run(mode, func(t *testing.T) {
 			resetDumpFlags(t)
+			controlRequests, computeRequests := make(chan string, 4), make(chan string, 4)
+			serverFor := func(plane string, requests chan<- string) *httptest.Server {
+				t.Helper()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests <- r.Method + " " + r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					var response any
+					switch r.URL.Path {
+					case "/api/v1/namespaces":
+						response = map[string]any{"apiVersion": "v1", "kind": "NamespaceList", "items": []any{map[string]any{"metadata": map[string]string{"name": plane}}}}
+					case "/apis/nvcf.nvidia.io/v1/nvcfbackends":
+						response = map[string]any{"apiVersion": "nvcf.nvidia.io/v1", "kind": "NVCFBackendList", "items": []any{map[string]any{"metadata": map[string]string{"name": plane}}}}
+					case "/version":
+						response = map[string]string{"major": "1", "minor": "30", "gitVersion": "v1.30.0-" + plane}
+					default:
+						t.Errorf("unexpected %s request: %s %s", plane, r.Method, r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					assert.NoError(t, json.NewEncoder(w).Encode(response))
+				}))
+				t.Cleanup(server.Close)
+				return server
+			}
+			controlServer, computeServer := serverFor("control", controlRequests), serverFor("compute", computeRequests)
 			config := filepath.Join(t.TempDir(), "kubeconfig")
-			content := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\ncontexts:\n- name: control\n  context:\n    cluster: fixture\n    user: fixture\n- name: compute\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: control\nusers:\n- name: fixture\n  user: {}\n"
+			content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: control-cluster
+  cluster:
+    server: %s
+- name: compute-cluster
+  cluster:
+    server: %s
+contexts:
+- name: control
+  context:
+    cluster: control-cluster
+    user: fixture
+- name: compute
+  context:
+    cluster: compute-cluster
+    user: fixture
+current-context: control
+users:
+- name: fixture
+  user: {}
+`, controlServer.URL, computeServer.URL)
 			require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
 			t.Setenv("KUBECONFIG", config)
 			dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly = "control", "", false
@@ -320,19 +372,45 @@ func TestDumpCollectorBuildsIsolatedPlaneClients(t *testing.T) {
 			}
 			got, err := loadDumpCollector()
 			if mode == "missing context" {
-				require.Error(t, err)
+				require.ErrorContains(t, err, "missing")
+				assert.Empty(t, controlRequests)
+				assert.Empty(t, computeRequests)
 				return
 			}
 			require.NoError(t, err)
-			if mode != "compute" {
-				require.NotNil(t, got.Control)
-				assert.Equal(t, "control", got.Control.Context)
-			} else {
-				assert.Nil(t, got.Control)
-			}
-			if mode == "both" || mode == "compute" {
-				require.NotNil(t, got.Compute)
-				assert.Equal(t, "compute", got.Compute.Context)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, plane := range []struct {
+				name      string
+				collector *clusterdump.PlaneCollector
+				present   bool
+				requests  <-chan string
+			}{
+				{name: "control", collector: got.Control, present: mode != "compute", requests: controlRequests},
+				{name: "compute", collector: got.Compute, present: mode == "both" || mode == "compute", requests: computeRequests},
+			} {
+				if !plane.present {
+					require.Nil(t, plane.collector, plane.name)
+					assert.Empty(t, plane.requests)
+					continue
+				}
+				require.NotNil(t, plane.collector, plane.name)
+				assert.Equal(t, plane.name, plane.collector.Context)
+				namespaces, err := plane.collector.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				require.Len(t, namespaces.Items, 1)
+				assert.Equal(t, plane.name, namespaces.Items[0].Name)
+				backends, err := plane.collector.Dynamic.Resource(schema.GroupVersionResource{Group: "nvcf.nvidia.io", Version: "v1", Resource: "nvcfbackends"}).List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				require.Len(t, backends.Items, 1)
+				assert.Equal(t, plane.name, backends.Items[0].GetName())
+				version, err := plane.collector.Discovery.ServerVersion()
+				require.NoError(t, err)
+				assert.Equal(t, "v1.30.0-"+plane.name, version.GitVersion)
+				require.Len(t, plane.requests, 3)
+				assert.Equal(t, "GET /api/v1/namespaces", <-plane.requests)
+				assert.Equal(t, "GET /apis/nvcf.nvidia.io/v1/nvcfbackends", <-plane.requests)
+				assert.Equal(t, "GET /version", <-plane.requests)
 			}
 		})
 	}

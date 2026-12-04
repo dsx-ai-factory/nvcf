@@ -330,19 +330,19 @@ func TestEnrichStatusFromICMSHTTPResponses(t *testing.T) {
 	t.Setenv("NVCF_ICMS_URL", "")
 
 	tests := []struct {
-		name       string
-		statusCode int
-		body       string
-		available  bool
-		wantFields []string
-		wantNote   string
+		name                                       string
+		statusCode                                 int
+		body                                       string
+		available                                  bool
+		wantVersion, wantStatus, wantLastConnected string
+		wantNote                                   string
 	}{
 		{
-			name:       "matching cluster enrichment",
-			statusCode: http.StatusOK,
-			body:       `[{"clusterId":"cluster-1","clusterName":"edge","nvcaVersion":"1.2.3","status":"Ready","nvcaLastConnected":"2026-12-02T00:00:00Z"}]`,
-			available:  true,
-			wantFields: []string{"1.2.3", "Ready", "2026-12-02T00:00:00Z"},
+			name:        "matching cluster enrichment",
+			statusCode:  http.StatusOK,
+			body:        `[{"clusterId":"cluster-1","clusterName":"edge","nvcaVersion":"1.2.3","status":"Ready","nvcaLastConnected":"2026-12-02T00:00:00Z"}]`,
+			available:   true,
+			wantVersion: "1.2.3", wantStatus: "Ready", wantLastConnected: "2026-12-02T00:00:00Z",
 		},
 		{
 			name:       "matching cluster with empty enrichment fields",
@@ -386,11 +386,9 @@ func TestEnrichStatusFromICMSHTTPResponses(t *testing.T) {
 			if got.Available != tt.available {
 				t.Fatalf("Available = %v, want %v; info = %+v", got.Available, tt.available, got)
 			}
-			for _, field := range tt.wantFields {
-				if !strings.Contains(got.NVCAVersion+" "+got.ClusterStatus+" "+got.NVCALastConnected, field) {
-					t.Errorf("enrichment fields %+v do not contain %q", got, field)
-				}
-			}
+			assert.Equal(t, tt.wantVersion, got.NVCAVersion, "NVCA version")
+			assert.Equal(t, tt.wantStatus, got.ClusterStatus, "cluster status")
+			assert.Equal(t, tt.wantLastConnected, got.NVCALastConnected, "last connected timestamp")
 			if tt.wantNote != "" && !strings.Contains(got.Note, tt.wantNote) {
 				t.Errorf("Note = %q, want substring %q", got.Note, tt.wantNote)
 			}

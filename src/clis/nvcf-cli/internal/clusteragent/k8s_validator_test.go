@@ -992,14 +992,31 @@ func TestInspectorStringMapPreservesMixedMetadataValues(t *testing.T) {
 
 func TestGPUUtilizationWarningThreshold(t *testing.T) {
 	for _, row := range []struct {
+		name                string
 		capacity, allocated int64
+		explicitZero        bool
+		wantUsageEntries    int
 		want                CheckStatus
 	}{
-		{0, 0, CheckSkipped}, {100, 90, CheckPassed}, {100, 91, CheckWarning},
+		{name: "missing usage", want: CheckSkipped},
+		{name: "zero capacity", explicitZero: true, wantUsageEntries: 1, want: CheckSkipped},
+		{name: "at warning threshold", capacity: 100, allocated: 90, wantUsageEntries: 1, want: CheckPassed},
+		{name: "above warning threshold", capacity: 100, allocated: 91, wantUsageEntries: 1, want: CheckWarning},
 	} {
-		result := checkGPUUtilization(validatorBackend("fixture", "Ready", row.capacity, row.allocated).Object)
-		if result.Status != row.want {
-			t.Errorf("capacity=%d allocated=%d status=%s want=%s", row.capacity, row.allocated, result.Status, row.want)
-		}
+		t.Run(row.name, func(t *testing.T) {
+			backend := validatorBackend("fixture", "Ready", row.capacity, row.allocated)
+			if row.explicitZero {
+				backend.Object["status"].(map[string]interface{})["gpuUsage"] = map[string]interface{}{
+					"A100": map[string]interface{}{"capacity": int64(0), "allocated": int64(0)},
+				}
+			}
+			if entries := extractGPUUsage(backend.Object); len(entries) != row.wantUsageEntries {
+				t.Fatalf("GPU usage entries = %v, want %d", entries, row.wantUsageEntries)
+			}
+			result := checkGPUUtilization(backend.Object)
+			if result.Status != row.want {
+				t.Errorf("capacity=%d allocated=%d status=%s want=%s", row.capacity, row.allocated, result.Status, row.want)
+			}
+		})
 	}
 }

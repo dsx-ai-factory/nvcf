@@ -1389,6 +1389,7 @@ func TestMaintenanceMalformedCRDAndReadFailures(t *testing.T) {
 			}
 			m, dc, _ := newFakeMaintainer([]runtime.Object{obj}, nil)
 			failure := errors.New("fixture failure")
+			updateCalls := 0
 			if mode == "list failure" || mode == "request list failure" {
 				resource := "nvcfbackends"
 				if mode == "request list failure" {
@@ -1397,7 +1398,10 @@ func TestMaintenanceMalformedCRDAndReadFailures(t *testing.T) {
 				dc.PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, failure })
 			}
 			if mode == "patch failure" {
-				dc.PrependReactor("update", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, failure })
+				dc.PrependReactor("update", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) {
+					updateCalls++
+					return true, nil, failure
+				})
 			}
 			switch mode {
 			case "bad overrides":
@@ -1424,8 +1428,23 @@ func TestMaintenanceMalformedCRDAndReadFailures(t *testing.T) {
 					t.Fatal("expected request error")
 				}
 			default:
-				if _, err := m.Drain(ctx, DrainOptions{BackendNS: testBackendNS}); err == nil {
+				_, err := m.Drain(ctx, DrainOptions{BackendNS: testBackendNS})
+				if err == nil {
 					t.Fatal("expected drain error")
+				}
+				if mode == "patch failure" {
+					if !errors.Is(err, failure) {
+						t.Fatalf("Drain error = %v, want the injected update failure", err)
+					}
+					recordedUpdates := 0
+					for _, action := range dc.Actions() {
+						if action.GetVerb() == "update" && action.GetResource().Resource == "nvcfbackends" && action.GetNamespace() == testBackendNS {
+							recordedUpdates++
+						}
+					}
+					if updateCalls != 1 || recordedUpdates != 1 {
+						t.Fatalf("backend update calls = %d, recorded = %d; want one injected update", updateCalls, recordedUpdates)
+					}
 				}
 				if mode == "list failure" {
 					if _, err := m.KillAll(ctx, KillOptions{BackendNS: testBackendNS}); err == nil {

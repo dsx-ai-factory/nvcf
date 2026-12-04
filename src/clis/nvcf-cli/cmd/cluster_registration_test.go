@@ -1268,7 +1268,7 @@ esac
 			var mutations []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+				if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
 					mutations = append(mutations, r.Method+" "+r.URL.Path)
 				}
 				switch r.Method {

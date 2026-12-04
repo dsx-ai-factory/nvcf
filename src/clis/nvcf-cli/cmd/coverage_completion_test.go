@@ -106,25 +106,47 @@ func TestTelemetryRequestRejectsInvalidInputsBeforeConnecting(t *testing.T) {
 }
 
 func TestTelemetryCommandHTTPFailureBranches(t *testing.T) {
-	for _, action := range []string{"create", "list", "get", "delete lookup", "delete", "update lookup", "update", "empty list", "get json", "delete eof", "secret read"} {
-		t.Run(action, func(t *testing.T) {
+	const collection = "/v2/nvcf/telemetries"
+	const details = collection + "/tel-1"
+	for _, tc := range []struct {
+		action       string
+		wantRequests []string
+		wantError    string
+		httpFailure  bool
+	}{
+		{action: "create", wantRequests: []string{"POST " + collection}, wantError: "failed to create telemetry", httpFailure: true},
+		{action: "list", wantRequests: []string{"GET " + collection}, wantError: "failed to list telemetries", httpFailure: true},
+		{action: "get", wantRequests: []string{"GET " + details}, wantError: "failed to get telemetry", httpFailure: true},
+		{action: "delete lookup", wantRequests: []string{"GET " + details}, wantError: "failed to get telemetry for confirmation", httpFailure: true},
+		{action: "delete", wantRequests: []string{"DELETE " + details}, wantError: "failed to delete telemetry", httpFailure: true},
+		{action: "update lookup", wantRequests: []string{"GET " + details}, wantError: "failed to get telemetry", httpFailure: true},
+		{action: "update", wantRequests: []string{"GET " + details, "PUT /v2/nvcf/secrets/telemetries/tel-1"}, wantError: "failed to update telemetry secret", httpFailure: true},
+		{action: "empty list", wantRequests: []string{"GET " + collection}},
+		{action: "get json", wantRequests: []string{"GET " + details}},
+		{action: "delete eof", wantRequests: []string{"GET " + details}, wantError: "failed to read confirmation"},
+		{action: "secret read", wantError: "failed to read secret from file"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
 			resetTelemetryFlags(t)
+			requests := make(chan string, 8)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r.Method + " " + r.URL.Path
 				w.Header().Set("Content-Type", "application/json")
-				if action == "empty list" {
+				if tc.action == "empty list" {
 					_, _ = w.Write([]byte(`{"telemetries":[]}`))
 					return
 				}
-				if action == "get json" || action == "delete eof" || (action == "update" && r.Method == "GET") {
+				if tc.action == "get json" || tc.action == "delete eof" || (tc.action == "update" && r.Method == http.MethodGet) {
 					_, _ = w.Write([]byte(`{"telemetry":` + telemetryFixture + `}`))
 					return
 				}
-				w.WriteHeader(403)
+				w.WriteHeader(http.StatusForbidden)
 				_, _ = w.Write([]byte(`{"error":"fixture denied"}`))
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 			configureAdminTest(t, srv.URL)
 			telemetryCreateFlags.provider = "GRAFANA_CLOUD"
+			telemetryCreateFlags.protocol = "HTTP"
 			telemetryCreateFlags.types = []string{"LOGS"}
 			telemetryCreateFlags.name = "fixture"
 			telemetryCreateFlags.endpoint = "https://otlp.fixture.invalid"
@@ -132,32 +154,45 @@ func TestTelemetryCommandHTTPFailureBranches(t *testing.T) {
 			telemetryCreateFlags.secretFile = ""
 			telemetrySecretFlags.secret = telemetryCreateFlags.secret
 			telemetrySecretFlags.secretFile = ""
-			telemetryDeleteFlags.force = action == "delete"
+			telemetryDeleteFlags.force = tc.action == "delete"
 			telemetryStdin = strings.NewReader("")
 			var err error
-			switch action {
+			switch tc.action {
 			case "create":
 				err = runTelemetryCreate(&cobra.Command{}, nil)
 			case "list", "empty list":
 				err = runTelemetryList(&cobra.Command{}, nil)
 			case "get", "get json":
-				if action == "get json" {
+				if tc.action == "get json" {
 					withTelemetryJSONOutput(t)
 				}
 				err = runTelemetryGet(&cobra.Command{}, []string{"tel-1"})
 			case "delete lookup", "delete", "delete eof":
 				err = runTelemetryDelete(&cobra.Command{}, []string{"tel-1"})
 			default:
-				if action == "secret read" {
+				if tc.action == "secret read" {
 					telemetrySecretFlags.secret = ""
 					telemetrySecretFlags.secretFile = filepath.Join(t.TempDir(), "missing")
 				}
 				err = runTelemetryUpdateSecret(&cobra.Command{}, []string{"tel-1"})
 			}
-			if action == "empty list" || action == "get json" {
+			var observed []string
+			for len(requests) > 0 {
+				observed = append(observed, <-requests)
+			}
+			assert.Equal(t, tc.wantRequests, observed)
+			if tc.wantError == "" {
 				require.NoError(t, err)
 			} else {
-				require.Error(t, err)
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			if tc.httpFailure {
+				require.ErrorContains(t, err, "API error 403")
+				require.ErrorContains(t, err, "fixture denied")
+			} else if tc.action == "secret read" {
+				require.ErrorIs(t, err, os.ErrNotExist)
+			} else if tc.action == "delete eof" {
+				require.ErrorIs(t, err, io.EOF)
 			}
 		})
 	}
