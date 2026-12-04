@@ -22,6 +22,7 @@ import com.nvidia.icms.inbound.rest.model.nvca.ClusterCreationRequest;
 import com.nvidia.icms.inbound.rest.model.nvca.ClusterCreationResponse;
 import com.nvidia.icms.inbound.rest.model.nvca.ClusterUpdateRequest;
 import com.nvidia.icms.inbound.rest.model.nvca.GetClusterResponse;
+import com.nvidia.icms.outbound.apikeys.model.ApiKeyValidationResult;
 import com.nvidia.icms.service.ClusterManagementService;
 import com.nvidia.icms.util.audit.AuditUtils;
 import io.swagger.v3.oas.annotations.Operation;
@@ -35,7 +36,10 @@ import java.util.List;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -78,10 +82,12 @@ public class NvcaAccountController {
             ))
     public ClusterCreationResponse createCluster(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
             @Valid @RequestBody ClusterCreationRequest clusterCreationRequest) {
+        assertApiKeyAccountMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         return clusterManagementService.clusterCreation(clusterCreationRequest, ncaId, auditProps);
     }
@@ -104,12 +110,14 @@ public class NvcaAccountController {
             })
     public GetClusterResponse getClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
             @Schema(description = "Cluster ID")
             @PathVariable("clusterId")
             String clusterId) {
+        assertApiKeyAccountMatches(ncaId, authentication);
         return clusterManagementService.getCluster(ncaId, clusterId);
     }
 
@@ -130,9 +138,11 @@ public class NvcaAccountController {
             })
     public String getClusterVersion(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId) {
+        assertApiKeyAccountMatches(ncaId, authentication);
         return clusterManagementService.getClusterVersion(ncaId);
     }
 
@@ -154,6 +164,7 @@ public class NvcaAccountController {
             })
     public List<GetClusterResponse> getClusters(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -170,6 +181,7 @@ public class NvcaAccountController {
                     deprecated = true)
             @RequestParam(name = "includeGfnInAuthorizedClusters", required = false)
             Boolean includeGfnInAuthorizedClusters) {
+        assertApiKeyAccountMatches(ncaId, authentication);
         // Honour the legacy param name only when the current one is absent, and keep passing null
         // through untouched when neither is supplied so behaviour is unchanged for existing callers.
         Boolean includeNonByoc = includeNonByocInAuthorizedClusters;
@@ -196,6 +208,7 @@ public class NvcaAccountController {
             })
     public void deleteClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -203,6 +216,7 @@ public class NvcaAccountController {
             @PathVariable("clusterId")
             String clusterId) {
 
+        assertApiKeyAccountMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         clusterManagementService.deleteCluster(ncaId, clusterId, auditProps);
     }
@@ -231,6 +245,7 @@ public class NvcaAccountController {
             ))
     public void updateClusterForNcaIdAndClusterId(
             HttpServletRequest request,
+            Authentication authentication,
             @Schema(description = "NVIDIA Cloud Account ID")
             @PathVariable("ncaId")
             String ncaId,
@@ -239,8 +254,18 @@ public class NvcaAccountController {
             String clusterId,
             @Valid @RequestBody ClusterUpdateRequest clusterUpdateRequest) {
 
+        assertApiKeyAccountMatches(ncaId, authentication);
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         clusterManagementService.updateCluster(clusterUpdateRequest, ncaId, clusterId, auditProps);
+    }
+
+    private static void assertApiKeyAccountMatches(String ncaId, Authentication authentication) {
+        if (authentication.getPrincipal() instanceof OAuth2AuthenticatedPrincipal principal
+                && principal.getAttribute(ApiKeyValidationResult.POLICY_RESULT_ATTRIBUTE)
+                        instanceof ApiKeyValidationResult policyResult
+                && !ncaId.equals(policyResult.getNcaId())) {
+            throw new AccessDeniedException("API key account does not match requested account");
+        }
     }
 
 }
