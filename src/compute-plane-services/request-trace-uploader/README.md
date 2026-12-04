@@ -259,10 +259,12 @@ Rate, errors and duration of the export path:
 - `extra_listener_requests` (`status`) and
   `extra_listener_request.duration` (`status`), seconds: each request on an
   extension's second listener by status class (`1xx` to `5xx`, or `error`
-  when the handler panicked or the shutdown closed its connection before
-  it sent anything), including the `503` a request gets once the listener
-  stops admitting requests at shutdown. A request whose handler takes over
-  the connection before sending a status is not counted.
+  when the handler panicked, or returned without writing anything once the
+  drain timeout ran out and the listener began closing its connections),
+  including the `503` a request gets once the listener stops admitting
+  requests at shutdown. A request whose handler takes over the connection
+  before sending a status, and then returns without a panic, is not
+  counted.
 
 `prepare_duration`, `backend_call.duration` and
 `extra_listener_request.duration` buckets run from 5 ms to 1 hour; the

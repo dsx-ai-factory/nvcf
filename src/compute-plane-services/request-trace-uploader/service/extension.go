@@ -105,9 +105,10 @@ func (u *Uploader) serveExtra() func(context.Context) {
 		}
 	}
 	gate := &requestGate{}
-	// closed is set just before the server closes the connections of
-	// requests still running, so a handler that then returns without
-	// writing is known to send nothing.
+	// closed is set when the drain timeout runs out, just before the
+	// server closes the connections of requests still running. A handler
+	// that returns without writing from then on is counted as an error:
+	// its connection is closed or about to be.
 	var closed atomic.Bool
 	handler := u.ext.Handler
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +118,8 @@ func (u *Uploader) serveExtra() func(context.Context) {
 			// A handler that panics, or returns cut off before it wrote
 			// anything, sends no response: count it as an error and let
 			// the panic go on to the server. A connection the handler
-			// took over is its own, and its response is not seen.
+			// took over is its own, and its response is not seen, so it
+			// is not counted unless the handler panicked.
 			if p := recover(); p != nil {
 				u.recordExtraRequest("error", time.Since(started))
 				panic(p)
@@ -231,9 +233,10 @@ func (w *statusWriter) commit() {
 }
 
 // class is the committed status class. A handler that wrote nothing gets
-// the server's implicit 200, unless the server closed its connection,
-// when nothing is sent: error. A request context that ended for another
-// reason, such as a client that stopped sending, still gets the 200.
+// the server's implicit 200, unless the listener had begun closing
+// connections at the drain timeout: error. A request context that ended
+// for another reason, such as a client that stopped sending, still gets
+// the 200.
 func (w *statusWriter) class(closed bool) string {
 	if w.status == 0 {
 		if closed {
