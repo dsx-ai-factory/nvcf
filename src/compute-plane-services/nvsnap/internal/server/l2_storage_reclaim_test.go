@@ -208,3 +208,69 @@ func TestDeleteL2Artifacts_LookupFailureKeepsTheClaims(t *testing.T) {
 		t.Errorf("writer claim deleted although its volume could not be read: %v", err)
 	}
 }
+
+// The writer claim is still bound to the primary (the promote could not
+// delete it) while a view in another namespace is still mounted. The
+// primary must stay Retain: setting it to Delete and deleting the writer
+// claim would let the provisioner delete the volume under that view.
+func TestDeleteL2Artifacts_BoundWriterKeepsPrimaryWhileAViewRemains(t *testing.T) {
+	hash := "34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef"
+	short := checkpointstore.ShortHash(hash)
+	const ns, readerNS = "fn-e", "fn-reader"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rox-"+short, metav1.DeleteOptions{})
+	heldView := "nvsnap-ro-pv-" + short + "-reader"
+	nsViewLabels := map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "reader-shared",
+		"nvsnap.io/hash-short": short, "nvsnap.io/namespace": readerNS, "nvsnap.io/source-pv": "pvc-primary"}
+	mustCreate(t, s,
+		l2PV("pvc-primary", "zone:csi-p:uuid7:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short),
+		boundClaim(ns, "rwx-"+short, "pvc-primary", nil),
+		l2PV(heldView, "zone:csi-p:uuid7:"+readerNS, corev1.PersistentVolumeReclaimRetain, nsViewLabels, readerNS, "rox-"+short),
+	)
+	// A pod still mounts the reader claim: the view's deletion stays
+	// pending (the fake client runs no finalizers, so keep the object).
+	s.kubeClient.(*kubefake.Clientset).PrependReactor("delete", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return a.(k8stesting.DeleteAction).GetName() == heldView, nil, nil
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if _, policy := pvState(t, s, "pvc-primary"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s while view %s still mounts it, want Retain", policy, heldView)
+	}
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(context.Background(), "rwx-"+short, metav1.GetOptions{}); err != nil {
+		t.Errorf("writer claim deleted while the primary could not be handed back yet: %v", err)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the catalog row would be dropped and the primary never handed back")
+	}
+}
+
+// When the shared-volume cleanup fails partway, the Released primary that
+// still names the writer claim stays Retain: views the cleanup could not
+// reach may still mount it. The error keeps the catalog row for a retry.
+func TestDeleteL2Artifacts_CleanupFailureKeepsReleasedPrimary(t *testing.T) {
+	hash := "56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-f"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rox-"+short, metav1.DeleteOptions{})
+	primary := l2PV("pvc-released", "zone:csi-r:uuid8:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+	primary.Status.Phase = corev1.VolumeReleased
+	mustCreate(t, s, primary)
+	s.kubeClient.(*kubefake.Clientset).PrependReactor("list", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if _, policy := pvState(t, s, "pvc-released"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s after a failed shared-volume cleanup, want Retain", policy)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported for the failed cleanup")
+	}
+}
