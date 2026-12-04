@@ -65,15 +65,10 @@ func TestRunDeployGetOutput(t *testing.T) {
 	}))
 	defer server.Close()
 
-	previousSettings := viper.GetViper().AllSettings()
-	viper.Reset()
+	isolateViperConfig(t)
 	previousFunctionID, previousVersionID := deployGetFlags.functionID, deployGetFlags.versionID
 	previousJSONOutput := jsonOutput
 	t.Cleanup(func() {
-		viper.Reset()
-		for key, value := range previousSettings {
-			viper.Set(key, value)
-		}
 		deployGetFlags.functionID, deployGetFlags.versionID = previousFunctionID, previousVersionID
 		jsonOutput = previousJSONOutput
 	})
@@ -517,13 +512,9 @@ func TestLoadDeployUpdateConfig(t *testing.T) {
 }
 
 func TestRunDeployUpdateHTTPPaths(t *testing.T) {
-	previousSettings := viper.GetViper().AllSettings()
+	isolateViperConfig(t)
 	previousFlags := deployUpdateFlags
 	t.Cleanup(func() {
-		viper.Reset()
-		for key, value := range previousSettings {
-			viper.Set(key, value)
-		}
 		deployUpdateFlags = previousFlags
 	})
 
@@ -635,13 +626,9 @@ func TestRunDeployUpdateHTTPPaths(t *testing.T) {
 }
 
 func TestRunDeployRemovePaths(t *testing.T) {
-	previousSettings := viper.GetViper().AllSettings()
+	isolateViperConfig(t)
 	previousFunctionID, previousVersionID := deployRemoveFunctionID, deployRemoveVersionID
 	t.Cleanup(func() {
-		viper.Reset()
-		for key, value := range previousSettings {
-			viper.Set(key, value)
-		}
 		deployRemoveFunctionID, deployRemoveVersionID = previousFunctionID, previousVersionID
 	})
 

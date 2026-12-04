@@ -52,17 +52,7 @@ func TestReadAndMutationClientsPropagateTransportFailures(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			requests := 0
-			c := &Client{
-				baseURL: "http://fixture.invalid",
-				config:  &Config{Debug: true, APIKey: "fixture-key"},
-				httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-					requests++
-					return nil, io.ErrClosedPipe
-				})},
-			}
-			require.ErrorIs(t, tc.run(c), io.ErrClosedPipe)
-			require.Equal(t, 1, requests, "the failure must come from the transport, not input validation")
+			assertSingleTransportFailure(t, tc.run)
 		})
 	}
 
@@ -112,4 +102,63 @@ func TestInvocationAndICMSBodyReadFailures(t *testing.T) {
 	applyInvokeOptions(req, nil)
 	require.Equal(t, "http://fixture.invalid", c.invokeBaseURL())
 	require.Equal(t, "llm.fixture.invalid", llmInvocationHostname("fixture.invalid"))
+}
+
+func TestMutationClientsPropagateTransportFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		run  func(*Client) error
+	}{
+		{"create function", func(c *Client) error {
+			_, err := c.CreateFunction(ctx, &CreateFunctionRequest{Name: "fixture", InferenceURL: "/infer"})
+			return err
+		}},
+		{"delete function", func(c *Client) error { return c.DeleteFunction(ctx, "f", "v") }},
+		{"update GPU specification", func(c *Client) error {
+			_, err := c.UpdateGpuSpecification(ctx, "deployment", "gpu-spec", &UpdateGpuSpecificationRequest{})
+			return err
+		}},
+		{"update function metadata", func(c *Client) error {
+			return c.UpdateFunctionMetadata(ctx, "f", "v", &UpdateFunctionMetadataRequest{})
+		}},
+		{"register cluster", func(c *Client) error {
+			_, err := c.RegisterCluster(ctx, "http://fixture.invalid", "account", &RegisterClusterRequest{})
+			return err
+		}},
+		{"update cluster keys", func(c *Client) error {
+			return c.UpdateClusterJWKS(ctx, "http://fixture.invalid", "cluster", &UpdateClusterJWKSRequest{})
+		}},
+		{"list clusters", func(c *Client) error { _, err := c.ListClusters(ctx, "http://fixture.invalid", "account"); return err }},
+		{"delete cluster", func(c *Client) error { return c.DeleteCluster(ctx, "http://fixture.invalid", "account", "cluster") }},
+		{"list basic task details", func(c *Client) error { _, err := c.ListBasicTaskDetails(ctx, []string{"task"}); return err }},
+		{"delete task", func(c *Client) error { return c.DeleteTask(ctx, "task") }},
+		{"cancel task", func(c *Client) error { _, err := c.CancelTask(ctx, "task"); return err }},
+		{"update task secrets", func(c *Client) error {
+			return c.UpdateTaskSecrets(ctx, "task", []SecretDto{{Name: "fixture", Value: "value"}})
+		}},
+		{"task GPU usage", func(c *Client) error { _, err := c.GetTaskGpuUsage(ctx, "account"); return err }},
+		{"delete registry credential", func(c *Client) error { return c.DeleteRegistryCredential(ctx, "credential") }},
+		{"delete telemetry", func(c *Client) error { return c.DeleteTelemetry(ctx, "telemetry") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertSingleTransportFailure(t, tc.run)
+		})
+	}
+}
+
+func assertSingleTransportFailure(t *testing.T, run func(*Client) error) {
+	t.Helper()
+	requests := 0
+	c := &Client{
+		baseURL: "http://fixture.invalid",
+		config:  &Config{Debug: true, APIKey: "fixture-key", Token: "fixture-token", NVCTAPIKey: "fixture-task-key", BaseNVCTURL: "http://fixture.invalid"},
+		httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			requests++
+			return nil, io.ErrClosedPipe
+		})},
+	}
+	c.nvctHTTPClient = c.httpClient
+	require.ErrorIs(t, run(c), io.ErrClosedPipe)
+	require.Equal(t, 1, requests, "the failure must come from the transport, not input validation")
 }

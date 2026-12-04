@@ -731,3 +731,26 @@ func TestDeleteCommandPositionalIDsAndCorruptStateFailures(t *testing.T) {
 	require.Len(t, env, 1)
 	require.Equal(t, "FIXTURE", env[0].Key)
 }
+
+func TestViperFixtureCleanupPreservesFlagAndEnvironmentBindings(t *testing.T) {
+	isolateViperConfig(t)
+	command := &cobra.Command{}
+	command.Flags().String("fixture-image", "", "")
+	require.NoError(t, viper.BindPFlag("fixture_image", command.Flags().Lookup("fixture-image")))
+	require.NoError(t, viper.BindEnv("fixture_region", "NVCF_UT_FIXTURE_REGION"))
+	viper.SetDefault("fixture_default", "default-value")
+	t.Setenv("NVCF_UT_FIXTURE_REGION", "before")
+
+	t.Run("isolated configuration", func(t *testing.T) {
+		isolateViperConfig(t)
+		viper.Set("fixture_image", "isolated-value")
+		viper.Set("fixture_region", "isolated-region")
+		require.Equal(t, "isolated-value", viper.GetString("fixture_image"))
+	})
+
+	require.NoError(t, command.Flags().Set("fixture-image", "new-image"))
+	t.Setenv("NVCF_UT_FIXTURE_REGION", "after")
+	require.Equal(t, "new-image", viper.GetString("fixture_image"), "cleanup must retain flag bindings without installing old defaults as overrides")
+	require.Equal(t, "after", viper.GetString("fixture_region"), "cleanup must retain live environment bindings")
+	require.Equal(t, "default-value", viper.GetString("fixture_default"))
+}

@@ -304,16 +304,12 @@ func TestTaskUpdateSecretsInputAndRequest(t *testing.T) {
 	oldCfgFile := cfgFile
 	oldStateManager := configStateManager
 	oldStateManagerKey := configStateManagerKey
-	oldViperSettings := viper.GetViper().AllSettings()
+	isolateViperConfig(t)
 	t.Cleanup(func() {
 		taskUpdateSecretsFlags = oldFlags
 		cfgFile = oldCfgFile
 		configStateManager = oldStateManager
 		configStateManagerKey = oldStateManagerKey
-		viper.Reset()
-		for key, value := range oldViperSettings {
-			viper.Set(key, value)
-		}
 	})
 
 	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
@@ -1241,7 +1237,7 @@ func TestTaskEmptyPagesAndDeleteClearsState(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	oldCfgFile, oldManager, oldManagerKey := cfgFile, configStateManager, configStateManagerKey
-	oldSettings := viper.AllSettings()
+	isolateViperConfig(t)
 	oldJSONOutput, oldStdout := jsonOutput, os.Stdout
 	oldEventsFlags, oldResultsFlags := taskPaginationFlags, taskResultsPaginationFlags
 	originalStateManager := GetStateManagerForCurrentCommand()
@@ -1251,13 +1247,8 @@ func TestTaskEmptyPagesAndDeleteClearsState(t *testing.T) {
 		*originalStateManager.GetState() = originalState
 		jsonOutput, os.Stdout = oldJSONOutput, oldStdout
 		taskPaginationFlags, taskResultsPaginationFlags = oldEventsFlags, oldResultsFlags
-		viper.Reset()
-		for key, value := range oldSettings {
-			viper.Set(key, value)
-		}
 	})
 
-	viper.Reset()
 	viper.Set("base_nvct_url", server.URL)
 	viper.Set("base_grpc_url", "localhost:50051")
 	viper.Set("nvct_api_key", "test-task-api-key")
