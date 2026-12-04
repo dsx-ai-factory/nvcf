@@ -58,6 +58,7 @@ go_test(
     name = "servers_test",
     srcs = [
         "grpc_defaults_test.go",
+        "grpc_mtls_test.go",
         "grpc_options_test.go",
         "grpc_shutdown_test.go",
         "grpc_test.go",
@@ -80,6 +81,7 @@ go_test(
         "@io_opentelemetry_go_otel_trace//noop",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//credentials",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//health",
         "@org_golang_google_grpc//health/grpc_health_v1",

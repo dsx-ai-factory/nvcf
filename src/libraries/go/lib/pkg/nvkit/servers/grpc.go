@@ -328,12 +328,17 @@ func (g *grpcServer) Setup() error {
 
 	// Set default health server and health check endpoints
 	g.healthServer = health.NewServer()
+	internalClientCert, err := g.config.internalClientCertificate()
+	if err != nil {
+		return err
+	}
 	healthClientCfg := &clients.GRPCClientConfig{
 		BaseClientConfig: &clients.BaseClientConfig{
 			Addr: g.config.GRPCAddr,
 			TLS: auth.TLSConfigOptions{
 				Enabled:            g.config.TLS.Enabled,
 				InsecureSkipVerify: true,
+				Cert:               internalClientCert,
 			},
 		},
 	}
@@ -361,6 +366,18 @@ func (g *grpcServer) Run() error {
 	tlsCert, certPool, err := g.config.SetupTLSConfig()
 	if err != nil {
 		return err
+	}
+	var listenerTLS *tls.Config
+	var internalClientCert *tls.Certificate
+	if g.config.TLS.Enabled {
+		listenerTLS, err = g.config.listenerTLSConfig(tlsCert)
+		if err != nil {
+			return err
+		}
+		internalClientCert, err = g.config.internalClientCertificate()
+		if err != nil {
+			return err
+		}
 	}
 
 	var svrGroup group.Group
@@ -410,7 +427,7 @@ func (g *grpcServer) Run() error {
 			}
 			tlsCreds := insecure.NewCredentials()
 			if g.config.TLS.Enabled {
-				srvOpts = append(srvOpts, grpc.Creds(credentials.NewServerTLSFromCert(&tlsCert)))
+				srvOpts = append(srvOpts, grpc.Creds(credentials.NewTLS(listenerTLS)))
 			} else {
 				srvOpts = append(srvOpts, grpc.Creds(tlsCreds))
 			}
@@ -450,7 +467,7 @@ func (g *grpcServer) Run() error {
 
 			transportCreds := insecure.NewCredentials()
 			if g.config.TLS.Enabled {
-				transportCreds = credentials.NewClientTLSFromCert(certPool, "")
+				transportCreds = credentials.NewTLS(gatewayDialTLSConfig(internalClientCert, certPool))
 			}
 			dOpts := []grpc.DialOption{grpc.WithTransportCredentials(transportCreds)}
 			dOpts = append(dOpts, g.config.ExtraHTTPDialOpts...)
@@ -512,11 +529,7 @@ func (g *grpcServer) Run() error {
 			}
 			g.setHTTPServer(httpSrv)
 			if g.config.TLS.Enabled {
-				//nolint:gosec // G402: InsecureSkipVerify is intentional for development/testing
-				httpSrv.TLSConfig = &tls.Config{
-					Certificates:       []tls.Certificate{tlsCert},
-					InsecureSkipVerify: true,
-				}
+				httpSrv.TLSConfig = listenerTLS.Clone()
 				err = httpSrv.ServeTLS(httpListener, "", "")
 			} else {
 				err = httpSrv.Serve(httpListener)

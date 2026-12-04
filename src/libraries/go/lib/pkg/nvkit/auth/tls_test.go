@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/errors"
 )
@@ -344,7 +345,12 @@ func TestTLSConfigOptions_ServerTLSConfig(t *testing.T) {
 			assert.Equal(t, *tc.option.Cert, tlsConfig.Certificates[0], tc.desc)
 			assert.NotNil(t, tlsConfig.ClientCAs, tc.desc)
 			if tc.option.ClientCACertFiles != nil {
-				assert.Equal(t, tc.option.ClientCAPool, tlsConfig.ClientCAs, tc.desc)
+				assert.Equal(t, tls.RequireAndVerifyClientCert, tlsConfig.ClientAuth, tc.desc)
+				expectedPool, err := tc.option.LoadClientCertVerificationPool()
+				require.NoError(t, err, tc.desc)
+				assert.True(t, expectedPool.Equal(tlsConfig.ClientCAs), tc.desc)
+			} else {
+				assert.Equal(t, tls.NoClientCert, tlsConfig.ClientAuth, tc.desc)
 			}
 		} else {
 			assert.Nil(t, tlsConfig, tc.desc)
