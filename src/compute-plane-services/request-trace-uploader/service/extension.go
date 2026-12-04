@@ -132,12 +132,16 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		// Each request is a server span, a child of the sender's W3C trace
-		// context, and the handler's request context carries it.
-		ctx, span := u.tracer.Start(propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header)),
-			spanPrefix+"extension_request",
+		// context, and the handler's request context carries it. Only the
+		// sender's trace and parent ids are kept: its vendor tracestate is
+		// caller data, so it is dropped.
+		parent := r.Context()
+		if sc := trace.SpanContextFromContext(propagator.Extract(parent, propagation.HeaderCarrier(r.Header))); sc.IsValid() {
+			parent = trace.ContextWithRemoteSpanContext(parent, sc.WithTraceState(trace.TraceState{}))
+		}
+		ctx, span := u.tracer.Start(parent, spanPrefix+"extension_request",
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(attribute.String("backend", u.name)))
-		defer span.End()
 		r = r.WithContext(ctx)
 		status := &statusWriter{ResponseWriter: w}
 		defer func() {
@@ -146,11 +150,15 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			// the panic go on to the server. A connection the handler
 			// took over is its own, and its response is not seen, so it
 			// is not counted unless the handler panicked.
+			// The span ends here, after the panic is recovered, so the
+			// tracer never records the panic's text.
 			if p := recover(); p != nil {
 				failSpan(span, "error", "")
+				span.End()
 				u.recordExtraRequest("error", time.Since(started))
 				panic(p)
 			}
+			defer span.End()
 			if status.hijacked {
 				return
 			}

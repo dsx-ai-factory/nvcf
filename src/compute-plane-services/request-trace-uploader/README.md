@@ -328,7 +328,8 @@ its redirect check and TLS settings. Each request on an extension's
 listener is a `request-trace-uploader.extension_request` server span, a
 child of the sender's W3C trace context, which the handler's request
 context carries; its `status` is the class `extra_listener_requests` uses,
-with the error status for `5xx` and `error`. Batch and queue sizes are
+with the error status for `5xx` and `error`. It keeps only the sender's
+trace and parent ids, not its `tracestate`, and records no panic text. Batch and queue sizes are
 fixed, so an `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
 ## Shutdown

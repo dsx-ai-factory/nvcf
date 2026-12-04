@@ -283,3 +283,64 @@ func TestEachExtensionRequestIsAServerSpanWithItsStatus(t *testing.T) {
 		t.Errorf("5xx span: present %v, status %v; want error", ok, code)
 	}
 }
+
+// An extension request span exports nothing the caller or the handler
+// chose beyond the trace and parent ids: a handler's panic text is not
+// recorded, and the caller's vendor tracestate is dropped.
+func TestAnExtensionRequestSpanKeepsNoPanicTextOrTraceState(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	const marker = "private-request-marker"
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /ok", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.HandleFunc("POST /panic", func(w http.ResponseWriter, r *http.Request) { panic(marker) })
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Tracer: provider.Tracer("test"), Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
+	go func() { defer close(exited); _ = uploader.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	for _, path := range []string{"/ok", "/panic"} {
+		req, err := http.NewRequest(http.MethodPost, extraURL+path, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+		req.Header.Set("tracestate", "vendor="+marker)
+		if resp, err := client.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}
+	cancel()
+	<-exited
+	spans := spansNamed(recorder, "request-trace-uploader.extension_request")
+	if len(spans) != 2 {
+		t.Fatalf("%d extension request spans, want 2", len(spans))
+	}
+	for _, span := range spans {
+		if state := span.SpanContext().TraceState().String(); state != "" {
+			t.Errorf("span tracestate %q, want none", state)
+		}
+		if state := span.Parent().TraceState().String(); state != "" {
+			t.Errorf("parent tracestate %q, want none", state)
+		}
+		if !span.Parent().IsValid() {
+			t.Error("the span lost the sender's parent")
+		}
+		for _, event := range span.Events() {
+			for _, kv := range event.Attributes {
+				if strings.Contains(kv.Value.Emit(), marker) {
+					t.Errorf("event %s keeps %s=%q", event.Name, kv.Key, kv.Value.Emit())
+				}
+			}
+		}
+	}
+}
