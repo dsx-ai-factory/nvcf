@@ -652,6 +652,10 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// API routes
 	router.HandleFunc("/health", a.healthHandler).Methods("GET")
+	// Readiness: a running agent is ready. An agent whose data is on the
+	// image filesystem never gets here; it serves ServeDataFSBlocked,
+	// whose /ready fails (data_fs_guard.go).
+	router.HandleFunc("/ready", readyHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoint", a.checkpointHandler).Methods("POST")
 	// Multi-node gpushare: a group checkpoint drives one fabric session; the
 	// fabric routes serve this node's pods in a session to that driver.
@@ -1365,8 +1369,12 @@ func (a *Agent) modelHostRoot() string {
 	if a.config.ModelVolume.HostRoot != "" {
 		return a.config.ModelVolume.HostRoot
 	}
-	return "/var/lib/containerd/nvsnap-models"
+	return defaultModelVolumeHostRoot
 }
+
+// defaultModelVolumeHostRoot is the model volume bind root when
+// --model-volume-host-root is unset (the chart always sets it).
+const defaultModelVolumeHostRoot = "/var/lib/containerd/nvsnap-models"
 
 // modelVolumeTenantLabel is the tenant label model volumes are scoped by:
 // the model volume's own when set, else the agent's, so one setting

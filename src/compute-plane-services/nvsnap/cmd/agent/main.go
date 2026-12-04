@@ -330,6 +330,16 @@ func main() {
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
+	// Data on the image filesystem guard (internal/agent/data_fs_guard.go).
+	imageStorageDir := flag.String("image-storage-dir", "/var/lib/containerd",
+		"Host path of the container runtime's image storage (containerd root, or /var/lib/containers/storage on CRI-O). The agent does not run while a data directory shares its filesystem, unless that is also the kubelet's; the well-known containerd and CRI-O paths are checked too.")
+	kubeletRootDir := flag.String("kubelet-root-dir", "/var/lib/kubelet",
+		"Host path of the kubelet's root directory. Data on the image filesystem is accepted when the kubelet's filesystem is that one too (one disk for both).")
+	hostRootDir := flag.String("host-root", "/host",
+		"Where the host's / is mounted in the agent container; the image storage and kubelet root are read under it.")
+	allowDataOnImageFS := flag.Bool("allow-data-on-image-fs", false,
+		"Run even if nvsnap data is on the container runtime's image filesystem. For dev setups only: filling that filesystem puts the node in DiskPressure, which evicts the agent.")
+
 	flag.Parse()
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
@@ -381,6 +391,27 @@ func main() {
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
+
+	// Before anything writes data: refuse to run with the data on the
+	// runtime's image filesystem. A blocked agent stays alive and not
+	// ready, so the pod shows why instead of restarting in a loop.
+	fsCheck := agent.DataFSCheck{
+		DataDirs:     config.DataDirs(),
+		ImageStorage: append([]string{*imageStorageDir}, agent.WellKnownImageStorage...),
+		KubeletRoot:  *kubeletRootDir,
+		HostRoot:     *hostRootDir,
+		Allow:        *allowDataOnImageFS,
+	}
+	verdict := agent.CheckDataFS(fsCheck)
+	agent.ReportDataFS(verdict, fsCheck, log.WithField("subsys", "data-fs"))
+	if !verdict.Ready {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		if err := agent.ServeDataFSBlocked(ctx, config.ListenAddr, verdict); err != nil {
+			log.WithError(err).Fatal("data filesystem guard: serving probes failed")
+		}
+		return
+	}
 
 	a, err := agent.New(config)
 	if err != nil {

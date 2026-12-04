@@ -108,6 +108,16 @@ var (
 		Name:      "agent_auth_total",
 		Help:      "Agent API requests by authentication result (ok, missing, invalid).",
 	}, []string{"result"})
+
+	// DataFSCheck is the agent's startup check that its data is not on the
+	// container runtime's image filesystem (internal/agent/data_fs_guard.go):
+	// 1 on the result of the check, 0 on the others. on_image_fs and unknown
+	// mean the agent is not running.
+	DataFSCheck = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "agent_data_fs_check",
+		Help:      "Result of the agent's startup check that nvsnap data is not on the container runtime's image filesystem: 1 on the current result (ok, shared_fs, on_image_fs, on_image_fs_allowed, unknown, unknown_allowed).",
+	}, []string{"result"})
 )
 
 // Server metrics — API and cluster-wide.
@@ -169,6 +179,7 @@ func RegisterAgent() {
 			CRIUDumpDuration,
 			GPUProcessesDiscovered,
 			AgentAuthTotal,
+			DataFSCheck,
 		)
 		prometheus.MustRegister(lifecycleCollectors...)
 		// The agent serves an HTTP API too, so it needs the same RED metrics

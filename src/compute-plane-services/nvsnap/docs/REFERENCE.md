@@ -224,6 +224,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 |---|---|---|
 | `/metrics` | GET | `metrics.Handler()` |
 | `/health` | GET | `healthHandler` |
+| `/ready` | GET | `readyHandler`: Readiness: a running agent is ready. |
 | `/v1/checkpoint` | POST | `checkpointHandler` |
 | `/v1/gpushare/group-checkpoint` | POST | `groupCheckpointHandler`: Multi-node gpushare: a group checkpoint drives one fabric session; the fabric routes serve this node's pods in a session to that driver. |
 | `/v1/gpushare/fabric/{session}/{namespace}/{pod}` | GET | `fabricStateHandler` |

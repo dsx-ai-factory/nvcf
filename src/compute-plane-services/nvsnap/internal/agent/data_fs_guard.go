@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// Data on the image filesystem guard. nvsnap's host data (checkpoints,
+// caches, overlays, model volumes, the node model cache) must not share a
+// filesystem with the container runtime's image storage when the node keeps
+// that storage on a volume of its own: image pulls and nvsnap's writes then
+// fill one disk, and a full image filesystem puts the node in DiskPressure,
+// which evicts the agent. On a CRI-O GB300 cluster restore copies of 634 GB
+// each filled the 4 TB /var/lib/containers volume of three nodes that way and
+// a restore was killed. The chart keeps the data on the kubelet volume
+// (agent.dataRoot); this guard catches what the chart cannot see: an
+// explicit per-path override, or a node whose mounts differ.
+//
+// Before the agent starts anything, CheckDataFS compares the filesystem
+// (st_dev) of every data directory with that of every runtime image storage
+// directory present on the node. A data directory on the image filesystem
+// blocks the agent, unless the image filesystem is the kubelet's too: a
+// single-disk node has no other place for the data, and nothing to gain by
+// refusing. A blocked agent serves /health and /metrics, fails /ready, and
+// runs nothing (ServeDataFSBlocked); --allow-data-on-image-fs lets it run.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+)
+
+// Results of the data filesystem check, the result label of
+// nvsnap_agent_data_fs_check.
+const (
+	// DataFSOK: no data directory is on an image filesystem.
+	DataFSOK = "ok"
+	// DataFSShared: a data directory is on the image filesystem, which is
+	// also the kubelet's (one disk for both); the agent runs.
+	DataFSShared = "shared_fs"
+	// DataFSOnImage: a data directory is on an image filesystem separate
+	// from the kubelet's; the agent does not run.
+	DataFSOnImage = "on_image_fs"
+	// DataFSOnImageAllowed: as DataFSOnImage, with the escape hatch set.
+	DataFSOnImageAllowed = "on_image_fs_allowed"
+	// DataFSUnknown: a filesystem could not be read, so the check could not
+	// clear the data directories; the agent does not run.
+	DataFSUnknown = "unknown"
+	// DataFSUnknownAllowed: as DataFSUnknown, with the escape hatch set.
+	DataFSUnknownAllowed = "unknown_allowed"
+)
+
+// DataFSResults lists every result, so that each series exists from the
+// first scrape and an alert on one does not misfire as absent.
+var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed}
+
+// WellKnownImageStorage are the image storage directories of containerd and
+// CRI-O, checked besides the configured one, so a chart pointed at the wrong
+// runtime does not hide the image filesystem.
+var WellKnownImageStorage = []string{"/var/lib/containerd", "/var/lib/containers/storage"}
+
+// DataDir is one nvsnap data directory, as the agent sees it.
+type DataDir struct {
+	Name string
+	Path string
+}
+
+// DataFSCheck is the input of CheckDataFS.
+type DataFSCheck struct {
+	// DataDirs are the data directories, by their path in the agent
+	// container (the chart mounts each from the host).
+	DataDirs []DataDir
+	// ImageStorage are host paths of runtime image storage; those absent
+	// from the node are skipped.
+	ImageStorage []string
+	// KubeletRoot is the kubelet's host root directory (/var/lib/kubelet).
+	KubeletRoot string
+	// HostRoot is where the host's / is mounted in the agent (/host); host
+	// paths are read under it.
+	HostRoot string
+	// Allow is --allow-data-on-image-fs.
+	Allow bool
+	// Stat returns the device of the filesystem holding path; nil uses
+	// stat(2). Tests replace it.
+	Stat func(path string) (uint64, error)
+}
+
+// DataFSVerdict is the outcome of CheckDataFS.
+type DataFSVerdict struct {
+	Result string `json:"result"`
+	// Ready says whether the agent may run.
+	Ready  bool   `json:"ready"`
+	Reason string `json:"reason"`
+	// OnImage are the data directories found on an image filesystem.
+	OnImage []DataDir `json:"onImage,omitempty"`
+	// ImageStorage is the image storage directory they share it with.
+	ImageStorage string `json:"imageStorage,omitempty"`
+}
+
+func statDev(path string) (uint64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return 0, &fs.PathError{Op: "stat", Path: path, Err: err}
+	}
+	return uint64(st.Dev), nil //nolint:unconvert // Dev is not uint64 on every platform
+}
+
+// CheckDataFS compares the data directories' filesystems with the image
+// storage's. See the file comment.
+func CheckDataFS(c DataFSCheck) DataFSVerdict {
+	stat := c.Stat
+	if stat == nil {
+		stat = statDev
+	}
+	host := func(p string) string { return filepath.Join(c.HostRoot, p) }
+
+	imageDev := map[uint64]string{}
+	seen := map[string]bool{}
+	var problems []string
+	for _, p := range c.ImageStorage {
+		if p == "" || seen[filepath.Clean(p)] {
+			continue
+		}
+		seen[filepath.Clean(p)] = true
+		dev, err := stat(host(p))
+		switch {
+		case err == nil:
+			if _, ok := imageDev[dev]; !ok {
+				imageDev[dev] = p
+			}
+		case errors.Is(err, fs.ErrNotExist):
+			// Not this node's runtime.
+		default:
+			problems = append(problems, fmt.Sprintf("image storage %s: %v", p, err))
+		}
+	}
+	if len(imageDev) == 0 && len(problems) == 0 {
+		problems = append(problems, fmt.Sprintf("no image storage directory found on the node (looked for %s under %s)",
+			strings.Join(c.ImageStorage, ", "), c.HostRoot))
+	}
+
+	kubeletDev, kubeletErr := stat(host(c.KubeletRoot))
+
+	var onImage, shared []DataDir
+	var image string
+	for _, d := range c.DataDirs {
+		if d.Path == "" {
+			continue
+		}
+		dev, err := statExisting(stat, d.Path)
+		if err != nil {
+			problems = append(problems, fmt.Sprintf("data directory %s (%s): %v", d.Name, d.Path, err))
+			continue
+		}
+		img, on := imageDev[dev]
+		if !on {
+			continue
+		}
+		if kubeletErr == nil && dev == kubeletDev {
+			shared = append(shared, d)
+			continue
+		}
+		onImage = append(onImage, d)
+		if image == "" {
+			image = img
+		}
+	}
+
+	switch {
+	case len(onImage) > 0:
+		v := DataFSVerdict{Result: DataFSOnImage, OnImage: onImage, ImageStorage: image}
+		names := make([]string, 0, len(onImage))
+		for _, d := range onImage {
+			names = append(names, fmt.Sprintf("%s=%s", d.Name, d.Path))
+		}
+		v.Reason = fmt.Sprintf("nvsnap data %s is on the same filesystem as the container runtime's image storage %s, "+
+			"a filesystem separate from the kubelet's (%s): filling it puts the node in DiskPressure. "+
+			"Move the data to agent.dataRoot on the kubelet volume", strings.Join(names, ", "), image, c.KubeletRoot)
+		if kubeletErr != nil {
+			v.Reason += fmt.Sprintf(" (kubelet root unreadable: %v)", kubeletErr)
+		}
+		if c.Allow {
+			v.Result, v.Ready = DataFSOnImageAllowed, true
+			v.Reason += "; allowed by --allow-data-on-image-fs"
+		}
+		return v
+	case len(problems) > 0:
+		v := DataFSVerdict{Result: DataFSUnknown, Reason: "cannot tell whether nvsnap data is on the image filesystem: " + strings.Join(problems, "; ")}
+		if c.Allow {
+			v.Result, v.Ready = DataFSUnknownAllowed, true
+			v.Reason += "; allowed by --allow-data-on-image-fs"
+		}
+		return v
+	case len(shared) > 0:
+		return DataFSVerdict{Result: DataFSShared, Ready: true, OnImage: shared,
+			Reason: "nvsnap data shares the image filesystem, which is also the kubelet's: the node has one disk for both"}
+	default:
+		return DataFSVerdict{Result: DataFSOK, Ready: true, Reason: "no nvsnap data directory is on the image filesystem"}
+	}
+}
+
+// statExisting stats path, or its nearest existing parent when it does not
+// exist yet: the filesystem it will be created on.
+func statExisting(stat func(string) (uint64, error), path string) (uint64, error) {
+	p := filepath.Clean(path)
+	for {
+		dev, err := stat(p)
+		if err == nil || !errors.Is(err, fs.ErrNotExist) {
+			return dev, err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return 0, err
+		}
+		p = parent
+	}
+}
+
+// ReportDataFS logs the verdict and sets nvsnap_agent_data_fs_check: 1 on
+// its result, 0 on the others.
+func ReportDataFS(v DataFSVerdict, c DataFSCheck, log logrus.FieldLogger) {
+	metrics.RegisterAgent()
+	for _, r := range DataFSResults {
+		val := 0.0
+		if r == v.Result {
+			val = 1
+		}
+		metrics.DataFSCheck.WithLabelValues(r).Set(val)
+	}
+	dirs := make([]string, 0, len(c.DataDirs))
+	for _, d := range c.DataDirs {
+		if d.Path != "" {
+			dirs = append(dirs, d.Name+"="+d.Path)
+		}
+	}
+	entry := log.WithFields(logrus.Fields{
+		"result":        v.Result,
+		"data_dirs":     strings.Join(dirs, ","),
+		"image_storage": strings.Join(c.ImageStorage, ","),
+		"kubelet_root":  c.KubeletRoot,
+	})
+	switch {
+	case !v.Ready:
+		entry.Error("nvsnap-agent will not run: " + v.Reason)
+	case v.Result == DataFSOK:
+		entry.Info(v.Reason)
+	default:
+		entry.Warn(v.Reason)
+	}
+}
+
+// readyHandler answers the readiness probe of a running agent.
+func readyHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+}
+
+// dataFSBlockedHandler serves a blocked agent: /health answers (the pod is
+// alive, so it is not restarted in a loop), /ready fails with the reason,
+// /metrics carries nvsnap_agent_data_fs_check, and everything else is 503.
+func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
+	mux := http.NewServeMux()
+	body, _ := json.Marshal(v)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"alive","ready":false}`))
+	})
+	mux.Handle("/metrics", metrics.Handler())
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write(body)
+	})
+	return mux
+}
+
+// ServeDataFSBlocked serves a blocked agent on addr until ctx ends.
+func ServeDataFSBlocked(ctx context.Context, addr string, v DataFSVerdict) error {
+	srv := &http.Server{Addr: addr, Handler: dataFSBlockedHandler(v), ReadHeaderTimeout: 10 * time.Second}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutdownCtx)
+	}
+}
+
+// DataDirs lists the data directories of a configuration: those of the
+// features it enables. The staging directory is mounted but unused by the
+// agent, and the bundle root is tools, not bulk data (values.yaml,
+// agent.l2.hostBundleRoot), so neither is checked.
+func (c Config) DataDirs() []DataDir {
+	dirs := []DataDir{
+		{Name: "checkpoints", Path: c.CheckpointDir},
+		{Name: "cache", Path: c.RootfsCapture.CacheDir},
+		{Name: "overlays", Path: c.OverlayRoot},
+	}
+	if c.ModelVolume.Enabled {
+		root := c.ModelVolume.HostRoot
+		if root == "" {
+			root = defaultModelVolumeHostRoot
+		}
+		dirs = append(dirs, DataDir{Name: "models", Path: root})
+	}
+	if c.NodeModelCache.Enabled {
+		dirs = append(dirs, DataDir{Name: "model-cache", Path: c.NodeModelCache.Root})
+	}
+	return dirs
+}
