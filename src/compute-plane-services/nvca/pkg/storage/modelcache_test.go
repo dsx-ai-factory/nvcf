@@ -2882,3 +2882,93 @@ func TestCleanupInitModelCache_Ownership(t *testing.T) {
 		})
 	}
 }
+
+// TestCleanupInitModelCache_LeaseReadError proves the checked cleanup deletes
+// nothing when it cannot read the init lease, while removeInitObjects, which
+// the lease holder's writer success path uses, does not depend on that read.
+func TestCleanupInitModelCache_LeaseReadError(t *testing.T) {
+	ctx := context.Background()
+	const handle = "leaseerrhandle"
+
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "writer-job-" + handle, Namespace: ModelCacheInitNamespace,
+		Labels: map[string]string{modelCacheHandleLabelKey: handle},
+	}}
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(job).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*coordv1.Lease); ok {
+				return fmt.Errorf("lease read failed")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	r := &Reconciler{
+		Client:        c,
+		metrics:       newTestMetrics(),
+		fff:           &featureflagmock.Fetcher{},
+		nowFunc:       time.Now,
+		k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+	}
+	st := &nvcav1new.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns1"},
+		Spec: nvcav1new.StorageRequestSpec{
+			Type:            nvcav1new.ModelCacheRequest,
+			ICMSRequestName: "icms-holder",
+			ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+		},
+	}
+
+	errs := r.cleanupInitModelCache(ctx, st, false)
+	require.Len(t, errs, 1, "a lease read error must surface so the caller retries")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(job), &batchv1.Job{}), "nothing may be deleted on a lease read error")
+
+	require.Empty(t, r.removeInitObjects(ctx, st, false))
+	getErr := c.Get(ctx, client.ObjectKeyFromObject(job), &batchv1.Job{})
+	assert.True(t, apierrors.IsNotFound(getErr), "the holder's success path must clean up without reading the lease")
+}
+
+// TestMarkCachePopulated_StampsFirstReference proves a freshly populated claim
+// carries a last-referenced stamp, so the idle garbage collector can reclaim it
+// even if no consumer ever touches it, and that it is left alone until the idle
+// period passes.
+func TestMarkCachePopulated_StampsFirstReference(t *testing.T) {
+	ctx := context.Background()
+	const handle = "stamphandle"
+	now := time.Now()
+
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "rw-pvc-" + handle, Namespace: ModelCacheInitNamespace,
+		Labels: map[string]string{modelCacheHandleLabelKey: handle},
+	}}
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(pvc).Build()
+	r := &Reconciler{
+		Client:        c,
+		metrics:       newTestMetrics(),
+		fff:           &featureflagmock.Fetcher{},
+		nowFunc:       func() time.Time { return now },
+		k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+	}
+
+	require.NoError(t, r.markCachePopulated(ctx, pvc.DeepCopy()))
+	got := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), got))
+	assert.Equal(t, cachePopulatedLabelValue, got.Labels[cachePopulatedLabelKey])
+	stamp, ok := got.Annotations[primaryPVLastReferencedAnnotationKey]
+	require.True(t, ok, "populated claim must carry a first-reference stamp")
+	parsed, err := time.Parse(primaryPVLastReferencedTimeFormat, stamp)
+	require.NoError(t, err)
+	assert.WithinDuration(t, now, parsed, time.Second)
+
+	idle := r.k8sTimeConfig.ModelCacheIdlePeriod
+	noRequests := &nvcav1new.StorageRequestList{}
+
+	r.nowFunc = func() time.Time { return now.Add(idle / 2) }
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, noRequests))
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{}),
+		"a recently populated claim must not be reclaimed")
+
+	r.nowFunc = func() time.Time { return now.Add(idle + time.Minute) }
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, noRequests))
+	getErr := c.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})
+	assert.True(t, apierrors.IsNotFound(getErr), "an unreferenced populated claim must be reclaimed after the idle period")
+}
