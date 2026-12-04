@@ -604,6 +604,12 @@ func TestSetPylonReadinessGateDefault(t *testing.T) {
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.5M"}},
 		{name: "Pylon rejects PT30S1H", image: "nvcf/pylon:0.33.0",
 			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT30S1H"}},
+		{name: "Pylon rejects 2^64 seconds", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT18446744073709551616S"}},
+		{name: "Pylon rejects 2^64 hours", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT18446744073709551616H"}},
+		{name: "largest timeout the control plane sends", image: "nvcf/pylon:0.33.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT2562047788015215H30M7S"}, wantGate: "true"},
 	}
 
 	for _, tt := range cases {

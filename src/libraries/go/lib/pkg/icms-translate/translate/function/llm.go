@@ -78,7 +78,11 @@ var pylonReadinessGateMinVersion = semver.MustParse("0.33.0-0")
 // The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
 // such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
 // parse_iso8601_duration and its test cases.
-var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:\d+H)?(?:\d+M)?(?:([0-9.]+)S)?$`)
+var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:(\d+)H)?(?:(\d+)M)?(?:([0-9.]+)S)?$`)
+
+// Pylon converts the total with Duration::try_from_secs_f64, which rejects
+// 2^64 seconds or more.
+const pylonMaxHealthTimeoutSeconds = 18446744073709551616.0
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
 // derived from the inference stop pause.
@@ -200,10 +204,18 @@ func canPylonParseHealthCheck(envSet map[string]string) bool {
 		if timeout == "PT" || match == nil {
 			return false
 		}
-		if seconds := match[1]; seconds != "" {
-			if _, err := strconv.ParseFloat(seconds, 64); err != nil {
-				return false
+		total := 0.0
+		for i, unitSeconds := range []float64{3600, 60, 1} {
+			if part := match[i+1]; part != "" {
+				value, err := strconv.ParseFloat(part, 64)
+				if err != nil {
+					return false
+				}
+				total += value * unitSeconds
 			}
+		}
+		if total >= pylonMaxHealthTimeoutSeconds {
+			return false
 		}
 	}
 	return true
