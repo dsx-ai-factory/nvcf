@@ -24,11 +24,17 @@ import io.netty.util.concurrent.Promise;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.RejectedExecutionException;
+import reactor.core.scheduler.Schedulers;
 
 /**
  * DNS resolution for the JWKS client that returns only addresses accepted by
  * {@link JwksUrlPolicy}. Resolving and checking in one step means the client connects to an
  * address that was checked, so a second lookup cannot rebind the name.
+ *
+ * <p>The lookup ({@link InetAddress#getAllByName}) blocks, so it runs on Reactor's
+ * bounded-elastic scheduler instead of the Netty event loop that asked for it.
  */
 final class PinnedAddressResolverGroup extends AddressResolverGroup<InetSocketAddress> {
 
@@ -54,19 +60,25 @@ final class PinnedAddressResolverGroup extends AddressResolverGroup<InetSocketAd
 
         @Override
         protected void doResolve(String host, Promise<InetAddress> promise) {
-            try {
-                promise.setSuccess(policy.resolveAllowed(host)[0]);
-            } catch (Exception e) {
-                promise.setFailure(e);
-            }
+            resolveOffEventLoop(promise, () -> policy.resolveAllowed(host)[0]);
         }
 
         @Override
         protected void doResolveAll(String host, Promise<List<InetAddress>> promise) {
+            resolveOffEventLoop(promise, () -> List.of(policy.resolveAllowed(host)));
+        }
+
+        private static <T> void resolveOffEventLoop(Promise<T> promise, Callable<T> lookup) {
             try {
-                promise.setSuccess(List.of(policy.resolveAllowed(host)));
-            } catch (Exception e) {
-                promise.setFailure(e);
+                Schedulers.boundedElastic().schedule(() -> {
+                    try {
+                        promise.trySuccess(lookup.call());
+                    } catch (Throwable e) {
+                        promise.tryFailure(e);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                promise.tryFailure(e);
             }
         }
     }
