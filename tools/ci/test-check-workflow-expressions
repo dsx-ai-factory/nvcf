@@ -303,6 +303,34 @@ jobs:
             const payload = "${{ ENV['PAYLOAD'] }}";
 EOF
 
+expect fail input-in-index 'needs.build.outputs[inputs.tag]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ needs.build.outputs[inputs.tag] }}"
+EOF
+
+expect fail env-in-index 'steps.s.outputs[ ENV . KEY ]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ steps.s.outputs[ ENV . KEY ] }}"
+EOF
+
+expect fail event-in-index "matrix.map[format('{0}', github.event.release.tag_name)]" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ matrix.map[format('{0}', github.event.release.tag_name)] }}"
+EOF
+
+expect fail nested-index 'needs.a.outputs[matrix.m[github.head_ref]]' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ needs.a.outputs[matrix.m[github.head_ref]] }}"
+EOF
+
 expect fail tojson-env 'toJSON(env)' <<'EOF'
 jobs:
   a:
@@ -386,6 +414,17 @@ jobs:
           echo "${{ github.event[ 'issue' ][ 'number' ] }}"
           echo "${{ github.event . pull_request . number }}"
           echo "${{ github.event_name == 'push' && github.sha }}"
+EOF
+
+expect pass trusted-indexes <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: |
+          echo "${{ needs.build.outputs['tag'] }} ${{ matrix.list[0] }}"
+          echo "${{ steps.s.outputs[matrix.key] }} ${{ needs.a.outputs[format('{0}-x', matrix.os)] }}"
+          echo "${{ needs.a.outputs[github.event['pull_request']['number']] }}"
+          echo "${{ matrix.map['it''s [inputs.tag]'] }}"
 EOF
 
 expect pass block-ends-at-dedent <<'EOF'
