@@ -17,6 +17,8 @@
 package com.nvidia.ess.auth;
 
 import jakarta.validation.constraints.NotBlank;
+import java.util.ArrayList;
+import java.util.List;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
@@ -29,4 +31,13 @@ import org.springframework.validation.annotation.Validated;
 public class AuthProperties {
     @NotBlank
     private String serviceId;
+
+    /**
+     * Origins (scheme://host[:port]) that registered authorization issuers may use. An empty
+     * list accepts any http or https issuer origin.
+     */
+    private List<String> allowedIssuerOrigins = new ArrayList<>();
+
+    /** Allow JWKS URLs that resolve to loopback addresses. For local development only. */
+    private boolean allowLoopbackJwks;
 }

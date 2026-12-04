@@ -32,6 +32,7 @@ ess:
       iss: DUMMY # FILL ME OUT
       client-id: DUMMY # FILL ME OUT
     service-id: DUMMY # FILL ME OUT
+    allow-loopback-jwks: true
 
 # Comment out if too noisy
 logging:

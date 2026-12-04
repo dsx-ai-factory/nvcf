@@ -204,6 +204,11 @@ ess:
       jwks: ${ess.auth.operator.iss}/.well-known/jwks.json
       client-id: # must be defined per env
     service-id: # must be defined per env
+    # Origins (scheme://host[:port]) allowed as registered authorization issuers.
+    # Empty accepts any http or https issuer origin.
+    allowed-issuer-origins: []
+    # Allow JWKS URLs that resolve to loopback. Local development only.
+    allow-loopback-jwks: false
   logging:
     errors:
       - httpStatusCode: 404

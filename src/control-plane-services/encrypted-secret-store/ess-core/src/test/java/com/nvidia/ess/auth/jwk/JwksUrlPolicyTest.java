@@ -1,0 +1,195 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package com.nvidia.ess.auth.jwk;
+
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jose.jwk.KeyUse;
+import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nvidia.boot.exceptions.UnauthorizedException;
+import com.nvidia.ess.telemetry.TelemetryComponents;
+import com.sun.net.httpserver.HttpServer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.test.StepVerifier;
+
+class JwksUrlPolicyTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"127.0.0.1", "127.1.2.3", "::1", "169.254.169.254",
+            "fd00:ec2::254", "fd00:ec2:0:0:0:0:0:254", "fd00:ec2::254%0", "fe80::1", "fe80::1%1",
+            "0.0.0.0", "::", "::ffff:169.254.169.254", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe",
+            "100.100.100.200", "::ffff:100.100.100.200", "64:ff9b::6464:64c8"})
+    void rejectsHostsThatResolveToInternalAddresses(String address) {
+        var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
+                InetAddress.getByName(address)});
+
+        assertThatThrownBy(() -> policy.check("https://idp.example/.well-known/jwks.json"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @Test
+    void rejectsScopedMetadataLiteralInTheUrl() {
+        var policy = new JwksUrlPolicy(true, InetAddress::getAllByName);
+
+        assertThatThrownBy(() -> policy.check("http://[fd00:ec2::254%250]/jwks"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @Test
+    void jwkSetServiceConnectsOnlyToTheCheckedAddress() throws Exception {
+        var hits = new AtomicInteger();
+        var server = server(hits, false);
+        var lookups = new AtomicInteger();
+        try {
+            // The first lookup (the pre-check) returns a public address; any later lookup, as
+            // a rebinding name would, returns loopback. The connection must not use it.
+            var service = service(new JwksUrlPolicy(false, host -> new InetAddress[] {
+                    lookups.getAndIncrement() == 0
+                            ? InetAddress.getByName("10.255.255.1")
+                            : InetAddress.getByName("127.0.0.1")}));
+
+            StepVerifier.create(service.loadJWKSet(
+                            "http://localhost:" + server.getAddress().getPort() + "/jwks"))
+                    .expectError(UnauthorizedException.class)
+                    .verify(Duration.ofSeconds(20));
+            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+            org.assertj.core.api.Assertions.assertThat(lookups.get()).isGreaterThan(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"10.0.0.5", "100.100.100.201", "100.64.0.1"})
+    void acceptsOtherAddresses(String address) {
+        var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
+                InetAddress.getByName(address)});
+
+        assertThatCode(() -> policy.check("http://issuer.ns.svc.cluster.local/.well-known/jwks.json"))
+                .doesNotThrowAnyException();
+    }
+
+    @Test
+    void allowsLoopbackOnlyWhenConfigured() {
+        var policy = new JwksUrlPolicy(true, host -> new InetAddress[] {
+                InetAddress.getByName("127.0.0.1")});
+
+        assertThatCode(() -> policy.check("http://localhost:9102/.well-known/jwks.json"))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> new JwksUrlPolicy(true, host -> new InetAddress[] {
+                InetAddress.getByName("169.254.169.254")})
+                .check("http://metadata/.well-known/jwks.json"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ftp://idp.example/jwks", "https://user@idp.example/jwks", "jwks"})
+    void rejectsUrlsThatAreNotPlainHttp(String url) {
+        var policy = new JwksUrlPolicy(true, host -> new InetAddress[] {
+                InetAddress.getByName("10.0.0.5")});
+
+        assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
+    }
+
+    @Test
+    void jwkSetServiceRejectsABlockedStoredUrlBeforeFetching() throws Exception {
+        var hits = new AtomicInteger();
+        var server = server(hits, false);
+        try {
+            var service = service(new JwksUrlPolicy(false, InetAddress::getAllByName));
+
+            StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
+                    .expectError(UnauthorizedException.class)
+                    .verify(Duration.ofSeconds(10));
+            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void jwkSetServiceDoesNotFollowRedirects() throws Exception {
+        var hits = new AtomicInteger();
+        var server = server(hits, true);
+        try {
+            var service = service(new JwksUrlPolicy(true, InetAddress::getAllByName));
+
+            StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
+                    .expectError(UnauthorizedException.class)
+                    .verify(Duration.ofSeconds(10));
+            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static JwkSetService service(JwksUrlPolicy policy) {
+        var cacheProperties = Mockito.mock(JwkCacheProperties.class);
+        Mockito.when(cacheProperties.getExpireAfterWrite()).thenReturn(Duration.ofMinutes(1));
+        Mockito.when(cacheProperties.getRefreshAfterWrite()).thenReturn(Duration.ofMinutes(1));
+        Mockito.when(cacheProperties.getMaxSize()).thenReturn(10);
+        Mockito.when(cacheProperties.getInitSize()).thenReturn(1);
+        return new JwkSetService(WebClient.builder(), cacheProperties, new SimpleMeterRegistry(),
+                                 Mockito.mock(TelemetryComponents.class), policy);
+    }
+
+    // /jwks either serves a key set or redirects to /target; hits counts requests to the key
+    // set that a redirect would reach.
+    private static HttpServer server(AtomicInteger hits, boolean redirect) throws Exception {
+        var body = new JWKSet(new RSAKeyGenerator(2048).keyUse(KeyUse.SIGNATURE).generate())
+                .toPublicJWKSet().toString().getBytes(StandardCharsets.UTF_8);
+        var server = HttpServer.create(new InetSocketAddress(0), 0);
+        server.createContext("/jwks", exchange -> {
+            if (redirect) {
+                exchange.getResponseHeaders().add("Location", "/target");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+                return;
+            }
+            hits.incrementAndGet();
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        server.createContext("/target", exchange -> {
+            hits.incrementAndGet();
+            exchange.sendResponseHeaders(200, body.length);
+            try (var out = exchange.getResponseBody()) {
+                out.write(body);
+            }
+        });
+        server.start();
+        return server;
+    }
+
+    private static String url(HttpServer server, String path) {
+        return "http://127.0.0.1:" + server.getAddress().getPort() + path;
+    }
+}
