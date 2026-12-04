@@ -217,11 +217,14 @@ filesystem separate from the kubelet's, and runs nothing: its node's pods are no
 Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 
 - **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
-  kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/ready`, gives the reason.
+  kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
+  reason.
 - **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
   `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
   `agent.dataRoot` at another local disk, then upgrade and clean the old directories
-  ([Moving data to the kubelet volume](INSTALL.md#moving-data-to-the-kubelet-volume)).
+  ([Moving data](INSTALL.md#moving-data)).
+- **Data on a small disk:** `nvsnap_agent_data_fs_smaller_than_image` 1 means the data sits on a smaller filesystem than
+  a separate image filesystem; check the layout ([Before choosing agent.dataRoot](INSTALL.md#before-choosing-agentdataroot-required-per-cluster)).
 - **`unknown`:** a data directory or the image storage could not be read; the log names it.
 - **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
 

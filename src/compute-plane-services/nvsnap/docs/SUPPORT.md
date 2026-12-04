@@ -77,7 +77,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | Item | Status | Notes |
 |---|---|---|
 | containerd | Works | the chart default |
-| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O ([example](../deploy/helm/examples/values-crio.yaml)); nvsnap's data stays under `agent.dataRoot` on the kubelet volume ([Node data paths](operate/INSTALL.md#node-data-paths)). 4 of 13 conformance scenarios failed on CRI-O, causes not recorded (GB300, agent `v0.2.89-mv216`, 2026-11-02, [record](results/CONFORMANCE-GB300-2026-11-02.md)) |
+| CRI-O | Works, with settings | point `agent.hostPaths.containerdSock` and `containerdStorage` at CRI-O ([example](../deploy/helm/examples/values-crio.yaml)); nvsnap's data stays under `agent.dataRoot`, off the image filesystem ([Node data paths](operate/INSTALL.md#node-data-paths)). 4 of 13 conformance scenarios failed on CRI-O, causes not recorded (GB300, agent `v0.2.89-mv216`, 2026-11-02, [record](results/CONFORMANCE-GB300-2026-11-02.md)) |
 | GB300 | Works | |
 | H100 | cachedir works; checkpoint/restore not tested | |
 | NVIDIA driver 610, the same major on every GPU node | Works | `agent.criuMinDriverMajor` (610) |
