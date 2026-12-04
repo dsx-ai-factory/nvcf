@@ -224,3 +224,71 @@ func TestActiveStateFollowsOnlyTheActiveSegment(t *testing.T) {
 		t.Fatal("state did not change when the writer rolled")
 	}
 }
+
+// A create the uploader itself stopped, as the drain does, says nothing
+// about the segment, so it does not count toward the segment's quarantine.
+// A create that failed at the destination still counts. The segment has
+// one failure left before quarantine, and another item succeeded, so a
+// counted failure quarantines it.
+func TestOnlyADestinationFailureCountsTowardQuarantineNotAStoppedCreate(t *testing.T) {
+	tests := []struct {
+		name string
+		// stopped cancels the create; otherwise the destination times out.
+		stopped        bool
+		wantFaults     int
+		wantQuarantine bool
+	}{
+		{name: "create stopped by the uploader", stopped: true, wantFaults: 4},
+		{name: "create timed out at the destination", wantFaults: 5, wantQuarantine: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("a", 1)).Bytes())
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+			fake := backendtest.NewFake()
+			caps := fake.Capabilities()
+			caps.ResubmitSafe = true
+			fake.SetCapabilities(caps)
+			u := newInternalUploader(t, spool, fake)
+			ctx := context.Background()
+			if err := u.start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.intake(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			segments := u.store.Segments()
+			if len(segments) != 1 {
+				t.Fatalf("journal has %d segments, want 1", len(segments))
+			}
+			id := segments[0].ID
+			for range 4 {
+				if err := u.store.CountFaults([]string{id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			u.policy.Succeeded(time.Now(), defaultLane, "another-item")
+
+			submitCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tc.stopped {
+				fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+				go func() {
+					for fake.SubmitCalls() == 0 {
+						time.Sleep(5 * time.Millisecond)
+					}
+					cancel()
+				}()
+			} else {
+				fake.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassUncertain, Scope: backend.ScopeUnknown, Reason: backend.ReasonTimeout}})
+			}
+			_ = u.submitPrepared(submitCtx)
+
+			seg, _ := u.store.Segment(id)
+			if seg.Faults != tc.wantFaults || (seg.State == journal.StateQuarantined) != tc.wantQuarantine {
+				t.Fatalf("segment faults = %d, state %s; want %d faults, quarantined %v", seg.Faults, seg.State, tc.wantFaults, tc.wantQuarantine)
+			}
+		})
+	}
+}

@@ -150,7 +150,9 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. With several destinations, each one correlates
+batch is split to find it. A call the uploader stopped itself, such as a
+create the shutdown drain cut off, is sent again but never counts toward
+a segment's quarantine. With several destinations, each one correlates
 its own faults: when only one destination fails alike on several segments,
 only that destination is held, the others keep sending, and its backlog is
 sent once it recovers; a source is deleted when every destination has

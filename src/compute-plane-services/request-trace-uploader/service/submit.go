@@ -394,18 +394,20 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 // its scope turned out to be the whole backend or the whole destination, or
 // it names no segment scope and arrived while an earlier fault held the
 // backend or its destination: a failure while held says nothing about the
-// segments. The policy sees the highest member count, with this failure
+// segments. A call the uploader itself stopped, such as at the drain's
+// deadlines, says nothing about them either, so it does not count. The policy sees the highest member count, with this failure
 // included when it counts. The count lives on the segment entry, so it
 // carries over to a new batch and across restarts. The send count,
 // Attempts, still sets the backoff.
 func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time) (retry.Decision, error) {
 	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Held(now, f.Lane).Active(now)
+	uncounted := held || f.Fault.Reason == backend.ReasonInterrupted
 	f.Attempts = u.segmentFaults(b.Members)
-	if !held {
+	if !uncounted {
 		f.Attempts++
 	}
 	decision := u.policy.Failed(now, u.caps, f)
-	if held || decision.Scope == backend.ScopeBackend {
+	if uncounted || decision.Scope == backend.ScopeBackend {
 		return decision, nil
 	}
 	ids := make([]string, 0, len(b.Members))
