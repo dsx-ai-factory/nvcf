@@ -1707,25 +1707,83 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * multi-node suspend needs a decision before any node releases. A session
  * of one member (a group capture's only GPU pod) refuses as on one node:
  * its rollback waits on no peer. The pids are one container's. */
-static int memory_guard(const int *pids, int n)
+/* The container's host memory headroom for pid: limit less usage plus
+ * the page cache the kernel reclaims first (see memory_guard). 0 with
+ * *room and *cache set, 1 if there is no limit, -1 if none is readable. */
+static int host_room(int pid, long long *room, long long *cache)
 {
-    char why[128] = "";
-    long long need = gpu_held(pids, n, why, sizeof(why));
     /* No read sees cache and usage at one moment: cache, usage, cache,
      * usage, and the smaller cache with the larger usage counted. Cache that
      * grows, is reclaimed, or is reclaimed and refilled between the reads
      * then makes the headroom err low, never high. */
-    long long max = cg_read(pids[0], "memory.max", NULL);
-    long long lru = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
-    long long cur = cg_read(pids[0], "memory.current", NULL);
-    long long lru2 = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
-    long long cur2 = cg_read(pids[0], "memory.current", NULL);
+    long long max = cg_read(pid, "memory.max", NULL);
+    long long lru = cg_read(pid, "memory.stat", "active_file+inactive_file");
+    long long cur = cg_read(pid, "memory.current", NULL);
+    long long lru2 = cg_read(pid, "memory.stat", "active_file+inactive_file");
+    long long cur2 = cg_read(pid, "memory.current", NULL);
     if (cur2 > cur) cur = cur2;
+    if (max == -1) return 1;
+    if (max < 0 || cur < 0) return -1;
+    *cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
+    *room = max - cur + *cache;
+    return 0;
+}
+
+/* Before any process releases, while the vote can still stop every node
+ * at no cost: what the checkpoint will put into host memory is the GPU
+ * memory the pids hold (NVML) less what "release" saves ("plan") to the
+ * store. Without --store, release keeps what it saves in host memory too
+ * (valloc_save, xdrop_save_all), so all of it counts.
+ * Refuse (-1) if it would not fit the container's headroom less
+ * GUARD_MARGIN; in a --fabric-map session too, as nothing is released yet.
+ * Without NVML, a limit, or a library that answers "plan" (an older one),
+ * it says so and leaves the decision to memory_guard (0). A process too busy
+ * to answer gives -2: the caller treats the attempt as a busy quiesce. The DeepSeek
+ * capture this guards against: ~165 GB left per prefill container against
+ * ~74 GB of headroom; the copy got every container OOM-killed and no
+ * rollback could follow. */
+static int plan_guard(const int *pids, int n)
+{
+    char why[128] = "", rep[GPUSHARE_REPLY_MAX];
+    long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, room = 0, cache = 0;
+    if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
+    for (int i = 0; i < n; i++) {
+        int r = ctl_rep(pids[i], "plan", rep, sizeof(rep), 1);
+        unsigned long long b = 0;
+        if (r == 1) continue;  /* shares no GPU memory: releases nothing */
+        if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); return 0; }
+        /* Busy (its state lock): no plan, and no release without one. */
+        if (r == -2) { printf("memory plan: pid %d is busy; quiescing again\n", pids[i]); return -2; }
+        if (r < 0 || sscanf(rep, "ok plan %llu", &b) != 1) {
+            printf("memory plan: pid %d: %s; checked after release\n", pids[i], rep);
+            return 0;
+        }
+        saves += (long long)b;
+    }
+    long long need = !store_dir ? held : held > saves ? held - saves : 0;
+    const char *saved = store_dir ? "saved to the store by release" : "kept in host memory by release (no --store)";
+    int h = host_room(pids[0], &room, &cache);
+    if (h == 1) { printf("memory plan: checkpoint will copy %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (h < 0) { printf("memory plan: no cgroup v2 memory limit readable for pid %d; checked after release\n", pids[0]); return 0; }
+    if (need + GUARD_MARGIN <= room) {
+        printf("memory plan: checkpoint will copy %lld MiB into host memory (%lld MiB held, %lld MiB %s); "
+               "%lld MiB headroom\n", need >> 20, held >> 20, saves >> 20, saved, room >> 20);
+        return 0;
+    }
+    printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
+           "%lld MiB headroom (less a %lld MiB margin): %lld MiB held, %lld MiB %s; nothing released\n",
+           need >> 20, room >> 20, GUARD_MARGIN >> 20, held >> 20, saves >> 20, saved);
+    return -1;
+}
+
+static int memory_guard(const int *pids, int n)
+{
+    char why[128] = "";
+    long long need = gpu_held(pids, n, why, sizeof(why)), room = 0, cache = 0;
+    int h = host_room(pids[0], &room, &cache);
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
-    if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
-    if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    long long cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
-    long long room = max - cur + cache;
+    if (h == 1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (h < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
     if (need + GUARD_MARGIN <= room) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
                need >> 20, room >> 20, cache >> 20);
@@ -1792,6 +1850,25 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (!catchup) r = ctl_all(pids, n, "quiesce");
         nudge = 0;
         if (r < 0 && r != -2) { resume_all(pids, n); goto out; }
+        /* Each time quiesced, before voting "ok": every process's
+         * allocations are known and none is released. Every quiesce, not
+         * the first only: between attempts the processes run (or keep
+         * running host code while held) and may allocate more. A refusal
+         * votes "busy", so no "go" counts this node, then gives up: the
+         * driver aborts the other nodes (a member that fails ends the
+         * session). */
+        int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
+        if (plan == -1) {
+            if (fabric_dir) {
+                char q[512], tmp[520];
+                snprintf(q, sizeof(q), "%s/q", fabric_dir);
+                snprintf(tmp, sizeof(tmp), "%s/q.tmp", fabric_dir);
+                write_vote(q, tmp, tries, 0);
+            }
+            resume_all(pids, n);
+            goto out;
+        }
         /* Busy with no other node to wait for (or an older library): start over. */
         if (r == -2 && (!holding || !fabric_dir)) resume_all(pids, n), holding = 0;
         if (fabric_dir) {  /* every node must be quiesced before any releases */

@@ -28,7 +28,11 @@ read its cgroup files from a directory the test writes. The test checks that
   * with --fabric-map it reports and does not refuse when the session has
     more members, or does not say (DIR/members): a rollback after the
     release would wait on peer handles that peers which suspended never
-    send; a session of one member refuses as on one node.
+    send; a session of one member refuses as on one node;
+  * before any release ("plan"): GPU memory held less what release saves
+    over the headroom is refused with nothing released, in a --fabric-map
+    session of any size too, after a "busy" vote; one that fits goes on;
+    a library without "plan" leaves the check to after release.
 
 Run: python3 -I tests/gpushare/host/test_memory_guard.py
 (CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
@@ -40,6 +44,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -50,6 +55,7 @@ GIB = 1 << 30
 
 # One GPU; the process NVML_STUB_PID uses NVML_STUB_MIB MiB ("na": not reported).
 NVML = r"""
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <nvml.h>
@@ -61,13 +67,42 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t d, unsigned *n
 {
     (void)d;
     const char *mib = getenv("NVML_STUB_MIB");
+    /* MiB the fake rank has freed at "release" (NVML_STUB_FREED, a file it writes). */
+    unsigned long long freed = 0;
+    FILE *f = getenv("NVML_STUB_FREED") ? fopen(getenv("NVML_STUB_FREED"), "r") : NULL;
+    if (f) { if (fscanf(f, "%llu", &freed) != 1) freed = 0; fclose(f); }
     memset(&p[0], 0, sizeof(p[0]));
     p[0].pid = atoi(getenv("NVML_STUB_PID"));
-    p[0].usedGpuMemory = !strcmp(mib, "na") ? NVML_VALUE_NOT_AVAILABLE : strtoull(mib, NULL, 10) << 20;
+    p[0].usedGpuMemory = !strcmp(mib, "na") ? NVML_VALUE_NOT_AVAILABLE : (strtoull(mib, NULL, 10) - freed) << 20;
     *n = 1;
     return NVML_SUCCESS;
 }
 """
+
+
+class RetryOnce(Driver):
+    """A driver that answers "retry" to the node's first vote, then "go"."""
+
+    def run(self):
+        first = None
+        handed = False
+        while not self.stop.is_set():
+            out = self.read("out")  # as Driver: a node that went on gets its fabric map back
+            if out is not None and not handed:
+                with open(os.path.join(self.fabric, "in"), "w") as f:
+                    f.write(out)
+                handed = True
+            q = self.read("q")
+            if q:
+                attempt = q.split()[0]
+                if first is None:
+                    first = attempt
+                    with open(os.path.join(self.fabric, "d"), "w") as f:
+                        f.write("%s retry\n" % attempt)
+                elif attempt != first:
+                    with open(os.path.join(self.fabric, "d"), "w") as f:
+                        f.write("%s go\n" % attempt)
+            time.sleep(0.02)
 
 
 class MemoryGuard(unittest.TestCase):
@@ -98,9 +133,12 @@ class MemoryGuard(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def setUp(self):
+        self.start_rank()
+
+    def start_rank(self, *mode):
         d = tempfile.mkdtemp(dir=self.tmp)
         self.log = os.path.join(d, "rank.log")
-        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log], stdout=subprocess.PIPE, text=True)
+        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log, *mode], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -128,22 +166,23 @@ class MemoryGuard(unittest.TestCase):
                     "unevictable %d\n" % (current - file, file, shmem, lru // 2, lru - lru // 2, unevictable))
 
     def tool_run(self, mib, *args, nvml_pid=None):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib))
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib),
+                   NVML_STUB_FREED=self.log + ".freed")
         return subprocess.run([self.tool, *args, str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
 
     def commands(self):
         with open(self.log) as f:
             return [l.rstrip("\n").split(" ", 1)[1] for l in f]
 
-    def refused(self, mib):
-        s = self.tool_run(mib, "suspend")
+    def refused(self, mib, *args):
+        s = self.tool_run(mib, *args, "suspend")
         if s.returncode == 0:  # not refused: let the holder go before failing
             self.tool_run(mib, "resume")
         self.assertNotEqual(s.returncode, 0, s.stdout)
         return s
 
-    def suspend_and_resume(self, mib):
-        s = self.tool_run(mib, "suspend")
+    def suspend_and_resume(self, mib, *args):
+        s = self.tool_run(mib, *args, "suspend")
         self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
         r = self.tool_run(mib, "resume")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -232,7 +271,7 @@ class MemoryGuard(unittest.TestCase):
     def fabric_suspend(self, members):
         """Suspend over the headroom with --fabric-map; members: DIR/members (None: absent)."""
         self.limit(8 * GIB, 1 * GIB)
-        fabric = tempfile.mkdtemp(dir=self.tmp)
+        fabric = self.fabric = tempfile.mkdtemp(dir=self.tmp)
         if members is not None:
             with open(os.path.join(fabric, "members"), "w") as f:
                 f.write("%d\n" % members)
@@ -261,6 +300,93 @@ class MemoryGuard(unittest.TestCase):
             self.fail("not refused:\n" + s.stdout)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
         self.assertNotIn("lock=", s.stdout)
+
+    def store(self):
+        """--store and --ckpt-dir: release saves to a chunk store, not host memory."""
+        d = tempfile.mkdtemp(dir=self.tmp)
+        return ["--store", os.path.join(d, "store"), "--ckpt-dir", d]
+
+    def test_refused_before_release_when_what_release_leaves_does_not_fit(self):
+        self.start_rank("plan=1024")  # release saves 1 GiB of the 10 GiB held
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240, *self.store())
+        self.assertIn("refused: the checkpoint would copy 9216 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 1024 MiB saved to "
+                      "the store by release; nothing released", s.stdout)
+        cmds = [c.split(" ")[0] for c in self.commands()]
+        self.assertNotIn("release", cmds)
+        self.assertEqual(cmds[-1], "resume", cmds)
+
+    def test_goes_on_when_release_saves_enough(self):
+        self.start_rank("plan=9216")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.suspend_and_resume(10240, *self.store())
+        self.assertIn("memory plan: checkpoint will copy 1024 MiB into host memory (10240 MiB held, 9216 MiB "
+                      "saved to the store by release); 7168 MiB headroom", s.stdout)
+        self.assertIn("memory guard: checkpoint copies 1024 MiB into host memory", s.stdout)
+        self.assertIn("checkpoint=", s.stdout)
+
+    def test_saves_kept_in_host_memory_count_without_a_store(self):
+        # Without --store, release keeps what it saves in host memory: 9 GiB
+        # saved there and 1 GiB copied by the driver do not fit 7 GiB.
+        self.start_rank("plan=9216")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 9216 MiB kept in "
+                      "host memory by release (no --store); nothing released", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_a_busy_plan_reply_does_not_let_release_run(self):
+        # The library is too busy to answer "plan" once: the attempt counts
+        # as a busy quiesce and is made again, and the plan then refuses.
+        self.start_rank("plan=busy,0")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("memory plan: pid %d is busy; quiescing again" % self.pid, s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertIn("nothing released", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_plan_is_checked_again_after_a_retried_vote(self):
+        # Round 1: release would save 9 GiB of 10, so it fits; the driver
+        # answers "retry". Before round 2 the process allocated memory
+        # release cannot save: the plan must be made again and refuse.
+        self.start_rank("plan=9216,0")
+        self.limit(8 * GIB, 1 * GIB)
+        fabric = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(fabric, "members"), "w") as f:
+            f.write("2\n")
+        driver = RetryOnce(fabric, None)
+        driver.start()
+        self.addCleanup(driver.stop.set)
+        s = self.tool_run(10240, *self.store(), "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+            self.fail("not refused:\n" + s.stdout)
+        self.assertIn("memory plan: checkpoint will copy 1024 MiB", s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_a_multi_node_suspend_is_refused_before_release(self):
+        # Nothing is released yet: the node votes "busy" (no "go" can count
+        # it) and gives up; the driver aborts the other nodes.
+        self.start_rank("plan=0")
+        s = self.fabric_suspend(11)
+        if s.returncode == 0:
+            self.fail("not refused:\n" + s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertIn("nothing released", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+        with open(os.path.join(self.fabric, "q")) as f:
+            self.assertEqual(f.read().split()[1], "busy")
+
+    def test_a_library_without_plan_is_checked_after_release(self):
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(10240)
+        self.assertIn("library predates \"plan\"; checked after release", s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
+                      "container's 7168 MiB headroom (less a 2048 MiB margin)\n", s.stdout)
 
     def test_no_limit_goes_on(self):
         self.limit("max", 1 * GIB)

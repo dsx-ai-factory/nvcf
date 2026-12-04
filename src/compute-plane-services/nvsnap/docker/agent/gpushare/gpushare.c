@@ -703,6 +703,7 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 static CUresult valloc_drop(struct valloc *v);
 static CUresult valloc_restore(struct valloc *v);
 static CUresult xdrop_save_all(int *nx, size_t *nb);
+static void do_plan(char *reply, size_t n);
 static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n);
 static void stage_put(void);
 #define STAGE_SIZE (64UL << 20)
@@ -2889,6 +2890,7 @@ static void serve(int s)
         msg_send(s, rep, -1);
     }
     else if (!strcmp(buf, "poll")) { do_poll(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "plan")) { do_plan(rep, sizeof(rep)); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "step")) { do_poll(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
@@ -3911,6 +3913,29 @@ static int xd_eligible(int k)
     for (int j = 0; j < n_retained; j++)
         if (retained[j] == l->h) return 0;
     return 1;
+}
+
+/* "plan": the GPU memory "release" would save and free, without doing it:
+ * the cuMemAlloc allocations and the app's own device allocations it is
+ * eligible to drop (host ones are not GPU memory). The tool subtracts it
+ * from what NVML says the process holds, to tell before any process
+ * releases whether the driver checkpoint will fit in host memory. */
+static void do_plan(char *reply, size_t n)
+{
+    if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    unsigned long long b = 0;
+    for (int i = 0; i < n_vallocs; i++) if (!vallocs[i].dropped) b += vallocs[i].size;
+    for (int k = 0; k < n_lmaps; k++) {
+        if (!xd_eligible(k)) continue;
+        CUmemGenericAllocationHandle rh;
+        CUmemAllocationProp prop;
+        if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)lmaps[k].va) != CUDA_SUCCESS) continue;
+        CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
+        REAL(r_release, "cuMemRelease")(rh);
+        if (r == CUDA_SUCCESS && prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE) b += lmaps[k].size;
+    }
+    pthread_mutex_unlock(&mu);
+    snprintf(reply, n, "ok plan %llu", b);
 }
 
 /* "release": save and free them (mu held). */
