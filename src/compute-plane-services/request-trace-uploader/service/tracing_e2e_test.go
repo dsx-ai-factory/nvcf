@@ -8,14 +8,18 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
@@ -203,3 +207,79 @@ type transportCatcher struct {
 }
 
 func (c *transportCatcher) UseTransport(wrap telemetry.TransportWrapper) { *c.got = wrap }
+
+// Each request on the extension's listener is a server span, a child of
+// the sender's W3C trace context, that the handler's own spans can join.
+// It carries the status class as the metric does, with an error status for
+// a 5xx, and only bounded attributes.
+func TestEachExtensionRequestIsAServerSpanWithItsStatus(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	var handlerSawSpan atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /ok", func(w http.ResponseWriter, r *http.Request) {
+		handlerSawSpan.Store(trace.SpanFromContext(r.Context()).SpanContext().IsValid())
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST /fail", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusInternalServerError)
+	})
+	health, base := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+		Tracer: provider.Tracer("test"), Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
+	go func() { defer close(exited); _ = uploader.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+	for _, path := range []string{"/ok", "/fail"} {
+		req, err := http.NewRequest(http.MethodPost, extraURL+path, strings.NewReader("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("traceparent", "00-"+traceID+"-00f067aa0ba902b7-01")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	cancel()
+	<-exited
+	spans := spansNamed(recorder, "request-trace-uploader.extension_request")
+	if len(spans) != 2 {
+		t.Fatalf("%d extension request spans, want 2", len(spans))
+	}
+	if !handlerSawSpan.Load() {
+		t.Error("the handler's request context carries no span")
+	}
+	statuses := map[string]codes.Code{}
+	for _, span := range spans {
+		if span.SpanKind() != trace.SpanKindServer {
+			t.Errorf("span kind %v, want server", span.SpanKind())
+		}
+		if got := span.SpanContext().TraceID().String(); got != traceID {
+			t.Errorf("trace id %s, want the sender's %s", got, traceID)
+		}
+		for _, kv := range span.Attributes() {
+			if !slices.Contains(boundedSpanAttributes, string(kv.Key)) {
+				t.Errorf("attribute %s=%v, want only %v", kv.Key, kv.Value.Emit(), boundedSpanAttributes)
+			}
+			if kv.Key == "status" {
+				statuses[kv.Value.AsString()] = span.Status().Code
+			}
+		}
+	}
+	if code, ok := statuses["2xx"]; !ok || code == codes.Error {
+		t.Errorf("2xx span: present %v, status %v; want present without error", ok, code)
+	}
+	if code, ok := statuses["5xx"]; !ok || code != codes.Error {
+		t.Errorf("5xx span: present %v, status %v; want error", ok, code)
+	}
+}

@@ -324,8 +324,12 @@ the function it receives, naming the operation, such as `submit` or
 span, a child of the step that made it, carries the W3C trace context, and
 is counted in `backend_calls` and `backend_call.duration`. The `objectstore`
 backend routes every store call through it, as operation `upload`, keeping
-its redirect check and TLS settings. Batch and queue sizes are fixed, so an
-`OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
+its redirect check and TLS settings. Each request on an extension's
+listener is a `request-trace-uploader.extension_request` server span, a
+child of the sender's W3C trace context, which the handler's request
+context carries; its `status` is the class `extra_listener_requests` uses,
+with the error status for `5xx` and `error`. Batch and queue sizes are
+fixed, so an `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
 ## Shutdown
 
