@@ -519,3 +519,22 @@ func TestKeepKeepsAnOuterAudioHintOverAnInnerImageHint(t *testing.T) {
 	}
 	requireDecisions(t, got.Decisions, map[Decision]int{{"redacted", "audio", "modality_not_allowed"}: 1})
 }
+
+// A bare record's response is redacted under RequestOnly even when the
+// record also has an object "event" member without one.
+func TestKeepRequestOnlyRedactsTheResponseBesideAnObjectEvent(t *testing.T) {
+	calls := 0
+	image := `{"type":"image_url","image_url":{"url":"` + testPNG.dataURL + `"}}`
+	text := `{"event_type":"request_payload","event":{},"payload":{"request":{"messages":[{"role":"user","content":[` + image +
+		`]}]},"response":{"content":[` + image + `]}}}`
+	options := imagesOnly()
+	options.RequestOnly = true
+	got := Keep(decodeJSON(t, text), verifier(covered("screened", testPNG), &calls), options)
+	if got.Kept != 1 || got.Redacted != 1 {
+		t.Fatalf("kept %d redacted %d, want 1 1", got.Kept, got.Redacted)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{
+		{"kept", "image", "screened"}:           1,
+		{"redacted", "image", "response_media"}: 1,
+	})
+}

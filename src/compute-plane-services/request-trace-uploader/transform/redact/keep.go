@@ -249,24 +249,25 @@ func keepRecord(record *jsonvalue.Value, verify Verifier, opts KeepOptions, deci
 }
 
 // keepRequestOnly decides on the request alone, then redacts the response
-// on its own, even where its bytes match a kept request image. split is
-// false when the record has no response.
+// on its own, even where its bytes match a kept request image. Every
+// response either event rule could mean is set aside: "response" and
+// "payload.response" on the record and on an object "event" member. split
+// is false when the record has none.
 func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions, decisions map[Decision]int) (KeepResult, bool) {
-	event := keepEvent(record)
-	if event.Kind() != jsonvalue.Object {
-		return KeepResult{}, false
-	}
-	inPayload := false
-	if payload := event.Get("payload"); payload != nil && payload.Kind() == jsonvalue.Object && payload.Has(responseKey) {
-		inPayload = true
-	}
-	if !inPayload && !event.Has(responseKey) {
-		return KeepResult{}, false
-	}
 	working := record.Clone()
-	holder := responseHolder(working, inPayload)
-	response := holder.Get(responseKey)
-	holder.Delete(responseKey)
+	type setAside struct {
+		path     []string
+		response *jsonvalue.Value
+	}
+	var responses []setAside
+	for _, path := range responsePaths(working) {
+		holder := objectAt(working, path)
+		responses = append(responses, setAside{path, holder.Get(responseKey)})
+		holder.Delete(responseKey)
+	}
+	if len(responses) == 0 {
+		return KeepResult{}, false
+	}
 	result := keepRecord(working, verify, opts, decisions)
 
 	responder := func(o occurrence) bool {
@@ -278,10 +279,14 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 		decisions[Decision{OutcomeRedacted, modality, ReasonResponseMedia}]++
 		return false
 	}
-	wrapper := jsonvalue.NewObject()
-	wrapper.Set(responseKey, response)
-	wrapped, responseRedacted := (&walker{policy: responder}).redactTree(wrapper)
-	redactedResponse := wrapped.Get(responseKey)
+	responseRedacted := 0
+	for i, aside := range responses {
+		wrapper := jsonvalue.NewObject()
+		wrapper.Set(responseKey, aside.response)
+		wrapped, redacted := (&walker{policy: responder}).redactTree(wrapper)
+		responses[i].response = wrapped.Get(responseKey)
+		responseRedacted += redacted
+	}
 
 	for _, target := range []struct {
 		record         *jsonvalue.Value
@@ -293,30 +298,51 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 		if target.record.Kind() != jsonvalue.Object {
 			continue
 		}
-		if container := responseHolder(target.record, inPayload); container != nil {
-			container.Set(responseKey, redactedResponse.Clone())
-			setCounts(target.record, target.redacted, target.kept)
+		for _, aside := range responses {
+			if holder := objectAt(target.record, aside.path); holder != nil {
+				holder.Set(responseKey, aside.response.Clone())
+			}
 		}
+		setCounts(target.record, target.redacted, target.kept)
 	}
 	result.Redacted += responseRedacted
 	result.FullRedacted += responseRedacted
 	return result, true
 }
 
-// responseHolder is the object that holds the response: the payload when it
-// is there, else the event. It is nil when that payload is not an object.
-func responseHolder(record *jsonvalue.Value, inPayload bool) *jsonvalue.Value {
-	event := keepEvent(record)
-	if event.Kind() != jsonvalue.Object {
+// responsePaths lists the objects in record that hold a response: the
+// record, its payload, an object "event" member and that event's payload,
+// each when it is an object with a "response" member.
+func responsePaths(record *jsonvalue.Value) [][]string {
+	var paths [][]string
+	bases := [][]string{nil}
+	if event := record.Get("event"); event != nil && event.Kind() == jsonvalue.Object {
+		bases = append(bases, []string{"event"})
+	}
+	for _, base := range bases {
+		for _, path := range [][]string{base, append(append([]string{}, base...), "payload")} {
+			if holder := objectAt(record, path); holder != nil && holder.Has(responseKey) {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
+}
+
+// objectAt follows path through object members and returns the object
+// there, or nil.
+func objectAt(record *jsonvalue.Value, path []string) *jsonvalue.Value {
+	current := record
+	for _, key := range path {
+		if current == nil || current.Kind() != jsonvalue.Object {
+			return nil
+		}
+		current = current.Get(key)
+	}
+	if current == nil || current.Kind() != jsonvalue.Object {
 		return nil
 	}
-	if !inPayload {
-		return event
-	}
-	if payload := event.Get("payload"); payload != nil && payload.Kind() == jsonvalue.Object {
-		return payload
-	}
-	return nil
+	return current
 }
 
 // keepEvent picks the event: the record's "event" member when it is an
