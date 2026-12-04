@@ -19,10 +19,12 @@ package function
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -62,11 +64,26 @@ const (
 	llmWorkerShutdownAllowance   = 5 * time.Second
 	llmInferenceExitAllowance    = 60 * time.Second
 
-	// Set per cluster through functionEnvOverrides. A Pylon without /ready
-	// answers 404, so its worker never becomes Ready.
+	// setPylonReadinessGateDefault fills this when the cluster environment
+	// leaves it unset; functionEnvOverrides wins.
 	llmReadinessGateEnv = "PYLON_READINESS_GATE"
 	llmReadinessPath    = "/ready"
 )
+
+// The first Pylon release that gets the readiness gate by default, including
+// its prereleases. Pylon serves /ready from 0.33.0, but the default was
+// validated with 0.34.0; an explicit PYLON_READINESS_GATE=true still works from
+// 0.33.0. An older Pylon answers 404 on /ready and rejects --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.34.0-0")
+
+// The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
+// such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
+// parse_iso8601_duration and its test cases.
+var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:(\d+)H)?(?:(\d+)M)?(?:([0-9.]+)S)?$`)
+
+// Pylon converts the total with Duration::try_from_secs_f64, which rejects
+// 2^64 seconds or more.
+const pylonMaxHealthTimeoutSeconds = 18446744073709551616.0
 
 // llmShutdown is the shutdown timing of an LLM container function pod, all
 // derived from the inference stop pause.
@@ -156,6 +173,77 @@ func upstreamHealthPath(allEnvSet map[string]string) string {
 	return path
 }
 
+// setPylonReadinessGateDefault turns on the readiness gate for a Pylon with
+// /ready and an HTTP health check, unless the cluster environment sets it.
+// Pylon has no gRPC prober, so a gRPC check gets no gate.
+func setPylonReadinessGateDefault(envSet map[string]string, pylonImage string) {
+	isGRPCHealthCheck := strings.EqualFold(strings.TrimSpace(envSet["INFERENCE_HEALTH_PROTOCOL"]), "grpc")
+	if _, set := envSet[llmReadinessGateEnv]; !set && !isGRPCHealthCheck &&
+		canPylonImageServeReady(pylonImage) && canPylonParseHealthCheck(envSet) {
+		envSet[llmReadinessGateEnv] = "true"
+	}
+}
+
+// canPylonParseHealthCheck reports whether Pylon accepts the health check
+// values that only the gate reads. Pylon exits at startup on a value it
+// rejects, so the default stays off instead of stopping every new worker.
+func canPylonParseHealthCheck(envSet map[string]string) bool {
+	// Pylon builds the gate URL from the path only, so a query string is sent
+	// as %3F and the check never passes.
+	if strings.Contains(envSet["INFERENCE_HEALTH_ENDPOINT"], "?") {
+		return false
+	}
+	if port := strings.TrimSpace(envSet["INFERENCE_HEALTH_PORT"]); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if status := strings.TrimSpace(envSet["INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE"]); status != "" {
+		code, err := strconv.ParseUint(status, 10, 16)
+		// Pylon treats 0 as unset.
+		if err != nil || (code != 0 && (code < 100 || code > 999)) {
+			return false
+		}
+	}
+	if timeout := strings.TrimSpace(envSet["INFERENCE_HEALTH_TIMEOUT"]); timeout != "" {
+		match := pylonHealthTimeoutPattern.FindStringSubmatch(timeout)
+		if timeout == "PT" || match == nil {
+			return false
+		}
+		total := 0.0
+		for i, unitSeconds := range []float64{3600, 60, 1} {
+			if part := match[i+1]; part != "" {
+				value, err := strconv.ParseFloat(part, 64)
+				if err != nil {
+					return false
+				}
+				total += value * unitSeconds
+			}
+		}
+		if total >= pylonMaxHealthTimeoutSeconds {
+			return false
+		}
+	}
+	return true
+}
+
+// canPylonImageServeReady reports whether the image tag, with any digest
+// removed, is a semver version at or above pylonReadinessGateMinVersion. Other
+// tags, such as a git SHA, latest, or v0.34.0, report false. With a digest the
+// kubelet runs the digest, so the tag must name the same build.
+func canPylonImageServeReady(image string) bool {
+	reference, _, _ := strings.Cut(image, "@")
+	// The repository path can hold a registry port, so the tag follows the
+	// last "/".
+	name := reference[strings.LastIndex(reference, "/")+1:]
+	_, tag, _ := strings.Cut(name, ":")
+	version, err := semver.StrictNewVersion(tag)
+	if err != nil {
+		return false
+	}
+	return !version.LessThan(pylonReadinessGateMinVersion)
+}
+
 // llmWorkerReadinessProbe gates the llm-worker container, and so the function
 // status, on Pylon's /ready. Pylon has no gRPC prober, so a gRPC health check
 // gets no probe.
@@ -225,6 +313,7 @@ func newLLMRouterClientContainer(
 		drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
 		llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
 	}
+	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	envs := common.MapToEnv(llmEnvSet)
 	envs = append(envs,
@@ -275,7 +364,7 @@ func newLLMRouterClientContainer(
 	if tcfg.StargateQUICInsecure {
 		args = append(args, "--quic-insecure")
 	}
-	readinessProbe := llmWorkerReadinessProbe(allEnvSet)
+	readinessProbe := llmWorkerReadinessProbe(llmEnvSet)
 	if readinessProbe != nil {
 		// A Pylon without /ready rejects the flag and exits at startup, instead
 		// of staying NotReady until INFERENCE_READY_TIMEOUT.
