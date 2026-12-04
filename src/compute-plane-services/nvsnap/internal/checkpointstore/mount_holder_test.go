@@ -277,6 +277,42 @@ func TestMountHolderCreate_IdempotentOnAlreadyExists(t *testing.T) {
 	}
 }
 
+// serviceAccountTokenVolume is the projected volume that the
+// ServiceAccount admission plugin adds when token automount is on.
+func serviceAccountTokenVolume(name string) corev1.Volume {
+	expiry := int64(3607)
+	return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+		Sources: []corev1.VolumeProjection{
+			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{ExpirationSeconds: &expiry, Path: "token"}},
+			{ConfigMap: &corev1.ConfigMapProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+				Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}},
+			}},
+			{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{
+				Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.namespace"},
+			}}}},
+		},
+	}}}
+}
+
+// A retry finds the holder as the API server stored it, with the token
+// volume that admission adds; that pod is still this capture's holder.
+func TestMountHolderCreate_ReusesAnAdmittedHolder(t *testing.T) {
+	h := newTestMountHolder(t, "/host")
+	existing := h.Spec()
+	existing.UID = "admitted-uid"
+	existing.Spec.Volumes = append([]corev1.Volume{serviceAccountTokenVolume("kube-api-access-x7k2p")}, existing.Spec.Volumes...)
+	if _, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(), existing, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := h.Create(context.Background()); err != nil {
+		t.Fatalf("Create on an admitted holder should succeed, got: %v", err)
+	}
+	if h.PodUID() != "admitted-uid" {
+		t.Errorf("PodUID = %q, want admitted-uid", h.PodUID())
+	}
+}
+
 // A pod already under the holder's name that Spec did not make is not
 // reused: the agent would copy the capture into whatever it mounts.
 func TestMountHolderCreate_RefusesAForeignPod(t *testing.T) {
@@ -288,6 +324,23 @@ func TestMountHolderCreate_RefusesAForeignPod(t *testing.T) {
 		"other owner":  func(p *corev1.Pod) { p.OwnerReferences[0].UID = "someone-else" },
 		"other node":   func(p *corev1.Pod) { p.Spec.NodeSelector["kubernetes.io/hostname"] = "node-9" },
 		"extra volume": func(p *corev1.Pod) { p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "x"}) },
+		"token volume with a secret": func(p *corev1.Pod) {
+			v := serviceAccountTokenVolume("kube-api-access-x7k2p")
+			v.Projected.Sources = append(v.Projected.Sources, corev1.VolumeProjection{
+				Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "other"}},
+			})
+			p.Spec.Volumes = append(p.Spec.Volumes, v)
+		},
+		"token name on a host path": func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "kube-api-access-x7k2p",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/"}}})
+		},
+		"token volume in place of the claim": func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{serviceAccountTokenVolume("dest")}
+		},
+		"two token volumes": func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, serviceAccountTokenVolume("kube-api-access-a"), serviceAccountTokenVolume("kube-api-access-b"))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newTestMountHolder(t, "/host")

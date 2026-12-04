@@ -47,6 +47,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -446,12 +448,57 @@ func (h *MountHolder) foreign(pod *corev1.Pod) string {
 	if !owned {
 		return "not owned by the writer PVC"
 	}
-	if len(pod.Spec.Volumes) != len(want.Spec.Volumes) || len(pod.Spec.Containers) != 1 {
-		return "not the holder's volumes and container"
+	if len(pod.Spec.Containers) != 1 {
+		return "not the holder's container"
 	}
-	v := pod.Spec.Volumes[0].PersistentVolumeClaim
-	if v == nil || v.ClaimName != h.rwxPVCName {
+	// Spec has one volume, the writer PVC. Admission adds a service
+	// account token volume when token automount is on; nothing else.
+	dest := want.Spec.Volumes[0].Name
+	var claim *corev1.PersistentVolumeClaimVolumeSource
+	tokens := 0
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
+		switch {
+		case v.Name == dest:
+			claim = v.PersistentVolumeClaim
+		case isServiceAccountTokenVolume(v):
+			tokens++
+		default:
+			return "not the holder's volumes"
+		}
+	}
+	if tokens > 1 {
+		return "not the holder's volumes"
+	}
+	if claim == nil || claim.ClaimName != h.rwxPVCName {
 		return "does not mount the writer PVC"
 	}
 	return ""
+}
+
+// isServiceAccountTokenVolume reports whether v is the volume that the
+// ServiceAccount admission plugin adds: a kube-api-access-* projected
+// volume of the token, the cluster CA ConfigMap and the namespace.
+func isServiceAccountTokenVolume(v *corev1.Volume) bool {
+	p := v.Projected
+	if !strings.HasPrefix(v.Name, "kube-api-access-") || p == nil || len(p.Sources) == 0 {
+		return false
+	}
+	for _, src := range p.Sources {
+		rest := src
+		switch {
+		case src.ServiceAccountToken != nil:
+			rest.ServiceAccountToken = nil
+		case src.ConfigMap != nil && src.ConfigMap.Name == "kube-root-ca.crt":
+			rest.ConfigMap = nil
+		case src.DownwardAPI != nil:
+			rest.DownwardAPI = nil
+		default:
+			return false
+		}
+		if !reflect.DeepEqual(rest, corev1.VolumeProjection{}) {
+			return false // a second source in the same projection
+		}
+	}
+	return true
 }
