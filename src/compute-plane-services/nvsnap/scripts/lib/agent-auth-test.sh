@@ -51,6 +51,48 @@ else
     bad "gives curl the header in its config, quoted (got: $(cat "$TMP/config" 2>/dev/null))"
 fi
 
+echo "nvsnap_agent_exec_curl"
+
+# kubectl stand-in for exec as well: records its arguments, then runs the
+# command after "--" as the pod would, with stdin only under -i.
+cat > "$TMP/bin/kubectl" <<SH
+#!/usr/bin/env bash
+if [ "\$1" != exec ]; then
+    printf '%s' '$(printf '%s' "$TOKEN" | base64 -w0)'
+    exit 0
+fi
+printf '%s\n' "\$@" > "$TMP/kubectl-argv"
+stdin=0
+while [ \$# -gt 0 ] && [ "\$1" != -- ]; do
+    [ "\$1" = -i ] && stdin=1
+    shift
+done
+shift
+if [ \$stdin = 1 ]; then "\$@"; else "\$@" </dev/null; fi
+SH
+rm -f "$TMP/argv" "$TMP/config"
+nvsnap_agent_exec_curl ns agent-pod agent -s -X POST http://localhost:8081/v1/restore
+if [ ! -s "$TMP/kubectl-argv" ] || [ ! -s "$TMP/argv" ] ||
+    grep -qF 's3cr3t' "$TMP/kubectl-argv" "$TMP/argv"; then
+    bad "keeps the token off the kubectl and curl command lines"
+else
+    ok "keeps the token off the kubectl and curl command lines"
+fi
+if [ "$(cat "$TMP/config" 2>/dev/null)" = "$want" ]; then
+    ok "gives curl in the pod the header on stdin"
+else
+    bad "gives curl in the pod the header on stdin (got: $(cat "$TMP/config" 2>/dev/null))"
+fi
+# The restore in test-e2e.sh is the production call site: it must go
+# through the helper, not pipe the config to a kubectl exec of its own.
+# shellcheck disable=SC2016 # the pattern matches the literal $NAMESPACE
+if grep -q 'nvsnap_agent_exec_curl "\$NAMESPACE" "\$AGENT_POD" agent' "$HERE/../test-e2e.sh" &&
+    ! grep -q 'nvsnap_agent_curl_config' "$HERE/../test-e2e.sh"; then
+    ok "test-e2e.sh runs its agent curl through nvsnap_agent_exec_curl"
+else
+    bad "test-e2e.sh runs its agent curl through nvsnap_agent_exec_curl"
+fi
+
 printf '#!/usr/bin/env bash\nexit 1\n' > "$TMP/bin/kubectl"
 if [ -z "$(nvsnap_agent_curl_config ns)" ]; then
     ok "prints nothing when the cluster has no token"

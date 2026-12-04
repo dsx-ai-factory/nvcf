@@ -21,10 +21,10 @@
 #     source "$(dirname "${BASH_SOURCE[0]}")/lib/agent-auth.sh"
 #     nvsnap_agent_curl_config | curl -s -K - "$url"
 #
-# For curl run inside a pod with kubectl exec, pass -i so the config reaches
-# it on stdin:
+# For curl run inside a pod, use nvsnap_agent_exec_curl, which passes the
+# config to kubectl exec -i on stdin:
 #
-#     nvsnap_agent_curl_config | kubectl exec -i "$pod" -- curl -s -K - "$url"
+#     nvsnap_agent_exec_curl "$ns" "$pod" agent -s "$url"
 
 # Print the agent API token, or nothing when auth is not configured.
 # Namespace: explicit argument, else $NAMESPACE, else nvsnap-system.
@@ -45,4 +45,14 @@ nvsnap_agent_curl_config() {
         token=${token//\"/\\\"}
         printf 'header = "Authorization: Bearer %s"\n' "$token"
     fi
+}
+
+# Run curl in a container of a pod, with the config from
+# nvsnap_agent_curl_config on its stdin. Arguments: namespace, pod,
+# container, then curl's own arguments.
+nvsnap_agent_exec_curl() {
+    local ns="$1" pod="$2" container="$3"
+    shift 3
+    nvsnap_agent_curl_config "$ns" |
+        kubectl exec -i -n "$ns" "$pod" -c "$container" -- curl -K - "$@"
 }

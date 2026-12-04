@@ -869,8 +869,8 @@ if [ "$CAPTURE_PATH" = "criu-v2" ]; then
     # curl runs in the pod and reads the token from the Secret on stdin, so
     # it is on no command line here or in the pod. Empty unless auth is
     # enabled.
-    RESTORE_RESP=$(nvsnap_agent_curl_config "$NAMESPACE" | kubectl exec -i -n $NAMESPACE "$AGENT_POD" -c agent -- \
-        curl -s -K - --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
+    RESTORE_RESP=$(nvsnap_agent_exec_curl "$NAMESPACE" "$AGENT_POD" agent \
+        -s --max-time 1260 -X POST "http://localhost:8081/v1/restore" \
         -H 'Content-Type: application/json' \
         -d "{\"checkpointId\":\"$CHECKPOINT_ID\",\"placeholderPodName\":\"$RESTORE_POD_NAME\",\"placeholderNamespace\":\"$NAMESPACE\"}") || true
     if ! printf '%s' "$RESTORE_RESP" | grep -q '"newContainerId"'; then
