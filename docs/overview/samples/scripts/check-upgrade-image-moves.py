@@ -99,12 +99,18 @@ def compare(before_file, render_dir):
     recorded = [line.split("\t", 1)
                 for line in Path(before_file).read_text(encoding="utf-8").splitlines()
                 if "\t" in line]
+    if not recorded:
+        raise ValueError(f"{before_file} records no container images")
+    if not Path(render_dir).is_dir():
+        raise ValueError(f"{render_dir} is not a directory")
     running = collect(image for _, image in recorded)
     references = []
     for path in sorted(Path(render_dir).rglob("*")):
         if path.is_file() and path.suffix in {".yaml", ".yml"}:
             references += IMAGE.findall(path.read_text(encoding="utf-8", errors="replace"))
     target = collect(references)
+    if not references:
+        raise ValueError(f"{render_dir} has no rendered image references")
 
     def holders(name, repo, tag=None):
         found = sorted(where for where, image in recorded

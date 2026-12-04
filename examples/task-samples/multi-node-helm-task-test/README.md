@@ -19,7 +19,8 @@ is mounted.
 The key comes from Helm's `genPrivateKey` at render time, so it has these
 limits:
 
-- Each render, including an upgrade or a redeploy, rotates the key and restarts
+- Each render, including an upgrade or a redeploy, generates a new key. The
+  new key changes the pod template checksum, so applying the render replaces
   the pods.
 - The private key is part of the rendered manifest. Anyone who can read the
   rendered output or the stored Helm release can read the key.

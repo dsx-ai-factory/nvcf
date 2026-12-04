@@ -146,6 +146,23 @@ class ImageMoveChecks(unittest.TestCase):
         self.assertIn("AMBIGUOUS nvcf-service-oss", result.stdout)
         self.assertIn("nvcf/api/c, team-a/x/c", result.stdout)
 
+    def test_empty_or_missing_inputs_stop_the_check(self):
+        self.before.write_text("")
+        self.write_render("nvcr.io/a/svc:1.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
+        self.write_before(("svc", "nvcr.io/a/svc:1.0.0"))
+        (self.render / "all.yaml").unlink()
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
+        result = self.run_script("compare", str(self.before), str(self.root / "missing"))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
     def test_before_records_every_container_including_init(self):
         items = {"items": [deployment("nvcf", "api", "nvcr.io/x/api:1.0.0")]}
         items["items"][0]["spec"]["template"]["spec"]["initContainers"] = [
