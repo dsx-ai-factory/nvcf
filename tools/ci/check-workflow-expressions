@@ -15,7 +15,8 @@
 # bodies, head_ref) but not release tag names, ref names or workflow_dispatch
 # inputs. This check treats every github.event field, ref and ref name,
 # head_ref, base_ref, and every input as caller-chosen, as are the whole
-# github, github.event and inputs contexts (as in toJSON(inputs)). References
+# github, github.event and inputs contexts (as in toJSON(inputs)) and any *
+# projection over them (as in github.*.pull_request.title). References
 # are matched in any letter case, in dot or bracket notation, and anywhere
 # inside an expression (including as a function argument). The only
 # exceptions are the numeric ids listed below, which GitHub sets.
@@ -94,7 +95,10 @@ scan_script() {
     function untrusted(ref) {
       ref = dotted(ref)
       # A whole context, as in toJSON(inputs), carries every value in it.
-      if (ref == "github" || ref == "github.*" || ref == "github.event") return 1
+      if (ref == "github" || ref == "github.event") return 1
+      # A * projection, as in github.*.pull_request.title, can reach any
+      # value below it, whatever leaf it names.
+      if (ref ~ /^(github|inputs)[.[]/ && index(ref, "*")) return 1
       if (ref == "inputs" || ref ~ /^inputs[.[]/) return 1
       if (ref ~ /^github\.event[.[]/) return !trusted_numeric(ref)
       if (ref ~ /^github\[/) return 1

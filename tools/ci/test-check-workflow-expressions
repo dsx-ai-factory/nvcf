@@ -238,6 +238,34 @@ jobs:
       - run: echo '${{ toJSON(github.*) }}'
 EOF
 
+expect fail github-projection "join(github.*.pull_request.title, '')" <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ join(github.*.pull_request.title, '') }}"
+EOF
+
+expect fail github-projection-numeric-leaf 'GitHub.*.Event.Number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ GitHub.*.Event.Number }}"
+EOF
+
+expect fail event-projection-numeric-leaf 'github.event.*.number' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ github.event.*.number }}"
+EOF
+
+expect fail spaced-projection 'github . * . ref_name' <<'EOF'
+jobs:
+  a:
+    steps:
+      - run: echo "${{ toJSON(github . * . ref_name) }}"
+EOF
+
 expect fail tojson-event-object 'toJSON(github.event.pull_request)' <<'EOF'
 jobs:
   a:
