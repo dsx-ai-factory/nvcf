@@ -70,10 +70,10 @@ rate. A model whose calibration fails starts at 100 and logs a warning. `pylon`
 before 0.31.0 ignores the setting.
 
 To choose for one function, set `llmInvocationConfig.calibrateInputRate` to
-`true` or `false` (`nvcf-cli` flag `--llm-calibrate-input-rate`). The value
-applies to all versions and to instances requested after the change. A request
-that sends `llmInvocationConfig` without the field clears it. To choose for all
-LLM functions on a cluster, set `PYLON_DO_CALIBRATION` in
+`true` or `false` in the function API. The value applies to all versions and to
+instances requested after the change. A request that sends
+`llmInvocationConfig` without the field clears it. To choose for all LLM
+functions on a cluster, set `PYLON_DO_CALIBRATION` in
 `agent.functionEnvOverrides` of the `nvca-operator` chart values. The cluster
 value wins.
 

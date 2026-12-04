@@ -833,8 +833,7 @@ type LLMConfigDto struct {
 
 // LLMInvocationConfigDto represents function-level LLM invocation configuration.
 type LLMInvocationConfigDto struct {
-	Priority           *PriorityDto `json:"priority,omitempty"`
-	CalibrateInputRate *bool        `json:"calibrateInputRate,omitempty"`
+	Priority *PriorityDto `json:"priority,omitempty"`
 }
 
 // PriorityDto represents the default and per-account request priorities for an LLM function.
