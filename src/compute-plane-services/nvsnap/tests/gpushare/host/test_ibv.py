@@ -893,7 +893,13 @@ int main(int argc, char **argv)
                TRACKED(cqs, n_cqs, cq), TRACKED(pds, n_pds, pd), TRACKED(qps, n_qps, qa), TRACKED(mrs, n_mrs, mr),
                slot_kept, va->n_recvs);
         fflush(stdout);
-        int again = ibv_destroy_qp(qa) | ibv_destroy_qp(qb) | ibv_dereg_mr(mr) | ibv_destroy_cq(cq) | ibv_dealloc_pd(pd);
+        /* One statement each: the operands of | are not sequenced, and a
+         * completion queue or domain still in use is refused. */
+        int again = ibv_destroy_qp(qa);
+        again |= ibv_destroy_qp(qb);
+        again |= ibv_dereg_mr(mr);
+        again |= ibv_destroy_cq(cq);
+        again |= ibv_dealloc_pd(pd);
         printf("again=%d left=%d%d%d%d\n", again, n_cqs, n_pds, n_qps, n_mrs);
         return 0;
     }
