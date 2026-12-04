@@ -238,8 +238,13 @@ token transport. Set `natsAllowPlaintextTokenAuth: true` only for a compute
 plane that must keep a plaintext gateway URL.
 
 Set these values under `selfManaged` in the registration values, or under
-`global.nvcaOperator.selfManaged` in the compute-plane environment. A value in
-the environment, including `false`, takes precedence. For example, in
+`global.nvcaOperator.selfManaged` in the compute-plane environment. Precedence
+is per key: for each key, a value in the environment, including `false`,
+overrides the registration values, and a key the environment leaves unset
+keeps its registration value. Setting only `natsRequireSecureTokenTransport:
+true` in the environment therefore does not stop a registration value of
+`natsAllowPlaintextTokenAuth: true` from permitting plaintext again. To enforce
+secure transport, set both keys in the environment. For example, in
 `environments/<environment-name>.yaml`:
 
 ```yaml
@@ -248,7 +253,18 @@ global:
     selfManaged:
       natsURL: "tls://<GATEWAY_ADDR>:4222"
       natsRequireSecureTokenTransport: true
+      natsAllowPlaintextTokenAuth: false
 ```
+
+<Note>
+Both settings take effect only when the stack pins an NVCA Operator chart and
+NVCA release that include them. The current pins, chart `1.37.2` and NVCA
+`3.19.5`, ignore both settings and do not log the warning. Until a follow-up
+change releases them and raises the pins, the compute-plane Helmfile fails the
+render when `natsRequireSecureTokenTransport` is `true`, so a strict setting is
+not silently ignored. Leave the setting unset until then.
+
+</Note>
 
 ## Installing the NVCA Operator
 

@@ -214,6 +214,29 @@ helmDefaults:
 {{-   $agentMergeConfig = set $agentMergeConfig "cluster" $cluster }}
 {{- end }}
 
+{{- /* natsRequireSecureTokenTransport takes effect only with an NVCA Operator
+       chart and NVCA agent that include it. Older ones drop the setting, so a
+       strict setting would silently do nothing. Fail the render instead. The
+       chart pin is read from the release below, so its version line stays the
+       only place to bump. The first releases that carry the setting are not
+       known yet, so any version newer than these passes. */}}
+{{- $natsRequireSecure := dig "selfManaged" "natsRequireSecureTokenTransport" false $registrationValues }}
+{{- $envNatsRequireSecure := dig "natsRequireSecureTokenTransport" nil $selfManaged }}
+{{- if not (kindIs "invalid" $envNatsRequireSecure) }}
+{{-   $natsRequireSecure = $envNatsRequireSecure }}
+{{- end }}
+{{- if eq (toString $natsRequireSecure | trim | lower) "true" }}
+{{-   $natsTokenTransportMinChartAfter := "1.37.2" }}
+{{-   $natsTokenTransportMinNVCAAfter := "3.19.5" }}
+{{-   $nvcaOperatorChartPin := readFile "02-nvca.yaml.gotmpl" | regexFind "chart: nvcf/helm-nvca-operator\\s+version: *[^\\s]+" | regexFind "[^\\s]+$" }}
+{{-   $nvcaPin := dig "nvcaVersion" "" $selfManaged | toString }}
+{{-   $chartOK := and $nvcaOperatorChartPin (semverCompare (printf "> %s" $natsTokenTransportMinChartAfter) $nvcaOperatorChartPin) }}
+{{-   $nvcaOK := or (not (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+" $nvcaPin)) (semverCompare (printf "> %s" $natsTokenTransportMinNVCAAfter) $nvcaPin) }}
+{{-   if not (and $chartOK $nvcaOK) }}
+{{-     fail (printf "natsRequireSecureTokenTransport is true, but this stack pins NVCA Operator chart %q and NVCA %q, which ignore it. It needs a chart newer than %s and NVCA newer than %s. Leave it unset until the stack pins NVCA releases that include it." $nvcaOperatorChartPin $nvcaPin $natsTokenTransportMinChartAfter $natsTokenTransportMinNVCAAfter) }}
+{{-   end }}
+{{- end }}
+
 releases:
 
   - name: nvca-operator
