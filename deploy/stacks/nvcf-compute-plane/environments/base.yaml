@@ -119,9 +119,9 @@ global:
       # NATS URL: required; set per environment.
       natsURL: ""
       natsHostOverride: ""
-      # Plaintext nats:// to a host outside the cluster is refused unless this
-      # is true. Prefer a tls:// natsURL.
-      natsAllowPlaintextTokenAuth: false
+      # Leave unset to use the registration values. When set, true or false
+      # here overrides them. Prefer a tls:// natsURL.
+      # natsAllowPlaintextTokenAuth: false
       # Event Ledger URL for the OTel collector. Leave empty when the control
       # plane shares this cluster; the collector then uses the in-cluster
       # Event Ledger Service.
