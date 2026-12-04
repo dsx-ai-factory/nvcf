@@ -230,15 +230,28 @@ func (s *stillness) clock() time.Time {
 
 // activeState names the active segments with their sizes and modification
 // times. It changes when the frontend writes to its active segment or rolls
-// to a new one, which also closes a segment.
+// to a new one, which also closes a segment. It reads only the active
+// segments, so a large closed backlog costs the drain no extra stats. As in
+// a full scan, a segment that vanished or is no longer a regular file is
+// left out, and any other read failure fails the observation.
 func (u *Uploader) activeState() (string, error) {
-	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	paths, err := segment.ActivePaths(u.cfg.SourceDir, u.cfg.Prefixes())
 	if err != nil {
 		return "", err
 	}
 	var state strings.Builder
-	for _, item := range scan.Active {
-		fmt.Fprintf(&state, "%s|%d|%d\n", item.Path, item.Size, item.ModTime.UnixNano())
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("stat active request trace segment: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		fmt.Fprintf(&state, "%s|%d|%d\n", path, info.Size(), info.ModTime().UnixNano())
 	}
 	return state.String(), nil
 }

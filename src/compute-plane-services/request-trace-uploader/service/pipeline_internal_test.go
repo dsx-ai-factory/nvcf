@@ -181,3 +181,46 @@ func TestStillnessCountsOnlyUnchangedSuccessfulScans(t *testing.T) {
 		})
 	}
 }
+
+// The drain's view of the writer follows the active segment only: a write
+// to it or a roll changes it, a change to a closed segment does not.
+func TestActiveStateFollowsOnlyTheActiveSegment(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("a", 1)).Bytes())
+	active := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("b", 2)).Bytes())
+	u := newInternalUploader(t, spool, backendtest.NewFake())
+	state := func() string {
+		t.Helper()
+		got, err := u.activeState()
+		if err != nil {
+			t.Fatalf("activeState() error = %v", err)
+		}
+		return got
+	}
+
+	first := state()
+	later := time.Now().Add(time.Minute)
+	if err := os.WriteFile(closed, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(closed, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if got := state(); got != first {
+		t.Fatalf("state changed with a closed segment: %q, then %q", first, got)
+	}
+	file, err := os.OpenFile(active, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = file.Write([]byte("more"))
+	_ = file.Close()
+	written := state()
+	if written == first {
+		t.Fatal("state did not change when the active segment grew")
+	}
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("c", 3)).Bytes())
+	if state() == written {
+		t.Fatal("state did not change when the writer rolled")
+	}
+}
