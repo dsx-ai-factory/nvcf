@@ -80,6 +80,27 @@ func TestGatewayConfigValidateRejectsVanityHostMatchingOpenAIHost(t *testing.T) 
 	assert.ErrorContains(t, err, `vanity.example.host "api.example.com" conflicts with openai.host`)
 }
 
+func TestGatewayConfigValidateOverrideName(t *testing.T) {
+	const uuidID = "00000000-0000-0000-0000-000000000001"
+	model := func(functionID string, functionType FunctionType) map[string]ModelFunctionDetails {
+		return map[string]ModelFunctionDetails{"llm": {ModelName: "meta/llama", FunctionID: functionID, FunctionType: functionType, OverrideName: "llama"}}
+	}
+
+	cfg := &GatewayConfig{}
+	cfg.OpenAI.ChatCompletions = model(uuidID, FunctionTypeLLM)
+	require.NoError(t, cfg.Validate())
+
+	cfg.OpenAI.ChatCompletions = model("llm", FunctionTypeLLM)
+	assert.ErrorContains(t, cfg.Validate(), `openai.chatCompletions.llm: functionID "llm" must be a UUID when overrideName is set`)
+
+	cfg.OpenAI.ChatCompletions = model(uuidID, FunctionTypeDefault)
+	assert.ErrorContains(t, cfg.Validate(), `openai.chatCompletions.llm: overrideName is only supported for functionType "LLM" in openai sections`)
+
+	cfg.OpenAI.ChatCompletions = nil
+	cfg.AnthropicMessages = model(uuidID, FunctionTypeLLM)
+	assert.ErrorContains(t, cfg.Validate(), `anthropicMessages.llm: overrideName is only supported`)
+}
+
 func TestGatewayConfigValidateAcceptsOpenAIShadowDefaults(t *testing.T) {
 	cfg := &GatewayConfig{}
 	cfg.OpenAI.ChatCompletions = map[string]ModelFunctionDetails{

@@ -146,6 +146,7 @@ type FunctionInfo struct {
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
+	overrideName           string
 }
 
 func (f FunctionInfo) targetsLLMGateway() bool {
@@ -218,6 +219,7 @@ type ModelNameToFunctionIdVersionId struct {
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
+	OverrideName           string
 }
 
 type openAIRequestBody struct {
@@ -341,6 +343,7 @@ func buildModelMapping(
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
+			overrideName:           entry.OverrideName,
 		}
 
 		// build the modelInfo list and modelName to modelInfo map
@@ -589,6 +592,7 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
+			OverrideName:           entry.OverrideName,
 		}
 	}
 
@@ -1102,15 +1106,20 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 	resolved.request.Body = rewritten
 	resolved.request.ContentLength = rewritten.Len()
 
-	return d.llmGatewayDirector.ServeProxy(
-		LLMGatewayRequest{
-			CustomHeaders:  resolved.functionInfo.customHeaders,
-			EOL:            resolved.functionInfo.eol,
-			OfflineMessage: resolved.functionInfo.offlineMessage,
-		},
-		writer,
-		resolved.request,
-	)
+	target := LLMGatewayRequest{
+		CustomHeaders:  resolved.functionInfo.customHeaders,
+		EOL:            resolved.functionInfo.eol,
+		OfflineMessage: resolved.functionInfo.offlineMessage,
+	}
+	// overrideName is an openai option, so native Anthropic and SystemOne
+	// requests, which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); resolved.functionInfo.overrideName != "" &&
+		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
+		target.HideFunctionID = resolved.functionInfo.functionId
+		target.PublicModel = resolved.modelName
+		target.OverrideName = resolved.functionInfo.overrideName
+	}
+	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
 
 func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolved resolvedOpenAIRequest) error {
