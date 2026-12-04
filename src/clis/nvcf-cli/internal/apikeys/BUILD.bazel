@@ -21,7 +21,9 @@ go_library(
     importpath = "nvcf-cli/internal/apikeys",
     visibility = ["//src/clis/nvcf-cli:__subpackages__"],
     deps = [
-        "//src/clis/nvcf-cli/internal/httpsafe","//src/clis/nvcf-cli/internal/logging"],
+        "//src/clis/nvcf-cli/internal/httpsafe",
+        "//src/clis/nvcf-cli/internal/logging",
+    ],
 )
 
 go_test(
