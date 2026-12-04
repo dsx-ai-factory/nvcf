@@ -544,8 +544,14 @@ there. Otherwise, as in a replacement pod given another subset of the
 node's NICs (`rdma_vf_rail2` and `rail3` in place of `rail0` and `rail1`),
 each one opens on the device at the same position among the process's
 devices, in PCI address order, that it had at `release`; `load` replies,
-for example, `rdma_vf_rail0 on rdma_vf_rail2`. A process with fewer devices
-than at `release` cannot restore one past the end. A queue pair's source GID is matched by address family and
+for example, `rdma_vf_rail0 on rdma_vf_rail2` (substitutions that do not
+fit the reply are counted: `..., and 3 more`). The mapping holds for the
+whole restore: a retried `load` opens the remaining devices by the same
+positions. A process with fewer devices than at `release` cannot restore
+one past the end. When sysfs gives some devices a PCI address and not
+others (at `release` or at `load`), their order is unknown, and a device
+that is not there by name fails the restore. With no address for any
+device, the order is by name. A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,

@@ -468,14 +468,14 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
 }
 
 /* The process's RDMA devices (at most NVSNAP_IBV_MAX_DEVS) in PCI address
- * order, by name where sysfs has no address. A pod given some of a node's
+ * order, or by name when sysfs gives none of them an address. A pod given some of a node's
  * NICs can get another subset when it is replaced (rdma_vf_rail2 and 3 in
  * place of rail0 and 1): the restore then opens, in place of each device
  * the checkpoint used, the one at the same position here. */
 #define NVSNAP_IBV_MAX_DEVS 64
 struct devname { char pci[256], name[IBV_SYSFS_NAME_MAX]; };
 static struct devname cap_devs[NVSNAP_IBV_MAX_DEVS];  /* at the last release */
-static int n_cap_devs;
+static int n_cap_devs, cap_order_known;
 
 static int devname_cmp(const void *a, const void *b)
 {
@@ -484,9 +484,12 @@ static int devname_cmp(const void *a, const void *b)
     return r ? r : strcmp(x->name, y->name);
 }
 
-static int dev_order(struct ibv_device **l, int nd, struct devname *o)
+/* *known: 0 when some devices have a PCI address and others not (a sysfs
+ * read failed): their order is then not the NICs' order, and no device may
+ * be matched by position. */
+static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *known)
 {
-    int n = 0;
+    int n = 0, with = 0;
     for (int i = 0; i < nd && n < NVSNAP_IBV_MAX_DEVS; i++, n++) {
         char p[IBV_SYSFS_PATH_MAX + 16], t[256];
         snprintf(o[n].name, sizeof(o[n].name), "%s", R.get_device_name(l[i]));
@@ -495,7 +498,9 @@ static int dev_order(struct ibv_device **l, int nd, struct devname *o)
         t[k > 0 ? k : 0] = 0;
         const char *b = strrchr(t, '/');
         snprintf(o[n].pci, sizeof(o[n].pci), "%s", b ? b + 1 : t);
+        with += !!o[n].pci[0];
     }
+    *known = with == 0 || with == n;
     qsort(o, n, sizeof(*o), devname_cmp);
     return n;
 }
@@ -1315,7 +1320,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
     int bad = 0, nd = 0;
     struct ibv_device **l = R.get_device_list(&nd);
-    n_cap_devs = l ? dev_order(l, nd, cap_devs) : 0;
+    n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_order_known) : 0;
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
@@ -1409,9 +1414,15 @@ static struct ibv_device *find_dev(struct ibv_device **l, int nd, const char *na
 
 /* Where each closed device opens again: by name when every one is here,
  * else by position (see cap_devs). NULL with reply set when one has none. */
-static const char *reopen_name(struct vctx *c, const struct devname *now, int n_now, int by_pos, char *reply, size_t n)
+static const char *reopen_name(struct vctx *c, const struct devname *now, int n_now, int by_pos, int known,
+                               char *reply, size_t n)
 {
     if (!by_pos) return c->cap;
+    if (!known) {
+        snprintf(reply, n, "err RDMA device %s is not here, and the PCI order of this process's devices is not known "
+                 "(sysfs gave some an address and not others): cannot match it by position", c->cap);
+        return NULL;
+    }
     for (int p = 0; p < n_cap_devs; p++)
         if (!strcmp(cap_devs[p].name, c->cap)) {
             if (p < n_now) return now[p].name;
@@ -1471,16 +1482,20 @@ static const char *gid_type_name(int t)
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     pthread_mutex_lock(&omu);
-    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0;
+    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0, omitted = 0, known = 0;
     char moves[256] = "";
     static struct devname now[NVSNAP_IBV_MAX_DEVS];
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
-    for (int i = 0; i < n_ctxs; i++) by_pos |= !ctxs[i]->real && !(l && find_dev(l, nd, ctxs[i]->cap));
-    if (by_pos && l) n_now = dev_order(l, nd, now);
+    /* One mapping for the whole restore, retries too: from every captured
+     * device, also one a failed attempt already opened (by position), so a
+     * retry does not open the rest by name onto a device already taken. */
+    for (int i = 0; i < n_ctxs; i++) by_pos |= !(l && find_dev(l, nd, ctxs[i]->cap));
+    if (by_pos && l) n_now = dev_order(l, nd, now, &known);
+    known = known && cap_order_known;
     for (int i = 0; i < n_ctxs && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (c->real) continue;
-        const char *name = reopen_name(c, now, n_now, by_pos, reply, n);
+        const char *name = reopen_name(c, now, n_now, by_pos, known, reply, n);
         struct ibv_device *d = name && l ? find_dev(l, nd, name) : NULL;
         if (!d || !(c->real = R.open_device(d))) {
             if (name) snprintf(reply, n, "err RDMA device %s is not here", name);
@@ -1488,11 +1503,8 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             break;
         }
         snprintf(c->cur, sizeof(c->cur), "%s", name);
-        if (strcmp(name, c->cap)) {
-            size_t o = strlen(moves);
-            snprintf(moves + o, sizeof(moves) - o, "%s%s on %s", moved++ ? ", " : "", c->cap, name);
+        if (strcmp(name, c->cap))
             logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
-        }
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         /* NCCL reads many GID entries to choose one (some empty); only the
          * ones a queue pair uses must exist again, and only those are
@@ -1596,6 +1608,21 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     }
     int nq = n_qps;
     if (!bad) __atomic_store_n(&released, 0, __ATOMIC_SEQ_CST);
+    /* Every device not on its own name, also ones an earlier attempt of
+     * this restore opened; what does not fit is counted, not cut. */
+    for (int i = 0; i < n_ctxs && !bad; i++) {
+        struct vctx *c = ctxs[i];
+        if (!strcmp(c->cur, c->cap)) continue;
+        size_t o = strlen(moves);
+        int w = snprintf(moves + o, sizeof(moves) - o, "%s%s on %s", moved ? ", " : "", c->cap, c->cur);
+        if (omitted || w < 0 || o + (size_t)w >= sizeof(moves) - 24) moves[o] = 0, omitted++;  /* room for the count */
+        else moved++;
+    }
+    if (omitted) {
+        size_t o = strlen(moves);
+        snprintf(moves + o, sizeof(moves) - o, "%s%d more", moved ? ", and " : "", omitted);
+        moved++;
+    }
     pthread_mutex_unlock(&omu);
     if (bad) return -1;
     snprintf(reply, n, "ok re-created %d queue pair(s)%s%s", nq, moved ? "; " : "", moves);

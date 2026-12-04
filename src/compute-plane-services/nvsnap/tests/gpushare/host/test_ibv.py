@@ -246,8 +246,11 @@ struct ibv_device **(ibv_get_device_list)(int *n)
 }
 void ibv_free_device_list(struct ibv_device **l) { (void)l; }
 const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
+static char fail_open[64];  /* the next open of this device fails */
+void fake_fail_open(const char *name) { snprintf(fail_open, sizeof(fail_open), "%s", name); }
 struct ibv_context *ibv_open_device(struct ibv_device *d)
 {
+    if (fail_open[0] && !strcmp(fail_open, d->name)) { fail_open[0] = 0; errno = ENODEV; return NULL; }
     struct ibv_context *c = calloc(1, sizeof(*c));
     /* A device file of its own, as rdma-core's (/dev/null here). */
     c->device = d; c->cmd_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -434,8 +437,12 @@ int main(int argc, char **argv)
     int (*open_ctxs)(void) = dlsym(fake, "fake_open_contexts");
     void (*move)(void) = dlsym(fake, "fake_move");
     void (*nics)(const char *, const char *, int) = dlsym(fake, "fake_nics");
+    void (*fail_open)(const char *) = dlsym(fake, "fake_fail_open");
     /* argv[2]: the first restore is in a pod with other NICs, "renamed"
-     * (nicB and nicA, in this PCI order) or "fewer" (nicB only). */
+     * (nicB and nicA, in this PCI order) or "fewer" (nicB only); "kept"
+     * (fake1 and nicC, in this PCI order: fake1 is still here, at the
+     * first position), where opening nicC fails once and the restore is
+     * retried. */
     const char *pod = argc > 2 ? argv[2] : "";
     /* The same objects on both devices: their numbers and keys collide. */
     enum { D = 2 };
@@ -500,6 +507,12 @@ int main(int argc, char **argv)
         move();
         if (round == 0 && !strcmp(pod, "renamed")) nics("nicB", "nicA", 2);
         if (round == 0 && !strcmp(pod, "fewer")) nics("nicB", "nicA", 1);
+        if (round == 0 && !strcmp(pod, "kept")) {
+            nics("fake1", "nicC", 2);
+            fail_open("nicC");
+            int r = restore(rep, sizeof(rep));
+            printf("round=0 first: %d %s\n", r, rep);
+        }
         if (restore(rep, sizeof(rep))) { printf("restore: %s\n", rep); return 1; }
         printf("round=%d restored: %s\n", round, rep);
         char path[] = "/tmp/ibvmapXXXXXX";
@@ -891,6 +904,24 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "manymoves")) {
+        /* Eight devices open (four contexts on each NIC), all on NICs with
+         * long names after the restore: the substitutions do not fit the
+         * reply, and the ones left out are counted. */
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fakes();
+        for (int i = 0; i < 8; i++) ibv_open_device(l[i % 2]);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        void (*nics)(const char *, const char *, int) = dlsym(real_lib, "fake_nics");
+        nics("nic_with_a_long_name_000000000000000000000000000000000000000a",
+             "nic_with_a_long_name_000000000000000000000000000000000000000b", 2);
+        static char big[1024];
+        int r = nvsnap_ibv_restore(big, sizeof(big));
+        printf("restore=%d\nreply: %s\n", r, big);
         return 0;
     }
     if (!strcmp(c, "failedwc")) {
@@ -1788,10 +1819,13 @@ class Ibv(unittest.TestCase):
         # sysfs for the NICs: the PCI order (1a, 2a, then 3a, 4a) is not the
         # names' order (nicA < nicB).
         root = tempfile.mkdtemp(dir=self.tmp)
-        for name, pci in (("fake0", "1a"), ("fake1", "2a"), ("nicB", "3a"), ("nicA", "4a")):
+        for name, pci in (("fake0", "1a"), ("fake1", "2a"), ("nicB", "3a"), ("nicA", "4a"), ("nicC", "5a")):
             os.mkdir(os.path.join(root, name))
-            os.symlink("../../../0000:%s:00.1" % pci, os.path.join(root, name, "device"))
+            if name != self.no_pci:
+                os.symlink("../../../0000:%s:00.1" % pci, os.path.join(root, name, "device"))
         return root
+
+    no_pci = None  # a NIC whose sysfs "device" link is missing
 
     def app(self, pod):
         return subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so"), pod],
@@ -1810,6 +1844,36 @@ class Ibv(unittest.TestCase):
         self.assertIn("round=1 restored: ok re-created 4 queue pair(s)\n", p.stdout)
         done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
         self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_restore_without_the_pci_order_of_every_nic_fails(self):
+        # nicA's PCI address cannot be read: its place among the others is
+        # not known, so no device is matched by position.
+        self.no_pci = "nicA"
+        try:
+            p = self.app("renamed")
+        finally:
+            self.no_pci = None
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and the PCI order of this process's devices is not "
+                      "known (sysfs gave some an address and not others): cannot match it by position", p.stdout)
+
+    def test_retried_restore_keeps_the_mapping_by_position(self):
+        # fake0 is gone: fake0 -> fake1 and fake1 -> nicC by position. The
+        # first attempt opens fake0 on fake1 and fails on nicC; the retry
+        # must open fake1 on nicC, not on its own name (fake1, taken).
+        p = self.app("kept")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device nicC is not here\n", p.stdout)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on fake1, fake1 on nicC\n", p.stdout)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_restore_reply_counts_the_substitutions_it_cannot_list(self):
+        out = self.probe("manymoves")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        m = re.search(r"(?m)^reply: ok re-created 0 queue pair\(s\); (.*), and (\d+) more$", self.probe_stdout)
+        self.assertIsNotNone(m, self.probe_stdout)
+        self.assertEqual(len(m.group(1).split(", ")) + int(m.group(2)), 8, self.probe_stdout)
 
     def test_restore_with_fewer_nics_fails(self):
         p = self.app("fewer")
