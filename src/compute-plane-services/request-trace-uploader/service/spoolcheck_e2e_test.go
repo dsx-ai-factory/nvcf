@@ -70,7 +70,6 @@ func (w slowWriter) Write(r transform.Record) error {
 	return w.Writer.Write(r)
 }
 
-// runUploader runs uploader until the test ends.
 // runUploader runs the uploader until the test ends, or until stop, which
 // releases the held prepare and waits for Run to return.
 func runUploader(t *testing.T, uploader *service.Uploader, slow slowPrepare) (stop func()) {
