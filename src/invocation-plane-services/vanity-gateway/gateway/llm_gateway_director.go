@@ -18,7 +18,6 @@ limitations under the License.
 package gateway
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -46,20 +45,11 @@ type LLMGatewayRequest struct {
 	CustomHeaders  config.CustomHeaders
 	EOL            time.Time
 	OfflineMessage string
-	// HideFunctionID, when set, takes the function ID out of the response.
-	HideFunctionID *FunctionIDRewrite
+	// HideFunctionID, when set, is taken out of the response body, and a bare
+	// one becomes PublicModel.
+	HideFunctionID string
+	PublicModel    string
 }
-
-// FunctionIDRewrite names the function ID to take out of a response and the
-// public model name that replaces a bare one.
-type FunctionIDRewrite struct {
-	FunctionID  string
-	PublicModel string
-}
-
-// errEncodedLLMResponse fails closed: an encoded body cannot be filtered, and
-// passing it through would leak the function ID.
-var errEncodedLLMResponse = errors.New("LLM Gateway response is encoded; cannot hide the function ID")
 
 func NewLLMGatewayDirector(endpoint string, transport http.RoundTripper) (*LLMGatewayDirector, error) {
 	endpointUrl, err := url.Parse(endpoint)
@@ -125,11 +115,6 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	request.Host = ""
 	stripNVCFRoutingHeaders(request)
 	applyCustomHeaders(request, target.CustomHeaders)
-	if target.HideFunctionID != nil {
-		// After the custom headers, so none can override it: the filter needs
-		// an unencoded body, and Go's transport adds no gzip of its own.
-		request.Header.Set("Accept-Encoding", "identity")
-	}
 
 	if !target.EOL.IsZero() {
 		writer.Header().Set("Deprecation", target.EOL.Format(time.RFC3339))
@@ -137,16 +122,20 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 
 	var proxyErr error
 	proxy := requestProxy(d.rp, request, &proxyErr)
-	if rewrite := target.HideFunctionID; rewrite != nil {
+	if id := target.HideFunctionID; id != "" {
+		// After the custom headers, so none can override it: the filter needs
+		// an unencoded body, and Go's transport adds no gzip of its own.
+		request.Header.Set("Accept-Encoding", "identity")
 		modify := proxy.ModifyResponse
 		proxy.ModifyResponse = func(resp *http.Response) error {
 			for _, encoding := range resp.Header.Values("Content-Encoding") {
 				if encoding != "" && !strings.EqualFold(encoding, "identity") {
+					// Fail closed: passing it through would leak the ID.
 					// writeProxyError logs this once and answers 502.
-					return fmt.Errorf("%w: content-encoding %q, function %s", errEncodedLLMResponse, encoding, rewrite.FunctionID)
+					return fmt.Errorf("LLM Gateway response is encoded; cannot hide the function ID: content-encoding %q, function %s", encoding, id)
 				}
 			}
-			resp.Body = newFunctionIDFilter(resp.Body, rewrite.FunctionID, rewrite.PublicModel)
+			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel)
 			resp.ContentLength = -1
 			resp.Header.Del("Content-Length")
 			return modify(resp)

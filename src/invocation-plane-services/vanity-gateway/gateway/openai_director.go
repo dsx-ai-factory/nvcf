@@ -1113,16 +1113,10 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 	// which share this director, keep their responses as they are.
 	if protocol := requestProtocol(resolved.request); d.hideFunctionID &&
 		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
-		target.HideFunctionID = &FunctionIDRewrite{
-			FunctionID:  resolved.functionInfo.functionId,
-			PublicModel: resolved.modelName,
-		}
+		target.HideFunctionID = resolved.functionInfo.functionId
+		target.PublicModel = resolved.modelName
 	}
-	return d.llmGatewayDirector.ServeProxy(
-		target,
-		writer,
-		resolved.request,
-	)
+	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
 
 func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolved resolvedOpenAIRequest) error {

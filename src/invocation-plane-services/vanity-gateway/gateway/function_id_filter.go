@@ -65,18 +65,10 @@ func (f *functionIDFilter) Read(p []byte) (int, error) {
 		}
 		n, err := f.src.Read(f.buf)
 		f.pending = append(f.pending, f.buf[:n]...)
-		switch {
-		case err == nil:
-			f.process(false)
-		case errors.Is(err, io.EOF):
-			f.err = err
-			f.process(true)
-		default:
-			// The held tail may be part of an ID; drop it rather than emit it.
-			f.err = err
-			f.process(false)
-			f.pending = f.pending[:0]
-		}
+		f.err = err
+		// At EOF the held tail is flushed. After any other error it is never
+		// emitted, since it may be part of an ID.
+		f.process(errors.Is(err, io.EOF))
 	}
 	n := copy(p, f.out[f.outPos:])
 	f.outPos += n

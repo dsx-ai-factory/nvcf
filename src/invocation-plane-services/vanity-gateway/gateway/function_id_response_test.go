@@ -20,12 +20,15 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	config "ai-api-gateway-service/gateway_config"
 
@@ -88,6 +91,9 @@ func TestOpenAIDirector_HideFunctionIDStreamed(t *testing.T) {
 
 func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
 	release := make(chan struct{})
+	// Deferred, so a failed assertion still unblocks the upstream before the
+	// cleanups wait for its handler.
+	defer close(release)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
@@ -100,7 +106,10 @@ func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
 	proxy := httptest.NewServer(openAIMux(t, hiddenMappings(llmModelEntry()), "http://nvcf.invalid", backend.URL))
 	t.Cleanup(proxy.Close)
 
-	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/chat/completions",
+	// A held first event then fails the test instead of hanging it.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/chat/completions",
 		bytes.NewBufferString(`{"model":"`+publicModel+`","stream":true}`))
 	require.NoError(t, err)
 	req.Host = openAIHost
@@ -112,9 +121,6 @@ func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
 	line, err := reader.ReadString('\n')
 	require.NoError(t, err)
 	assert.Equal(t, `data: {"model":"`+publicModel+`"}`+"\n", line, "first event must arrive, rewritten, before the upstream finishes")
-	close(release)
-	_, err = io.ReadAll(reader)
-	require.NoError(t, err)
 }
 
 func TestOpenAIDirector_HideFunctionIDOn429(t *testing.T) {
@@ -133,13 +139,21 @@ func TestOpenAIDirector_HideFunctionIDOn429(t *testing.T) {
 }
 
 func TestOpenAIDirector_HideFunctionIDEncodedIs502(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
 	rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Encoding", "br")
+		// Any value but identity fails, not only the first.
+		w.Header()["Content-Encoding"] = []string{"identity", "br"}
 		_, _ = w.Write([]byte("{" + routedModelJSON + "}"))
 	}, nil)
 
 	assert.Equal(t, http.StatusBadGateway, rec.Code)
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	logged := entries[0].ContextMap()["error"]
+	assert.Contains(t, logged, `"br"`)
+	assert.Contains(t, logged, llmFunctionID)
 }
 
 func TestOpenAIDirector_HideFunctionIDDropsAcceptEncoding(t *testing.T) {
@@ -183,28 +197,25 @@ func TestOpenAIDirector_HideFunctionIDOffUnchanged(t *testing.T) {
 	assert.Equal(t, "br", upstream.headers.Get("Accept-Encoding"))
 }
 
-func TestOpenAIDirector_HideFunctionIDEncodedAnyValueIs502(t *testing.T) {
-	rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
-		w.Header()["Content-Encoding"] = []string{"identity", "br"}
-		_, _ = w.Write([]byte("{" + routedModelJSON + "}"))
-	}, nil)
-
-	assert.Equal(t, http.StatusBadGateway, rec.Code)
-	assert.NotContains(t, rec.Body.String(), llmFunctionID)
+// chunkReader returns one chunk per Read, then err (io.EOF when nil).
+type chunkReader struct {
+	chunks []string
+	err    error
 }
 
-func TestOpenAIDirector_HideFunctionIDEncodedLogsOnce(t *testing.T) {
-	core, logs := observer.New(zap.WarnLevel)
-	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
-	serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Encoding", "br")
-	}, nil)
-
-	entries := logs.All()
-	require.Len(t, entries, 1)
-	logged := entries[0].ContextMap()["error"]
-	assert.Contains(t, logged, `"br"`)
-	assert.Contains(t, logged, llmFunctionID)
+func (r *chunkReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		if r.err != nil {
+			return 0, r.err
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, r.chunks[0])
+	r.chunks[0] = r.chunks[0][n:]
+	if r.chunks[0] == "" {
+		r.chunks = r.chunks[1:]
+	}
+	return n, nil
 }
 
 // serveChunks proxies one request through ServeProxy to an upstream whose
@@ -216,27 +227,37 @@ func serveChunks(t *testing.T, chunks []string, readErr error) *httptest.Respons
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Header:     http.Header{"Content-Type": {"text/event-stream"}},
-			Body:       &chunkReader{chunks: append([]string(nil), chunks...), err: readErr},
+			Body:       io.NopCloser(&chunkReader{chunks: chunks, err: readErr}),
 			Request:    req,
 		}, nil
 	}))
 	require.NoError(t, err)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	_ = director.ServeProxy(LLMGatewayRequest{
-		HideFunctionID: &FunctionIDRewrite{FunctionID: llmFunctionID, PublicModel: publicModel},
-	}, rec, req)
+	_ = director.ServeProxy(LLMGatewayRequest{HideFunctionID: llmFunctionID, PublicModel: publicModel}, rec, req)
 	return rec
 }
 
+// hiddenBodies maps an upstream body to what the caller receives.
+var hiddenBodies = map[string][2]string{
+	"prefixed":       {routedModelJSON, `"model":"` + publicModel + `"`},
+	"escaped slash":  {`"model":"` + llmFunctionID + `\/` + publicModel + `"`, `"model":"` + publicModel + `"`},
+	"upper prefixed": {strings.ToUpper(llmFunctionID) + "/" + publicModel, publicModel},
+	"bare":           {"function " + llmFunctionID + " unavailable", "function " + publicModel + " unavailable"},
+	"upper bare":     {"function " + strings.ToUpper(llmFunctionID) + " unavailable", "function " + publicModel + " unavailable"},
+	"bare at EOF":    {"id " + llmFunctionID, "id " + publicModel},
+	"bare then bs":   {llmFunctionID + `\n`, publicModel + `\n`},
+	"two in one":     {llmFunctionID + "/a " + llmFunctionID + "/b", "a b"},
+	"partial only":   {llmFunctionID[:5] + " end", llmFunctionID[:5] + " end"},
+	"no match":       {"data: {\"x\":1}\n\n", "data: {\"x\":1}\n\n"},
+}
+
 func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamReads(t *testing.T) {
-	for _, event := range []string{
-		"data: {" + routedModelJSON + "}\n\n",
-		`data: {"model":"` + llmFunctionID + `\/` + publicModel + `"}` + "\n\n",
-	} {
-		for i := 1; i < len(event); i++ {
-			rec := serveChunks(t, []string{event[:i], event[i:]}, nil)
-			require.Equal(t, `data: {"model":"`+publicModel+`"}`+"\n\n", rec.Body.String(), "split at %d", i)
+	for name, body := range hiddenBodies {
+		// i == 0 sends the whole body in one read.
+		for i := 0; i < len(body[0]); i++ {
+			rec := serveChunks(t, []string{body[0][:i], body[0][i:]}, nil)
+			require.Equal(t, body[1], rec.Body.String(), "%s split at %d", name, i)
 		}
 	}
 }
