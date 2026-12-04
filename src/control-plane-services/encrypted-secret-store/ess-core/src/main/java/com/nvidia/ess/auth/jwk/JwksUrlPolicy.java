@@ -22,17 +22,25 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
  * Checks a JWKS URL before ESS fetches it, so authorizations stored before issuer validation
- * existed are covered too. Rejects non-http(s) URLs, user info, and hosts that resolve to
- * unspecified, link-local or cloud metadata addresses (including 100.100.100.200). Loopback is also rejected unless
- * {@code ess.auth.allow-loopback-jwks} is set, for local development.
+ * existed are covered too. Rejects non-http(s) URLs, user info, and hosts that resolve to a
+ * blocked address.
+ *
+ * <p>Unspecified, link-local and loopback addresses are always blocked, for IPv4 and IPv6 alike
+ * (loopback only unless {@code ess.auth.allow-loopback-jwks} is set, for local development).
+ * Provider-reserved ranges, such as cloud metadata endpoints, come from
+ * {@code ess.auth.blocked-jwks-ranges}. IPv4 rules also apply to IPv4 addresses embedded in
+ * IPv6 (IPv4-mapped, IPv4-compatible and NAT64).
  *
  * <p>Addresses are compared by their bytes, so zone IDs and alternate textual forms do not
  * matter. {@link #resolveAllowed} is also used as the JWKS client's DNS resolver, so the
@@ -47,23 +55,38 @@ public class JwksUrlPolicy {
         InetAddress[] resolve(String host) throws UnknownHostException;
     }
 
-    // AWS IPv6 instance metadata endpoint fd00:ec2::254.
-    private static final byte[] AWS_IPV6_METADATA = {
-            (byte) 0xfd, 0x00, 0x0e, (byte) 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x54};
+    // Blocked whatever the configuration says: unspecified and link-local, per address family.
+    private static final List<AddressRange> ALWAYS_BLOCKED = List.of(
+            AddressRange.parse("0.0.0.0/8"), AddressRange.parse("169.254.0.0/16"),
+            AddressRange.parse("::/128"), AddressRange.parse("fe80::/10"));
+    private static final List<AddressRange> LOOPBACK = List.of(
+            AddressRange.parse("127.0.0.0/8"), AddressRange.parse("::1/128"));
     // 64:ff9b::/96 (NAT64) embeds an IPv4 address in the last four bytes.
     private static final byte[] NAT64_PREFIX = {0x00, 0x64, (byte) 0xff, (byte) 0x9b,
             0, 0, 0, 0, 0, 0, 0, 0};
 
-    private final boolean allowLoopback;
+    private final List<AddressRange> blocked;
     private final HostResolver resolver;
 
     @Autowired
     public JwksUrlPolicy(AuthProperties authProperties) {
-        this(authProperties.isAllowLoopbackJwks(), InetAddress::getAllByName);
+        this(authProperties.isAllowLoopbackJwks(), authProperties.getBlockedJwksRanges(),
+             InetAddress::getAllByName);
     }
 
     JwksUrlPolicy(boolean allowLoopback, HostResolver resolver) {
-        this.allowLoopback = allowLoopback;
+        this(allowLoopback, AuthProperties.DEFAULT_BLOCKED_JWKS_RANGES, resolver);
+    }
+
+    JwksUrlPolicy(boolean allowLoopback, List<String> blockedRanges, HostResolver resolver) {
+        var ranges = new ArrayList<>(ALWAYS_BLOCKED);
+        if (!allowLoopback) {
+            ranges.addAll(LOOPBACK);
+        }
+        if (blockedRanges != null) {
+            blockedRanges.stream().map(AddressRange::parse).forEach(ranges::add);
+        }
+        this.blocked = List.copyOf(ranges);
         this.resolver = resolver;
     }
 
@@ -102,36 +125,31 @@ public class JwksUrlPolicy {
     }
 
     private boolean isBlocked(byte[] address) {
-        if (address.length == 4) {
-            return isBlockedIpv4(address);
-        }
-        if (Arrays.equals(address, AWS_IPV6_METADATA)) {
+        if (matchesBlocked(address)) {
             return true;
         }
-        if (isZero(address, 0, 15)) {
-            // :: (unspecified) or ::1 (loopback)
-            return address[15] == 0 || (address[15] == 1 && !allowLoopback);
-        }
-        if ((address[0] & 0xff) == 0xfe && (address[1] & 0xc0) == 0x80) {
-            return true; // fe80::/10 link-local
-        }
-        var embedsIpv4 = isZero(address, 0, 10) && ((address[10] & address[11] & 0xff) == 0xff
-                || isZero(address, 10, 12));
-        if (embedsIpv4 || Arrays.equals(Arrays.copyOf(address, 12), NAT64_PREFIX)) {
-            return isBlockedIpv4(Arrays.copyOfRange(address, 12, 16));
+        var ipv4 = address.length == 16 ? embeddedIpv4(address) : null;
+        return ipv4 != null && matchesBlocked(ipv4);
+    }
+
+    private boolean matchesBlocked(byte[] address) {
+        for (var range : blocked) {
+            if (range.contains(address)) {
+                return true;
+            }
         }
         return false;
     }
 
-    private boolean isBlockedIpv4(byte[] address) {
-        var first = address[0] & 0xff;
-        var second = address[1] & 0xff;
-        return first == 0
-                || (first == 169 && second == 254)
-                // 100.100.100.200, the Alibaba Cloud instance metadata endpoint.
-                || (first == 100 && second == 100 && (address[2] & 0xff) == 100
-                        && (address[3] & 0xff) == 200)
-                || (first == 127 && !allowLoopback);
+    // The IPv4 address in an IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96, other than
+    // :: and ::1) or NAT64 (64:ff9b::/96) IPv6 address, or null.
+    private static byte[] embeddedIpv4(byte[] address) {
+        var mapped = isZero(address, 0, 10)
+                && (address[10] & 0xff) == 0xff && (address[11] & 0xff) == 0xff;
+        var compatible = isZero(address, 0, 12)
+                && !(isZero(address, 12, 15) && (address[15] & 0xff) <= 1);
+        var nat64 = Arrays.equals(Arrays.copyOf(address, 12), NAT64_PREFIX);
+        return mapped || compatible || nat64 ? Arrays.copyOfRange(address, 12, 16) : null;
     }
 
     private static boolean isZero(byte[] bytes, int from, int to) {
@@ -152,5 +170,62 @@ public class JwksUrlPolicy {
         var mesg = String.format("JWKS URL %s rejected: %s", jwksUrl, reason);
         log.error(mesg);
         return new UnauthorizedException(mesg);
+    }
+
+    /** An IPv4 or IPv6 CIDR range, matched against addresses of the same family by bytes. */
+    record AddressRange(byte[] network, int prefixLength) {
+
+        private static final Pattern IPV4 = Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+        private static final Pattern IPV6 = Pattern.compile("[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*");
+
+        static AddressRange parse(String cidr) {
+            var value = cidr == null ? "" : cidr.trim();
+            var slash = value.indexOf('/');
+            var literal = slash < 0 ? value : value.substring(0, slash);
+            // Only address literals, so parsing never triggers a DNS lookup.
+            if (!IPV4.matcher(literal).matches() && !IPV6.matcher(literal).matches()) {
+                throw invalid(cidr);
+            }
+            byte[] network;
+            try {
+                network = InetAddress.getByName(literal).getAddress();
+            } catch (UnknownHostException e) {
+                throw invalid(cidr);
+            }
+            int bits = network.length * 8;
+            int prefixLength;
+            try {
+                prefixLength = slash < 0 ? bits : Integer.parseInt(value.substring(slash + 1));
+            } catch (NumberFormatException e) {
+                throw invalid(cidr);
+            }
+            if (prefixLength < 0 || prefixLength > bits) {
+                throw invalid(cidr);
+            }
+            return new AddressRange(network, prefixLength);
+        }
+
+        boolean contains(byte[] address) {
+            if (address.length != network.length) {
+                return false;
+            }
+            int whole = prefixLength / 8;
+            for (int i = 0; i < whole; i++) {
+                if (address[i] != network[i]) {
+                    return false;
+                }
+            }
+            int rest = prefixLength % 8;
+            if (rest == 0) {
+                return true;
+            }
+            int mask = (0xff << (8 - rest)) & 0xff;
+            return (address[whole] & mask) == (network[whole] & mask);
+        }
+
+        private static IllegalArgumentException invalid(String cidr) {
+            return new IllegalArgumentException(
+                    "ess.auth.blocked-jwks-ranges entry is not an IP address or CIDR range: " + cidr);
+        }
     }
 }

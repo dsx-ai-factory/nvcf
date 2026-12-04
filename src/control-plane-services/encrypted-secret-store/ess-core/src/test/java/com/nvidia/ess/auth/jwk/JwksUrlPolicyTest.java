@@ -23,6 +23,7 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
 import com.nvidia.boot.exceptions.UnauthorizedException;
+import com.nvidia.ess.auth.AuthProperties;
 import com.nvidia.ess.telemetry.TelemetryComponents;
 import com.sun.net.httpserver.HttpServer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -30,6 +31,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -44,7 +46,10 @@ class JwksUrlPolicyTest {
     @ValueSource(strings = {"127.0.0.1", "127.1.2.3", "::1", "169.254.169.254",
             "fd00:ec2::254", "fd00:ec2:0:0:0:0:0:254", "fd00:ec2::254%0", "fe80::1", "fe80::1%1",
             "0.0.0.0", "::", "::ffff:169.254.169.254", "::ffff:127.0.0.1", "64:ff9b::a9fe:a9fe",
-            "100.100.100.200", "::ffff:100.100.100.200", "64:ff9b::6464:64c8"})
+            "100.100.100.200", "::ffff:100.100.100.200", "64:ff9b::6464:64c8",
+            // The rest of the AWS-reserved fd00:ec2::/32: DNS, NTP, Pod Identity, KMS.
+            "fd00:ec2::253", "fd00:ec2::123", "fd00:ec2::23", "fd00:ec2::250",
+            "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"})
     void rejectsHostsThatResolveToInternalAddresses(String address) {
         var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
                 InetAddress.getByName(address)});
@@ -53,11 +58,64 @@ class JwksUrlPolicyTest {
                 .isInstanceOf(UnauthorizedException.class);
     }
 
-    @Test
-    void rejectsScopedMetadataLiteralInTheUrl() {
-        var policy = new JwksUrlPolicy(true, InetAddress::getAllByName);
+    @ParameterizedTest
+    @ValueSource(strings = {"http://[fd00:ec2::254%250]/jwks", "http://[fd00:ec2::253]/jwks",
+            "http://[::ffff:a9fe:a9fe]/jwks", "http://[64:ff9b::a9fe:a9fe]:8080/jwks",
+            "http://[0:0:0:0:0:0:0:1]/jwks"})
+    void rejectsBlockedIpv6LiteralsInTheUrl(String url) {
+        var policy = new JwksUrlPolicy(false, InetAddress::getAllByName);
 
-        assertThatThrownBy(() -> policy.check("http://[fd00:ec2::254%250]/jwks"))
+        assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"203.0.113.7", "::ffff:203.0.113.7", "64:ff9b::cb00:7107",
+            "2001:db8:1::5", "2001:db8:1:ffff::1"})
+    void rejectsConfiguredRanges(String address) {
+        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", " 2001:db8:1::/48 "),
+                host -> new InetAddress[] {InetAddress.getByName(address)});
+
+        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"100.100.100.200", "fd00:ec2::254", "203.0.114.1", "2001:db8:2::5"})
+    void configuredRangesReplaceTheDefault(String address) {
+        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", "2001:db8:1::/48"),
+                host -> new InetAddress[] {InetAddress.getByName(address)});
+
+        assertThatCode(() -> policy.check("https://idp.example/jwks")).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.0.0.1", "169.254.169.254", "127.0.0.1", "::", "::1", "fe80::1",
+            "::ffff:169.254.169.254", "64:ff9b::7f00:1"})
+    void alwaysBlocksUnspecifiedLinkLocalAndLoopback(String address) {
+        var policy = new JwksUrlPolicy(false, List.of(),
+                host -> new InetAddress[] {InetAddress.getByName(address)});
+
+        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
+                .isInstanceOf(UnauthorizedException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"metadata.internal", "10.0.0.0/33", "fd00::/129", "10.0.0.0/x",
+            "10.0.0/8", "fe80::1%1/64", "", "/8"})
+    void rejectsInvalidConfiguredRanges(String range) {
+        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range),
+                InetAddress::getAllByName)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void defaultsComeFromAuthProperties() {
+        var properties = new AuthProperties();
+        org.assertj.core.api.Assertions.assertThat(properties.getBlockedJwksRanges())
+                .containsExactly("100.100.100.200/32", "fd00:ec2::/32");
+
+        properties.setBlockedJwksRanges(List.of("10.0.0.0/8"));
+        var policy = new JwksUrlPolicy(properties);
+        assertThatThrownBy(() -> policy.check("http://10.1.2.3/jwks"))
                 .isInstanceOf(UnauthorizedException.class);
     }
 
@@ -86,7 +144,8 @@ class JwksUrlPolicyTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"10.0.0.5", "100.100.100.201", "100.64.0.1"})
+    @ValueSource(strings = {"10.0.0.5", "100.100.100.201", "100.64.0.1", "fd00:ec3::254",
+            "fd12:3456:789a::10", "fc00::1"})
     void acceptsOtherAddresses(String address) {
         var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
                 InetAddress.getByName(address)});

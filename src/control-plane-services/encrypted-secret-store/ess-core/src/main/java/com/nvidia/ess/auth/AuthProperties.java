@@ -40,4 +40,20 @@ public class AuthProperties {
 
     /** Allow JWKS URLs that resolve to loopback addresses. For local development only. */
     private boolean allowLoopbackJwks;
+
+    /**
+     * The default for {@code blockedJwksRanges}: the Alibaba Cloud metadata endpoint and the
+     * AWS-reserved IPv6 range that holds IMDS, the VPC DNS resolver, NTP and EKS Pod Identity.
+     * The IPv4 metadata endpoints of AWS, GCP and Azure are link-local and always blocked.
+     */
+    public static final List<String> DEFAULT_BLOCKED_JWKS_RANGES =
+            List.of("100.100.100.200/32", "fd00:ec2::/32");
+
+    /**
+     * Provider-reserved address ranges (CIDR, IPv4 or IPv6) that JWKS URLs must not resolve to,
+     * such as cloud instance metadata endpoints. IPv4 ranges also match IPv4-mapped,
+     * IPv4-compatible and NAT64 IPv6 addresses. Unspecified, link-local and loopback addresses
+     * are always blocked, whatever this list holds. Setting this list replaces the default.
+     */
+    private List<String> blockedJwksRanges = new ArrayList<>(DEFAULT_BLOCKED_JWKS_RANGES);
 }
