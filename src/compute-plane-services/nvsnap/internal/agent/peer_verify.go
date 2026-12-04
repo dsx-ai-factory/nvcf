@@ -11,6 +11,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/client-go/kubernetes"
 )
 
 // This agent sends the shared agent token to every peer it fetches from.
@@ -38,6 +39,25 @@ func (a *Agent) verifiedPeers(ctx context.Context, peers []peerInfo) []peerInfo 
 	return out
 }
 
+// peerVerifyClient returns the client that checks catalog peers. The
+// agent's shared client exists only with --rootfs-capture, but any agent
+// with a catalog fetches from peers, so without it the check builds its
+// own. Nil when none can be built: every peer is then refused.
+func (a *Agent) peerVerifyClient() kubernetes.Interface {
+	if a.kubeClient != nil {
+		return a.kubeClient
+	}
+	a.peerKubeOnce.Do(func() {
+		kube, err := buildKubeClient()
+		if err != nil {
+			a.log.WithError(err).Warn("no Kubernetes client to verify catalog peers; peer fetch is off")
+			return
+		}
+		a.peerKube = kube
+	})
+	return a.peerKube
+}
+
 // peerURLMismatch returns why agentURL is not the agent on node nodeName
 // now, or "".
 func (a *Agent) peerURLMismatch(ctx context.Context, nodeName, agentURL string) string {
@@ -57,10 +77,11 @@ func (a *Agent) peerURLMismatch(ctx context.Context, nodeName, agentURL string) 
 	if p, perr := strconv.Atoi(u.Port()); perr != nil || strconv.Itoa(p) != port {
 		return "not the agent port"
 	}
-	if a.kubeClient == nil {
+	kube := a.peerVerifyClient()
+	if kube == nil {
 		return "no Kubernetes client to verify the node"
 	}
-	node, err := a.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	node, err := kube.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		return "node " + nodeName + ": " + err.Error()
 	}
@@ -69,7 +90,7 @@ func (a *Agent) peerURLMismatch(ctx context.Context, nodeName, agentURL string) 
 			return ""
 		}
 	}
-	pods, err := a.kubeClient.CoreV1().Pods(a.agentNamespace()).List(ctx, metav1.ListOptions{
+	pods, err := kube.CoreV1().Pods(a.agentNamespace()).List(ctx, metav1.ListOptions{
 		LabelSelector: "app=nvsnap-agent",
 		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
 	})
