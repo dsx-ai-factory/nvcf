@@ -910,10 +910,17 @@ int main(int argc, char **argv)
         }
         fake_modify_block(1);
         pthread_create(&t, NULL, rtr_t, NULL);
+        /* Both orders must be seen (the test asserts them): the move in the
+         * provider, then the fence waiting for it. Otherwise the address
+         * could be recorded before the fence starts, and the case proves
+         * nothing. */
         for (int i = 0; i < 5000 && !fake_modify_in(); i++) usleep(1000);
+        int modify_in = fake_modify_in();
         fence_rc = 99;
         pthread_create(&t2, NULL, fence_t, NULL);
-        for (int i = 0; i < 5000 && !__atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        for (int i = 0; modify_in && i < 5000 && !__atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int drain_wait = __atomic_load_n(&in_drain_wait, __ATOMIC_SEQ_CST);
+        printf("modify_in=%d drain_wait=%d\n", modify_in, drain_wait);
         fake_modify_block(0);
         pthread_join(t2, NULL);
         int cached = 0;
@@ -1877,6 +1884,8 @@ class Ibv(unittest.TestCase):
 
     def test_address_of_a_queue_pair_connecting_during_the_fence_is_recorded(self):
         out = self.probe("rtrfence")
+        self.assertEqual((out["modify_in"], out["drain_wait"]), ("1", "1"),
+                         "the fence did not start while the move to RTR was in the provider: %s" % self.probe_stdout)
         self.assertEqual(out["fence"], "0", self.probe_stdout)
         self.assertEqual(out["recorded"], "1", "the fence accepted a queue pair at RTR whose GID was not recorded")
 
