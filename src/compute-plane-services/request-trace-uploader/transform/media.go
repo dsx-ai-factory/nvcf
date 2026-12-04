@@ -79,8 +79,11 @@ func (m *MediaConfig) keepOptions() redact.KeepOptions {
 // it from several goroutines at once.
 type MediaDecider interface {
 	// Decide is called once for every record that suppression leaves
-	// whole. draining is true while the uploader is shutting down, when a
-	// decision must not hold.
+	// whole, on each attempt to prepare its segment. A segment that holds
+	// or fails is prepared again later, so the same record can be decided
+	// more than once; do once-only work in the decision's Done. draining
+	// is true while the uploader is shutting down, when a decision must not
+	// hold.
 	Decide(record *jsonvalue.Value, draining bool) MediaDecision
 }
 
