@@ -538,3 +538,22 @@ func TestKeepRequestOnlyRedactsTheResponseBesideAnObjectEvent(t *testing.T) {
 		{"redacted", "image", "response_media"}: 1,
 	})
 }
+
+// Bytes sent as audio in a response that RequestOnly sets aside still keep
+// the same bytes in the request from being kept.
+func TestKeepRequestOnlyVetoesRequestBytesTheResponseSentAsAudio(t *testing.T) {
+	calls := 0
+	text := `{"event_type":"request_payload","payload":{"request":{"messages":[{"role":"user","content":[` +
+		`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + headerless.b64 + `"}}]}]},` +
+		`"response":{"content":[{"type":"input_audio","input_audio":{"data":"` + headerless.b64 + `","format":"pcm16"}}]}}}`
+	options := imagesOnly()
+	options.RequestOnly = true
+	got := Keep(decodeJSON(t, text), verifier(covered("screened", headerless), &calls), options)
+	if got.Kept != 0 {
+		t.Fatalf("kept %d request parts whose bytes the response sent as audio", got.Kept)
+	}
+	requireDecisions(t, got.Decisions, map[Decision]int{
+		{"redacted", "audio", "modality_not_allowed"}: 1,
+		{"redacted", "audio", "response_media"}:       1,
+	})
+}

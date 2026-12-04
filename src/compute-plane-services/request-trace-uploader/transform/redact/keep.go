@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -127,12 +128,15 @@ func (r KeepResult) TooLarge() KeepResult {
 // on a copy.
 func Keep(record *jsonvalue.Value, verify Verifier, opts KeepOptions) KeepResult {
 	decisions := map[Decision]int{}
-	result := keepRecord(record, verify, opts, decisions)
+	result := keepRecord(record, verify, opts, decisions, nil)
 	result.Decisions = decisions
 	return result
 }
 
-func keepRecord(record *jsonvalue.Value, verify Verifier, opts KeepOptions, decisions map[Decision]int) KeepResult {
+// keepRecord is Keep on one record. vetoed maps decoded digests that were
+// sent as audio or video outside record, such as in a set-aside response,
+// to that modality.
+func keepRecord(record *jsonvalue.Value, verify Verifier, opts KeepOptions, decisions map[Decision]int, vetoed map[string]string) KeepResult {
 	if opts.RequestOnly && record.Kind() == jsonvalue.Object {
 		if result, split := keepRequestOnly(record, verify, opts, decisions); split {
 			return result
@@ -156,7 +160,10 @@ func keepRecord(record *jsonvalue.Value, verify Verifier, opts KeepOptions, deci
 	covered := p.coverage.Covered
 	// Bytes sent as audio or video anywhere in the record are never kept,
 	// however another occurrence spells them (raw base64 or a data URL).
-	vetoed := map[string]string{}
+	vetoed = maps.Clone(vetoed)
+	if vetoed == nil {
+		vetoed = map[string]string{}
+	}
 	for _, part := range p.parts {
 		if modality := part.modality(covered); part.hasDigest && isAudioOrVideo(modality) && vetoed[part.digest] == "" {
 			vetoed[part.digest] = modality
@@ -268,8 +275,10 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 	if len(responses) == 0 {
 		return KeepResult{}, false
 	}
-	result := keepRecord(working, verify, opts, decisions)
 
+	// The response is redacted first, so bytes it sent as audio or video
+	// still keep the same bytes in the request from being kept.
+	vetoed := map[string]string{}
 	responder := func(o occurrence) bool {
 		o.m.reason = ReasonResponseMedia
 		modality := mediaModality(o.m.rawMIME, o.field+" "+o.hint)
@@ -277,6 +286,17 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 			modality = modalityOther
 		}
 		decisions[Decision{OutcomeRedacted, modality, ReasonResponseMedia}]++
+		if o.isString && (o.m.kind == "data_url" || o.m.kind == "inline") {
+			if digest, head, ok := decodedDigest(o.text); ok {
+				own := ownModality(o.m, head, true, o.hint+" "+o.field+" "+o.slot)
+				if own == "" && isAudioOrVideo(modality) {
+					own = modality
+				}
+				if own != "" && vetoed[digest] == "" {
+					vetoed[digest] = own
+				}
+			}
+		}
 		return false
 	}
 	responseRedacted := 0
@@ -287,6 +307,7 @@ func keepRequestOnly(record *jsonvalue.Value, verify Verifier, opts KeepOptions,
 		responses[i].response = wrapped.Get(responseKey)
 		responseRedacted += redacted
 	}
+	result := keepRecord(working, verify, opts, decisions, vetoed)
 
 	for _, target := range []struct {
 		record         *jsonvalue.Value
