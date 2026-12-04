@@ -20,8 +20,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.ConflictException;
 import com.nvidia.boot.exceptions.NotFoundException;
+import com.nvidia.ess.auth.AuthProperties;
 import com.nvidia.ess.constants.Constants;
 import com.nvidia.ess.controller.request.CreateAuthorizationRequest;
 import com.nvidia.ess.controller.response.AuthorizationInfo;
@@ -33,6 +35,7 @@ import com.nvidia.ess.persistence.services.AuthorizationService;
 import com.nvidia.ess.persistence.services.NamespaceService;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
@@ -59,9 +62,88 @@ class AuthorizationsFacadeTest {
     @InjectMocks
     private AuthorizationsFacade authorizationsFacade;
 
+    private static final String TEST_ISSUER = "https://issuer.example.com";
+
+    // Built from parts so no literal user:password@host sits in the source
+    // for a secret scanner to report.
+    private static final String ISSUER_WITH_USER_INFO =
+            "https://" + "user:" + "pass" + "@issuer.example.com";
+
+    private final AuthProperties authProperties = new AuthProperties();
+
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
+        authorizationsFacade.setAuthProperties(authProperties);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "testIssuer",
+        "file:///etc/passwd",
+        "ftp://issuer.example.com",
+        "http://internal.example/action?ignored=",
+        "https://issuer.example.com#fragment",
+        ISSUER_WITH_USER_INFO,
+        "https:///no-host",
+        "mailto:issuer@example.com"
+    })
+    void addAuthorization_whenIssuerIsNotPlainHttpUrl_shouldRejectBeforeLookup(String iss) {
+        CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
+                .sub("testId")
+                .iss(iss)
+                .name("testName")
+                .build();
+
+        StepVerifier.create(authorizationsFacade.addAuthorization("testNamespace", false, req))
+                .expectError(BadRequestException.class)
+                .verify();
+
+        verifyNoInteractions(namespaceService);
+        verifyNoInteractions(authorizationService);
+    }
+
+    @Test
+    void addAuthorization_whenIssuerOriginNotAllowed_shouldReject() {
+        authProperties.setAllowedIssuerOrigins(List.of("https://idp.example.com"));
+        CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
+                .sub("testId")
+                .iss("https://idp.example.com.attacker.test/realms/a")
+                .name("testName")
+                .build();
+
+        StepVerifier.create(authorizationsFacade.addAuthorization("testNamespace", true, req))
+                .expectError(BadRequestException.class)
+                .verify();
+
+        verifyNoInteractions(namespaceService);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://IDP.example.com/realms/a", "https://idp.example.com:443"})
+    void addAuthorization_whenIssuerOriginAllowed_shouldRegister(String iss) {
+        authProperties.setAllowedIssuerOrigins(List.of("https://idp.example.com"));
+        String namespace = "testNamespace";
+        CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
+                .sub("testId")
+                .iss(iss)
+                .name("testName")
+                .build();
+        AuthorizationUdt authUDT = new AuthorizationUdt();
+        authUDT.setId(req.getSub());
+        authUDT.setIssuer(iss);
+        authUDT.setName(req.getName());
+        authUDT.setJwksUrl(iss + Constants.JWKS_URI);
+        NamespaceModel namespaceModel = new NamespaceModel();
+        namespaceModel.setNamespace(namespace);
+        namespaceModel.setOauthAuthorizations(new HashMap<>());
+
+        when(namespaceService.getNamespace(namespace)).thenReturn(Mono.just(namespaceModel));
+        when(authorizationService.addAuthorization(namespace, authUDT, false)).thenReturn(Mono.just(true));
+
+        StepVerifier.create(authorizationsFacade.addAuthorization(namespace, false, req))
+                .expectNextCount(1)
+                .verifyComplete();
     }
 
     @Test
@@ -70,7 +152,7 @@ class AuthorizationsFacadeTest {
 
         CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
                 .sub("testId")
-                .iss("testIssuer")
+                .iss(TEST_ISSUER)
                 .name("testName")
                 .build();
 
@@ -108,7 +190,7 @@ class AuthorizationsFacadeTest {
 
         CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
                 .sub("testId")
-                .iss("testIssuer")
+                .iss(TEST_ISSUER)
                 .name("testName")
                 .build();
 
@@ -144,7 +226,7 @@ class AuthorizationsFacadeTest {
     @ValueSource(booleans = {false, true})
     void addAuthorization_whenNamespaceNotFound_shouldReturnError(boolean isNotary) {
         String namespace = "nonExistentNamespace";
-        CreateAuthorizationRequest req = CreateAuthorizationRequest.builder().build();
+        CreateAuthorizationRequest req = CreateAuthorizationRequest.builder().iss(TEST_ISSUER).build();
 
         when(namespaceService.getNamespace(namespace)).thenReturn(Mono.error(new NotFoundException(String.format(Constants.MSG_NAMESPACE_NOT_FOUND, namespace))));
 
@@ -165,7 +247,7 @@ class AuthorizationsFacadeTest {
 
         CreateAuthorizationRequest req = CreateAuthorizationRequest.builder()
                 .sub("existingId")
-                .iss("testIssuer")
+                .iss(TEST_ISSUER)
                 .name("testName")
                 .build();
 

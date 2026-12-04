@@ -17,6 +17,8 @@
 package com.nvidia.ess.auth;
 
 import jakarta.validation.constraints.NotBlank;
+import java.util.ArrayList;
+import java.util.List;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
@@ -29,4 +31,31 @@ import org.springframework.validation.annotation.Validated;
 public class AuthProperties {
     @NotBlank
     private String serviceId;
+
+    /**
+     * Origins (scheme://host[:port]) that registered authorization issuers may use. An empty
+     * list accepts any http or https issuer origin.
+     */
+    private List<String> allowedIssuerOrigins = new ArrayList<>();
+
+    /** Allow JWKS URLs that resolve to loopback addresses. For local development only. */
+    private boolean allowLoopbackJwks;
+
+    /**
+     * The default for {@code blockedJwksRanges}: the Alibaba Cloud metadata endpoint and the
+     * AWS-reserved IPv6 range that holds IMDS, the VPC DNS resolver, NTP and EKS Pod Identity.
+     * The IPv4 metadata endpoints of AWS, GCP and Azure are link-local and always blocked.
+     */
+    public static final List<String> DEFAULT_BLOCKED_JWKS_RANGES =
+            List.of("100.100.100.200/32", "fd00:ec2::/32");
+
+    /**
+     * Provider-reserved address ranges (CIDR, IPv4 or IPv6) that JWKS URLs must not resolve to,
+     * such as cloud instance metadata endpoints. IPv4 ranges also match IPv4-mapped,
+     * IPv4-compatible and NAT64 IPv6 addresses. Unspecified, link-local and loopback addresses
+     * are always blocked, whatever this list holds. Setting this list replaces the default; an
+     * empty list blocks no provider ranges, and ESS logs a warning at startup. Write IPv4 ranges
+     * in IPv4 notation: IPv4-mapped and IPv4-compatible IPv6 entries are rejected.
+     */
+    private List<String> blockedJwksRanges = new ArrayList<>(DEFAULT_BLOCKED_JWKS_RANGES);
 }

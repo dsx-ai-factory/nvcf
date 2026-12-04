@@ -18,8 +18,10 @@ package com.nvidia.ess.facade;
 
 import static com.nvidia.ess.constants.Constants.JWKS_URI;
 
+import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.ConflictException;
 import com.nvidia.boot.exceptions.NotFoundException;
+import com.nvidia.ess.auth.AuthProperties;
 import com.nvidia.ess.constants.Constants;
 import com.nvidia.ess.constants.ErrorSubType;
 import com.nvidia.ess.controller.request.CreateAuthorizationRequest;
@@ -31,8 +33,11 @@ import com.nvidia.ess.persistence.models.NamespaceWithoutEntityTypesModel;
 import com.nvidia.ess.persistence.services.AuthorizationService;
 import com.nvidia.ess.persistence.services.NamespaceService;
 import com.nvidia.ess.utils.ExceptionUtils;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 import lombok.Setter;
@@ -51,6 +56,59 @@ public class AuthorizationsFacade {
     @Setter(onMethod_ = {@Autowired})
     private NamespaceService namespaceService;
 
+    @Setter(onMethod_ = {@Autowired})
+    private AuthProperties authProperties;
+
+    static final String MSG_INVALID_ISSUER = "iss must be an absolute http or https URL without "
+            + "user info, query, or fragment";
+    static final String MSG_ISSUER_NOT_ALLOWED = "iss origin is not an allowed issuer origin";
+
+    // The issuer becomes the base of the JWKS URL that ESS fetches, so restrict it to a plain
+    // http(s) origin and path and, when configured, to an allowed set of origins.
+    private Mono<Void> validateIssuer(String iss) {
+        URI uri;
+        try {
+            uri = new URI(iss);
+        } catch (URISyntaxException | NullPointerException e) {
+            return Mono.error(() -> new BadRequestException(MSG_INVALID_ISSUER));
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!uri.isAbsolute() || uri.isOpaque()
+                || !(scheme.equals("http") || scheme.equals("https"))
+                || uri.getHost() == null || uri.getHost().isEmpty()
+                || uri.getRawUserInfo() != null
+                || uri.getRawQuery() != null
+                || uri.getRawFragment() != null) {
+            return Mono.error(() -> new BadRequestException(MSG_INVALID_ISSUER));
+        }
+        List<String> allowedOrigins = authProperties.getAllowedIssuerOrigins();
+        if (allowedOrigins == null || allowedOrigins.isEmpty()) {
+            return Mono.empty();
+        }
+        String origin = origin(scheme, uri.getHost(), uri.getPort());
+        boolean allowed = allowedOrigins.stream()
+                .map(AuthorizationsFacade::normalizeOrigin)
+                .anyMatch(origin::equals);
+        return allowed ? Mono.empty() : Mono.error(() -> new BadRequestException(MSG_ISSUER_NOT_ALLOWED));
+    }
+
+    private static String normalizeOrigin(String configured) {
+        try {
+            URI uri = new URI(configured.trim());
+            if (uri.getScheme() == null || uri.getHost() == null) {
+                return "";
+            }
+            return origin(uri.getScheme().toLowerCase(Locale.ROOT), uri.getHost(), uri.getPort());
+        } catch (URISyntaxException e) {
+            return "";
+        }
+    }
+
+    private static String origin(String scheme, String host, int port) {
+        int effectivePort = port != -1 ? port : (scheme.equals("https") ? 443 : 80);
+        return scheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + effectivePort;
+    }
+
     // TODO[ESSP-539]: No need to use the entire `NamespaceModel` here. Optimize this.
     private Map<String, AuthorizationUdt> getAuthorizationsFromNamespace(NamespaceModel namespaceModel, boolean isNotary) {
         return isNotary ? namespaceModel.getNotaryAuthorizations() : namespaceModel.getOauthAuthorizations();
@@ -64,7 +122,8 @@ public class AuthorizationsFacade {
     public Mono<AuthorizationInfo> addAuthorization(String namespace, boolean isNotary, CreateAuthorizationRequest req) {
 
         // TODO[ESSP-539]: No need to pull the entire `NamespaceModel` here. Optimize this.
-        return namespaceService.getNamespace(namespace)
+        return validateIssuer(req.getIss())
+                .then(Mono.defer(() -> namespaceService.getNamespace(namespace)))
                 .flatMap(namespaceModel -> {
                     // Get auths
                     Map<String, AuthorizationUdt> auths;
