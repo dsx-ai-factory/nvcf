@@ -67,7 +67,11 @@ func WithDefaultBackend(backend config.Backend) Option {
 
 // Setup is what an extension is built from.
 type Setup struct {
-	// Context ends when the process is told to stop.
+	// Context lasts for one startup attempt: it ends when that attempt
+	// returns, after its drain when it started, so work the extension
+	// starts with it stops when an attempt fails. A stop request does not
+	// end it; the extension's Spool and Handler are told of shutdown
+	// through their own calls.
 	Context context.Context
 	// Config is the loaded uploader configuration.
 	Config config.Config
@@ -249,7 +253,11 @@ func attempt(ctx context.Context, lookup config.LookupFunc, environ []string, di
 		if m.recorder != nil {
 			recorder = m.recorder
 		}
-		if extension, err = o.extension(Setup{Context: ctx, Config: cfg, Lookup: lookup, Metrics: recorder}); err != nil {
+		// The extension's context outlives the stop request, through the
+		// drain, and ends with this attempt.
+		extensionCtx, endExtension := context.WithCancel(context.WithoutCancel(ctx))
+		defer endExtension()
+		if extension, err = o.extension(Setup{Context: extensionCtx, Config: cfg, Lookup: lookup, Metrics: recorder}); err != nil {
 			slog.Error("invalid request trace uploader configuration", "error", atomicfile.Pathless(err))
 			return failed("config")
 		}

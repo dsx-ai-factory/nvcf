@@ -512,3 +512,104 @@ func TestRunAcceptsSettingsALinkedModuleDeclares(t *testing.T) {
 		t.Fatalf("exit = %d, want 0", code)
 	}
 }
+
+// ctxSpool records whether its context was still live at each flush.
+type ctxSpool struct {
+	ctx      context.Context
+	mu       sync.Mutex
+	lastLive bool
+	flushed  int
+}
+
+func (s *ctxSpool) Sweep(context.Context) error { return nil }
+
+func (s *ctxSpool) Flush(context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushed++
+	s.lastLive = s.ctx.Err() == nil
+	return nil
+}
+
+func (s *ctxSpool) FlushInterval() time.Duration { return time.Hour }
+
+// Each startup attempt gives its extension a context of its own: it ends
+// when that attempt fails, so what a failed attempt started stops, and it
+// stays live through a started attempt's drain.
+func TestEachAttemptGivesItsExtensionItsOwnContext(t *testing.T) {
+	fastStartRetry(t)
+	logs := captureLog(t)
+	env := validEnv(t)
+	blocker := filepath.Join(t.TempDir(), "not-a-directory-yet")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env[config.EnvStateDir] = filepath.Join(blocker, "state")
+	var mu sync.Mutex
+	var contexts []context.Context
+	var last *ctxSpool
+	build := func(setup Setup) (service.Extension, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		contexts = append(contexts, setup.Context)
+		last = &ctxSpool{ctx: setup.Context}
+		return service.Extension{Spool: last}, nil
+	}
+	attempts := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(contexts)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan int, 1)
+	go func() {
+		exited <- run(ctx, lookupOf(env), environOf(env), "test-build", collect([]Option{WithDefaultBackend(config.BackendDebug), WithExtension(build)}))
+	}()
+	// Stop run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	deadline := time.Now().Add(5 * time.Second)
+	for attempts() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("fewer than 2 attempts in 5 s\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	first := contexts[0]
+	mu.Unlock()
+	if first.Err() == nil {
+		t.Error("the failed attempt's extension context is still live")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		request, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+env[config.EnvHealthAddr]+"/readyz", nil)
+		if response, err := http.DefaultClient.Do(request); err == nil {
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline.Add(5 * time.Second)) {
+			t.Fatalf("not ready after the state dir could be created\n%s", logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if code := <-exited; code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	exited <- 0
+	mu.Lock()
+	final, finalCtx := last, contexts[len(contexts)-1]
+	mu.Unlock()
+	final.mu.Lock()
+	defer final.mu.Unlock()
+	if final.flushed == 0 || !final.lastLive {
+		t.Errorf("final flush ran %d times, last with a live context = %v; want it live through the drain", final.flushed, final.lastLive)
+	}
+	if finalCtx.Err() == nil {
+		t.Error("the extension context is still live after run returned")
+	}
+}

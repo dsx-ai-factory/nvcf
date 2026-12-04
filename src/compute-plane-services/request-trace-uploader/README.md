@@ -342,8 +342,9 @@ links only the backends it imports. This binary links `debug` and
 `telemetry`, `telemetry/otlp`, and `service` packages from this module.
 
 A distribution can also add a `service.Extension` with
-`runner.WithExtension`, built on every startup attempt. This binary adds
-none. An extension can set any of:
+`runner.WithExtension`, built on every startup attempt with a context that
+ends when that attempt returns, after its drain. This binary adds none. An
+extension can set any of:
 
 - `Media`: a `transform.MediaConfig` whose decider decides each record that
   suppression leaves whole. Media whose exact digest the decision covers,
