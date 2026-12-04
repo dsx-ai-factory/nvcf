@@ -2966,6 +2966,40 @@ func TestEncodeAgentConfig_NATSAllowPlaintextTokenAuth(t *testing.T) {
 	assert.True(t, decode(t, data))
 }
 
+func TestEncodeAgentConfig_NATSRequireSecureTokenTransport(t *testing.T) {
+	decode := func(t *testing.T, data []byte) bool {
+		t.Helper()
+		var got struct {
+			Agent struct {
+				NATSRequireSecureTokenTransport bool `yaml:"NATSRequireSecureTokenTransport"`
+			} `yaml:"agent"`
+		}
+		require.NoError(t, yaml.Unmarshal(data, &got))
+		return got.Agent.NATSRequireSecureTokenTransport
+	}
+
+	data, err := encodeAgentConfig(nvcaconfig.Config{}, nvcaconfig.Config{},
+		ptr.To("nats://nats.gateway.example.test:4222"), agentHostOverrides{})
+	require.NoError(t, err)
+	assert.False(t, decode(t, data))
+	assert.NotContains(t, string(data), "NATSRequireSecureTokenTransport")
+
+	data, err = encodeAgentConfig(nvcaconfig.Config{}, nvcaconfig.Config{},
+		ptr.To("nats://nats.gateway.example.test:4222"),
+		agentHostOverrides{NATSRequireSecureTokenTransport: true})
+	require.NoError(t, err)
+	assert.True(t, decode(t, data))
+}
+
+func TestAgentHostOverrideConfig_NATSTokenTransport(t *testing.T) {
+	nb := &nvidiaiov1.NVCFBackend{}
+	nb.Spec.AgentConfig.NATSAllowPlaintextTokenAuth = true
+	nb.Spec.AgentConfig.NATSRequireSecureTokenTransport = true
+	got := agentHostOverrideConfig(nb, nvidiaiov1.EnvTypeProd)
+	assert.True(t, got.NATSAllowPlaintextTokenAuth)
+	assert.True(t, got.NATSRequireSecureTokenTransport)
+}
+
 func TestEncodeAgentConfig_MergesBYOOConfig(t *testing.T) {
 	mergeCfg := nvcaconfig.Config{
 		Agent: nvcaconfig.AgentConfig{

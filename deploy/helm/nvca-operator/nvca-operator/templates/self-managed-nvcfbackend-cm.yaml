@@ -109,6 +109,9 @@ data:
       {{- if .Values.selfManaged.natsAllowPlaintextTokenAuth }}
       natsAllowPlaintextTokenAuth: "true"
       {{- end }}
+      {{- if .Values.selfManaged.natsRequireSecureTokenTransport }}
+      natsRequireSecureTokenTransport: "true"
+      {{- end }}
       {{- with .Values.agent.llm.requestRouterAddress }}
       llmRequestRouterAddress: {{ . | quote }}
       {{- end }}

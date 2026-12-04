@@ -286,12 +286,15 @@ releases:
           {{- with dig "natsHostOverride" "" $selfManaged }}
           natsHostOverride: {{ . | quote }}
           {{- end }}
-          {{- /* Rendered only when the environment sets it, so a value in the
-                 registration values applies otherwise. An environment value,
-                 including false, overrides the registration values. */}}
-          {{- $natsAllowPlaintextTokenAuth := dig "natsAllowPlaintextTokenAuth" nil $selfManaged }}
-          {{- if not (kindIs "invalid" $natsAllowPlaintextTokenAuth) }}
-          natsAllowPlaintextTokenAuth: {{ $natsAllowPlaintextTokenAuth }}
+          {{- /* Each NATS token transport setting is rendered only when the
+                 environment sets it, so a value in the registration values
+                 applies otherwise. An environment value, including false,
+                 overrides the registration values. */}}
+          {{- range $key := list "natsAllowPlaintextTokenAuth" "natsRequireSecureTokenTransport" }}
+          {{- $value := dig $key nil $selfManaged }}
+          {{- if not (kindIs "invalid" $value) }}
+          {{ $key }}: {{ $value }}
+          {{- end }}
           {{- end }}
           {{- with dig "eventLedgerServiceURL" "" $selfManaged }}
           eventLedgerServiceURL: {{ . | quote }}

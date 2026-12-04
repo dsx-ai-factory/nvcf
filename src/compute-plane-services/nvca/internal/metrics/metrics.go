@@ -116,6 +116,9 @@ const (
 	// Upstream (ICMS) request metrics
 	UpstreamRequestTotalMetricName = "nvca_upstream_request_total"
 
+	// NATS token transport metrics
+	NATSPlaintextTokenTransportTotalMetricName = "nvca_nats_plaintext_token_transport_total"
+
 	// Scheduler workload count metrics
 	SchedulerWorkloadCountMetricName = "nvca_scheduler_workload_count"
 
@@ -345,6 +348,10 @@ type Metrics struct {
 	// Upstream (ICMS) request metrics
 	UpstreamRequestTotal *prometheus.CounterVec
 
+	// NATSPlaintextTokenTransportTotal counts NATS connects that send the
+	// cluster identity token in plaintext to a host outside the cluster.
+	NATSPlaintextTokenTransportTotal *prometheus.CounterVec
+
 	// Scheduler workload count metrics
 	SchedulerWorkloadCount *prometheus.GaugeVec
 
@@ -406,6 +413,7 @@ func (m *Metrics) Destroy() {
 	prometheus.Unregister(m.ClusterValidatorLastRunDuration)
 	prometheus.Unregister(m.WorkloadResultTotal)
 	prometheus.Unregister(m.UpstreamRequestTotal)
+	prometheus.Unregister(m.NATSPlaintextTokenTransportTotal)
 	prometheus.Unregister(m.SchedulerWorkloadCount)
 }
 
@@ -905,6 +913,13 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 		m.UpstreamRequestTotal.WithLabelValues(m.WithDefaultLabelValues(op, "success", "200")...)
 		m.UpstreamRequestTotal.WithLabelValues(m.WithDefaultLabelValues(op, "failure", "0")...)
 	}
+
+	m.NATSPlaintextTokenTransportTotal = promFactory.NewCounterVec(prometheus.CounterOpts{
+		Name: NATSPlaintextTokenTransportTotalMetricName,
+		Help: "Total number of NATS connects that send the cluster identity token in plaintext " +
+			"(nats:// or ws://) to a host outside the cluster.",
+	}, getDefaultLabels())
+	m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...)
 
 	// Scheduler workload count gauge — tracks the number of active functions and tasks per scheduler.
 	// Recomputed from cluster state on each heartbeat so it survives NVCA restarts.
@@ -1406,6 +1421,14 @@ func (m *Metrics) RecordUpstreamRequest(operation string, err error) {
 		httpCode = fmt.Sprintf("%d", code)
 	}
 	m.UpstreamRequestTotal.WithLabelValues(m.WithDefaultLabelValues(operation, "failure", httpCode)...).Inc()
+}
+
+// RecordNATSPlaintextTokenTransport increments NATSPlaintextTokenTransportTotal.
+func (m *Metrics) RecordNATSPlaintextTokenTransport() {
+	if m == nil {
+		return
+	}
+	m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...).Inc()
 }
 
 // -----------------------------------------------------------------------------

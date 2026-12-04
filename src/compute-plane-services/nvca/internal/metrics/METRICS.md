@@ -513,6 +513,27 @@ rate(nvca_upstream_request_total{operation="jwks-push", status="failure"}[10m]) 
 
 ---
 
+## NATS Token Transport Metrics
+
+### `nvca_nats_plaintext_token_transport_total`
+
+**Type:** Counter
+
+**Description:** Total number of NATS connects that send the cluster identity token in plaintext (`nats://` or `ws://`) to a host outside the cluster. NVCA increments it once per connect, together with a warning log, when the configured NATS URL is used for plaintext token authentication. It does not count reconnects. In-cluster service names (`*.svc`, `*.svc.cluster.local`) and loopback hosts are not counted.
+
+**Labels:** Default labels only.
+
+**Zero-initialized:** Yes.
+
+**Usage:**
+
+```promql
+# Compute planes that send the token over plaintext NATS
+nvca_nats_plaintext_token_transport_total > 0
+```
+
+---
+
 ## Kubernetes API Metrics
 
 ### `nvca_k8s_api_success_total`

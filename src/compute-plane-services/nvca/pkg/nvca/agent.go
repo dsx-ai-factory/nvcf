@@ -253,8 +253,13 @@ type AgentOptions struct {
 	NATSURL          string
 	NATSHostOverride string
 	// NATSAllowPlaintextTokenAuth allows sending the cluster identity token to a
-	// NATS server outside the cluster over plaintext nats:// or ws://.
+	// NATS server outside the cluster over plaintext nats:// or ws://, even
+	// when NATSRequireSecureTokenTransport is set.
 	NATSAllowPlaintextTokenAuth bool
+	// NATSRequireSecureTokenTransport refuses plaintext token transport to a
+	// NATS server outside the cluster. When unset, such a URL is used with a
+	// warning.
+	NATSRequireSecureTokenTransport bool
 
 	// ReVal service config
 	HelmReValServiceURL                     string
@@ -464,6 +469,7 @@ func (o *AgentOptions) sanitizedString() string {
 	sanitized.NATSURL = o.NATSURL
 	sanitized.NATSHostOverride = o.NATSHostOverride
 	sanitized.NATSAllowPlaintextTokenAuth = o.NATSAllowPlaintextTokenAuth
+	sanitized.NATSRequireSecureTokenTransport = o.NATSRequireSecureTokenTransport
 	sanitized.K8sVersion = o.K8sVersion
 	sanitized.GPUCapacity = o.GPUCapacity
 	sanitized.ComputeBackend = o.ComputeBackend
@@ -505,6 +511,15 @@ func (o *AgentOptions) sanitizedString() string {
 	sanitized.SecretMirrorSourceNamespace = o.SecretMirrorSourceNamespace
 	sanitized.SecretMirrorLabelSelector = o.SecretMirrorLabelSelector
 	return fmt.Sprintf("%#v", sanitized)
+}
+
+// natsTokenTransportPolicy returns how the NATS client treats a plaintext NATS
+// URL to a host outside the cluster.
+func (o *AgentOptions) natsTokenTransportPolicy() natsqueue.TokenTransportPolicy {
+	return natsqueue.TokenTransportPolicy{
+		RequireSecure:  o.NATSRequireSecureTokenTransport,
+		AllowPlaintext: o.NATSAllowPlaintextTokenAuth,
+	}
 }
 
 func (o *AgentOptions) GetOTelAttributes() []otelattr.KeyValue {
@@ -1403,7 +1418,7 @@ func (a *Agent) Start(ctx context.Context) error {
 				return fmt.Errorf("construct projected-token fetcher: %w", ferr)
 			}
 			queueClient, err = natsqueue.NewClientWithTokenFetcherURLAndHostOverride(ctx,
-				a.NATSURL, a.NATSHostOverride, a.ClusterID, psatFetcher, a.NATSAllowPlaintextTokenAuth)
+				a.NATSURL, a.NATSHostOverride, a.ClusterID, psatFetcher, a.natsTokenTransportPolicy())
 			if err != nil {
 				log.WithError(err).Error("Failed to create NATS queue client")
 				return fmt.Errorf("create NATS queue client: %w", err)

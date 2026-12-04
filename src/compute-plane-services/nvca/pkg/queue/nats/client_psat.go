@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -29,6 +30,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
 )
 
@@ -68,6 +70,24 @@ func buildAuthCalloutToken(account, pluginName, jwt string) string {
 	return base64.RawURLEncoding.EncodeToString(jsonBytes)
 }
 
+// warnPlaintextTokenTransport reports, once per connect, that the cluster
+// identity token will be sent in plaintext to hosts outside the cluster.
+func warnPlaintextTokenTransport(ctx context.Context, clusterID string, hosts []string, policy TokenTransportPolicy) {
+	nvcametrics.FromContext(ctx).RecordNATSPlaintextTokenTransport()
+	entry := log.WithFields(log.Fields{
+		"cluster_id":                   clusterID,
+		"nats_hosts":                   strings.Join(hosts, ","),
+		"plaintext_token_auth_allowed": policy.AllowPlaintext,
+	})
+	if policy.AllowPlaintext {
+		entry.Warn("Sending the cluster identity token over plaintext NATS to a host outside the cluster " +
+			"because plaintext token authentication is allowed; use a tls:// or wss:// NATS URL")
+		return
+	}
+	entry.Warn("Sending the cluster identity token over plaintext NATS to a host outside the cluster; " +
+		"use a tls:// or wss:// NATS URL, or set natsRequireSecureTokenTransport to refuse plaintext token transport")
+}
+
 // NewClientWithTokenFetcher creates a JetStream-backed queue client that
 // authenticates via NATS auth_callout using JWTs produced by the given
 // TokenFetcher. The fetcher is invoked on every NATS connect/reconnect so
@@ -86,23 +106,28 @@ func NewClientWithTokenFetcher(ctx context.Context, clusterID string, fetcher To
 
 // NewClientWithTokenFetcherURL creates a JetStream-backed queue client for a configured NATS URL.
 func NewClientWithTokenFetcherURL(ctx context.Context, natsURL, clusterID string, fetcher TokenFetcher) (queue.Client, error) {
-	return NewClientWithTokenFetcherURLAndHostOverride(ctx, natsURL, "", clusterID, fetcher, false)
+	return NewClientWithTokenFetcherURLAndHostOverride(ctx, natsURL, "", clusterID, fetcher, TokenTransportPolicy{})
 }
 
 // NewClientWithTokenFetcherURLAndHostOverride creates a JetStream-backed queue client for a configured NATS URL and optional TLS SNI host.
-// The token is a bearer credential, so plaintext nats:// or ws:// URLs are
-// refused for hosts outside the cluster unless allowPlaintextTokenAuth is set.
+// The token is a bearer credential. A plaintext nats:// or ws:// URL to a host
+// outside the cluster is used with a warning and a metric increment, or refused
+// when policy requires secure transport. See TokenTransportPolicy.
 func NewClientWithTokenFetcherURLAndHostOverride(
 	ctx context.Context,
 	natsURL, natsHostOverride, clusterID string,
 	fetcher TokenFetcher,
-	allowPlaintextTokenAuth bool,
+	policy TokenTransportPolicy,
 ) (queue.Client, error) {
 	if fetcher == nil {
 		return nil, fmt.Errorf("token fetcher is required")
 	}
-	if err := checkTokenTransport(natsURL, allowPlaintextTokenAuth); err != nil {
+	plaintextHosts, err := checkTokenTransport(natsURL, policy)
+	if err != nil {
 		return nil, err
+	}
+	if len(plaintextHosts) > 0 {
+		warnPlaintextTokenTransport(ctx, clusterID, plaintextHosts, policy)
 	}
 
 	// Pre-flight: verify the fetcher can produce a token before we dial NATS.

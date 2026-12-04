@@ -1618,6 +1618,27 @@ func TestWithBootstrapRegistrationMapper(t *testing.T) {
 	})
 }
 
+func TestAgentConfigMapper_NATSRequireSecureTokenTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "unset", raw: `{"agent":{}}`, want: false},
+		{name: "bool true", raw: `{"agent":{"natsRequireSecureTokenTransport":true}}`, want: true},
+		{name: "string true", raw: `{"agent":{"natsRequireSecureTokenTransport":"true"}}`, want: true},
+		{name: "string false", raw: `{"agent":{"natsRequireSecureTokenTransport":"false"}}`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dto clusterDTO
+			require.NoError(t, json.Unmarshal([]byte(tc.raw), &dto))
+			dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+			require.NoError(t, withAgentConfigMapper()(context.Background(), nvidiaiov1.EnvTypeProd, &dto, dest))
+			assert.Equal(t, tc.want, dest.NVCFBackend.Spec.AgentConfig.NATSRequireSecureTokenTransport)
+		})
+	}
+}
+
 func TestAgentConfigMapper_NATSAllowPlaintextTokenAuthFromJSON(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

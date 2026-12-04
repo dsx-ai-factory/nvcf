@@ -30,8 +30,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 )
 
 // staticTokenFetcher returns the same token on every call. Used to verify
@@ -190,19 +196,87 @@ func TestFetcherFailure_SurfacedViaEmptyString(t *testing.T) {
 	assert.Empty(t, jwt)
 }
 
-func TestNewClientWithTokenFetcher_RefusesPlaintextRemoteURL(t *testing.T) {
-	fetcher := &countingFetcher{}
-	_, err := NewClientWithTokenFetcherURLAndHostOverride(context.Background(),
-		"nats://nats.example.test:4222", "", "cluster", fetcher, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "plaintext")
-	assert.Zero(t, fetcher.calls, "token must not be fetched for a refused URL")
+func TestNewClientWithTokenFetcher_PlaintextRemoteURLPolicy(t *testing.T) {
+	const remoteURL = "nats://nats.example.test:4222"
+	errPreFlight := errors.New("stop before connect")
+
+	tests := []struct {
+		name        string
+		policy      TokenTransportPolicy
+		wantRefused bool
+	}{
+		{name: "default warns and continues"},
+		{name: "allow plaintext continues", policy: TokenTransportPolicy{AllowPlaintext: true}},
+		{name: "require secure refuses", policy: TokenTransportPolicy{RequireSecure: true}, wantRefused: true},
+		{
+			name:   "allow plaintext overrides require secure",
+			policy: TokenTransportPolicy{RequireSecure: true, AllowPlaintext: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hook := logtest.NewGlobal()
+			t.Cleanup(hook.Reset)
+			reg := prometheus.NewRegistry()
+			ctx := nvcametrics.WithDefaultMetrics(context.Background(), "nca", "cluster", "group", "v1",
+				nvcametrics.WithRegisterer(reg))
+			m := nvcametrics.FromContext(ctx)
+			t.Cleanup(m.Destroy)
+
+			// The fetcher fails so the constructor stops before dialing NATS.
+			fetcher := &countingFetcher{err: errPreFlight}
+			_, err := NewClientWithTokenFetcherURLAndHostOverride(ctx, remoteURL, "", "cluster", fetcher, tt.policy)
+			require.Error(t, err)
+
+			counter := testutil.ToFloat64(m.NATSPlaintextTokenTransportTotal.WithLabelValues(m.WithDefaultLabelValues()...))
+			var warnings []*log.Entry
+			for _, e := range hook.AllEntries() {
+				if e.Level == log.WarnLevel && strings.Contains(e.Message, "plaintext NATS") {
+					warnings = append(warnings, e)
+				}
+			}
+
+			if tt.wantRefused {
+				assert.Contains(t, err.Error(), "secure token transport is required")
+				assert.Zero(t, fetcher.calls, "token must not be fetched for a refused URL")
+				assert.Zero(t, counter)
+				assert.Empty(t, warnings)
+				return
+			}
+			assert.ErrorIs(t, err, errPreFlight, "the transport check must not refuse the URL")
+			assert.Equal(t, 1, fetcher.calls)
+			assert.Equal(t, float64(1), counter, "one connect must count once")
+			require.Len(t, warnings, 1, "one connect must warn once")
+			assert.Equal(t, "nats.example.test", warnings[0].Data["nats_hosts"])
+			assert.Equal(t, "cluster", warnings[0].Data["cluster_id"])
+		})
+	}
 }
 
-type countingFetcher struct{ calls int }
+func TestNewClientWithTokenFetcher_NoWarningForInClusterPlaintextURL(t *testing.T) {
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	fetcher := &countingFetcher{err: errors.New("stop before connect")}
+	_, err := NewClientWithTokenFetcherURLAndHostOverride(context.Background(),
+		"nats://nats.nats-system.svc.cluster.local:4222", "", "cluster", fetcher,
+		TokenTransportPolicy{RequireSecure: true})
+	require.Error(t, err)
+	assert.Equal(t, 1, fetcher.calls)
+	for _, e := range hook.AllEntries() {
+		assert.NotContains(t, e.Message, "plaintext NATS")
+	}
+}
+
+type countingFetcher struct {
+	calls int
+	err   error
+}
 
 func (f *countingFetcher) FetchToken(context.Context) (string, error) {
 	f.calls++
+	if f.err != nil {
+		return "", f.err
+	}
 	return "token", nil
 }
 
@@ -248,7 +322,7 @@ func TestNewClientWithTokenFetcher_IgnoresAdvertisedServersOverPlaintext(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	qc, err := NewClientWithTokenFetcherURLAndHostOverride(ctx, url, "", "cluster",
-		&staticTokenFetcher{token: "token"}, false)
+		&staticTokenFetcher{token: "token"}, TokenTransportPolicy{})
 	require.NoError(t, err)
 	c := qc.(*client)
 	defer c.nc.Close()

@@ -119,9 +119,14 @@ global:
       # NATS URL: required; set per environment.
       natsURL: ""
       natsHostOverride: ""
-      # Leave unset to use the registration values. When set, true or false
-      # here overrides them. Prefer a tls:// natsURL.
+      # NATS token transport. NVCA sends its cluster identity token to NATS.
+      # By default a plaintext nats:// or ws:// natsURL to a host outside the
+      # cluster is used with a warning. natsRequireSecureTokenTransport: true
+      # refuses it. natsAllowPlaintextTokenAuth: true permits it even then.
+      # Leave these unset to use the registration values. When set, true or
+      # false here overrides them. Prefer a tls:// natsURL.
       # natsAllowPlaintextTokenAuth: false
+      # natsRequireSecureTokenTransport: false
       # Event Ledger URL for the OTel collector. Leave empty when the control
       # plane shares this cluster; the collector then uses the in-cluster
       # Event Ledger Service.

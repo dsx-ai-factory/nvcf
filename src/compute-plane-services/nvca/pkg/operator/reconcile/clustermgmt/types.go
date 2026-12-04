@@ -164,7 +164,8 @@ type agentDTO struct {
 	FunctionDeploymentStagesProdOAuthTokenURL              string `json:"functionDeploymentStagesProdOAuthTokenURL,omitempty"`
 	FunctionDeploymentStagesProdOAuthPublicKeysetEndpoint  string `json:"functionDeploymentStagesProdOAuthPublicKeysetEndpoint,omitempty"`
 
-	NATSAllowPlaintextTokenAuth flexBool `json:"natsAllowPlaintextTokenAuth,omitempty"`
+	NATSAllowPlaintextTokenAuth     flexBool `json:"natsAllowPlaintextTokenAuth,omitempty"`
+	NATSRequireSecureTokenTransport flexBool `json:"natsRequireSecureTokenTransport,omitempty"`
 }
 
 // flexBool is a boolean setting that accepts a YAML or JSON bool or a string

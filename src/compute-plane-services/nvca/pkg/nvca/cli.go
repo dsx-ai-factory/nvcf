@@ -70,6 +70,7 @@ type agentHostOverrides struct {
 	HelmReValServiceHostHeaderOverride string `yaml:"helmReValServiceHostHeaderOverride"`
 	NATSHostOverride                   string `yaml:"NATSHostOverride"`
 	NATSAllowPlaintextTokenAuth        bool   `yaml:"NATSAllowPlaintextTokenAuth"`
+	NATSRequireSecureTokenTransport    bool   `yaml:"NATSRequireSecureTokenTransport"`
 }
 
 func readAgentHostOverrides(configFile string) (agentHostOverrides, error) {
@@ -236,6 +237,7 @@ func newCobraCommand(
 				ImageCredentialHelperImage:          cfg.Agent.ImageCredentialHelperImage,
 				SecretMirrorSourceNamespace:         cfg.Agent.SecretMirrorSourceNamespace,
 				SecretMirrorLabelSelector:           cfg.Agent.SecretMirrorLabelSelector,
+				NATSRequireSecureTokenTransport:     hostOverrides.NATSRequireSecureTokenTransport,
 				K8sTimeConfig: &k8sutil.TimeConfig{
 					MaxRunningTimeout:                         cfg.Workload.MaxRunningTimeout,
 					ModelCacheIdlePeriod:                      cfg.Workload.ModelCacheIdlePeriod,

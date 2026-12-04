@@ -205,18 +205,45 @@ selfManaged:
 `selfManaged.identitySource` is retained for CLI teardown and is not consumed
 by the NVCA Operator chart.
 
-NVCA authenticates to NATS with its projected service account token. NVCA
-refuses to send that token over a plaintext `nats://` or `ws://` URL whose host
-is outside the cluster. Fully qualified in-cluster service names (`*.svc` or
-`*.svc.cluster.local`) and loopback hosts are allowed. Single-label names are
-refused because resolver search domains can send them outside the cluster.
-For a compute plane that reaches NATS through a gateway, use a `tls://` or
-`wss://` `natsURL`. To keep a plaintext gateway URL, set
-`selfManaged.natsAllowPlaintextTokenAuth: true` and accept that the token can
-be read on the network path.
-
 The `template`, `install`, and `apply` targets copy this file into `out/` before
 running Helmfile.
+
+### NATS token transport
+
+NVCA authenticates to NATS with its projected service account token. Anyone who
+can read traffic on the network path can read that token when it is sent over a
+plaintext `nats://` or `ws://` URL. Registration currently writes a `nats://`
+`natsURL`, as in the example above.
+
+NVCA treats a plaintext URL as remote unless its host is a fully qualified
+in-cluster service name (`*.svc` or `*.svc.cluster.local`) or a loopback host.
+Single-label names count as remote because resolver search domains can send
+them outside the cluster. For a remote plaintext URL, NVCA does the following:
+
+| `natsRequireSecureTokenTransport` | `natsAllowPlaintextTokenAuth` | Result |
+| --- | --- | --- |
+| `false` (default) | any | Connects, logs a warning, and increments `nvca_nats_plaintext_token_transport_total`. |
+| `true` | `false` (default) | Refuses to start the NATS client. The agent does not start. |
+| `true` | `true` | Connects, logs a warning, and increments the counter. |
+
+`tls://` and `wss://` URLs are never affected. Use a `tls://` or `wss://`
+`natsURL` for a compute plane that reaches NATS through a gateway, and set
+`natsRequireSecureTokenTransport: true` to make the agent refuse plaintext
+token transport. Set `natsAllowPlaintextTokenAuth: true` only for a compute
+plane that must keep a plaintext gateway URL.
+
+Set these values under `selfManaged` in the registration values, or under
+`global.nvcaOperator.selfManaged` in the compute-plane environment. A value in
+the environment, including `false`, takes precedence. For example, in
+`environments/<environment-name>.yaml`:
+
+```yaml
+global:
+  nvcaOperator:
+    selfManaged:
+      natsURL: "tls://<GATEWAY_ADDR>:4222"
+      natsRequireSecureTokenTransport: true
+```
 
 ## Installing the NVCA Operator
 

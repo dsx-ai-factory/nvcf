@@ -398,6 +398,33 @@ agent:
 	}
 }
 
+func TestConfigMapClient_GetCluster_AgentNATSRequireSecureTokenTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{name: "unset", value: "", want: false},
+		{name: "string true", value: `  natsRequireSecureTokenTransport: "true"`, want: true},
+		{name: "unquoted true", value: `  natsRequireSecureTokenTransport: true`, want: true},
+		{name: "unquoted false", value: `  natsRequireSecureTokenTransport: false`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yamlCfg := `
+clusterId: test-cluster-id
+clusterName: test-cluster
+agent:
+  natsURL: "tls://nats.gateway.example.test:4222"
+` + tc.value + "\n"
+			c := newConfigMapClient(nvidiaiov1.EnvTypeProd, dummyFetcher(yamlCfg, nil), DefaultVaultOAuthClientMountPathTemplate)
+			cluster, err := c.GetCluster(context.Background(), "")
+			require.NoError(t, err)
+			require.NotNil(t, cluster)
+			assert.Equal(t, tc.want, cluster.NVCFBackend.Spec.AgentConfig.NATSRequireSecureTokenTransport)
+		})
+	}
+}
+
 func TestConfigMapClient_GetCluster_LLMRequestRouterAddress(t *testing.T) {
 	yamlWithLLMRequestRouter := `
 clusterId: test-cluster-id

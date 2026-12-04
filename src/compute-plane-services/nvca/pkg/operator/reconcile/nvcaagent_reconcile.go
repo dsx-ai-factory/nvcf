@@ -1471,6 +1471,7 @@ type agentHostOverrides struct {
 	HelmReValServiceHostHeaderOverride string
 	NATSHostOverride                   *string
 	NATSAllowPlaintextTokenAuth        bool
+	NATSRequireSecureTokenTransport    bool
 }
 
 func agentHostOverrideConfig(nb *nvidiaiov1.NVCFBackend, envType nvidiaiov1.EnvType) agentHostOverrides {
@@ -1484,6 +1485,7 @@ func agentHostOverrideConfig(nb *nvidiaiov1.NVCFBackend, envType nvidiaiov1.EnvT
 		HelmReValServiceHostHeaderOverride: reValHost,
 		NATSHostOverride:                   nb.Spec.AgentConfig.NATSHostOverride,
 		NATSAllowPlaintextTokenAuth:        nb.Spec.AgentConfig.NATSAllowPlaintextTokenAuth,
+		NATSRequireSecureTokenTransport:    nb.Spec.AgentConfig.NATSRequireSecureTokenTransport,
 	}
 }
 
@@ -1504,7 +1506,8 @@ func applyAgentHostOverrides(data []byte, hostOverrides agentHostOverrides) ([]b
 	if hostOverrides.ICMSHostHeaderOverride == "" &&
 		hostOverrides.HelmReValServiceHostHeaderOverride == "" &&
 		(hostOverrides.NATSHostOverride == nil || *hostOverrides.NATSHostOverride == "") &&
-		!hostOverrides.NATSAllowPlaintextTokenAuth {
+		!hostOverrides.NATSAllowPlaintextTokenAuth &&
+		!hostOverrides.NATSRequireSecureTokenTransport {
 		return data, nil
 	}
 
@@ -1537,6 +1540,9 @@ func applyAgentHostOverrides(data []byte, hostOverrides agentHostOverrides) ([]b
 	}
 	if hostOverrides.NATSAllowPlaintextTokenAuth {
 		setYAMLBool(agent, "NATSAllowPlaintextTokenAuth", true)
+	}
+	if hostOverrides.NATSRequireSecureTokenTransport {
+		setYAMLBool(agent, "NATSRequireSecureTokenTransport", true)
 	}
 
 	return yamlv3.Marshal(&doc)

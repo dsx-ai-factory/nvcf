@@ -65,12 +65,12 @@ expect() {
     args=(--state-values-set "global.nvcaOperator.selfManaged.${key}=${environment}")
   fi
   local got
-  got="$(render_value "${key}" "${args[@]}")"
+  got="$(render_value "${key}" ${args[@]+"${args[@]}"})"
   test "${got}" = "${want}" ||
     fail "${key}: registration=${registration:-unset} environment=${environment:-unset}: want ${want}, got ${got}"
 }
 
-for key in natsAllowPlaintextTokenAuth; do
+for key in natsAllowPlaintextTokenAuth natsRequireSecureTokenTransport; do
   # The environment leaves the setting unset, so registration values apply.
   expect "${key}" true "" true
   expect "${key}" false "" false

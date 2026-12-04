@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	natsqueue "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/nats"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
@@ -484,4 +485,21 @@ func TestReadAgentHostOverrides_NATSAllowPlaintextTokenAuth(t *testing.T) {
 	got, err = readAgentHostOverrides(path)
 	require.NoError(t, err)
 	assert.False(t, got.NATSAllowPlaintextTokenAuth)
+	assert.False(t, got.NATSRequireSecureTokenTransport)
+}
+
+func TestReadAgentHostOverrides_NATSRequireSecureTokenTransport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agent:\n  NATSRequireSecureTokenTransport: true\n"), 0o600))
+	got, err := readAgentHostOverrides(path)
+	require.NoError(t, err)
+	assert.True(t, got.NATSRequireSecureTokenTransport)
+	assert.False(t, got.NATSAllowPlaintextTokenAuth)
+}
+
+func TestAgentOptions_NATSTokenTransportPolicy(t *testing.T) {
+	assert.Equal(t, natsqueue.TokenTransportPolicy{}, (&AgentOptions{}).natsTokenTransportPolicy())
+	assert.Equal(t,
+		natsqueue.TokenTransportPolicy{RequireSecure: true, AllowPlaintext: true},
+		(&AgentOptions{NATSRequireSecureTokenTransport: true, NATSAllowPlaintextTokenAuth: true}).natsTokenTransportPolicy())
 }

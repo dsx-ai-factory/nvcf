@@ -2737,3 +2737,33 @@ func TestRecordImagePullIssue_BoundsRegistryLabel(t *testing.T) {
 	var nilMetrics *Metrics
 	assert.NotPanics(t, func() { nilMetrics.RecordImagePullIssue("x.example.com") })
 }
+
+func TestRecordNATSPlaintextTokenTransport(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	ctx := WithDefaultMetrics(context.Background(), "nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(reg))
+	m := FromContext(ctx)
+	t.Cleanup(func() { m.Destroy() })
+
+	value := func() (float64, bool) {
+		families, err := reg.Gather()
+		require.NoError(t, err)
+		for _, mf := range families {
+			if mf.GetName() == NATSPlaintextTokenTransportTotalMetricName {
+				require.Len(t, mf.GetMetric(), 1)
+				return mf.GetMetric()[0].GetCounter().GetValue(), true
+			}
+		}
+		return 0, false
+	}
+
+	got, ok := value()
+	require.True(t, ok, "counter must be pre-initialized")
+	assert.Zero(t, got)
+
+	m.RecordNATSPlaintextTokenTransport()
+	got, _ = value()
+	assert.Equal(t, float64(1), got)
+
+	var nilMetrics *Metrics
+	assert.NotPanics(t, func() { nilMetrics.RecordNATSPlaintextTokenTransport() })
+}

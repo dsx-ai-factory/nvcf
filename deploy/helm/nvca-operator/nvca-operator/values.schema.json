@@ -1236,7 +1236,12 @@
                 },
                 "natsAllowPlaintextTokenAuth": {
                     "type": "boolean",
-                    "description": "Allow sending the cluster identity token over plaintext nats:// or ws:// to a NATS host outside the cluster. Use a tls:// or wss:// natsURL instead.",
+                    "description": "Allow sending the cluster identity token over plaintext nats:// or ws:// to a NATS host outside the cluster, even when natsRequireSecureTokenTransport is true. Use a tls:// or wss:// natsURL instead.",
+                    "default": false
+                },
+                "natsRequireSecureTokenTransport": {
+                    "type": "boolean",
+                    "description": "Refuse to send the cluster identity token over plaintext nats:// or ws:// to a NATS host outside the cluster unless natsAllowPlaintextTokenAuth is true. When false, NVCA uses such a URL and logs a warning.",
                     "default": false
                 },
                 "eventLedgerServiceURL": {
