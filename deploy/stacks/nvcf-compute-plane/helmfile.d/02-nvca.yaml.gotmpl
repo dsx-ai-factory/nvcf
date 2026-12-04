@@ -15,6 +15,26 @@ environments:
 ---
 
 {{- /*
+  nvca-operator.natsTokenTransportBool normalizes one NATS token transport
+  setting the way NVCA reads it. Input is a dict with name and value. Output
+  is "true", "false", or "" when value is unset. true, yes, on, 1 and t, and
+  false, no, off, 0, f and the empty string are accepted in any case. Any
+  other value fails the render.
+*/}}
+{{- define "nvca-operator.natsTokenTransportBool" -}}
+{{- if not (kindIs "invalid" .value) -}}
+{{- $v := toString .value | trim | lower -}}
+{{- if has $v (list "true" "yes" "on" "1" "t") -}}
+true
+{{- else if has $v (list "false" "no" "off" "0" "f" "") -}}
+false
+{{- else -}}
+{{- fail (printf "%s must be a boolean (true, false, yes, no, on, off, 1 or 0), got %q" .name (toString .value)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
   nvca-operator.featureGateValues normalizes a selfManaged feature gate list.
   Every gate in the default set below is enabled unless it is already present or
   explicitly disabled by including "-<gate>" in the input. This keeps the
@@ -214,26 +234,41 @@ helmDefaults:
 {{-   $agentMergeConfig = set $agentMergeConfig "cluster" $cluster }}
 {{- end }}
 
-{{- /* natsRequireSecureTokenTransport takes effect only with an NVCA Operator
-       chart and NVCA agent that include it. Older ones drop the setting, so a
-       strict setting would silently do nothing. Fail the render instead. The
-       chart pin is read from the release below, so its version line stays the
-       only place to bump. The first releases that carry the setting are not
-       known yet, so any version newer than these passes. */}}
-{{- $natsRequireSecure := dig "selfManaged" "natsRequireSecureTokenTransport" false $registrationValues }}
-{{- $envNatsRequireSecure := dig "natsRequireSecureTokenTransport" nil $selfManaged }}
-{{- if not (kindIs "invalid" $envNatsRequireSecure) }}
-{{-   $natsRequireSecure = $envNatsRequireSecure }}
+{{- /* NATS token transport settings. Precedence is per key: an environment
+       value, including false, overrides the registration value. Each value
+       is normalized to a boolean the way NVCA reads it, so the chart always
+       receives a boolean, and a value NVCA would reject fails here. */}}
+{{- $natsTokenTransport := dict }}
+{{- range $key := list "natsAllowPlaintextTokenAuth" "natsRequireSecureTokenTransport" }}
+{{-   $registration := include "nvca-operator.natsTokenTransportBool" (dict
+        "name" (printf "selfManaged.%s in the registration values" $key)
+        "value" (dig "selfManaged" $key nil $registrationValues)) }}
+{{-   $environment := include "nvca-operator.natsTokenTransportBool" (dict
+        "name" (printf "global.nvcaOperator.selfManaged.%s" $key)
+        "value" (dig $key nil $selfManaged)) }}
+{{-   $_ := set $natsTokenTransport $key (default $registration $environment) }}
 {{- end }}
-{{- if eq (toString $natsRequireSecure | trim | lower) "true" }}
+
+{{- /* natsRequireSecureTokenTransport takes effect only with an NVCA Operator
+       chart, operator image and NVCA agent that include it. Older ones drop
+       the setting, so a strict setting would silently do nothing. Fail the
+       render instead. The chart pin is read from the release below, so its
+       version line stays the only place to bump. The first releases that
+       carry the setting are not known yet, so any version newer than these
+       passes. An empty operator image tag uses the chart appVersion, and a
+       version that is not semver is not compared. */}}
+{{- if eq (dig "natsRequireSecureTokenTransport" "" $natsTokenTransport) "true" }}
 {{-   $natsTokenTransportMinChartAfter := "1.37.2" }}
 {{-   $natsTokenTransportMinNVCAAfter := "3.19.5" }}
 {{-   $nvcaOperatorChartPin := readFile "02-nvca.yaml.gotmpl" | regexFind "chart: nvcf/helm-nvca-operator\\s+version: *[^\\s]+" | regexFind "[^\\s]+$" }}
 {{-   $nvcaPin := dig "nvcaVersion" "" $selfManaged | toString }}
+{{-   $operatorTag := dig "imageTag" "" $nvcaOp | toString }}
+{{-   $semver := "^v?[0-9]+\\.[0-9]+\\.[0-9]+" }}
 {{-   $chartOK := and $nvcaOperatorChartPin (semverCompare (printf "> %s" $natsTokenTransportMinChartAfter) $nvcaOperatorChartPin) }}
-{{-   $nvcaOK := or (not (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+" $nvcaPin)) (semverCompare (printf "> %s" $natsTokenTransportMinNVCAAfter) $nvcaPin) }}
-{{-   if not (and $chartOK $nvcaOK) }}
-{{-     fail (printf "natsRequireSecureTokenTransport is true, but this stack pins NVCA Operator chart %q and NVCA %q, which ignore it. It needs a chart newer than %s and NVCA newer than %s. Leave it unset until the stack pins NVCA releases that include it." $nvcaOperatorChartPin $nvcaPin $natsTokenTransportMinChartAfter $natsTokenTransportMinNVCAAfter) }}
+{{-   $nvcaOK := or (not (regexMatch $semver $nvcaPin)) (semverCompare (printf "> %s" $natsTokenTransportMinNVCAAfter) $nvcaPin) }}
+{{-   $operatorOK := or (not (regexMatch $semver $operatorTag)) (semverCompare (printf "> %s" $natsTokenTransportMinNVCAAfter) $operatorTag) }}
+{{-   if not (and $chartOK $nvcaOK $operatorOK) }}
+{{-     fail (printf "natsRequireSecureTokenTransport is true, but this stack pins NVCA Operator chart %q, operator image %q and NVCA %q, which ignore it. It needs a chart newer than %s and an operator image and NVCA newer than %s. Leave it unset until the stack pins NVCA releases that include it." $nvcaOperatorChartPin $operatorTag $nvcaPin $natsTokenTransportMinChartAfter $natsTokenTransportMinNVCAAfter) }}
 {{-   end }}
 {{- end }}
 
@@ -309,14 +344,11 @@ releases:
           {{- with dig "natsHostOverride" "" $selfManaged }}
           natsHostOverride: {{ . | quote }}
           {{- end }}
-          {{- /* Each NATS token transport setting is rendered only when the
-                 environment sets it, so a value in the registration values
-                 applies otherwise. An environment value, including false,
-                 overrides the registration values. */}}
+          {{- /* The normalized NATS token transport settings, rendered only
+                 when the environment or the registration values set them. */}}
           {{- range $key := list "natsAllowPlaintextTokenAuth" "natsRequireSecureTokenTransport" }}
-          {{- $value := dig $key nil $selfManaged }}
-          {{- if not (kindIs "invalid" $value) }}
-          {{ $key }}: {{ $value }}
+          {{- with dig $key "" $natsTokenTransport }}
+          {{ $key }}: {{ . }}
           {{- end }}
           {{- end }}
           {{- with dig "eventLedgerServiceURL" "" $selfManaged }}
