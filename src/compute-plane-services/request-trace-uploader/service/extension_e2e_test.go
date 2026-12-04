@@ -410,7 +410,7 @@ func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Metrics: metrics, Listener: health, ExtraListener: extra,
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
@@ -656,5 +656,57 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 	}
 	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"late"`) }) {
 		t.Errorf("exported %v, want the record the cut-off handler queued", exporter.exported())
+	}
+}
+
+// The final flush keeps its part of a short drain even when a cut-off
+// handler overstays its grace: what it queued in time is submitted.
+func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
+	spool, _ := spoolWith(t)
+	task := &queueTask{dir: spool.Dir}
+	started := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		task.add(uploadertest.RequestEnd("early", 1))
+		time.Sleep(1500 * time.Millisecond)
+		task.add(uploadertest.RequestEnd("overstayed", 2))
+	})
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{
+		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+		Exports:         true,
+		MaxBatchFiles:   16,
+	})
+	exporter := newCapture(t, fake)
+	health, _ := listen(t)
+	extra, extraURL := listen(t)
+	uploader := newUploader(t, spool, exporter, service.Options{
+		Listener: health, ExtraListener: extra,
+		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "2s"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	exited := make(chan struct{})
+	go func() { defer close(exited); done <- uploader.Run(ctx) }()
+	// Stop Run and wait for it even when the test fails before it does.
+	t.Cleanup(func() { cancel(); <-exited })
+	posted := blockedPost(t, extraURL+"/hook")
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not start")
+	}
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v", err)
+	}
+	<-posted
+	if n := task.skipped.Load(); n > 0 {
+		t.Errorf("the final flush ran %d times on an ended context", n)
+	}
+	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"early"`) }) {
+		t.Errorf("exported %v, want the record queued within the grace", exporter.exported())
 	}
 }

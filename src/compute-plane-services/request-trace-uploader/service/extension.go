@@ -42,11 +42,13 @@ type Extension struct {
 	// the life of Run. It serves before the spool is opened, so requests
 	// sent while the uploader starts are not lost. When the spool cannot be
 	// opened, it answers 503 from then on, since nothing it took would be
-	// flushed. At shutdown it stops taking requests and lets those in
-	// flight finish, within half the drain timeout, before the final Spool
-	// flush, so the flush and the final intake keep the rest. A request
-	// still running then is cut off, which ends its context; its handler
-	// must then return within a second, or what it adds is not flushed.
+	// flushed; what it took before that is lost. At shutdown it stops
+	// taking requests and lets those in flight finish within the first
+	// half of the drain timeout, before the final Spool flush, so the flush
+	// and the final intake keep the rest. A request still running then is
+	// cut off, which ends its context; its handler must then return within
+	// a second (a quarter of the drain timeout when that is shorter), or
+	// what it adds is not flushed.
 	// One that cannot serve is logged and counted, and the uploader runs
 	// without it. Set both or neither.
 	Addr    string
@@ -157,14 +159,22 @@ func (u *Uploader) serveExtra() (stop func(context.Context), refuse func()) {
 			return
 		}
 		stopped = true
-		if err := server.Shutdown(ctx); err != nil {
-			// Requests still running when ctx ends are cut off, which ends
-			// their contexts, and their handlers get a short grace to
-			// return before the final flush.
+		// Requests still running at the cutoff are cut off, which ends
+		// their contexts, and their handlers get a short grace to return.
+		// The grace comes out of ctx, so the stop ends by its deadline.
+		grace := handlerGrace
+		shutdownCtx := ctx
+		if deadline, ok := ctx.Deadline(); ok {
+			grace = min(grace, time.Until(deadline)/2)
+			var cancel context.CancelFunc
+			shutdownCtx, cancel = context.WithDeadline(ctx, deadline.Add(-grace))
+			defer cancel()
+		}
+		if err := server.Shutdown(shutdownCtx); err != nil {
 			closed.Store(true)
 			_ = server.Close()
 			cutOff()
-			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(handlerGrace))
+			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(grace))
 		}
 		// No request reaches the extension from here on, even one whose
 		// connection got past the server's own shutdown check.

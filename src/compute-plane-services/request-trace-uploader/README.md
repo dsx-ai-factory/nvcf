@@ -360,9 +360,10 @@ extension can set any of:
 - `Addr` and `Handler`: a second HTTP listener, served from startup until
   the drain, before the final spool flush. When the spool cannot be
   opened, it answers `503` from then on, since nothing it took would be
-  flushed. At the drain, requests in flight get half the drain timeout,
-  so the final flush and intake keep the rest; one still running then is
-  cut off and must return within a second.
+  flushed; what it took before that is lost. At the drain, requests in
+  flight get the first half of the drain timeout, so the final flush and
+  intake keep the rest; one still running then is cut off and must return
+  within a second, or a quarter of the drain timeout when that is shorter.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. Each side prefix is a family of complete files, shipped and

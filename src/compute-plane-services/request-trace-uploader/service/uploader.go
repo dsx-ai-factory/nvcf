@@ -484,20 +484,24 @@ func (u *Uploader) Run(ctx context.Context) error {
 		loops.Wait()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		u.stopExtension(flushCtx, flushCtx, stopExtra)
+		listenerCtx, stopListener := context.WithTimeout(flushCtx, 5*time.Second/2)
+		defer stopListener()
+		u.stopExtension(listenerCtx, flushCtx, stopExtra)
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
 	u.health.SetReady(false)
 	u.draining.Store(true)
+	drainStarted := time.Now()
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
 	close(stop)
 	loops.Wait()
 	// The extension's requests finish and its last flush lands before the
-	// final intake, so what they wrote is read. Its requests get half the
-	// drain timeout, so the flush and the final intake keep the rest.
-	listenerCtx, stopListener := context.WithTimeout(work, u.cfg.DrainTimeout/2)
+	// final intake, so what they wrote is read. The listener stops by half
+	// the drain timeout, counted from the drain's start, so the flush and
+	// the final intake keep the rest.
+	listenerCtx, stopListener := context.WithDeadline(work, drainStarted.Add(u.cfg.DrainTimeout/2))
 	u.stopExtension(listenerCtx, work, stopExtra)
 	stopListener()
 	if err := u.drain(work); err != nil && work.Err() == nil {
