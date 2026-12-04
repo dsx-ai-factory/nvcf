@@ -295,13 +295,25 @@ func serviceAccountTokenVolume(name string) corev1.Volume {
 	}}}
 }
 
+// admitServiceAccountToken applies what the ServiceAccount admission
+// plugin does to a pod with token automount on: the default account, and
+// the token volume mounted read-only at the service account path.
+func admitServiceAccountToken(p *corev1.Pod) {
+	p.Spec.ServiceAccountName = "default"
+	p.Spec.Volumes = append([]corev1.Volume{serviceAccountTokenVolume("kube-api-access-x7k2p")}, p.Spec.Volumes...)
+	c := &p.Spec.Containers[0]
+	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+		Name: "kube-api-access-x7k2p", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true,
+	})
+}
+
 // A retry finds the holder as the API server stored it, with the token
 // volume that admission adds; that pod is still this capture's holder.
 func TestMountHolderCreate_ReusesAnAdmittedHolder(t *testing.T) {
 	h := newTestMountHolder(t, "/host")
 	existing := h.Spec()
 	existing.UID = "admitted-uid"
-	existing.Spec.Volumes = append([]corev1.Volume{serviceAccountTokenVolume("kube-api-access-x7k2p")}, existing.Spec.Volumes...)
+	admitServiceAccountToken(existing)
 	if _, err := h.kube.CoreV1().Pods(h.namespace).Create(context.Background(), existing, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -340,6 +352,46 @@ func TestMountHolderCreate_RefusesAForeignPod(t *testing.T) {
 		},
 		"two token volumes": func(p *corev1.Pod) {
 			p.Spec.Volumes = append(p.Spec.Volumes, serviceAccountTokenVolume("kube-api-access-a"), serviceAccountTokenVolume("kube-api-access-b"))
+		},
+		"other image":   func(p *corev1.Pod) { p.Spec.Containers[0].Image = "registry.example/other:1" },
+		"extra command": func(p *corev1.Pod) { p.Spec.Containers[0].Command = []string{"sh", "-c", "sleep infinity"} },
+		"extra args":    func(p *corev1.Pod) { p.Spec.Containers[0].Args = []string{"--and-more"} },
+		"extra mount of the claim": func(p *corev1.Pod) {
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "dest", MountPath: "/elsewhere"})
+		},
+		"claim mounted elsewhere": func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].MountPath = "/elsewhere" },
+		"claim on a subpath":      func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].SubPath = "x" },
+		"token volume mounted elsewhere": func(p *corev1.Pod) {
+			admitServiceAccountToken(p)
+			p.Spec.Containers[0].VolumeMounts[1].MountPath = "/data"
+		},
+		"token volume mounted writable": func(p *corev1.Pod) {
+			admitServiceAccountToken(p)
+			p.Spec.Containers[0].VolumeMounts[1].ReadOnly = false
+		},
+		"init container": func(p *corev1.Pod) {
+			p.Spec.InitContainers = []corev1.Container{{Name: "init", Image: p.Spec.Containers[0].Image}}
+		},
+		"ephemeral container": func(p *corev1.Pod) {
+			p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debug", Image: "busybox"}}}
+		},
+		"privileged container": func(p *corev1.Pod) {
+			privileged := true
+			p.Spec.Containers[0].SecurityContext.Privileged = &privileged
+		},
+		"root pod": func(p *corev1.Pod) {
+			root := int64(0)
+			p.Spec.SecurityContext.RunAsUser = &root
+		},
+		"lifecycle hook": func(p *corev1.Pod) {
+			p.Spec.Containers[0].Lifecycle = &corev1.Lifecycle{PostStart: &corev1.LifecycleHandler{
+				Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "true"}}}}
+		},
+		"host PID":              func(p *corev1.Pod) { p.Spec.HostPID = true },
+		"other service account": func(p *corev1.Pod) { p.Spec.ServiceAccountName = "builder" },
+		"block device": func(p *corev1.Pod) {
+			p.Spec.Containers[0].VolumeDevices = []corev1.VolumeDevice{{Name: "dest", DevicePath: "/dev/x"}}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

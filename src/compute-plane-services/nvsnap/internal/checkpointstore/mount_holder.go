@@ -448,30 +448,72 @@ func (h *MountHolder) foreign(pod *corev1.Pod) string {
 	if !owned {
 		return "not owned by the writer PVC"
 	}
-	if len(pod.Spec.Containers) != 1 {
-		return "not the holder's container"
-	}
 	// Spec has one volume, the writer PVC. Admission adds a service
 	// account token volume when token automount is on; nothing else.
 	dest := want.Spec.Volumes[0].Name
 	var claim *corev1.PersistentVolumeClaimVolumeSource
-	tokens := 0
+	token := ""
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
 		switch {
 		case v.Name == dest:
 			claim = v.PersistentVolumeClaim
-		case isServiceAccountTokenVolume(v):
-			tokens++
+		case token == "" && isServiceAccountTokenVolume(v):
+			token = v.Name
 		default:
 			return "not the holder's volumes"
 		}
 	}
-	if tokens > 1 {
-		return "not the holder's volumes"
-	}
 	if claim == nil || claim.ClaimName != h.rwxPVCName {
 		return "does not mount the writer PVC"
+	}
+	return holderPodMismatch(&pod.Spec, &want.Spec, token)
+}
+
+// serviceAccountMountPath is where admission mounts the token volume.
+const serviceAccountMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// holderPodMismatch compares what runs in a found holder with what Spec
+// makes (want), or returns "". The holder's process sits on the writer
+// volume while the agent copies into it, so it must be the holder's own
+// image, command and privileges. Admission may add only the service
+// account and the read-only mount of the token volume named token.
+func holderPodMismatch(got, want *corev1.PodSpec, token string) string {
+	switch {
+	case len(got.Containers) != 1 || len(got.InitContainers) != 0 || len(got.EphemeralContainers) != 0:
+		return "not the holder's containers"
+	case got.HostPID || got.HostIPC || got.HostNetwork || (got.ShareProcessNamespace != nil && *got.ShareProcessNamespace):
+		return "shares a host or process namespace"
+	case !reflect.DeepEqual(got.SecurityContext, want.SecurityContext):
+		return "not the holder's pod security context"
+	case got.ServiceAccountName != want.ServiceAccountName && got.ServiceAccountName != "default":
+		return "runs as another service account"
+	}
+	c, w := &got.Containers[0], &want.Containers[0]
+	switch {
+	case c.Image != w.Image || !reflect.DeepEqual(c.Command, w.Command) || len(c.Args) != len(w.Args) ||
+		(len(w.Args) > 0 && !reflect.DeepEqual(c.Args, w.Args)):
+		return "not the holder's image and command"
+	case c.Lifecycle != nil:
+		return "has lifecycle hooks"
+	case !reflect.DeepEqual(c.SecurityContext, w.SecurityContext):
+		return "not the holder's container security context"
+	case len(c.VolumeDevices) != 0:
+		return "not the holder's volume mounts"
+	}
+	destMounts, tokenMounts := 0, 0
+	for _, m := range c.VolumeMounts {
+		switch {
+		case m == w.VolumeMounts[0]:
+			destMounts++
+		case token != "" && m == (corev1.VolumeMount{Name: token, MountPath: serviceAccountMountPath, ReadOnly: true}):
+			tokenMounts++
+		default:
+			return "not the holder's volume mounts"
+		}
+	}
+	if destMounts != 1 || tokenMounts > 1 {
+		return "not the holder's volume mounts"
 	}
 	return ""
 }
