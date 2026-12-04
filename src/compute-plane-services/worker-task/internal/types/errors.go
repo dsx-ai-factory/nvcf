@@ -22,7 +22,7 @@ import "errors"
 // Central location for all user facing error messages related to task metadata
 var (
 	ErrInvalidLength                = errors.New("the name key length must be between 1 and 190 characters")
-	ErrInvalidPrefix                = errors.New("the name key must not start with './' or '../'")
+	ErrInvalidPrefix                = errors.New("the name key must not be '.' or '..' or start with './' or '../'")
 	ErrInvalidCharacters            = errors.New("invalid characters found in the name key. Only alphanumeric and !-_.*'() are allowed")
 	ErrDuplicateResultName          = errors.New("duplicate name key between consecutive progress updates")
 	ErrInvalidTaskId                = errors.New("task ID in progress file does not match task ID returned by NVCT")

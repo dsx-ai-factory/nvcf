@@ -20,6 +20,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -42,7 +43,10 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
+
+	"go.uber.org/zap"
 )
 
 const (
@@ -82,55 +86,7 @@ func (w *NVCFWorker) largeResponse(ctx context.Context, work *pb.WorkerInvokeFun
 				err = closeErr
 			}
 		}()
-		writer := zip.NewWriter(pipeWriter)
-
-		// write response to zip
-		var responseFile io.Writer
-		responseFile, err = writer.Create(work.RequestId + ".response")
-		if err != nil {
-			return
-		}
-		_, err = io.Copy(responseFile, body)
-		if err != nil {
-			_ = writer.Close()
-			return
-		}
-
-		// add additional files to zip
-		for _, artifact := range artifacts {
-			var artifactFile *os.File
-			artifactFile, err = os.Open(artifact)
-			if err != nil {
-				_ = writer.Close()
-				return
-			}
-
-			var artifactRelPath string
-			artifactRelPath, err = filepath.Rel(responseDir, artifact)
-			if err != nil {
-				_ = artifactFile.Close()
-				_ = writer.Close()
-				return
-			}
-
-			var artifactWriter io.Writer
-			artifactWriter, err = writer.Create(artifactRelPath)
-			if err != nil {
-				_ = artifactFile.Close()
-				_ = writer.Close()
-				return
-			}
-
-			_, err = io.Copy(artifactWriter, artifactFile)
-			_ = artifactFile.Close()
-			if err != nil {
-				_ = writer.Close()
-				return
-			}
-		}
-
-		err = writer.Close()
-		return
+		return writeResponseZip(pipeWriter, work.RequestId, body, responseDir, artifacts)
 	})
 
 	bufferedZip := bytebufferpool.Get()
@@ -352,6 +308,134 @@ func (w *NVCFWorker) multipartUpload(ctx context.Context, work *pb.WorkerInvokeF
 	}
 	recordUploadStats(uploadStart, meteringEvent, totalSize)
 	return nil
+}
+
+// writeResponseZip writes the response body and the artifacts found in
+// responseDir to out as a zip archive.
+func writeResponseZip(out io.Writer, requestId string, body io.Reader, responseDir string, artifacts []string) (err error) {
+	writer := zip.NewWriter(out)
+
+	// write response to zip
+	var responseFile io.Writer
+	responseFile, err = writer.Create(requestId + ".response")
+	if err != nil {
+		return
+	}
+	_, err = io.Copy(responseFile, body)
+	if err != nil {
+		_ = writer.Close()
+		return
+	}
+
+	// add additional files to zip. The response directory is writable by
+	// the function, so artifacts are read only through an os.Root that
+	// cannot escape it.
+	var root *os.Root
+	if len(artifacts) > 0 {
+		root, err = openArtifactRoot(responseDir)
+		if err != nil {
+			_ = writer.Close()
+			return
+		}
+		defer func() { _ = root.Close() }()
+	}
+	for _, artifact := range artifacts {
+		var artifactRelPath string
+		artifactRelPath, err = filepath.Rel(responseDir, artifact)
+		if err != nil {
+			_ = writer.Close()
+			return
+		}
+
+		var artifactFile *os.File
+		artifactFile, err = openRegularArtifact(root, artifactRelPath)
+		if errors.Is(err, errNotRegularArtifact) {
+			zap.L().Warn("skipping response artifact that is not a regular file",
+				zap.String("req id", requestId),
+				zap.String("artifact", artifactRelPath),
+			)
+			err = nil
+			continue
+		}
+		if err != nil {
+			_ = writer.Close()
+			return
+		}
+
+		var artifactWriter io.Writer
+		artifactWriter, err = writer.Create(artifactRelPath)
+		if err != nil {
+			_ = artifactFile.Close()
+			_ = writer.Close()
+			return
+		}
+
+		_, err = io.Copy(artifactWriter, artifactFile)
+		_ = artifactFile.Close()
+		if err != nil {
+			_ = writer.Close()
+			return
+		}
+	}
+
+	err = writer.Close()
+	return
+}
+
+var errNotRegularArtifact = errors.New("response artifact is not a regular file")
+
+// openArtifactRoot opens responseDir as an os.Root. responseDir itself must be
+// a real directory, not a symlink to one.
+func openArtifactRoot(responseDir string) (*os.Root, error) {
+	before, err := os.Lstat(responseDir)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
+		return nil, fmt.Errorf("response directory %q is not a directory", responseDir)
+	}
+
+	// Opening "<dir>/." fails with ENOTDIR if the directory was swapped for a
+	// FIFO or other file after Lstat, where opening it directly would block.
+	root, err := os.OpenRoot(responseDir + string(os.PathSeparator) + ".")
+	if err != nil {
+		return nil, err
+	}
+
+	// Reject a directory swapped for a symlink between Lstat and OpenRoot.
+	opened, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !os.SameFile(before, opened) {
+		_ = root.Close()
+		return nil, fmt.Errorf("response directory %q changed while opening", responseDir)
+	}
+
+	return root, nil
+}
+
+// openRegularArtifact opens name inside root. The open is non-blocking so a
+// FIFO cannot stall the worker, and the opened descriptor must be a regular
+// file; otherwise errNotRegularArtifact is returned.
+func openRegularArtifact(root *os.Root, name string) (*os.File, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %s", errNotRegularArtifact, name)
+	}
+
+	return f, nil
 }
 
 func abortUpload(ctx context.Context, resp *s3.CreateMultipartUploadOutput, client *s3.Client) error {

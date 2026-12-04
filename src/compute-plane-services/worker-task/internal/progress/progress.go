@@ -484,7 +484,7 @@ func isValidProgressName(input string) error {
 		return types.ErrInvalidLength
 	}
 
-	if strings.HasPrefix(input, "./") || strings.HasPrefix(input, "../") {
+	if input == "." || input == ".." || strings.HasPrefix(input, "./") || strings.HasPrefix(input, "../") {
 		return types.ErrInvalidPrefix
 	}
 
