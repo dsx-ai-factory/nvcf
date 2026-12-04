@@ -1868,7 +1868,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         for (int j = i; j < n_fexps; j++)
             if (!memcmp(fexps[j].fh.data, old.data, sizeof(old.data))) fexps[j].fh = nf;
     }
-    char rq[160] = "";
+    char rq[512] = "";
     if (r == CUDA_SUCCESS && ibv_devices() > 0 && ibv.restore(rq, sizeof(rq)) < 0) {
         snprintf(reply, n, "%s", rq);  /* GPU memory is back: NCCL's registrations of it now */
         r = CUDA_ERROR_UNKNOWN;
