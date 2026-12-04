@@ -53,12 +53,12 @@ public class JwkSetService {
                          JwksUrlPolicy jwksUrlPolicy) {
         this.telemetryComponents = telemetryComponents;
         this.jwksUrlPolicy = jwksUrlPolicy;
-        // Connect only to addresses the policy accepted when the name was resolved, and check
-        // the address of every connection, which also covers IP literals the resolver never sees.
+        // Check the address of every connection the client opens, whatever its (asynchronous)
+        // resolver returned and including IP literals, so a name that resolves differently
+        // after the pre-check cannot reach a blocked address.
         var connectGuard = new ConnectAddressGuard(jwksUrlPolicy);
         this.webClient = webClientBuilder
                 .clientConnector(new ReactorClientHttpConnector(HttpClient.create()
-                        .resolver(new PinnedAddressResolverGroup(jwksUrlPolicy))
                         .doOnChannelInit((observer, channel, remoteAddress) ->
                                 channel.pipeline().addFirst(connectGuard))))
                 .build();

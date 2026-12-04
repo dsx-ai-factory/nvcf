@@ -26,8 +26,9 @@ import java.net.SocketAddress;
 
 /**
  * Checks the address of every connection the JWKS client opens against {@link JwksUrlPolicy}.
- * The client does not call its resolver for an IP literal, which it parses itself, so this is
- * the check that covers literals; for names it repeats the resolver's check.
+ * It sees the address actually connected to, whether the client's resolver returned it or the
+ * client parsed an IP literal itself, so it pins connections to allowed addresses without a
+ * custom resolver. The check compares bytes and does not block the event loop.
  */
 @ChannelHandler.Sharable
 final class ConnectAddressGuard extends ChannelOutboundHandlerAdapter {

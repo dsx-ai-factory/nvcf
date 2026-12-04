@@ -45,9 +45,9 @@ import org.springframework.stereotype.Component;
  * <p>Addresses are compared by their bytes, so alternate textual forms do not matter. A host
  * with an IPv6 zone ID is rejected, and so is a host that does not resolve: the client parses
  * IP literals itself, so a literal the JDK cannot parse must not pass unchecked.
- * {@link #resolveAllowed} is also used as the JWKS client's DNS resolver, so the connection
- * goes to an address that passed this check, and {@link ConnectAddressGuard} checks the
- * address of every connection the client opens, including literals that skip the resolver.
+ * This pre-check runs off the event loop before each fetch. {@link ConnectAddressGuard} then
+ * applies {@link #allows} to the address of every connection the JWKS client opens, so a name
+ * that resolves differently later (DNS rebinding) cannot reach a blocked address either.
  */
 @Slf4j
 @Component

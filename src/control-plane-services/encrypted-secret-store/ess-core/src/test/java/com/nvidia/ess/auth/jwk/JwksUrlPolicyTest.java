@@ -184,21 +184,42 @@ class JwksUrlPolicyTest {
     void jwkSetServiceConnectsOnlyToTheCheckedAddress() throws Exception {
         var hits = new AtomicInteger();
         var server = server(hits, false);
-        var lookups = new AtomicInteger();
         try {
-            // The first lookup (the pre-check) returns a public address; any later lookup, as
-            // a rebinding name would, returns loopback. The connection must not use it.
+            // The pre-check sees a public address, but the client's own lookup of the name,
+            // as a rebinding name would, gives loopback. The connection must not use it.
             var service = service(new JwksUrlPolicy(false, host -> new InetAddress[] {
-                    lookups.getAndIncrement() == 0
-                            ? InetAddress.getByName("10.255.255.1")
-                            : InetAddress.getByName("127.0.0.1")}));
+                    InetAddress.getByName("10.255.255.1")}));
 
             StepVerifier.create(service.loadJWKSet(
                             "http://localhost:" + server.getAddress().getPort() + "/jwks"))
                     .expectError(UnauthorizedException.class)
                     .verify(Duration.ofSeconds(20));
             org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
-            org.assertj.core.api.Assertions.assertThat(lookups.get()).isGreaterThan(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void jwkSetServiceDoesNotLookUpHostsOnTheEventLoop() throws Exception {
+        var hits = new AtomicInteger();
+        var server = server(hits, false);
+        var lookupThreads = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        try {
+            var service = service(new JwksUrlPolicy(true, host -> {
+                lookupThreads.add(Thread.currentThread().getName());
+                return InetAddress.getAllByName(host);
+            }));
+
+            StepVerifier.create(service.loadJWKSet(
+                            "http://localhost:" + server.getAddress().getPort() + "/jwks"))
+                    .expectNextCount(1)
+                    .verifyComplete();
+            org.assertj.core.api.Assertions.assertThat(hits.get()).isOne();
+            org.assertj.core.api.Assertions.assertThat(lookupThreads)
+                    .isNotEmpty()
+                    .allSatisfy(name -> org.assertj.core.api.Assertions.assertThat(name)
+                            .startsWith("boundedElastic"));
         } finally {
             server.stop(0);
         }
