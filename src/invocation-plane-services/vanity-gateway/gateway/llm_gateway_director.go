@@ -28,10 +28,8 @@ import (
 	"time"
 
 	config "ai-api-gateway-service/gateway_config"
-	"ai-api-gateway-service/middleware"
 
 	"go.opentelemetry.io/otel/trace"
-	"go.uber.org/zap"
 )
 
 // LLMGatewayDirector proxies vanity routes to the LLM Gateway without altering
@@ -142,13 +140,11 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	if rewrite := target.HideFunctionID; rewrite != nil {
 		modify := proxy.ModifyResponse
 		proxy.ModifyResponse = func(resp *http.Response) error {
-			if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
-				zap.L().Warn(errEncodedLLMResponse.Error(), append(
-					middleware.TraceFields(request.Context()),
-					zap.String("content_encoding", encoding),
-					zap.String("function_id", rewrite.FunctionID),
-				)...)
-				return errEncodedLLMResponse
+			for _, encoding := range resp.Header.Values("Content-Encoding") {
+				if encoding != "" && !strings.EqualFold(encoding, "identity") {
+					// writeProxyError logs this once and answers 502.
+					return fmt.Errorf("%w: content-encoding %q, function %s", errEncodedLLMResponse, encoding, rewrite.FunctionID)
+				}
 			}
 			resp.Body = newFunctionIDFilter(resp.Body, rewrite.FunctionID, rewrite.PublicModel)
 			resp.ContentLength = -1

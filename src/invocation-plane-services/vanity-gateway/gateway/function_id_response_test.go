@@ -20,16 +20,20 @@ package gateway
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
+	"time"
 
 	config "ai-api-gateway-service/gateway_config"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const routedModelJSON = `"model":"` + llmFunctionID + "/" + publicModel + `"`
@@ -142,9 +146,12 @@ func TestOpenAIDirector_HideFunctionIDEncodedIs502(t *testing.T) {
 func TestOpenAIDirector_HideFunctionIDDropsAcceptEncoding(t *testing.T) {
 	entry := llmModelEntry()
 	entry.CustomHeaders = config.CustomHeaders{"Accept-Encoding": "br"}
-	_, upstream := serveHidden(t, hiddenMappings(entry), nil, http.Header{"Accept-Encoding": {"br"}})
+	rec, upstream := serveHidden(t, hiddenMappings(entry), func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("{" + routedModelJSON + "}"))
+	}, http.Header{"Accept-Encoding": {"br"}})
 
 	assert.NotContains(t, upstream.headers.Get("Accept-Encoding"), "br")
+	assert.NotContains(t, rec.Body.String(), llmFunctionID)
 }
 
 func TestOpenAIDirector_HideFunctionIDSkipsAnthropicMessages(t *testing.T) {
@@ -168,9 +175,89 @@ func TestOpenAIDirector_HideFunctionIDSkipsAnthropicMessages(t *testing.T) {
 func TestOpenAIDirector_HideFunctionIDOffUnchanged(t *testing.T) {
 	upstreamBody := "data: {" + routedModelJSON + "}\n\n"
 	rec, upstream := serveHidden(t, llmMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(upstreamBody)))
 		_, _ = w.Write([]byte(upstreamBody))
 	}, http.Header{"Accept-Encoding": {"br"}})
 
 	assert.Equal(t, upstreamBody, rec.Body.String())
+	assert.Equal(t, strconv.Itoa(len(upstreamBody)), rec.Header().Get("Content-Length"))
 	assert.Equal(t, "br", upstream.headers.Get("Accept-Encoding"))
+}
+
+func TestOpenAIDirector_HideFunctionIDEncodedAnyValueIs502(t *testing.T) {
+	rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
+		w.Header()["Content-Encoding"] = []string{"identity", "br"}
+		_, _ = w.Write([]byte("{" + routedModelJSON + "}"))
+	}, nil)
+
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.NotContains(t, rec.Body.String(), llmFunctionID)
+}
+
+func TestOpenAIDirector_HideFunctionIDEncodedLogsOnce(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+	serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "br")
+	}, nil)
+
+	entries := logs.All()
+	require.Len(t, entries, 1)
+	logged := entries[0].ContextMap()["error"]
+	assert.Contains(t, logged, `"br"`)
+	assert.Contains(t, logged, llmFunctionID)
+}
+
+func TestOpenAIDirector_HideFunctionIDDecodesGzip(t *testing.T) {
+	rec, upstream := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "gzip", r.Header.Get("Accept-Encoding"))
+		w.Header().Set("Content-Encoding", "gzip")
+		zw := gzip.NewWriter(w)
+		_, _ = zw.Write([]byte("{" + routedModelJSON + "}"))
+		_ = zw.Close()
+	}, http.Header{"Accept-Encoding": {"br"}})
+
+	assert.Equal(t, "gzip", upstream.headers.Get("Accept-Encoding"))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, `{"model":"`+publicModel+`"}`, rec.Body.String())
+}
+
+// flushedUpstream writes each part as its own flushed chunk, then, if
+// breakAfter, drops the connection without finishing the response.
+func flushedUpstream(parts []string, breakAfter bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, part := range parts {
+			_, _ = w.Write([]byte(part))
+			w.(http.Flusher).Flush()
+			time.Sleep(time.Millisecond)
+		}
+		if breakAfter {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		}
+	}
+}
+
+func TestOpenAIDirector_HideFunctionIDSplitAcrossUpstreamWrites(t *testing.T) {
+	for _, event := range []string{
+		"data: {" + routedModelJSON + "}\n\n",
+		`data: {"model":"` + llmFunctionID + `\/` + publicModel + `"}` + "\n\n",
+	} {
+		for i := 1; i < len(event); i++ {
+			rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), flushedUpstream([]string{event[:i], event[i:]}, false), nil)
+			require.Equal(t, `data: {"model":"`+publicModel+`"}`+"\n\n", rec.Body.String(), "split at %d", i)
+		}
+	}
+}
+
+func TestOpenAIDirector_HideFunctionIDMidStreamErrorNoPartialID(t *testing.T) {
+	for i := 1; i < len(llmFunctionID); i++ {
+		rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()),
+			flushedUpstream([]string{"data: ok\n\ndata: " + llmFunctionID[:i]}, true), nil)
+		assert.NotContains(t, rec.Body.String(), llmFunctionID[:i], "partial ID of length %d", i)
+		assert.Contains(t, rec.Body.String(), "data: ok\n\n")
+	}
 }
