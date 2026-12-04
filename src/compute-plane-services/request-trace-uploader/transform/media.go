@@ -109,8 +109,12 @@ type MediaDecision struct {
 	Attach func(record *jsonvalue.Value, headers []*jsonvalue.Value) bool
 	// Done is called once the journal records the record's segment as
 	// prepared or empty, from one goroutine at a time. It is not called for
-	// a segment that holds, fails or is quarantined, so a decider counts
-	// each record once there.
+	// a segment that holds, fails or is quarantined, so a process calls it
+	// at most once per record. A later process can prepare a segment again
+	// when the settings it was prepared under changed and it was not yet
+	// sent, and calls it again then; a decider that must act once across
+	// restarts keeps its own record, keyed on an id it reads from the
+	// record in Decide, such as the request id.
 	Done func()
 }
 
