@@ -66,7 +66,9 @@ An instance resumed after a failed capture was left half dead.
    `--leave-running`, and its pods are deleted. Their controllers replace them,
    and the webhook admits the replacements as the restore's placeholders: the
    instance comes back by restoring from its own capture. The restore's time
-   namespace hides the gap, as for any restore.
+   namespace hides the gap, as for any restore. A namespace group's capture
+   (below) is the exception: no restore of it is built yet, so its
+   replacements are admitted as they are today and do not restore from it.
 3. **A capture is published only once it has served.** The group record is
    `verifying` (with `sourceNamespace`) until a restore of it serves: only the
    replacement pods of the captured instance restore from it. Restored
@@ -78,7 +80,9 @@ An instance resumed after a failed capture was left half dead.
    engine exits, fails the verification: the checkpoints are blocked and the
    configuration starts cold (and may be captured again); a bad checkpoint
    never reaches scale-out. A restore whose pods are deleted before it serves
-   leaves the capture `verifying`, for the namespace's next restore.
+   leaves the capture `verifying`, for the namespace's next restore. A
+   namespace group's record stays `verifying`: nothing restores from it yet
+   (below).
 4. **A capture that fails after the instance stopped replaces it cold.** No
    instance is ever resumed from a stopped state.
 5. **Defense in depth.** The kubelet still probes during the freeze, so the
@@ -95,7 +99,9 @@ Large engine buffers in deleted shared-memory files (a vLLM CPU KV-cache tier,
 ## Cost
 
 The first instance of a configuration is out of service for the capture and
-one restore, once per configuration. It should be captured before traffic is
+one restore, once per configuration (a namespace group, below, for the
+capture only: it is not restored yet, and its replacements start as they do
+today). It should be captured before traffic is
 routed to it (or drained first); its in-flight requests fail otherwise.
 
 ## Scaling groups of several replicas
@@ -134,9 +140,16 @@ use NIXL, and they run more than one role (prefill and decode):
 - The group is every GPU pod of the namespace, ordered by PodClique and the
   pod's index in it, with the companions their connections find. The rules
   above for several replicas do not apply to it: it is every replica.
-- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group), else
-  the first pod in that order. Only the leader captures. The other GPU pods
-  stay held until it decides and start no capture of their own.
+- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group); with
+  none, a prefill scaling group's rank 0, even if another pod comes first in
+  that order; the first pod in that order only when no pod is rank 0 of a
+  scaling group (`namespaceInstanceGroup`). Only the leader captures. The
+  other GPU pods stay held until it decides and start no capture of their
+  own.
+- While the namespace does not qualify yet but a PodClique with GPUs runs
+  fewer pods than it wants (its other roles not created yet), its GPU pods
+  are not decided as lone pods: they stay held until it is whole, or for at
+  most 10 minutes after each is warm (`namespaceGroupPending`).
 - The capture waits until every PodClique with GPUs runs all its pods, Ready,
   for at most 10 minutes after the leader is warm; then every pod of the group
   is released and serves cold. It checks again just before the hold that the
@@ -147,7 +160,8 @@ use NIXL, and they run more than one role (prefill and decode):
 - The record is keyed by the GPU ranks' configurations, so a new instance of
   a configuration already captured (or being captured) is not held again. It
   says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
-  `<PodClique>/<index>`) and keeps the companions' configurations.
+  `<PodClique>/<index>`) and keeps the companions' configurations. Other
+  slots or companions are another configuration: the record is replaced.
 
 Restoring such a group is not built yet, so the switch stays off outside test
 clusters. Until it is, the capture writes its own record only: no alias from a
