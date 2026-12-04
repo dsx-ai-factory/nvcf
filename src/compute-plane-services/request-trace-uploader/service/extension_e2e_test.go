@@ -373,6 +373,9 @@ func TestAQueuedRecordIsWrittenWhileABackendCallHoldsTheDrain(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
 	waitFor(t, "the submit to hang", func() bool { return fake.SubmitCalls() == 1 })
+	// The flush loop's first flush has run, so only the final flush can
+	// write what the request queues.
+	waitFor(t, "the first flush", func() bool { return task.flushes.Load() == 1 })
 	resp, err := http.Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
@@ -587,15 +590,23 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 }
 
 // An uploader whose journal cannot be read never takes an extension
-// request, since nothing it took would be flushed: every request gets a
-// 503 without reaching the handler, and a stop ends Run promptly.
+// request, since nothing it took would be flushed: a request sent while
+// startup still waits gets a 503 without reaching the handler, and so does
+// one after startup failed. A stop then ends Run promptly.
 func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
-	segments := filepath.Join(spool.Dir, "request-trace-uploader-state", "segments")
-	if err := os.MkdirAll(segments, 0o750); err != nil {
+	state := filepath.Join(spool.Dir, "request-trace-uploader-state")
+	// Another holder keeps startup waiting before it reads the journal, so
+	// the first request is sent before startup fails. The journal is made
+	// unreadable once that holder has read it.
+	holder, err := journalfs.Open(context.Background(), journalfs.Config{
+		SpoolDir: spool.Dir, StateDir: state, Holder: "old-uploader", LockWait: time.Second,
+	}, journalfs.Options{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(segments, "no-segment-name.json"), []byte("{"), 0o600); err != nil {
+	t.Cleanup(func() { _ = holder.Close() })
+	if err := os.WriteFile(filepath.Join(state, "segments", "no-segment-name.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var started atomic.Bool
@@ -606,7 +617,7 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
 		Listener: health, ExtraListener: extra,
 		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
@@ -614,16 +625,28 @@ func TestAnExtensionRefusesRequestsWhileTheUploaderCannotStart(t *testing.T) {
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "liveness", func() bool { return statusOf(base+"/livez") == http.StatusOK })
-	for range 3 {
+	post := func(when string) {
+		t.Helper()
 		resp, err := (&http.Client{Timeout: 5 * time.Second}).Post(extraURL+"/hook", "application/json", strings.NewReader("{}"))
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("%s: %v", when, err)
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusServiceUnavailable || started.Load() {
-			t.Fatalf("status %d, reached the handler %v; want 503 from an uploader that cannot start", resp.StatusCode, started.Load())
+			t.Fatalf("%s: status %d, reached the handler %v; want 503", when, resp.StatusCode, started.Load())
 		}
 	}
+	post("while startup waits")
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The uploader names itself in the lock file when it takes the lock,
+	// just before it reads the journal.
+	waitFor(t, "the uploader to take the lock", func() bool {
+		owner, err := os.ReadFile(filepath.Join(state, "lock"))
+		return err == nil && len(owner) > 0 && !strings.Contains(string(owner), "old-uploader")
+	})
+	post("after startup failed")
 	cancel()
 	select {
 	case err := <-done:
@@ -642,6 +665,7 @@ type queueTask struct {
 	dir     string
 	mu      sync.Mutex
 	pending []string
+	flushes atomic.Int32
 	skipped atomic.Int32
 }
 
@@ -656,6 +680,7 @@ func (q *queueTask) Sweep(context.Context) error { return nil }
 func (q *queueTask) Flush(ctx context.Context) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	defer q.flushes.Add(1)
 	if len(q.pending) == 0 {
 		return nil
 	}

@@ -4,6 +4,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"testing"
@@ -46,5 +47,37 @@ func TestStatusWriterFlushReturnsTheWritersResult(t *testing.T) {
 				t.Fatalf("class = %q, want %q", got, tc.wantClass)
 			}
 		})
+	}
+}
+
+// The extension's gate admits nothing once the stop request ends, whether
+// it opens after that or was open before, and never reopens once closed.
+func TestRequestGateAdmitsNothingOnceTheStopRequestEnds(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	late := &requestGate{stop: ended}
+	late.open()
+	if late.enter() {
+		t.Error("a gate opened after the stop request admitted a request")
+	}
+
+	stop, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	open := &requestGate{stop: stop}
+	open.open()
+	if !open.enter() {
+		t.Fatal("an open gate refused a request")
+	}
+	open.leave()
+	cancel()
+	if open.enter() {
+		t.Error("an open gate admitted a request after the stop request")
+	}
+
+	closed := &requestGate{stop: context.Background()}
+	closed.closeAndWait(0)
+	closed.open()
+	if closed.enter() {
+		t.Error("a closed gate reopened")
 	}
 }

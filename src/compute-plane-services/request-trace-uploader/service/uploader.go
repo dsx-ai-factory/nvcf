@@ -392,7 +392,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}
 	// Health binds first, so an extension address that overlaps it fails
 	// as an extension listener does, never health.
-	admitExtra, stopExtra := u.serveExtra()
+	admitExtra, stopExtra := u.serveExtra(ctx)
 	server := newHTTPServer(u.cfg.HealthAddr, u.Handler())
 	serveErr := make(chan error, 1)
 	go func() {

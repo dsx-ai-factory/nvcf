@@ -40,9 +40,11 @@ type Extension struct {
 	MediaDecisions func(map[redact.Decision]int)
 	// Addr and Handler serve a second HTTP listener, apart from health, for
 	// the life of Run. Its handler is reached only while the spool is held
-	// and the uploader is not stopping: until the spool is open, and from
-	// the stop request on, a request gets 503, so every request the handler
-	// takes is followed by a Spool flush. At the stop request it stops
+	// and the uploader is not stopping: a request that arrives before the
+	// spool is open, or after the stop request, gets 503, and the listener
+	// closes soon after the stop request. So when Spool is set, a Flush
+	// call follows every request the handler takes; whether that write
+	// succeeds is the task's. At the stop request it stops
 	// taking requests and lets those in flight finish within the first half
 	// of the drain timeout, while the pipeline's work in progress ends
 	// apart from it. A request still running then is cut off, which ends
@@ -96,11 +98,12 @@ func checkExtension(cfg config.Config, ext Extension) error {
 }
 
 // serveExtra starts the extension's listener, if it has one. It answers
-// 503 until admit is called. It returns that function, which does nothing
-// once stop began, and the function that stops the listener: it refuses
-// new requests at once and waits, within ctx, for those in flight. A
-// listener that cannot serve is logged and counted.
-func (u *Uploader) serveExtra() (admit func(), stop func(context.Context)) {
+// 503 until admit is called, and again once stopReq ends or stop begins.
+// It returns admit, which does nothing after either, and the function
+// that stops the listener: it refuses new requests at once and waits,
+// within ctx, for those in flight. A listener that cannot serve is logged
+// and counted.
+func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(context.Context)) {
 	if u.ext.Handler == nil {
 		return func() {}, func(context.Context) {}
 	}
@@ -113,7 +116,7 @@ func (u *Uploader) serveExtra() (admit func(), stop func(context.Context)) {
 			return func() {}, func(context.Context) {}
 		}
 	}
-	gate := &requestGate{}
+	gate := &requestGate{stop: stopReq}
 	// closed is set when the listener's stop deadline passes, just before
 	// the server closes the connections of requests still running. A
 	// handler that returns without writing from then on is counted as an
@@ -306,6 +309,9 @@ func (u *Uploader) flushSpool(ctx context.Context) error {
 // closes, and counts those admitted and not yet returned. It never opens
 // again once closed.
 type requestGate struct {
+	// stop is the uploader's stop request; once it ends, nothing is
+	// admitted, whether or not the listener has begun to stop.
+	stop   context.Context
 	mu     sync.Mutex
 	opened bool
 	closed bool
@@ -321,7 +327,7 @@ func (g *requestGate) open() {
 func (g *requestGate) enter() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.opened || g.closed {
+	if !g.opened || g.closed || g.stop.Err() != nil {
 		return false
 	}
 	g.active++

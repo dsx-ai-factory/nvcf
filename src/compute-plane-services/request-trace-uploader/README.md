@@ -264,7 +264,8 @@ Rate, errors and duration of the export path:
   when the handler panicked, or returned without writing anything once the
   listener's part of the drain timeout ran out and it began closing its
   connections), including the `503` a request gets until the uploader
-  holds the spool, while it cannot start, and from SIGTERM on. A request whose handler takes over the connection
+  holds the spool, while it cannot start, and after SIGTERM until the
+  listener closes. A request whose handler takes over the connection
   before sending a status, and then returns without a panic, is not
   counted.
 
@@ -361,18 +362,20 @@ extension can set any of:
   was sent, and `Done` runs again then; an effect that must happen once
   keys on an id from the record, such as the request id.
 - `Addr` and `Handler`: a second HTTP listener. Its handler is reached
-  only while the uploader holds the spool and is not stopping; until the
-  spool is open, while it cannot be opened, and from SIGTERM on, a request
-  gets `503`, so every request the handler takes is followed by a spool
-  flush. On a normal start that wait is milliseconds; it is longer while
-  another uploader holds the spool lock. At SIGTERM, requests in flight get
+  only while the uploader holds the spool and is not stopping: a request
+  that arrives before the spool is open, while it cannot be opened, or
+  after SIGTERM gets `503`, and the listener closes soon after SIGTERM. So
+  with `Spool` set, a flush follows every request the handler takes. On a
+  normal start that wait is milliseconds; it is longer while another
+  uploader holds the spool lock. At SIGTERM, requests in flight get
   the first half of the drain timeout, while work in progress finishes
   apart from them; one still running then is cut off and must return
   promptly: it gets up to a second, less when little of the listener's
   half is left, and what it adds after that is not flushed. The final
   spool flush follows, before the final intake, without waiting for a
   backend call in progress. A `2xx` means a flush will run, not that the
-  data is on disk: a crash before the next flush loses it.
+  data is on disk: a crash before the next flush, or a flush that fails,
+  loses it.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. Each side prefix is a family of complete files, shipped and

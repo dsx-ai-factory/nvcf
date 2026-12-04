@@ -144,8 +144,9 @@ const (
 	// 5xx, or error when the handler panicked, or returned without writing
 	// anything once the listener's part of the drain timeout ran out and it
 	// began closing its connections), including the 503 a request gets
-	// until the uploader holds the spool, while it cannot start, and from
-	// the stop request on: the rate, errors and duration of that path. A request whose handler takes over the connection before
+	// until the uploader holds the spool, while it cannot start, and after
+	// the stop request until the listener closes: the rate, errors and
+	// duration of that path. A request whose handler takes over the connection before
 	// sending a status, and then returns without a panic, is not counted.
 	ExtraListenerRequests        = "extra_listener_requests"
 	ExtraListenerRequestDuration = "extra_listener_request.duration"
