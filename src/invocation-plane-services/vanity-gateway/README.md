@@ -1245,7 +1245,8 @@ the same value. Some non-2xx responses are not labeled and have no header (route
 mean the response was successful or came from the upstream. Any
 `NVCF-Error-Source` header sent by the upstream is removed first. Shadow replays
 never set this error-origin label. Their telemetry context and metric labeler
-are isolated from the primary request. Status codes and bodies are unchanged.
+are isolated from the primary request. The label itself does not change status
+codes or bodies.
 Because the metric label set depends on the response status, the label values
 cannot be pre-initialized on the first scrape.
 
