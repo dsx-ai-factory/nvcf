@@ -258,20 +258,22 @@ func TestDrainDoesNotEndOnQuietWhileTheSpoolCannotBeScanned(t *testing.T) {
 func TestDrainKeepsTheFinalPassTimeWhenASubmitStallsAtTheEndOfTheWait(t *testing.T) {
 	logs := captureLogs(t)
 	spool, fake, _, _, done := startDrainingWith(t, map[string]string{
-		config.EnvDrainTimeout: "6s",
-		config.EnvDrainQuiet:   "2s",
-		config.EnvDrainMinWait: "3s",
+		config.EnvDrainTimeout: "9s",
+		config.EnvDrainQuiet:   "3s",
+		config.EnvDrainMinWait: "5500ms",
 	})
 	// The next create stalls until its context ends.
 	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
 
-	// The wait for quiet ends 4 s after SIGTERM. This roll, inside the
-	// minimum wait, restarts the quiet window, so the wait runs to that
-	// deadline, and its round at about 3 s starts the stalled create.
-	time.Sleep(2500 * time.Millisecond)
+	// The wait for quiet ends 6 s after SIGTERM. A roll between 3 s and
+	// the 5.5 s minimum wait restarts the quiet window too late for it to
+	// end the wait on quiet, so the wait runs to its deadline; the roll at
+	// 4.25 s leaves 1.25 s either side.
+	time.Sleep(4250 * time.Millisecond)
 	stalled := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stalled", 2)).Bytes())
-	// This segment closes while that create stalls.
-	time.Sleep(time.Second)
+	// The wait's next round starts the stalled create; this segment closes
+	// while it stalls.
+	waitFor(t, "the stalled create", func() bool { return fake.SubmitCalls() == 2 })
 	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("during-the-stall", 3)).Bytes())
 	waitRun(t, done, 15*time.Second)
 
