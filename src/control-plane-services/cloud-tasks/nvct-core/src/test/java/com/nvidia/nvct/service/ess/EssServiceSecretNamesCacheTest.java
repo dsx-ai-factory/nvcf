@@ -42,7 +42,7 @@ import tools.jackson.databind.node.StringNode;
 // Unit tests for the task secret names cache in EssService.
 class EssServiceSecretNamesCacheTest {
 
-    private static final String CACHE_NAME = "nvctTaskSecretNames";
+    private static final String TASK_SECRET_NAMES_CACHE = "nvctTaskSecretNames";
     private static final UUID TASK_ID = UUID.fromString("22222222-0000-0000-0000-000000000001");
     private static final Set<SecretDto> SECRETS = Set.of(
             SecretDto.builder().name("NEW_SECRET").value(new StringNode("value")).build());
@@ -71,10 +71,18 @@ class EssServiceSecretNamesCacheTest {
         verify(essClient, times(1)).getSecretNames(TASK_ID);
     }
 
-    @Test
-    void doesNotCacheMissingSecretNamesSoNextReadRetriesEss() {
+    static Stream<Arguments> missingSecretNames() {
+        return Stream.of(
+                Arguments.of("absent", Optional.<Set<String>>empty()),
+                Arguments.of("empty", Optional.of(Set.<String>of())));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("missingSecretNames")
+    void doesNotCacheMissingSecretNamesSoNextReadRetriesEss(
+            String name, Optional<Set<String>> missing) {
         when(essClient.getSecretNames(TASK_ID))
-                .thenReturn(Optional.empty())
+                .thenReturn(missing)
                 .thenReturn(Optional.of(Set.of("A")));
 
         var first = essService.getSecretNames(TASK_ID);
@@ -143,6 +151,6 @@ class EssServiceSecretNamesCacheTest {
         essService.getSecretNames(TASK_ID);
 
         assertThat(meterRegistry.getMeters())
-                .anyMatch(meter -> CACHE_NAME.equals(meter.getId().getTag("cache")));
+                .anyMatch(meter -> TASK_SECRET_NAMES_CACHE.equals(meter.getId().getTag("cache")));
     }
 }

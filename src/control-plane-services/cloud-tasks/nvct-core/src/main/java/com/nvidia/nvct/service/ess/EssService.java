@@ -35,8 +35,8 @@ import org.springframework.stereotype.Service;
 @Slf4j
 public class EssService {
 
-    private static final String CACHE_NAME = "nvctRegistryCredentialSecrets";
-    private static final String SECRET_NAMES_CACHE_NAME = "nvctTaskSecretNames";
+    private static final String REGISTRY_CREDENTIAL_SECRETS_CACHE = "nvctRegistryCredentialSecrets";
+    private static final String TASK_SECRET_NAMES_CACHE = "nvctTaskSecretNames";
 
     private final EssClient essClient;
     private final LoadingCache<RegistryCredentialKey, SecretDto> registryCredentialSecretCache;
@@ -59,14 +59,15 @@ public class EssService {
                 .scheduler(Scheduler.systemScheduler())
                 .recordStats()
                 .build(this::loadRegistryCredentialSecret);
-        CaffeineCacheMetrics.monitor(meterRegistry, this.registryCredentialSecretCache, CACHE_NAME);
+        CaffeineCacheMetrics.monitor(meterRegistry, this.registryCredentialSecretCache,
+                                     REGISTRY_CREDENTIAL_SECRETS_CACHE);
         this.secretNamesCache = Caffeine.newBuilder()
                 .maximumSize(secretNamesCacheMaxSize)
                 .expireAfterWrite(secretNamesCacheTtl)
                 .scheduler(Scheduler.systemScheduler())
                 .recordStats()
                 .build(this::loadSecretNames);
-        CaffeineCacheMetrics.monitor(meterRegistry, this.secretNamesCache, SECRET_NAMES_CACHE_NAME);
+        CaffeineCacheMetrics.monitor(meterRegistry, this.secretNamesCache, TASK_SECRET_NAMES_CACHE);
     }
 
     public UUID saveSecrets(UUID taskId, Set<SecretDto> secrets) {
@@ -144,6 +145,7 @@ public class EssService {
     private Set<String> loadSecretNames(UUID taskId) {
         log.debug("Secret names cache miss; fetching from ESS for task '{}'", taskId);
         return essClient.getSecretNames(taskId)
+                .filter(names -> !names.isEmpty())
                 .map(Set::copyOf)
                 .orElse(null);
     }
