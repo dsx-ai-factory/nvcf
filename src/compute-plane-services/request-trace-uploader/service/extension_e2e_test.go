@@ -824,6 +824,9 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 	}
 }
 
+// selfPointer is a pointer type whose element is itself.
+type selfPointer *selfPointer
+
 // A handler that panics is logged as one bounded line naming the panic's
 // type, or only its kind for a type with no name, which can be built at
 // run time; neither that line nor the HTTP server's own log carries the
@@ -835,6 +838,10 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /panic", func(w http.ResponseWriter, r *http.Request) {
 		panic(fmt.Errorf("%s", marker))
+	})
+	// A pointer type that points to itself has no end to walk.
+	mux.HandleFunc("POST /loop", func(w http.ResponseWriter, r *http.Request) {
+		panic(selfPointer(nil))
 	})
 	// A type built at run time spells its struct tags in its name.
 	mux.HandleFunc("POST /built", func(w http.ResponseWriter, r *http.Request) {
@@ -853,8 +860,8 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	for _, path := range []string{"/panic", "/built"} {
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	for _, path := range []string{"/panic", "/built", "/loop"} {
 		if resp, err := client.Post(extraURL+path, "application/json", strings.NewReader("{}")); err == nil {
 			resp.Body.Close()
 			t.Fatalf("%s: a panicking handler got status %d, want its connection closed", path, resp.StatusCode)
@@ -869,7 +876,8 @@ func TestAPanickingExtensionHandlerLogsNoPanicValue(t *testing.T) {
 	if strings.Contains(out, "goroutine ") {
 		t.Errorf("logs carry a stack trace:\n%s", out)
 	}
-	if !strings.Contains(out, `"panic_type":"*errors.errorString"`) || !strings.Contains(out, `"panic_type":"struct"`) {
+	if !strings.Contains(out, `"panic_type":"*errors.errorString"`) || !strings.Contains(out, `"panic_type":"struct"`) ||
+		!strings.Contains(out, `"panic_type":"service_test.selfPointer"`) {
 		t.Errorf("no bounded panic line naming the panic's type:\n%s", out)
 	}
 }

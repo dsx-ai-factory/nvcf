@@ -222,22 +222,20 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 	}
 }
 
-// panicType names a panic value's type for a log line. A type with no
-// name, such as one built at run time, can spell request data in its
-// struct tags, so only its kind is given.
+// panicType names a panic value's type for a log line: a named type, or a
+// pointer to one, by name, and any other type only by its kind. A type
+// with no name, such as one built at run time, can spell request data in
+// its struct tags.
 func panicType(p any) string {
 	t := reflect.TypeOf(p)
-	if t == nil {
+	switch {
+	case t == nil:
 		return "nil"
-	}
-	base := t
-	for base.Kind() == reflect.Pointer {
-		base = base.Elem()
-	}
-	if base.Name() == "" {
+	case t.Name() != "", t.Kind() == reflect.Pointer && t.Elem().Name() != "":
+		return t.String()
+	default:
 		return t.Kind().String()
 	}
-	return t.String()
 }
 
 // recordExtraRequest counts and times one request on the extension's
