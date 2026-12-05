@@ -158,6 +158,7 @@ agent:
   cacheMountOptionsEnabled: true
   cacheMountOptions: "ro,norecovery,nouuid"
   workerDegradationPeriod: ""           # e.g., "90m", "1h30m"
+  utilsHAMode: none                     # Utils HA for Helm functions: none, preferred or enforced (one utils pod in this release)
   secretMirrorNamespace: nvca-operator  # Namespace to mirror custom secrets from
   secretMirrorLabelSelector: ""         # Label selector for mirrored secrets
   customAnnotations: {}                 # Extra annotations on the agent pod
