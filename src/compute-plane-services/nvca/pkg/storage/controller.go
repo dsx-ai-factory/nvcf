@@ -96,6 +96,7 @@ func BuildController(
 		WithICMSRequestNamespace(opts.ICMSRequestNamespace),
 		WithCSIVolumeMountOptions(opts.CSIVolumeMountOptions),
 		WithMetrics(opts.Metrics),
+		WithAPIReader(mgr.GetAPIReader()),
 	}
 	if opts.BARTClient != nil {
 		reconcilerOpts = append(reconcilerOpts, WithStorageRequestAPI(NewStorageRequestAPI(opts.BARTClient)))

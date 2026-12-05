@@ -164,12 +164,63 @@ func (r *Reconciler) doCleanupModelCacheNVMesh(ctx context.Context, st *nvcav1ne
 	return reconcile.Result{}, errors.Join(realErrs...)
 }
 
+// ownsInitObjects reports whether st may delete the init objects of its cache
+// handle. The handle depends only on the model list, so every request that names
+// the same models shares one writer job, lease and claim. Only the request that
+// holds the init lease runs that writer, so a teardown or failure of any other
+// request must leave the objects alone. A missing or unheld lease means no
+// writer is in flight and the objects are free to remove. A request waiting on
+// a holder that is removed takes the lease over but does not restart the
+// download: it fails with a job-not-found error and its function continues
+// without a cache. That limit predates this check and is not changed here.
+//
+// The lease is read from the API server, not the informer cache: a cached read
+// can miss a lease another request has just created or taken over, and would
+// then hand that request's in-flight writer to this cleanup.
+func (r *Reconciler) ownsInitObjects(ctx context.Context, st *nvcav1new.StorageRequest) (bool, error) {
+	var reader client.Reader = r.Client
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
+	lease := &coordv1.Lease{}
+	key := client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: buildInitLeaseName(st.Spec.ModelCache.CacheHandle)}
+	if err := reader.Get(ctx, key, lease); err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	holder := lease.Spec.HolderIdentity
+	return holder == nil || *holder == st.Spec.ICMSRequestName, nil
+}
+
 // cleanupInitModelCache deletes the init objects (job, pods, lease, pull
-// secrets, writer PV/PVC) for the request's cache handle. retainWriterPVC
-// keeps the writer RW PVC and its volume: the shared-FS backend retains the
-// bound writer claim as the durable populated marker, but its init job and
-// lease still must not accumulate per cache handle.
+// secrets, writer PV/PVC) for the request's cache handle, but only when the
+// request owns them (see ownsInitObjects). retainWriterPVC keeps the writer RW
+// PVC and its volume: the shared-FS backend retains the bound writer claim as
+// the durable populated marker, but its init job and lease still must not
+// accumulate per cache handle. A claim already stamped populated is always
+// kept, because it is shared with every function that uses the cache and only
+// the idle garbage collector may reclaim it.
 func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
+	log := logf.FromContext(ctx)
+
+	owns, err := r.ownsInitObjects(ctx, st)
+	if err != nil {
+		log.Error(err, "Failed to read the init lease, manual cleanup may be needed")
+		return []error{err}
+	}
+	if !owns {
+		log.V(1).Info("Another request holds the init lease for this cache handle, leaving its init objects")
+		return nil
+	}
+	return r.removeInitObjects(ctx, st, retainWriterPVC)
+}
+
+// removeInitObjects deletes the init objects without checking ownership. Call it
+// only from the lease holder, such as the writer success path, which has just
+// acquired the lease and must not skip cleanup because of a lease read error.
+func (r *Reconciler) removeInitObjects(ctx context.Context, st *nvcav1new.StorageRequest, retainWriterPVC bool) (errs []error) {
 	log := logf.FromContext(ctx)
 
 	log.V(1).Info("Cleaning up model cache init objects", "retainWriterPVC", retainWriterPVC)
@@ -236,7 +287,11 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 		case 0:
 		case 1:
 			pvc := pvcList.Items[0]
-			if pvc.DeletionTimestamp == nil {
+			if pvc.Labels[cachePopulatedLabelKey] == cachePopulatedLabelValue {
+				// Populated and shared by every function on this handle; the
+				// idle garbage collector reclaims it once nothing references it.
+				log.V(1).Info("Keeping populated model cache RW PVC", "pvc", pvc.Name)
+			} else if pvc.DeletionTimestamp == nil {
 				// Delete the RW PVC only once its volume has detached, but NEVER block
 				// the single reconcile worker polling for it: a single-shot check that
 				// returns a requeue sentinel when still attached (see isVolumeDetached).
@@ -540,10 +595,14 @@ func (r *Reconciler) reclaimIdleSharedFSModelCaches(ctx context.Context, stList 
 		if activeHandles.Has(handle) {
 			continue
 		}
-		// No last-referenced annotation yet means no consumer has attached since
-		// populate; treat as active rather than reclaiming a cache mid-rollout.
+		// A populated claim with no last-referenced stamp predates stamping at
+		// populate time and its consumers left before touching it. Stamp it now
+		// so it starts its idle period instead of being kept forever.
 		lastRefStr, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]
 		if !ok {
+			if err := r.stampMissingLastReferenced(ctx, pvc); err != nil {
+				errs = append(errs, err)
+			}
 			continue
 		}
 		lastRef, err := time.Parse(primaryPVLastReferencedTimeFormat, lastRefStr)
@@ -603,9 +662,16 @@ func (r *Reconciler) reclaimIdleSambaModelCaches(ctx context.Context, stList *nv
 			continue
 		}
 		// A backing PVC with no last-referenced annotation yet (writer still
-		// populating) is treated as active and not reclaimed.
+		// populating) is treated as active and not reclaimed. A populated one
+		// without a stamp predates stamping at populate time: stamp it now so it
+		// starts its idle period instead of being kept forever.
 		lastRefStr, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]
 		if !ok {
+			if pvc.Labels[cachePopulatedLabelKey] == cachePopulatedLabelValue {
+				if err := r.stampMissingLastReferenced(ctx, pvc); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		lastRef, err := time.Parse(primaryPVLastReferencedTimeFormat, lastRefStr)
@@ -624,6 +690,35 @@ func (r *Reconciler) reclaimIdleSambaModelCaches(ctx context.Context, stList *nv
 		r.metrics.RecordModelCacheReclaimed(string(HelmCacheBackendSamba))
 	}
 	return errors.Join(errs...)
+}
+
+// stampMissingLastReferenced records now as the last-referenced time on a
+// populated cache claim that has none, so the idle garbage collector can
+// reclaim it one idle period later. It never overwrites an existing stamp:
+// the patch carries the listed resourceVersion, so if a reference was stamped
+// (or anything else changed) after the list, the patch is rejected with a
+// conflict and the claim is left for the next pass to re-read.
+func (r *Reconciler) stampMissingLastReferenced(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	if _, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]; ok {
+		return nil
+	}
+	old := pvc.DeepCopy()
+	if pvc.Annotations == nil {
+		pvc.Annotations = map[string]string{}
+	}
+	pvc.Annotations[primaryPVLastReferencedAnnotationKey] = r.nowFunc().Format(primaryPVLastReferencedTimeFormat)
+	err := r.Client.Patch(ctx, pvc, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{}))
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case apierrors.IsConflict(err):
+		logf.FromContext(ctx).Info("Model cache claim changed since listed; leaving its last-referenced stamp to the next pass", "pvc", pvc.Name)
+		return nil
+	case err != nil:
+		return fmt.Errorf("stamp model cache last-referenced on %s: %w", pvc.Name, err)
+	}
+	logf.FromContext(ctx).Info("Stamped populated model cache with no last-referenced time", "pvc", pvc.Name)
+	return nil
 }
 
 func deleteStorageClassIfEncrypted(ctx context.Context, c client.Client, scName string) {
