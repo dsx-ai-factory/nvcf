@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/gorilla/mux"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/sirupsen/logrus"
 
@@ -162,20 +164,56 @@ func selfContainer(t *testing.T) railsProc {
 	return railsProc{pid: os.Getpid(), container: last}
 }
 
+// fakeRailsProc lays out <base>/<pid>/{ns/net,ns/mnt,ns/user,status,cgroup}
+// for railsNetnsArgs: namespaces as plain files of their own (distinct from
+// <base>/1/ns/net, the node's), the user namespace this process's, no
+// CAP_SYS_ADMIN, and a cgroup naming container id.
+func fakeRailsProc(t *testing.T, base string, pid int, id string) railsProc {
+	t.Helper()
+	dir := filepath.Join(base, strconv.Itoa(pid))
+	if err := os.MkdirAll(filepath.Join(dir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"net", "mnt"} {
+		if err := os.WriteFile(filepath.Join(dir, "ns", k), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/proc/self/ns/user", filepath.Join(dir, "ns", "user")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "status"), []byte("Name:\tx\nCapEff:\t0000000000000000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte("0::/kubepods.slice/crio-"+id+".scope\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return railsProc{pid: pid, container: id}
+}
+
+// fakeNodeNetns gives <base>/1 the node's network namespace (a plain file).
+func fakeNodeNetns(t *testing.T, base string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(base, "1", "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "1", "ns", "net"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // bedrock-peer runs in the pod's network namespace and the tools mount
 // namespace, both by descriptor, with no new privileges and only the
-// capabilities a copy needs.
+// capabilities a copy needs. On a controlled /proc, so any error from
+// building the command fails the test.
 func TestRailsNetnsArgs(t *testing.T) {
-	self := selfContainer(t)
-	if os.Getpid() <= 1 {
-		t.Skip("runs as pid 1")
-	}
-	argv, files, err := railsNetnsArgs("/proc", self, self, []string{"fetch", "--json"})
+	base := t.TempDir()
+	fakeNodeNetns(t, base)
+	pod := fakeRailsProc(t, base, 100, "4f1c2a9e8b7d6c5b4a39281706f5e4d3c2b1a0918273645546372819a0b1c2d3")
+	tools := fakeRailsProc(t, base, 200, "5e2d3b0f9c8e7d6c5b4a39281706f5e4d3c2b1a0918273645546372819a0b1c2")
+	argv, files, err := railsNetnsArgs(base, pod, tools, []string{"fetch", "--json"})
 	if err != nil {
-		if strings.Contains(err.Error(), "node's network namespace") {
-			t.Skip("this test runs in the node's network namespace")
-		}
-		t.Skipf("cannot open this process's namespaces here: %v", err)
+		t.Fatal(err)
 	}
 	defer closeFiles(files)
 	want := []string{"nsenter", "--net=/proc/self/fd/3", "--mount=/proc/self/fd/4", "--",
@@ -184,11 +222,34 @@ func TestRailsNetnsArgs(t *testing.T) {
 		t.Errorf("argv %q\nwant %q", argv, want)
 	}
 	if len(files) != 2 {
-		t.Errorf("%d descriptors, want 2", len(files))
+		t.Fatalf("%d descriptors, want 2", len(files))
+	}
+	// Descriptor 3 is the pod's network namespace, 4 the tools' mount one.
+	for i, path := range []string{filepath.Join(base, "100", "ns", "net"), filepath.Join(base, "200", "ns", "mnt")} {
+		var want, got syscall.Stat_t
+		if err := syscall.Stat(path, &want); err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Fstat(int(files[i].Fd()), &got); err != nil {
+			t.Fatal(err)
+		}
+		if want.Ino != got.Ino {
+			t.Errorf("descriptor %d is not %s", 3+i, path)
+		}
 	}
 	env := railsNetnsEnv("s3cret")
 	if len(env) != 2 || !slices.Contains(env, "BEDROCK_PEER_SECRET=s3cret") {
 		t.Errorf("env %v: want only PATH and the secret", env)
+	}
+	// A pod on the node's network namespace is refused, nothing left open.
+	if err := os.Remove(filepath.Join(base, "100", "ns", "net")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(base, "1", "ns", "net"), filepath.Join(base, "100", "ns", "net")); err != nil {
+		t.Fatal(err)
+	}
+	if _, files, err := railsNetnsArgs(base, pod, tools, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "node's network namespace") || files != nil {
+		t.Errorf("the node's namespace: %v (%d files), want a refusal", err, len(files))
 	}
 }
 
@@ -273,6 +334,44 @@ func TestRailsToolsProc(t *testing.T) {
 		if (err == nil) != tc.want || (tc.want && p.pid != 77) {
 			t.Errorf("%s: %+v %v, want ok=%v", name, p, err, tc.want)
 		}
+	}
+}
+
+// lookupRuntime records the pod and container looked up and answers with
+// proc, labelled with podUID.
+type lookupRuntime struct {
+	runtime.Runtime
+	proc   railsProc
+	podUID string
+	asked  []string
+}
+
+func (r *lookupRuntime) FindContainerByPod(_ context.Context, ns, name, container string) (*runtime.ContainerInfo, error) {
+	r.asked = append(r.asked, ns+"/"+name+"/"+container)
+	return &runtime.ContainerInfo{Name: container, PID: uint32(r.proc.pid), ID: r.proc.container, //nolint:gosec // a test pid
+		Labels: map[string]string{"io.kubernetes.pod.uid": r.podUID}}, nil
+}
+
+// railsToolsProc looks up the agent's own pod (namespace, name and UID
+// from the downward API) and its rails-tools container, and refuses a
+// container of another pod of that name.
+func TestRailsToolsProc_LooksUpTheAgentsOwnPod(t *testing.T) {
+	self := selfContainer(t)
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	r := &lookupRuntime{proc: self, podUID: "agent-uid"}
+	a.runtime = r
+	p, err := a.railsToolsProc(t.Context())
+	if err != nil || p != self {
+		t.Fatalf("proc %+v %v, want this process", p, err)
+	}
+	if want := []string{"nvsnap-system/nvsnap-agent-x/rails-tools"}; !slices.Equal(r.asked, want) {
+		t.Errorf("looked up %v, want %v", r.asked, want)
+	}
+	r.podUID = "other-uid"
+	if _, err := a.railsToolsProc(t.Context()); err == nil || !strings.Contains(err.Error(), "another pod") {
+		t.Errorf("another pod of the agent's name: %v, want a refusal", err)
 	}
 }
 
@@ -598,16 +697,16 @@ func TestRailsPodNICsValidate(t *testing.T) {
 func TestPodServes_StartHoldsNoOtherRequest(t *testing.T) {
 	var s railsPodServes
 	s.m = map[string]*railsPodServe{}
-	ph, addr, err := s.reserve("ck-a", "u1", 2)
-	if err != nil || ph == nil || addr != "" {
-		t.Fatalf("reserve: %v %v %q", ph, err, addr)
+	ph, err := s.reserve("ck-a", "u1", 2)
+	if err != nil || ph == nil {
+		t.Fatalf("reserve: %v %v", ph, err)
 	}
 	// Another checkpoint: answered at once, the lock is free.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, ok, err := s.existing(context.Background(), "ck-b", time.Now()); ok || err != nil {
-			t.Errorf("ck-b: %v %v", ok, err)
+		if cur, err := s.current(context.Background(), "ck-b"); cur != nil || err != nil {
+			t.Errorf("ck-b: %v %v", cur, err)
 		}
 	}()
 	select {
@@ -616,28 +715,32 @@ func TestPodServes_StartHoldsNoOtherRequest(t *testing.T) {
 		t.Fatal("a request for another checkpoint waited for a start")
 	}
 	// The same checkpoint: waits, then gets the server.
-	got := make(chan string, 1)
+	got := make(chan *railsPodServe, 1)
 	go func() {
-		addr, _, _ := s.existing(context.Background(), "ck-a", time.Now().Add(time.Minute))
-		got <- addr
+		cur, _ := s.current(context.Background(), "ck-a")
+		got <- cur
 	}()
 	select {
-	case a := <-got:
-		t.Fatalf("answered %q before the server was up", a)
+	case cur := <-got:
+		t.Fatalf("answered %v before the server was up", cur)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if _, _, err := s.reserve("ck-a", "u1", 2); !errors.Is(err, errServeStarting) {
-		t.Errorf("a second start of ck-a: %v, want errServeStarting", err)
+	if _, err := s.reserve("ck-a", "u1", 2); !errors.Is(err, errServeBusy) {
+		t.Errorf("a second start of ck-a: %v, want errServeBusy", err)
 	}
-	srv := &railsPodServe{pod: "u1", slot: ph.slot, addr: "[fdcd::1]:9890", until: time.Now(), done: make(chan struct{})}
+	srv := &railsPodServe{pod: "u1", slot: ph.slot, addr: "[fdcd::1]:9890", until: time.Now(), size: 1 << 30, done: make(chan struct{})}
 	s.settle("ck-a", ph, srv)
 	select {
-	case a := <-got:
-		if a != "[fdcd::1]:9890" {
-			t.Errorf("waiter got %q", a)
+	case cur := <-got:
+		if cur != srv {
+			t.Errorf("waiter got %+v", cur)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the waiter was not woken")
+	}
+	// A running server is not started again: the request reuses it.
+	if _, err := s.reserve("ck-a", "u1", 2); !errors.Is(err, errServeBusy) {
+		t.Errorf("a start of a running ck-a: %v, want errServeBusy", err)
 	}
 }
 
@@ -647,25 +750,226 @@ func TestPodServes_Limits(t *testing.T) {
 	var s railsPodServes
 	s.m = map[string]*railsPodServe{}
 	for i := range 2 {
-		if ph, _, err := s.reserve("ck-"+strconv.Itoa(i), "u1", 2); err != nil || ph == nil {
+		if ph, err := s.reserve("ck-"+strconv.Itoa(i), "u1", 2); err != nil || ph == nil {
 			t.Fatalf("reserve %d: %v %v", i, ph, err)
 		}
 	}
-	if _, _, err := s.reserve("ck-2", "u2", 2); err == nil || !strings.Contains(err.Error(), "limit") {
+	if _, err := s.reserve("ck-2", "u2", 2); err == nil || !strings.Contains(err.Error(), "limit") {
 		t.Errorf("third server on the node: %v, want the limit", err)
 	}
 	var t2 railsPodServes
 	t2.m = map[string]*railsPodServe{}
 	for i := range railsPodServeSlots {
-		if ph, _, _ := t2.reserve("ck-"+strconv.Itoa(i), "u1", 99); ph == nil || ph.slot != i {
+		if ph, _ := t2.reserve("ck-"+strconv.Itoa(i), "u1", 99); ph == nil || ph.slot != i {
 			t.Fatalf("slot %d: %+v", i, ph)
 		}
 	}
-	if ph, _, err := t2.reserve("ck-x", "u1", 99); ph != nil || err != nil {
+	if ph, err := t2.reserve("ck-x", "u1", 99); ph != nil || err != nil {
 		t.Errorf("fifth checkpoint in one pod: %+v %v, want no slot", ph, err)
 	}
-	if ph, _, _ := t2.reserve("ck-x", "u2", 99); ph == nil || ph.slot != 0 {
+	if ph, _ := t2.reserve("ck-x", "u2", 99); ph == nil || ph.slot != 0 {
 		t.Errorf("another pod: %+v, want slot 0", ph)
+	}
+}
+
+// A server whose time has passed is marked stopping in the same locked
+// step that decides it: a request after that neither renews it nor gets
+// its address, and its slot stays taken until its process has exited.
+func TestPodServes_ExpiredServerIsNotRenewed(t *testing.T) {
+	var s railsPodServes
+	srv := &railsPodServe{pod: "u1", slot: 0, addr: "[fdcd::1]:9890", until: time.Now().Add(-time.Second), size: 1 << 30, done: make(chan struct{})}
+	s.m = map[string]*railsPodServe{"ck": srv}
+	if !s.expire(srv, time.Now()) {
+		t.Fatal("an expired server was not marked stopping")
+	}
+	if s.expire(srv, time.Now()) {
+		t.Error("marked stopping twice")
+	}
+	if addr, ok := s.renew("ck", srv, time.Now().Add(time.Hour)); ok || addr != "" {
+		t.Errorf("a stopping server renewed: %q", addr)
+	}
+	if _, err := s.reserve("ck", "u1", 9); !errors.Is(err, errServeBusy) {
+		t.Errorf("a start while ck stops: %v, want errServeBusy", err)
+	}
+	if slot := s.freeSlot("u1"); slot != 1 {
+		t.Errorf("free slot %d while the server stops, want 1 (slot 0 still held)", slot)
+	}
+	// A request waits for the stop, then finds no server.
+	got := make(chan *railsPodServe, 1)
+	go func() {
+		cur, _ := s.current(context.Background(), "ck")
+		got <- cur
+	}()
+	select {
+	case cur := <-got:
+		t.Fatalf("answered %v before the process exited", cur)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(srv.done)
+	select {
+	case cur := <-got:
+		if cur != nil {
+			t.Errorf("got the stopped server %+v", cur)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the waiter was not woken by the exit")
+	}
+	if ph, err := s.reserve("ck", "u1", 9); err != nil || ph == nil || ph.slot != 0 {
+		t.Errorf("a start after the exit: %+v %v, want slot 0", ph, err)
+	}
+	// A running server is renewed up to its checkpoint's limit, never
+	// shortened.
+	live := &railsPodServe{pod: "u2", addr: "[fdcd::2]:9890", until: time.Now().Add(time.Minute), size: 1 << 30, done: make(chan struct{})}
+	s.m["ck-live"] = live
+	if addr, ok := s.renew("ck-live", live, time.Now().Add(24*time.Hour)); !ok || addr != live.addr {
+		t.Fatalf("renew: %q %v", addr, ok)
+	}
+	if limit := podServeLimit(time.Now(), live.size); live.until.After(limit) {
+		t.Errorf("renewed to %s, past the limit %s", live.until, limit)
+	}
+	before := live.until
+	s.renew("ck-live", live, time.Now())
+	if !live.until.Equal(before) {
+		t.Error("a renewal shortened the server's time")
+	}
+}
+
+// A running server is reused only while its pod's namespace is of the
+// checkpoint's scope; one whose namespace left the scope is stopped, and an
+// unreadable scope refuses the request without stopping the server.
+func TestReusePodServe_RechecksTheScope(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	start := func() *railsPodServe {
+		cmd := exec.Command("sleep", "30")
+		waited, err := startPinned(cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &railsPodServe{pod: "u1", ns: "tenant-a", name: "decode", addr: "[fdcd::1]:9890", until: time.Now().Add(time.Minute),
+			size: 1 << 30, cmd: cmd, done: make(chan struct{})}
+		go func() { <-waited; close(srv.done) }()
+		t.Cleanup(func() { _ = cmd.Process.Kill() })
+		a.railsPodServes.mu.Lock()
+		a.railsPodServes.m = map[string]*railsPodServe{"ck": srv}
+		a.railsPodServes.mu.Unlock()
+		return srv
+	}
+	srv := start()
+	in := func(string) (string, error) { return "", nil }
+	if addr, ok, err := a.reusePodServe(t.Context(), "ck", time.Now().Add(time.Hour), in); !ok || err != nil || addr != srv.addr {
+		t.Fatalf("own scope: %q %v %v", addr, ok, err)
+	}
+	unreadable := func(string) (string, error) { return "", errors.New("namespaces is forbidden") }
+	if _, ok, err := a.reusePodServe(t.Context(), "ck", time.Now().Add(time.Hour), unreadable); ok || err == nil {
+		t.Errorf("unreadable scope: %v %v, want an error", ok, err)
+	}
+	if !srv.running() || srv.stopping {
+		t.Error("an unreadable scope stopped the server")
+	}
+	out := func(string) (string, error) { return "the capture belongs to another tenant scope", nil }
+	if addr, ok, err := a.reusePodServe(t.Context(), "ck", time.Now().Add(time.Hour), out); ok || err != nil || addr != "" {
+		t.Errorf("namespace out of scope: %q %v %v, want no server", addr, ok, err)
+	}
+	select {
+	case <-srv.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server of a namespace out of scope still runs")
+	}
+	a.railsPodServes.mu.Lock()
+	_, listed := a.railsPodServes.m["ck"]
+	a.railsPodServes.mu.Unlock()
+	if listed {
+		t.Error("the stopped server is still listed")
+	}
+}
+
+// The scope check reads the namespace from the API server, not from a
+// cached scope: a namespace recreated for another function version within
+// the cache's life is refused.
+func TestCheckpointScope_ReadsTheNamespaceFresh(t *testing.T) {
+	const hash = "c9a846172fb1663b4e26ea05c4425ab454386b7dd45d5c01bafbd42445439f93"
+	local, err := checkpointstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newRailsCluster(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn-ns", Labels: map[string]string{"function-version-id": "v2"}}})
+	a, dir := railsAgent(t, "", c)
+	cm := checkpointstore.NewConfigMapBackend(local, c.kube, "nvsnap-system", logrus.New())
+	a.captureBackend = cm
+	if err := cm.RecordManifest(t.Context(), hash, checkpointstore.Manifest{Hash: hash, CaptureMethod: "criu",
+		SourcePodMeta: map[string]string{"engine": "criu", "checkpoint_id": "ck-v1",
+			checkpointstore.CRIUScopeMetaKey: "function-version/v1"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.MkdirAll(filepath.Join(dir, "ck-v1"), 0o755)
+	b, _ := json.Marshal(CheckpointMetadata{Hash: hash})
+	_ = os.WriteFile(filepath.Join(dir, "ck-v1", "metadata.json"), b, 0o600)
+	// The cache still holds the namespace's old scope.
+	criuScopeCache.Store("fn-ns", criuScopeEntry{scope: "function-version/v1", at: time.Now()})
+	t.Cleanup(func() { criuScopeCache.Delete("fn-ns") })
+	scopeOf, err := a.checkpointScope(t.Context(), "ck-v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, err := scopeOf("fn-ns"); err != nil || why == "" {
+		t.Errorf("namespace now of v2: %q %v, want a refusal", why, err)
+	}
+	// A namespace that cannot be read is an error, not a pass.
+	if why, err := scopeOf("gone-ns"); err == nil {
+		t.Errorf("unreadable namespace: %q, want an error", why)
+	}
+}
+
+// Without a Kubernetes client the source serves from no pod, and the
+// destination copies over no pod's NICs: errors, not a panic.
+func TestPodNICs_NoKubeClient(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.kubeClient = nil
+	if _, err := a.podServe(t.Context(), "ck", time.Now().Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "Kubernetes client") {
+		t.Errorf("serve: %v", err)
+	}
+	if _, err := a.railsServeCandidates(t.Context(), func(string) (string, error) { return "", nil }); err == nil {
+		t.Error("candidates without a client: no error")
+	}
+	_, err := a.fetchInPodNetns(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning), "ck", []string{"[fdcd::1]:9890"}, time.Minute)
+	if !errors.Is(err, errRailsUnavailable) {
+		t.Errorf("fetch: %v, want errRailsUnavailable", err)
+	}
+}
+
+// An explicit device list holds on pods' NICs; "", "all" and "netns" keep
+// what the pod holds.
+func TestSelectNICs(t *testing.T) {
+	nics := []railsNIC{{dev: "rdma_vf_rail0", addr: mustIP("fdcd::1")}, {dev: "rdma_vf_rail1", addr: mustIP("fdcd::2")}}
+	cfg := podNICsRailsConfig(t)
+	for _, d := range []string{"", "all", "netns"} {
+		cfg.Devices = d
+		if got, err := selectNICs(cfg, nics); err != nil || len(got) != 2 {
+			t.Errorf("%q: %v %v, want both", d, got, err)
+		}
+	}
+	cfg.Devices = "rdma_vf_rail1, mlx5_9"
+	if got, err := selectNICs(cfg, nics); err != nil || nicNames(got) != "rdma_vf_rail1" {
+		t.Errorf("list: %v %v, want rdma_vf_rail1", got, err)
+	}
+	cfg.Devices = "mlx5_9"
+	if _, err := selectNICs(cfg, nics); err == nil {
+		t.Error("no listed device held: no error")
+	}
+}
+
+// Each slot's ports end before the next slot's: a server serves on at most
+// railsPodServeRails rails.
+func TestRailsPodServePorts_DoNotOverlap(t *testing.T) {
+	cfg := podNICsRailsConfig(t)
+	for slot := range railsPodServeSlots - 1 {
+		last := railsPodServePort(cfg, slot) + railsPodServeRails - 1
+		if next := railsPodServePort(cfg, slot+1); last >= next {
+			t.Errorf("slot %d ends at port %d, slot %d starts at %d", slot, last, slot+1, next)
+		}
 	}
 }
 
@@ -935,9 +1239,54 @@ func TestWaitRailsNetnsNICs_KeepsPartialNICsWhenLookupTimesOut(t *testing.T) {
 	read := func(int) ([]railsNIC, error) { return one, nil }
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, read, 4)
+	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, read, func(railsProc) bool { return true }, 4)
 	if err != nil || proc.pid != 7 || len(nics) != 1 {
 		t.Fatalf("got pid=%d nics=%v err=%v, want pid 7 with 1 NIC", proc.pid, nics, err)
+	}
+}
+
+// Time runs out with some NICs found by a process that has since exited
+// (an init container): that process is not returned, as the copy could
+// not enter its namespace. The pod's process is found again and read; with
+// none found, the wait fails.
+func TestWaitRailsNetnsNICs_PartialNICsOfAnExitedProcess(t *testing.T) {
+	defer func(d time.Duration) { railsNetnsRecheck = d }(railsNetnsRecheck)
+	railsNetnsRecheck = 200 * time.Millisecond
+	one := []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}}
+	dead := func(p railsProc) bool { return p.pid != 7 }
+	// The app container (pid 8) has started by the end: it is read again.
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	calls := 0
+	resolve := func(rctx context.Context) (railsProc, error) {
+		calls++
+		switch {
+		case calls == 1:
+			return railsProc{pid: 7}, nil
+		case ctx.Err() != nil: // the recheck after the wait
+			return railsProc{pid: 8}, nil
+		}
+		<-rctx.Done()
+		return railsProc{}, rctx.Err()
+	}
+	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, func(int) ([]railsNIC, error) { return one, nil }, dead, 4)
+	if err != nil || proc.pid != 8 || len(nics) != 1 {
+		t.Fatalf("got pid=%d nics=%v err=%v, want pid 8 read again", proc.pid, nics, err)
+	}
+	// No process of the pod runs any more: an error, not pid 7.
+	calls = 0
+	gone := func(ctx context.Context) (railsProc, error) {
+		calls++
+		if calls == 1 {
+			return railsProc{pid: 7}, nil
+		}
+		<-ctx.Done()
+		return railsProc{}, ctx.Err()
+	}
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel2()
+	if p, _, err := waitRailsNetnsNICs(ctx2, gone, func(int) ([]railsNIC, error) { return one, nil }, dead, 4); err == nil || !strings.Contains(err.Error(), "exited") {
+		t.Errorf("got pid=%d err=%v, want an error naming the exited process", p.pid, err)
 	}
 }
 
@@ -959,20 +1308,20 @@ func TestWaitRailsNetnsNICs_FindsTheProcessAgain(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	p, nics, err := waitRailsNetnsNICs(ctx, resolve, read, 2)
+	p, nics, err := waitRailsNetnsNICs(ctx, resolve, read, func(railsProc) bool { return true }, 2)
 	if err != nil || p.pid != 202 || len(nics) != 2 {
 		t.Fatalf("got %+v %v %v, want pid 202 and 2 NICs", p, nics, err)
 	}
 	// A namespace that never shows a NIC: an error once ctx ends.
 	ctx2, cancel2 := context.WithTimeout(t.Context(), 600*time.Millisecond)
 	defer cancel2()
-	if _, _, err := waitRailsNetnsNICs(ctx2, resolve, func(int) ([]railsNIC, error) { return nil, nil }, 1); err == nil {
+	if _, _, err := waitRailsNetnsNICs(ctx2, resolve, func(int) ([]railsNIC, error) { return nil, nil }, func(railsProc) bool { return true }, 1); err == nil {
 		t.Error("no NIC: no error")
 	}
 	// The first read's ended process is not returned when ctx ends.
 	ctx3, cancel3 := context.WithTimeout(t.Context(), 600*time.Millisecond)
 	defer cancel3()
-	if _, _, err := waitRailsNetnsNICs(ctx3, func(context.Context) (railsProc, error) { return railsProc{pid: 101}, nil }, read, 1); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := waitRailsNetnsNICs(ctx3, func(context.Context) (railsProc, error) { return railsProc{pid: 101}, nil }, read, func(railsProc) bool { return true }, 1); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("ended process: %v, want ErrNotExist", err)
 	}
 }
@@ -1131,5 +1480,152 @@ func TestRailsSources_BusyNodeStaysLastWithTenantRanking(t *testing.T) {
 	got, _ := a.railsSources(ctx, id, peers, a.log.WithField("t", "busy"))
 	if strings.Join(got, ",") != "node-plain" {
 		t.Errorf("sources %v, want node-plain only", got)
+	}
+}
+
+// Each ask of a source gives a server it starts the whole budget from that
+// ask, and the asks again end with the wait for the source: one still
+// running when the wait ends is cut off, and the fetch goes on at once.
+func TestFetchOverRails_PodNICsAsksAgainWithinTheWait(t *testing.T) {
+	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
+	railsPodSourceWait, railsPodSourceRetry = 400*time.Millisecond, 100*time.Millisecond
+	peerURL, id, _ := newPeerAgent(t)
+	var mu sync.Mutex
+	var untils []time.Time
+	cut := make(chan struct{}, 8)
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		var req podServeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		untils = append(untils, req.Until)
+		n := len(untils)
+		mu.Unlock()
+		if n >= 2 {
+			// A server that takes long to start: the ask outlives the wait.
+			select {
+			case <-r.Context().Done():
+				cut <- struct{}{}
+			case <-time.After(10 * time.Second):
+			}
+			return
+		}
+		http.Error(w, "no running pod on this node holds nvidia.com/mlnxnics in the checkpoint's tenant scope", http.StatusConflict)
+	}))
+	defer src.Close()
+	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
+		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), nicWorker("prefill-src", "node-A", 4, corev1.PodPending))
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
+	start := time.Now()
+	_ = a.fetchOverRails(ctx, id, local, []peerInfo{{NodeName: "node-A", AgentURL: src.URL}})
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("fetch went on after %s, want about %s", d, railsPodSourceWait)
+	}
+	select {
+	case <-cut:
+	case <-time.After(2 * time.Second):
+		t.Error("the ask running when the wait ended was not cut off")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(untils) < 2 {
+		t.Fatalf("asked %d times, want 2", len(untils))
+	}
+	if !untils[1].After(untils[0].Add(railsPodSourceRetry / 2)) {
+		t.Errorf("second ask until %s, first %s: want a budget counted from the second ask", untils[1], untils[0])
+	}
+}
+
+// A pod's request of the NIC resource counts as the scheduler does: an
+// init container runs with the sidecars started before it, so its request
+// adds theirs.
+func TestPodResourceRequest_SidecarsAddToLaterInitContainers(t *testing.T) {
+	const res = corev1.ResourceName("nvidia.com/mlnxnics")
+	req := func(name string, n int64, always bool) corev1.Container {
+		c := corev1.Container{Name: name, Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{}}}
+		if n > 0 {
+			c.Resources.Requests[res] = *resource.NewQuantity(n, resource.DecimalSI)
+		}
+		if always {
+			p := corev1.ContainerRestartPolicyAlways
+			c.RestartPolicy = &p
+		}
+		return c
+	}
+	for name, tc := range map[string]struct {
+		init, app []corev1.Container
+		want      int64
+	}{
+		"app only":                    {nil, []corev1.Container{req("a", 2, false)}, 2},
+		"init larger than app":        {[]corev1.Container{req("i", 3, false)}, []corev1.Container{req("a", 1, false)}, 3},
+		"sidecar then init":           {[]corev1.Container{req("s", 1, true), req("i", 3, false)}, nil, 4},
+		"init then sidecar":           {[]corev1.Container{req("i", 3, false), req("s", 1, true)}, nil, 3},
+		"sidecar and app beat init":   {[]corev1.Container{req("s", 1, true), req("i", 1, false)}, []corev1.Container{req("a", 4, false)}, 5},
+		"two sidecars before an init": {[]corev1.Container{req("s1", 1, true), req("s2", 1, true), req("i", 2, false)}, nil, 4},
+	} {
+		pod := &corev1.Pod{Spec: corev1.PodSpec{InitContainers: tc.init, Containers: tc.app}}
+		if got := podResourceRequest(pod, res); got != tc.want {
+			t.Errorf("%s: %d, want %d", name, got, tc.want)
+		}
+	}
+}
+
+// The restorer's prefetch of an admitted placeholder carries the pod to
+// the rails tier, which asks the source's agent for a server in a pod of
+// its node: the wiring from prefetch, not a context set by the test.
+func TestPrefetch_CarriesThePlaceholderToThePodNICs(t *testing.T) {
+	defer func(w time.Duration) { railsPodSourceWait = w }(railsPodSourceWait)
+	railsPodSourceWait = 100 * time.Millisecond
+	peerURL, id, _ := newPeerAgent(t)
+	asked := make(chan string, 8)
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			asked <- r.URL.Path
+			http.Error(w, "no running pod on this node holds nvidia.com/mlnxnics in the checkpoint's tenant scope", http.StatusConflict)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer src.Close()
+	catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": src.URL}})
+	pod := nicWorker("decode", "receiver-node", 4, corev1.PodPending)
+	pod.UID = "placeholder-uid"
+	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: id}
+	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4), pod.DeepCopy())
+	a, _ := railsAgent(t, catalogURL, c)
+	a.config.Rails = podNICsRailsConfig(t)
+	r := a.criuRestorer()
+	r.prefetch(t.Context(), pod)
+	select {
+	case path := <-asked:
+		if path != "/v1/rails/pod-serve/"+id {
+			t.Errorf("asked %s, want the pod-serve of %s", path, id)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the prefetch asked no source for a server in a pod: the placeholder did not reach the rails tier")
+	}
+	// Let the prefetch finish before the test's directories go.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, busy := r.attempted.Load("fetch/" + id); !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the prefetch did not finish")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -424,8 +424,9 @@ func (a *Agent) railsFreeNICs(ctx context.Context, node string) (int64, error) {
 }
 
 // podResourceRequest is what pod requests of an extended resource, as the
-// scheduler counts it: its containers and sidecars together, or its
-// largest init container if that is more.
+// scheduler counts it: its containers and sidecars together, or, if more,
+// an init container's request with the sidecars started before it (they
+// run alongside it).
 func podResourceRequest(pod *corev1.Pod, name corev1.ResourceName) int64 {
 	of := func(c *corev1.Container) int64 {
 		if q, ok := c.Resources.Requests[name]; ok {
@@ -436,7 +437,7 @@ func podResourceRequest(pod *corev1.Pod, name corev1.ResourceName) int64 {
 		}
 		return 0
 	}
-	var sum, initMax int64
+	var sum, initMax, sidecars int64
 	for i := range pod.Spec.Containers {
 		sum += of(&pod.Spec.Containers[i])
 	}
@@ -444,9 +445,10 @@ func podResourceRequest(pod *corev1.Pod, name corev1.ResourceName) int64 {
 		c := &pod.Spec.InitContainers[i]
 		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
 			sum += of(c)
+			sidecars += of(c)
 			continue
 		}
-		initMax = max(initMax, of(c))
+		initMax = max(initMax, of(c)+sidecars)
 	}
 	return max(sum, initMax)
 }

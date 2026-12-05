@@ -79,14 +79,13 @@ How a worker on such a cluster gets its NICs (read on 2026-12-04 from a running 
   IPAM, tied to `nvidia.com/mlnxnics`; the SR-IOV device plugin selects Mellanox VFs (`15b3`, `101a`/`101e`) with
   RDMA. The pod gets four VFs, `rdma_vf_rail0..3` as `net1..net4`, ACTIVE at 200 Gb/s, with
   `/dev/infiniband/uverbs4..7` and `rdma_cm`.
-- Each VF has a RoCE v2 GID from SLAAC, one /64 per node inside one prefix per rail (`fdcd:8200:3957:40xx::/64`
-  is rail 0; rails 1 to 3 are `...3a57...`, `...3b57...`, `...3c57...`), and a router-advertised default route
-  per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape bedrock-peer pairs by plane
+- Each VF has a RoCE v2 GID from SLAAC, one /64 per node inside one IPv6 prefix per rail (the four rails' prefixes
+  differ in one group), and a router-advertised default route per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape bedrock-peer pairs by plane
   ([nvstor peer-copy.md](../../../nvstor/docs/peer-copy.md), "Rails, pairing and routes").
 
 The cost is that NICs a rails pod holds are not free for workers. On that cluster every GPU node has 4 NICs and 4 GPUs,
 and every worker read on 2026-12-04 requested one NIC per GPU, so a node has free NICs only when it has idle
-GPUs. On that day 33 of 34 GPU nodes had all 4 NICs requested. So:
+GPUs. So:
 
 - A rails pod takes only NICs no pod on its node requests, up to `nicResource.count`, at least one
   (`railsFreeNICs` counts them as the scheduler does: allocatable less the requests of the pods bound to the
@@ -116,17 +115,23 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   context. The agent finds a running container of that pod through the runtime (CRI-O or containerd), waits up to
   15 s (`railsNetnsWait`: a router advertisement answers within 0.5 s and duplicate address detection takes 1 s)
   for the pod's VFs to have routable RoCE v2 addresses, and runs `bedrock-peer fetch` in the pod's network
-  namespace. Nothing found in time, or the copy failing, falls through to HTTP.
+  namespace. Nothing found in time, or the copy failing, ends the rails tier (the rails pods are not tried once a
+  source has served): `EnsureLocal` goes on to the shared filesystem and the L2 volume when configured, then the
+  HTTP peers.
 - **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
   token) for a server. That agent picks a pod on its node, running or still starting (its VFs are in its sandbox
 from the start: a new instance's restore placeholders are often the only pods of the scope there), that holds
 `nicResource.name`, is not on the
   host network, is not in nvsnap's namespace, and whose namespace has the tenant scope the checkpoint's capture
-  record names (`webhook.CRIUScopeMismatch`, the rule a restore is admitted by; an unreadable scope refuses the
-  pod). It serves that checkpoint's directory only (`--root /data/<id> --export-as <id>`), on the pod's first
-  rail address (`--listen`), on ports `port + 4·slot` (up to 4 checkpoints per pod), until the time the
-  fetcher asked for (at most 12 h), then kills it. A source node with no such pod answers 409 at once; with no
-  source served this way the fetch goes on to the rails pods (2.2), then HTTP.
+  record names (`checkpointScope`: the record's `criu_scope` against the namespace's scope as `criuGroupScope`
+  computes it, read afresh from the API server for each request; an unreadable scope refuses the pod). Not
+  `webhook.CRIUScopeMismatch`, the lone-pod restore guard, which refuses every rank of a group capture. It serves that checkpoint's directory only (`--root /data/<id> --export-as <id>`), on the pod's first
+  rail address (`--listen`), on at most 4 of the pod's rails, on ports `port + 4·slot` (rail k on `+ k`; up to 4
+  checkpoints per pod), until the time the fetcher asked for (at most what a fetch of that checkpoint may take),
+  then kills it. Each request checks the serving pod's namespace scope again before it renews a server; one whose
+  namespace left the scope is stopped. A source node with no such pod answers 409 at once; with no source served
+  this way the fetch goes on to the rails pods (2.2), then the shared filesystem and L2 volume when configured,
+  then HTTP.
 
 How it runs. The agent pod gets a `rails-tools` container (the bedrock-peer image, unprivileged, all capabilities
 dropped, sleeping) that mounts the checkpoint directory at `/data` and the node's `/dev/infiniband` read-only.
@@ -175,10 +180,9 @@ start holds the agent's table of servers only to reserve its slot: other request
 second request for the same checkpoint waits for it to listen.
 
 Throughput. Each VF there is 200 Gb/s, so a node's 4 rails carry 100 GB/s raw, about 90 GB/s of payload: 4.5 to
-7 s for 400 to 600 GB if the network is the limit. The DRA rails on GB300 moved 838 GB at 13.25 GiB/s (section
-1), limited by the disks; at that rate 400 to 600 GB takes 30 to 45 s, against 3 min 40 s to 5 min 6 s over HTTP
-there (6 parallel fetches). Not measured. The copy runs in the agent's cgroup, so the
-agent's CPU limit (`agent.resources.limits.cpu`, 4 by default) also bounds it.
+7 s for 400 to 600 GB if the network is the limit. Computed from the link rate, not measured; the disks may well
+be the limit instead. The copy runs in the agent's cgroup, so the agent's CPU limit
+(`agent.resources.limits.cpu`, 4 by default) also bounds it.
 
 Not verified: TCP to a rail address takes one of the pod's four router-advertised defaults; if that
 default leaves by another rail and the rails are not routed to each other, the bootstrap fails and the copy falls

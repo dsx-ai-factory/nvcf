@@ -309,10 +309,17 @@ if sc.get("privileged") or sc.get("allowPrivilegeEscalation") is not False or sc
     sys.exit("rails-tools is not unprivileged: %r" % sc)
 m = {v["name"]: v for v in tools["volumeMounts"]}
 if not m["rails-dev-infiniband"].get("readOnly"): sys.exit("/dev/infiniband is writable in rails-tools")
+if vols["rails-dev-infiniband"]["hostPath"].get("type") != "DirectoryOrCreate":
+    sys.exit("/dev/infiniband must not keep the agent from starting on a node without RDMA devices")
 if m["checkpoints"]["mountPath"] != "/data": sys.exit("checkpoints not at /data")
 ' || fail "rails pod NICs: agent pod spec"
-helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" | grep -q 'rails-tools' \
-  && fail "rails-tools rendered without podNICs"
+# Captured first: with pipefail, grep -q closing the pipe early (or a
+# failed render) would make the check pass without looking.
+RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
+  || fail "helm template failed without podNICs"
+if grep -q 'rails-tools' <<<"$RENDER"; then
+  fail "rails-tools rendered without podNICs"
+fi
 for bad in "--set agent.rails.podNICs=true" \
   "${RES[*]} --set agent.rails.podNICs=true --set agent.hostPID=false"; do
   # shellcheck disable=SC2086 # $bad is a list of flags

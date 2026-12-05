@@ -556,10 +556,13 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        # DirectoryOrCreate, not Directory: on a selected node without
+        # RDMA devices the agent still starts (an empty directory, no
+        # device to open), and its copies there use the other tiers.
         - name: rails-dev-infiniband
           hostPath:
             path: /dev/infiniband
-            type: Directory
+            type: DirectoryOrCreate
         - name: rails-secret
           secret:
             secretName: nvsnap-rails

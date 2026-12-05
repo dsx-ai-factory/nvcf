@@ -597,14 +597,19 @@ pub const SYSFS_INFINIBAND: &str = "/sys/class/infiniband";
 /// One RDMA device as sysfs shows it, without opening it.
 #[derive(Debug, Clone)]
 pub struct SysfsNic {
+    /// The device's directory (`<root>/<name>`).
+    dev: std::path::PathBuf,
+    /// Its port 1 (`<dev>/ports/1`).
     base: std::path::PathBuf,
     name: String,
 }
 
 impl SysfsNic {
     pub fn new(root: impl AsRef<std::path::Path>, name: &str) -> Self {
+        let dev = root.as_ref().join(name);
         Self {
-            base: root.as_ref().join(name).join("ports").join("1"),
+            base: dev.join("ports").join("1"),
+            dev,
             name: name.to_string(),
         }
     }
@@ -637,8 +642,15 @@ impl SysfsNic {
         out
     }
 
+    /// Whether its GID table can be read: an entry of it reads, zero GIDs
+    /// included. An existing directory whose entries cannot be read does
+    /// not count, so the caller falls back to the verbs view.
     fn readable(&self) -> bool {
-        self.base.join("gids").is_dir()
+        let Ok(dir) = std::fs::read_dir(self.base.join("gids")) else {
+            return false;
+        };
+        dir.flatten()
+            .any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| parse_gid(&t).is_some()))
     }
 }
 
@@ -674,8 +686,22 @@ impl NicView for SysfsNic {
         self.entries().into_iter().map(|(_, g, _)| g).collect()
     }
 
+    /// From `device/net/` (the PCI function's own netdevs, listed even
+    /// before the GID table has an entry) and the GID table's `ndevs`. The
+    /// MAC is read only from the device's own `device/net/<name>/address`:
+    /// `/sys/class/net/<name>` is whatever interface has that name in the
+    /// namespace sysfs shows, which for another pod's VF named like one of
+    /// ours (`net1`) would be ours, and would make that VF look like this
+    /// namespace's.
     fn netdevs(&self) -> Vec<(String, Option<[u8; 6]>)> {
-        let mut names: Vec<String> = Vec::new();
+        let own = self.dev.join("device").join("net");
+        let mut names: Vec<String> = std::fs::read_dir(&own)
+            .map(|d| {
+                d.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
         if let Ok(dir) = std::fs::read_dir(self.base.join("gid_attrs").join("ndevs")) {
             for e in dir.flatten() {
                 if let Ok(n) = std::fs::read_to_string(e.path()) {
@@ -689,9 +715,7 @@ impl NicView for SysfsNic {
         names
             .into_iter()
             .map(|n| {
-                let mac = std::fs::read_to_string(format!("/sys/class/net/{n}/address"))
-                    .ok()
-                    .and_then(|t| parse_mac(&t));
+                let mac = netdev_mac(&own, &n);
                 (n, mac)
             })
             .collect()
@@ -773,17 +797,28 @@ impl NicView for RdmaDevice {
                 }
             }
         }
+        let own = std::path::Path::new(&base).join("device").join("net");
         names
             .into_iter()
             .map(|n| {
-                let mac = std::fs::read_to_string(format!("{base}/device/net/{n}/address"))
-                    .or_else(|_| std::fs::read_to_string(format!("/sys/class/net/{n}/address")))
-                    .ok()
-                    .and_then(|t| parse_mac(&t));
+                let mac = netdev_mac(&own, &n);
                 (n, mac)
             })
             .collect()
     }
+}
+
+/// The MAC of netdev `name` of a device, from the device's own
+/// `device/net` directory (`own`) only; None when that device has no such
+/// netdev here (see [`SysfsNic::netdevs`]). A name with a path separator
+/// or `..` is no netdev name.
+fn netdev_mac(own: &std::path::Path, name: &str) -> Option<[u8; 6]> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return None;
+    }
+    std::fs::read_to_string(own.join(name).join("address"))
+        .ok()
+        .and_then(|t| parse_mac(&t))
 }
 
 /// `aa:bb:cc:dd:ee:ff` → bytes. Anything else (an IPoIB 20-byte address
@@ -2624,6 +2659,123 @@ mod sysfs_tests {
         let root = tempfile::tempdir().unwrap();
         let nics = vec![SysfsNic::new(root.path(), "mlx5_0")];
         assert_eq!(netns_candidates(&nics, &NetnsView::default()), None);
+    }
+
+    /// Give device `name` of a [`tree`] the netdev `ndev` with `mac`
+    /// (`<dev>/device/net/<ndev>/address`).
+    fn own_netdev(root: &std::path::Path, name: &str, ndev: &str, mac: &str) {
+        let d = root.join(name).join("device/net").join(ndev);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("address"), format!("{mac}\n")).unwrap();
+    }
+
+    // Another pod's VF whose netdev is also named net1: its MAC is read from
+    // its own device/net, not from the net1 of this namespace, so it is not
+    // taken for this namespace's VF. This namespace's VF, with the same
+    // name and its own MAC, is.
+    #[test]
+    fn netns_candidates_tell_same_named_netdevs_apart_by_their_own_mac() {
+        let root = tree(&[
+            (
+                "vf_ours",
+                &[(
+                    0,
+                    "fe80:0000:0000:0000:0011:22ff:fe33:4455",
+                    "RoCE v2",
+                    "net1",
+                )],
+            ),
+            (
+                "vf_foreign",
+                &[(
+                    0,
+                    "fe80:0000:0000:0000:00aa:bbff:fecc:ddee",
+                    "RoCE v2",
+                    "net1",
+                )],
+            ),
+        ]);
+        own_netdev(root.path(), "vf_ours", "net1", "02:11:22:33:44:55");
+        own_netdev(root.path(), "vf_foreign", "net1", "02:aa:bb:cc:dd:ee");
+        let nics: Vec<SysfsNic> = ["vf_ours", "vf_foreign"]
+            .iter()
+            .map(|n| SysfsNic::new(root.path(), n))
+            .collect();
+        // No address here yet (SLAAC pending): only the link tells.
+        let ns = NetnsView {
+            addrs: vec![],
+            links: vec![("net1".into(), Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))],
+        };
+        assert_eq!(membership(&nics[0], &ns), Membership::Pending);
+        assert_eq!(membership(&nics[1], &ns), Membership::Elsewhere);
+        assert_eq!(
+            netns_candidates(&nics, &ns),
+            Some(vec!["vf_ours".to_string()])
+        );
+    }
+
+    // A device that names net1 only through its GID table, with no net1 of
+    // its own in device/net, has no MAC to match: it is not this
+    // namespace's by its netdev, whatever net1 is here.
+    #[test]
+    fn a_netdev_name_without_the_devices_own_entry_has_no_mac() {
+        let root = tree(&[(
+            "vf_foreign",
+            &[(
+                0,
+                "fe80:0000:0000:0000:00aa:bbff:fecc:ddee",
+                "RoCE v2",
+                "net1",
+            )],
+        )]);
+        let nic = SysfsNic::new(root.path(), "vf_foreign");
+        assert_eq!(nic.netdevs(), vec![("net1".to_string(), None)]);
+        let ns = NetnsView {
+            addrs: vec![],
+            links: vec![("net1".into(), Some([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]))],
+        };
+        assert_eq!(membership(&nic, &ns), Membership::Elsewhere);
+    }
+
+    // A VF moved into this namespace before its GID table has any entry:
+    // its own netdev (device/net) and MAC keep it, as pending.
+    #[test]
+    fn netns_candidates_keep_a_vf_with_no_gid_yet_by_its_own_netdev() {
+        let root = tree(&[("vf", &[(0, ZERO, "", "")])]);
+        own_netdev(root.path(), "vf", "net2", "02:43:7b:1d:d3:34");
+        let nics = vec![SysfsNic::new(root.path(), "vf")];
+        let ns = NetnsView {
+            addrs: vec![],
+            links: vec![("net2".into(), Some([0x02, 0x43, 0x7b, 0x1d, 0xd3, 0x34]))],
+        };
+        assert_eq!(membership(&nics[0], &ns), Membership::Pending);
+        assert_eq!(netns_candidates(&nics, &ns), Some(vec!["vf".to_string()]));
+    }
+
+    // A gids directory whose entries cannot be read is no readable table:
+    // the caller falls back to the verbs view. One of zero GIDs is.
+    #[test]
+    fn gid_table_readable_only_when_an_entry_reads() {
+        let root = tempfile::tempdir().unwrap();
+        // Entries that are directories: reading them fails (EISDIR).
+        std::fs::create_dir_all(root.path().join("mlx5_0/ports/1/gids/0")).unwrap();
+        let nics = vec![SysfsNic::new(root.path(), "mlx5_0")];
+        assert_eq!(netns_candidates(&nics, &NetnsView::default()), None);
+
+        let zeros = tree(&[("mlx5_1", &[(0, ZERO, "", "")])]);
+        let nics = vec![SysfsNic::new(zeros.path(), "mlx5_1")];
+        assert_eq!(netns_candidates(&nics, &NetnsView::default()), Some(vec![]));
+    }
+
+    #[test]
+    fn netdev_mac_refuses_path_names() {
+        let root = tempfile::tempdir().unwrap();
+        own_netdev(root.path(), "x", "net1", "02:00:00:00:00:01");
+        let own = root.path().join("x/device/net");
+        assert_eq!(netdev_mac(&own, "net1"), Some([2, 0, 0, 0, 0, 1]));
+        assert_eq!(netdev_mac(&own, "../net/net1"), None);
+        assert_eq!(netdev_mac(&own, ".."), None);
+        assert_eq!(netdev_mac(&own, ""), None);
     }
 
     #[test]

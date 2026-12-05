@@ -212,7 +212,9 @@ node. `record retirement: the checkpoint disk is still short` means everything l
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`, `podNICs`)
 
 On a cluster whose RDMA NICs are a device-plugin resource (for example `nvidia.com/mlnxnics`, 4 per node), a rails
-pod requests free NICs only. A restore that found none copies over HTTP, and the agent logs which node had none:
+pod requests free NICs only. A restore that found none goes on to the next tier (the shared filesystem or L2
+volume when configured, then HTTP peers; no HTTP traffic is not a failed fallback when a storage tier had the
+checkpoint), and the agent logs which node had none:
 
 ```bash
 kubectl -n nvsnap-system logs <agent pod on the restoring node> | grep -E 'rails: (fetch|source node cannot)|every nvidia.com/mlnxnics'
@@ -220,9 +222,18 @@ kubectl -n nvsnap-system get pods -l app.kubernetes.io/component=rails-serve -o 
 ```
 
 `nvsnap_restore_fetches_total{source="rails"}` against `{source="peer"}` shows how many large copies took the
-rails. A rails pod holds its NICs until its node's agent reaps it (at most about 17 min for a 400 GB copy); a
-worker pending on `Insufficient nvidia.com/mlnxnics` on a node with a rails pod waits for that. To give the
-NICs back at once, delete the pod: its copy falls over to HTTP. A lower `agent.rails.nicResource.count` leaves
+rails. A rails pod holds its NICs until its node's agent reaps it, once the time in its
+`nvsnap.io/rails-wanted-until` annotation has passed. One copy wants it for its ready wait, its budget and a
+slack (about 17 min for a 400 GB copy), but every later fetch through that pod extends the annotation, so a
+worker pending on `Insufficient nvidia.com/mlnxnics` on a node with a rails pod waits until the current value
+of that annotation, not one copy's budget:
+
+```bash
+kubectl -n nvsnap-system get pods -l app.kubernetes.io/component=rails-serve \
+  -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,WANTED_UNTIL:.metadata.annotations.nvsnap\.io/rails-wanted-until
+```
+
+To give the NICs back at once, delete the pod: its copy goes on to the next tier. A lower `agent.rails.nicResource.count` leaves
 more of a node's free NICs to the next worker; `agent.rails.enabled: false` turns the rails tier off.
 
 With `agent.rails.podNICs: true` the copy runs over the restoring pod's own NICs instead. On the restoring
@@ -230,7 +241,10 @@ node, `rails: fetch started in the restoring pod's network namespace` then `rail
 `mode=pod-nics` and its `seconds` and `gib_per_s`; on a source node, `rails: serving a checkpoint from a pod's
 network namespace` and, at its end, `rails: stopped serving`. `rails: source node serves from no pod's NICs`
 names why a source did not (no pod of the checkpoint's tenant scope holding NICs on that node), and `rails: no
-source node serves the checkpoint from a pod's NICs` says the restoring pod's NICs were then not used. A server lives
+source node serves the checkpoint from a pod's NICs` says the restoring pod's NICs were then not used, and the
+fetch went on to the rails pods. When a source did serve but the copy in the restoring pod failed (for example
+its VFs got no routable address in time: `EnsureLocal: rails tier not available; trying the next tier` with an
+error naming `over the restoring pod's NICs`), the rails pods are not tried: the fetch goes on to the shared filesystem and L2 volume when configured, then HTTP peers. A server lives
 until the claim the fetcher asked for and is killed with its agent; to stop one, restart that node's agent. See
 [RAILS-FETCH-CONCURRENCY.md, 2.2](../design/RAILS-FETCH-CONCURRENCY.md#22-device-plugin-nics).
 

@@ -971,23 +971,33 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 			agentOf[p.NodeName] = p.AgentURL
 		}
 	}
-	// The servers cap it at what a fetch of the checkpoint may take
-	// (podServeLimit); this is what this fetch may need.
-	until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
 	// A source node whose pod of the restoring pod's namespace is still
 	// starting (a placeholder admitted moments before, its sandbox not up)
 	// is asked again for up to railsPodSourceWait: a copy over HTTP takes
-	// longer than that wait.
+	// longer than that wait. The first ask runs whole (it is shorter than
+	// the wait); the asks again, the pod lists and the pauses end with it
+	// (dctx), so no ask starts or runs past it. ctx stays for the copy.
 	asking := sources
-	deadline := time.Now().Add(railsPodSourceWait)
+	dctx, dcancel := context.WithTimeout(ctx, railsPodSourceWait)
+	defer dcancel()
 	var addrs, nodes []string
-	for {
-		addrs, nodes = askPodServes(ctx, agentOf, asking, checkpointID, until, log)
+	for first := true; ; first = false {
+		actx := dctx
+		if first {
+			actx = ctx
+		}
+		// The servers cap it at what a fetch of the checkpoint may take
+		// (podServeLimit); this is what this fetch may need from this ask:
+		// a server started by a later ask keeps its whole budget.
+		until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
+		addrs, nodes = askPodServes(actx, agentOf, asking, checkpointID, until, log)
 		if len(addrs) > 0 {
 			break
 		}
-		asking = a.tenantPodNodes(ctx, pod, asking, true)
-		if len(asking) == 0 || !time.Now().Before(deadline) {
+		if dctx.Err() == nil {
+			asking = a.tenantPodNodes(dctx, pod, asking, true)
+		}
+		if len(asking) == 0 || dctx.Err() != nil {
 			// The destination enters its pod only with a source to read from.
 			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
 				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
@@ -996,7 +1006,9 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 		log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": asking}).
 			Info("rails: a source node's pod of this namespace is not serving yet; asking again")
 		select {
-		case <-ctx.Done():
+		case <-dctx.Done():
+			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
+				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
 			return false, nil
 		case <-time.After(railsPodSourceRetry):
 		}

@@ -79,6 +79,18 @@ func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if e, ok := criuScopeCache.Load(ns); ok && time.Since(e.(criuScopeEntry).at) < criuScopeTTL {
 		return e.(criuScopeEntry).scope, nil
 	}
+	return a.criuGroupScopeFresh(ctx, ns)
+}
+
+// criuGroupScopeFresh is criuGroupScope read from the API server, not the
+// cache (which it refreshes): for a decision that exposes a checkpoint, a
+// namespace recreated for another function version within criuScopeTTL
+// must not pass on its old scope. Without a Kubernetes client there is no
+// scope to read: an error.
+func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, error) {
+	if a.kubeClient == nil {
+		return "", fmt.Errorf("namespace %s: no Kubernetes client to read its scope", ns)
+	}
 	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if err != nil {
 		return "", err

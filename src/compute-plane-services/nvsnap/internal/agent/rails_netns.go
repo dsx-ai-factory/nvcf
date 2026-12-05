@@ -54,6 +54,11 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -61,6 +66,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -517,13 +523,22 @@ func (a *Agent) stopWhenPodGone(ctx context.Context, ns, name string, uid types.
 	}
 }
 
+// railsNetnsRecheck bounds finding the pod's process again when the one
+// that showed some of its NICs has exited by the end of the wait. A
+// variable for tests.
+var railsNetnsRecheck = 2 * time.Second
+
 // waitRailsNetnsNICs waits, until ctx ends, for the namespace of the
 // process resolve finds to show want NICs with a routable GID (read), and
 // returns that process and the NICs it shows then (none is an error). The
 // process is found again after each failed try: the one found first may be
 // a container's that has since ended (a starting pod's init container).
+// When time runs out with only some NICs found, the process that showed
+// them is returned only if it still runs (alive): the caller enters its
+// namespace through it. Otherwise the pod's process is found and read once
+// more, for up to railsNetnsRecheck.
 func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (railsProc, error),
-	read func(pid int) ([]railsNIC, error), want int64) (railsProc, []railsNIC, error) {
+	read func(pid int) ([]railsNIC, error), alive func(railsProc) bool, want int64) (railsProc, []railsNIC, error) {
 	// The last read that found some NICs: returned when time runs out, even
 	// if a later try failed (a resolve cut off by the deadline).
 	var bestNICs []railsNIC
@@ -545,7 +560,18 @@ func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (rail
 		select {
 		case <-ctx.Done():
 			if len(bestNICs) > 0 {
-				return bestProc, bestNICs, nil
+				if alive(bestProc) {
+					return bestProc, bestNICs, nil
+				}
+				gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), railsNetnsRecheck)
+				proc, rerr := resolve(gctx)
+				cancel()
+				if rerr == nil {
+					if nics, rerr := read(proc.pid); rerr == nil && len(nics) > 0 {
+						return proc, nics, nil
+					}
+				}
+				err = fmt.Errorf("process %d, which showed %d of the pod's NICs, has exited, and no other process of the pod shows them", bestProc.pid, len(bestNICs))
 			}
 			if err == nil {
 				err = errors.New("no RDMA NIC with a routable RoCE v2 address")
@@ -561,7 +587,35 @@ func (a *Agent) podNetnsNICs(ctx context.Context, pod *corev1.Pod) (railsProc, [
 	procBase := hostProcBase()
 	return waitRailsNetnsNICs(ctx, func(ctx context.Context) (railsProc, error) { return a.railsPodProc(ctx, pod) },
 		func(pid int) ([]railsNIC, error) { return railsNetnsNICs(procBase, railsSysfsIB, pid, enterProcNetns) },
+		func(p railsProc) bool { return pidInContainer(procBase, p.pid, p.container) },
 		podResourceRequest(pod, corev1.ResourceName(a.config.Rails.NICResource)))
+}
+
+// selectNICs keeps, of a pod's nics, those an explicit Devices list names
+// (RailsConfig.Devices other than "", "all" and "netns"): the operator's
+// restriction holds on pods' NICs as on a rails pod's. None left is an
+// error.
+func selectNICs(cfg RailsConfig, nics []railsNIC) ([]railsNIC, error) {
+	switch cfg.Devices {
+	case "", "all", "netns":
+		return nics, nil
+	}
+	want := map[string]bool{}
+	for _, d := range strings.Split(cfg.Devices, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			want[d] = true
+		}
+	}
+	var out []railsNIC
+	for _, n := range nics {
+		if want[n.dev] {
+			out = append(out, n)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("none of the pod's NICs (%s) is one of the configured devices (%s)", nicNames(nics), cfg.Devices)
+	}
+	return out, nil
 }
 
 func nicNames(nics []railsNIC) string {
@@ -575,6 +629,10 @@ func nicNames(nics []railsNIC) string {
 // fetchInPodNetns copies checkpointID from sources into localDir with
 // bedrock-peer in pod's network namespace, on pod's NICs.
 func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpointID string, sources []string, timeout time.Duration) (*railsFetchResult, error) {
+	if a.kubeClient == nil {
+		// The copy is tied to its pod's life (stopWhenPodGone).
+		return nil, fmt.Errorf("%w: the agent has no Kubernetes client", errRailsUnavailable)
+	}
 	// Each copy registers about 2 GiB in the agent's cgroup: a bounded
 	// number at once, the rest go to the next tier.
 	if n := a.railsNetnsFetches.Add(1); int(n) > a.config.Rails.podFetchMax() {
@@ -585,6 +643,9 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
 	proc, nics, err := a.podNetnsNICs(wctx, pod)
 	cancel()
+	if err == nil {
+		nics, err = selectNICs(a.config.Rails, nics)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: pod %s/%s: %w", errRailsUnavailable, pod.Namespace, pod.Name, err)
 	}
@@ -669,6 +730,11 @@ type railsPodServe struct {
 	// starting is set on a placeholder while its server starts; closed
 	// once it is settled.
 	starting chan struct{}
+	// stopping is set, under railsPodServes.mu, once the server is being
+	// stopped (its time passed, its pod went, its pod's namespace left the
+	// checkpoint's scope): it is neither renewed nor handed out again, and
+	// keeps its slot until its process has exited.
+	stopping bool
 	cmd      *exec.Cmd
 	done     chan struct{}
 }
@@ -685,8 +751,14 @@ type railsPodServes struct {
 const railsPodServeSlotsPerRail = 32
 
 // railsPodServeSlots is how many checkpoints one pod serves at once; each
-// takes its own ports (four rails from Port + 4·slot).
+// takes its own ports: railsPodServeRails of them from Port +
+// railsPodServeRails·slot (bedrock-peer serves rail k on port + k).
 const railsPodServeSlots = 4
+
+// railsPodServeRails is the most rails one pod server serves on (a GB300
+// node's 4 VFs, one per GPU), so a slot's ports never reach the next
+// slot's. A pod holding more serves on its first railsPodServeRails.
+const railsPodServeRails = 4
 
 // podServeRequest is the body of POST /v1/rails/pod-serve/{id}.
 type podServeRequest struct {
@@ -732,13 +804,23 @@ func (a *Agent) railsPodServeHandler(w http.ResponseWriter, r *http.Request) {
 // scope on this node, and returns its address. The lock is held only to
 // read and change the table: a server's start (up to a minute) holds no
 // other request up; a second request for the same checkpoint waits for it.
+// Every request checks the scope afresh, the renewal of a running server
+// included: a server whose pod's namespace no longer holds the
+// checkpoint's scope is stopped, not renewed.
 func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (string, error) {
-	s := &a.railsPodServes
-	if addr, ok, err := s.existing(ctx, id, until); ok || err != nil {
-		return addr, err
+	if a.kubeClient == nil {
+		return "", errors.New("rails over pod NICs: the agent has no Kubernetes client")
 	}
+	s := &a.railsPodServes
 	if !localCheckpointComplete(a.config.CheckpointDir, id) {
 		return "", fmt.Errorf("checkpoint %s is not complete on this node", id)
+	}
+	scopeOf, err := a.checkpointScope(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if addr, ok, err := a.reusePodServe(ctx, id, until, scopeOf); ok || err != nil {
+		return addr, err
 	}
 	// At most what a fetch of it may take, from now: a fetcher cannot keep
 	// a server in a tenant's pod longer than its copy needs.
@@ -749,45 +831,74 @@ func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (strin
 	if limit := podServeLimit(time.Now(), size); until.After(limit) {
 		until = limit
 	}
-	scopeOf, err := a.checkpointScope(ctx, id)
-	if err != nil {
-		return "", err
-	}
 	pods, err := a.railsServeCandidates(ctx, scopeOf)
 	if err != nil {
 		return "", err
 	}
 	for _, p := range pods {
-		ph, addr, err := s.reserve(id, p.UID, a.config.Rails.podServeMax())
-		if errors.Is(err, errServeStarting) {
-			if addr, ok, err := s.existing(ctx, id, until); ok || err != nil {
+		var ph *railsPodServe
+		// Another request is starting a server of id, or one is being
+		// stopped: wait for it, use it if it runs, else claim a slot again.
+		for try := 0; ; try++ {
+			ph, err = s.reserve(id, p.UID, a.config.Rails.podServeMax())
+			if !errors.Is(err, errServeBusy) {
+				break
+			}
+			if addr, ok, err := a.reusePodServe(ctx, id, until, scopeOf); ok || err != nil {
 				return addr, err
 			}
-			return "", fmt.Errorf("checkpoint %s: the server another request started did not come up", id)
+			if try == 2 {
+				return "", fmt.Errorf("checkpoint %s: the server another request started did not come up", id)
+			}
 		}
-		if err != nil || addr != "" {
-			return addr, err
+		if err != nil {
+			return "", err
 		}
 		if ph == nil {
 			continue // this pod serves as many checkpoints as it may
 		}
-		srv, err := a.startPodServe(ctx, p, id, ph.slot, until)
+		srv, err := a.startPodServe(ctx, p, id, ph.slot, until, size)
 		s.settle(id, ph, srv)
 		if err != nil {
 			a.log.WithError(err).WithFields(map[string]interface{}{"pod": p.Namespace + "/" + p.Name, "checkpoint_id": id}).
 				Info("rails: cannot serve from this pod's NICs; trying the next")
 			continue
 		}
-		srv.size = size
 		go a.reapPodServe(id, srv)
 		return srv.addr, nil
 	}
 	return "", fmt.Errorf("no running pod on this node holds %s in the checkpoint's tenant scope with a slot free", a.config.Rails.NICResource)
 }
 
-// existing returns the address of a server of id that runs, extending its
-// time to until (capped), after waiting for one being started.
-func (s *railsPodServes) existing(ctx context.Context, id string, until time.Time) (string, bool, error) {
+// reusePodServe returns the address of a running server of id, after
+// checking its pod's namespace against the checkpoint's scope (scopeOf)
+// and extending its time to until (capped). A server whose pod's namespace
+// is no longer of the scope is stopped; a scope that cannot be read
+// refuses the request and leaves the server as it is.
+func (a *Agent) reusePodServe(ctx context.Context, id string, until time.Time, scopeOf func(ns string) (string, error)) (string, bool, error) {
+	s := &a.railsPodServes
+	for {
+		cur, err := s.current(ctx, id)
+		if cur == nil || err != nil {
+			return "", false, err
+		}
+		why, err := scopeOf(cur.ns)
+		if err != nil {
+			return "", false, fmt.Errorf("checkpoint %s: the scope of namespace %s: %w", id, cur.ns, err)
+		}
+		if why != "" {
+			a.stopPodServe(id, cur, "its pod's namespace left the checkpoint's scope: "+why)
+			continue
+		}
+		if addr, ok := s.renew(id, cur, until); ok {
+			return addr, true, nil
+		}
+	}
+}
+
+// current returns the server of id that runs and is not being stopped,
+// after waiting for one being started or stopped; nil when there is none.
+func (s *railsPodServes) current(ctx context.Context, id string) (*railsPodServe, error) {
 	for {
 		s.mu.Lock()
 		if s.m == nil {
@@ -796,51 +907,65 @@ func (s *railsPodServes) existing(ctx context.Context, id string, until time.Tim
 		cur, ok := s.m[id]
 		if !ok {
 			s.mu.Unlock()
-			return "", false, nil
+			return nil, nil
 		}
-		if cur.starting != nil {
-			ch := cur.starting
-			s.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return "", false, ctx.Err()
+		wait := cur.starting
+		if wait == nil {
+			if !cur.running() {
+				delete(s.m, id) // its process has exited
+				s.mu.Unlock()
+				return nil, nil
+			}
+			if cur.stopping {
+				wait = cur.done
 			}
 		}
-		defer s.mu.Unlock()
+		s.mu.Unlock()
+		if wait == nil {
+			return cur, nil
+		}
 		select {
-		case <-cur.done:
-			delete(s.m, id)
-			return "", false, nil
-		default:
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		if limit := podServeLimit(time.Now(), cur.size); until.After(limit) {
-			until = limit
-		}
-		if until.After(cur.until) {
-			cur.until = until
-		}
-		return cur.addr, true, nil
 	}
+}
+
+// renew extends srv's time to until, capped at what a fetch of its
+// checkpoint may take from now, and returns its address; false when srv is
+// no longer id's running server or is being stopped.
+func (s *railsPodServes) renew(id string, srv *railsPodServe, until time.Time) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m[id] != srv || srv.stopping || !srv.running() {
+		return "", false
+	}
+	if limit := podServeLimit(time.Now(), srv.size); until.After(limit) {
+		until = limit
+	}
+	if until.After(srv.until) {
+		srv.until = until
+	}
+	return srv.addr, true
 }
 
 // reserve claims a slot of pod for a server of id being started: the
 // placeholder keeps the slot and makes other requests for id wait. Nil
-// when pod has no slot free. An address when another request started a
-// server of id meanwhile; an error when the node runs as many servers as
-// it may.
-func (s *railsPodServes) reserve(id string, pod types.UID, maxServes int) (*railsPodServe, string, error) {
+// when pod has no slot free. errServeBusy when id has a server, running,
+// starting or being stopped (reusePodServe decides about it); an error
+// when the node runs as many servers as it may.
+func (s *railsPodServes) reserve(id string, pod types.UID, maxServes int) (*railsPodServe, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.m[id]; ok && cur.starting == nil {
-		select {
-		case <-cur.done:
-		default:
-			return nil, cur.addr, nil
+	if s.m == nil {
+		s.m = map[string]*railsPodServe{}
+	}
+	if cur, ok := s.m[id]; ok {
+		if cur.running() {
+			return nil, errServeBusy
 		}
-	} else if ok {
-		return nil, "", errServeStarting
+		delete(s.m, id)
 	}
 	active := 0
 	for _, v := range s.m {
@@ -849,23 +974,24 @@ func (s *railsPodServes) reserve(id string, pod types.UID, maxServes int) (*rail
 		}
 	}
 	if active >= maxServes {
-		return nil, "", fmt.Errorf("this node serves %d checkpoints from pods' NICs, its limit", active)
+		return nil, fmt.Errorf("this node serves %d checkpoints from pods' NICs, its limit", active)
 	}
 	slot := s.freeSlot(pod)
 	if slot < 0 {
-		return nil, "", nil
+		return nil, nil
 	}
 	ph := &railsPodServe{pod: pod, slot: slot, starting: make(chan struct{}), done: make(chan struct{})}
 	s.m[id] = ph
-	return ph, "", nil
+	return ph, nil
 }
 
-// errServeStarting: another request is starting a server of the
-// checkpoint; wait for it.
-var errServeStarting = errors.New("a server of the checkpoint is being started")
+// errServeBusy: the checkpoint has a server that runs, is being started or
+// is being stopped.
+var errServeBusy = errors.New("the checkpoint has a server running, starting or stopping")
 
 // settle replaces placeholder ph of id with srv (nil: the start failed)
-// and wakes the requests waiting for it.
+// and wakes the requests waiting for it. srv is complete (its size
+// included) before it is published.
 func (s *railsPodServes) settle(id string, ph, srv *railsPodServe) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -933,10 +1059,19 @@ func (a *Agent) checkpointScope(ctx context.Context, id string) (func(ns string)
 	if captured == "" {
 		return nil, fmt.Errorf("checkpoint %s: the capture records no tenant scope", id)
 	}
+	// The namespace is read afresh, not from criuGroupScope's cache: a
+	// namespace deleted and created again for another function version
+	// within the cache's life would pass on its old scope.
+	// Read once per namespace for this request; its calls are serial.
+	read := map[string]string{}
 	return func(ns string) (string, error) {
-		scope, err := a.criuGroupScope(ctx, ns)
-		if err != nil {
-			return "", err
+		scope, ok := read[ns]
+		if !ok {
+			var err error
+			if scope, err = a.criuGroupScopeFresh(ctx, ns); err != nil {
+				return "", err
+			}
+			read[ns] = scope
 		}
 		if scope != captured {
 			return "the capture belongs to another tenant scope", nil
@@ -955,6 +1090,9 @@ func (a *Agent) checkpointScope(ctx context.Context, id string) (func(ns string)
 // entered through any running container, init ones included
 // (railsPodProc, which waits railsNetnsWait for one).
 func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string) (string, error)) ([]*corev1.Pod, error) {
+	if a.kubeClient == nil {
+		return nil, errors.New("rails over pod NICs: the agent has no Kubernetes client")
+	}
 	list, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + a.config.NodeName})
 	if err != nil {
 		return nil, err
@@ -986,20 +1124,27 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 	return out, nil
 }
 
-// startPodServe starts bedrock-peer serve of checkpoint id in pod's network
-// namespace: that directory only, on the pod's first rail address, on the
-// ports of slot, and waits for it to listen.
-func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time) (*railsPodServe, error) {
+// startPodServe starts bedrock-peer serve of checkpoint id (size bytes) in
+// pod's network namespace: that directory only, on the pod's first rail
+// address, on the ports of slot, and waits for it to listen.
+func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time, size int64) (*railsPodServe, error) {
 	cfg := a.config.Rails
 	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
 	proc, nics, err := a.podNetnsNICs(wctx, pod)
 	cancel()
+	if err == nil {
+		nics, err = selectNICs(cfg, nics)
+	}
 	if err != nil {
 		return nil, err
 	}
-	port := cfg.port() + 4*slot
-	ready := filepath.Join(cfg.ToolsDir, "serve-"+id+".ready")
+	nics = nics[:min(len(nics), railsPodServeRails)]
+	port := railsPodServePort(cfg, slot)
+	ready := railsServeReadyFile(cfg, id)
 	_ = os.Remove(ready)
+	// The marker is only read here; left behind, one per checkpoint served
+	// would fill the small rails-tools volume.
+	defer func() { _ = os.Remove(ready) }()
 	args := railsPodServeArgs(cfg, id, nics, port, ready)
 	// Not the request's context: the server outlives the request.
 	cmd, files, err := a.railsNetnsCommand(context.WithoutCancel(ctx), proc, args)
@@ -1012,7 +1157,7 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	if err != nil {
 		return nil, err
 	}
-	srv := &railsPodServe{pod: pod.UID, ns: pod.Namespace, name: pod.Name, slot: slot, until: until, cmd: cmd, done: make(chan struct{}),
+	srv := &railsPodServe{pod: pod.UID, ns: pod.Namespace, name: pod.Name, slot: slot, until: until, size: size, cmd: cmd, done: make(chan struct{}),
 		addr: net.JoinHostPort(nics[0].addr.String(), strconv.Itoa(port))}
 	go func() { <-waited; close(srv.done) }()
 	deadline := time.Now().Add(railsNetnsServeReady)
@@ -1036,6 +1181,18 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	}
 }
 
+// railsPodServePort is the first port of slot: its rails take the next
+// railsPodServeRails.
+func railsPodServePort(cfg RailsConfig, slot int) int {
+	return cfg.port() + railsPodServeRails*slot
+}
+
+// railsServeReadyFile is the file bedrock-peer serve of checkpoint id
+// writes in the rails-tools directory once it listens.
+func railsServeReadyFile(cfg RailsConfig, id string) string {
+	return filepath.Join(cfg.ToolsDir, "serve-"+id+".ready")
+}
+
 // railsPodServeArgs serves checkpoint id's directory only, as the
 // directory id (so a fetch names it with --prefix as from a rails pod), on
 // the pod's first rail address, from the exact devices of the pod.
@@ -1053,31 +1210,58 @@ func (a *Agent) reapPodServe(id string, srv *railsPodServe) {
 	go a.stopWhenPodGone(ctx, srv.ns, srv.name, srv.pod, func(why string) { gone <- why })
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	stop := func(why string) {
-		_ = srv.cmd.Process.Kill()
-		<-srv.done
-		a.dropPodServe(id, srv)
-		a.log.WithFields(map[string]interface{}{"checkpoint_id": id, "pod": srv.ns + "/" + srv.name, "why": why}).
-			Info("rails: stopped serving a checkpoint from a pod's network namespace")
-	}
 	for {
 		select {
 		case <-srv.done:
 			a.dropPodServe(id, srv)
 			return
 		case why := <-gone:
-			stop(why)
+			a.stopPodServe(id, srv, why)
 			return
 		case <-t.C:
 		}
-		a.railsPodServes.mu.Lock()
-		over := time.Now().After(srv.until)
-		a.railsPodServes.mu.Unlock()
-		if over {
-			stop("its time passed")
+		// The expiry and the stop are decided together, under the lock: a
+		// request renewing srv either does so before (and it is not over)
+		// or finds it stopping.
+		if a.railsPodServes.expire(srv, time.Now()) {
+			a.killPodServe(id, srv, "its time passed")
 			return
 		}
 	}
+}
+
+// expire marks srv stopping when its time has passed at now; true when it
+// did (the caller stops the process).
+func (s *railsPodServes) expire(srv *railsPodServe, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if srv.stopping || !now.After(srv.until) {
+		return false
+	}
+	srv.stopping = true
+	return true
+}
+
+// stopPodServe marks srv stopping and stops it, unless it is already being
+// stopped.
+func (a *Agent) stopPodServe(id string, srv *railsPodServe, why string) {
+	a.railsPodServes.mu.Lock()
+	first := !srv.stopping
+	srv.stopping = true
+	a.railsPodServes.mu.Unlock()
+	if first {
+		a.killPodServe(id, srv, why)
+	}
+}
+
+// killPodServe ends srv's process (marked stopping), waits for it, and
+// frees its entry and slot.
+func (a *Agent) killPodServe(id string, srv *railsPodServe, why string) {
+	_ = srv.cmd.Process.Kill()
+	<-srv.done
+	a.dropPodServe(id, srv)
+	a.log.WithFields(map[string]interface{}{"checkpoint_id": id, "pod": srv.ns + "/" + srv.name, "why": why}).
+		Info("rails: stopped serving a checkpoint from a pod's network namespace")
 }
 
 func (a *Agent) dropPodServe(id string, srv *railsPodServe) {
@@ -1090,13 +1274,23 @@ func (a *Agent) dropPodServe(id string, srv *railsPodServe) {
 
 // requestPodServe asks the agent at base to serve checkpoint id from a pod
 // of its node until until; it returns the server's address.
-func requestPodServe(ctx context.Context, client *http.Client, base, id string, until time.Time) (string, error) {
+func requestPodServe(ctx context.Context, client *http.Client, base, id string, until time.Time) (addr string, err error) {
+	ctx, span := tracing.Tracer().Start(ctx, "rails.pod_serve", trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("checkpoint_id", id)))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "ask a source agent for a pod-NIC server")
+		}
+		span.End()
+	}()
 	body, _ := json.Marshal(podServeRequest{Until: until})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/rails/pod-serve/"+url.PathEscape(id), bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
