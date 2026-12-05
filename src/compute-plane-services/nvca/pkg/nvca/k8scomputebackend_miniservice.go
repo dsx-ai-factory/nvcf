@@ -363,7 +363,8 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 	}
 
 	// Register the worker identity while the instance is alive so ICMS can authorize the worker
-	// as soon as it starts authenticating; the terminal update below drops it.
+	// as soon as it starts authenticating. ICMS keeps the last registration when an update omits
+	// it and deletes it on a terminal update.
 	if updateInfo.Payload.InstanceState == nvcatypes.ICMSInstanceStarted ||
 		updateInfo.Payload.InstanceState == nvcatypes.ICMSInstanceRunning {
 		updateInfo.Payload.WorkerAuth = c.miniServiceWorkerAuth(ctx, ms.Spec.Namespace)
@@ -423,6 +424,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 
 			updateInfo.Payload.Status = nvcatypes.ICMSRequestInstanceTerminatedByService
 			updateInfo.Payload.InstanceState = nvcatypes.ICMSInstanceTerminated
+			updateInfo.Payload.WorkerAuth = nil
 			updateInfo.Payload.Action = common.TerminationAction
 			updateInfo.Payload.RequestState = nvcatypes.ICMSInstanceRequestClosed
 			updateInfo.Payload.TerminationCause = storageReqState
@@ -456,7 +458,8 @@ func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, namespace 
 		return nil
 	}
 
-	sa, err := c.clients.K8s.CoreV1().ServiceAccounts(namespace).Get(ctx, miniservice.WorkerServiceAccountName, metav1.GetOptions{})
+	sa, err := c.clients.K8s.CoreV1().ServiceAccounts(namespace).
+		Get(ctx, miniservice.WorkerServiceAccountName, metav1.GetOptions{})
 	if err != nil {
 		log.WithError(err).Warn("Failed to get worker ServiceAccount for worker identity registration")
 		return nil

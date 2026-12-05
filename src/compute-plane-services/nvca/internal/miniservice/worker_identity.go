@@ -27,28 +27,33 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
-	// miniserviceWorkerTokenVolumeName is the projected SAT volume name injected into the utils pod.
-	miniserviceWorkerTokenVolumeName = "nvcf-worker-token"
-	// miniserviceWorkerTokenMountPath is where the projected SAT is mounted inside the container.
-	miniserviceWorkerTokenMountPath = "/var/run/secrets/tokens"
-	// miniserviceWorkerTokenFilePath is the full path to the projected token file.
-	miniserviceWorkerTokenFilePath = miniserviceWorkerTokenMountPath + "/token"
-	// miniserviceWorkerTokenFilePathEnvKey is the env var pointing at the token file.
-	miniserviceWorkerTokenFilePathEnvKey = "NVCF_TOKEN_FILE_PATH"
+	// miniserviceWorkerSATVolumeName is the projected SAT volume name injected into the utils pod.
+	miniserviceWorkerSATVolumeName = "nvcf-worker-token"
+	// miniserviceWorkerSATMountPath is where the projected SAT is mounted inside the container.
+	miniserviceWorkerSATMountPath = "/var/run/secrets/tokens"
+	// miniserviceWorkerSATFilePath is the full path to the projected token file.
+	miniserviceWorkerSATFilePath = miniserviceWorkerSATMountPath + "/token"
+	// miniserviceWorkerSATFilePathEnvKey is the env var pointing at the token file.
+	miniserviceWorkerSATFilePathEnvKey = "NVCF_TOKEN_FILE_PATH"
 	// miniserviceWorkerIdentitySourceEnvKey indicates the active identity mechanism.
 	miniserviceWorkerIdentitySourceEnvKey = "NVCF_IDENTITY_SOURCE"
 	// miniserviceWorkerIdentitySourcePSAT is the value written when PSAT is the mechanism.
 	miniserviceWorkerIdentitySourcePSAT = "psat"
+	// infraObjectAnnotationValue marks an object as NVCA infrastructure.
+	infraObjectAnnotationValue = "true"
 )
 
-// miniserviceWorkerTokenExpirationSeconds is the requested SAT lifetime.
-var miniserviceWorkerTokenExpirationSeconds int64 = 900
+// miniserviceWorkerSATExpirationSeconds is the requested SAT lifetime.
+var miniserviceWorkerSATExpirationSeconds int64 = 900
 
 // setWorkerIdentityMeta marks an identity object as NVCA infrastructure belonging to the MiniService.
 func setWorkerIdentityMeta(meta *metav1.ObjectMeta, msName string) {
@@ -59,7 +64,7 @@ func setWorkerIdentityMeta(meta *metav1.ObjectMeta, msName string) {
 		meta.Annotations = map[string]string{}
 	}
 	meta.Labels[nvcatypes.MiniserviceNameLabel] = msName
-	meta.Annotations[nvcatypes.InfraObjectAnnotationKey] = "true"
+	meta.Annotations[nvcatypes.InfraObjectAnnotationKey] = infraObjectAnnotationValue
 }
 
 // ensureWorkerIdentity creates the worker ServiceAccount and reconciles the worker Role and
@@ -88,14 +93,25 @@ func ensureWorkerIdentity(ctx context.Context, c client.Client, namespace, msNam
 		return fmt.Errorf("reconcile worker Role %s/%s: %w", namespace, name, err)
 	}
 
+	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
+	// roleRef is immutable, so a binding with another roleRef is deleted and created again. The UID
+	// precondition keeps a stale read from deleting a newer binding.
+	existing := &rbacv1.RoleBinding{}
+	switch err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, existing); {
+	case err == nil && existing.RoleRef != roleRef:
+		uid := existing.UID
+		if err := c.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete worker RoleBinding %s/%s with roleRef %s/%s: %w",
+				namespace, name, existing.RoleRef.Kind, existing.RoleRef.Name, err)
+		}
+	case err != nil && !apierrors.IsNotFound(err):
+		return fmt.Errorf("get worker RoleBinding %s/%s: %w", namespace, name, err)
+	}
+
 	rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, c, rb, func() error {
 		setWorkerIdentityMeta(&rb.ObjectMeta, msName)
-		rb.RoleRef = rbacv1.RoleRef{
-			APIGroup: rbacv1.GroupName,
-			Kind:     "Role",
-			Name:     name,
-		}
+		rb.RoleRef = roleRef
 		rb.Subjects = []rbacv1.Subject{
 			{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: namespace},
 		}
@@ -105,6 +121,22 @@ func ensureWorkerIdentity(ctx context.Context, c client.Client, namespace, msNam
 	}
 
 	return nil
+}
+
+// ensureUtilsPodWorkerIdentity provisions the worker identity objects for ms and then injects the worker token into
+// utilsPod. It returns false with a nil error after a transient API error, so the caller requeues without an error.
+func (r *Reconciler) ensureUtilsPodWorkerIdentity(
+	ctx context.Context, ms *v1alpha1.MiniService, utilsPod *corev1.Pod,
+) (bool, error) {
+	if err := ensureWorkerIdentity(ctx, r.Client, ms.Spec.Namespace, ms.Name); err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			logf.FromContext(ctx).V(1).Info("Transient error ensuring worker identity, will retry", "error", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
+	}
+	injectWorkerTokenVolume(utilsPod, r.ClusterID)
+	return true, nil
 }
 
 // injectWorkerTokenVolume assigns the worker ServiceAccount to pod, disables the default token
@@ -119,14 +151,14 @@ func injectWorkerTokenVolume(pod *corev1.Pod, clusterID string) {
 	audience := "nvcf-icms:" + clusterID
 
 	volume := corev1.Volume{
-		Name: miniserviceWorkerTokenVolumeName,
+		Name: miniserviceWorkerSATVolumeName,
 		VolumeSource: corev1.VolumeSource{
 			Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{
 					{
 						ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
 							Audience:          audience,
-							ExpirationSeconds: &miniserviceWorkerTokenExpirationSeconds,
+							ExpirationSeconds: &miniserviceWorkerSATExpirationSeconds,
 							Path:              "token",
 						},
 					},
@@ -137,12 +169,12 @@ func injectWorkerTokenVolume(pod *corev1.Pod, clusterID string) {
 	pod.Spec.Volumes = append(pod.Spec.Volumes, volume)
 
 	mount := corev1.VolumeMount{
-		Name:      miniserviceWorkerTokenVolumeName,
-		MountPath: miniserviceWorkerTokenMountPath,
+		Name:      miniserviceWorkerSATVolumeName,
+		MountPath: miniserviceWorkerSATMountPath,
 		ReadOnly:  true,
 	}
 	envVars := []corev1.EnvVar{
-		{Name: miniserviceWorkerTokenFilePathEnvKey, Value: miniserviceWorkerTokenFilePath},
+		{Name: miniserviceWorkerSATFilePathEnvKey, Value: miniserviceWorkerSATFilePath},
 		{Name: miniserviceWorkerIdentitySourceEnvKey, Value: miniserviceWorkerIdentitySourcePSAT},
 	}
 

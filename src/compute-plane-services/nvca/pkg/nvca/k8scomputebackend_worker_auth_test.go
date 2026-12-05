@@ -20,6 +20,7 @@ package nvca
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"github.com/stretchr/testify/assert"
@@ -33,6 +34,9 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcav2beta1listers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -113,4 +117,50 @@ func TestMiniServiceWorkerAuth(t *testing.T) {
 
 		assert.Nil(t, kc.miniServiceWorkerAuth(ctx, ns))
 	})
+}
+
+func TestGetICMSRequestUpdatesForMiniServiceRequest_StorageFailureDropsWorkerAuth(t *testing.T) {
+	const ns = "sr-req-1"
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	workerSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: miniservice.WorkerServiceAccountName, Namespace: ns, UID: k8stypes.UID("sa-uid"),
+	}}
+	utilsPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: common.UtilsPodName, Namespace: ns, UID: k8stypes.UID("pod-uid"),
+			Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"},
+		},
+		Spec: corev1.PodSpec{ServiceAccountName: miniservice.WorkerServiceAccountName},
+	}
+	kc := newWorkerAuthBackend(t, ctx, workerSA, utilsPod)
+	kc.clients.HelmV2 = makeMockKubeClients().HelmV2
+
+	ms := &v1alpha1.MiniService{
+		ObjectMeta: metav1.ObjectMeta{Name: "inst-1"},
+		Spec:       v1alpha1.MiniServiceSpec{Namespace: ns},
+	}
+	require.NoError(t, kc.clients.HelmV2.Create(ctx, ms))
+	ms.Status.Phase = v1alpha1.MiniServiceRunning
+	require.NoError(t, kc.clients.HelmV2.Status().Update(ctx, ms))
+
+	storageIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, storageIndexer.Add(&nvcav2beta1.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: ns},
+		Spec:       nvcav2beta1.StorageRequestSpec{Type: nvcav2beta1.SharedStorageRequest},
+		Status:     nvcav2beta1.StorageRequestStatus{Phase: nvcav2beta1.StorageFailed},
+	}))
+	kc.bk8s.storageRequestLister = nvcav2beta1listers.NewStorageRequestLister(storageIndexer)
+
+	// The last report was Running and recent, so the heartbeat gate is closed and the storage check runs.
+	now := metav1.NewTime(time.Now())
+	st := nvcav2beta1.InstanceStatus{
+		ID: "inst-1", LastReportedStatus: string(nvcatypes.ICMSInstanceRunning), LastReportedTimestamp: &now,
+	}
+	up, err := kc.GetICMSRequestUpdatesForMiniServiceRequest(ctx, &nvcav2beta1.ICMSRequest{}, st)
+	require.NoError(t, err)
+	assert.Equal(t, nvcatypes.ICMSInstanceTerminated, up.Payload.InstanceState)
+	assert.Equal(t, nvcatypes.ICMSInstanceSharedStorageFailure, up.Payload.TerminationCause)
+	assert.Nil(t, up.Payload.WorkerAuth)
 }
