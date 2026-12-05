@@ -135,14 +135,6 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	if rank && !a.gpushareEnabledFor(pod) {
 		add(container, preflightBlock, "gpushare", "a GPU rank without the gpushare library: its GPU memory cannot be saved")
 	}
-	// An opted-in engine (nixlOptIn) that spans nodes is refused
-	// nixl-pause by its spec too: its processes may not show it (a fabric
-	// annotation "false", a renamed process).
-	if opted, _ := nixlOptInFromPod(a.nixlPauseOn(), pod, container); rank && opted {
-		if why := webhook.EngineSpansPods(pod); why != "" {
-			add(container, preflightBlock, "nixl-pause", "the pod opted in to nixl-pause, but its engine spans nodes ("+why+"); nixl-pause is not supported for an engine that spans nodes yet")
-		}
-	}
 	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
 		add("", preflightInfo, "shared-pid-namespace", "the containers share one pid namespace: the restore recreates the dumped container's pids beside the sidecars' own")
 	}
@@ -233,7 +225,7 @@ func (a *Agent) releaseFindings(ctx context.Context, fs []PreflightFinding, tool
 		return fs
 	}
 	return nixlPauseFindings(fs, nixlGPUProcesses(procBase, sessionHostPID),
-		nixlPauseLimit(procBase, sessionPIDs(procBase, sessionHostPID), "", 1), pod, container)
+		nixlPauseLimit(procBase, sessionPIDs(procBase, sessionHostPID)), pod, container)
 }
 
 // processFindings is the host checks of a container's processes pids.
@@ -567,18 +559,6 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 	var fs []PreflightFinding
 	for _, m := range members {
 		fs = append(fs, a.podPreflight(m.pod, m.container, m.rank)...)
-	}
-	// The capture's rule (nixlSpansNodes): an engine whose GPU ranks run on
-	// more than one node is not paused. One rank with its companions is.
-	// Only a rank opted in (nixlOptInFromPod) is paused: a rank annotated
-	// but admitted without the marker is captured as not opted in.
-	if n := rankNodes(ranks); n > 1 && a.nixlPauseOn() {
-		for _, r := range ranks {
-			if opted, _ := nixlOptInFromPod(a.nixlPauseOn(), r, gpuContainer(r)); opted {
-				fs = append(fs, PreflightFinding{Pod: r.Name, Container: gpuContainer(r), Severity: preflightBlock, Check: "nixl-pause",
-					Detail: fmt.Sprintf("the pod opted in to nixl-pause, but its engine spans nodes (its GPU ranks run on %d nodes); nixl-pause is not supported for an engine that spans nodes yet", n)})
-			}
-		}
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup

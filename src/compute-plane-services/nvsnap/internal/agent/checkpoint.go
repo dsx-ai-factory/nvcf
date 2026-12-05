@@ -343,9 +343,9 @@ type CheckpointRequest struct {
 	GPUShareGroupIndex int `json:"gpushareGroupIndex,omitempty"`
 	GPUShareGroupSize  int `json:"gpushareGroupSize,omitempty"`
 	// GPUShareRankNodes is how many nodes the instance's GPU ranks run on,
-	// as the session's driver saw them (rankNodes): nixl-pause is refused
-	// for an engine on more than one, and when a driver from before the
-	// field leaves it 0 in a session.
+	// as the session's driver saw them (rankNodes). This agent does not
+	// read it; agents from before multi-node nixl-pause refuse the pause
+	// above one, so the driver keeps sending it for a mixed rollout.
 	GPUShareRankNodes int `json:"gpushareRankNodes,omitempty"`
 	// GPUShareFabricMembers is how many GPU members the session has, as its
 	// driver saw them (companions take no part in the fabric). The member
@@ -908,7 +908,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
+	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, FabricMembers: req.GPUShareFabricMembers,
 		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot}
 	var (
 		frozenAt, dumpAt clocks
