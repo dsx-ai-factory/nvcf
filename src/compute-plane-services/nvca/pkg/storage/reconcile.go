@@ -166,6 +166,15 @@ func WithMetrics(m *metrics.Metrics) ReconcilerOption {
 	}
 }
 
+// WithAPIReader sets an uncached reader for reads that must not lag the API
+// server, such as the init lease ownership check before cleanup. Without it the
+// reconciler client is used.
+func WithAPIReader(reader client.Reader) ReconcilerOption {
+	return func(r *Reconciler) {
+		r.apiReader = reader
+	}
+}
+
 // WithStorageRequestAPI sets the API used to get/update StorageRequests (v1 and v2beta1).
 // When set, Reconcile uses it instead of the controller-runtime client for get/update.
 func WithStorageRequestAPI(api StorageRequestAPI) ReconcilerOption {
@@ -215,7 +224,10 @@ func NewReconciler(
 type Reconciler struct {
 	cfg nvcaconfig.Config
 
-	Client               client.Client
+	Client client.Client
+	// apiReader reads straight from the API server. The manager client reads
+	// from an informer cache that can lag a just-created or just-taken lease.
+	apiReader            client.Reader
 	ICMSRequestNamespace string
 	Decoder              runtime.Decoder
 	clusterName          string

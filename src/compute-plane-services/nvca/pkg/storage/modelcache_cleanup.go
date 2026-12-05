@@ -173,10 +173,18 @@ func (r *Reconciler) doCleanupModelCacheNVMesh(ctx context.Context, st *nvcav1ne
 // a holder that is removed takes the lease over but does not restart the
 // download: it fails with a job-not-found error and its function continues
 // without a cache. That limit predates this check and is not changed here.
+//
+// The lease is read from the API server, not the informer cache: a cached read
+// can miss a lease another request has just created or taken over, and would
+// then hand that request's in-flight writer to this cleanup.
 func (r *Reconciler) ownsInitObjects(ctx context.Context, st *nvcav1new.StorageRequest) (bool, error) {
+	var reader client.Reader = r.Client
+	if r.apiReader != nil {
+		reader = r.apiReader
+	}
 	lease := &coordv1.Lease{}
 	key := client.ObjectKey{Namespace: ModelCacheInitNamespace, Name: buildInitLeaseName(st.Spec.ModelCache.CacheHandle)}
-	if err := r.Client.Get(ctx, key, lease); err != nil {
+	if err := reader.Get(ctx, key, lease); err != nil {
 		if apierrors.IsNotFound(err) {
 			return true, nil
 		}
@@ -587,10 +595,14 @@ func (r *Reconciler) reclaimIdleSharedFSModelCaches(ctx context.Context, stList 
 		if activeHandles.Has(handle) {
 			continue
 		}
-		// No last-referenced annotation yet means no consumer has attached since
-		// populate; treat as active rather than reclaiming a cache mid-rollout.
+		// A populated claim with no last-referenced stamp predates stamping at
+		// populate time and its consumers left before touching it. Stamp it now
+		// so it starts its idle period instead of being kept forever.
 		lastRefStr, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]
 		if !ok {
+			if err := r.stampMissingLastReferenced(ctx, pvc); err != nil {
+				errs = append(errs, err)
+			}
 			continue
 		}
 		lastRef, err := time.Parse(primaryPVLastReferencedTimeFormat, lastRefStr)
@@ -650,9 +662,16 @@ func (r *Reconciler) reclaimIdleSambaModelCaches(ctx context.Context, stList *nv
 			continue
 		}
 		// A backing PVC with no last-referenced annotation yet (writer still
-		// populating) is treated as active and not reclaimed.
+		// populating) is treated as active and not reclaimed. A populated one
+		// without a stamp predates stamping at populate time: stamp it now so it
+		// starts its idle period instead of being kept forever.
 		lastRefStr, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]
 		if !ok {
+			if pvc.Labels[cachePopulatedLabelKey] == cachePopulatedLabelValue {
+				if err := r.stampMissingLastReferenced(ctx, pvc); err != nil {
+					errs = append(errs, err)
+				}
+			}
 			continue
 		}
 		lastRef, err := time.Parse(primaryPVLastReferencedTimeFormat, lastRefStr)
@@ -671,6 +690,25 @@ func (r *Reconciler) reclaimIdleSambaModelCaches(ctx context.Context, stList *nv
 		r.metrics.RecordModelCacheReclaimed(string(HelmCacheBackendSamba))
 	}
 	return errors.Join(errs...)
+}
+
+// stampMissingLastReferenced records now as the last-referenced time on a
+// populated cache claim that has none, so the idle garbage collector can
+// reclaim it one idle period later. It never overwrites an existing stamp.
+func (r *Reconciler) stampMissingLastReferenced(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	if _, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]; ok {
+		return nil
+	}
+	old := pvc.DeepCopy()
+	if pvc.Annotations == nil {
+		pvc.Annotations = map[string]string{}
+	}
+	pvc.Annotations[primaryPVLastReferencedAnnotationKey] = r.nowFunc().Format(primaryPVLastReferencedTimeFormat)
+	if err := r.Client.Patch(ctx, pvc, client.MergeFrom(old)); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("stamp model cache last-referenced on %s: %w", pvc.Name, err)
+	}
+	logf.FromContext(ctx).Info("Stamped populated model cache with no last-referenced time", "pvc", pvc.Name)
+	return nil
 }
 
 func deleteStorageClassIfEncrypted(ctx context.Context, c client.Client, scName string) {
