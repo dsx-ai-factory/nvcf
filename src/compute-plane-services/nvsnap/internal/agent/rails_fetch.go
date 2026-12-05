@@ -122,8 +122,12 @@ type RailsConfig struct {
 	// hold: the restoring pod's, and those of a pod of the checkpoint's
 	// tenant scope on a source node (rails_netns.go). ToolsDir is the
 	// directory shared with the agent pod's rails-tools container.
-	PodNICs  bool
-	ToolsDir string
+	// AgentPod, AgentPodNamespace and AgentPodUID name the agent's own pod
+	// (downward API), whose rails-tools container is found through the
+	// runtime.
+	PodNICs                                  bool
+	ToolsDir                                 string
+	AgentPod, AgentPodNamespace, AgentPodUID string
 	// Devices is bedrock-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
 	// claimed NICs (the claim holds only them), "netns" on host NICs and
@@ -227,8 +231,8 @@ func (c RailsConfig) Validate() error {
 	if c.resourceNICs() != (c.NICResource != "") {
 		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
 	}
-	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "") {
-		return fmt.Errorf("rails: pod NICs need NIC mode %q and a tools directory", RailsNICsResource)
+	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "" || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "") {
+		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory and the agent's pod name, namespace and UID", RailsNICsResource)
 	}
 	if c.resourceNICs() && c.NICCount < 1 {
 		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)
@@ -858,7 +862,9 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 			agentOf[p.NodeName] = p.AgentURL
 		}
 	}
-	until := time.Now().Add(railsNetnsWait + timeout + railsServeClaimSlack)
+	// The servers cap it at what a fetch of the checkpoint may take
+	// (podServeLimit); this is what this fetch may need.
+	until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
 	// The source nodes' agents in parallel: one that has no pod of the
 	// scope answers at once; one starting a server answers when it listens.
 	got := make([]string, len(sources))

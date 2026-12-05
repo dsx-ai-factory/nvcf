@@ -293,7 +293,12 @@ agent, tools = cs["agent"], cs.get("rails-tools")
 if tools is None: sys.exit("no rails-tools container")
 for f in ["--rails-pod-nics", "--rails-tools-dir=/run/nvsnap-rails"]:
     if f not in agent["args"]: sys.exit("agent lacks " + f)
-if not any(e["name"] == "BEDROCK_PEER_SECRET" for e in agent["env"]): sys.exit("agent lacks the rails secret")
+env = {e["name"]: e for e in agent["env"]}
+if "BEDROCK_PEER_SECRET" not in env: sys.exit("agent lacks the rails secret")
+for k, f in [("POD_NAME", "metadata.name"), ("POD_NAMESPACE", "metadata.namespace"), ("POD_UID", "metadata.uid")]:
+    if env.get(k, {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != f:
+        sys.exit("agent lacks %s from %s: it finds rails-tools through the runtime by its own pod" % (k, f))
+if "pid" in " ".join(tools.get("command", [])): sys.exit("rails-tools still writes a pid file")
 sc = tools.get("securityContext", {})
 if sc.get("privileged") or sc.get("allowPrivilegeEscalation") is not False or sc["capabilities"]["drop"] != ["ALL"]:
     sys.exit("rails-tools is not unprivileged: %r" % sc)

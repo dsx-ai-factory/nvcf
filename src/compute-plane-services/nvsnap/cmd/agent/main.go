@@ -335,6 +335,10 @@ func main() {
 		"With --rails-nic-mode=resource, copy over the NICs pods already hold: the restoring pod's, and a source pod's of the checkpoint's tenant scope.")
 	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
 		"Directory shared with the agent pod's rails-tools container (bedrock-peer image), with --rails-pod-nics.")
+	// The agent's own pod, for --rails-pod-nics (downward API).
+	config.Rails.AgentPod = os.Getenv("POD_NAME")
+	config.Rails.AgentPodNamespace = os.Getenv("POD_NAMESPACE")
+	config.Rails.AgentPodUID = os.Getenv("POD_UID")
 	flag.StringVar(&config.Rails.Devices, "rails-devices", "",
 		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,

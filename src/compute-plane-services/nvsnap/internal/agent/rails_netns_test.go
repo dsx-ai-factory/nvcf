@@ -12,15 +12,20 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -28,6 +33,7 @@ func podNICsRailsConfig(t *testing.T) RailsConfig {
 	cfg := resourceRailsConfig()
 	cfg.PodNICs = true
 	cfg.ToolsDir = t.TempDir()
+	cfg.AgentPod, cfg.AgentPodNamespace, cfg.AgentPodUID = "nvsnap-agent-x", "nvsnap-system", "agent-uid"
 	return cfg
 }
 
@@ -132,13 +138,35 @@ func TestNotHostNetns(t *testing.T) {
 	}
 }
 
+// selfContainer is a "container id" this test process's cgroup holds, for
+// pidInContainer.
+func selfContainer(t *testing.T) railsProc {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		t.Skipf("no /proc/self/cgroup: %v", err)
+	}
+	last := strings.TrimSpace(string(b))
+	last = last[strings.LastIndexAny(last, "/:")+1:]
+	if len(last) < 12 {
+		t.Skipf("this process's cgroup %q is too short to stand for a container id", last)
+	}
+	return railsProc{pid: os.Getpid(), container: last}
+}
+
 // bedrock-peer runs in the pod's network namespace and the tools mount
 // namespace, both by descriptor, with no new privileges and only the
 // capabilities a copy needs.
 func TestRailsNetnsArgs(t *testing.T) {
-	self := os.Getpid()
+	self := selfContainer(t)
+	if os.Getpid() <= 1 {
+		t.Skip("runs as pid 1")
+	}
 	argv, files, err := railsNetnsArgs("/proc", self, self, []string{"fetch", "--json"})
 	if err != nil {
+		if strings.Contains(err.Error(), "node's network namespace") {
+			t.Skip("this test runs in the node's network namespace")
+		}
 		t.Skipf("cannot open this process's namespaces here: %v", err)
 	}
 	defer closeFiles(files)
@@ -150,14 +178,220 @@ func TestRailsNetnsArgs(t *testing.T) {
 	if len(files) != 2 {
 		t.Errorf("%d descriptors, want 2", len(files))
 	}
-	for _, c := range []string{"sys_admin", "net_admin", "net_raw", "sys_ptrace"} {
+	env := railsNetnsEnv("s3cret")
+	if len(env) != 2 || !slices.Contains(env, "BEDROCK_PEER_SECRET=s3cret") {
+		t.Errorf("env %v: want only PATH and the secret", env)
+	}
+}
+
+// The bounding set keeps nothing that reads what file modes forbid beyond
+// the checkpoint copy, administers the system or the network.
+func TestRailsNetnsCaps(t *testing.T) {
+	for _, c := range []string{"dac_read_search", "sys_admin", "net_admin", "net_raw", "sys_ptrace", "setuid", "setgid"} {
 		if strings.Contains(railsNetnsCaps, "+"+c) {
 			t.Errorf("bounding set keeps %s", c)
 		}
 	}
-	env := railsNetnsEnv("s3cret")
-	if len(env) != 2 || !slices.Contains(env, "BEDROCK_PEER_SECRET=s3cret") {
-		t.Errorf("env %v: want only PATH and the secret", env)
+}
+
+// A process that is not the container the runtime named (its pid reused,
+// or a stale record) is refused before any namespace is entered.
+func TestRailsNetnsArgs_RefusesAProcessOutsideItsContainer(t *testing.T) {
+	self := selfContainer(t)
+	stale := railsProc{pid: self.pid, container: "0123456789abcdef0123456789abcdef"}
+	if _, _, err := railsNetnsArgs("/proc", self, stale, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "is not container") {
+		t.Errorf("a tools process outside its container: %v", err)
+	}
+	if _, _, err := railsNetnsArgs("/proc", stale, self, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "is not container") {
+		t.Errorf("a pod process outside its container: %v", err)
+	}
+}
+
+func TestPidInContainer(t *testing.T) {
+	proc := t.TempDir()
+	const id = "4f1c2a9e8b7d6c5b4a39281706f5e4d3c2b1a0918273645546372819a0b1c2d3"
+	write := func(pid int, text string) {
+		_ = os.MkdirAll(filepath.Join(proc, strconv.Itoa(pid)), 0o755)
+		_ = os.WriteFile(filepath.Join(proc, strconv.Itoa(pid), "cgroup"), []byte(text), 0o600)
+	}
+	write(10, "0::/kubepods.slice/kubepods-pod1.slice/crio-"+id+".scope\n")
+	write(11, "0::/kubepods/burstable/pod1/"+id+"\n")
+	write(12, "0::/kubepods.slice/kubepods-pod2.slice/crio-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.scope\n")
+	for pid, want := range map[int]bool{10: true, 11: true, 12: false, 13: false} {
+		if got := pidInContainer(proc, pid, id); got != want {
+			t.Errorf("pid %d: %v, want %v", pid, got, want)
+		}
+	}
+	if pidInContainer(proc, 10, "") || pidInContainer(proc, 10, "crio") {
+		t.Error("an empty or short id matched")
+	}
+	if pidInContainer(proc, 1, id) {
+		t.Error("pid 1 matched")
+	}
+}
+
+// labelRuntime answers FindContainerByPod with one container.
+type labelRuntime struct {
+	pidRuntime
+	podUID string
+}
+
+func (r labelRuntime) FindContainerByPod(_ context.Context, _, _, name string) (*runtime.ContainerInfo, error) {
+	return &runtime.ContainerInfo{Name: name, PID: r.pid, ID: r.id, Labels: map[string]string{"io.kubernetes.pod.uid": r.podUID}}, nil
+}
+
+// The tools container is found through the runtime by the agent's pod and
+// checked: another pod of that name, or a pid no longer the container's
+// (a stale record), is refused.
+func TestRailsToolsProc(t *testing.T) {
+	proc := t.TempDir()
+	const id = "4f1c2a9e8b7d6c5b4a39281706f5e4d3c2b1a0918273645546372819a0b1c2d3"
+	_ = os.MkdirAll(filepath.Join(proc, "77"), 0o755)
+	_ = os.WriteFile(filepath.Join(proc, "77", "cgroup"), []byte("0::/kubepods.slice/crio-"+id+".scope\n"), 0o600)
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	for name, tc := range map[string]struct {
+		rt   labelRuntime
+		want bool
+	}{
+		"the tools container": {labelRuntime{pidRuntime{pid: 77, id: id}, "agent-uid"}, true},
+		"another pod":         {labelRuntime{pidRuntime{pid: 77, id: id}, "other-uid"}, false},
+		"stale pid":           {labelRuntime{pidRuntime{pid: 77, id: "ffffffffffffffffffffffffffffffff"}, "agent-uid"}, false},
+		"not running":         {labelRuntime{pidRuntime{pid: 0, id: id}, "agent-uid"}, false},
+	} {
+		a.runtime = tc.rt
+		p, err := a.railsContainerProc(t.Context(), proc, "nvsnap-system", "nvsnap-agent-x", "agent-uid", railsToolsContainer)
+		if (err == nil) != tc.want || (tc.want && p.pid != 77) {
+			t.Errorf("%s: %+v %v, want ok=%v", name, p, err, tc.want)
+		}
+	}
+}
+
+// Pdeathsig fires when the thread that started the child exits. A copy
+// started from a goroutine whose locked thread then exits must live on.
+func TestStartPinned_SurvivesTheStartersThread(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	started := make(chan (<-chan error), 1)
+	go func() {
+		goruntime.LockOSThread()
+		// Never unlocked: the runtime ends this thread when the goroutine
+		// returns, as companion_tools.go's does.
+		done, err := startPinned(cmd)
+		if err != nil {
+			t.Error(err)
+			close(started)
+			return
+		}
+		started <- done
+	}()
+	done, ok := <-started
+	if !ok {
+		return
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the copy died with its starter's thread: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	_ = cmd.Process.Kill()
+	<-done
+}
+
+// A copy or a server in a pod's namespace stops once its pod is gone,
+// being deleted, or replaced by another of that name.
+func TestStopWhenPodGone(t *testing.T) {
+	defer func(d time.Duration) { railsPodCheck = d }(railsPodCheck)
+	railsPodCheck = 10 * time.Millisecond
+	live := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
+	live.UID = "u1"
+	for name, tc := range map[string]struct {
+		mut  func(*railsCluster)
+		want string
+	}{
+		"deleted": {func(c *railsCluster) {
+			_ = c.kube.CoreV1().Pods("workload").Delete(context.Background(), "decode", metav1.DeleteOptions{})
+		}, "gone"},
+		"replaced": {func(c *railsCluster) {
+			p := live.DeepCopy()
+			p.UID = "u2"
+			_, _ = c.kube.CoreV1().Pods("workload").Update(context.Background(), p, metav1.UpdateOptions{})
+		}, "replaced"},
+		"ended": {func(c *railsCluster) {
+			p := live.DeepCopy()
+			p.Status.Phase = corev1.PodFailed
+			_, _ = c.kube.CoreV1().Pods("workload").Update(context.Background(), p, metav1.UpdateOptions{})
+		}, "ended"},
+	} {
+		c := newRailsCluster(t, live.DeepCopy())
+		a, _ := railsAgent(t, "", c)
+		got := make(chan string, 1)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		go a.stopWhenPodGone(ctx, "workload", "decode", "u1", func(why string) { got <- why })
+		select {
+		case why := <-got:
+			t.Errorf("%s: stopped before the change: %s", name, why)
+		case <-time.After(50 * time.Millisecond):
+		}
+		tc.mut(c)
+		select {
+		case why := <-got:
+			if !strings.Contains(why, tc.want) {
+				t.Errorf("%s: why %q", name, why)
+			}
+		case <-ctx.Done():
+			t.Errorf("%s: not stopped", name)
+		}
+		cancel()
+	}
+}
+
+// A server in a pod's namespace is killed when its pod goes, not at the
+// end of its claim.
+func TestReapPodServe_StopsWithItsPod(t *testing.T) {
+	defer func(d time.Duration) { railsPodCheck = d }(railsPodCheck)
+	railsPodCheck = 10 * time.Millisecond
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	cmd := exec.Command("sleep", "30")
+	waited, err := startPinned(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &railsPodServe{pod: "u1", ns: "workload", name: "decode", until: time.Now().Add(time.Hour), cmd: cmd, done: make(chan struct{})}
+	go func() { <-waited; close(srv.done) }()
+	a.railsPodServes.m = map[string]*railsPodServe{"ck": srv}
+	go a.reapPodServe("ck", srv)
+	select {
+	case <-srv.done:
+	case <-time.After(5 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("the server outlived its pod")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		a.railsPodServes.mu.Lock()
+		_, listed := a.railsPodServes.m["ck"]
+		a.railsPodServes.mu.Unlock()
+		if !listed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stopped server is still listed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A server's time is capped at what a fetch of its checkpoint may take,
+// not the 12 h a rails pod may live.
+func TestPodServeLimit(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	got := podServeLimit(now, 500<<30).Sub(now)
+	want := railsNetnsServeReady + railsNetnsWait + 500*time.Second + railsFetchSlack + railsServeClaimSlack
+	if got != want || got > time.Hour {
+		t.Errorf("limit %s, want %s", got, want)
 	}
 }
 

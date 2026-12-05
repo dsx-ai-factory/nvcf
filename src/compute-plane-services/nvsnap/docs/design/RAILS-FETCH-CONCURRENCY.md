@@ -129,11 +129,19 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
 
 How it runs. The agent pod gets a `rails-tools` container (the bedrock-peer image, unprivileged, all capabilities
 dropped, sleeping) that mounts the checkpoint directory at `/data` and the node's `/dev/infiniband` read-only.
-The agent starts `nsenter` with the pod's network namespace and the tools container's mount namespace, both by
-descriptor after checking each process is in the initial user namespace without `CAP_SYS_ADMIN`
-(`nsenterByFD`), and refuses a pod in the node's network namespace. nsenter runs `setpriv --no-new-privs
---inh-caps=-all --bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+dac_read_search,+fsetid` and then
-bedrock-peer, with only `PATH` and the rails secret in its environment, killed if the agent exits (`Pdeathsig`).
+Both processes the agent enters are named by the runtime, never by a file a container wrote: the tenant pod's
+container by namespace, name and pod UID, and the tools container by the agent's own pod (`POD_NAME`,
+`POD_NAMESPACE`, `POD_UID` from the downward API). Each process must run in that container's cgroup
+(`pidInContainer`) before its namespace is opened and again after, so a pid reused in between is refused. The
+agent starts `nsenter` with the pod's network namespace and the tools container's mount namespace, both by
+descriptor (`nsenterByFD`: initial user namespace, no `CAP_SYS_ADMIN`), and refuses the node's network namespace
+by `fstat` of the opened descriptor. nsenter runs `setpriv --no-new-privs --inh-caps=-all
+--bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+fsetid` and then bedrock-peer, with only `PATH` and
+the rails secret in its environment. It is started and waited for from a goroutine locked to its OS thread
+(`startPinned`): `Pdeathsig` kills it when the agent exits, and only then (the signal follows the starting
+thread, golang/go#27505). A copy and a server each stop when their pod is gone, being deleted, ended or
+replaced (checked every 2 s, `stopWhenPodGone`). A server's time is capped at what a fetch of its checkpoint may
+take (`podServeLimit`: start, NIC wait, 1 s per GiB plus 5 min, 1 min), not the rails pod's 12 h.
 The process stays in the agent's cgroup, whose device rules let it open the RDMA device files the tools
 container cannot. The agent passes the exact devices of the pod (`--devices` names: the devices whose routable
 RoCE v2 GID is an address of the pod's namespace), and bedrock-peer opens only those (nvstor `fix(nvstor): open
@@ -149,7 +157,7 @@ What the agent does in a tenant pod's network namespace, and nothing else:
 | Listens | nothing | one TCP port per rail on the pod's rail address, authenticated by the rails secret |
 | Connects | to the sources' rail addresses | answers fetchers |
 | Writes | the checkpoint into the node's checkpoint directory | nothing; reads that checkpoint's directory only |
-| For | the copy (its size at 1 GiB/s plus 5 min, at most) | the copy's claim; killed after it |
+| For | the copy (its size at 1 GiB/s plus 5 min, at most), or until the pod goes | the fetcher's claim, capped at what a copy of that checkpoint may take, or until the pod goes |
 
 It writes nothing into the pod's filesystem and starts no process the pod can see; its addresses, routes and
 interfaces are left as they are. The data is the checkpoint of the pod's own tenant scope in both directions.

@@ -147,6 +147,7 @@ binary.
 
 | Variable | Chart | Read in |
 |---|---|---|
+| `BEDROCK_PEER_SECRET` | yes | internal/agent/rails_netns.go |
 | `CONTAINERD_RUN_ROOT` |  | pkg/discovery/discovery.go |
 | `HOST_IP` | yes | cmd/agent/main.go |
 | `KUBERNETES_SERVICE_HOST` |  | internal/agent/agent.go |
@@ -214,6 +215,9 @@ binary.
 | `OTEL_TRACE_PARENT` |  | internal/tracing/tracing.go |
 | `OTEL_TRACE_STATE` |  | internal/tracing/tracing.go |
 | `POD_IP` | yes | cmd/agent/main.go |
+| `POD_NAME` | yes | cmd/agent/main.go |
+| `POD_NAMESPACE` | yes | cmd/agent/main.go |
+| `POD_UID` | yes | cmd/agent/main.go |
 
 ## Agent HTTP API
 
