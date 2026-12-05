@@ -32,6 +32,7 @@ The operator supports cluster-level configuration options set via the NGC API du
 | `NVCFWorkerDegradationPeriodMinutes` | Time before a worker is considered degraded |
 | `NVCAWorkerContainerRestartCountToFailInstance` | NVCA worker container (utils, or llm-worker in LLM functions) restart count at which a function instance is marked failed and replaced (default `3`; other containers always use `3`) |
 | `NVCAWorkerContainerRestartScoreDecayPeriodMinutes` | Minutes it takes the NVCA worker container (utils, or llm-worker in LLM functions) restart score to drop by 1 (default `60`). Each worker restart adds 1, and NVCA replaces the instance when the score reaches `NVCAWorkerContainerRestartCountToFailInstance`. The `CountAllWorkerRestarts` feature flag turns this off so every worker restart counts |
+| `NVCAUtilsHAMode` | Utils HA mode for MiniService (Helm) functions. In this release every instance keeps one utils pod, whatever the mode. Once a later release turns HA on: `none` (one utils pod, default), `preferred` (two replicas, separate nodes when possible) or `enforced` (two replicas that never share a node). An explicit NGC cluster setting takes precedence over the Helm `agent.utilsHAMode` value; an invalid one is ignored and the Helm value applies |
 | `NVCASecretMirrorSourceNamespace` | Source namespace for secret mirroring to function namespaces |
 | `NVCASecretMirrorLabelSelector` | Label selector for secrets to mirror to function namespaces |
 

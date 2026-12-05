@@ -186,3 +186,108 @@ func TestConcurrentAcquireReleaseNoRace(t *testing.T) {
 	}
 	require.Equal(t, int64(4), s.MaxAvailable(), "all tokens returned")
 }
+
+func TestResize(t *testing.T) {
+	s := NewWeighted(2)
+	require.True(t, s.TryAcquire(2))
+
+	s.Resize(1)
+	require.Equal(t, int64(1), s.Size())
+	require.Equal(t, int64(-1), s.MaxAvailable(), "weight already held is not taken back")
+	require.False(t, s.TryAcquire(1))
+	s.Release(1)
+	require.Equal(t, int64(0), s.MaxAvailable())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- s.Acquire(ctx, 1) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-errc:
+			t.Logf("the waiter returned %v", err)
+		case <-time.After(5 * time.Second):
+		}
+	})
+	waitForCond(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.waiters.Len() == 1 })
+	s.Resize(2)
+	select {
+	case err := <-errc:
+		require.NoError(t, err)
+		errc <- nil // the cleanup reads it
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resize did not wake the queued waiter")
+	}
+	require.Equal(t, int64(0), s.MaxAvailable())
+}
+
+func TestAcquireMaxAfterShrinkTakesNothing(t *testing.T) {
+	s := NewWeighted(2)
+	require.True(t, s.TryAcquire(2))
+	s.Resize(1)
+	require.Equal(t, int64(0), s.AcquireMax(), "nothing is available")
+	s.Release(2) // must not panic: the held weight is unchanged
+	require.Equal(t, int64(1), s.MaxAvailable())
+	require.Equal(t, int64(1), s.AcquireMax())
+	require.Equal(t, int64(0), s.MaxAvailable())
+}
+
+// TestShrinkDropsQueuedWaitersThatCanNoLongerFit queues Acquire(2) before Acquire(1), shrinks to 1 and releases: the
+// one-slot waiter gets the free slot, and the two-slot waiter waits for its context only.
+func TestShrinkDropsQueuedWaitersThatCanNoLongerFit(t *testing.T) {
+	s := NewWeighted(2)
+	require.True(t, s.TryAcquire(2))
+	ctx, cancel := context.WithCancel(context.Background())
+	big, small := make(chan error, 1), make(chan error, 1)
+	var started sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		done := make(chan struct{})
+		go func() { started.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("a queued acquisition did not return after cancel")
+		}
+	})
+	started.Add(1)
+	go func() { defer started.Done(); big <- s.Acquire(ctx, 2) }()
+	waitForCond(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.waiters.Len() == 1 })
+	started.Add(1)
+	go func() { defer started.Done(); small <- s.Acquire(ctx, 1) }()
+	waitForCond(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return s.waiters.Len() == 2 })
+
+	s.Resize(1)
+	s.Release(2)
+	select {
+	case err := <-small:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the one-slot waiter stayed behind a waiter that can no longer fit")
+	}
+	select {
+	case err := <-big:
+		t.Fatalf("the two-slot waiter must not acquire at size 1, got %v", err)
+	default:
+	}
+	s.mu.Lock()
+	queued := s.waiters.Len()
+	s.mu.Unlock()
+	require.Zero(t, queued, "the shrink removed the two-slot waiter from the queue")
+	s.Resize(2)
+	s.Release(1)
+	require.Equal(t, int64(2), s.MaxAvailable(), "growing back does not restore the removed waiter")
+	select {
+	case err := <-big:
+		t.Fatalf("a removed waiter is not woken by a later Resize or Release, got %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-big:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dropped waiter did not return on cancel")
+	}
+	require.Equal(t, int64(2), s.MaxAvailable(), "the removed waiter never took weight")
+}
