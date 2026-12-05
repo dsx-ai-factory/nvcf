@@ -3,12 +3,12 @@ module github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-llm-cred
 go 1.26.10
 
 require (
-	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20260710034659-973443ac16c3
-	github.com/dsx-ai-factory/nvcf/src/libraries/go/worker v0.0.0-20261015164739-acd237d2f0af
-	github.com/samber/lo v1.51.0
+	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20261204203046-23ca8c168e53
+	github.com/dsx-ai-factory/nvcf/src/libraries/go/worker v0.0.0-20261204203046-23ca8c168e53
+	github.com/samber/lo v1.53.0
 	github.com/spf13/cobra v1.10.2
-	github.com/spf13/pflag v1.0.10
-	go.uber.org/zap v1.27.0
+	github.com/spf13/pflag v1.1.0
+	go.uber.org/zap v1.28.0
 	google.golang.org/grpc v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
