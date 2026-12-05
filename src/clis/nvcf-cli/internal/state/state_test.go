@@ -19,10 +19,13 @@ package state
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"nvcf-cli/internal/logging"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -276,4 +279,100 @@ func TestLoad_KeepsStateWhenFileIsInvalid(t *testing.T) {
 	require.Error(t, sm.Load())
 
 	assert.Equal(t, "function-key", sm.GetState().APIKey)
+}
+
+func TestPrintStatus(t *testing.T) {
+	lastModified := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	expiration := time.Date(2025, time.February, 3, 4, 5, 6, 0, time.UTC)
+	tests := []struct {
+		name  string
+		state State
+		want  []string
+	}{
+		{
+			name:  "empty state",
+			state: State{},
+			want: []string{
+				"Config File: (default)", "Cluster Mode: false",
+				"Admin Token: (not set)", "API Key: (not set)",
+				"(no function selected)", "(no task selected)",
+				"Last Modified: 0001-01-01T00:00:00Z",
+			},
+		},
+		{
+			name: "populated cluster state",
+			state: State{
+				ConfigFile: "cli.yaml", ClusterMode: true,
+				Token: "short-token", TokenExpiration: time.Time{},
+				APIKey: "0123456789ABCDEFGHIJKLMN", APIKeyExpiration: expiration,
+				FunctionID: "function-id", VersionID: "version-id",
+				TaskID: "task-id", FunctionName: "", TaskName: "",
+				LastModified: lastModified,
+			},
+			want: []string{
+				"Config File: cli.yaml", "Cluster Mode: true", "Kubeconfig: (default)",
+				"Admin Token: shor...oken (expires: (unknown))",
+				"API Key: 0123456789...EFGHIJKLMN (expires: 2025-02-03 04:05:06)",
+				"Function ID: function-id", "Version ID: version-id", "Name: (unknown)",
+				"Task ID: task-id", "Last Modified: 2025-01-02T03:04:05Z",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := newTestStateManager(t)
+			sm.state = &tt.state
+			sm.logger = logging.NewLogger()
+
+			oldStdout := os.Stdout
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writer
+			defer func() {
+				os.Stdout = oldStdout
+				_ = writer.Close()
+				_ = reader.Close()
+			}()
+
+			sm.PrintStatus()
+			os.Stdout = oldStdout
+			require.NoError(t, writer.Close())
+			captured, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			for _, want := range tt.want {
+				assert.Contains(t, string(captured), want)
+			}
+		})
+	}
+}
+
+func TestStateSaveFilesystemFailuresRemainErrors(t *testing.T) {
+	for _, mode := range []string{"marshal", "parent", "temporary path", "rename"} {
+		t.Run(mode, func(t *testing.T) {
+			sm := newTestStateManager(t)
+			switch mode {
+			case "marshal":
+				sm.state.TokenExpiration = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+			case "parent":
+				blocker := filepath.Join(t.TempDir(), "file")
+				require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+				sm.statePath = filepath.Join(blocker, "state")
+			case "temporary path":
+				require.NoError(t, os.Mkdir(sm.statePath+".tmp", 0o700))
+			case "rename":
+				require.NoError(t, os.Mkdir(sm.statePath, 0o700))
+			}
+			require.Error(t, sm.Save())
+			if mode == "rename" {
+				_, err := os.Stat(sm.statePath + ".tmp")
+				assert.True(t, os.IsNotExist(err), "failed atomic replacement must clean up its temporary file")
+			}
+		})
+	}
+	sm := newTestStateManager(t)
+	sm.SetTokens("fixture", "fixture", time.Time{}, time.Now().Add(-time.Hour))
+	assert.False(t, sm.IsAPIKeyValid())
+	sm.SetTokens("fixture", "fixture", time.Time{}, time.Time{})
+	assert.True(t, sm.IsAPIKeyValid())
 }

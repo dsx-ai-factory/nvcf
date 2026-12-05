@@ -222,3 +222,43 @@ func TestCache_Valid(t *testing.T) {
 	var nilC *auth.Cache
 	assert.False(t, nilC.Valid(now, fp), "nil cache should not be valid")
 }
+
+func TestFingerprintHashAndProbeFailures(t *testing.T) {
+	first := &auth.Fingerprint{IssuerURL: "https://issuer.example.test", JWKSKid: "key-1", APIKeysEndpoint: "https://keys.example.test"}
+	hash := first.Hash()
+	assert.Len(t, hash, 12)
+	assert.Equal(t, hash, first.Hash())
+	changed := *first
+	changed.JWKSKid = "key-2"
+	assert.NotEqual(t, hash, changed.Hash())
+	for _, mode := range []string{"invalid URL", "cancelled", "not found", "invalid JWKS"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if mode == "cancelled" {
+					t.Error("cancelled probe reached server")
+				}
+				if mode == "not found" {
+					w.WriteHeader(404)
+					return
+				}
+				if request.URL.Path == "/.well-known/openid-configuration" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"issuer": "https://issuer.example.test", "jwks_uri": "/jwks"})
+					return
+				}
+				_, _ = w.Write([]byte("{"))
+			}))
+			defer server.Close()
+			base := server.URL
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "invalid URL" {
+				base = "://invalid"
+			}
+			if mode == "cancelled" {
+				cancel()
+			}
+			_, err := auth.ProbeWithClient(ctx, base, server.Client())
+			require.Error(t, err)
+		})
+	}
+}

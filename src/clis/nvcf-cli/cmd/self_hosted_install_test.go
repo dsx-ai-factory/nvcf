@@ -20,6 +20,8 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"github.com/spf13/cobra"
 	"os"
 	"path/filepath"
 	"testing"
@@ -424,3 +426,69 @@ func (f *fakeClusterClient) DeleteCluster(_ context.Context, clusterID string) e
 }
 
 func (f *fakeClusterClient) Close() error { return nil }
+
+func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
+	cases := []struct{ plane, mode string }{
+		{"control", "missing stack"}, {"control", "runtime"}, {"control", "render"}, {"control", "output"},
+		{"compute", "missing stack"}, {"compute", "runtime"}, {"compute", "render"}, {"compute", "output"},
+		{"compute", "factory"}, {"compute", "identity"}, {"compute", "register"},
+	}
+	for _, row := range cases {
+		t.Run(row.plane+"/"+row.mode, func(t *testing.T) {
+			resetInstallFlags(t)
+			previousCP, previousCompute := selfHostedControlPlaneStack, selfHostedComputePlaneStack
+			previousFactory, previousIdentity := newClusterClientForSelfHosted, fetchClusterIdentity
+			t.Cleanup(func() {
+				selfHostedControlPlaneStack, selfHostedComputePlaneStack = previousCP, previousCompute
+				newClusterClientForSelfHosted, fetchClusterIdentity = previousFactory, previousIdentity
+			})
+			stack := t.TempDir()
+			if row.mode != "missing stack" {
+				require.NoError(t, os.Mkdir(filepath.Join(stack, "helmfile.d"), 0o700))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(stack, "global.yaml.gotmpl"), []byte("# fixture\n"), 0o600))
+			if row.mode == "output" {
+				require.NoError(t, os.WriteFile(filepath.Join(stack, "out"), nil, 0o600))
+			}
+			selfHostedControlPlaneStack, selfHostedComputePlaneStack = stack, stack
+			selfHostedNoApply = true
+			selfHostedICMSURL = "http://sis.fixture.localhost:8080"
+			installClusterName = "fixture"
+			installControlPlane, installComputePlane = row.plane == "control", row.plane == "compute"
+			if row.mode == "runtime" {
+				resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+					return "", errors.New("fixture runtime failed")
+				}
+			}
+			newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) {
+				if row.mode == "factory" {
+					return nil, errors.New("fixture factory failed")
+				}
+				result := sequencedRegisterResult{resp: &selfhosted.RegisterResponse{ClusterID: "cluster", ClusterGroupID: "group"}}
+				if row.mode == "register" {
+					result = sequencedRegisterResult{err: errors.New("fixture register failed")}
+				}
+				return &sequencedClusterClient{registerResults: []sequencedRegisterResult{result}}, nil
+			}
+			fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+				if row.mode == "identity" {
+					return "", "", "", errors.New("fixture identity failed")
+				}
+				return "https://issuer.example.test", `{"keys":[]}`, "psat", nil
+			}
+			bin := t.TempDir()
+			script := "#!/bin/sh\necho 'apiVersion: v1'\n"
+			if row.mode == "render" {
+				script = "#!/bin/sh\necho fixture-render-failed >&2\nexit 7\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte(script), 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			var output bytes.Buffer
+			command.SetOut(&output)
+			command.SetErr(&output)
+			require.Error(t, runSelfHostedInstall(command, nil), row.mode)
+		})
+	}
+}

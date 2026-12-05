@@ -746,3 +746,103 @@ func TestRegistryCredentialCommandOutputAndDeletePaths(t *testing.T) {
 		})
 	}
 }
+
+func TestRegistryCredentialDeleteConfirmationLocalResponses(t *testing.T) {
+	for _, mode := range []string{"yes", "no", "eof", "force", "json", "lookup failure", "delete failure"} {
+		t.Run(mode, func(t *testing.T) {
+			previous := os.Stdin
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			answer := "yes\n"
+			if mode == "no" {
+				answer = "no\n"
+			}
+			if mode == "eof" {
+				answer = ""
+			}
+			_, err = writer.WriteString(answer)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			os.Stdin = reader
+			t.Cleanup(func() { os.Stdin = previous; _ = reader.Close() })
+			deleted := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v2/nvcf/registry-credentials/credential-1", r.URL.Path)
+				if mode == "lookup failure" || (r.Method == "DELETE" && mode == "delete failure") {
+					w.WriteHeader(403)
+					return
+				}
+				if r.Method == "DELETE" {
+					deleted = true
+					w.WriteHeader(204)
+					return
+				}
+				_, _ = io.WriteString(w, `{"registryCredential":{"registryCredentialId":"credential-1","registryName":"fixture","registryHostname":"registry.example.test"}}`)
+			}))
+			defer server.Close()
+			configureAdminTest(t, server.URL)
+			previousJSON := jsonOutput
+			t.Cleanup(func() { jsonOutput = previousJSON })
+			jsonOutput = mode == "json"
+			command := &cobra.Command{}
+			command.Flags().Bool("force", mode == "force", "")
+			output := captureStdout(t, func() { err = runDeleteRegistryCredential(command, []string{"credential-1"}) })
+			if mode == "eof" || mode == "lookup failure" || mode == "delete failure" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, mode == "yes" || mode == "force" || mode == "json", deleted)
+			if mode == "json" {
+				assert.Contains(t, output, `"deleted"`)
+			}
+		})
+	}
+}
+
+func TestRegistryCredentialAddLocalCredentialSources(t *testing.T) {
+	for _, source := range []string{"username", "secret", "file", "stdin"} {
+		t.Run(source, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "POST", r.Method)
+				assert.Equal(t, "/v2/nvcf/registry-credentials", r.URL.Path)
+				var payload client.AddRegistryCredentialRequest
+				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+					http.Error(w, "invalid fixture request", http.StatusBadRequest)
+					return
+				}
+				assert.Equal(t, base64.StdEncoding.EncodeToString([]byte("user:password")), payload.Secret.Value)
+				_, _ = io.WriteString(w, `{"registryCredential":{"registryCredentialId":"credential-1","registryName":"fixture","registryHostname":"registry.example.test","description":"fixture registry","tags":["fixture"]}}`)
+			}))
+			defer server.Close()
+			configureAdminTest(t, server.URL)
+			viper.Set("debug", true)
+			command := &cobra.Command{}
+			for _, key := range []string{"hostname", "username", "password", "secret", "secret-file", "description"} {
+				command.Flags().String(key, "", "")
+			}
+			command.Flags().StringSlice("artifact-type", []string{"CONTAINER"}, "")
+			command.Flags().StringSlice("tag", []string{"fixture"}, "")
+			require.NoError(t, command.Flags().Set("hostname", "registry.example.test"))
+			secret := base64.StdEncoding.EncodeToString([]byte("user:password"))
+			switch source {
+			case "username":
+				require.NoError(t, command.Flags().Set("username", "user"))
+				require.NoError(t, command.Flags().Set("password", "password"))
+			case "secret":
+				require.NoError(t, command.Flags().Set("secret", secret))
+			case "file":
+				file := filepath.Join(t.TempDir(), "fixture-secret")
+				require.NoError(t, os.WriteFile(file, []byte(secret), 0o600))
+				require.NoError(t, command.Flags().Set("secret-file", file))
+			case "stdin":
+				command.SetIn(strings.NewReader(secret))
+				require.NoError(t, command.Flags().Set("secret-file", "-"))
+			}
+			var runErr error
+			output := captureStdout(t, func() { runErr = runAddRegistryCredential(command, nil) })
+			require.NoError(t, runErr)
+			assert.Contains(t, output, "credential-1")
+		})
+	}
+}

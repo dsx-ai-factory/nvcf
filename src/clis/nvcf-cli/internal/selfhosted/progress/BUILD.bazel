@@ -54,6 +54,7 @@ go_library(
 go_test(
     name = "progress_test",
     srcs = [
+        "coverage_completion_test.go",
         "etas_test.go",
         "event_test.go",
         "helpers_test.go",
@@ -70,6 +71,7 @@ go_test(
     embed = [":progress"],
     deps = [
         "//src/clis/nvcf-cli/internal/selfhosted/severity",
+        "@com_github_charmbracelet_bubbles//spinner",
         "@com_github_charmbracelet_bubbletea//:bubbletea",
         "@com_github_muesli_termenv//:termenv",
         "@com_github_stretchr_testify//assert",

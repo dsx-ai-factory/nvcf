@@ -185,3 +185,64 @@ controlPlane:
       requestRouterAddress: llm-request-router.nvcf-cp.internal:50071
 `
 }
+
+func TestEndpointValidationRejectsUnsupportedOrIncompleteAddresses(t *testing.T) {
+	for _, row := range []struct {
+		name, value string
+		required    bool
+		validate    func(func(string, string), string, string, bool)
+		invalid     bool
+	}{
+		{"HTTP required", "", true, validateHTTPURL, true},
+		{"HTTP optional", "", false, validateHTTPURL, false},
+		{"HTTP invalid", "://invalid", true, validateHTTPURL, true},
+		{"HTTP scheme", "ftp://example.test", true, validateHTTPURL, true},
+		{"NATS required", "", true, validateNATSURL, true},
+		{"NATS optional", "", false, validateNATSURL, false},
+		{"NATS invalid", "relative", true, validateNATSURL, true},
+		{"NATS scheme", "http://example.test", true, validateNATSURL, true},
+		{"GRPC required", "", true, validateGRPCAddress, true},
+		{"GRPC optional", "", false, validateGRPCAddress, false},
+		{"GRPC invalid URL", "grpc://%", true, validateGRPCAddress, true},
+		{"GRPC missing host", "grpc:///relative", true, validateGRPCAddress, true},
+		{"GRPC scheme", "http://example.test", true, validateGRPCAddress, true},
+		{"GRPC missing port", "example.test", true, validateGRPCAddress, true},
+		{"GRPC URL", "grpcs://example.test:443", true, validateGRPCAddress, false},
+		{"GRPC host port", "example.test:443", true, validateGRPCAddress, false},
+		{"Host required", "", true, validateHost, true},
+		{"Host optional", "", false, validateHost, false},
+		{"Host URL", "https://example.test", true, validateHost, true},
+		{"Host whitespace", "invalid host", true, validateHost, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var issues []string
+			row.validate(func(field, issue string) { assert.Equal(t, "fixture", field); issues = append(issues, issue) }, "fixture", row.value, row.required)
+			assert.Equal(t, row.invalid, len(issues) > 0, issues)
+		})
+	}
+}
+
+func TestTransportTrustConfigurationValidationBranches(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		tls     TransportTLS
+		invalid bool
+	}{
+		{"empty", TransportTLS{}, false},
+		{"unknown", TransportTLS{TrustMode: "unknown"}, true},
+		{"system fingerprint", TransportTLS{TrustMode: TrustModeSystem, TrustBundleFingerprint: "fixture"}, true},
+		{"system PEM", TransportTLS{TrustMode: TrustModeSystem, TrustBundlePEM: "fixture"}, true},
+		{"bundle empty", TransportTLS{TrustMode: TrustModeBundle}, true},
+		{"bundle invalid PEM", TransportTLS{TrustMode: TrustModeBundle, TrustBundlePEM: "invalid PEM"}, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			v := &validator{doc: ControlPlaneProfile{TransportTLS: row.tls}}
+			v.validateTransportTLS()
+			assert.Equal(t, row.invalid, len(v.problems) > 0, v.problems)
+		})
+	}
+	v := &validator{doc: ControlPlaneProfile{APIVersion: "unsupported", Kind: "unsupported"}}
+	v.validateTopLevel()
+	assert.Contains(t, strings.Join(v.problems, "\n"), "apiVersion")
+	assert.Contains(t, strings.Join(v.problems, "\n"), "kind")
+}
