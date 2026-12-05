@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -25,7 +26,11 @@ import (
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -34,6 +39,7 @@ func podNICsRailsConfig(t *testing.T) RailsConfig {
 	cfg.PodNICs = true
 	cfg.ToolsDir = t.TempDir()
 	cfg.AgentPod, cfg.AgentPodNamespace, cfg.AgentPodUID = "nvsnap-agent-x", "nvsnap-system", "agent-uid"
+	cfg.SecretFile = "/run/nvsnap-rails-secret/secret"
 	return cfg
 }
 
@@ -401,7 +407,7 @@ func TestRailsPodServeArgs(t *testing.T) {
 	cfg := podNICsRailsConfig(t)
 	nics := []railsNIC{{dev: "rdma_vf_rail0", addr: mustIP("fdcd:8200:3957:40ea::1")}, {dev: "rdma_vf_rail1", addr: mustIP("fdcd:8200:3a57:40ea::1")}}
 	got := strings.Join(railsPodServeArgs(cfg, "ck-1", nics, 9894, "/run/nvsnap-rails/serve-ck-1.ready"), " ")
-	want := "serve --root /data/ck-1 --export-as ck-1 --listen fdcd:8200:3957:40ea::1 --port 9894 --devices rdma_vf_rail0,rdma_vf_rail1 --max-fetchers 4 --ready-file /run/nvsnap-rails/serve-ck-1.ready"
+	want := "serve --root /data/ck-1 --export-as ck-1 --listen fdcd:8200:3957:40ea::1 --port 9894 --devices rdma_vf_rail0,rdma_vf_rail1 --max-fetchers 4 --slots 32 --ready-file /run/nvsnap-rails/serve-ck-1.ready"
 	if got != want {
 		t.Errorf("serve args %q\nwant %q", got, want)
 	}
@@ -577,5 +583,197 @@ func TestRailsPodNICsValidate(t *testing.T) {
 		if c.Validate() == nil {
 			t.Errorf("%s validated", name)
 		}
+	}
+}
+
+// A server being started holds up a second request for that checkpoint,
+// which waits for it, but no request for another one.
+func TestPodServes_StartHoldsNoOtherRequest(t *testing.T) {
+	var s railsPodServes
+	s.m = map[string]*railsPodServe{}
+	ph, addr, err := s.reserve("ck-a", "u1", 2)
+	if err != nil || ph == nil || addr != "" {
+		t.Fatalf("reserve: %v %v %q", ph, err, addr)
+	}
+	// Another checkpoint: answered at once, the lock is free.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if _, ok, err := s.existing(context.Background(), "ck-b", time.Now()); ok || err != nil {
+			t.Errorf("ck-b: %v %v", ok, err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("a request for another checkpoint waited for a start")
+	}
+	// The same checkpoint: waits, then gets the server.
+	got := make(chan string, 1)
+	go func() {
+		addr, _, _ := s.existing(context.Background(), "ck-a", time.Now().Add(time.Minute))
+		got <- addr
+	}()
+	select {
+	case a := <-got:
+		t.Fatalf("answered %q before the server was up", a)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if _, _, err := s.reserve("ck-a", "u1", 2); !errors.Is(err, errServeStarting) {
+		t.Errorf("a second start of ck-a: %v, want errServeStarting", err)
+	}
+	srv := &railsPodServe{pod: "u1", slot: ph.slot, addr: "[fdcd::1]:9890", until: time.Now(), done: make(chan struct{})}
+	s.settle("ck-a", ph, srv)
+	select {
+	case a := <-got:
+		if a != "[fdcd::1]:9890" {
+			t.Errorf("waiter got %q", a)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the waiter was not woken")
+	}
+}
+
+// A node runs at most podServeMax servers, and a pod at most four
+// checkpoints' worth of ports.
+func TestPodServes_Limits(t *testing.T) {
+	var s railsPodServes
+	s.m = map[string]*railsPodServe{}
+	for i := range 2 {
+		if ph, _, err := s.reserve("ck-"+strconv.Itoa(i), "u1", 2); err != nil || ph == nil {
+			t.Fatalf("reserve %d: %v %v", i, ph, err)
+		}
+	}
+	if _, _, err := s.reserve("ck-2", "u2", 2); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("third server on the node: %v, want the limit", err)
+	}
+	var t2 railsPodServes
+	t2.m = map[string]*railsPodServe{}
+	for i := range railsPodServeSlots {
+		if ph, _, _ := t2.reserve("ck-"+strconv.Itoa(i), "u1", 99); ph == nil || ph.slot != i {
+			t.Fatalf("slot %d: %+v", i, ph)
+		}
+	}
+	if ph, _, err := t2.reserve("ck-x", "u1", 99); ph != nil || err != nil {
+		t.Errorf("fifth checkpoint in one pod: %+v %v, want no slot", ph, err)
+	}
+	if ph, _, _ := t2.reserve("ck-x", "u2", 99); ph == nil || ph.slot != 0 {
+		t.Errorf("another pod: %+v, want slot 0", ph)
+	}
+}
+
+// Copies over pods' NICs past the node's limit go to the next tier
+// without touching any pod.
+func TestFetchInPodNetns_Limit(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails.PodFetchMax = 1
+	a.railsNetnsFetches.Store(1)
+	a.runtime = nil // reaching the runtime would panic the test
+	_, err := a.fetchInPodNetns(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning), "ck", []string{"[fdcd::1]:9890"}, time.Minute)
+	if !errors.Is(err, errRailsUnavailable) || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("err %v, want the limit", err)
+	}
+	if a.railsNetnsFetches.Load() != 1 {
+		t.Errorf("count %d after a refused copy, want 1", a.railsNetnsFetches.Load())
+	}
+}
+
+// The rails secret is read from its file when a command is built, never
+// from the agent's environment.
+func TestRailsNetnsCommand_SecretFromFile(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails.SecretFile = filepath.Join(t.TempDir(), "secret")
+	t.Setenv("BEDROCK_PEER_SECRET", "from-env")
+	if _, _, err := a.railsNetnsCommand(t.Context(), railsProc{pid: 99}, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "no rails secret") {
+		t.Errorf("without the file: %v, want no rails secret (the environment is not read)", err)
+	}
+}
+
+// A checkpoint not complete on this node is not served.
+func TestPodServe_IncompleteCheckpoint(t *testing.T) {
+	c := newRailsCluster(t)
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	_ = os.MkdirAll(filepath.Join(dir, "ck-partial"), 0o755)
+	if _, err := a.podServe(t.Context(), "ck-partial", time.Now().Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "not complete") {
+		t.Errorf("err %v, want not complete", err)
+	}
+}
+
+// A malformed id is refused by the agent's router guard and by the
+// handler itself.
+func TestRailsPodServeHandler_BadID(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	r := mux.NewRouter()
+	r.Use(pathVarGuard)
+	r.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
+	for _, path := range []string{"/v1/rails/pod-serve/..", "/v1/rails/pod-serve/%2E%2E", "/v1/rails/pod-serve/a%2Fb"} {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"until":"2030-01-01T00:00:00Z"}`)))
+		if w.Code == http.StatusOK {
+			t.Errorf("%s: served", path)
+		}
+	}
+	w := httptest.NewRecorder()
+	req := mux.SetURLVars(httptest.NewRequest(http.MethodPost, "/x", strings.NewReader(`{"until":"2030-01-01T00:00:00Z"}`)), map[string]string{"id": ".."})
+	a.railsPodServeHandler(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("handler with id ..: %d, want 400", w.Code)
+	}
+}
+
+// The scope check reads the checkpoint's capture record through the real
+// lookup: no hash, no record, a record naming another checkpoint are
+// refusals; a namespace of the captured scope passes and another does not.
+func TestCheckpointScope(t *testing.T) {
+	const hash = "d9a846172fb1663b4e26ea05c4425ab454386b7dd45d5c01bafbd42445439f93"
+	local, err := checkpointstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newRailsCluster(t,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-a"}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant-b"}})
+	a, dir := railsAgent(t, "", c)
+	cm := checkpointstore.NewConfigMapBackend(local, c.kube, "nvsnap-system", logrus.New())
+	a.captureBackend = cm
+	writeMeta := func(id, h string) {
+		_ = os.MkdirAll(filepath.Join(dir, id), 0o755)
+		b, _ := json.Marshal(CheckpointMetadata{Hash: h})
+		_ = os.WriteFile(filepath.Join(dir, id, "metadata.json"), b, 0o600)
+	}
+	writeMeta("ck-nohash", "")
+	if _, err := a.checkpointScope(t.Context(), "ck-nohash"); err == nil {
+		t.Error("no hash: scoped")
+	}
+	writeMeta("ck-norecord", hash)
+	if _, err := a.checkpointScope(t.Context(), "ck-norecord"); err == nil {
+		t.Error("no record: scoped")
+	}
+	// The record recordCRIUCapture writes for a capture in tenant-a.
+	if err := cm.RecordManifest(t.Context(), hash, checkpointstore.Manifest{Hash: hash, CaptureMethod: "criu",
+		SourcePodMeta: map[string]string{"engine": "criu", "checkpoint_id": "ck-recorded",
+			checkpointstore.CRIUScopeMetaKey: webhook.CRIUNamespaceScope("tenant-a")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.checkpointScope(t.Context(), "ck-norecord"); err == nil || !strings.Contains(err.Error(), "names") {
+		t.Errorf("record of another checkpoint: %v", err)
+	}
+	writeMeta("ck-recorded", hash)
+	scopeOf, err := a.checkpointScope(t.Context(), "ck-recorded")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, err := scopeOf("tenant-a"); err != nil || why != "" {
+		t.Errorf("own scope: %q %v", why, err)
+	}
+	if why, err := scopeOf("tenant-b"); err != nil || why == "" {
+		t.Errorf("other tenant: %q %v, want a refusal", why, err)
 	}
 }

@@ -645,6 +645,13 @@ agent:
     # with no such pod falls back to the rails pods, then HTTP. See
     # docs/design/RAILS-FETCH-CONCURRENCY.md, 2.3.
     podNICs: false
+    # With podNICs: the servers and copies one node runs over pods' NICs at
+    # once. Each registers about 2 GiB in the agent's cgroup (a server 512
+    # MiB a rail plus about 115 MB a fetcher; a copy 34 slots of 16 MiB a
+    # rail), so the defaults take under 10 GiB of agent.resources.limits.
+    # Empty: 2 each.
+    podServeMax: ""
+    podFetchMax: ""
     # bedrock-peer --devices: all, netns, or comma-separated RDMA device
     # names. Empty: all when claiming, netns on host or device-plugin NICs.
     devices: ""

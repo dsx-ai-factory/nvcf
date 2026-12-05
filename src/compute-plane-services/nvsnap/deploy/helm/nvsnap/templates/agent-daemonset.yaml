@@ -132,6 +132,13 @@ spec:
             # in the rails-tools container's mount namespace.
             - --rails-pod-nics
             - --rails-tools-dir=/run/nvsnap-rails
+            - --rails-secret-file=/run/nvsnap-rails-secret/secret
+            {{- with .podServeMax }}
+            - --rails-pod-serve-max={{ . }}
+            {{- end }}
+            {{- with .podFetchMax }}
+            - --rails-pod-fetch-max={{ . }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -276,13 +283,6 @@ spec:
             privileged: true
           env:
             {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
-            # The rails secret, for the bedrock-peer processes the agent
-            # starts in pods' network namespaces (rails_netns.go).
-            - name: BEDROCK_PEER_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: nvsnap-rails
-                  key: secret
             # The agent's own pod: its rails-tools container is found
             # through the runtime by these, never by a pid file.
             - name: POD_NAME
@@ -410,6 +410,11 @@ spec:
             {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
             - name: rails-tools
               mountPath: /run/nvsnap-rails
+            # The rails secret, read only when the agent starts bedrock-peer
+            # in a pod's network namespace; not in its environment.
+            - name: rails-secret
+              mountPath: /run/nvsnap-rails-secret
+              readOnly: true
             {{- end }}
             # The node bundle root: the agent reads the current bundle
             # version, fetches a version a restore needs, and removes
@@ -555,6 +560,10 @@ spec:
           hostPath:
             path: /dev/infiniband
             type: Directory
+        - name: rails-secret
+          secret:
+            secretName: nvsnap-rails
+            defaultMode: 0400
         {{- end }}
         - name: checkpoints
           hostPath:

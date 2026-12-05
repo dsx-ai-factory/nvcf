@@ -333,6 +333,10 @@ func main() {
 		"Network attachment (namespace/name) named once per NIC in a rails pod's k8s.v1.cni.cncf.io/networks annotation, with --rails-nic-mode=resource.")
 	flag.BoolVar(&config.Rails.PodNICs, "rails-pod-nics", false,
 		"With --rails-nic-mode=resource, copy over the NICs pods already hold: the restoring pod's, and a source pod's of the checkpoint's tenant scope.")
+	flag.StringVar(&config.Rails.SecretFile, "rails-secret-file", "",
+		"File holding the rails secret, for the bedrock-peer processes started in pods' namespaces (--rails-pod-nics).")
+	flag.IntVar(&config.Rails.PodServeMax, "rails-pod-serve-max", 0, "Most checkpoints one node serves from pods' NICs at once (0: 2).")
+	flag.IntVar(&config.Rails.PodFetchMax, "rails-pod-fetch-max", 0, "Most copies one node runs over pods' NICs at once (0: 2).")
 	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
 		"Directory shared with the agent pod's rails-tools container (bedrock-peer image), with --rails-pod-nics.")
 	// The agent's own pod, for --rails-pod-nics (downward API).

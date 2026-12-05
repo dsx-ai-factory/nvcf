@@ -279,7 +279,7 @@ for bad in "--set agent.rails.nicMode=resource" \
     fail "rails values should fail the render: $bad"
   fi
 done
-# Pod NICs: the agent gets the rails secret, the tools directory and the
+# Pod NICs: the agent gets the rails secret as a file, the tools directory and the
 # rails-tools container (bedrock-peer image, unprivileged, the node's
 # /dev/infiniband read-only); refused without resource mode or hostPID.
 OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" --set agent.rails.podNICs=true) \
@@ -294,7 +294,12 @@ if tools is None: sys.exit("no rails-tools container")
 for f in ["--rails-pod-nics", "--rails-tools-dir=/run/nvsnap-rails"]:
     if f not in agent["args"]: sys.exit("agent lacks " + f)
 env = {e["name"]: e for e in agent["env"]}
-if "BEDROCK_PEER_SECRET" not in env: sys.exit("agent lacks the rails secret")
+if "BEDROCK_PEER_SECRET" in env: sys.exit("the rails secret is in the agent environment")
+if "--rails-secret-file=/run/nvsnap-rails-secret/secret" not in agent["args"]: sys.exit("agent lacks --rails-secret-file")
+vols = {v["name"]: v for v in spec["volumes"]}
+if vols.get("rails-secret", {}).get("secret", {}).get("secretName") != "nvsnap-rails": sys.exit("no rails-secret volume")
+am = {v["name"]: v for v in agent["volumeMounts"]}
+if not am.get("rails-secret", {}).get("readOnly"): sys.exit("rails secret not mounted read-only in the agent")
 for k, f in [("POD_NAME", "metadata.name"), ("POD_NAMESPACE", "metadata.namespace"), ("POD_UID", "metadata.uid")]:
     if env.get(k, {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != f:
         sys.exit("agent lacks %s from %s: it finds rails-tools through the runtime by its own pod" % (k, f))

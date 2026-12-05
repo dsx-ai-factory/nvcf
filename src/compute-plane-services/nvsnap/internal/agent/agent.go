@@ -369,7 +369,9 @@ type Agent struct {
 	// railsPodServes are the servers this agent runs in pods' network
 	// namespaces (rails_netns.go).
 	railsPodServes railsPodServes
-	railsFetchMu   sync.Mutex
+	// railsNetnsFetches counts the copies running in pods' namespaces.
+	railsNetnsFetches atomic.Int32
+	railsFetchMu      sync.Mutex
 	// diskNoteMu serializes the disk note's read, compare, write and
 	// removal (record_retire.go): member preflights of one node run at
 	// once.

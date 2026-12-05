@@ -137,7 +137,8 @@ agent starts `nsenter` with the pod's network namespace and the tools container'
 descriptor (`nsenterByFD`: initial user namespace, no `CAP_SYS_ADMIN`), and refuses the node's network namespace
 by `fstat` of the opened descriptor. nsenter runs `setpriv --no-new-privs --inh-caps=-all
 --bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+fsetid` and then bedrock-peer, with only `PATH` and
-the rails secret in its environment. It is started and waited for from a goroutine locked to its OS thread
+the rails secret in its environment (read from the mounted Secret when the command is built; the agent's own
+environment does not hold it). It is started and waited for from a goroutine locked to its OS thread
 (`startPinned`): `Pdeathsig` kills it when the agent exits, and only then (the signal follows the starting
 thread, golang/go#27505). A copy and a server each stop when their pod is gone, being deleted, ended or
 replaced (checked every 2 s, `stopWhenPodGone`). A server's time is capped at what a fetch of its checkpoint may
@@ -163,6 +164,14 @@ It writes nothing into the pod's filesystem and starts no process the pod can se
 interfaces are left as they are. The data is the checkpoint of the pod's own tenant scope in both directions.
 The listener on a source pod's rail address is reachable from the rail fabric for the length of the claim and
 answers only a peer presenting the rails secret, the same secret every rails pod uses.
+
+Memory and concurrency. The copies and servers run in the agent's cgroup (`agent.resources.limits.memory`, 96 GiB
+by default). A server registers 32 slots of 16 MiB a rail (`--slots 32`, 2 GiB on 4 rails) and about 115 MB a
+fetcher; a copy registers 34 slots of 16 MiB a rail (32 connections plus 2; about 2.1 GiB on 4 rails). A node runs
+at most `podServeMax` servers (a further request is refused, 409) and `podFetchMax` copies (a further copy goes
+to the next tier), 2 each by default: under 10 GiB together. Computed from the flags, not measured. A server's
+start holds the agent's table of servers only to reserve its slot: other requests do not wait for it, and a
+second request for the same checkpoint waits for it to listen.
 
 Throughput. Each ct4 VF is 200 Gb/s, so a node's 4 rails carry 100 GB/s raw, about 90 GB/s of payload: 4.5 to
 7 s for 400 to 600 GB if the network is the limit. The DRA rails on GB300 moved 838 GB at 13.25 GiB/s (section

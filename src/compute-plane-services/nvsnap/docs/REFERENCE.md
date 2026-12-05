@@ -147,7 +147,6 @@ binary.
 
 | Variable | Chart | Read in |
 |---|---|---|
-| `BEDROCK_PEER_SECRET` | yes | internal/agent/rails_netns.go |
 | `CONTAINERD_RUN_ROOT` |  | pkg/discovery/discovery.go |
 | `HOST_IP` | yes | cmd/agent/main.go |
 | `KUBERNETES_SERVICE_HOST` |  | internal/agent/agent.go |

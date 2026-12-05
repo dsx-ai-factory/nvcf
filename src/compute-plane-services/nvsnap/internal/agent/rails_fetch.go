@@ -128,6 +128,12 @@ type RailsConfig struct {
 	PodNICs                                  bool
 	ToolsDir                                 string
 	AgentPod, AgentPodNamespace, AgentPodUID string
+	// SecretFile holds the rails secret (the mounted Secret), read for the
+	// bedrock-peer processes the agent starts in pods' namespaces.
+	SecretFile string
+	// PodServeMax and PodFetchMax bound the servers and copies one node
+	// runs over pods' NICs at once (0: 2 each).
+	PodServeMax, PodFetchMax int
 	// Devices is bedrock-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
 	// claimed NICs (the claim holds only them), "netns" on host NICs and
@@ -231,8 +237,8 @@ func (c RailsConfig) Validate() error {
 	if c.resourceNICs() != (c.NICResource != "") {
 		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
 	}
-	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "" || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "") {
-		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory and the agent's pod name, namespace and UID", RailsNICsResource)
+	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "" || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "" || c.SecretFile == "") {
+		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory, a secret file and the agent's pod name, namespace and UID", RailsNICsResource)
 	}
 	if c.resourceNICs() && c.NICCount < 1 {
 		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)

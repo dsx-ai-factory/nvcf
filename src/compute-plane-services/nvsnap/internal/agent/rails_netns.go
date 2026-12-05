@@ -368,9 +368,12 @@ func railsNetnsEnv(secret string) []string {
 // railsNetnsCommand builds the exec.Cmd of railsNetnsArgs. The caller
 // closes files once the command has started (startPinned).
 func (a *Agent) railsNetnsCommand(ctx context.Context, net railsProc, args []string) (*exec.Cmd, []*os.File, error) {
-	secret := os.Getenv("BEDROCK_PEER_SECRET")
-	if secret == "" {
-		return nil, nil, errors.New("no rails secret in the agent's environment (BEDROCK_PEER_SECRET)")
+	// Read when needed, from the mounted Secret: never in the agent's own
+	// environment, where every process it starts would inherit it.
+	b, err := os.ReadFile(a.config.Rails.SecretFile)
+	secret := strings.TrimSpace(string(b))
+	if err != nil || secret == "" {
+		return nil, nil, fmt.Errorf("no rails secret at %s: %v", a.config.Rails.SecretFile, err)
 	}
 	tools, err := a.railsToolsProc(ctx)
 	if err != nil {
@@ -486,6 +489,13 @@ func nicNames(nics []railsNIC) string {
 // fetchInPodNetns copies checkpointID from sources into localDir with
 // bedrock-peer in pod's network namespace, on pod's NICs.
 func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpointID string, sources []string, timeout time.Duration) (*railsFetchResult, error) {
+	// Each copy registers about 2 GiB in the agent's cgroup: a bounded
+	// number at once, the rest go to the next tier.
+	if n := a.railsNetnsFetches.Add(1); int(n) > a.config.Rails.podFetchMax() {
+		a.railsNetnsFetches.Add(-1)
+		return nil, fmt.Errorf("%w: this node runs %d copies over pods' NICs, its limit", errRailsUnavailable, n-1)
+	}
+	defer a.railsNetnsFetches.Add(-1)
 	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
 	proc, err := a.railsPodProc(wctx, pod)
 	var nics []railsNIC
@@ -574,6 +584,9 @@ type railsPodServe struct {
 	addr     string
 	until    time.Time
 	size     int64
+	// starting is set on a placeholder while its server starts; closed
+	// once it is settled.
+	starting chan struct{}
 	cmd      *exec.Cmd
 	done     chan struct{}
 }
@@ -583,6 +596,11 @@ type railsPodServes struct {
 	mu sync.Mutex
 	m  map[string]*railsPodServe
 }
+
+// railsPodServeSlotsPerRail is a pod server's registered slots per rail
+// (bedrock-peer --slots, 16 MiB each): 512 MiB a rail, 2 GiB on 4 rails,
+// half bedrock-peer's default; the server runs in the agent's cgroup.
+const railsPodServeSlotsPerRail = 32
 
 // railsPodServeSlots is how many checkpoints one pod serves at once; each
 // takes its own ports (four rails from Port + 4·slot).
@@ -612,6 +630,12 @@ func (a *Agent) railsPodServeHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rails over pod NICs is off", http.StatusNotFound)
 		return
 	}
+	// pathVarGuard checks it on the agent's router; checked here too, as
+	// the id becomes a path under the checkpoint directory.
+	if err := validPathSegment("id", id); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	addr, err := a.podServe(r.Context(), id, req.Until)
 	if err != nil {
 		a.log.WithError(err).WithField("checkpoint_id", id).Info("rails: cannot serve the checkpoint from a pod's NICs")
@@ -623,27 +647,13 @@ func (a *Agent) railsPodServeHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // podServe starts, or extends, a server of checkpoint id in a pod of its
-// scope on this node, and returns its address.
+// scope on this node, and returns its address. The lock is held only to
+// read and change the table: a server's start (up to a minute) holds no
+// other request up; a second request for the same checkpoint waits for it.
 func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (string, error) {
 	s := &a.railsPodServes
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.m == nil {
-		s.m = map[string]*railsPodServe{}
-	}
-	if cur, ok := s.m[id]; ok {
-		select {
-		case <-cur.done:
-			delete(s.m, id)
-		default:
-			if limit := podServeLimit(time.Now(), cur.size); until.After(limit) {
-				until = limit
-			}
-			if until.After(cur.until) {
-				cur.until = until
-			}
-			return cur.addr, nil
-		}
+	if addr, ok, err := s.existing(ctx, id, until); ok || err != nil {
+		return addr, err
 	}
 	if !localCheckpointComplete(a.config.CheckpointDir, id) {
 		return "", fmt.Errorf("checkpoint %s is not complete on this node", id)
@@ -666,33 +676,145 @@ func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (strin
 		return "", err
 	}
 	for _, p := range pods {
-		slot := s.freeSlot(p.UID)
-		if slot < 0 {
-			continue
+		ph, addr, err := s.reserve(id, p.UID, a.config.Rails.podServeMax())
+		if errors.Is(err, errServeStarting) {
+			if addr, ok, err := s.existing(ctx, id, until); ok || err != nil {
+				return addr, err
+			}
+			return "", fmt.Errorf("checkpoint %s: the server another request started did not come up", id)
 		}
-		srv, err := a.startPodServe(ctx, p, id, slot, until)
-		if err == nil {
-			srv.size = size
+		if err != nil || addr != "" {
+			return addr, err
 		}
+		if ph == nil {
+			continue // this pod serves as many checkpoints as it may
+		}
+		srv, err := a.startPodServe(ctx, p, id, ph.slot, until)
+		s.settle(id, ph, srv)
 		if err != nil {
 			a.log.WithError(err).WithFields(map[string]interface{}{"pod": p.Namespace + "/" + p.Name, "checkpoint_id": id}).
 				Info("rails: cannot serve from this pod's NICs; trying the next")
 			continue
 		}
-		s.m[id] = srv
+		srv.size = size
 		go a.reapPodServe(id, srv)
 		return srv.addr, nil
 	}
-	return "", fmt.Errorf("no running pod on this node holds %s in the checkpoint's tenant scope", a.config.Rails.NICResource)
+	return "", fmt.Errorf("no running pod on this node holds %s in the checkpoint's tenant scope with a slot free", a.config.Rails.NICResource)
+}
+
+// existing returns the address of a server of id that runs, extending its
+// time to until (capped), after waiting for one being started.
+func (s *railsPodServes) existing(ctx context.Context, id string, until time.Time) (string, bool, error) {
+	for {
+		s.mu.Lock()
+		if s.m == nil {
+			s.m = map[string]*railsPodServe{}
+		}
+		cur, ok := s.m[id]
+		if !ok {
+			s.mu.Unlock()
+			return "", false, nil
+		}
+		if cur.starting != nil {
+			ch := cur.starting
+			s.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return "", false, ctx.Err()
+			}
+		}
+		defer s.mu.Unlock()
+		select {
+		case <-cur.done:
+			delete(s.m, id)
+			return "", false, nil
+		default:
+		}
+		if limit := podServeLimit(time.Now(), cur.size); until.After(limit) {
+			until = limit
+		}
+		if until.After(cur.until) {
+			cur.until = until
+		}
+		return cur.addr, true, nil
+	}
+}
+
+// reserve claims a slot of pod for a server of id being started: the
+// placeholder keeps the slot and makes other requests for id wait. Nil
+// when pod has no slot free. An address when another request started a
+// server of id meanwhile; an error when the node runs as many servers as
+// it may.
+func (s *railsPodServes) reserve(id string, pod types.UID, maxServes int) (*railsPodServe, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.m[id]; ok && cur.starting == nil {
+		select {
+		case <-cur.done:
+		default:
+			return nil, cur.addr, nil
+		}
+	} else if ok {
+		return nil, "", errServeStarting
+	}
+	active := 0
+	for _, v := range s.m {
+		if v.running() {
+			active++
+		}
+	}
+	if active >= maxServes {
+		return nil, "", fmt.Errorf("this node serves %d checkpoints from pods' NICs, its limit", active)
+	}
+	slot := s.freeSlot(pod)
+	if slot < 0 {
+		return nil, "", nil
+	}
+	ph := &railsPodServe{pod: pod, slot: slot, starting: make(chan struct{}), done: make(chan struct{})}
+	s.m[id] = ph
+	return ph, "", nil
+}
+
+// errServeStarting: another request is starting a server of the
+// checkpoint; wait for it.
+var errServeStarting = errors.New("a server of the checkpoint is being started")
+
+// settle replaces placeholder ph of id with srv (nil: the start failed)
+// and wakes the requests waiting for it.
+func (s *railsPodServes) settle(id string, ph, srv *railsPodServe) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.m[id] == ph {
+		if srv != nil {
+			s.m[id] = srv
+		} else {
+			delete(s.m, id)
+		}
+	}
+	close(ph.starting)
+}
+
+// running reports a server that runs or is being started.
+func (v *railsPodServe) running() bool {
+	if v.starting != nil {
+		return true
+	}
+	select {
+	case <-v.done:
+		return false
+	default:
+		return true
+	}
 }
 
 func (s *railsPodServes) freeSlot(pod types.UID) int {
 	used := map[int]bool{}
 	for _, v := range s.m {
-		select {
-		case <-v.done:
+		if !v.running() {
 			continue
-		default:
 		}
 		if v.pod == pod {
 			used[v.slot] = true
@@ -816,7 +938,7 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 func railsPodServeArgs(cfg RailsConfig, id string, nics []railsNIC, port int, ready string) []string {
 	return []string{"serve", "--root", railsMountPath + "/" + id, "--export-as", id,
 		"--listen", nics[0].addr.String(), "--port", strconv.Itoa(port), "--devices", nicNames(nics),
-		"--max-fetchers", strconv.Itoa(cfg.serveMaxFetchers()), "--ready-file", ready}
+		"--max-fetchers", strconv.Itoa(cfg.serveMaxFetchers()), "--slots", strconv.Itoa(railsPodServeSlotsPerRail), "--ready-file", ready}
 }
 
 // reapPodServe stops srv once its time has passed or its pod is gone.
@@ -915,3 +1037,25 @@ func dirSize(dir string) (int64, error) {
 	})
 	return n, err
 }
+
+func (c RailsConfig) podServeMax() int {
+	if c.PodServeMax > 0 {
+		return c.PodServeMax
+	}
+	return railsDefaultPodServeMax
+}
+
+func (c RailsConfig) podFetchMax() int {
+	if c.PodFetchMax > 0 {
+		return c.PodFetchMax
+	}
+	return railsDefaultPodFetchMax
+}
+
+// The defaults of the servers and copies one node runs over pods' NICs at
+// once: each takes about 2 GiB of registered memory in the agent's cgroup
+// (docs/design/RAILS-FETCH-CONCURRENCY.md, 2.3).
+const (
+	railsDefaultPodServeMax = 2
+	railsDefaultPodFetchMax = 2
+)
