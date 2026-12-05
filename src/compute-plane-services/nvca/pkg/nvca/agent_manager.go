@@ -25,6 +25,8 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	cmnhttp "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/http"
+
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -212,6 +214,9 @@ func startControllerManagerForAgent(
 			CustomAnnotations:          a.backendk8scache.customAnnotations,
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
+			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
+			ClusterID: a.ClusterID,
 		},
 	); err != nil {
 		log.WithError(err).Error("Failed to create miniservice controller")
@@ -291,4 +296,14 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 			log.Error(err, "Failed to delete system job")
 		}
 	}
+}
+
+// workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
+// token, workerAuth registration) for MiniService utils pods. It needs a self-hosted cluster, the PSAT identity source,
+// and the DelegatedWorkerTokens feature flag. The operator defaults self-hosted clusters to PSAT, so the flag is what
+// keeps the feature off until the control plane accepts delegated tokens.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+	return ff.IsFeatureFlagEnabled(featureflag.SelfHosted) &&
+		ff.IsFeatureFlagEnabled(featureflag.DelegatedWorkerTokens) &&
+		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
 }
