@@ -114,6 +114,19 @@ unchanged.
 | `byoo.otelCollector` | Structured collector rendering overrides, including [platform metrics federation](#platform-metrics-federation). |
 | `byoo.additionalResourceOverhead` | Cluster capacity reserved for BYOO and related DaemonSet overhead. |
 
+With infrastructure overhead accounting on (the `InfraResourceOverhead` feature
+flag, which any `Enforce*ResourceLimits` flag also turns on), NVCA subtracts
+`byoo.additionalResourceOverhead` from every dynamically discovered instance
+type, including each instance type carved from a node. It also subtracts the
+ephemeral-storage requests of the DaemonSet pods bound to each node, once per
+instance type and before it carves instance types. Nodes that share an instance
+type are charged the largest amount requested on any of them, so a node whose
+DaemonSet pods are missing or being replaced does not raise the storage of its
+instance type. An `ephemeral-storage` entry in
+`byoo.additionalResourceOverhead` that only reserved room for DaemonSet pods can
+then be removed. DaemonSet CPU and memory requests are not subtracted, so keep
+any reservation for them. Static instance types are not changed.
+
 Example values for the `nvca-operator` release:
 
 ```yaml
