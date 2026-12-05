@@ -202,18 +202,34 @@ impl RdmaDevice {
         (!name.is_empty()).then(|| name.to_string())
     }
 
-    /// Open the device named `name` on port 1, and only it: no other
-    /// device's context is opened to find it.
+    /// Open the device named `name` on port 1, and only it. The name is
+    /// looked up in the same device list the device is opened from, so a
+    /// list that changes in between (a VF moved or re-created) can never
+    /// make it open another device, such as another pod's VF.
     pub fn open_by_name(name: &str) -> Result<Self, String> {
-        let idx = Self::list_devices()?
-            .iter()
-            .position(|n| n == name)
-            .ok_or_else(|| format!("RDMA device {name}: not found"))?;
-        Self::open_by_index(idx, 1)
+        Self::open_from_list(1, |names| pick_by_name(names, name))
     }
 
-    /// Open a specific RDMA device by index and port.
     pub fn open_by_index(dev_index: usize, port: u8) -> Result<Self, String> {
+        Self::open_from_list(port, |names| {
+            if dev_index >= names.len() {
+                Err(format!(
+                    "device index {} out of range (have {})",
+                    dev_index,
+                    names.len()
+                ))
+            } else {
+                Ok(dev_index)
+            }
+        })
+    }
+
+    /// Open, on `port`, the device `pick` chooses from the names of one
+    /// device list.
+    fn open_from_list(
+        port: u8,
+        pick: impl FnOnce(&[String]) -> Result<usize, String>,
+    ) -> Result<Self, String> {
         unsafe {
             // Get device list.
             let mut num_devices: i32 = 0;
@@ -221,14 +237,20 @@ impl RdmaDevice {
             if dev_list.is_null() || num_devices == 0 {
                 return Err("no RDMA devices found".into());
             }
-
-            if dev_index >= num_devices as usize {
-                ffi::ibv_free_device_list(dev_list);
-                return Err(format!(
-                    "device index {} out of range (have {})",
-                    dev_index, num_devices
-                ));
-            }
+            let names: Vec<String> = (0..num_devices as usize)
+                .map(|i| {
+                    std::ffi::CStr::from_ptr(ffi::ibv_get_device_name(*dev_list.add(i)))
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .collect();
+            let dev_index = match pick(&names) {
+                Ok(i) => i,
+                Err(e) => {
+                    ffi::ibv_free_device_list(dev_list);
+                    return Err(e);
+                }
+            };
 
             let device = *dev_list.add(dev_index);
             let name = std::ffi::CStr::from_ptr(ffi::ibv_get_device_name(device))
@@ -517,6 +539,14 @@ impl RdmaDevice {
     }
 }
 
+/// The index of `name` in one device list's `names`.
+pub(crate) fn pick_by_name(names: &[String], name: &str) -> Result<usize, String> {
+    names
+        .iter()
+        .position(|n| n == name)
+        .ok_or_else(|| format!("RDMA device {name}: not found"))
+}
+
 /// Whether a RoCE v2 QP can be addressed by this GID across a routed
 /// fabric: not all-zero and not link-local. A port that has only such
 /// GIDs has not finished address configuration (e.g. SLAAC).
@@ -725,6 +755,17 @@ mod tests {
             );
             assert_eq!(a.bits() & ffi::IBV_ACCESS_REMOTE_ATOMIC, 0);
         }
+    }
+
+    #[test]
+    fn pick_by_name_finds_only_that_name() {
+        let names: Vec<String> = ["rdma_vf_rail0", "other_pod_vf", "rdma_vf_rail1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(pick_by_name(&names, "rdma_vf_rail1"), Ok(2));
+        assert!(pick_by_name(&names, "rdma_vf_rail9").is_err());
+        assert!(pick_by_name(&names, "rdma_vf_rail").is_err());
     }
 
     #[test]
