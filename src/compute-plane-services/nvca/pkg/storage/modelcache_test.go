@@ -2972,3 +2972,115 @@ func TestMarkCachePopulated_StampsFirstReference(t *testing.T) {
 	getErr := c.Get(ctx, client.ObjectKeyFromObject(pvc), &corev1.PersistentVolumeClaim{})
 	assert.True(t, apierrors.IsNotFound(getErr), "an unreferenced populated claim must be reclaimed after the idle period")
 }
+
+// TestCleanupInitModelCache_ReadsLeaseFromAPIServer proves the ownership check
+// reads the init lease through the uncached reader. The cached client has not
+// seen the lease another request just created, and a cached NotFound would let
+// this request's cleanup delete that request's in-flight writer.
+func TestCleanupInitModelCache_ReadsLeaseFromAPIServer(t *testing.T) {
+	ctx := context.Background()
+	const handle = "uncachedhandle"
+
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Name: "writer-job-" + handle, Namespace: ModelCacheInitNamespace,
+		Labels: map[string]string{modelCacheHandleLabelKey: handle},
+	}}
+	holder := &nvcav1new.StorageRequest{Spec: nvcav1new.StorageRequestSpec{
+		ICMSRequestName: "icms-holder",
+		ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+	}}
+	// The cache has the job but not yet the lease; the API server has both.
+	cached := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(job).Build()
+	live := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(job.DeepCopy(), newInitLease(holder)).Build()
+
+	r := NewReconciler(nvcaconfig.Config{}, cached, nil, nil, "", "", (&k8sutil.TimeConfig{}).Complete(),
+		WithAPIReader(live), WithMetrics(newTestMetrics()))
+	st := &nvcav1new.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns1"},
+		Spec: nvcav1new.StorageRequestSpec{
+			Type:            nvcav1new.ModelCacheRequest,
+			ICMSRequestName: "icms-other",
+			ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+		},
+	}
+
+	require.Empty(t, r.cleanupInitModelCache(ctx, st, false))
+	require.NoError(t, cached.Get(ctx, client.ObjectKeyFromObject(job), &batchv1.Job{}),
+		"a request that does not hold the live lease must leave the writer job alone")
+}
+
+// TestReclaimIdleModelCaches_StampsUnstampedPopulatedClaims covers claims
+// populated before populate-time stamping whose consumers all left before the
+// first touch. The collector stamps them so they are reclaimed one idle period
+// later instead of being kept forever, and never stamps an unpopulated Samba
+// backing claim whose writer is still populating.
+func TestReclaimIdleModelCaches_StampsUnstampedPopulatedClaims(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	idle := (&k8sutil.TimeConfig{}).Complete().ModelCacheIdlePeriod
+
+	sharedFS := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "rw-pvc-legacy", Namespace: ModelCacheInitNamespace,
+		Labels: map[string]string{
+			modelCacheHandleLabelKey: "legacy-handle",
+			cachePopulatedLabelKey:   cachePopulatedLabelValue,
+		},
+	}}
+	sambaLabels := func(populated bool) map[string]string {
+		l := map[string]string{sambaModelCacheComponentLabelKey: sambaModelCacheComponentLabelValue}
+		if populated {
+			l[cachePopulatedLabelKey] = cachePopulatedLabelValue
+		}
+		return l
+	}
+	sambaPopulated := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "samba-legacy", Namespace: ModelCacheInitNamespace, Labels: sambaLabels(true),
+		Annotations: map[string]string{sambaModelCacheHandleAnnotationKey: "samba-legacy-handle"},
+	}}
+	sambaPopulating := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "samba-populating", Namespace: ModelCacheInitNamespace, Labels: sambaLabels(false),
+		Annotations: map[string]string{sambaModelCacheHandleAnnotationKey: "samba-populating-handle"},
+	}}
+
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).
+		WithObjects(sharedFS, sambaPopulated, sambaPopulating).Build()
+	r := &Reconciler{
+		Client:        c,
+		metrics:       newTestMetrics(),
+		fff:           &featureflagmock.Fetcher{},
+		nowFunc:       func() time.Time { return now },
+		k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+	}
+	noRequests := &nvcav1new.StorageRequestList{}
+
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, noRequests))
+	require.NoError(t, r.reclaimIdleSambaModelCaches(ctx, noRequests))
+
+	stampOf := func(pvc *corev1.PersistentVolumeClaim) (string, bool) {
+		got := &corev1.PersistentVolumeClaim{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), got), "%s must not be reclaimed on first sight", pvc.Name)
+		v, ok := got.Annotations[primaryPVLastReferencedAnnotationKey]
+		return v, ok
+	}
+	want := now.Format(primaryPVLastReferencedTimeFormat)
+	stamp, ok := stampOf(sharedFS)
+	require.True(t, ok, "unstamped populated shared-FS claim must be stamped")
+	assert.Equal(t, want, stamp)
+	stamp, ok = stampOf(sambaPopulated)
+	require.True(t, ok, "unstamped populated Samba backing claim must be stamped")
+	assert.Equal(t, want, stamp)
+	_, ok = stampOf(sambaPopulating)
+	assert.False(t, ok, "a Samba backing claim still populating must not be stamped")
+
+	// A second pass inside the idle period keeps the original stamp and the claim.
+	r.nowFunc = func() time.Time { return now.Add(idle / 2) }
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, noRequests))
+	stamp, _ = stampOf(sharedFS)
+	assert.Equal(t, want, stamp, "an existing stamp must not be overwritten")
+
+	// After the idle period the stamped shared-FS claim is reclaimed.
+	r.nowFunc = func() time.Time { return now.Add(idle + time.Minute) }
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, noRequests))
+	getErr := c.Get(ctx, client.ObjectKeyFromObject(sharedFS), &corev1.PersistentVolumeClaim{})
+	assert.True(t, apierrors.IsNotFound(getErr), "the stamped claim must be reclaimed after the idle period")
+}
