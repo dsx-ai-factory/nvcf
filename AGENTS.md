@@ -5,10 +5,11 @@ Quick reference for NVCF (NVIDIA Cloud Functions) in this repository.
 ## Repo Layout
 
 This repo is an umbrella layout: upstream services appear as ordinary
-directories arranged under `src/`, `deploy/`, `infra/`, and `migrations/`
-according to `imports.yaml`. Goal: over time, land and maintain code here
-natively while upstream-owned sources are still tracked by commit pin. Tooling
-lives under `tools/` and `tests/`.
+directories under `src/`, `deploy/`, `infra/`, and `migrations/`. Goal: over
+time, land and maintain code here natively while upstream-owned sources are
+still synced in. This mirror carries no ownership manifest, so use the `ROWS`
+table in `.github/workflows/bazel.yml` for the subtrees built and tested here.
+Tooling lives under `tools/` and `tests/`.
 
 Use `python3`, not `python`, when Python is needed. Use the nearest nested `AGENTS.md` for subtree-specific guidance.
 
@@ -21,7 +22,8 @@ Useful pointers:
   suite rules
 - `src/libraries/rust/stargate/AGENTS.md` for mandatory Stargate mock and performance
   validation, including related chart, deployment, benchmark, and CI changes
-- `imports.yaml` for subtree ownership and commit pins
+- `.github/workflows/bazel.yml` for the `ROWS` table that selects which
+  subtrees are built and tested here
 - `.cursor/skills/documentation-style/SKILL.md` for docs style
 - `.cursor/skills/` for root dev-skill symlink fanout
 - `ai-tooling/user/skills/` and `ai-tooling/dev/skills/` for public skills
@@ -36,10 +38,17 @@ documentation changes through an external documentation repository or an
 external workspace index. Start with `docs/AGENTS.md` and the nearest nested
 guidance.
 
-Use `imports.yaml` to decide whether a subtree is monorepo-native or still
-owned by an upstream repo. Native subprojects are edited here. Upstream-owned
-subtrees usually need the change in the upstream repo and a later commit-pin
-update.
+To tell whether a subtree is monorepo-native or still synced from an upstream
+repo, use the `ROWS` table in `.github/workflows/bazel.yml` and the
+`Building with Bazel` section of `README.md`. Native subprojects are edited
+here. Upstream-owned subtrees usually need the change in the upstream repo and
+a later subtree sync.
+
+`imports.yaml` declares that ownership in internal and synthetic-import
+workspaces. It is intentionally absent from this mirror, so a missing
+`imports.yaml` is expected and is not a reason to stop. The dependency
+collector handles the same absence the same way; see
+`tools/collect-dependencies/README.md`.
 
 For self-managed stack ownership, deployment order, chart/image-source mapping,
 or "which subtree owns this" questions, use:
