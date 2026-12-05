@@ -17,7 +17,7 @@
 
 package com.nvidia.icms.service.workers;
 
-import com.nvidia.icms.configuration.security.AuthManagerResolver;
+import com.nvidia.icms.configuration.security.AuthManagerResolverConfiguration;
 import com.nvidia.icms.outbound.cassandra.instance.InstanceV2Repository;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
@@ -76,7 +76,7 @@ public class WorkerTokenVerificationService {
 
     public Outcome verify(String token) {
         ClusterOIDCTokenVerificationService.Outcome base = nvcaTokenVerificationService.verify(
-                token, AuthManagerResolver.workerSubjectValidator());
+                token, AuthManagerResolverConfiguration.workerSubjectValidator());
         if (!base.isActive()) {
             return Outcome.reject(base.getReason(), base.getErrorMessage());
         }

@@ -53,7 +53,7 @@ public class ClusterOIDCTokenVerificationService {
 
     /**
      * Verify a raw JWT with a caller-chosen subject validator (worker tokens use
-     * {@link AuthManagerResolver#workerSubjectValidator()}); signature, timestamp and
+     * {@link com.nvidia.icms.configuration.security.AuthManagerResolverConfiguration#workerSubjectValidator()}); signature, timestamp and
      * audience checks are identical to {@link #verify(String)}.
      */
     public Outcome verify(String token, OAuth2TokenValidator<Jwt> subjectValidator) {
