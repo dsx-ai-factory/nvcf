@@ -1900,10 +1900,11 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {
-                char q[512], tmp[520];
-                snprintf(q, sizeof(q), "%s/q", fabric_dir);
-                snprintf(tmp, sizeof(tmp), "%s/q.tmp", fabric_dir);
-                write_vote(q, tmp, tries, 0);
+                int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (dfd >= 0) {
+                    write_vote(dfd, tries, 0);
+                    close(dfd);
+                }
             }
             resume_all(pids, n);
             goto out;
