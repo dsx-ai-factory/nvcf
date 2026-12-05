@@ -747,6 +747,28 @@ func TestValidateWorkerSARestriction(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "replicaset with worker SA is rejected",
+			obj: &appsv1.ReplicaSet{
+				Spec: appsv1.ReplicaSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "replicaset with regular SA is allowed",
+			obj: &appsv1.ReplicaSet{
+				Spec: appsv1.ReplicaSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
 			name: "job with worker SA is rejected",
 			obj: &batchv1.Job{
 				Spec: batchv1.JobSpec{
@@ -777,6 +799,24 @@ func TestValidateWorkerSARestriction(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The worker ServiceAccount rule runs in validate even when resource limits are not enforced.
+func TestValidateRejectsWorkerSAWithoutResourceLimits(t *testing.T) {
+	handler := newHelmMiniServiceValWebhookHandler(&featureflagmock.Fetcher{}).(*helmMiniServiceValWebhookHandler)
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sr-test", Name: "chart-rs"},
+		Spec: appsv1.ReplicaSetSpec{
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker"}},
+		},
+	}
+	_, err := handler.validate(context.Background(), rs)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `workload pods may not use worker ServiceAccount "nvcf-worker"`)
+
+	rs.Spec.Template.Spec.ServiceAccountName = "app"
+	_, err = handler.validate(context.Background(), rs)
+	assert.NoError(t, err)
 }
 
 func TestValidateContainerLimits_DisallowedResource(t *testing.T) {

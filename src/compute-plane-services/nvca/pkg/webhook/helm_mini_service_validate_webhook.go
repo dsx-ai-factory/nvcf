@@ -143,7 +143,7 @@ func (v *helmMiniServiceValWebhookHandler) validateUpdate(ctx context.Context, _
 func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj client.Object) (warnings admission.Warnings, err error) {
 	var errs []error
 
-	// REQ-220: workload pods must never run as a worker ServiceAccount regardless of
+	// Workload pods must never run as a worker ServiceAccount, regardless of
 	// AllowWorkloadKubernetesAPIAccess, to prevent Helm charts from forging worker tokens.
 	errs = append(errs, validateWorkerSARestriction(obj)...)
 

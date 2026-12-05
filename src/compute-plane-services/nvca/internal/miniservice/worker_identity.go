@@ -20,6 +20,8 @@ package mscontroller
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
@@ -27,7 +29,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -88,14 +93,25 @@ func ensureWorkerIdentity(ctx context.Context, c client.Client, namespace, msNam
 		return fmt.Errorf("reconcile worker Role %s/%s: %w", namespace, name, err)
 	}
 
+	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
+	// roleRef is immutable, so a binding with another roleRef is deleted and created again. The UID
+	// precondition keeps a stale read from deleting a newer binding.
+	existing := &rbacv1.RoleBinding{}
+	switch err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, existing); {
+	case err == nil && existing.RoleRef != roleRef:
+		uid := existing.UID
+		if err := c.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete worker RoleBinding %s/%s with roleRef %s/%s: %w",
+				namespace, name, existing.RoleRef.Kind, existing.RoleRef.Name, err)
+		}
+	case err != nil && !apierrors.IsNotFound(err):
+		return fmt.Errorf("get worker RoleBinding %s/%s: %w", namespace, name, err)
+	}
+
 	rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, c, rb, func() error {
 		setWorkerIdentityMeta(&rb.ObjectMeta, msName)
-		rb.RoleRef = rbacv1.RoleRef{
-			APIGroup: rbacv1.GroupName,
-			Kind:     "Role",
-			Name:     name,
-		}
+		rb.RoleRef = roleRef
 		rb.Subjects = []rbacv1.Subject{
 			{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: namespace},
 		}
@@ -105,6 +121,50 @@ func ensureWorkerIdentity(ctx context.Context, c client.Client, namespace, msNam
 	}
 
 	return nil
+}
+
+const (
+	// workerGrpcEndpointEnvKey is the NVCF API gRPC endpoint the worker presents its credential to.
+	workerGrpcEndpointEnvKey = "NVCF_FQDN_GRPC"
+	// workerNkeySeedEnvKey is the NATS nkey seed the worker logs in to NATS with.
+	workerNkeySeedEnvKey = "NKEY_SEED"
+)
+
+// workerTokenEligible reports whether the utils pod of a new instance gets the mounted worker token, and why not. The
+// decision comes from the instance's own request, so it does not change for an existing instance. A worker that finds
+// a mounted token must use it, and presents it only over TLS, so the token is mounted only when the worker can use
+// it: the NVCF API gRPC endpoint is https, and NKEY_SEED is set, because a function worker always connects to NATS and
+// without an nkey it would log in with the mounted token. Helm tasks keep the bootstrap credential: the task API does
+// not accept delegated tokens yet. A pod without the token uses the bootstrap credential, as on a cluster without
+// worker identity.
+func workerTokenEligible(ms client.Object, env map[string]string) (bool, string) {
+	if isTaskObject(ms) {
+		return false, "task workers do not support delegated worker tokens yet"
+	}
+	endpoint, err := url.Parse(strings.TrimSpace(env[workerGrpcEndpointEnvKey]))
+	if err != nil || !strings.EqualFold(endpoint.Scheme, "https") || endpoint.Hostname() == "" {
+		return false, workerGrpcEndpointEnvKey + " is not an https URL"
+	}
+	if strings.TrimSpace(env[workerNkeySeedEnvKey]) == "" {
+		return false, workerNkeySeedEnvKey + " is not set (NATS token mode)"
+	}
+	return true, ""
+}
+
+// ensureUtilsPodWorkerIdentity provisions the worker identity objects for ms and then injects the worker token into
+// utilsPod. It returns false with a nil error after a transient API error, so the caller requeues without an error.
+func (r *Reconciler) ensureUtilsPodWorkerIdentity(
+	ctx context.Context, ms *v1alpha1.MiniService, utilsPod *corev1.Pod,
+) (bool, error) {
+	if err := ensureWorkerIdentity(ctx, r.Client, ms.Spec.Namespace, ms.Name); err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			logf.FromContext(ctx).V(1).Info("Transient error ensuring worker identity, will retry", "error", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
+	}
+	injectWorkerTokenVolume(utilsPod, r.ClusterID)
+	return true, nil
 }
 
 // injectWorkerTokenVolume assigns the worker ServiceAccount to pod, disables the default token

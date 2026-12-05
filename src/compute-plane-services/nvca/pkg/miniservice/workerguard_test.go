@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,28 +39,120 @@ func podTemplate(sa string) corev1.PodTemplateSpec {
 }
 
 func TestValidateWorkloadObject(t *testing.T) {
+	lws := func(template map[string]any) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "leaderworkerset.x-k8s.io/v1",
+			"kind":       "LeaderWorkerSet",
+			"metadata":   map[string]any{"name": "lws"},
+			"spec": map[string]any{"leaderWorkerTemplate": map[string]any{
+				"workerTemplate": template,
+			}},
+		}}
+	}
 	tests := []struct {
 		name    string
 		obj     client.Object
 		wantErr string
 	}{
 		{name: "nil object", obj: nil},
-		{name: "pod with exact worker SA", obj: &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker"}}, wantErr: "worker ServiceAccount"},
-		{name: "pod with prefixed worker SA", obj: &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker-inst-1"}}, wantErr: "worker ServiceAccount"},
-		{name: "pod with regular SA", obj: &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "miniservice-instance-permissions"}}},
+		{
+			name:    "pod with exact worker SA",
+			obj:     &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker"}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name:    "pod with prefixed worker SA",
+			obj:     &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-worker-inst-1"}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "pod with regular SA",
+			obj:  &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "miniservice-instance-permissions"}},
+		},
 		{name: "pod with empty SA", obj: &corev1.Pod{}},
-		{name: "pod with similar but distinct SA", obj: &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-workers"}}},
-		{name: "deployment", obj: &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: podTemplate("nvcf-worker")}}, wantErr: "worker ServiceAccount"},
-		{name: "replicaset", obj: &appsv1.ReplicaSet{Spec: appsv1.ReplicaSetSpec{Template: podTemplate("nvcf-worker")}}, wantErr: "worker ServiceAccount"},
-		{name: "statefulset", obj: &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: podTemplate("nvcf-worker")}}, wantErr: "worker ServiceAccount"},
-		{name: "daemonset", obj: &appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: podTemplate("nvcf-worker")}}, wantErr: "worker ServiceAccount"},
-		{name: "job", obj: &batchv1.Job{Spec: batchv1.JobSpec{Template: podTemplate("nvcf-worker")}}, wantErr: "worker ServiceAccount"},
-		{name: "cronjob", obj: &batchv1.CronJob{Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: podTemplate("nvcf-worker")}}}}, wantErr: "worker ServiceAccount"},
-		{name: "deployment with regular SA", obj: &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: podTemplate("app")}}},
-		{name: "serviceaccount named nvcf-worker", obj: &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}}, wantErr: "reserved worker identity name"},
-		{name: "serviceaccount with other name", obj: &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app"}}},
-		{name: "role named nvcf-worker", obj: &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}}, wantErr: "reserved worker identity name"},
-		{name: "rolebinding named nvcf-worker", obj: &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}}, wantErr: "reserved worker identity name"},
+		{
+			name:    "pod named like the utils pod",
+			obj:     &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils"}},
+			wantErr: "reserved utils pod name",
+		},
+		{name: "pod with another name", obj: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils-sidecar"}}},
+		{
+			name: "pod with similar but distinct SA",
+			obj:  &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "nvcf-workers"}},
+		},
+		{
+			name:    "deployment",
+			obj:     &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: podTemplate("nvcf-worker")}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name:    "replicaset",
+			obj:     &appsv1.ReplicaSet{Spec: appsv1.ReplicaSetSpec{Template: podTemplate("nvcf-worker")}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "replicationcontroller",
+			obj: func() client.Object {
+				tpl := podTemplate("nvcf-worker")
+				return &corev1.ReplicationController{Spec: corev1.ReplicationControllerSpec{Template: &tpl}}
+			}(),
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "replicationcontroller with infra annotation in its template",
+			obj: func() client.Object {
+				tpl := podTemplate("app")
+				tpl.Annotations = map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}
+				return &corev1.ReplicationController{Spec: corev1.ReplicationControllerSpec{Template: &tpl}}
+			}(),
+			wantErr: "annotation in its template",
+		},
+		{name: "replicationcontroller without a template", obj: &corev1.ReplicationController{}},
+		{
+			name:    "statefulset",
+			obj:     &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: podTemplate("nvcf-worker")}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name:    "daemonset",
+			obj:     &appsv1.DaemonSet{Spec: appsv1.DaemonSetSpec{Template: podTemplate("nvcf-worker")}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name:    "job",
+			obj:     &batchv1.Job{Spec: batchv1.JobSpec{Template: podTemplate("nvcf-worker")}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "cronjob",
+			obj: &batchv1.CronJob{Spec: batchv1.CronJobSpec{
+				JobTemplate: batchv1.JobTemplateSpec{Spec: batchv1.JobSpec{Template: podTemplate("nvcf-worker")}},
+			}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "deployment with regular SA",
+			obj:  &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: podTemplate("app")}},
+		},
+		{
+			name:    "serviceaccount named nvcf-worker",
+			obj:     &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}},
+			wantErr: "reserved worker identity name",
+		},
+		{
+			name: "serviceaccount with other name",
+			obj:  &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "app"}},
+		},
+		{
+			name:    "role named nvcf-worker",
+			obj:     &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}},
+			wantErr: "reserved worker identity name",
+		},
+		{
+			name:    "rolebinding named nvcf-worker",
+			obj:     &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker"}},
+			wantErr: "reserved worker identity name",
+		},
 		{
 			name: "rolebinding granting to worker SA",
 			obj: &rbacv1.RoleBinding{
@@ -67,6 +160,28 @@ func TestValidateWorkloadObject(t *testing.T) {
 				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "nvcf-worker"}},
 			},
 			wantErr: "grants permissions to worker ServiceAccount",
+		},
+		{
+			name: "rolebinding granting to the worker SA by its User name",
+			obj: &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "user-binding"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:serviceaccount:inst-789:nvcf-worker"}},
+			},
+			wantErr: "grants permissions to worker ServiceAccount",
+		},
+		{
+			name: "rolebinding granting to an app SA by its User name",
+			obj: &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "user-binding"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, Name: "system:serviceaccount:inst-789:app"}},
+			},
+		},
+		{
+			name: "rolebinding granting to the namespace ServiceAccounts group",
+			obj: &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "group-binding"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, Name: "system:serviceaccounts:inst-789"}},
+			},
 		},
 		{
 			name: "rolebinding granting to app SA",
@@ -83,7 +198,87 @@ func TestValidateWorkloadObject(t *testing.T) {
 			}},
 			wantErr: "may not carry",
 		},
+		{
+			name: "deployment with an app SA and the infra annotation in its pod template",
+			obj: &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}},
+				Spec:       corev1.PodSpec{ServiceAccountName: "app"},
+			}}},
+			wantErr: "annotation in its template",
+		},
+		{
+			name: "statefulset with the infra annotation in its pod template",
+			obj: &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}},
+			}}},
+			wantErr: "annotation in its template",
+		},
+		{
+			name: "cronjob with the infra annotation on its job template",
+			obj: &batchv1.CronJob{Spec: batchv1.CronJobSpec{JobTemplate: batchv1.JobTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}},
+			}}},
+			wantErr: "annotation in its template",
+		},
+		{
+			name: "deployment with other template annotations",
+			obj: &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"app": "x"}},
+				Spec:       corev1.PodSpec{ServiceAccountName: "app"},
+			}}},
+		},
+		{
+			name:    "pod with the worker SA in the deprecated serviceAccount alias",
+			obj:     &corev1.Pod{Spec: corev1.PodSpec{DeprecatedServiceAccount: "nvcf-worker"}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "deployment with the worker SA in the deprecated serviceAccount alias",
+			obj: &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{DeprecatedServiceAccount: "nvcf-worker"},
+			}}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "pod whose serviceAccountName wins over the deprecated alias",
+			obj:  &corev1.Pod{Spec: corev1.PodSpec{ServiceAccountName: "app", DeprecatedServiceAccount: "nvcf-worker"}},
+		},
 		{name: "unrelated kind", obj: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cm"}}},
+		{
+			name:    "extra kind with worker SA in a nested pod template",
+			obj:     lws(map[string]any{"spec": map[string]any{"serviceAccountName": "nvcf-worker"}}),
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name:    "extra kind with worker SA in the deprecated field",
+			obj:     lws(map[string]any{"spec": map[string]any{"serviceAccount": "nvcf-worker-x"}}),
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "extra kind with infra annotation in a nested pod template",
+			obj: lws(map[string]any{"metadata": map[string]any{
+				"annotations": map[string]any{nvcatypes.InfraObjectAnnotationKey: "true"},
+			}}),
+			wantErr: "may not carry",
+		},
+		{
+			name: "extra kind with worker SA inside a list",
+			obj: &unstructured.Unstructured{Object: map[string]any{
+				"kind":     "Custom",
+				"metadata": map[string]any{"name": "c"},
+				"spec": map[string]any{"services": []any{
+					map[string]any{"podSpec": map[string]any{"serviceAccountName": "nvcf-worker"}},
+				}},
+			}},
+			wantErr: "worker ServiceAccount",
+		},
+		{
+			name: "extra kind with a regular SA and annotations",
+			obj: lws(map[string]any{
+				"metadata": map[string]any{"annotations": map[string]any{"app": "x"}},
+				"spec":     map[string]any{"serviceAccountName": "app"},
+			}),
+		},
 	}
 
 	for _, tt := range tests {
@@ -113,7 +308,9 @@ func TestValidateWorkloadObjects_JoinsErrors(t *testing.T) {
 
 func TestBuildWorkerAuth(t *testing.T) {
 	const ns = "inst-789"
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker", Namespace: ns, UID: types.UID("sa-uid")}}
+	sa := &corev1.ServiceAccount{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker", Namespace: ns, UID: types.UID("sa-uid")},
+	}
 	infra := map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"}
 	workerPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "utils", Namespace: ns, UID: types.UID("pod-uid"), Annotations: infra},
@@ -150,8 +347,10 @@ func TestBuildWorkerAuth(t *testing.T) {
 
 	t.Run("nil when SA is missing, misnamed, or has no UID", func(t *testing.T) {
 		assert.Nil(t, BuildWorkerAuth(ns, nil, workerPod))
-		assert.Nil(t, BuildWorkerAuth(ns, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns, UID: "x"}}, workerPod))
-		assert.Nil(t, BuildWorkerAuth(ns, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker", Namespace: ns}}, workerPod))
+		otherSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: ns, UID: "x"}}
+		assert.Nil(t, BuildWorkerAuth(ns, otherSA, workerPod))
+		noUIDSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-worker", Namespace: ns}}
+		assert.Nil(t, BuildWorkerAuth(ns, noUIDSA, workerPod))
 	})
 }
 

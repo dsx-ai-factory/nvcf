@@ -176,6 +176,7 @@ go_test(
         "//src/compute-plane-services/nvca/pkg/dra",
         "//src/compute-plane-services/nvca/pkg/featureflag",
         "//src/compute-plane-services/nvca/pkg/featureflag/mock",
+        "//src/compute-plane-services/nvca/pkg/miniservice",
         "//src/compute-plane-services/nvca/pkg/nodefeatures",
         "//src/compute-plane-services/nvca/pkg/nodefeatures/fake",
         "//src/compute-plane-services/nvca/pkg/nvca/enforce",

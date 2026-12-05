@@ -423,6 +423,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 
 			updateInfo.Payload.Status = nvcatypes.ICMSRequestInstanceTerminatedByService
 			updateInfo.Payload.InstanceState = nvcatypes.ICMSInstanceTerminated
+			updateInfo.Payload.WorkerAuth = nil
 			updateInfo.Payload.Action = common.TerminationAction
 			updateInfo.Payload.RequestState = nvcatypes.ICMSInstanceRequestClosed
 			updateInfo.Payload.TerminationCause = storageReqState
