@@ -202,6 +202,16 @@ impl RdmaDevice {
         (!name.is_empty()).then(|| name.to_string())
     }
 
+    /// Open the device named `name` on port 1, and only it: no other
+    /// device's context is opened to find it.
+    pub fn open_by_name(name: &str) -> Result<Self, String> {
+        let idx = Self::list_devices()?
+            .iter()
+            .position(|n| n == name)
+            .ok_or_else(|| format!("RDMA device {name}: not found"))?;
+        Self::open_by_index(idx, 1)
+    }
+
     /// Open a specific RDMA device by index and port.
     pub fn open_by_index(dev_index: usize, port: u8) -> Result<Self, String> {
         unsafe {
@@ -517,7 +527,7 @@ pub fn gid_is_routable(raw: &[u8; 16]) -> bool {
 /// Preference rank of a GID for QP addressing; lower is better, `None`
 /// = unusable while anything else exists (zero or link-local). See
 /// `RdmaDevice::roce_gid_index`.
-fn gid_rank(raw: &[u8; 16], gid_type: Option<&str>) -> Option<u8> {
+pub(crate) fn gid_rank(raw: &[u8; 16], gid_type: Option<&str>) -> Option<u8> {
     if raw.iter().all(|&b| b == 0) || (raw[0] == 0xfe && raw[1] & 0xc0 == 0x80) {
         return None;
     }
