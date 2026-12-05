@@ -269,6 +269,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	defer cancel()
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
+	// Registrations left for after the restore (kube_discovery.go).
+	var laterRegs []pendingRegistration
 	err := func() error {
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
@@ -289,9 +291,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			if gerr != nil {
 				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
 			}
-			if werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p}); werr != nil {
+			later, werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p})
+			if werr != nil {
 				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 			}
+			laterRegs = later
 		}
 		_, err := restoreForRequest(a, rctx, RestoreRequest{
 			CheckpointID:             id,
@@ -300,7 +304,16 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		// Restored, with no route to it when this fails: the pod is
+		// deleted and its replacement restores again; the capture is not
+		// at fault.
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
+			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
+		}
+		return nil
 	}()
 	record := func(change func(map[string]string) bool) {
 		if groupKey != "" {
