@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1914,5 +1915,24 @@ func TestTenantPodNodes_SkipsRestoringPlaceholders(t *testing.T) {
 	}
 	if got := a.tenantPodNodes(t.Context(), self, nodes, false); !slices.Equal(got, []string{"node-B", "node-C", "node-E"}) {
 		t.Errorf("ranking: %v, want node-B, node-C and node-E", got)
+	}
+}
+
+// A server that exits before listening reports why: its exit status and
+// the last line of its stderr.
+func TestServeExitError_CarriesTheReason(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "echo 'nvstor-peer: opening devices' >&2; echo 'nvstor-peer: bind [fdcd::1]:9890: Cannot assign requested address' >&2; exit 1")
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
+	_ = cmd.Run()
+	err := serveExitError(cmd, stderr.String())
+	if !strings.Contains(err.Error(), "Cannot assign requested address") || !strings.Contains(err.Error(), "exit status 1") ||
+		strings.Contains(err.Error(), "opening devices") {
+		t.Errorf("error %q, want the exit status and the last stderr line", err)
+	}
+	quiet := exec.Command("true")
+	_ = quiet.Run()
+	if err := serveExitError(quiet, ""); !strings.Contains(err.Error(), "nothing on stderr") {
+		t.Errorf("error %q", err)
 	}
 }

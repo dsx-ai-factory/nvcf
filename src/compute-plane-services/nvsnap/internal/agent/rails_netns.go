@@ -1229,7 +1229,8 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stdout, cmd.Stderr = io.Discard, &limitedBuffer{buf: &bytes.Buffer{}, max: 64 << 10}
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = io.Discard, &limitedBuffer{buf: &stderr, max: 64 << 10}
 	waited, err := startPinned(cmd)
 	closeFiles(files)
 	if err != nil {
@@ -1253,7 +1254,8 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 		}
 		select {
 		case <-srv.done:
-			return nil, fmt.Errorf("bedrock-peer serve exited before listening")
+			// Read after the exit: Wait has copied all of stderr.
+			return nil, serveExitError(cmd, stderr.String())
 		case <-ctx.Done():
 			_ = cmd.Process.Kill()
 			<-srv.done
@@ -1266,6 +1268,20 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 			return nil, fmt.Errorf("bedrock-peer serve not listening after %s", railsNetnsServeReady)
 		}
 	}
+}
+
+// serveExitError is the error of a bedrock-peer serve that exited before
+// listening: its exit status and the last line it wrote to stderr (its
+// reason), so the cause reaches the agent's log.
+func serveExitError(cmd *exec.Cmd, stderr string) error {
+	status := "exited"
+	if cmd.ProcessState != nil {
+		status = cmd.ProcessState.String()
+	}
+	if why := strings.TrimSpace(lastLine(stderr)); why != "" {
+		return fmt.Errorf("bedrock-peer serve exited before listening (%s): %s", status, why)
+	}
+	return fmt.Errorf("bedrock-peer serve exited before listening (%s), nothing on stderr", status)
 }
 
 // podServeMayStart: a server may be started, or published once listening,
