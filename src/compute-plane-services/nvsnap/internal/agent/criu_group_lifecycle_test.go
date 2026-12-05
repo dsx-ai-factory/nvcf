@@ -885,6 +885,13 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	}
 }
 
+// unschedulable is a placeholder the scheduler found no room for.
+func unschedulable(p *corev1.Pod) {
+	p.Spec.NodeName = ""
+	p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}
+}
+
 // A wait that ran out because a placeholder could not be scheduled (the
 // cluster has no room) says nothing about the capture: it is a node
 // refusal, held off for a while, never a stall that retires the record for
@@ -893,13 +900,12 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	pending := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rank-6", Namespace: "fn",
-		Annotations: map[string]string{webhook.CRIUGroupAnnotation: "k1"}},
-		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
-			{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}}
-	cause := placeholderWaitError([]corev1.Pod{pending}, "k1", errors.New("rank 6 of 11 is not ready"))
-	if !errors.Is(cause, errPlaceholdersUnschedulable) || !strings.Contains(cause.Error(), "fn/rank-6") {
-		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/rank-6", cause)
+	pending := stsRank("kimi-1", "1", "2", "sts-a", false)
+	pending.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&pending)
+	cause := placeholderWaitError([]corev1.Pod{pending}, leader, "k1", errors.New("rank 1 of 2 is not ready"))
+	if !errors.Is(cause, errPlaceholdersUnschedulable) || !strings.Contains(cause.Error(), "fn/kimi-1") {
+		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/kimi-1", cause)
 	}
 	for range 3 {
 		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
@@ -919,18 +925,99 @@ func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
 }
 
 // Placeholders that are scheduled but not running yet (pulling, init) are
-// the capture's to answer for: still a stall.
-func TestPlaceholderWaitError_ScheduledButNotRunningIsAStall(t *testing.T) {
-	slow := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rank-6", Namespace: "fn",
-		Annotations: map[string]string{webhook.CRIUGroupAnnotation: "k1"}},
-		Spec:   corev1.PodSpec{NodeName: "n6"},
-		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}}
-	other := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "fn", Annotations: map[string]string{webhook.CRIUGroupAnnotation: "other"}},
-		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
-			{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}}
-	cause := placeholderWaitError([]corev1.Pod{slow, other}, "k1", errors.New("rank 6 of 11 is not ready"))
+// the capture's to answer for: still a stall. So is an unschedulable
+// placeholder of another instance of the same configuration (same key):
+// it says nothing about this instance's wait.
+func TestPlaceholderWaitError_OnlyThisInstanceUnschedulableIsARefusal(t *testing.T) {
+	leader := stsRank("kimi-0", "0", "2", "sts-a", true)
+	leader.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow := stsRank("kimi-1", "1", "2", "sts-a", false)
+	slow.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow.Spec.NodeName = "n1"
+	slow.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+	otherKey := stsRank("x-1", "1", "2", "sts-a", false)
+	otherKey.Annotations[webhook.CRIUGroupAnnotation] = "other"
+	unschedulable(&otherKey)
+	otherInstance := stsRank("kimi-b-1", "1", "2", "sts-b", false)
+	otherInstance.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&otherInstance)
+	cause := placeholderWaitError([]corev1.Pod{slow, otherKey, otherInstance}, &leader, "k1", errors.New("rank 1 of 2 is not ready"))
 	if errors.Is(cause, errPlaceholdersUnschedulable) {
 		t.Errorf("cause %v counted as a refusal", cause)
+	}
+}
+
+// The wiring: restoreGroup's placeholder wait, run out with a rank of the
+// instance unschedulable, records a node refusal; run out with only
+// another instance's placeholder unschedulable, a stall.
+func TestRestoreGroup_PlaceholderWaitClassifiesUnschedulable(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	groupPlaceholderWait, groupPlaceholderPoll = 50*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name        string
+		ownerOfRank types.UID // the owner of the unschedulable rank 1
+		wantRefusal bool
+	}{
+		{"this instance's rank unschedulable", "sts-a", true},
+		{"only another instance's placeholder unschedulable", "sts-c", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+					if tc.ownerOfRank != "sts-a" {
+						// Not scheduled, not (yet) unschedulable: still waiting.
+						p.Status.Conditions = nil
+					}
+				}
+				if _, err := kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				}
+			}
+			if tc.ownerOfRank != "sts-a" {
+				other := stsRank("kimi-c-1", "1", "2", tc.ownerOfRank, false)
+				other.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+				other.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+				other.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+				other.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				unschedulable(&other)
+				if _, err := kc.CoreV1().Pods("fn").Create(ctx, &other, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
 	}
 }
 

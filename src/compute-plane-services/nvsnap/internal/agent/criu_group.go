@@ -1745,22 +1745,33 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 // criuGroupMaxStalls retires a complete capture for good.
 var errPlaceholdersUnschedulable = errors.New("a placeholder cannot be scheduled: the cluster has no room for it")
 
-// placeholderWaitError is why the wait for the placeholders of group key
-// ran out, pods being the namespace's last listed: errPlaceholdersUnschedulable
-// when one of them is unschedulable.
-func placeholderWaitError(pods []corev1.Pod, key string, waitErr error) error {
+// groupPlaceholderWait and groupPlaceholderPoll are how long restoreGroup
+// waits for an instance's placeholders to run (criuGroupPlaceholderWait)
+// and how often it looks; tests shorten them.
+var (
+	groupPlaceholderWait = criuGroupPlaceholderWait
+	groupPlaceholderPoll = 5 * time.Second
+)
+
+// placeholderWaitError is why the wait for the placeholders of leader's
+// instance (group key) ran out, pods being the namespace's last listed:
+// errPlaceholdersUnschedulable when one of them is unschedulable. Only the
+// instance's own placeholders count: another instance of the same
+// configuration in the namespace shares the key, and its unschedulable
+// placeholder says nothing about why this one's did not run.
+func placeholderWaitError(pods []corev1.Pod, leader *corev1.Pod, key string, waitErr error) error {
 	for i := range pods {
 		p := &pods[i]
-		if p.Annotations[webhook.CRIUGroupAnnotation] != key || p.Spec.NodeName != "" || p.Status.Phase != corev1.PodPending {
+		if p.Annotations[webhook.CRIUGroupAnnotation] != key || p.Spec.NodeName != "" || p.Status.Phase != corev1.PodPending || !groupMember(leader, p) {
 			continue
 		}
 		for _, c := range p.Status.Conditions {
 			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
-				return fmt.Errorf("placeholders not running after %s: %w: %s/%s: %w", criuGroupPlaceholderWait, errPlaceholdersUnschedulable, p.Namespace, p.Name, waitErr)
+				return fmt.Errorf("placeholders not running after %s: %w: %s/%s: %w", groupPlaceholderWait, errPlaceholdersUnschedulable, p.Namespace, p.Name, waitErr)
 			}
 		}
 	}
-	return fmt.Errorf("placeholders not running after %s: %w", criuGroupPlaceholderWait, waitErr)
+	return fmt.Errorf("placeholders not running after %s: %w", groupPlaceholderWait, waitErr)
 }
 
 func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod, key string, size int) {
@@ -1803,11 +1814,11 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		if ctx.Err() != nil {
 			return // the agent stops; the next one drives the restore
 		}
-		if time.Since(t0) > criuGroupPlaceholderWait {
-			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, key, waitErr), log)
+		if time.Since(t0) > groupPlaceholderWait {
+			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, leader, key, waitErr), log)
 			return
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(groupPlaceholderPoll)
 	}
 
 	// Every rank's restore is its pod's to ask for, so each is checked as
