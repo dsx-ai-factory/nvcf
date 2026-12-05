@@ -853,8 +853,14 @@ func (a *Agent) checkpointScope(ctx context.Context, id string) (func(ns string)
 }
 
 // railsServeCandidates are the pods on this node whose network namespace
-// may serve a checkpoint: running, not on the host network, holding
-// NICResource, of the checkpoint's tenant scope.
+// may serve a checkpoint: bound here and not ended or being deleted, not
+// on the host network, holding NICResource, of the checkpoint's tenant
+// scope. A pod still starting counts: its VFs are in its sandbox's network
+// namespace from the moment the sandbox exists (a new instance's restore
+// placeholders, in their init containers, are often the only pods of the
+// scope on a source node). Running pods come first; the namespace is
+// entered through any running container, init ones included
+// (railsPodProc, which waits railsNetnsWait for one).
 func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string) (string, error)) ([]*corev1.Pod, error) {
 	list, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + a.config.NodeName})
 	if err != nil {
@@ -864,7 +870,7 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 	var out []*corev1.Pod
 	for i := range list.Items {
 		p := &list.Items[i]
-		if p.Spec.NodeName != a.config.NodeName || p.Status.Phase != corev1.PodRunning || p.DeletionTimestamp != nil ||
+		if p.Spec.NodeName != a.config.NodeName || podEnded(p) || p.DeletionTimestamp != nil ||
 			p.Spec.HostNetwork || podResourceRequest(p, res) < 1 || p.Namespace == a.config.Rails.Namespace {
 			continue
 		}
@@ -874,7 +880,16 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 		}
 		out = append(out, p)
 	}
-	slices.SortFunc(out, func(x, y *corev1.Pod) int { return strings.Compare(x.Namespace+"/"+x.Name, y.Namespace+"/"+y.Name) })
+	slices.SortFunc(out, func(x, y *corev1.Pod) int {
+		xr, yr := x.Status.Phase == corev1.PodRunning, y.Status.Phase == corev1.PodRunning
+		if xr != yr {
+			if xr {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(x.Namespace+"/"+x.Name, y.Namespace+"/"+y.Name)
+	})
 	return out, nil
 }
 

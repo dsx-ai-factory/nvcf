@@ -429,12 +429,14 @@ func TestRailsServeCandidates(t *testing.T) {
 	now := metav1.Now()
 	gone.DeletionTimestamp = &now
 	gone.Finalizers = []string{"x"}
+	ended := running("ended", "tenant-a", 4)
+	ended.Status.Phase = corev1.PodSucceeded
 	elsewhere := nicWorker("elsewhere", "node-B", 4, corev1.PodRunning)
 	elsewhere.Namespace = "tenant-a"
 	c := newRailsCluster(t,
 		running("decode", "tenant-a", 4), running("prefill", "tenant-a", 2), running("cpu-only", "tenant-a", 0),
 		running("other-tenant", "tenant-b", 4), running("rails", "nvsnap-system", 4),
-		hostNet, pending, gone, elsewhere)
+		hostNet, pending, gone, elsewhere, ended)
 	a, _ := railsAgent(t, "", c)
 	a.config.Rails = podNICsRailsConfig(t)
 	scopeOf := func(ns string) (string, error) {
@@ -451,7 +453,10 @@ func TestRailsServeCandidates(t *testing.T) {
 	for _, p := range pods {
 		got = append(got, p.Namespace+"/"+p.Name)
 	}
-	if want := []string{"tenant-a/decode", "tenant-a/prefill"}; !slices.Equal(got, want) {
+	// A pod still starting (a new instance's restore placeholder in its
+	// init containers) already holds its VFs in its sandbox: a candidate,
+	// after the running ones.
+	if want := []string{"tenant-a/decode", "tenant-a/prefill", "tenant-a/pending"}; !slices.Equal(got, want) {
 		t.Errorf("candidates %v, want %v", got, want)
 	}
 	// A scope that cannot be read refuses the pod.
@@ -775,5 +780,40 @@ func TestCheckpointScope(t *testing.T) {
 	}
 	if why, err := scopeOf("tenant-b"); err != nil || why == "" {
 		t.Errorf("other tenant: %q %v, want a refusal", why, err)
+	}
+}
+
+// initOnlyRuntime has one running container in the pod: an init one.
+type initOnlyRuntime struct {
+	runtime.Runtime
+	proc   railsProc
+	podUID string
+}
+
+func (r initOnlyRuntime) FindContainerByPod(_ context.Context, _, _, name string) (*runtime.ContainerInfo, error) {
+	if name != "nvsnap-reserve-pids" {
+		return nil, runtime.ErrNotFound
+	}
+	return &runtime.ContainerInfo{Name: name, PID: uint32(r.proc.pid), ID: r.proc.container, //nolint:gosec // a test pid
+		Labels: map[string]string{"io.kubernetes.pod.uid": r.podUID}}, nil
+}
+
+// A restoring placeholder (destination) or a new instance's placeholder
+// (source) still in its init containers is entered through its running
+// init container: its network namespace is the sandbox's, VFs and all.
+func TestRailsPodProc_InitContainerOfAStartingPod(t *testing.T) {
+	self := selfContainer(t)
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	pod := nicWorker("placeholder", "receiver-node", 4, corev1.PodPending)
+	pod.UID = "p1"
+	pod.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-reserve-pids"}}
+	a.runtime = initOnlyRuntime{proc: self, podUID: "p1"}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	p, err := a.railsPodProc(ctx, pod)
+	if err != nil || p.pid != self.pid {
+		t.Errorf("proc %+v %v, want the init container's", p, err)
 	}
 }

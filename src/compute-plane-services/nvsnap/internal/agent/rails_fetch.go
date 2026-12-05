@@ -348,6 +348,8 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, timeout, log); done {
 			return err
 		}
+	} else if cfg.podNICs() {
+		log.Info("rails: not over pod NICs: this fetch carries no admitted restoring pod (not the restorer's prefetch); trying the rails pods")
 	}
 
 	// Device-plugin NICs: no pod anywhere unless this node and a source
@@ -902,6 +904,9 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 		}
 	}
 	if len(addrs) == 0 {
+		// The destination enters its pod only with a source to read from.
+		log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
+			Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
 		return false, nil
 	}
 	t0 := time.Now()

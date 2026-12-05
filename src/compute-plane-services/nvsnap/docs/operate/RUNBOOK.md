@@ -229,7 +229,8 @@ With `agent.rails.podNICs: true` the copy runs over the restoring pod's own NICs
 node, `rails: fetch started in the restoring pod's network namespace` then `rails: fetch complete` with
 `mode=pod-nics` and its `seconds` and `gib_per_s`; on a source node, `rails: serving a checkpoint from a pod's
 network namespace` and, at its end, `rails: stopped serving`. `rails: source node serves from no pod's NICs`
-names why a source did not (no running pod of the checkpoint's tenant scope holding NICs). A server lives
+names why a source did not (no pod of the checkpoint's tenant scope holding NICs on that node), and `rails: no
+source node serves the checkpoint from a pod's NICs` says the restoring pod's NICs were then not used. A server lives
 until the claim the fetcher asked for and is killed with its agent; to stop one, restart that node's agent. See
 [RAILS-FETCH-CONCURRENCY.md, 2.2](../design/RAILS-FETCH-CONCURRENCY.md#22-device-plugin-nics).
 

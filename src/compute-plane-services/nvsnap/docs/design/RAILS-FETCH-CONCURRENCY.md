@@ -119,7 +119,9 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   for the pod's VFs to have routable RoCE v2 addresses, and runs `bedrock-peer fetch` in the pod's network
   namespace. Nothing found in time, or the copy failing, falls through to HTTP.
 - **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
-  token) for a server. That agent picks a running pod on its node that holds `nicResource.name`, is not on the
+  token) for a server. That agent picks a pod on its node, running or still starting (its VFs are in its sandbox
+from the start: a new instance's restore placeholders are often the only pods of the scope there), that holds
+`nicResource.name`, is not on the
   host network, is not in nvsnap's namespace, and whose namespace has the tenant scope the checkpoint's capture
   record names (`webhook.CRIUScopeMismatch`, the rule a restore is admitted by; an unreadable scope refuses the
   pod). It serves that checkpoint's directory only (`--root /data/<id> --export-as <id>`), on the pod's first
