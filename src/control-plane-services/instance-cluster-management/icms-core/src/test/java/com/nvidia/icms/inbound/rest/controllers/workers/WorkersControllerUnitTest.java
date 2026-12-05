@@ -200,10 +200,45 @@ class WorkersControllerUnitTest {
         assertEquals(200, controller.introspectWorkerToken(tokenRequest("t3")).getStatusCode().value());
     }
 
+    @Test
+    void introspectWorkerToken_staleRequestDoesNotResetANewerWindow() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-09-04T00:00:30Z"));
+        WorkersController controller = controller(true, 1, clock);
+        when(workerTokenVerificationService.verify(any()))
+                .thenReturn(WorkerTokenVerificationService.Outcome.reject(
+                        ClusterOIDCTokenVerificationService.RejectReason.SIGNATURE_INVALID, "x"));
+        authenticateAs("nvcf-api");
+
+        clock.advanceSeconds(60);
+        assertEquals(200, controller.introspectWorkerToken(tokenRequest("t1")).getStatusCode().value());
+        // A request that read the previous minute arrives late: it counts against the newer window.
+        clock.advanceSeconds(-60);
+        assertEquals(429, controller.introspectWorkerToken(tokenRequest("t2")).getStatusCode().value());
+    }
+
+    @Test
+    void introspectWorkerToken_clockCorrectionDoesNotHoldAFutureWindow() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-09-04T00:00:30Z"));
+        WorkersController controller = controller(true, 1, clock);
+        when(workerTokenVerificationService.verify(any()))
+                .thenReturn(WorkerTokenVerificationService.Outcome.reject(
+                        ClusterOIDCTokenVerificationService.RejectReason.SIGNATURE_INVALID, "x"));
+        authenticateAs("nvcf-api");
+
+        clock.advanceSeconds(3600);
+        assertEquals(200, controller.introspectWorkerToken(tokenRequest("t1")).getStatusCode().value());
+        assertEquals(429, controller.introspectWorkerToken(tokenRequest("t2")).getStatusCode().value());
+        // The clock is corrected back an hour: the caller gets a window for the current minute.
+        clock.advanceSeconds(-3600);
+        assertEquals(200, controller.introspectWorkerToken(tokenRequest("t3")).getStatusCode().value());
+    }
+
     // --- helpers ---
 
     private WorkersController controller(boolean oidcEnabled, int rateLimitPerMinute) {
-        return controller(oidcEnabled, rateLimitPerMinute, Clock.systemUTC());
+        // Fixed, so a minute boundary during the test cannot reset the rate-limit window.
+        return controller(oidcEnabled, rateLimitPerMinute,
+                Clock.fixed(Instant.parse("2026-09-04T00:00:59Z"), ZoneOffset.UTC));
     }
 
     private WorkersController controller(boolean oidcEnabled, int rateLimitPerMinute, Clock clock) {

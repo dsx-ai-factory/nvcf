@@ -29,7 +29,8 @@ import org.springframework.data.cassandra.core.mapping.Table;
 
 /**
  * Authoritative worker-identity set for one instance, partitioned by the cluster that
- * registered it. Rows carry a TTL refreshed on every accepted status update.
+ * registered it. Rows carry a TTL refreshed by every accepted status update that carries
+ * {@code workerAuth}.
  */
 @Builder(toBuilder = true)
 @Data

@@ -34,6 +34,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -68,6 +69,7 @@ public class WorkersController {
     private final Clock clock;
     private final Map<String, Window> windows = new ConcurrentHashMap<>();
 
+    @Autowired
     public WorkersController(NvcaConfigurationProperties nvcaConfig,
             WorkerTokenVerificationService workerTokenVerificationService,
             @Value("${icms.workers.introspect.rate-limit-per-minute:600}") int rateLimitPerMinute) {
@@ -149,10 +151,19 @@ public class WorkersController {
         if (rateLimitPerMinute <= 0) {
             return true;
         }
-        long minute = clock.millis() / 60_000L;
-        Window w = windows.compute(caller, (k, existing) ->
-                existing == null || existing.minute != minute ? new Window(minute) : existing);
-        return w.count.incrementAndGet() <= rateLimitPerMinute;
+        // The minute is read inside compute. A request that stalled across one minute boundary
+        // counts against the newer window instead of resetting it; a window further ahead can only
+        // come from a clock correction, so it is replaced rather than held until wall time reaches it.
+        // The request is counted inside compute too, so it is counted against the window it selected.
+        int[] count = new int[1];
+        windows.compute(caller, (k, existing) -> {
+            long minute = clock.millis() / 60_000L;
+            boolean keep = existing != null && existing.minute >= minute && existing.minute <= minute + 1;
+            Window w = keep ? existing : new Window(minute);
+            count[0] = w.count.incrementAndGet();
+            return w;
+        });
+        return count[0] <= rateLimitPerMinute;
     }
 
     private static final class Window {

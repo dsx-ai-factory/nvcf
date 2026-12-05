@@ -33,7 +33,7 @@ public class WorkerIdentifierRepository {
 
     private final WorkerIdentifierRepo workerIdentifierRepo;
 
-    /** Full-replace upsert with a row TTL; every accepted status update refreshes it. */
+    /** Full-replace upsert with a row TTL; each accepted update carrying workerAuth refreshes it. */
     @Observed
     public void saveWithTtl(WorkerIdentifierRecord record, Duration ttl) {
         try {

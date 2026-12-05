@@ -560,4 +560,33 @@ class ByocTerminateServiceTest {
         verify(clusterRepository, times(1)).getClusterInfoByClusterId(DUMMY_ZONE, true);
         verifyNoInteractions(functionDeploymentStagesService);
     }
+
+    @Test
+    void handleInstancesWithMissingClusterInfo_revokesOnlyAfterTheUpdate() {
+        InstanceV2Entity instance = new InstanceV2Entity();
+        instance.setInstanceId("i-1");
+        instance.setZone(DUMMY_ZONE);
+
+        byocTerminateService.handleInstancesWithMissingClusterInfo(instance);
+
+        var order = org.mockito.Mockito.inOrder(instanceV2Repository, workerIdentifierService);
+        order.verify(instanceV2Repository).update(instance);
+        order.verify(workerIdentifierService).deleteForInstanceQuietly(DUMMY_ZONE, "i-1");
+    }
+
+    @Test
+    void handleInstancesWithMissingClusterInfo_failedUpdate_keepsWorkerIdentifiers() {
+        InstanceV2Entity instance = new InstanceV2Entity();
+        instance.setInstanceId("i-1");
+        instance.setZone(DUMMY_ZONE);
+        doThrow(new RuntimeException("update failed")).when(instanceV2Repository).update(instance);
+
+        try {
+            byocTerminateService.handleInstancesWithMissingClusterInfo(instance);
+        } catch (RuntimeException ignored) {
+            // whether the failure propagates is not what this test checks
+        }
+
+        verifyNoInteractions(workerIdentifierService);
+    }
 }

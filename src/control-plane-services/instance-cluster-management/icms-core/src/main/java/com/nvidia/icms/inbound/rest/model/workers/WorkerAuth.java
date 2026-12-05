@@ -65,8 +65,7 @@ public class WorkerAuth {
     @NotNull
     @NotEmpty
     @Size(max = MAX_WORKER_IDENTIFIERS)
-    @Valid
-    private List<WorkerIdentifier> workerIdentifiers;
+    private List<@NotNull @Valid WorkerIdentifier> workerIdentifiers;
 
     /** The subject the fixed worker ServiceAccount has in {@code namespace}. */
     public static String expectedSubject(String namespace) {

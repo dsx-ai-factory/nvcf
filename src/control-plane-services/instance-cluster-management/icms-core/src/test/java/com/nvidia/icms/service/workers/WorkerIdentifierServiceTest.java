@@ -167,6 +167,19 @@ class WorkerIdentifierServiceTest {
     }
 
     @Test
+    void validateWorkerAuth_subNotMatchingNamespace_rejectedWithoutWrites() {
+        var auth = WorkerAuth.builder()
+                .sub("system:serviceaccount:other-ns:nvcf-worker")
+                .namespace("inst-ns")
+                .saUid("sa-uid")
+                .workerIdentifiers(List.of())
+                .build();
+
+        assertThrows(IcmsBadRequestException.class, () -> service.validateWorkerAuth(auth));
+        org.mockito.Mockito.verifyNoInteractions(workerIdentifierRepository);
+    }
+
+    @Test
     void deleteForRequestQuietly_swallowsRepositoryErrors() {
         when(instanceV2Repository.findInstancesByRequestId("req"))
                 .thenThrow(new IcmsInternalServerException("db down"));

@@ -17,7 +17,9 @@
 
 package com.nvidia.icms.service.workers;
 
-import com.nvidia.icms.configuration.security.AuthManagerResolver;
+import com.nvidia.icms.configuration.security.AuthManagerResolverConfiguration;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceInternalState;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.outbound.cassandra.instance.InstanceV2Repository;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
@@ -76,7 +78,7 @@ public class WorkerTokenVerificationService {
 
     public Outcome verify(String token) {
         ClusterOIDCTokenVerificationService.Outcome base = nvcaTokenVerificationService.verify(
-                token, AuthManagerResolver.workerSubjectValidator());
+                token, AuthManagerResolverConfiguration.workerSubjectValidator());
         if (!base.isActive()) {
             return Outcome.reject(base.getReason(), base.getErrorMessage());
         }
@@ -166,14 +168,19 @@ public class WorkerTokenVerificationService {
     }
 
     /**
-     * The instance must exist, be placed on the token's cluster, and belong to a request; the
-     * request supplies the workload binding. Any gap rejects the token.
+     * The instance must exist, not be terminated, be placed on the token's cluster, and belong to
+     * a request that is not closed or canceled; the request supplies the workload binding. Any gap
+     * rejects the token.
      */
     private Outcome resolveBinding(Jwt jwt, String clusterId, String instanceId,
             String workerId, String tokenType) {
         Optional<InstanceV2Entity> instance = instanceV2Repository.findInstanceById(instanceId);
         if (instance.isEmpty() || instance.get().getRequestId() == null) {
             return Outcome.reject(RejectReason.SIGNATURE_INVALID, "registered instance not found");
+        }
+        if (instance.get().getInstanceStateName() == SpotInstanceInternalState.TERMINATED) {
+            // Identifier cleanup is best effort; a terminated instance must not verify even when it failed.
+            return Outcome.reject(RejectReason.SIGNATURE_INVALID, "instance is terminated");
         }
         if (!clusterId.equals(instance.get().getZone())) {
             log.warn("Worker identity for instance={} registered by cluster={} but instance is on zone={}",
@@ -186,6 +193,12 @@ public class WorkerTokenVerificationService {
             return Outcome.reject(RejectReason.SIGNATURE_INVALID, "request for instance not found");
         }
         InstanceRequestV2Entity req = request.get();
+        if (req.getState() == SpotInstanceRequestState.CLOSED
+                || req.getState() == SpotInstanceRequestState.CANCELED) {
+            // A closed request revokes its workers even if an in-flight update re-stored their identifiers.
+            return Outcome.reject(RejectReason.SIGNATURE_INVALID,
+                    "request is " + req.getState().name().toLowerCase(java.util.Locale.ROOT));
+        }
         if (req.getFunctionId() == null && req.getTaskId() == null) {
             return Outcome.reject(RejectReason.SIGNATURE_INVALID, "request carries no workload binding");
         }
