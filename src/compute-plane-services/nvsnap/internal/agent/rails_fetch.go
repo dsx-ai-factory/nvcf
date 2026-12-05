@@ -240,6 +240,11 @@ func (c RailsConfig) Validate() error {
 	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "" || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "" || c.SecretFile == "") {
 		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory, a secret file and the agent's pod name, namespace and UID", RailsNICsResource)
 	}
+	if last := c.port() + railsPodServeRails*railsPodServeSlots - 1; c.PodNICs && last > 65535 {
+		// Each of a pod's railsPodServeSlots servers takes
+		// railsPodServeRails ports from Port (railsPodServePort).
+		return fmt.Errorf("rails: port %d: pod NICs serve on ports up to %d, past 65535", c.port(), last)
+	}
 	if c.resourceNICs() && c.NICCount < 1 {
 		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)
 	}

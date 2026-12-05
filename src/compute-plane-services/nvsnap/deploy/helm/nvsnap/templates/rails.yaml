@@ -14,6 +14,9 @@
 {{-   if and .Values.agent.rails.podNICs (not .Values.agent.hostPID) }}
 {{-     fail "agent.rails.podNICs needs agent.hostPID: the agent enters pods' network namespaces by their processes" }}
 {{-   end }}
+{{-   if and .Values.agent.rails.podNICs (gt (add (int (.Values.agent.rails.port | default 9890)) 15) 65535) }}
+{{-     fail (printf "agent.rails.port %v: with podNICs, a pod serves on the 16 ports from it (4 checkpoints x 4 rails), which must end at 65535 or below" .Values.agent.rails.port) }}
+{{-   end }}
 {{- else if .Values.agent.rails.podNICs }}
 {{-   fail "agent.rails.podNICs needs agent.rails.nicMode=resource: it finds the pods that hold NICs by agent.rails.nicResource.name" }}
 {{- else if $nic.name }}

@@ -785,7 +785,7 @@ func TestPodServes_ExpiredServerIsNotRenewed(t *testing.T) {
 	if s.expire(srv, time.Now()) {
 		t.Error("marked stopping twice")
 	}
-	if addr, ok := s.renew("ck", srv, time.Now().Add(time.Hour)); ok || addr != "" {
+	if addr, ok, _ := s.renew("ck", srv, time.Now().Add(time.Hour), time.Now()); ok || addr != "" {
 		t.Errorf("a stopping server renewed: %q", addr)
 	}
 	if _, err := s.reserve("ck", "u1", 9); !errors.Is(err, errServeBusy) {
@@ -821,14 +821,14 @@ func TestPodServes_ExpiredServerIsNotRenewed(t *testing.T) {
 	// shortened.
 	live := &railsPodServe{pod: "u2", addr: "[fdcd::2]:9890", until: time.Now().Add(time.Minute), size: 1 << 30, done: make(chan struct{})}
 	s.m["ck-live"] = live
-	if addr, ok := s.renew("ck-live", live, time.Now().Add(24*time.Hour)); !ok || addr != live.addr {
+	if addr, ok, _ := s.renew("ck-live", live, time.Now().Add(24*time.Hour), time.Now()); !ok || addr != live.addr {
 		t.Fatalf("renew: %q %v", addr, ok)
 	}
 	if limit := podServeLimit(time.Now(), live.size); live.until.After(limit) {
 		t.Errorf("renewed to %s, past the limit %s", live.until, limit)
 	}
 	before := live.until
-	s.renew("ck-live", live, time.Now())
+	s.renew("ck-live", live, time.Now(), time.Now())
 	if !live.until.Equal(before) {
 		t.Error("a renewal shortened the server's time")
 	}
@@ -918,6 +918,180 @@ func TestCheckpointScope_ReadsTheNamespaceFresh(t *testing.T) {
 	// A namespace that cannot be read is an error, not a pass.
 	if why, err := scopeOf("gone-ns"); err == nil {
 		t.Errorf("unreadable namespace: %q, want an error", why)
+	}
+	// Each call reads the namespace again, not an answer from earlier in
+	// the request: the decisions to start or renew a server are taken on
+	// the scope as it is then.
+	ns, err := c.kube.CoreV1().Namespaces().Get(t.Context(), "fn-ns", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns.Labels["function-version-id"] = "v1"
+	if _, err := c.kube.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if why, err := scopeOf("fn-ns"); err != nil || why != "" {
+		t.Errorf("namespace now of v1: %q %v, want it in scope (read again)", why, err)
+	}
+	// memoScope, for the candidate list only, answers once per namespace.
+	calls := 0
+	memo := memoScope(func(string) (string, error) { calls++; return "", nil })
+	_, _ = memo("a")
+	_, _ = memo("a")
+	_, _ = memo("b")
+	if calls != 2 {
+		t.Errorf("memoScope read %d times, want once per namespace (2)", calls)
+	}
+}
+
+// A read for a pod-serve decision neither uses nor fills the
+// group-admission cache: a namespace the serve path read must not have its
+// scope served from the cache after its label changed. Group admission
+// fills the cache on its own miss.
+func TestCriuGroupScopeFresh_LeavesTheGroupCacheAlone(t *testing.T) {
+	c := newRailsCluster(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fresh-ns", Labels: map[string]string{"function-version-id": "v1"}}})
+	a, _ := railsAgent(t, "", c)
+	criuScopeCache.Delete("fresh-ns")
+	t.Cleanup(func() { criuScopeCache.Delete("fresh-ns") })
+	if scope, err := a.criuGroupScopeFresh(t.Context(), "fresh-ns"); err != nil || scope != "function-version/v1" {
+		t.Fatalf("fresh: %q %v", scope, err)
+	}
+	if _, ok := criuScopeCache.Load("fresh-ns"); ok {
+		t.Fatal("a fresh read filled the group-admission cache")
+	}
+	ns, err := c.kube.CoreV1().Namespaces().Get(t.Context(), "fresh-ns", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns.Labels["function-version-id"] = "v2"
+	if _, err := c.kube.CoreV1().Namespaces().Update(t.Context(), ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if scope, err := a.criuGroupScope(t.Context(), "fresh-ns"); err != nil || scope != "function-version/v2" {
+		t.Errorf("group admission after the label changed: %q %v, want function-version/v2", scope, err)
+	}
+	if e, ok := criuScopeCache.Load("fresh-ns"); !ok || e.(criuScopeEntry).scope != "function-version/v2" {
+		t.Errorf("group admission did not cache its own read: %+v %v", e, ok)
+	}
+}
+
+// The request ending is not the wait running out: no grace lookup runs,
+// and no process is returned for a server no one is waiting for.
+func TestWaitRailsNetnsNICs_RequestEndIsNotGraced(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	one := []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}}
+	dead := func(p railsProc) bool { return p.pid != 7 }
+	calls := 0
+	resolve := func(rctx context.Context) (railsProc, error) {
+		calls++
+		switch {
+		case calls == 1:
+			return railsProc{pid: 7}, nil
+		case ctx.Err() != nil: // a lookup after the request ended
+			return railsProc{pid: 8}, nil
+		}
+		<-rctx.Done()
+		return railsProc{}, rctx.Err()
+	}
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+	p, _, err := waitRailsNetnsNICs(ctx, 5*time.Second, resolve, func(int) ([]railsNIC, error) { return one, nil }, dead, 4)
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got pid=%d err=%v, want the request's cancellation", p.pid, err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("returned %s after the request ended", d)
+	}
+}
+
+// A server whose time has passed is not renewed even before the reaper has
+// seen it: the request stops it and gets no address.
+func TestPodServes_RenewAfterTheClaimEndedStopsTheServer(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	cmd := exec.Command("sleep", "30")
+	waited, err := startPinned(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	until := time.Now().Add(-time.Second)
+	srv := &railsPodServe{pod: "u1", ns: "tenant-a", name: "decode", addr: "[fdcd::1]:9890", until: until,
+		size: 1 << 30, cmd: cmd, done: make(chan struct{})}
+	go func() { <-waited; close(srv.done) }()
+	a.railsPodServes.mu.Lock()
+	a.railsPodServes.m = map[string]*railsPodServe{"ck": srv}
+	a.railsPodServes.mu.Unlock()
+	if addr, ok, expired := a.railsPodServes.renew("ck", srv, time.Now().Add(time.Hour), time.Now()); ok || !expired || addr != "" {
+		t.Fatalf("renew of an expired server: %q ok=%v expired=%v", addr, ok, expired)
+	}
+	if !srv.until.Equal(until) {
+		t.Errorf("an expired server's time was extended to %s", srv.until)
+	}
+	in := func(string) (string, error) { return "", nil }
+	if addr, ok, err := a.reusePodServe(t.Context(), "ck", time.Now().Add(time.Hour), in); ok || err != nil || addr != "" {
+		t.Errorf("reuse of an expired server: %q %v %v, want none", addr, ok, err)
+	}
+	select {
+	case <-srv.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the expired server still runs")
+	}
+	a.railsPodServes.mu.Lock()
+	_, listed := a.railsPodServes.m["ck"]
+	a.railsPodServes.mu.Unlock()
+	if listed {
+		t.Error("the expired server is still listed")
+	}
+}
+
+// A claim that has already ended starts nothing; and just before a start,
+// the request, the claim and the pod's namespace's scope are checked
+// again, a scope that cannot be read refusing.
+func TestPodServe_ChecksBeforeTheStart(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	if _, err := a.podServe(t.Context(), "ck", time.Now().Add(-time.Second)); err == nil || !strings.Contains(err.Error(), "claim ended") {
+		t.Errorf("ended claim: %v", err)
+	}
+	in := func(string) (string, error) { return "", nil }
+	later := time.Now().Add(time.Minute)
+	if err := podServeMayLaunch(t.Context(), "tenant-a", later, in); err != nil {
+		t.Errorf("live request, in scope: %v", err)
+	}
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := podServeMayLaunch(ended, "tenant-a", later, in); err == nil {
+		t.Error("a request that ended may start a server")
+	}
+	if err := podServeMayLaunch(t.Context(), "tenant-a", time.Now().Add(-time.Second), in); err == nil {
+		t.Error("a claim that ended may start a server")
+	}
+	out := func(string) (string, error) { return "the capture belongs to another tenant scope", nil }
+	if err := podServeMayLaunch(t.Context(), "tenant-a", later, out); err == nil {
+		t.Error("a namespace that left the scope may start a server")
+	}
+	unreadable := func(string) (string, error) { return "", errors.New("namespaces is forbidden") }
+	if err := podServeMayLaunch(t.Context(), "tenant-a", later, unreadable); err == nil {
+		t.Error("an unreadable scope may start a server")
+	}
+}
+
+// With pod NICs, every slot's ports must fit under 65535.
+func TestRailsConfig_PodServePortsFit(t *testing.T) {
+	cfg := podNICsRailsConfig(t)
+	cfg.Port = 65535 - railsPodServeRails*railsPodServeSlots + 1
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("port %d (last slot ends at 65535): %v", cfg.Port, err)
+	}
+	cfg.Port++
+	if err := cfg.Validate(); err == nil {
+		t.Errorf("port %d: the last slot's ports pass 65535, validated", cfg.Port)
+	}
+	cfg.PodNICs = false
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("port %d without pod NICs: %v", cfg.Port, err)
 	}
 }
 
@@ -1237,9 +1411,7 @@ func TestWaitRailsNetnsNICs_KeepsPartialNICsWhenLookupTimesOut(t *testing.T) {
 	}
 	one := []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}}
 	read := func(int) ([]railsNIC, error) { return one, nil }
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, read, func(railsProc) bool { return true }, 4)
+	proc, nics, err := waitRailsNetnsNICs(t.Context(), 2*time.Second, resolve, read, func(railsProc) bool { return true }, 4)
 	if err != nil || proc.pid != 7 || len(nics) != 1 {
 		t.Fatalf("got pid=%d nics=%v err=%v, want pid 7 with 1 NIC", proc.pid, nics, err)
 	}
@@ -1255,21 +1427,21 @@ func TestWaitRailsNetnsNICs_PartialNICsOfAnExitedProcess(t *testing.T) {
 	one := []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}}
 	dead := func(p railsProc) bool { return p.pid != 7 }
 	// The app container (pid 8) has started by the end: it is read again.
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel()
+	const wait = 300 * time.Millisecond
+	end := time.Now().Add(wait)
 	calls := 0
 	resolve := func(rctx context.Context) (railsProc, error) {
 		calls++
 		switch {
 		case calls == 1:
 			return railsProc{pid: 7}, nil
-		case ctx.Err() != nil: // the recheck after the wait
+		case !time.Now().Before(end): // the recheck after the wait
 			return railsProc{pid: 8}, nil
 		}
 		<-rctx.Done()
 		return railsProc{}, rctx.Err()
 	}
-	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, func(int) ([]railsNIC, error) { return one, nil }, dead, 4)
+	proc, nics, err := waitRailsNetnsNICs(t.Context(), wait, resolve, func(int) ([]railsNIC, error) { return one, nil }, dead, 4)
 	if err != nil || proc.pid != 8 || len(nics) != 1 {
 		t.Fatalf("got pid=%d nics=%v err=%v, want pid 8 read again", proc.pid, nics, err)
 	}
@@ -1283,9 +1455,7 @@ func TestWaitRailsNetnsNICs_PartialNICsOfAnExitedProcess(t *testing.T) {
 		<-ctx.Done()
 		return railsProc{}, ctx.Err()
 	}
-	ctx2, cancel2 := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	defer cancel2()
-	if p, _, err := waitRailsNetnsNICs(ctx2, gone, func(int) ([]railsNIC, error) { return one, nil }, dead, 4); err == nil || !strings.Contains(err.Error(), "exited") {
+	if p, _, err := waitRailsNetnsNICs(t.Context(), wait, gone, func(int) ([]railsNIC, error) { return one, nil }, dead, 4); err == nil || !strings.Contains(err.Error(), "exited") {
 		t.Errorf("got pid=%d err=%v, want an error naming the exited process", p.pid, err)
 	}
 }
@@ -1306,22 +1476,16 @@ func TestWaitRailsNetnsNICs_FindsTheProcessAgain(t *testing.T) {
 		}
 		return []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}, {dev: "rdma_vf_rail1", addr: net.ParseIP("fdcd::2")}}, nil
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	p, nics, err := waitRailsNetnsNICs(ctx, resolve, read, func(railsProc) bool { return true }, 2)
+	p, nics, err := waitRailsNetnsNICs(t.Context(), 5*time.Second, resolve, read, func(railsProc) bool { return true }, 2)
 	if err != nil || p.pid != 202 || len(nics) != 2 {
 		t.Fatalf("got %+v %v %v, want pid 202 and 2 NICs", p, nics, err)
 	}
 	// A namespace that never shows a NIC: an error once ctx ends.
-	ctx2, cancel2 := context.WithTimeout(t.Context(), 600*time.Millisecond)
-	defer cancel2()
-	if _, _, err := waitRailsNetnsNICs(ctx2, resolve, func(int) ([]railsNIC, error) { return nil, nil }, func(railsProc) bool { return true }, 1); err == nil {
+	if _, _, err := waitRailsNetnsNICs(t.Context(), 600*time.Millisecond, resolve, func(int) ([]railsNIC, error) { return nil, nil }, func(railsProc) bool { return true }, 1); err == nil {
 		t.Error("no NIC: no error")
 	}
 	// The first read's ended process is not returned when ctx ends.
-	ctx3, cancel3 := context.WithTimeout(t.Context(), 600*time.Millisecond)
-	defer cancel3()
-	if _, _, err := waitRailsNetnsNICs(ctx3, func(context.Context) (railsProc, error) { return railsProc{pid: 101}, nil }, read, func(railsProc) bool { return true }, 1); !errors.Is(err, os.ErrNotExist) {
+	if _, _, err := waitRailsNetnsNICs(t.Context(), 600*time.Millisecond, func(context.Context) (railsProc, error) { return railsProc{pid: 101}, nil }, read, func(railsProc) bool { return true }, 1); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("ended process: %v, want ErrNotExist", err)
 	}
 }

@@ -321,7 +321,8 @@ if grep -q 'rails-tools' <<<"$RENDER"; then
   fail "rails-tools rendered without podNICs"
 fi
 for bad in "--set agent.rails.podNICs=true" \
-  "${RES[*]} --set agent.rails.podNICs=true --set agent.hostPID=false"; do
+  "${RES[*]} --set agent.rails.podNICs=true --set agent.hostPID=false" \
+  "${RES[*]} --set agent.rails.podNICs=true --set agent.rails.port=65530"; do
   # shellcheck disable=SC2086 # $bad is a list of flags
   if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
     fail "rails values should fail the render: $bad"

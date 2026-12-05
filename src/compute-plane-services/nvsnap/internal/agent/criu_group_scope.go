@@ -71,7 +71,8 @@ func (a *Agent) namespaceLabels(ctx context.Context, ns string) (map[string]stri
 }
 
 // criuGroupScope returns the tenant scope of namespace ns: its function
-// version when the platform labelled it, else the namespace itself.
+// version when the platform labelled it, else the namespace itself. Only
+// this, the group-admission path, fills criuScopeCache, and only on a miss.
 func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return criuScopeOf(ns, nil), nil
@@ -79,14 +80,27 @@ func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if e, ok := criuScopeCache.Load(ns); ok && time.Since(e.(criuScopeEntry).at) < criuScopeTTL {
 		return e.(criuScopeEntry).scope, nil
 	}
-	return a.criuGroupScopeFresh(ctx, ns)
+	scope, err := a.criuGroupScopeFresh(ctx, ns)
+	if err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(scope, "function-version/") {
+		// Only the label is cached: it may be put on after the namespace
+		// is created, and a capture filed under the namespace would never
+		// be found by its function's next deploy.
+		criuScopeCache.Store(ns, criuScopeEntry{scope: scope, at: time.Now()})
+	}
+	return scope, nil
 }
 
-// criuGroupScopeFresh is criuGroupScope read from the API server, not the
-// cache (which it refreshes): for a decision that exposes a checkpoint, a
+// criuGroupScopeFresh is criuGroupScope read from the API server, neither
+// from the cache nor into it: for a decision that exposes a checkpoint, a
 // namespace recreated for another function version within criuScopeTTL
-// must not pass on its old scope. Without a Kubernetes client there is no
-// scope to read: an error.
+// must not pass on its old scope; and a read for such a decision must not
+// put a scope into the group-admission cache that group admission would
+// not have read itself (it would serve it for criuScopeTTL after the
+// label changed). Without a Kubernetes client there is no scope to read:
+// an error.
 func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return "", fmt.Errorf("namespace %s: no Kubernetes client to read its scope", ns)
@@ -95,14 +109,7 @@ func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, err
 	if err != nil {
 		return "", err
 	}
-	scope := criuScopeOf(ns, n.Labels)
-	if strings.HasPrefix(scope, "function-version/") {
-		// Only the label is cached: it may be put on after the namespace
-		// is created, and a capture filed under the namespace would never
-		// be found by its function's next deploy.
-		criuScopeCache.Store(ns, criuScopeEntry{scope: scope, at: time.Now()})
-	}
-	return scope, nil
+	return criuScopeOf(ns, n.Labels), nil
 }
 
 func criuScopeOf(ns string, labels map[string]string) string {

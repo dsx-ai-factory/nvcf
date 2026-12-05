@@ -528,17 +528,21 @@ func (a *Agent) stopWhenPodGone(ctx context.Context, ns, name string, uid types.
 // variable for tests.
 var railsNetnsRecheck = 2 * time.Second
 
-// waitRailsNetnsNICs waits, until ctx ends, for the namespace of the
+// waitRailsNetnsNICs waits, for up to wait, for the namespace of the
 // process resolve finds to show want NICs with a routable GID (read), and
 // returns that process and the NICs it shows then (none is an error). The
 // process is found again after each failed try: the one found first may be
 // a container's that has since ended (a starting pod's init container).
-// When time runs out with only some NICs found, the process that showed
-// them is returned only if it still runs (alive): the caller enters its
-// namespace through it. Otherwise the pod's process is found and read once
-// more, for up to railsNetnsRecheck.
-func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (railsProc, error),
+// When the wait runs out with only some NICs found, the process that
+// showed them is returned only if it still runs (alive): the caller enters
+// its namespace through it. Otherwise the pod's process is found and read
+// once more, for up to railsNetnsRecheck. That grace is for the wait
+// running out, not for ctx (the request) ending: then the wait stops, with
+// ctx's error, and nothing is looked up again.
+func waitRailsNetnsNICs(ctx context.Context, wait time.Duration, resolve func(context.Context) (railsProc, error),
 	read func(pid int) ([]railsNIC, error), alive func(railsProc) bool, want int64) (railsProc, []railsNIC, error) {
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
 	// The last read that found some NICs: returned when time runs out, even
 	// if a later try failed (a resolve cut off by the deadline).
 	var bestNICs []railsNIC
@@ -546,7 +550,7 @@ func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (rail
 	var err error
 	for {
 		var proc railsProc
-		proc, err = resolve(ctx)
+		proc, err = resolve(wctx)
 		if err == nil {
 			var nics []railsNIC
 			nics, err = read(proc.pid)
@@ -558,14 +562,18 @@ func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (rail
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-wctx.Done():
+			if ctx.Err() != nil {
+				// The request has ended: no one is waiting for the NICs.
+				return railsProc{}, nil, fmt.Errorf("finding the pod's NICs: %w", ctx.Err())
+			}
 			if len(bestNICs) > 0 {
 				if alive(bestProc) {
 					return bestProc, bestNICs, nil
 				}
-				gctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), railsNetnsRecheck)
+				gctx, gcancel := context.WithTimeout(ctx, railsNetnsRecheck)
 				proc, rerr := resolve(gctx)
-				cancel()
+				gcancel()
 				if rerr == nil {
 					if nics, rerr := read(proc.pid); rerr == nil && len(nics) > 0 {
 						return proc, nics, nil
@@ -576,16 +584,17 @@ func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (rail
 			if err == nil {
 				err = errors.New("no RDMA NIC with a routable RoCE v2 address")
 			}
-			return railsProc{}, nil, fmt.Errorf("%w after %s", err, railsNetnsWait)
+			return railsProc{}, nil, fmt.Errorf("%w after %s", err, wait)
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
 }
 
-// podNetnsNICs is waitRailsNetnsNICs for pod, on the node.
+// podNetnsNICs is waitRailsNetnsNICs for pod, on the node, for up to
+// railsNetnsWait.
 func (a *Agent) podNetnsNICs(ctx context.Context, pod *corev1.Pod) (railsProc, []railsNIC, error) {
 	procBase := hostProcBase()
-	return waitRailsNetnsNICs(ctx, func(ctx context.Context) (railsProc, error) { return a.railsPodProc(ctx, pod) },
+	return waitRailsNetnsNICs(ctx, railsNetnsWait, func(ctx context.Context) (railsProc, error) { return a.railsPodProc(ctx, pod) },
 		func(pid int) ([]railsNIC, error) { return railsNetnsNICs(procBase, railsSysfsIB, pid, enterProcNetns) },
 		func(p railsProc) bool { return pidInContainer(procBase, p.pid, p.container) },
 		podResourceRequest(pod, corev1.ResourceName(a.config.Rails.NICResource)))
@@ -640,9 +649,7 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 		return nil, fmt.Errorf("%w: this node runs %d copies over pods' NICs, its limit", errRailsUnavailable, n-1)
 	}
 	defer a.railsNetnsFetches.Add(-1)
-	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
-	proc, nics, err := a.podNetnsNICs(wctx, pod)
-	cancel()
+	proc, nics, err := a.podNetnsNICs(ctx, pod)
 	if err == nil {
 		nics, err = selectNICs(a.config.Rails, nics)
 	}
@@ -806,10 +813,17 @@ func (a *Agent) railsPodServeHandler(w http.ResponseWriter, r *http.Request) {
 // other request up; a second request for the same checkpoint waits for it.
 // Every request checks the scope afresh, the renewal of a running server
 // included: a server whose pod's namespace no longer holds the
-// checkpoint's scope is stopped, not renewed.
+// checkpoint's scope is stopped, not renewed. The scope of the pod a
+// server is started in is read again just before the start.
+//
+// A claim (until) that has already passed is refused: its fetcher has
+// given up on it.
 func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (string, error) {
 	if a.kubeClient == nil {
 		return "", errors.New("rails over pod NICs: the agent has no Kubernetes client")
+	}
+	if !until.After(time.Now()) {
+		return "", fmt.Errorf("checkpoint %s: the claim ended at %s", id, until.UTC().Format(time.RFC3339))
 	}
 	s := &a.railsPodServes
 	if !localCheckpointComplete(a.config.CheckpointDir, id) {
@@ -831,7 +845,9 @@ func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (strin
 	if limit := podServeLimit(time.Now(), size); until.After(limit) {
 		until = limit
 	}
-	pods, err := a.railsServeCandidates(ctx, scopeOf)
+	// The list is a filter: read once per namespace. The pod a server
+	// starts in is checked again, afresh, before the start (startPodServe).
+	pods, err := a.railsServeCandidates(ctx, memoScope(scopeOf))
 	if err != nil {
 		return "", err
 	}
@@ -857,8 +873,11 @@ func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (strin
 		if ph == nil {
 			continue // this pod serves as many checkpoints as it may
 		}
-		srv, err := a.startPodServe(ctx, p, id, ph.slot, until, size)
+		srv, err := a.startPodServe(ctx, p, id, ph.slot, until, size, scopeOf)
 		s.settle(id, ph, srv)
+		if err != nil && ctx.Err() != nil {
+			return "", err // the request has ended: no other pod is tried
+		}
 		if err != nil {
 			a.log.WithError(err).WithFields(map[string]interface{}{"pod": p.Namespace + "/" + p.Name, "checkpoint_id": id}).
 				Info("rails: cannot serve from this pod's NICs; trying the next")
@@ -871,10 +890,12 @@ func (a *Agent) podServe(ctx context.Context, id string, until time.Time) (strin
 }
 
 // reusePodServe returns the address of a running server of id, after
-// checking its pod's namespace against the checkpoint's scope (scopeOf)
+// checking its pod's namespace against the checkpoint's scope (scopeOf,
+// read after any wait for the server, never a decision from before it)
 // and extending its time to until (capped). A server whose pod's namespace
 // is no longer of the scope is stopped; a scope that cannot be read
-// refuses the request and leaves the server as it is.
+// refuses the request and leaves the server as it is. A server whose time
+// has passed is stopped, not renewed: a new one is started.
 func (a *Agent) reusePodServe(ctx context.Context, id string, until time.Time, scopeOf func(ns string) (string, error)) (string, bool, error) {
 	s := &a.railsPodServes
 	for {
@@ -890,8 +911,12 @@ func (a *Agent) reusePodServe(ctx context.Context, id string, until time.Time, s
 			a.stopPodServe(id, cur, "its pod's namespace left the checkpoint's scope: "+why)
 			continue
 		}
-		if addr, ok := s.renew(id, cur, until); ok {
+		addr, ok, expired := s.renew(id, cur, until, time.Now())
+		if ok {
 			return addr, true, nil
+		}
+		if expired {
+			a.stopPodServe(id, cur, "its time passed")
 		}
 	}
 }
@@ -934,20 +959,26 @@ func (s *railsPodServes) current(ctx context.Context, id string) (*railsPodServe
 
 // renew extends srv's time to until, capped at what a fetch of its
 // checkpoint may take from now, and returns its address; false when srv is
-// no longer id's running server or is being stopped.
-func (s *railsPodServes) renew(id string, srv *railsPodServe, until time.Time) (string, bool) {
+// no longer id's running server or is being stopped. A server whose time
+// had passed at now is not renewed, even before the reaper has seen it
+// (expired: the caller stops it): the expiry is decided under the same
+// lock as the renewal, as in expire.
+func (s *railsPodServes) renew(id string, srv *railsPodServe, until, now time.Time) (addr string, ok, expired bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.m[id] != srv || srv.stopping || !srv.running() {
-		return "", false
+		return "", false, false
 	}
-	if limit := podServeLimit(time.Now(), srv.size); until.After(limit) {
+	if now.After(srv.until) {
+		return "", false, true
+	}
+	if limit := podServeLimit(now, srv.size); until.After(limit) {
 		until = limit
 	}
 	if until.After(srv.until) {
 		srv.until = until
 	}
-	return srv.addr, true
+	return srv.addr, true, false
 }
 
 // reserve claims a slot of pod for a server of id being started: the
@@ -1059,25 +1090,40 @@ func (a *Agent) checkpointScope(ctx context.Context, id string) (func(ns string)
 	if captured == "" {
 		return nil, fmt.Errorf("checkpoint %s: the capture records no tenant scope", id)
 	}
-	// The namespace is read afresh, not from criuGroupScope's cache: a
-	// namespace deleted and created again for another function version
-	// within the cache's life would pass on its old scope.
-	// Read once per namespace for this request; its calls are serial.
-	read := map[string]string{}
+	// The namespace is read afresh on every call, not from
+	// criuGroupScope's cache: a namespace deleted and created again for
+	// another function version within the cache's life would pass on its
+	// old scope. memoScope reads once per namespace where a decision is
+	// only a filter.
 	return func(ns string) (string, error) {
-		scope, ok := read[ns]
-		if !ok {
-			var err error
-			if scope, err = a.criuGroupScopeFresh(ctx, ns); err != nil {
-				return "", err
-			}
-			read[ns] = scope
+		scope, err := a.criuGroupScopeFresh(ctx, ns)
+		if err != nil {
+			return "", err
 		}
 		if scope != captured {
 			return "the capture belongs to another tenant scope", nil
 		}
 		return "", nil
 	}, nil
+}
+
+// memoScope is scopeOf answered once per namespace: for a pass over many
+// pods (railsServeCandidates), not for the decision to start or renew a
+// server. Not safe for concurrent use.
+func memoScope(scopeOf func(ns string) (string, error)) func(ns string) (string, error) {
+	type answer struct {
+		why string
+		err error
+	}
+	read := map[string]answer{}
+	return func(ns string) (string, error) {
+		r, ok := read[ns]
+		if !ok {
+			r.why, r.err = scopeOf(ns)
+			read[ns] = r
+		}
+		return r.why, r.err
+	}
 }
 
 // railsServeCandidates are the pods on this node whose network namespace
@@ -1126,12 +1172,17 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 
 // startPodServe starts bedrock-peer serve of checkpoint id (size bytes) in
 // pod's network namespace: that directory only, on the pod's first rail
-// address, on the ports of slot, and waits for it to listen.
-func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time, size int64) (*railsPodServe, error) {
+// address, on the ports of slot, and waits for it to listen. Just before
+// the start, pod's namespace is checked against the checkpoint's scope
+// again (scopeOf, read afresh): the wait for its NICs, and for earlier
+// candidates', may have outlasted the scope the candidate list was built
+// on; an unreadable scope refuses the start. The request's end (ctx) or
+// its claim's (until) stops the start, and a server already started is
+// killed and waited for: no server is left for a fetcher that has gone.
+func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time, size int64,
+	scopeOf func(ns string) (string, error)) (*railsPodServe, error) {
 	cfg := a.config.Rails
-	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
-	proc, nics, err := a.podNetnsNICs(wctx, pod)
-	cancel()
+	proc, nics, err := a.podNetnsNICs(ctx, pod)
 	if err == nil {
 		nics, err = selectNICs(cfg, nics)
 	}
@@ -1139,6 +1190,9 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 		return nil, err
 	}
 	nics = nics[:min(len(nics), railsPodServeRails)]
+	if err := podServeMayLaunch(ctx, pod.Namespace, until, scopeOf); err != nil {
+		return nil, err
+	}
 	port := railsPodServePort(cfg, slot)
 	ready := railsServeReadyFile(cfg, id)
 	_ = os.Remove(ready)
@@ -1163,6 +1217,11 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	deadline := time.Now().Add(railsNetnsServeReady)
 	for {
 		if _, err := os.Stat(ready); err == nil {
+			if err := podServeMayStart(ctx, until, time.Now()); err != nil {
+				_ = cmd.Process.Kill()
+				<-srv.done
+				return nil, err
+			}
 			a.log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "checkpoint_id": id,
 				"address": srv.addr, "devices": nicNames(nics), "until": until.UTC().Format(time.RFC3339)}).
 				Info("rails: serving a checkpoint from a pod's network namespace")
@@ -1171,6 +1230,10 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 		select {
 		case <-srv.done:
 			return nil, fmt.Errorf("bedrock-peer serve exited before listening")
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+			<-srv.done
+			return nil, fmt.Errorf("the request ended while bedrock-peer serve started: %w", ctx.Err())
 		case <-time.After(250 * time.Millisecond):
 		}
 		if time.Now().After(deadline) {
@@ -1179,6 +1242,36 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 			return nil, fmt.Errorf("bedrock-peer serve not listening after %s", railsNetnsServeReady)
 		}
 	}
+}
+
+// podServeMayStart: a server may be started, or published once listening,
+// only while its request (ctx) is live and its claim (until) has not
+// passed at now.
+func podServeMayStart(ctx context.Context, until, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("the request ended: %w", err)
+	}
+	if !until.After(now) {
+		return fmt.Errorf("the claim ended at %s", until.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// podServeMayLaunch is the check just before a server is started in a pod
+// of namespace ns: the request live, its claim not passed, and ns of the
+// checkpoint's scope, read now (scopeOf); an unreadable scope refuses.
+func podServeMayLaunch(ctx context.Context, ns string, until time.Time, scopeOf func(ns string) (string, error)) error {
+	if err := podServeMayStart(ctx, until, time.Now()); err != nil {
+		return err
+	}
+	why, err := scopeOf(ns)
+	if err != nil {
+		return fmt.Errorf("the scope of namespace %s: %w", ns, err)
+	}
+	if why != "" {
+		return fmt.Errorf("namespace %s: %s", ns, why)
+	}
+	return nil
 }
 
 // railsPodServePort is the first port of slot: its rails take the next

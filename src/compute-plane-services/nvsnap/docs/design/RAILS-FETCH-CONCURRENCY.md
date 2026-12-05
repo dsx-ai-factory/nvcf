@@ -128,8 +128,11 @@ from the start: a new instance's restore placeholders are often the only pods of
   `webhook.CRIUScopeMismatch`, the lone-pod restore guard, which refuses every rank of a group capture. It serves that checkpoint's directory only (`--root /data/<id> --export-as <id>`), on the pod's first
   rail address (`--listen`), on at most 4 of the pod's rails, on ports `port + 4·slot` (rail k on `+ k`; up to 4
   checkpoints per pod), until the time the fetcher asked for (at most what a fetch of that checkpoint may take),
-  then kills it. Each request checks the serving pod's namespace scope again before it renews a server; one whose
-  namespace left the scope is stopped. A source node with no such pod answers 409 at once; with no source served
+  then kills it. The scope is read again, not from earlier in the request, just before a server starts and before a
+  running one is renewed; one whose namespace left the scope is stopped, and an unreadable scope starts or renews
+  nothing. A claim that has ended is refused, a server past its time is stopped rather than renewed, and a request
+  that ends (or whose claim ends) while its server starts kills that server. With pod NICs, `agent.rails.port` + 15
+  must be at most 65535 (the agent and the chart refuse it otherwise). A source node with no such pod answers 409 at once; with no source served
   this way the fetch goes on to the rails pods (2.2), then the shared filesystem and L2 volume when configured,
   then HTTP.
 
