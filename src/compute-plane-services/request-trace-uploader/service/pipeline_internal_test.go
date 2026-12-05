@@ -272,18 +272,32 @@ func TestOnlyADestinationFailureCountsTowardQuarantineNotAStoppedCreate(t *testi
 
 			submitCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
+			// stopper cancels the create once it reaches the backend, and
+			// ends when submitPrepared returns without one.
+			stopper := make(chan struct{})
 			if tc.stopped {
 				fake.Script(backendtest.SubmitStep{Delay: time.Hour})
 				go func() {
+					defer close(stopper)
 					for fake.SubmitCalls() == 0 {
-						time.Sleep(5 * time.Millisecond)
+						select {
+						case <-submitCtx.Done():
+							return
+						case <-time.After(5 * time.Millisecond):
+						}
 					}
 					cancel()
 				}()
 			} else {
+				close(stopper)
 				fake.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassUncertain, Scope: backend.ScopeUnknown, Reason: backend.ReasonTimeout}})
 			}
 			_ = u.submitPrepared(submitCtx)
+			cancel()
+			<-stopper
+			if fake.SubmitCalls() == 0 {
+				t.Fatal("no create reached the backend, so the test shows nothing about how one counts")
+			}
 
 			seg, _ := u.store.Segment(id)
 			if seg.Faults != tc.wantFaults || (seg.State == journal.StateQuarantined) != tc.wantQuarantine {
