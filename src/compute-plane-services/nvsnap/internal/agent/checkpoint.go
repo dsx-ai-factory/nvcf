@@ -507,6 +507,10 @@ type CheckpointMetadata struct {
 
 	// Network identity for restore compatibility (v1.2+)
 	SourcePodIP string `json:"source_pod_ip,omitempty"`
+	// SourceHostNames are the pod's own DNS names at capture (kubelet's
+	// /etc/hosts line for SourcePodIP); a group restore points them at the
+	// new pods (restore_hostnames.go).
+	SourceHostNames []string `json:"source_host_names,omitempty"`
 
 	// Pipe IDs for stdout/stderr (v1.3+) - needed for InheritFd restore
 	StdoutPipeID string `json:"stdout_pipe_id,omitempty"` // e.g., "pipe:[12345]"
@@ -833,8 +837,11 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// member without one would leave its peers' connections unmapped.
 		return nil, fmt.Errorf("gpushare: fabric session %s: cannot determine the pod IP of %s/%s", req.GPUShareFabricSession, req.Namespace, req.PodName)
 	}
+	// The pod's own DNS names (restore_hostnames.go), read while the
+	// process is alive, for a group restore to point at the new pods.
+	hostNames := capturedHostNames(hostProcBase(), int(containerInfo.PID), podIP)
 	if podIP != "" {
-		log.WithField("podIP", podIP).Info("Captured pod IP for restore compatibility")
+		log.WithFields(logrus.Fields{"podIP": podIP, "hostNames": hostNames}).Info("Captured pod IP for restore compatibility")
 	} else {
 		log.Warn("Could not determine pod IP - loopback alias won't be set on restore")
 	}
@@ -1009,21 +1016,22 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 
 	// Step 10: Save enhanced metadata
 	metadata := CheckpointMetadata{
-		Version:        "1.4",
-		ID:             checkpointID,
-		CreatedAt:      time.Now(),
-		PodName:        identifier,
-		PodNamespace:   checkpointNs,
-		NodeName:       a.config.NodeName,
-		ContainerName:  containerInfo.Name,
-		ContainerID:    containerInfo.ID,
-		ContainerImage: containerInfo.Image,
-		ContainerPID:   containerInfo.PID,
-		RootFS:         containerInfo.RootFS,
-		PodLabels:      containerInfo.Labels,
-		SourcePodIP:    podIP,
-		GPUShareGroup:  gpushareGroupInfo(req),
-		Skipped:        skippedResources,
+		Version:         "1.4",
+		ID:              checkpointID,
+		CreatedAt:       time.Now(),
+		PodName:         identifier,
+		PodNamespace:    checkpointNs,
+		NodeName:        a.config.NodeName,
+		ContainerName:   containerInfo.Name,
+		ContainerID:     containerInfo.ID,
+		ContainerImage:  containerInfo.Image,
+		ContainerPID:    containerInfo.PID,
+		RootFS:          containerInfo.RootFS,
+		PodLabels:       containerInfo.Labels,
+		SourcePodIP:     podIP,
+		SourceHostNames: hostNames,
+		GPUShareGroup:   gpushareGroupInfo(req),
+		Skipped:         skippedResources,
 		CUDA: &CUDACheckpointInfo{
 			// criu-v2: cuda_plugin locks, checkpoints and (leave-running) resumes
 			// every GPU process during the in-namespace dump.

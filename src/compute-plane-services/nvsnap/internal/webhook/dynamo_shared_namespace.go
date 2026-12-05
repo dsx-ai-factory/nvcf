@@ -178,20 +178,20 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 // kubeDiscoveryExempt reports env a component that registers through
 // Kubernetes names its namespace in, but that a restored process does not
 // act on: DYN_PARENT_DGD_K8S_NAMESPACE (read by neither Dynamo 1.5.1's
-// runtime nor its vLLM worker), and GROVE_HEADLESS_SERVICE in a pod that is
-// not one of several pods of a Grove scaling group (it names the leader
-// a multi-pod engine joins). Such a pod's restore into another instance
-// still registers correctly (kube_discovery.go writes its registration).
+// runtime nor its vLLM worker), and GROVE_HEADLESS_SERVICE. Such a pod's
+// restore into another instance still registers correctly
+// (kube_discovery.go writes its registration). A pod of a multi-pod Grove
+// scaling group reaches its leader under a name in that headless service
+// (vLLM's --data-parallel-address); the group restore points the captured
+// instance's names at the new pods (agent restore_hostnames.go), so a
+// reconnect reaches the new leader, not the captured one.
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
 	if !kubeDiscoveryComponent(pod) {
 		return false
 	}
 	switch name {
-	case "DYN_PARENT_DGD_K8S_NAMESPACE":
+	case "DYN_PARENT_DGD_K8S_NAMESPACE", "GROVE_HEADLESS_SERVICE":
 		return true
-	case "GROVE_HEADLESS_SERVICE":
-		v, _ := envValue(c, groveScalingGroupSizeEnv)
-		return v == "" || v == "1"
 	}
 	return false
 }

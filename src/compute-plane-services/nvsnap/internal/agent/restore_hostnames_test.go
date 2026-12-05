@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// kubelet's /etc/hosts for a pod of a Grove gang (hostname + subdomain).
+const kubeletHosts = `# Kubernetes-managed hosts file.
+127.0.0.1	localhost
+::1	localhost ip6-localhost ip6-loopback
+fe00::0	ip6-localnet
+10.245.21.34	dsv-0-decode-0-decode-ldr-0.dsv-0.kd-dsv.svc.cluster.local	dsv-0-decode-0-decode-ldr-0
+`
+
+func TestPodHostNames(t *testing.T) {
+	got := podHostNames([]byte(kubeletHosts), "10.245.21.34")
+	want := []string{"dsv-0-decode-0-decode-ldr-0.dsv-0.kd-dsv.svc.cluster.local", "dsv-0-decode-0-decode-ldr-0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("names = %v, want %v", got, want)
+	}
+	if got := podHostNames([]byte(kubeletHosts), "10.245.99.9"); got != nil {
+		t.Errorf("another address: %v, want none", got)
+	}
+	if got := podHostNames([]byte(kubeletHosts), "not-an-ip"); got != nil {
+		t.Errorf("bad address: %v, want none", got)
+	}
+	// A comment on the line is not a name.
+	if got := podHostNames([]byte("10.0.0.1 a # b c\n"), "10.0.0.1"); !reflect.DeepEqual(got, []string{"a"}) {
+		t.Errorf("comment: %v", got)
+	}
+}
+
+func TestCapturedHostNames_ReadsTheContainersHostsFile(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "42", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := capturedHostNames(base, 42, "10.245.21.34"); len(got) != 2 {
+		t.Errorf("names = %v, want 2", got)
+	}
+	if got := capturedHostNames(base, 42, ""); got != nil {
+		t.Errorf("no pod address: %v, want none", got)
+	}
+	if got := capturedHostNames(base, 43, "10.245.21.34"); got != nil {
+		t.Errorf("no hosts file: %v, want none", got)
+	}
+}
+
+func TestGroupHostAliases(t *testing.T) {
+	names := [][]string{
+		{"ldr-0.dsv-0.a.svc.cluster.local", "ldr-0"},
+		{"wkr-0.dsv-0.a.svc.cluster.local", "wkr-0"},
+		nil, // a companion without a subdomain has no names
+	}
+	got, err := groupHostAliases(names, []string{"10.0.0.2", "10.0.0.1", "10.0.0.3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []hostAlias{
+		{IP: "10.0.0.1", Names: []string{"wkr-0.dsv-0.a.svc.cluster.local", "wkr-0"}},
+		{IP: "10.0.0.2", Names: []string{"ldr-0.dsv-0.a.svc.cluster.local", "ldr-0"}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("aliases = %v, want %v", got, want)
+	}
+	// One name, two captured pods, two new addresses: refused, not guessed.
+	if _, err := groupHostAliases([][]string{{"x"}, {"x"}}, []string{"10.0.0.1", "10.0.0.2"}); err == nil {
+		t.Error("a name two pods claim: no error")
+	}
+	if _, err := groupHostAliases([][]string{{"x"}}, []string{"10.0.0.1", "10.0.0.2"}); err == nil {
+		t.Error("count mismatch: no error")
+	}
+	if _, err := groupHostAliases([][]string{{"x"}}, []string{""}); err == nil {
+		t.Error("member with names but no new address: no error")
+	}
+	if got, err := groupHostAliases([][]string{nil, nil}, []string{"10.0.0.1", "10.0.0.2"}); err != nil || got != nil {
+		t.Errorf("no names: %v, %v; want none", got, err)
+	}
+}
+
+func TestWithHostAliases_KeepsKubeletsLinesAndReplacesItsOwnBlock(t *testing.T) {
+	a1 := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local", "ldr-0"}}}
+	out, err := withHostAliases([]byte(kubeletHosts), a1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if !strings.HasPrefix(s, kubeletHosts) {
+		t.Errorf("kubelet's lines changed:\n%s", s)
+	}
+	if !strings.Contains(s, "10.0.0.9\tldr-0.dsv-0.old.svc.cluster.local ldr-0\n") {
+		t.Errorf("alias missing:\n%s", s)
+	}
+	// A second restore of the same pod replaces the block, not appends.
+	a2 := []hostAlias{{IP: "10.0.0.7", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
+	out2, err := withHostAliases(out, a2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out2), "10.0.0.9") || strings.Count(string(out2), hostsBlockBegin) != 1 {
+		t.Errorf("block not replaced:\n%s", out2)
+	}
+	// No aliases removes the block.
+	out3, err := withHostAliases(out2, nil)
+	if err != nil || string(out3) != kubeletHosts {
+		t.Errorf("block not removed (%v):\n%s", err, out3)
+	}
+	if _, err := withHostAliases([]byte(kubeletHosts+hostsBlockBegin+"\n10.0.0.1 x\n"), a1); err == nil {
+		t.Error("unterminated block: no error")
+	}
+	if _, err := withHostAliases([]byte(kubeletHosts), []hostAlias{{IP: "10.0.0.1", Names: []string{"a b"}}}); err == nil {
+		t.Error("name with a space: no error")
+	}
+}
+
+func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "7", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(p)
+	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
+	if err := writeRestoredHostNames(base, 7, aliases); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(p)
+	if !os.SameFile(before, after) {
+		t.Error("hosts file replaced, not rewritten: a bind mount would keep the old inode")
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), "10.0.0.9\tldr-0.dsv-0.old.svc.cluster.local") {
+		t.Errorf("not written:\n%s", b)
+	}
+	if err := writeRestoredHostNames(base, 8, aliases); err == nil {
+		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
+	}
+	if err := writeRestoredHostNames(base, 8, nil); err != nil {
+		t.Errorf("nothing to write: %v", err)
+	}
+}
