@@ -89,19 +89,19 @@ func TestRailsNetnsNICs_ThePodsVFsOnly(t *testing.T) {
 		"rdma_vf_rail0": {
 			0: {"fe80:0000:0000:0000:009f:6bff:fef9:309d", "IB/RoCE v1"},
 			1: {"fe80:0000:0000:0000:009f:6bff:fef9:309d", "RoCE v2"},
-			2: {"fdcd:8200:3957:40ea:009f:6bff:fef9:309d", "IB/RoCE v1"},
-			3: {"fdcd:8200:3957:40ea:009f:6bff:fef9:309d", "RoCE v2"},
+			2: {"2001:db8:3957:40ea:009f:6bff:fef9:309d", "IB/RoCE v1"},
+			3: {"2001:db8:3957:40ea:009f:6bff:fef9:309d", "RoCE v2"},
 		},
-		"rdma_vf_rail1": {3: {"fdcd:8200:3a57:40ea:004c:dfff:fe8e:3dcd", "RoCE v2"}},
-		"other_pod_vf":  {3: {"fdcd:8200:3957:40de:003a:2fff:fe4c:65f3", "RoCE v2"}},
+		"rdma_vf_rail1": {3: {"2001:db8:3a57:40ea:004c:dfff:fe8e:3dcd", "RoCE v2"}},
+		"other_pod_vf":  {3: {"2001:db8:3957:40de:003a:2fff:fe4c:65f3", "RoCE v2"}},
 		"rdma_rail0":    {0: {zeroGID, ""}},
 		"ipv4_vf":       {3: {"0000:0000:0000:0000:0000:ffff:c0a8:0105", "RoCE v2"}},
 	})
 	proc := t.TempDir()
 	fakeProcNet(t, proc, 42,
 		"fe80000000000000009f6bfffef9309d 1c 40 20 80     net3\n"+
-			"fdcd8200395740ea009f6bfffef9309d 1c 40 00 00     net3\n"+
-			"fdcd82003a5740ea004cdffffe8e3dcd 1d 40 00 00     net4\n",
+			"20010db8395740ea009f6bfffef9309d 1c 40 00 00     net3\n"+
+			"20010db83a5740ea004cdffffe8e3dcd 1d 40 00 00     net4\n",
 		"Local:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 192.168.1.5\n        /32 host LOCAL\n     |-- 192.168.1.0\n        /24 link UNICAST\n")
 	nics, err := railsNetnsNICs(proc, ib, 42, sameNetns)
 	if err != nil {
@@ -113,8 +113,8 @@ func TestRailsNetnsNICs_ThePodsVFsOnly(t *testing.T) {
 	}
 	want := []string{
 		"ipv4_vf=192.168.1.5",
-		"rdma_vf_rail0=fdcd:8200:3957:40ea:9f:6bff:fef9:309d",
-		"rdma_vf_rail1=fdcd:8200:3a57:40ea:4c:dfff:fe8e:3dcd",
+		"rdma_vf_rail0=2001:db8:3957:40ea:9f:6bff:fef9:309d",
+		"rdma_vf_rail1=2001:db8:3a57:40ea:4c:dfff:fe8e:3dcd",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("NICs %v, want %v", got, want)
@@ -506,9 +506,9 @@ func TestPodServeLimit(t *testing.T) {
 // directory, on its rail address and the slot's ports, from its devices.
 func TestRailsPodServeArgs(t *testing.T) {
 	cfg := podNICsRailsConfig(t)
-	nics := []railsNIC{{dev: "rdma_vf_rail0", addr: mustIP("fdcd:8200:3957:40ea::1")}, {dev: "rdma_vf_rail1", addr: mustIP("fdcd:8200:3a57:40ea::1")}}
+	nics := []railsNIC{{dev: "rdma_vf_rail0", addr: mustIP("2001:db8:3957:40ea::1")}, {dev: "rdma_vf_rail1", addr: mustIP("2001:db8:3a57:40ea::1")}}
 	got := strings.Join(railsPodServeArgs(cfg, "ck-1", nics, 9894, "/run/nvsnap-rails/serve-ck-1.ready"), " ")
-	want := "serve --root /data/ck-1 --export-as ck-1 --listen fdcd:8200:3957:40ea::1 --port 9894 --devices rdma_vf_rail0,rdma_vf_rail1 --max-fetchers 4 --slots 32 --ready-file /run/nvsnap-rails/serve-ck-1.ready"
+	want := "serve --root /data/ck-1 --export-as ck-1 --listen 2001:db8:3957:40ea::1 --port 9894 --devices rdma_vf_rail0,rdma_vf_rail1 --max-fetchers 4 --slots 32 --ready-file /run/nvsnap-rails/serve-ck-1.ready"
 	if got != want {
 		t.Errorf("serve args %q\nwant %q", got, want)
 	}
@@ -648,12 +648,12 @@ func TestRequestPodServe(t *testing.T) {
 		b := make([]byte, 256)
 		n, _ := r.Body.Read(b)
 		body = string(b[:n])
-		_, _ = w.Write([]byte(`{"address":"[fdcd:8200:3957:40ea::1]:9890"}`))
+		_, _ = w.Write([]byte(`{"address":"[2001:db8:3957:40ea::1]:9890"}`))
 	}))
 	defer srv.Close()
 	until := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	addr, err := requestPodServe(context.Background(), srv.Client(), srv.URL, "ck", until)
-	if err != nil || addr != "[fdcd:8200:3957:40ea::1]:9890" {
+	if err != nil || addr != "[2001:db8:3957:40ea::1]:9890" {
 		t.Errorf("addr %q %v", addr, err)
 	}
 	if !strings.Contains(body, "2026-12-04T12:00:00Z") {

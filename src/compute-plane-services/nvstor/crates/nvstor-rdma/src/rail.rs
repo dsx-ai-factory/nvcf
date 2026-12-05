@@ -2592,7 +2592,7 @@ mod sysfs_tests {
                     ),
                     (
                         3,
-                        "fdcd:8200:3957:40ea:009f:6bff:fef9:309d",
+                        "2001:db8:3957:40ea:009f:6bff:fef9:309d",
                         "RoCE v2",
                         "net3",
                     ),
@@ -2602,7 +2602,7 @@ mod sysfs_tests {
                 "rdma_vf_rail1_other_pod",
                 &[(
                     3,
-                    "fdcd:8200:3a57:40de:0068:d6ff:fe1e:26a1",
+                    "2001:db8:3a57:40de:0068:d6ff:fe1e:26a1",
                     "RoCE v2",
                     "net4",
                 )],
@@ -2615,7 +2615,7 @@ mod sysfs_tests {
             .collect();
         let ns = NetnsView {
             addrs: vec![
-                addr("fdcd:8200:3957:40ea:9f:6bff:fef9:309d"),
+                addr("2001:db8:3957:40ea:9f:6bff:fef9:309d"),
                 addr("fe80::9f:6bff:fef9:309d"),
             ],
             links: vec![],
@@ -2626,7 +2626,7 @@ mod sysfs_tests {
         );
         assert_eq!(
             nics[0].best_gid(),
-            addr("fdcd:8200:3957:40ea:9f:6bff:fef9:309d")
+            addr("2001:db8:3957:40ea:9f:6bff:fef9:309d")
         );
         assert_eq!(nics[2].best_gid(), [0u8; 16]);
     }
@@ -2781,8 +2781,8 @@ mod sysfs_tests {
     #[test]
     fn parse_sysfs_gid() {
         assert_eq!(
-            parse_gid("fdcd:8200:3957:40ea:009f:6bff:fef9:309d\n"),
-            Some(addr("fdcd:8200:3957:40ea:9f:6bff:fef9:309d"))
+            parse_gid("2001:db8:3957:40ea:009f:6bff:fef9:309d\n"),
+            Some(addr("2001:db8:3957:40ea:9f:6bff:fef9:309d"))
         );
         assert_eq!(parse_gid("nonsense"), None);
     }
