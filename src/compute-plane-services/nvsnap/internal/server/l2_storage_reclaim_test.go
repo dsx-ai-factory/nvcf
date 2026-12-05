@@ -274,3 +274,33 @@ func TestDeleteL2Artifacts_CleanupFailureKeepsReleasedPrimary(t *testing.T) {
 		t.Error("no error reported for the failed cleanup")
 	}
 }
+
+// A retry after an interrupted delete: the claims and views are gone, but
+// the primary still reports Bound (the PV controller has not yet marked it
+// Released). The Released-by-claim fallback skips it; the reclaim-pending
+// label the first attempt set before removing any view must still find it
+// and hand it back, so the catalog row never goes with the primary Retain.
+func TestDeleteL2Artifacts_RetryReclaimsAPendingPrimaryStillBound(t *testing.T) {
+	hash := "78cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-g"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rox-"+short, metav1.DeleteOptions{})
+	primary := l2PV("pvc-pending", "zone:csi-g:uuid9:"+ns, corev1.PersistentVolumeReclaimRetain,
+		map[string]string{"nvsnap.io/reclaim-pending": short}, ns, "rwx-"+short)
+	if primary.Status.Phase != corev1.VolumeBound {
+		t.Fatalf("fixture: primary phase %s, want Bound", primary.Status.Phase)
+	}
+	mustCreate(t, s, primary)
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if len(res.Errors) != 0 {
+		t.Errorf("unexpected errors: %v", res.Errors)
+	}
+	if ok, policy := pvState(t, s, "pvc-pending"); !ok || policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("Bound reclaim-pending primary: exists=%v reclaim=%s, want Delete", ok, policy)
+	}
+}
