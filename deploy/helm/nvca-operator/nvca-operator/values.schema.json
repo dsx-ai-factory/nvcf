@@ -758,6 +758,12 @@
                     "pattern": "^$|^0$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
                     "default": ""
                 },
+                "utilsHAMode": {
+                    "type": "string",
+                    "description": "Utils HA mode for MiniService (Helm) functions. In this release every instance keeps one utils pod, whatever the mode. Once a later release turns HA on: none (one utils pod), preferred (two utils replicas, on separate nodes when possible) or enforced (two utils replicas that never share a node; a replica with no other eligible node stays Pending)",
+                    "enum": ["none", "preferred", "enforced"],
+                    "default": "none"
+                },
                 "secretMirrorNamespace": {
                     "type": "string",
                     "description": "Default namespace to mirror custom secrets for nvcf workloads",

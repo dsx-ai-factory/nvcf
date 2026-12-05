@@ -566,6 +566,10 @@ type NVCFWorkerConfig struct {
 	// WorkerContainerRestartScoreDecayPeriod overrides how long it takes the NVCA worker (utils) container restart
 	// score to drop by 1. Zero uses the NVCA default.
 	WorkerContainerRestartScoreDecayPeriod time.Duration `json:"workerContainerRestartScoreDecayPeriod,omitempty"`
+	// UtilsHAMode is the utils HA mode for MiniService (Helm) functions: "none" (one utils pod), "preferred" (two
+	// replicas, separate nodes when possible) or "enforced" (two replicas on separate nodes). Empty uses the NVCA
+	// default, none. Not active yet: NVCA keeps one utils pod per instance in this release.
+	UtilsHAMode string `json:"utilsHAMode,omitempty"`
 }
 
 type AgentConfig struct {

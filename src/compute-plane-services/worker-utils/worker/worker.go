@@ -138,6 +138,11 @@ type NVCFWorker struct {
 	sharedProxyClient       httpstream.ProxyClient
 	shutdownCtx             context.Context
 	shutdownCancel          context.CancelFunc
+	// concurrencyShare is set in an HA utils replica: its request limit comes from a pod annotation.
+	concurrencyShare *concurrencyShare
+	// consumerLimitMu serializes publishing a NATS consumer with applying share changes to it, so a share change
+	// during consumer setup is never overwritten by an older limit.
+	consumerLimitMu sync.Mutex
 
 	// in-flight requests keyed by request id; looked up on a NATS
 	// cancel broadcast to fire the matching per-request cancel.
@@ -298,6 +303,7 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 		health:                  h,
 		sharedProxyClient:       httpstream.NewProxiedClient(),
 		inFlightCancels:         make(map[string]context.CancelCauseFunc),
+		concurrencyShare:        concurrencyShareFromEnv(config.MaxRequestConcurrency),
 		server: servers.NewGRPCServer(&servers.GRPCConfig{
 			HTTPAddr:  "0.0.0.0:9190",
 			GRPCAddr:  "0.0.0.0:9191",
@@ -419,7 +425,7 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 		}()
 	}
 
-	infraMetering := metering.NewInfraMetering(w.globalCtx, metering.Function, w.meteringConfig, metering.InfraInitializing)
+	infraMetering := metering.NewInfraMeteringForReplica(w.globalCtx, metering.Function, w.meteringConfig, metering.InfraInitializing)
 	defer utils.Close(infraMetering.Close)
 
 	nvcfClient, err := nvcf.CreateClient(w.config.NVCFFqdn,
@@ -530,15 +536,55 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 
 	nvcfMetrics.WorkerNatsServerGauge.WithLabelValues(w.config.NVCFFqdnNATS).Set(1)
 
-	zap.L().Info("starting work sessions", zap.Int("concurrency", w.config.MaxRequestConcurrency))
+	zap.L().Info("starting work sessions", zap.Int("concurrency", w.requestLimit()),
+		zap.String("function_id", w.config.FunctionId), zap.String("nca_id", w.config.NcaId))
 	return w.workSession(connectedCtx)
 }
 
-func (w *NVCFWorker) workSession(ctx context.Context) error {
-	nvcfMetrics.WorkerThreadCountGauge.Add(float64(w.config.MaxRequestConcurrency))
-	defer nvcfMetrics.WorkerThreadCountGauge.Sub(float64(w.config.MaxRequestConcurrency))
+// requestLimit is how many requests this worker works on at once.
+func (w *NVCFWorker) requestLimit() int {
+	if w.concurrencyShare != nil {
+		return w.concurrencyShare.Limit()
+	}
+	return w.config.MaxRequestConcurrency
+}
 
-	pool, err := ants.NewPool(w.config.MaxRequestConcurrency, ants.WithPreAlloc(true))
+// watchConcurrencyShare applies a changed concurrency share of an HA utils replica to the current consumer.
+func (w *NVCFWorker) watchConcurrencyShare(ctx context.Context) {
+	w.concurrencyShare.watch(ctx, metering.LeaderPollInterval, func(old, cur int) {
+		nvcfMetrics.WorkerThreadCountGauge.Add(float64(cur - old))
+		w.consumerLimitMu.Lock()
+		if c := w.nvcfClient.CurrentNatsConsumer.Load(); c != nil {
+			c.SetMaxRequestConcurrency(cur)
+		}
+		w.consumerLimitMu.Unlock()
+		zap.L().Info("utils replica concurrency share changed",
+			zap.Int("from", old), zap.Int("to", cur),
+			zap.String("function_id", w.config.FunctionId), zap.String("nca_id", w.config.NcaId))
+	})
+}
+
+func (w *NVCFWorker) workSession(ctx context.Context) error {
+	poolSize := w.config.MaxRequestConcurrency
+	// Count this session's limit before the share watcher can adjust it, and stop the watcher before taking the
+	// limit back out (defers run last in, first out), so every watcher adjustment lands inside the session.
+	nvcfMetrics.WorkerThreadCountGauge.Add(float64(w.requestLimit()))
+	defer func() { nvcfMetrics.WorkerThreadCountGauge.Sub(float64(w.requestLimit())) }()
+	if w.concurrencyShare != nil {
+		poolSize = w.concurrencyShare.Capacity()
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			w.watchConcurrencyShare(watchCtx)
+		}()
+		defer func() {
+			stopWatch()
+			<-watchDone
+		}()
+	}
+
+	pool, err := ants.NewPool(poolSize, ants.WithPreAlloc(true))
 	if err != nil {
 		return types.NewInternalError(err)
 	}
@@ -567,7 +613,7 @@ func (w *NVCFWorker) workSession(ctx context.Context) error {
 					RegionToProvision: region,
 				}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
 				return err
-			}, w.config.FunctionVersionId, connectedRegion.Primary, connectedRegion.Secondaries, w.config.MaxRequestConcurrency)
+			}, w.config.FunctionVersionId, connectedRegion.Primary, connectedRegion.Secondaries, w.requestLimit())
 		}, zap.String("function_id", w.config.FunctionId), zap.String("nca_id", w.config.NcaId))
 		stopSetupAfterFunc()
 		cancelSetup()
@@ -577,7 +623,18 @@ func (w *NVCFWorker) workSession(ctx context.Context) error {
 			}
 			return types.NewInternalError(err)
 		}
+		w.consumerLimitMu.Lock()
+		if w.concurrencyShare != nil {
+			// The session pool is sized for the largest share, so it does not bound this replica's share. Requests the
+			// previous consumer admitted may still run: keep counting them against the share.
+			globalNatsConsumer.ShareWorkLimitWith(w.nvcfClient.CurrentNatsConsumer.Load())
+		}
 		w.nvcfClient.CurrentNatsConsumer.Store(globalNatsConsumer)
+		if w.concurrencyShare != nil {
+			// the share may have changed while the consumer was being set up
+			globalNatsConsumer.SetMaxRequestConcurrency(w.requestLimit())
+		}
+		w.consumerLimitMu.Unlock()
 
 		// close FetchWorkStream's ctx when region list changes to gracefully end the work stream and loop to fetch another
 		fetchCtx, cancelFetch := context.WithCancel(ctx)

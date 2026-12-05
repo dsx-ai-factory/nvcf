@@ -3416,7 +3416,11 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	// The init container still runs: a stalled init may produce no pod event, so the gate checks again at the next
+	// init deadline (the image pull threshold) instead of waiting for an event only.
+	assert.False(t, gotRes.Requeue)
+	assert.Positive(t, gotRes.RequeueAfter)
+	assert.LessOrEqual(t, gotRes.RequeueAfter, r.K8sTimeConfig.MaxImagePullErrorThreshold+podSchedulingRequeueSlack)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)

@@ -1020,6 +1020,7 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 			WorkerDegradationPeriod:                   5 * time.Hour,
 			WorkerContainerRestartCountToFailInstance: 5,
 			WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
+			UtilsHAMode:                               "enforced",
 		},
 		workloadTolerations: []corev1.Toleration{{
 			Key:      "nvidia.com/test-workload",
@@ -1139,6 +1140,7 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 				WorkerContainerRestartCountToFailInstance: 5,
 				WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
 			},
+			UtilsHAMode: "enforced",
 			Tolerations: []corev1.Toleration{{
 				Key:      "nvidia.com/test-workload",
 				Operator: corev1.TolerationOpExists,
@@ -2843,6 +2845,15 @@ func TestGetSharedStorageConfig(t *testing.T) {
 	}
 }
 
+func TestBackendK8sCacheBuilder_WithUtilsHAMode(t *testing.T) {
+	b := NewBackendK8sCacheBuilder().
+		WithNVCFWorkerConfig(true, "ro", time.Hour, 5, 45*time.Minute).
+		WithUtilsHAMode("enforced")
+	assert.Equal(t, "enforced", b.nvcfWorkerConfig.UtilsHAMode)
+	assert.EqualValues(t, 5, b.nvcfWorkerConfig.WorkerContainerRestartCountToFailInstance, "the other worker settings are kept")
+	assert.Equal(t, "ro", b.nvcfWorkerConfig.CacheMountOptions)
+}
+
 func TestBackendK8sCacheBuilder_WithNVCAConfig(t *testing.T) {
 	builder := NewBackendK8sCacheBuilder()
 
@@ -3331,6 +3342,36 @@ func TestMergeAgentConfigs_WorkerContainerRestartScoreDecayPeriod(t *testing.T) 
 			}
 			got := bc.mergeAgentConfigs(nb).NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMergeAgentConfigs_UtilsHA(t *testing.T) {
+	helm := nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "enforced"}
+	tests := []struct {
+		name          string
+		clusterSource nvcaoptypes.ClusterSource
+		spec          nvidiaiov1.NVCFWorkerConfig
+		helm          nvidiaiov1.NVCFWorkerConfig
+		want          string
+	}{
+		{name: "ngc-managed falls back to the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, helm: helm, want: "enforced"},
+		{name: "ngc-managed explicit value wins", clusterSource: nvcaoptypes.ClusterSourceNGCManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "preferred"}, helm: helm, want: "preferred"},
+		{name: "ngc-managed explicit none wins over the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "none"}, helm: helm, want: "none"},
+		{name: "ngc-managed with neither set stays unset", clusterSource: nvcaoptypes.ClusterSourceNGCManaged},
+		{name: "helm-managed uses the helm value", clusterSource: nvcaoptypes.ClusterSourceHelmManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "preferred"}, helm: helm, want: "enforced"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &BackendK8sCache{nvcfWorkerConfig: tt.helm}
+			nb := &nvidiaiov1.NVCFBackend{Spec: nvidiaiov1.NVCFBackendSpec{NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+				ClusterSource: tt.clusterSource,
+				AgentConfig:   nvidiaiov1.AgentConfig{NVCFWorkerConfig: tt.spec},
+			}}}
+			assert.Equal(t, tt.want, bc.mergeAgentConfigs(nb).NVCFWorkerConfig.UtilsHAMode)
 		})
 	}
 }
