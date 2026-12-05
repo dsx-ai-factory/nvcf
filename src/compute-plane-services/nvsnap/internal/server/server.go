@@ -1406,6 +1406,15 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	// while a view in another namespace still mounts that volume. Until
 	// the promoter reports every view gone, nothing more is set to Delete
 	// and the writer claim stays, so the error keeps the row for a retry.
+	//
+	// The promoter's delete also removes the rox claims EnsureClaim cloned
+	// from the snapshot in other namespaces; each holds a provisioned
+	// volume under the same Retain class. Hand those back first, while
+	// the claims still name them; on a failure keep every claim.
+	if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
+		return
+	}
 	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
 	if err := promoter.Delete(ctx, hash, namespace); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))

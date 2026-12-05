@@ -304,3 +304,78 @@ func TestDeleteL2Artifacts_RetryReclaimsAPendingPrimaryStillBound(t *testing.T) 
 		t.Errorf("Bound reclaim-pending primary: exists=%v reclaim=%s, want Delete", ok, policy)
 	}
 }
+
+// A restore in another namespace got a rox claim cloned from the snapshot
+// (SnapshotClonePromoter.EnsureClaim): a provisioned volume under the same
+// Retain class. The delete removes that claim, so it must hand the volume
+// back first; a reader claim bound to a static view is left to the
+// shared-volume delete.
+func TestDeleteL2Artifacts_ReclaimsClonesInOtherNamespaces(t *testing.T) {
+	hash := "9a0b1c2d3e4f9a0b1c2d3e4f9a0b1c2d3e4f9a0b1c2d3e4f9a0b1c2d3e4f9a0b"
+	short := checkpointstore.ShortHash(hash)
+	const ns, cloneNS = "fn-h", "fn-restore"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	mustCreate(t, s,
+		l2PV("pvc-clone", "zone:csi-clone:uuid10:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
+		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+	)
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if len(res.Errors) != 0 {
+		t.Errorf("unexpected errors: %v", res.Errors)
+	}
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(cloneNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("clone claim survived (err=%v)", err)
+	}
+	if ok, policy := pvState(t, s, "pvc-clone"); !ok || policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("clone PV: exists=%v reclaim=%s, want it kept with Delete so the provisioner frees its storage", ok, policy)
+	}
+}
+
+// A clone volume that cannot be handed back keeps its claim (the only
+// pointer to it) and reports the error, so the catalog row stays.
+func TestDeleteL2Artifacts_CloneReclaimFailureKeepsTheClaim(t *testing.T) {
+	hash := "1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e"
+	short := checkpointstore.ShortHash(hash)
+	const ns, cloneNS = "fn-i", "fn-restore"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-clone", "zone:csi-clone:uuid11:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
+		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+	)
+	s.kubeClient.(*kubefake.Clientset).PrependReactor("patch", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return a.(k8stesting.PatchAction).GetName() == "pvc-clone", nil, errors.New("apiserver unavailable")
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the catalog row would go with the clone volume still allocated")
+	}
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(cloneNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); err != nil {
+		t.Errorf("clone claim deleted although its volume could not be handed back: %v", err)
+	}
+}
+
+// Another namespace's own promote of the same hash (its rox carries no
+// nvsnap.io/namespace) is not a clone of this checkpoint: its volume is
+// never set to Delete from here.
+func TestDeleteL2Artifacts_LeavesAnotherNamespacesPromoteVolume(t *testing.T) {
+	hash := "2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d"
+	short := checkpointstore.ShortHash(hash)
+	const ns, otherNS = "fn-j", "fn-other"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-their-rox", "zone:csi-o:uuid12:"+otherNS, corev1.PersistentVolumeReclaimRetain, nil, otherNS, "rox-"+short),
+		boundClaim(otherNS, "rox-"+short, "pvc-their-rox", map[string]string{"nvsnap.io/hash-short": short}),
+	)
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+	if _, policy := pvState(t, s, "pvc-their-rox"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("another namespace's promote volume reclaim=%s, want Retain", policy)
+	}
+}

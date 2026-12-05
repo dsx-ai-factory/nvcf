@@ -131,6 +131,11 @@ type SharedVolumePromoter struct {
 	StorageClass string
 	// Transform rewrites the secondary PV's volumeHandle. nil ⇒ "none".
 	Transform VolumeHandleTransform
+	// TransformName is Transform's name in volumeHandleTransforms. When
+	// set, every view records it (annVolumeHandleTransform) so a delete
+	// or EnsureClaim judges the view by the transform that minted it,
+	// whatever profile (built-in or overlay) the reader was given.
+	TransformName string
 	// MountOptions, if set, replace the minted RO PV's mount options.
 	// NVMesh (xfs) needs "ro,norecovery,nouuid" so N pods can mount the
 	// same backing filesystem read-only. Empty ⇒ inherit primary's.
@@ -148,6 +153,7 @@ var _ Promoter = (*SharedVolumePromoter)(nil)
 func (p *SharedVolumePromoter) applyDefaults() {
 	if p.Transform == nil {
 		p.Transform = volumeHandleTransforms["none"]
+		p.TransformName = "none"
 		p.txDefaulted = true
 	}
 	if p.Log == nil {
@@ -256,6 +262,9 @@ func (p *SharedVolumePromoter) ensureViewPV(ctx context.Context, primary *corev1
 			"nvsnap.io/per-capture":        "true",
 			"nvsnap.io/role":               role,
 		},
+	}
+	if p.TransformName != "" {
+		sec.Annotations = map[string]string{annVolumeHandleTransform: p.TransformName}
 	}
 	for _, extra := range extraLabels {
 		for k, v := range extra {
@@ -428,6 +437,9 @@ const (
 	// that found it through a view and is waiting for the views to go: a
 	// later Delete finds the primary through it when no view is left.
 	labelReclaimPending = "nvsnap.io/reclaim-pending"
+	// annVolumeHandleTransform on a view names the volumeHandleTransforms
+	// entry that minted its handle from the primary's.
+	annVolumeHandleTransform = "nvsnap.io/volume-handle-transform"
 )
 
 // viewIdentity is the labels a checkpoint's view PV carries: the hash it
@@ -494,6 +506,17 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 		return fmt.Errorf("shared-volume delete (primary kept): %s", strings.Join(errs, "; "))
 	}
 	if len(primaries) == 0 {
+		// No primary determined, but a view still there (its deletion
+		// waits for a pod) may mount one this delete could not name:
+		// report it in use so the caller keeps the writer's volume, and
+		// the record, until a retry finds none.
+		views, err := p.viewsOf(ctx, hash)
+		if err != nil {
+			return fmt.Errorf("shared-volume delete (primary kept): %w", err)
+		}
+		if len(views) > 0 {
+			return fmt.Errorf("%w: view PV %s of an undetermined primary kept until it is gone", ErrSharedVolumeInUse, views[0].Name)
+		}
 		return nil
 	}
 
@@ -643,13 +666,23 @@ func (p *SharedVolumePromoter) attaches(view, primary *corev1.PersistentVolume) 
 	if ns == "" {
 		return false
 	}
-	h, err := p.transformFor(view.Spec.CSI.Driver)(primary.Spec.CSI.VolumeHandle, ns)
+	tx := p.transformFor(view.Spec.CSI.Driver)
+	if name := view.Annotations[annVolumeHandleTransform]; name != "" {
+		// The view says which transform minted it: judge it by that one,
+		// not by this promoter's profile. An unknown name is not trusted.
+		var err error
+		if tx, err = LookupVolumeHandleTransform(name); err != nil {
+			return false
+		}
+	}
+	h, err := tx(primary.Spec.CSI.VolumeHandle, ns)
 	return err == nil && h == view.Spec.CSI.VolumeHandle
 }
 
-// transformFor is the configured Transform, or, when none was configured
-// (nvsnap-server deleting without a storage profile), the built-in
-// profile's transform for driver.
+// transformFor judges a view that does not record its transform (minted
+// before annVolumeHandleTransform): the configured Transform, or, when
+// none was configured (nvsnap-server deleting without a storage profile),
+// the built-in profile's transform for driver.
 func (p *SharedVolumePromoter) transformFor(driver string) VolumeHandleTransform {
 	if p.txDefaulted {
 		if prof, ok := builtinProfiles[driver]; ok {
@@ -764,6 +797,12 @@ func namespacedSecondaryPVName(hash, ns string) string {
 }
 
 // EnsureClaim mints rox-<hash> in ns from the promoted secondary PV.
+//
+// A primary labelled reclaim-pending belongs to a checkpoint being
+// deleted: no view is minted over it (ErrNotFound). Delete marks the
+// primary before it removes any view and hands it back only when no view
+// is left, so the label is checked again after the mint: a view minted
+// after that check would outlive the volume, and is removed instead.
 func (p *SharedVolumePromoter) EnsureClaim(ctx context.Context, hash, ns string) error {
 	p.applyDefaults()
 	roxName := sharedROXName(hash)
@@ -796,6 +835,9 @@ func (p *SharedVolumePromoter) EnsureClaim(ctx context.Context, hash, ns string)
 	if err != nil {
 		return fmt.Errorf("get primary PV %s: %w", primaryName, err)
 	}
+	if v := primary.Labels[labelReclaimPending]; v != "" {
+		return fmt.Errorf("primary PV %s is being reclaimed (checkpoint %s deleted): %w", primaryName, v, ErrNotFound)
+	}
 	// Labels go on at create: N pods of one chart are admitted in the same
 	// second and each runs this, so a create-then-update would race on the
 	// PV's resourceVersion (seen on dev1: "the object has been modified").
@@ -806,7 +848,44 @@ func (p *SharedVolumePromoter) EnsureClaim(ctx context.Context, hash, ns string)
 	if err := p.ensureSecondaryPV(ctx, primary, secName, roxName, ns, labels); err != nil {
 		return err
 	}
-	return p.ensureSharedROXPVC(ctx, ns, hash, roxName, secName, primary)
+	if err := p.ensureSharedROXPVC(ctx, ns, hash, roxName, secName, primary); err != nil {
+		return err
+	}
+	return p.recheckNotReclaiming(ctx, primaryName, ns, roxName, secName)
+}
+
+// recheckNotReclaiming reads primary again after EnsureClaim minted a view
+// of it. A delete that started meanwhile (labelled it reclaim-pending, or
+// already handed it back) may have passed its last check for views before
+// this one was created, so the view and claim just minted are removed and
+// ErrNotFound returned: no pod is given a view of a volume being freed.
+// When the primary cannot be read the view is removed too.
+func (p *SharedVolumePromoter) recheckNotReclaiming(ctx context.Context, primaryName, ns, roxName, secName string) error {
+	pv, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, primaryName, metav1.GetOptions{})
+	var why error
+	switch {
+	case apierrors.IsNotFound(err):
+		why = fmt.Errorf("primary PV %s is gone: %w", primaryName, ErrNotFound)
+	case err != nil:
+		why = fmt.Errorf("re-read primary PV %s: %w", primaryName, err)
+	case pv.Labels[labelReclaimPending] != "":
+		why = fmt.Errorf("primary PV %s is being reclaimed (checkpoint %s deleted): %w", primaryName, pv.Labels[labelReclaimPending], ErrNotFound)
+	case pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain:
+		why = fmt.Errorf("primary PV %s is no longer Retain: %w", primaryName, ErrNotFound)
+	default:
+		return nil
+	}
+	var undo []string
+	if err := p.deletePVC(ctx, ns, roxName); err != nil {
+		undo = append(undo, fmt.Sprintf("rox %s/%s: %v", ns, roxName, err))
+	}
+	if err := p.deletePV(ctx, secName); err != nil {
+		undo = append(undo, fmt.Sprintf("view PV %s: %v", secName, err))
+	}
+	if len(undo) > 0 {
+		return fmt.Errorf("%w; removing the view minted over it failed: %s", why, strings.Join(undo, "; "))
+	}
+	return why
 }
 
 // deleteNamespacedClaims removes every rox claim and per-namespace

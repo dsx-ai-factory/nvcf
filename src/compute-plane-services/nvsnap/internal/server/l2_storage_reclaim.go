@@ -13,6 +13,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
 
 // l2ProvisionedVolumes returns the PVs bound to the named claims in ns that
@@ -48,6 +50,40 @@ func (s *Server) l2ProvisionedVolumes(ctx context.Context, ns string, claims ...
 		out = append(out, pv.Name)
 	}
 	return out, nil
+}
+
+// reclaimL2ClonesElsewhere hands back the provisioned volumes of the hash's
+// rox claims outside ns (the catalog namespace, handled by the caller)
+// that SnapshotClonePromoter.EnsureClaim cloned for restores there. A rox bound to a
+// static view is skipped; its volume is a shared primary's, which the
+// shared-volume delete hands back once no view is left. Any lookup or
+// patch error is returned before a claim is deleted.
+func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) error {
+	short := checkpointstore.ShortHash(hash)
+	roxName := "rox-" + short
+	// Only EnsureClaim's clones carry nvsnap.io/namespace (their own); a
+	// promote's own rox does not, and is never handed back from here.
+	sel := "nvsnap.io/hash-short=" + short + ",nvsnap.io/namespace"
+	pvcs, err := s.kubeClient.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: sel})
+	if err != nil {
+		return fmt.Errorf("list rox claims: %w", err)
+	}
+	for i := range pvcs.Items {
+		c := &pvcs.Items[i]
+		if c.Name != roxName || c.Namespace == ns || c.Labels["nvsnap.io/namespace"] != c.Namespace {
+			continue
+		}
+		vols, err := s.l2ProvisionedVolumes(ctx, c.Namespace, c.Name)
+		if err != nil {
+			return err
+		}
+		for _, pv := range vols {
+			if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
+				return fmt.Errorf("PV %s of claim %s/%s reclaim: %w", pv, c.Namespace, c.Name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // reclaimReleasedL2Volumes hands back the Released, provisioned PVs that

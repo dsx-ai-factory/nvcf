@@ -242,7 +242,11 @@ func NewPromoterFromProfile(p StorageProfile, sc string, kc kubernetes.Interface
 		if err != nil {
 			return nil, err
 		}
-		return &SharedVolumePromoter{KubeClient: kc, StorageClass: sc, Transform: tx, MountOptions: p.MountOptions, Log: log}, nil
+		txName := p.VolumeHandleTransform
+		if txName == "" {
+			txName = "none"
+		}
+		return &SharedVolumePromoter{KubeClient: kc, StorageClass: sc, Transform: tx, TransformName: txName, MountOptions: p.MountOptions, Log: log}, nil
 	case StrategyCopyPerPod:
 		return nil, fmt.Errorf("storage profile strategy %q not implemented (use snapshot-clone or shared-volume; copy-per-pod is reserved)", p.Strategy)
 	default:
