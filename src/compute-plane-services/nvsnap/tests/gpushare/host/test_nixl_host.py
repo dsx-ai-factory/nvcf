@@ -24,7 +24,21 @@ on both sides). Each fake logs what vLLM would do. The test checks that
   * nixl-pause names the process's UCX, and refuses a UCX other than 1.21 or 1.22
     (restored into another pod, it would keep the old pod's routes);
   * given a GPU process without a control socket (a vLLM API server), the
-    tool prints nothing for it and exits 0.
+    tool prints nothing for it and exits 0;
+  * the NIXL connector is found as the one NIXL child of a MultiConnector
+    (beside a CPU offload connector), both configs get the new engine id,
+    and two NIXL children are refused before anything is paused;
+  * the push connector (NixlPushConnector) is paused while nothing its
+    writer thread owns is in flight, and not while the scheduler has push
+    work; its writer thread is stopped and the worker freed at the pause,
+    a writer that does not stop fails the pause, decode registrations no
+    finished prefill matches are dropped, and the resume starts a writer
+    under the new engine id;
+  * with NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1 a process that only looks up an
+    NVML function (vLLM's engine core at data parallel > 1, its API server)
+    opens its control socket (none without it), answers every suspend step
+    with nothing to do without loading or initializing CUDA, and an engine
+    core reached that way is paused.
 
 Run: python3 -I tests/gpushare/host/test_nixl_host.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -32,6 +46,7 @@ Run: python3 -I tests/gpushare/host/test_nixl_host.py
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -49,11 +64,21 @@ from test_rdma_nccl import SHIM, rdma_defines  # noqa: E402
 # connector fails to register; "stuck": the listener ignores its stop event;
 # "partial": TP worker 1's first shutdown raises and the first three
 # re-created connectors fail to register; "late": the engine reaches its
-# first idle point 59 s after the pause asks, and the shutdown takes 2 s.
+# first idle point 59 s after the pause asks, and the shutdown takes 2 s;
+# "pushpending": the scheduler has push work for 1 s after the first pause
+# request; "stuckwriter": the push writer thread ignores its stop event;
+# "pendingreg": the push worker holds a decode registration no finished
+# prefill matches.
 # Env: WORKERS (TP workers, all in this process), LEASE, HELD, UCX_LIB (a
-# stub libucp to load, as NIXL loads UCX; its version is 1.<UCX_MINOR>.0).
+# stub libucp to load, as NIXL loads UCX; its version is 1.<UCX_MINOR>.0),
+# BUSY_ATTR (the worker attribute "busy" fills, a dict or a queue; default
+# _reqs_to_send), PUSH (NixlPushConnector instead of the pull one), MULTI
+# ("1": the NIXL connector is the second child of a MultiConnector, after a
+# CPU offload connector; "2": two NIXL children; "offload": the offload
+# connector alone), START ("nvml": the control socket starts on an NVML
+# lookup instead of a CUDA import; needs NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1).
 WORKER = r"""
-import ctypes, enum, os, queue, sys, threading, time, types
+import ctypes, enum, os, queue, sys, threading, time, types, weakref
 LOG, MODE = sys.argv[1], sys.argv[2]
 def log(*a):
     with open(LOG, "a") as f:
@@ -116,10 +141,62 @@ if os.environ.get("OLD_VLLM"):
             return object.__getattribute__(self, name)
     Worker = OldWorker
 
+# As vLLM's NixlPushConnectorWorker: a writer thread, started by
+# register_kv_caches, owns the push state; shutdown() stops it (waiting
+# 2 s), releases the WRITE handles, then shuts down as the base worker.
+class PushWorker(Worker):
+    def __init__(self, vllm_config, engine_id, kv_cache_config):
+        super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._sending_transfers, self._sending_transfers_lock = {}, threading.Lock()
+        self._recving_metadata, self._push_finished_blocks, self._pending_d_registrations = {}, {}, {}
+        self._reg_send_inbox, self._finished_blocks_inbox = queue.Queue(), queue.Queue()
+        self._deferred_push_inbox = queue.Queue()
+        self._push_writer_wake, self._push_writer_stop = threading.Event(), threading.Event()
+        self._push_writer_thread = None
+        if MODE == "pendingreg":
+            self._pending_d_registrations["d1"] = {"request_id": "d1"}
+        weakref.finalize(self, log, "freed", engine_id)
+    def register_kv_caches(self, kv):
+        super().register_kv_caches(kv)
+        if self._push_writer_thread is None:
+            self._push_writer_thread = threading.Thread(target=self._push_writer_loop, daemon=True)
+            self._push_writer_thread.start()
+            log("writer-start", self.engine_id)
+    def _push_writer_loop(self):
+        while not self._push_writer_stop.is_set() or MODE == "stuckwriter":
+            self._push_writer_wake.wait(0.05)
+            self._push_writer_wake.clear()
+        log("writer-stop", self.engine_id)
+    def shutdown(self):
+        self._push_writer_stop.set()
+        self._push_writer_wake.set()
+        if self._push_writer_thread is not None:
+            self._push_writer_thread.join(timeout=2)
+            self._push_writer_thread = None
+        with self._sending_transfers_lock:
+            self._sending_transfers.clear()
+        self._handshake_initiation_executor.shutdown(wait=False)
+        self._finish_shutdown()
+
 class NixlBaseConnector:
     pass
 class NixlPullConnector(NixlBaseConnector):
     pass
+class NixlPushConnector(NixlBaseConnector):
+    pass
+# vLLM's MultiConnector: its children in _connectors; the handshake
+# metadata goes to every child.
+class MultiConnector:
+    def __init__(self, children, vllm_config=None):
+        self._connectors, self._vllm_config = children, vllm_config
+    def set_xfer_handshake_metadata_pp_aware(self, meta):
+        for c in self._connectors:
+            c.set_xfer_handshake_metadata_pp_aware(meta)
+class OffloadConnector:  # SimpleCPUOffloadConnector: no RDMA
+    def set_xfer_handshake_metadata_pp_aware(self, meta):
+        log("offload-meta")
+PUSH, MULTI = bool(os.environ.get("PUSH")), os.environ.get("MULTI", "")
+NixlConn, WorkerCls = (NixlPushConnector, PushWorker) if PUSH else (NixlPullConnector, Worker)
 
 class Sched:
     def __init__(self):
@@ -137,21 +214,39 @@ class Sched:
 if MODE != "none":
     cfg = types.SimpleNamespace(engine_id="e0")
     WC = []  # worker side, one per TP worker, as get_kv_transfer_group() returns it
+    NX = []  # their NIXL connectors (WC's own, or its MultiConnector child)
     for i in range(int(os.environ.get("WORKERS", "1"))):
-        wc = NixlPullConnector()
+        wc = NixlConn()
         wc.kv_transfer_config, wc.engine_id = types.SimpleNamespace(engine_id="e0"), "e0"
         wc._vllm_config, wc.kv_cache_config = types.SimpleNamespace(idx=i), object()
-        wc.connector_worker = Worker(wc._vllm_config, "e0", None)
+        wc.connector_worker = WorkerCls(wc._vllm_config, "e0", None)
         wc.connector_worker.register_kv_caches("kv0")
+        NX.append(wc)
+        if MULTI:  # the worker's own config is not the child's (MultiConnector copies it)
+            wcfg = types.SimpleNamespace(idx=i, kv_transfer_config=types.SimpleNamespace(engine_id="e0"))
+            wc._vllm_config = types.SimpleNamespace(idx=i, kv_transfer_config=wc.kv_transfer_config)
+            kids = {"1": [OffloadConnector(), wc], "2": [wc, wc], "offload": [OffloadConnector()]}[MULTI]
+            wc = MultiConnector(kids, wcfg)
         WC.append(wc)
     CUR = [WC[0]]
-    kc = NixlPullConnector()  # scheduler side
-    kc.engine_id, kc.connector_scheduler = "e0", Sched()
+    nk = NixlConn()  # scheduler side
+    nk.engine_id, nk.connector_scheduler = "e0", Sched()
+    PENDING = [False]
+    if PUSH:
+        nk.has_pending_push_work = lambda: PENDING[0]
     def set_meta(meta):
         log("meta", sorted(meta.values()))
-        kc.connector_scheduler.listen()
-    kc.set_xfer_handshake_metadata_pp_aware = set_meta
-    kc.connector_scheduler.listen()
+        if MULTI:  # every engine id: the engine's config, the NIXL child's, the worker's
+            log("ids", cfg.engine_id, nk.kv_transfer_config.engine_id, nk.engine_id,
+                nk.connector_scheduler.engine_id, WC[0]._vllm_config.kv_transfer_config.engine_id,
+                NX[0].kv_transfer_config.engine_id, NX[0].engine_id, NX[0].connector_worker.engine_id)
+        nk.connector_scheduler.listen()
+    nk.set_xfer_handshake_metadata_pp_aware = set_meta
+    nk.connector_scheduler.listen()
+    kc = nk
+    if MULTI:
+        nk.kv_transfer_config = types.SimpleNamespace(engine_id="e0")
+        kc = MultiConnector({"1": [OffloadConnector(), nk], "2": [nk, nk], "offload": [OffloadConnector()]}[MULTI])
 
     class Scheduler:
         def __init__(self):
@@ -179,7 +274,7 @@ if MODE != "none":
                 raise err
             return out
         def get_kv_connector_handshake_metadata(self):
-            return [{i: w.connector_worker.engine_id} for i, w in enumerate(WC)]
+            return [{i: w.connector_worker.engine_id} for i, w in enumerate(NX)]
 
     class EngineCoreProc:
         def __init__(self):
@@ -196,9 +291,17 @@ if MODE != "none":
                 if kind == EngineCoreRequestType.ADD:
                     self.scheduler.requests[req.request_id] = req
                 if MODE == "busy" and self._idle_state_callbacks and not hasattr(self, "busy"):
-                    self.busy = WC[0].connector_worker._reqs_to_send
-                    self.busy["r1"] = 1
-                    threading.Timer(1.0, lambda: (log("drained"), self.busy.clear())).start()
+                    self.busy = getattr(NX[0].connector_worker, os.environ.get("BUSY_ATTR", "_reqs_to_send"))
+                    if isinstance(self.busy, queue.Queue):
+                        self.busy.put(1)
+                        threading.Timer(1.0, lambda: (log("drained"), self.busy.get_nowait())).start()
+                    else:
+                        self.busy["r1"] = 1
+                        threading.Timer(1.0, lambda: (log("drained"), self.busy.clear())).start()
+                if MODE == "pushpending" and self._idle_state_callbacks and not PENDING[0] and \
+                        not hasattr(self, "pending"):
+                    self.pending = PENDING[0] = True
+                    threading.Timer(1.0, lambda: (log("drained"), PENDING.__setitem__(0, False))).start()
                 if MODE == "late" and self._idle_state_callbacks and not hasattr(self, "late"):
                     self.late = True
                     time.sleep(59)  # the pause waits 60 s for an idle point
@@ -209,8 +312,10 @@ if MODE != "none":
     st = mod("vllm.distributed.kv_transfer.kv_transfer_state",
              has_kv_transfer_group=lambda: True, get_kv_transfer_group=lambda: CUR[0])
     mod("vllm.distributed.kv_transfer", get_kv_transfer_group=lambda: CUR[0])
-    mod("vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector",
-        NixlBaseConnector=NixlBaseConnector, NixlPullConnector=NixlPullConnector)
+    classes = dict(NixlBaseConnector=NixlBaseConnector, NixlPullConnector=NixlPullConnector)
+    if not os.environ.get("OLD_VLLM"):  # vLLM before push mode has no NixlPushConnector
+        classes["NixlPushConnector"] = NixlPushConnector
+    mod("vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector", **classes)
     mod("vllm.v1.engine.core", EngineCoreProc=EngineCoreProc)
     mod("vllm.v1.engine", EngineCoreRequestType=EngineCoreRequestType)
     mod("vllm.v1.core.sched.interface", PauseState=PauseState)
@@ -222,12 +327,17 @@ if os.environ.get("SHIM"):  # NCCL's verbs over RDMA, loaded as NCCL loads them
     ctypes.CDLL(os.environ["SHIM"], mode=os.RTLD_LOCAL)
 if os.environ.get("FOREIGN"):  # a device file NIXL's shutdown left open
     keep = os.open(os.path.join(os.environ["IBDIR"], "uverbs0"), os.O_RDWR)
-h = ctypes.c_ulonglong()
-fd = os.open(os.devnull, os.O_RDONLY)
-imp = ctypes.CDLL("libcuda.so.1").cuMemImportFromShareableHandle
-r = imp(ctypes.byref(h), ctypes.c_void_p(fd), 1)  # starts the library's control thread
+if os.environ.get("START") == "nvml":
+    # As vLLM's engine core at data parallel > 1: NVML through pynvml
+    # (ctypes: dlsym), no CUDA.
+    r = ctypes.CDLL("libnvidia-ml.so.1").nvmlInit_v2()
+else:
+    h = ctypes.c_ulonglong()
+    fd = os.open(os.devnull, os.O_RDONLY)
+    imp = ctypes.CDLL("libcuda.so.1").cuMemImportFromShareableHandle
+    r = imp(ctypes.byref(h), ctypes.c_void_p(fd), 1)  # starts the library's control thread
 if r != 0 or MODE == "none":
-    print("ready" if r == 0 else "import failed: %d" % r, flush=True)
+    print("ready" if r == 0 else "start failed: %d" % r, flush=True)
 if MODE == "none":
     while True:
         time.sleep(0.1)
@@ -265,13 +375,19 @@ class NixlPauseResume(unittest.TestCase):
                     "{ *a = 1; *b = atoi(getenv(\"UCX_MINOR\")); *c = 0; }\n")
         subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-shared", "-fPIC", "-o", cls.ucp, cls.ucp + ".c"],
                        check=True)
+        # NVML, which vLLM reads the GPUs through (pynvml).
+        nvml = os.path.join(cls.tmp, "libnvidia-ml.so.1")
+        with open(nvml + ".c", "w") as f:
+            f.write("int nvmlInit_v2(void) { return 0; }\n")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-shared", "-fPIC", "-Wl,-soname,libnvidia-ml.so.1",
+                        "-o", nvml, nvml + ".c"], check=True)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, mode="ok", **env):
-        self.log = os.path.join(self.tmp, "log.%s" % self._testMethodName)
+    def start(self, mode="ok", tag="", **env):
+        self.log = os.path.join(self.tmp, "log.%s%s" % (self._testMethodName, tag))
         env = dict(self.env, LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"), **env)
         env.pop("VLLM_NIXL_SIDE_CHANNEL_HOST", None)
         p = subprocess.Popen([sys.executable, "-I", "-c", WORKER, self.log, mode], env=env,
@@ -474,6 +590,132 @@ class NixlPauseResume(unittest.TestCase):
         self.assertIn("not paused", self.ok("nixl-resume"), "the worker died")
 
 
+    def new_id(self, since):
+        """The engine id the resume created: the first new worker's."""
+        ids = [e.split()[1] for e in self.events()[since:] if e.startswith("worker ")]
+        self.assertTrue(ids and ids[0] != "e0", self.events()[since:])
+        return ids[0]
+
+    def test_multiconnector_pull(self):
+        # The NIXL connector is the second child of a MultiConnector, after
+        # a CPU offload connector, on both sides.
+        self.start(MULTI="1", WORKERS="2")
+        self.assertIn("NIXL connector (pull in MultiConnector) released on 2 worker(s)", self.ok("nixl-pause"))
+        self.assertEqual([e for e in self.events() if e.startswith("shutdown")], ["shutdown e0"] * 2)
+        n = len(self.events())
+        out = self.ok("--host", "10.9.8.7", "nixl-resume")
+        new_id = self.new_id(n)
+        self.assertIn("resumed as engine %s, side channel 10.9.8.7:5600" % new_id, out)
+        ev = self.events()[n:]
+        # vLLM's own path: the metadata goes to the MultiConnector, which hands
+        # it to every child; every config carries the new id.
+        self.assertIn("offload-meta", ev)
+        self.assertIn("meta ['%s', '%s']" % (new_id, new_id), ev)
+        self.assertIn("ids " + " ".join([new_id] * 8), ev)
+        self.assertIn("listen 10.9.8.7 %s" % new_id, ev)
+        self.assertEqual(ev[-1], "pause_state UNPAUSED")
+
+    def test_multiconnector_push(self):
+        self.start(MULTI="1", PUSH="1")
+        self.assertIn("NIXL connector (push in MultiConnector) released on 1 worker(s)", self.ok("nixl-pause"))
+        n = len(self.events())
+        self.ok("nixl-resume")
+        new_id = self.new_id(n)
+        ev = self.events()[n:]
+        self.assertIn("writer-start %s" % new_id, ev)
+        self.assertIn("ids " + " ".join([new_id] * 8), ev)
+
+    def test_two_nixl_connectors_refused(self):
+        self.start(MULTI="2")
+        p = self.tool("nixl-pause")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("MultiConnector holds 2 NIXL connectors: only one is handled", p.stdout)
+        self.assertNotIn("pause_state PAUSED_NEW", self.events())  # refused before pausing
+        self.assertFalse([e for e in self.events() if e.startswith("shutdown")], self.events())
+
+    def test_multiconnector_without_nixl(self):
+        self.start(MULTI="offload")
+        self.assertIn("ok no NIXL KV connector", self.ok("nixl-pause"))
+        self.assertIn("ok no NIXL KV connector", self.ok("nixl-resume"))
+        self.assertNotIn("pause_state PAUSED_NEW", self.events())
+
+    def test_push_pause_resume(self):
+        # The writer thread stops before the agent goes, and the worker
+        # (holding the agent) is freed; the resume starts a writer under the
+        # new engine id on every worker.
+        self.start(PUSH="1", WORKERS="2")
+        self.assertEqual(self.events().count("writer-start e0"), 2)
+        self.assertIn("NIXL connector (push) released on 2 worker(s)", self.ok("nixl-pause"))
+        ev = self.events()
+        for x in ("writer-stop e0", "shutdown e0", "freed e0"):
+            self.assertEqual(ev.count(x), 2, ev)
+        self.assertLess(ev.index("writer-stop e0"), ev.index("shutdown e0"), ev)
+        n = len(ev)
+        out = self.ok("nixl-resume")
+        new_id = self.new_id(n)
+        self.assertIn("resumed as engine %s" % new_id, out)
+        ev = self.events()[n:]
+        self.assertEqual(ev.count("writer-start %s" % new_id), 2, ev)
+        self.assertEqual(ev[-1], "pause_state UNPAUSED")
+        # And again: the new writers stop at the next pause.
+        self.ok("nixl-pause")
+        self.assertEqual(self.events().count("writer-stop %s" % new_id), 2)
+        self.ok("nixl-resume")
+
+    def test_push_waits_for_writer_state(self):
+        # Each piece of push state in flight holds the pause until it drains.
+        for attr in ("_sending_transfers", "_recving_metadata", "_push_finished_blocks", "_reg_send_inbox",
+                     "_finished_blocks_inbox", "_deferred_push_inbox"):
+            with self.subTest(attr=attr):
+                self.start("busy", tag=attr, PUSH="1", BUSY_ATTR=attr)
+                self.ok("nixl-pause")
+                ev = self.events()
+                self.assertLess(ev.index("drained"), ev.index("shutdown e0"), ev)
+
+    def test_push_waits_for_scheduler_push_work(self):
+        self.start("pushpending", PUSH="1")
+        self.ok("nixl-pause")
+        ev = self.events()
+        self.assertLess(ev.index("drained"), ev.index("shutdown e0"), ev)
+
+    def test_pull_ignores_push_attributes(self):
+        # A pull worker's in-flight state is what it was: the push checks
+        # are not applied to it (it has none of the push attributes).
+        self.start("busy")
+        self.assertIn("NIXL connector (pull) released", self.ok("nixl-pause"))
+
+    def test_push_writer_that_does_not_stop_fails_the_pause(self):
+        self.start("stuckwriter", PUSH="1")
+        p = self.tool("nixl-pause")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("the NIXL push writer thread did not stop in 5 s", p.stdout)
+        self.assertIn("resuming every pid", p.stderr)
+        ev = self.events()
+        self.assertEqual(ev[-1], "pause_state UNPAUSED", ev)
+        self.assertNotIn("freed e0", ev)  # the writer still holds it
+
+    def test_push_drops_unmatched_decode_registrations(self):
+        # A decode registration no finished prefill matches (its request
+        # aborted here, say) does not hold the pause.
+        self.start("pendingreg", PUSH="1")
+        out = self.ok("nixl-pause")
+        self.assertIn("engine paused, 1 unmatched decode registration(s) dropped, NIXL connector (push)", out)
+        self.ok("nixl-resume")
+
+    def test_push_held_request_prefilled_locally(self):
+        self.start(PUSH="1", LEASE="0.3", HELD="1")
+        self.ok("nixl-pause")
+        time.sleep(0.5)  # longer than a third of the lease
+        self.assertIn("1 request(s) prefilled here", self.ok("nixl-resume"))
+
+    def test_engine_reached_through_nvml(self):
+        # vLLM's engine core at data parallel > 1 uses NVML only: with the
+        # variable, that lookup opens its control socket, and it is paused.
+        self.start(START="nvml", NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1")
+        self.assertIn("released on 1 worker(s)", self.ok("nixl-pause"))
+        self.assertIn("resumed as engine", self.ok("nixl-resume"))
+
+
 # Looks up one driver entry point and allocates nothing, like vLLM's engine
 # core at TP > 1, then waits.
 LOOKUP = r"""
@@ -523,7 +765,9 @@ class ControlSocketOnCudaUse(unittest.TestCase):
 
 class GPUProcessWithoutControlSocket(unittest.TestCase):
     """A vLLM pod's API server maps the library and holds GPU device files
-    but never looks up a CUDA entry point, so it has no control socket.
+    but never looks up a CUDA entry point, so without
+    NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1 it has no control socket (with it,
+    its NVML lookups open one: ControlSocketOnNVMLUse).
     Given both pids, the tool reaches only the engine: it prints the
     engine's reply, nothing for the API server, and exits 0. The agent
     passes the tool only the pids with a control socket and reads its
@@ -561,6 +805,111 @@ class GPUProcessWithoutControlSocket(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("pid=%d nixl %s" % (engine.pid, verb), p.stdout)
             self.assertNotIn("pid=%d " % api.pid, p.stdout)
+
+
+# Reads the GPUs through NVML only, as vLLM's API server, DP coordinator and
+# engine core at data parallel > 1 do: libcuda is not loaded (LOAD_CUDA:
+# loaded, never initialized), then waits.
+NVML_ONLY = r"""
+import ctypes, os, time
+if os.environ.get("LOAD_CUDA"):
+    ctypes.CDLL("libcuda.so.1")
+r = ctypes.CDLL("libnvidia-ml.so.1").nvmlInit_v2()
+print("ready" if r == 0 else "nvmlInit failed: %d" % r, flush=True)
+while True:
+    time.sleep(0.1)
+"""
+
+# A driver that, as the real one, answers CUDA_ERROR_NOT_INITIALIZED (3)
+# before cuInit.
+LAZY_CUDA = r"""
+typedef int CUresult;
+static int inited;
+CUresult cuInit(unsigned f) { (void)f; inited = 1; return 0; }
+CUresult cuGetErrorName(CUresult r, const char **s) { *s = r == 3 ? "CUDA_ERROR_NOT_INITIALIZED" : "stub"; return 0; }
+CUresult cuDeviceGetCount(int *n) { if (!inited) return 3; *n = 1; return 0; }
+CUresult cuDevicePrimaryCtxGetState(int d, unsigned *f, int *a) { (void)d; *f = 0; *a = 1; return inited ? 0 : 3; }
+CUresult cuDevicePrimaryCtxRetain(void **c, int d) { (void)d; *c = (void *)1; return inited ? 0 : 3; }
+CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return inited ? 0 : 3; }
+CUresult cuCtxPushCurrent(void *c) { (void)c; return inited ? 0 : 3; }
+CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return inited ? 0 : 3; }
+CUresult cuCtxSynchronize(void) { return inited ? 0 : 3; }
+"""
+
+
+class ControlSocketOnNVMLUse(unittest.TestCase):
+    """With NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1, a process that only looks up
+    NVML functions (pynvml goes through dlsym) opens its control socket;
+    without it, nothing changes. Such a process then takes part in every
+    suspend step: it must answer each with nothing to do, neither failing
+    on a driver that was never initialized nor loading libcuda itself, and
+    "nixl" with "ok no NIXL KV connector"."""
+
+    @classmethod
+    def setUpClass(cls):
+        NixlPauseResume.setUpClass.__func__(cls)
+        stub = os.path.join(cls.tmp, "lazy_cuda.c")
+        with open(stub, "w") as f:
+            f.write(LAZY_CUDA)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-shared", "-fPIC", "-o",
+                        os.path.join(cls.tmp, "libcuda.so.1"), stub], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def nvml_process(self, **extra):
+        env = dict(self.env, LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
+        env.pop("NVSNAP_GPUSHARE_CTL_ON_CUDA_USE", None)
+        env.update(extra)
+        p = subprocess.Popen([sys.executable, "-I", "-c", NVML_ONLY], env=env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        line = p.stdout.readline().strip()
+        if line != "ready":
+            self.fail("process did not start: %r" % line)
+        time.sleep(0.3)
+        with open("/proc/net/unix") as f:
+            return p.pid, "@nvsnap-gpushare.%d" % p.pid in f.read()
+
+    def ctl(self, pid, cmd):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(30)
+        try:
+            s.connect("\0nvsnap-gpushare.%d" % pid)
+            s.send(cmd.encode() + b"\0")
+            return s.recv(4096).rstrip(b"\0").decode()
+        finally:
+            s.close()
+
+    def libcuda_mapped(self, pid):
+        with open("/proc/%d/maps" % pid) as f:
+            return os.path.join(self.tmp, "libcuda.so.1") in f.read()
+
+    def test_off_by_default(self):
+        self.assertFalse(self.nvml_process()[1])
+
+    def test_on_with_env(self):
+        self.assertTrue(self.nvml_process(NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1")[1])
+
+    def test_suspend_steps_have_nothing_to_do(self):
+        # The steps of a suspend and a resume in place, in the tool's order.
+        steps = (("hold", "ok held"), ("poll", "ok idle 0"), ("step", "ok idle 0"), ("quiesce", "ok quiesced"),
+                 ("release", "ok released 0 mapping(s)"), ("load", "ok loaded 0 allocation(s)"),
+                 ("remap", "ok remapped 0 mapping(s)"), ("resume hold", "ok resumed"), ("open", "ok opened"))
+        for load in ("", "1"):
+            with self.subTest(libcuda_loaded=bool(load)):
+                pid, sock = self.nvml_process(NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1", LOAD_CUDA=load)
+                self.assertTrue(sock)
+                for cmd, want in steps:
+                    rep = self.ctl(pid, cmd)
+                    self.assertTrue(rep.startswith(want), (cmd, rep))
+                self.assertEqual(self.libcuda_mapped(pid), bool(load))
+                p = subprocess.run([os.path.join(self.tmp, "nvsnap-gpu-suspend"), "nixl-pause", str(pid)],
+                                   env=self.env, capture_output=True, text=True, timeout=150)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("pid=%d nixl pause: ok no NIXL KV connector" % pid, p.stdout)
 
 
 if __name__ == "__main__":
