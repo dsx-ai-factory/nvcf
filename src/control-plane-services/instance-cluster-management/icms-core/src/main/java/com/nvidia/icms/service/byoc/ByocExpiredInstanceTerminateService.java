@@ -109,6 +109,7 @@ public class ByocExpiredInstanceTerminateService {
         for (InstanceV2Entity entity : entityAfter) {
             try {
                 instanceV2Repository.update(entity);
+                byocTerminateService.revokeWorkerIdentifiers(entity);
                 expiredInstanceServiceHelper.sendAuditForExpiredInstance(
                         entity, entityBefore.get(entity.getInstanceId()));
 

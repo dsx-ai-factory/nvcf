@@ -188,8 +188,8 @@ public class ClusterTerminateService {
         // Delete entry from cluster
         nvcaClusterRepository.deleteClusterInfo(clusterEntity);
 
-        // A deregistered cluster can no longer authorize any worker.
-        workerIdentifierService.deleteForClusterQuietly(clusterId);
+        // Worker identifiers are kept: the cluster is recreated under the same ID and its active
+        // instances keep running. Instance termination and the identifier TTL clean them up.
 
         // Audit log changes in DB
         populateAuditValuesForDeletingCluster(auditProps, clusterId);

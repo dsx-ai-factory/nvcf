@@ -177,14 +177,15 @@ public class StaleRequestDeletionTask {
             // Validating if all CREATED instances are terminated
             if (areAllCreatedInstancesTerminated(instanceEntityList)) {
 
-                // Delete Instances
+                // Delete Instances. Their worker identifiers go first, keyed from this list: a
+                // lookup by request ID after the deletes would no longer find the instances.
                 instanceEntityList.forEach(entity -> {
+                    workerIdentifierService.deleteForInstanceQuietly(entity.getZone(), entity.getInstanceId());
                     instanceV2Repository.delete(entity, false);
                     deletedInstances.add(entity.getInstanceId());
                 });
 
                 // Delete Request
-                workerIdentifierService.deleteForRequestQuietly(instanceRequestEntity.getRequestId());
                 instanceRequestV2Repository.delete(instanceRequestEntity);
                 deletedRequest.add(instanceRequestEntity.getRequestId());
 

@@ -25,11 +25,14 @@ import lombok.Data;
 /**
  * RFC 7662-style introspection result for a worker token.
  *
- * <p>When {@code active} is true every field except {@code error} is populated. The
- * workload binding ({@code request_id}, {@code function_id}/{@code function_version_id} or
- * {@code task_id}/{@code nca_id}) is resolved from ICMS state for the instance the token
- * was registered against; relying parties MUST compare it with the workload named in the
- * worker's request.</p>
+ * <p>When {@code active} is true, {@code sub}, {@code aud}, {@code iss}, {@code exp},
+ * {@code client_id}, {@code instance_id}, {@code worker_id}, {@code request_id} and
+ * {@code token_type} are set. {@code function_id} and {@code function_version_id} are set for a
+ * function instance, {@code task_id} for a task instance, and {@code nca_id} when the request
+ * carries one; absent fields are omitted. {@code error} is set only when {@code active} is
+ * false. The workload binding is resolved from ICMS state for the instance the token was
+ * registered against; relying parties MUST compare it with the workload named in the worker's
+ * request.</p>
  */
 @Data
 @Builder

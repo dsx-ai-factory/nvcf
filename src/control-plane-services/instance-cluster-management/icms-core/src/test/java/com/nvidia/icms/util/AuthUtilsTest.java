@@ -89,6 +89,8 @@ class AuthUtilsTest {
         assertNull(AuthUtils.workerSubjectNamespace("system:serviceaccount:ns:nvcf-worker-inst-1"));
         assertNull(AuthUtils.workerSubjectNamespace("system:serviceaccount:ns:nvca"));
         assertNull(AuthUtils.workerSubjectNamespace("system:serviceaccount::nvcf-worker"));
+        assertNull(AuthUtils.workerSubjectNamespace("system:serviceaccount:   :nvcf-worker"));
+        assertFalse(AuthUtils.isValidWorkerPsatSubject("system:serviceaccount:   :nvcf-worker"));
         assertNull(AuthUtils.workerSubjectNamespace("system:serviceaccount:a:b:nvcf-worker"));
         assertNull(AuthUtils.workerSubjectNamespace("spiffe://x/worker/y"));
         assertFalse(AuthUtils.isValidWorkerPsatSubject(null));

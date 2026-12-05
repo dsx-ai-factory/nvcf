@@ -246,6 +246,7 @@ public class ByocTerminateService {
         try {
             updateInstanceEntityState(instanceEntity, MISSING_CLUSTER_INFO_ERROR_LOG);
             instanceV2Repository.update(instanceEntity);
+            revokeWorkerIdentifiers(instanceEntity);
 
             String errMsg = String.format(
                     "%s instance having BYOC resource provider but can "
@@ -294,9 +295,16 @@ public class ByocTerminateService {
         instanceEntity.setErrorLog(errorLog);
         // Instance is terminated by SIS either for unhealthy cloud, missing cluster info, or expired instance
         instanceEntity.setErrorSource(ICMS_ERROR_SOURCE);
+        return instanceEntity;
+    }
+
+    /**
+     * Drops the worker identifiers of an instance. Callers run it only after the termination is
+     * persisted, so a failed publish or update does not leave a running worker without them.
+     */
+    public void revokeWorkerIdentifiers(InstanceV2Entity instanceEntity) {
         workerIdentifierService.deleteForInstanceQuietly(
                 instanceEntity.getZone(), instanceEntity.getInstanceId());
-        return instanceEntity;
     }
 
     @Observed

@@ -591,7 +591,7 @@ CREATE TABLE IF NOT EXISTS test.worker_identifiers (
     sub         text,
     namespace   text,
     sa_uid      text,
-    identifiers list<frozen<test.worker_identifier>>,
+    identifiers frozen<list<frozen<test.worker_identifier>>>,
     PRIMARY KEY (cluster_id, instance_id)
 );
 

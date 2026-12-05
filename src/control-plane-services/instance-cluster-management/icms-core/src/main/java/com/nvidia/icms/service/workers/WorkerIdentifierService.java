@@ -35,8 +35,9 @@ import org.springframework.stereotype.Service;
 /**
  * Stores and resolves the per-instance worker identity set registered by NVCA.
  *
- * <p>Rows are written with a TTL that every accepted status update refreshes, so identities
- * of instances that vanish without a terminal update age out. Lifecycle hooks (request close,
+ * <p>Rows are written with a TTL that every accepted status update carrying {@code workerAuth}
+ * refreshes (NVCA sends it on every starting or running status), so identities of instances
+ * that vanish without a terminal update age out. Lifecycle hooks (request close,
  * purge, cluster deregistration) call the {@code *Quietly} methods, which never propagate
  * repository failures into the primary operation.</p>
  */
@@ -58,11 +59,7 @@ public class WorkerIdentifierService {
      *         subject in {@code namespace}
      */
     public void storeWorkerIdentifiers(String clusterId, String instanceId, WorkerAuth workerAuth) {
-        String expectedSub = WorkerAuth.expectedSubject(workerAuth.getNamespace());
-        if (!expectedSub.equals(workerAuth.getSub())) {
-            throw new IcmsBadRequestException(
-                    "workerAuth.sub must be the worker ServiceAccount subject in workerAuth.namespace");
-        }
+        validateWorkerAuth(workerAuth);
 
         List<WorkerIdentifierUdt> identifiers = workerAuth.getWorkerIdentifiers().stream()
                 .map(wi -> WorkerIdentifierUdt.builder()
@@ -85,6 +82,21 @@ public class WorkerIdentifierService {
         workerIdentifierRepository.saveWithTtl(record, IDENTIFIER_TTL);
         log.debug("Stored {} worker identifiers for cluster={} instance={}",
                 identifiers.size(), clusterId, instanceId);
+    }
+
+    /**
+     * Checks that {@code sub} is the fixed worker ServiceAccount subject in {@code namespace}.
+     * Callers run it before they persist the status update that carries the identities, so a
+     * bad request never leaves an applied update behind.
+     *
+     * @throws IcmsBadRequestException when the subject does not match
+     */
+    public void validateWorkerAuth(WorkerAuth workerAuth) {
+        String expectedSub = WorkerAuth.expectedSubject(workerAuth.getNamespace());
+        if (!expectedSub.equals(workerAuth.getSub())) {
+            throw new IcmsBadRequestException(
+                    "workerAuth.sub must be the worker ServiceAccount subject in workerAuth.namespace");
+        }
     }
 
     public Optional<WorkerIdentifierRecord> findWorkerIdentifiers(
@@ -120,16 +132,16 @@ public class WorkerIdentifierService {
         if (requestId == null) {
             return;
         }
+        List<InstanceV2Entity> instances;
         try {
-            List<InstanceV2Entity> instances = instanceV2Repository.findInstancesByRequestId(requestId);
-            for (InstanceV2Entity instance : instances) {
-                if (instance.getZone() != null && instance.getInstanceId() != null) {
-                    workerIdentifierRepository.deleteByClusterIdAndInstanceId(
-                            instance.getZone(), instance.getInstanceId());
-                }
-            }
+            instances = instanceV2Repository.findInstancesByRequestId(requestId);
         } catch (Exception e) {
             log.warn("Worker identifier cleanup for request={} failed", requestId, e);
+            return;
+        }
+        // One failed delete does not stop the cleanup of the other instances of the request.
+        for (InstanceV2Entity instance : instances) {
+            deleteForInstanceQuietly(instance.getZone(), instance.getInstanceId());
         }
     }
 

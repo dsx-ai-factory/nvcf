@@ -31,6 +31,7 @@ import java.text.ParseException;
 import java.util.List;
 import java.util.stream.Collectors;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -143,7 +144,11 @@ public class AuthUtils {
         if (sep <= 0 || sep != rest.lastIndexOf(':')) {
             return null;
         }
-        return WORKER_SA_NAME.equals(rest.substring(sep + 1)) ? rest.substring(0, sep) : null;
+        String namespace = rest.substring(0, sep);
+        if (StringUtils.isBlank(namespace) || !WORKER_SA_NAME.equals(rest.substring(sep + 1))) {
+            return null;
+        }
+        return namespace;
     }
 
     /**

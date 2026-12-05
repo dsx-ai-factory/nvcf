@@ -28,6 +28,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.nvidia.icms.outbound.cassandra.instance.InstanceV2Repository;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceInternalState;
+import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
@@ -44,6 +46,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -269,6 +273,52 @@ class WorkerTokenVerificationServiceTest {
     }
 
     @Test
+    void verify_terminatedInstanceWithLeftoverIdentifiers_returnsInactive() {
+        stubBaseActive(psatJwt(SA_SUB, NAMESPACE, POD_NAME, POD_UID, "nvcf-worker", SA_UID));
+        stubWorkerRecordBySaUid(record(SA_SUB, NAMESPACE, SA_UID, POD_NAME, POD_UID));
+        InstanceV2Entity terminated = instance(CLUSTER_ID);
+        terminated.setInstanceStateName(SpotInstanceInternalState.TERMINATED);
+        when(instanceV2Repository.findInstanceById(INSTANCE_ID)).thenReturn(Optional.of(terminated));
+
+        var outcome = service.verify("tok");
+
+        assertFalse(outcome.isActive());
+        assertTrue(outcome.getErrorMessage().contains("instance is terminated"));
+        verify(instanceRequestV2Repository, never()).findRequestById(any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotInstanceRequestState.class, names = {"CLOSED", "CANCELED"})
+    void verify_closedRequestWithLeftoverIdentifiers_returnsInactive(SpotInstanceRequestState state) {
+        stubBaseActive(psatJwt(SA_SUB, NAMESPACE, POD_NAME, POD_UID, "nvcf-worker", SA_UID));
+        stubWorkerRecordBySaUid(record(SA_SUB, NAMESPACE, SA_UID, POD_NAME, POD_UID));
+        when(instanceV2Repository.findInstanceById(INSTANCE_ID))
+                .thenReturn(Optional.of(instance(CLUSTER_ID)));
+        when(instanceRequestV2Repository.findRequestById(REQUEST_ID))
+                .thenReturn(Optional.of(InstanceRequestV2Entity.builder()
+                        .requestId(REQUEST_ID).ncaId("nca-1").state(state).functionId(FUNCTION_ID).build()));
+
+        var outcome = service.verify("tok");
+
+        assertFalse(outcome.isActive());
+        assertTrue(outcome.getErrorMessage().contains("request is " + state.name().toLowerCase()));
+    }
+
+    @Test
+    void verify_shuttingDownInstance_staysActive() {
+        stubBaseActive(psatJwt(SA_SUB, NAMESPACE, POD_NAME, POD_UID, "nvcf-worker", SA_UID));
+        stubWorkerRecordBySaUid(record(SA_SUB, NAMESPACE, SA_UID, POD_NAME, POD_UID));
+        InstanceV2Entity draining = instance(CLUSTER_ID);
+        draining.setInstanceStateName(SpotInstanceInternalState.SHUTTING_DOWN);
+        when(instanceV2Repository.findInstanceById(INSTANCE_ID)).thenReturn(Optional.of(draining));
+        when(instanceRequestV2Repository.findRequestById(REQUEST_ID))
+                .thenReturn(Optional.of(InstanceRequestV2Entity.builder().requestId(REQUEST_ID).ncaId("nca-1")
+                        .state(SpotInstanceRequestState.ACTIVE).functionId(FUNCTION_ID).build()));
+
+        assertTrue(service.verify("tok").isActive(), "a draining worker keeps verifying");
+    }
+
+    @Test
     void verify_taskRequest_returnsTaskBinding() {
         UUID taskId = UUID.randomUUID();
         stubBaseActive(psatJwt(SA_SUB, NAMESPACE, POD_NAME, POD_UID, "nvcf-worker", SA_UID));
@@ -370,6 +420,7 @@ class WorkerTokenVerificationServiceTest {
                     .thenReturn(Optional.of(InstanceRequestV2Entity.builder()
                             .requestId(REQUEST_ID)
                             .ncaId("nca-1")
+                            .state(SpotInstanceRequestState.ACTIVE)
                             .functionId(FUNCTION_ID)
                             .functionVersionId(FUNCTION_VERSION_ID)
                             .build()));
@@ -381,6 +432,7 @@ class WorkerTokenVerificationServiceTest {
         instance.setInstanceId(INSTANCE_ID);
         instance.setRequestId(REQUEST_ID);
         instance.setZone(zone);
+        instance.setInstanceStateName(SpotInstanceInternalState.RUNNING);
         return instance;
     }
 

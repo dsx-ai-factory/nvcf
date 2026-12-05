@@ -131,14 +131,44 @@ public class InstanceUpdateService {
      * On terminal status: always clean up (even if workerAuth is absent).
      * On non-terminal status: store only if workerAuth is present; no-op otherwise.
      */
-    private void handleWorkerAuth(
-            SpotInstanceStatusUpdateRequest request, String instanceId, String clientId) {
+    private void handleWorkerAuth(SpotInstanceStatusUpdateRequest request, String instanceId,
+            String callerClusterId, String storedZone) {
         if (isInstanceTerminated(request.getStatus())) {
-            workerIdentifierService.deleteWorkerIdentifiers(clientId, instanceId);
+            workerIdentifierService.deleteWorkerIdentifiers(
+                    terminalIdentifierClusterId(request, callerClusterId, storedZone), instanceId);
         } else if (request.getWorkerAuth() != null) {
-            workerIdentifierService.storeWorkerIdentifiers(clientId, instanceId,
+            workerIdentifierService.storeWorkerIdentifiers(
+                    workerIdentifierClusterId(request, callerClusterId), instanceId,
                     request.getWorkerAuth());
         }
+    }
+
+    /**
+     * Terminal cleanup removes the identifiers where they were stored: under the stored zone of
+     * an existing instance. A service caller's terminal report is not checked against that zone
+     * (an already terminated instance skips zone validation), so its placement is used only for
+     * an instance that did not exist.
+     */
+    private static String terminalIdentifierClusterId(SpotInstanceStatusUpdateRequest request,
+            String callerClusterId, String storedZone) {
+        if (AuthUtils.isClusterPrincipal()) {
+            return callerClusterId;
+        }
+        return storedZone != null ? storedZone : workerIdentifierClusterId(request, callerClusterId);
+    }
+
+    /**
+     * Worker tokens are verified against the cluster the instance is placed on, so identifiers
+     * are keyed by that cluster. For a service caller that is the validated placement zone (its
+     * client ID need not be the cluster ID). A cluster principal always writes under its own
+     * cluster ID: the ownership check ties its existing and new instances to that ID.
+     */
+    private static String workerIdentifierClusterId(
+            SpotInstanceStatusUpdateRequest request, String callerClusterId) {
+        if (AuthUtils.isClusterPrincipal()) {
+            return callerClusterId;
+        }
+        return request.getPlacement().getAvailabilityZone();
     }
 
     /**
@@ -146,35 +176,74 @@ public class InstanceUpdateService {
      * {@code instanceRequestId} are caller-supplied path variables, so for cluster principals
      * (NVCA over cluster OIDC/PSAT or a cluster API key) the instance, when it already exists,
      * must belong to the addressed request and be placed on the caller's cluster; a not yet
-     * registered instance is accepted only when the request targets the caller's cluster.
+     * registered instance must be placed on the caller's cluster and is accepted when the request
+     * targets that cluster, or when the request has no target clusters (then any registered
+     * cluster may run it, as fan-out does).
      * Control-plane service identities (managed NVCF) are not subject to this check.
+     *
+     * @param placement the placement resolved by placement validation for this update
+     * @return the caller's registered cluster ID for a cluster principal, else {@code clientId}
      */
-    void assertCallerOwnsInstance(String clientId, String clusterName,
-            InstanceRequestV2Entity request, String instanceId) {
+    String assertCallerOwnsInstance(String clientId, InstanceRequestV2Entity request, String instanceId,
+            SpotInstanceStatusUpdateRequest.InstancePlacement placement) {
         if (!AuthUtils.isClusterPrincipal()) {
-            return;
+            return clientId;
         }
+        Optional<ClusterEntity> callerCluster = registeredCluster(clientId);
+        String callerClusterId = callerClusterId(clientId, callerCluster);
         Optional<InstanceV2Entity> instance =
                 instanceV2Repository.findInstanceByCustomerAndId(request.getCustomer(), instanceId);
         if (instance.isPresent()) {
             InstanceV2Entity existing = instance.get();
             if (!request.getRequestId().equals(existing.getRequestId())
-                    || !clientId.equals(existing.getZone())) {
+                    || !callerClusterId.equals(existing.getZone())) {
                 log.warn("Cluster {} attempted to update instance {} of request {} (zone={}, request={})",
-                        clientId, instanceId, request.getRequestId(), existing.getZone(),
+                        callerClusterId, instanceId, request.getRequestId(), existing.getZone(),
                         existing.getRequestId());
                 throw new IcmsForbiddenException("instance is not owned by the calling cluster");
             }
-            return;
+            return callerClusterId;
         }
         Set<String> targets = request.getClusters();
-        if (targets != null && !targets.isEmpty()
-                && !targets.contains(clientId)
-                && (clusterName == null || !targets.contains(clusterName))) {
+        String clusterName = callerCluster.map(ClusterEntity::getClusterName).orElse(null);
+        if (targets != null && !targets.isEmpty() && !targets.contains(callerClusterId)
+                && !isTargetedByName(targets, clusterName)) {
             log.warn("Cluster {} attempted to register instance {} for request {} targeted at {}",
-                    clientId, instanceId, request.getRequestId(), targets);
+                    callerClusterId, instanceId, request.getRequestId(), targets);
             throw new IcmsForbiddenException("request is not targeted at the calling cluster");
         }
+        // The new instance is stored under the placement zone; a zone other than the caller's
+        // cluster would leave an instance the caller can never update or terminate.
+        String placementZone = placement == null ? null : placement.getAvailabilityZone();
+        if (!callerClusterId.equals(placementZone)) {
+            log.warn("Cluster {} attempted to register instance {} for request {} on zone {}",
+                    callerClusterId, instanceId, request.getRequestId(), placementZone);
+            throw new IcmsForbiddenException("instance is not placed on the calling cluster");
+        }
+        return callerClusterId;
+    }
+
+    /**
+     * The name the authenticated cluster is registered under. A target match by name uses this,
+     * never the placement zone of the payload, which the caller chooses.
+     */
+    private static boolean isTargetedByName(Set<String> targets, String clusterName) {
+        // Immutable sets reject contains(null), and a cluster without a registered name has no name to match.
+        return clusterName != null && targets.contains(clusterName);
+    }
+
+    /**
+     * The cluster a cluster principal is registered as. A legacy OAuth cluster authenticates with
+     * its OAuth client ID while its cluster ID is derived from that ID, so the lookup also tries
+     * the derived ID, as placement validation does.
+     */
+    private Optional<ClusterEntity> registeredCluster(String clientId) {
+        return clusterRepository.getClusterInfoByClusterId(clientId, true);
+    }
+
+    /** The registered cluster ID of a cluster principal, or its client ID when none is registered. */
+    private static String callerClusterId(String clientId, Optional<ClusterEntity> callerCluster) {
+        return callerCluster.map(ClusterEntity::getClusterId).orElse(clientId);
     }
 
     public static SpotInstanceStatusUpdateRequest ignoreSensitiveInformation(
@@ -250,15 +319,23 @@ public class InstanceUpdateService {
                 "Cannot find request with id " + instanceRequestId));
 
         // Cluster principals may only address instances of requests placed on their cluster.
-        assertCallerOwnsInstance(clientId, clusterName, instanceRequestEntity, instanceId);
+        String callerClusterId = assertCallerOwnsInstance(clientId, instanceRequestEntity, instanceId,
+                instanceStatusUpdateRequest.getPlacement());
+
+        // Worker identities are validated before the update is applied: a bad workerAuth must
+        // fail the request without leaving the status update itself persisted.
+        if (!isInstanceTerminated(instanceStatusUpdateRequest.getStatus())
+                && instanceStatusUpdateRequest.getWorkerAuth() != null) {
+            workerIdentifierService.validateWorkerAuth(instanceStatusUpdateRequest.getWorkerAuth());
+        }
 
         // Handling terminated state update irrespective of request state
         if (isInstanceTerminated(instanceStatusUpdateRequest.getStatus())) {
-            handleInstanceTerminationUpdate(instanceStatusUpdateRequest, instanceId, auditProps,
-                    instanceRequestEntity, cloudProvider, resourceProvider,
+            String storedZone = handleInstanceTerminationUpdate(instanceStatusUpdateRequest,
+                    instanceId, auditProps, instanceRequestEntity, cloudProvider, resourceProvider,
                     clusterName);
             // Only an accepted terminal update drops the worker identity set.
-            handleWorkerAuth(instanceStatusUpdateRequest, instanceId, clientId);
+            handleWorkerAuth(instanceStatusUpdateRequest, instanceId, callerClusterId, storedZone);
             return;
         }
 
@@ -269,7 +346,7 @@ public class InstanceUpdateService {
                         auditProps, cloudProvider,
                         resourceProvider, clusterName);
                 // Only an accepted update registers worker identities.
-                handleWorkerAuth(instanceStatusUpdateRequest, instanceId, clientId);
+                handleWorkerAuth(instanceStatusUpdateRequest, instanceId, callerClusterId, null);
             }
             case CLOSED -> handelInstanceUpdateForClosedRequest(instanceRequestEntity, instanceId,
                                                                 instanceStatusUpdateRequest, cloudProvider);
@@ -650,8 +727,9 @@ public class InstanceUpdateService {
         throw new IcmsBadRequestException(errMsg);
     }
 
-    // Handles terminated state update irrespective of requestState
-    private void handleInstanceTerminationUpdate(
+    // Handles terminated state update irrespective of requestState. Returns the zone of the stored
+    // instance, or null when the instance did not exist and a terminated entry was inserted.
+    private String handleInstanceTerminationUpdate(
             @NotNull SpotInstanceStatusUpdateRequest instanceStatusUpdateRequest,
             @NotNull String instanceId,
             @NotNull Map<String, Object> auditProps,
@@ -669,7 +747,7 @@ public class InstanceUpdateService {
         if (optionalInstanceEntity.isEmpty()) {
             insertTerminatedState(instanceStatusUpdateRequest, instanceId, auditProps,
                     instanceRequestEntity, cloudProvider, resourceProvider, clusterName);
-            return;
+            return null;
         }
 
         InstanceV2Entity instanceEntity = optionalInstanceEntity.get();
@@ -682,7 +760,7 @@ public class InstanceUpdateService {
         if (isInstanceAlreadyTerminated(instanceEntity)) {
             log.info("InstanceId {}: Instance is already marked as terminated, status-code: {}",
                     instanceId, instanceEntity.getRequestStatusCode());
-            return;
+            return instanceEntity.getZone();
         }
 
         validateRequestId(instanceEntity, instanceRequestEntity, instanceStatusUpdateRequest, cloudProvider);
@@ -711,6 +789,7 @@ public class InstanceUpdateService {
         sendGpuUsageEventForTerminatedInstance(instanceEntity);
 
         sendAuditEventForInstanceStateUpdate(auditProps, instanceEntity, entityBefore);
+        return instanceEntity.getZone();
     }
 
     private void sendGpuUsageEventForTerminatedInstance(InstanceV2Entity entity) {

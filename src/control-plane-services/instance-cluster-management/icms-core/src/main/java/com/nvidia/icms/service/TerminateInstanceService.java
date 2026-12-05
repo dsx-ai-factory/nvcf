@@ -531,10 +531,13 @@ public class TerminateInstanceService {
             throw e;
         }
 
-        sendAuditEvents(auditProps, entitiesBefore, entitiesAfter);
-        // Sending event for terminating an instance request.
-        sendRequestStateChangeEvent(instanceRequestEntitySet, customer, resourceProvider);
-        requestIdsForTermination.forEach(workerIdentifierService::deleteForRequestQuietly);
+        try {
+            sendAuditEvents(auditProps, entitiesBefore, entitiesAfter);
+            // Sending event for terminating an instance request.
+            sendRequestStateChangeEvent(instanceRequestEntitySet, customer, resourceProvider);
+        } finally {
+            requestIdsForTermination.forEach(workerIdentifierService::deleteForRequestQuietly);
+        }
     }
 
     public void updateRequestStateToClosedFromAsyncTerminateTask(
@@ -559,9 +562,12 @@ public class TerminateInstanceService {
             throw e;
         }
 
-        // Sending event for terminating an instance request.
-        sendRequestStateChangeEventForAsyncTerminateTask(instanceRequestEntity);
-        workerIdentifierService.deleteForRequestQuietly(instanceRequestEntity.getRequestId());
+        try {
+            // Sending event for terminating an instance request.
+            sendRequestStateChangeEventForAsyncTerminateTask(instanceRequestEntity);
+        } finally {
+            workerIdentifierService.deleteForRequestQuietly(instanceRequestEntity.getRequestId());
+        }
     }
 
     private void sendAuditEvents(

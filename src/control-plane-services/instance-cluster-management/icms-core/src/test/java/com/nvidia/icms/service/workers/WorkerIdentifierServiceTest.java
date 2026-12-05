@@ -167,6 +167,36 @@ class WorkerIdentifierServiceTest {
     }
 
     @Test
+    void deleteForRequestQuietly_continuesAfterAFailedDelete() {
+        var a = new InstanceV2Entity();
+        a.setInstanceId("i-a");
+        a.setZone("cl-a");
+        var b = new InstanceV2Entity();
+        b.setInstanceId("i-b");
+        b.setZone("cl-b");
+        when(instanceV2Repository.findInstancesByRequestId("req")).thenReturn(List.of(a, b));
+        doThrow(new IcmsInternalServerException("db down"))
+                .when(workerIdentifierRepository).deleteByClusterIdAndInstanceId("cl-a", "i-a");
+
+        service.deleteForRequestQuietly("req");
+
+        verify(workerIdentifierRepository).deleteByClusterIdAndInstanceId("cl-b", "i-b");
+    }
+
+    @Test
+    void validateWorkerAuth_subNotMatchingNamespace_rejectedWithoutWrites() {
+        var auth = WorkerAuth.builder()
+                .sub("system:serviceaccount:other-ns:nvcf-worker")
+                .namespace("inst-ns")
+                .saUid("sa-uid")
+                .workerIdentifiers(List.of())
+                .build();
+
+        assertThrows(IcmsBadRequestException.class, () -> service.validateWorkerAuth(auth));
+        org.mockito.Mockito.verifyNoInteractions(workerIdentifierRepository);
+    }
+
+    @Test
     void deleteForRequestQuietly_swallowsRepositoryErrors() {
         when(instanceV2Repository.findInstancesByRequestId("req"))
                 .thenThrow(new IcmsInternalServerException("db down"));
