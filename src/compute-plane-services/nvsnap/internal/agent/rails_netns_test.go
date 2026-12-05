@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1009,4 +1010,126 @@ func (r *orderRuntime) FindContainerByPod(_ context.Context, _, _, name string) 
 	r.asked = append(r.asked, name)
 	return &runtime.ContainerInfo{Name: name, PID: uint32(r.proc.pid), ID: r.proc.container, //nolint:gosec // a test pid
 		Labels: map[string]string{"io.kubernetes.pod.uid": r.podUID}}, nil
+}
+
+// A source node where a pod of the restoring pod's namespace is scheduled
+// but not serving yet (its sandbox still starting) is asked again, within
+// railsPodSourceWait, before the fetch falls through: on a fresh restore
+// the source's tenant pod is often a placeholder admitted moments before.
+func TestFetchOverRails_PodNICsAsksAStartingSourceAgain(t *testing.T) {
+	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
+	railsPodSourceWait, railsPodSourceRetry = 300*time.Millisecond, 50*time.Millisecond
+	peerURL, id, _ := newPeerAgent(t)
+	var asked atomic.Int32
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			asked.Add(1)
+			http.Error(w, "no running pod on this node holds nvidia.com/mlnxnics in the checkpoint's tenant scope", http.StatusConflict)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer src.Close()
+	starting := nicWorker("prefill-src", "node-A", 4, corev1.PodPending)
+	c := newRailsCluster(t,
+		nicNode("receiver-node", 4), nicNode("node-A", 4),
+		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), starting)
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pod := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
+	ctx := withRailsPod(t.Context(), pod)
+	start := time.Now()
+	err := a.fetchOverRails(ctx, id, local, []peerInfo{{NodeName: "node-A", AgentURL: src.URL}})
+	if !errors.Is(err, errRailsNoNICs) {
+		t.Errorf("err %v, want the fall-through once the wait is over", err)
+	}
+	if n := asked.Load(); n < 3 {
+		t.Errorf("asked the source %d times, want it asked again while its tenant pod starts", n)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("waited %s, want about %s", d, railsPodSourceWait)
+	}
+}
+
+// Of the nodes holding the checkpoint, one running a pod of the restoring
+// pod's namespace comes first: only it can serve from a pod's NICs.
+func TestRailsSources_PrefersANodeWithATenantPod(t *testing.T) {
+	has, id, _ := newPeerAgent(t)
+	other := nicWorker("other-tenant", "node-other", 4, corev1.PodRunning)
+	other.Namespace = "someone-else"
+	c := newRailsCluster(t, nicWorker("prefill-src", "node-tenant", 4, corev1.PodRunning), other)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails.MaxSources = 1
+	pod := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
+	ctx := withRailsPod(t.Context(), pod)
+	peers := []peerInfo{{NodeName: "node-plain", AgentURL: has}, {NodeName: "node-other", AgentURL: has}, {NodeName: "node-tenant", AgentURL: has}}
+	got, _ := a.railsSources(ctx, id, peers, a.log.WithField("t", "tenant"))
+	if strings.Join(got, ",") != "node-tenant" {
+		t.Errorf("sources %v, want node-tenant", got)
+	}
+	// Without a restoring pod (not a pod-NIC fetch): catalog order.
+	got, _ = a.railsSources(t.Context(), id, peers, a.log.WithField("t", "plain"))
+	if strings.Join(got, ",") != "node-plain" {
+		t.Errorf("sources %v, want node-plain", got)
+	}
+}
+
+// A source node whose tenant pod is Ready and did not serve is not asked
+// again: being asked again will not change its answer.
+func TestFetchOverRails_PodNICsDoesNotWaitOnAReadySource(t *testing.T) {
+	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
+	railsPodSourceWait, railsPodSourceRetry = 2*time.Second, 50*time.Millisecond
+	peerURL, id, _ := newPeerAgent(t)
+	var asked atomic.Int32
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			asked.Add(1)
+			http.Error(w, "the capture belongs to another tenant scope", http.StatusConflict)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer src.Close()
+	ready := nicWorker("prefill-src", "node-A", 4, corev1.PodRunning)
+	ready.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Ready: true}}
+	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
+		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), ready)
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
+	_ = a.fetchOverRails(ctx, id, local, []peerInfo{{NodeName: "node-A", AgentURL: src.URL}})
+	if n := asked.Load(); n != 1 {
+		t.Errorf("asked %d times, want once", n)
+	}
+}
+
+// A node fetching for itself stays last behind any other node, tenant or
+// not, and is taken only alone.
+func TestRailsSources_BusyNodeStaysLastWithTenantRanking(t *testing.T) {
+	has, id, _ := newPeerAgent(t)
+	busy := fetchPodReading("f1", corev1.PodRunning)
+	busy.Labels[railsLabelFor] = "node-busy"
+	c := newRailsCluster(t, busy, nicWorker("prefill-src", "node-busy", 4, corev1.PodRunning))
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.config.Rails.MaxSources = 2
+	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
+	peers := []peerInfo{{NodeName: "node-busy", AgentURL: has}, {NodeName: "node-plain", AgentURL: has}}
+	got, _ := a.railsSources(ctx, id, peers, a.log.WithField("t", "busy"))
+	if strings.Join(got, ",") != "node-plain" {
+		t.Errorf("sources %v, want node-plain only", got)
+	}
 }

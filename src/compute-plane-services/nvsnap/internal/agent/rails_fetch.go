@@ -497,20 +497,37 @@ func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []p
 		seen[p.NodeName] = true
 		candidates = append(candidates, p)
 	}
-	rank := func(p peerInfo) int {
-		switch v := railsLabelValue(p.NodeName); {
-		case fetching[v]:
-			return 2
-		case serving[v]:
-			return 0
-		default:
-			return 1
+	// Over pod NICs only a node with a pod of the restoring pod's
+	// namespace can serve: those come first.
+	tenant := map[string]bool{}
+	if pod := railsPodFrom(ctx); a.config.Rails.podNICs() && pod != nil {
+		names := make([]string, len(candidates))
+		for i, p := range candidates {
+			names[i] = p.NodeName
 		}
+		for _, n := range a.tenantPodNodes(ctx, pod, names, false) {
+			tenant[n] = true
+		}
+	}
+	const busy = 100 // a node fetching for itself: last, and only alone
+	rank := func(p peerInfo) int {
+		v := railsLabelValue(p.NodeName)
+		if fetching[v] {
+			return busy
+		}
+		r := 1
+		if serving[v] {
+			r = 0
+		}
+		if len(tenant) > 0 && !tenant[p.NodeName] {
+			r += 10
+		}
+		return r
 	}
 	slices.SortStableFunc(candidates, func(x, y peerInfo) int { return rank(x) - rank(y) })
 	limit := a.config.Rails.maxSources()
 	for _, p := range candidates {
-		if len(sources) == limit || (len(sources) > 0 && rank(p) == 2) {
+		if len(sources) == limit || (len(sources) > 0 && rank(p) == busy) {
 			break
 		}
 		m, err := railsPeerManifest(ctx, p.AgentURL, checkpointID)
@@ -859,25 +876,26 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 	return pod
 }
 
-// fetchOverPodNICs copies checkpointID in pod's network namespace from
-// servers in pods of the source nodes. done is false when no source node
-// could serve from a pod: the caller tries its rails pods.
-func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpointID, localDir string, sources []string, peers []peerInfo,
-	timeout time.Duration, log *logrus.Entry) (done bool, err error) {
-	agentOf := map[string]string{}
-	for _, p := range peers {
-		if _, ok := agentOf[p.NodeName]; !ok {
-			agentOf[p.NodeName] = p.AgentURL
-		}
-	}
-	// The servers cap it at what a fetch of the checkpoint may take
-	// (podServeLimit); this is what this fetch may need.
-	until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
-	// The source nodes' agents in parallel: one that has no pod of the
-	// scope answers at once; one starting a server answers when it listens.
-	got := make([]string, len(sources))
+// railsPodSourceWait bounds how long a destination asks again a source
+// node whose pod of its namespace is starting; railsPodSourceRetry is the
+// pause between asks. Variables for tests. On a cluster of GB300 nodes a
+// placeholder's sandbox was up within about a minute of its admission
+// (2026-12-05: sources answered 7 min after the first ask only because
+// their pods were not scheduled; scheduled ones answered at once); an HTTP
+// copy of a prefill rank took 1.5-2.5 min.
+var (
+	railsPodSourceWait  = 2 * time.Minute
+	railsPodSourceRetry = 10 * time.Second
+)
+
+// askPodServes asks the agents of nodes, in parallel, for a server of
+// checkpointID in a pod of theirs; it returns the addresses got and their
+// nodes. One that has no pod of the scope answers at once; one starting a
+// server answers when it listens.
+func askPodServes(ctx context.Context, agentOf map[string]string, nodes []string, checkpointID string, until time.Time, log *logrus.Entry) (addrs, served []string) {
+	got := make([]string, len(nodes))
 	var wg sync.WaitGroup
-	for i, node := range sources {
+	for i, node := range nodes {
 		base := agentOf[node]
 		if base == "" {
 			continue
@@ -896,18 +914,92 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 		}()
 	}
 	wg.Wait()
-	var addrs, nodes []string
 	for i, addr := range got {
 		if addr != "" {
 			addrs = append(addrs, addr)
-			nodes = append(nodes, sources[i])
+			served = append(served, nodes[i])
 		}
 	}
-	if len(addrs) == 0 {
-		// The destination enters its pod only with a source to read from.
-		log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
-			Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
-		return false, nil
+	return addrs, served
+}
+
+// tenantPodNodes returns those of nodes where a pod of pod's namespace that
+// holds the NIC resource is scheduled and has not ended: a node that may
+// serve from a pod's NICs, now or once that pod has started. With
+// starting, only a pod not Ready yet counts: one that is Ready and did not
+// serve will not serve on being asked again. The namespace stands for the
+// tenant scope here; the source checks the scope itself.
+func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []string, starting bool) []string {
+	if a.kubeClient == nil || pod == nil || len(nodes) == 0 {
+		return nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(lctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	res := corev1.ResourceName(a.config.Rails.NICResource)
+	has := map[string]bool{}
+	for i := range list.Items {
+		p := &list.Items[i]
+		if p.Spec.NodeName == "" || (p.UID == pod.UID && p.Name == pod.Name) || podEnded(p) || p.DeletionTimestamp != nil || podResourceRequest(p, res) < 1 {
+			continue
+		}
+		if starting && podReady(p) {
+			continue
+		}
+		has[p.Spec.NodeName] = true
+	}
+	var out []string
+	for _, n := range nodes {
+		if has[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// fetchOverPodNICs copies checkpointID in pod's network namespace from
+// servers in pods of the source nodes. done is false when no source node
+// could serve from a pod: the caller tries its rails pods.
+func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpointID, localDir string, sources []string, peers []peerInfo,
+	timeout time.Duration, log *logrus.Entry) (done bool, err error) {
+	agentOf := map[string]string{}
+	for _, p := range peers {
+		if _, ok := agentOf[p.NodeName]; !ok {
+			agentOf[p.NodeName] = p.AgentURL
+		}
+	}
+	// The servers cap it at what a fetch of the checkpoint may take
+	// (podServeLimit); this is what this fetch may need.
+	until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
+	// A source node whose pod of the restoring pod's namespace is still
+	// starting (a placeholder admitted moments before, its sandbox not up)
+	// is asked again for up to railsPodSourceWait: a copy over HTTP takes
+	// longer than that wait.
+	asking := sources
+	deadline := time.Now().Add(railsPodSourceWait)
+	var addrs, nodes []string
+	for {
+		addrs, nodes = askPodServes(ctx, agentOf, asking, checkpointID, until, log)
+		if len(addrs) > 0 {
+			break
+		}
+		asking = a.tenantPodNodes(ctx, pod, asking, true)
+		if len(asking) == 0 || !time.Now().Before(deadline) {
+			// The destination enters its pod only with a source to read from.
+			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
+				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
+			return false, nil
+		}
+		log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": asking}).
+			Info("rails: a source node's pod of this namespace is not serving yet; asking again")
+		select {
+		case <-ctx.Done():
+			return false, nil
+		case <-time.After(railsPodSourceRetry):
+		}
 	}
 	t0 := time.Now()
 	res, err := a.fetchInPodNetns(ctx, pod, checkpointID, addrs, timeout)
