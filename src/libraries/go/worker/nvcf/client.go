@@ -27,6 +27,7 @@ import (
 	"maps"
 	"math/rand"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,6 +52,7 @@ import (
 	nvauth "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/ca"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/consumer"
 	nvcfMetrics "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/metrics/nvcf"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/proto/nvcf"
@@ -87,12 +89,20 @@ type Client struct {
 	assertionTokenPath      string
 	sharedConfigDir         string
 	clientTimeout           time.Duration
+	// delegatedToken is true when the credential is a mounted projected ServiceAccount
+	// token. NVCF then issues no replacement token and the client persists none.
+	delegatedToken bool
 
 	// for keeping nvcf region state
 	ConnectedRegions       atomic.Pointer[ConnectionRegions]
 	TriggerNewNatsConsumer atomic.Pointer[func()]
 	CurrentNatsConsumer    atomic.Pointer[consumer.GlobalNatsConsumer]
 }
+
+// DelegatedToken reports whether the client authenticates with a mounted projected ServiceAccount token. Callers that
+// attach NvcfTokenProvider to their own gRPC calls pass it to auth.GrpcTokenFromSource, so the token is only sent over
+// TLS.
+func (c *Client) DelegatedToken() bool { return c.delegatedToken }
 
 // ClientOption customizes CreateClient.
 type ClientOption func(*clientOptions)
@@ -151,8 +161,16 @@ func CreateClient(nvcfFqdn string, nvcfFqdnNats *string, nvcfWorkerToken string,
 
 	tokenProvider := auth.NewSettableTokenSource(oauth2.StaticTokenSource(nvcfToken))
 
+	// Prefer a mounted projected ServiceAccount Token (PSAT) over the bootstrap token
+	// when running on a self-hosted cluster with worker identity enabled.
+	delegatedToken, err := token.SelectMountedToken(tokenProvider, nvcfFqdn, "NVCF")
+	if err != nil {
+		return nil, err
+	}
+
 	client := &Client{
-		Client: workerClient,
+		delegatedToken: delegatedToken,
+		Client:         workerClient,
 		regionalNvcfClients: map[string]pb.WorkerClient{
 			nvcfFqdn: workerClient,
 		},
@@ -344,11 +362,13 @@ func createWorkerClient(nvcfFqdn string, timeout time.Duration) (pb.WorkerClient
 		return nil, err
 	}
 
+	tlsOptions, err := workerTLSOptions(nvcfUrl)
+	if err != nil {
+		return nil, err
+	}
 	grpcClientConfig := clients.GRPCClientConfig{BaseClientConfig: &clients.BaseClientConfig{
 		Addr: nvcfUrl.Host,
-		TLS: nvauth.TLSConfigOptions{
-			Enabled: nvcfUrl.Scheme == "https",
-		},
+		TLS:  tlsOptions,
 	}}
 	dialOptions, err := grpcClientConfig.DialOptions()
 	if err != nil {
@@ -551,7 +571,7 @@ func (c *Client) GetArtifacts(ctx context.Context) (*types.ArtifactsList, error)
 		var internalResources []types.Artifact
 		var internalInvalidArtifacts int
 
-		stream, err := c.Client.StreamArtifacts(ctx, &pb.ArtifactsRequest{}, auth.GrpcTokenFromSource(c.NvcfTokenProvider))
+		stream, err := c.Client.StreamArtifacts(ctx, &pb.ArtifactsRequest{}, auth.GrpcTokenFromSource(c.NvcfTokenProvider, c.delegatedToken))
 		if err != nil {
 			span.AddEvent(fmt.Sprintf("Failed to start streaming artifacts from NVCF: %s", err.Error()))
 			zap.L().Warn("failed to start streaming artifacts from NVCF", zap.Error(err))
@@ -613,4 +633,19 @@ func (c *Client) GetArtifacts(ctx context.Context) (*types.ArtifactsList, error)
 	)
 
 	return &artifactsList, nil
+}
+
+// workerTLSOptions enables TLS for an https endpoint and trusts the worker CA pool: the system roots plus any CA
+// supplied through NVCF_PROXY_CA_FILE or NVCF_PROXY_CA_PEM (see package ca). A self-managed cluster with a private CA
+// sets one of those, so a worker that must use TLS (for example to present a mounted delegated token) can verify the
+// endpoint.
+func workerTLSOptions(u *url.URL) (nvauth.TLSConfigOptions, error) {
+	if u.Scheme != "https" {
+		return nvauth.TLSConfigOptions{}, nil
+	}
+	pool, err := ca.ProxyCAs()
+	if err != nil {
+		return nvauth.TLSConfigOptions{}, fmt.Errorf("load worker CA pool: %w", err)
+	}
+	return nvauth.TLSConfigOptions{Enabled: true, RootCAPool: pool}, nil
 }
