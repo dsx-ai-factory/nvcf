@@ -3382,9 +3382,17 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     return r;
 }
 
+/* The app's cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle wait in
+ * the memory gate, as its allocations do (see w_alloc): each can change
+ * which of its allocations "release" may save and free (xd_eligible). A
+ * second mapping of a handle, an unmap that keeps the handle, or a retained
+ * handle would leave memory "plan" counted as freed in place, after the
+ * nodes voted on that plan. The gate is entered before mu, never with it
+ * held; the shim's own calls use REAL and never wait here. */
 static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAllocationHandle h,
                       unsigned long long flags)
 {
+    gate_enter(&mgate);
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
     if (i >= 0) h = imps[i].cur_h;
@@ -3401,11 +3409,12 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         }
     }
     pthread_mutex_unlock(&mu);
+    gate_exit(&mgate);
     if (r == CUDA_SUCCESS && i < 0 && m < 0) start_ctl();  /* "release" must save it (xdrop) */
     return r;
 }
 
-static CUresult w_unmap(CUdeviceptr va, size_t size)
+static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
     CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
     if (r != CUDA_SUCCESS) return r;
@@ -3431,6 +3440,15 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
         n_imps--;
     }
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map. */
+static CUresult w_unmap(CUdeviceptr va, size_t size)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_unmap(va, size);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -3493,7 +3511,7 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
 static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 
 /* Remember which VA a retained handle came from (see do_export). */
-static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
     CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
     if (r != CUDA_SUCCESS) return r;
@@ -3514,6 +3532,16 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map: a retained handle makes the allocation
+ * ineligible for "release" (xd_eligible). */
+static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_retain(h, addr);
+    gate_exit(&mgate);
     return r;
 }
 

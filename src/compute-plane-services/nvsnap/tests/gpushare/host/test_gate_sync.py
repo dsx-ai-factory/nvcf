@@ -25,7 +25,8 @@ SYNC_MS and counts its calls. The test checks that
     nothing to open;
   * synchronous allocations (cuMemAlloc, cuMemCreate) wait at the memory
     gate, so the memory "plan" measured after "quiesce" still holds at
-    "release";
+    "release"; so do cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle,
+    which change which allocations "release" may drop;
   * a batched copy (CUDA 12 and 13 entry points) waits at the memory gate,
     and a lookup through cuGetProcAddress gets the wrapper of the version
     and stream it asked for, even at an address no exported name has.
@@ -62,6 +63,15 @@ CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
 { (void)n; *d = 0x1000; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
 { (void)n; (void)p; (void)f; *h = 7; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+/* Mapping calls fail, so the probe's bookkeeping and control thread stay
+ * out of it: the test counts calls that reach the driver. */
+int stub_maps;
+CUresult cuMemMap(unsigned long long va, size_t n, size_t o, unsigned long long h, unsigned long long f)
+{ (void)va; (void)n; (void)o; (void)h; (void)f; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
+CUresult cuMemUnmap(unsigned long long va, size_t n)
+{ (void)va; (void)n; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
+CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
+{ (void)h; (void)a; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -149,6 +159,16 @@ static void *creator(void *arg)
     CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
                               .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
     w_mem_create(&h, 2 << 20, &p, 0);
+    return arg;
+}
+
+extern int stub_maps;
+static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return arg; }
+static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static void *retainer(void *arg)
+{
+    CUmemGenericAllocationHandle h = 0;
+    (void)w_retain(&h, (void *)0x200000);
     return arg;
 }
 
@@ -434,6 +454,22 @@ int main(int argc, char **argv)
         printf("allocated_after_open=%d\n", stub_allocs);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "remap")) {
+        /* A mapping, unmap or retained handle after "plan" changes which
+         * allocations "release" drops (xd_eligible): held like allocations. */
+        mgate.closed = 1;
+        pthread_t t[3];
+        pthread_create(&t[0], NULL, mapper, NULL);
+        pthread_create(&t[1], NULL, unmapper, NULL);
+        pthread_create(&t[2], NULL, retainer, NULL);
+        wait_waiting(&mgate, 3);
+        printf("mapped_while_closed=%d\n", __atomic_load_n(&stub_maps, __ATOMIC_SEQ_CST));
+        gate_open();
+        for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+        printf("mapped_after_open=%d\n", stub_maps);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -600,6 +636,14 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["allocated_while_closed"], "0",
                          "cuMemAlloc or cuMemCreate passed the closed memory gate: the memory plan no longer holds")
         self.assertEqual(out["allocated_after_open"], "2")
+
+    def test_mapping_changes_wait_at_the_memory_gate(self):
+        out = self.probe("remap")
+        self.assertEqual(out["mapped_while_closed"], "0",
+                         "cuMemMap, cuMemUnmap or cuMemRetainAllocationHandle passed the closed memory gate: "
+                         "the memory plan no longer holds")
+        self.assertEqual(out["mapped_after_open"], "3", out)
+        self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")

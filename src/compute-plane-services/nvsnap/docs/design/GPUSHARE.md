@@ -643,8 +643,10 @@ rollback.
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
   copies, managed-memory prefetches and stream-ordered allocations. From
   `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
-  `cuMemCreate` are held too, so the memory plan stays true while the nodes
-  vote. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
+  `cuMemCreate`, and `cuMemMap`, `cuMemUnmap` and
+  `cuMemRetainAllocationHandle` (each can change which allocations
+  `release` may drop) are held too, so the memory plan stays true while the
+  nodes vote. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
   `cuLaunchGridAsync`, allocators the shim does not wrap
   (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls a program
   links directly against `libcuda`.
@@ -681,8 +683,8 @@ rollback.
   saves in host memory, so all of NVML's figure counts. It compares the
   result with the same headroom, after every successful `quiesce` (a
   retried vote lets the processes allocate between attempts). From that
-  `quiesce` until `release`, the shim holds the processes' `cuMemAlloc` and
-  `cuMemCreate` calls (see Held calls), so the figure still holds when
+  `quiesce` until `release`, the shim holds the processes' allocations,
+  mappings and handle retains (see Held calls), so the figure still holds when
   `release` starts, however long the vote takes. If it
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
