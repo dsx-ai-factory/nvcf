@@ -764,19 +764,23 @@ webhook:
   gpushareIBV: false
 
   # Capture disaggregated vLLM pods whose KV transfer is NIXL over RDMA
-  # (docs/design/NIXL-PAUSE.md). A pod opts in with the annotation
-  # nvsnap.io/nixl-pause: "true"; this switch decides whether the cluster
-  # honors it. On, an opted-in pod under the gpushare library gets
+  # (docs/design/NIXL-PAUSE.md). On (default), a gpushare pod that uses
+  # NIXL is opted in: one whose containers set VLLM_NIXL_SIDE_CHANNEL_HOST
+  # or VLLM_NIXL_SIDE_CHANNEL_PORT (the Dynamo operator sets them on every
+  # vLLM worker of a disaggregated graph), or name NixlConnector on their
+  # command line. The annotation nvsnap.io/nixl-pause: "false" opts a pod
+  # out; "true" opts in one that is not detected. An opted-in pod gets
   # NVSNAP_NIXL_PAUSE=1 and NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1, and a capture
   # has its NIXL KV connector release its RDMA state right before the
   # suspend (refused, with the reason, if any RDMA is still held: NCCL over
   # RDMA, say); its restore brings the connector back at the new pod's
-  # address, or fails and starts cold. Off (default): the annotation is
-  # ignored, and such pods are refused by the capture preflight as before.
+  # address, or fails and starts cold. A pod opted in that runs no NIXL
+  # connector is not paused and captures as before. Off: no pod is opted
+  # in, and pods holding NIXL's RDMA are refused by the capture preflight.
   # A change applies to pods admitted after it; a checkpoint taken with the
   # connector paused still brings it back on restore. Rolls the agents.
   nixlPause:
-    enabled: false
+    enabled: true
 
   # Operator salt folded into every cache identity the webhook composes.
   # The identity covers image, model, arguments, cache-relevant env, driver
