@@ -2877,3 +2877,83 @@ func TestReconcileInitModelCacheNVMesh_PublishesPrimaryPVOnlyAfterWriterDetach(t
 	assert.Equal(t, handle, got.Labels[modelCacheHandleLabelKey])
 	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, got.Spec.PersistentVolumeReclaimPolicy)
 }
+
+// TestDoInitModelCacheNVMesh_TransientDetachCheckRetriesWithinPollInterval
+// proves a transient error listing VolumeAttachments is retried within the
+// detach poll interval while the init lease is held. A bare Requeue would be
+// consolidated with the lease renewal deadline (half the lease duration) and
+// leave the primary PV unpublished for that long.
+func TestDoInitModelCacheNVMesh_TransientDetachCheckRetriesWithinPollInterval(t *testing.T) {
+	ctx := context.Background()
+	handle := "transientdetachhandle"
+	pvName := "pv-" + handle
+	done := metav1.Now()
+
+	initJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "writer-job-" + handle,
+			Namespace: ModelCacheInitNamespace,
+			Labels:    map[string]string{modelCacheHandleLabelKey: handle},
+		},
+		Status: batchv1.JobStatus{Succeeded: 1, CompletionTime: &done},
+	}
+	rwPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "rw-pvc-" + handle,
+			Namespace: ModelCacheInitNamespace,
+			Labels:    map[string]string{modelCacheHandleLabelKey: handle},
+		},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: pvName},
+		Spec: corev1.PersistentVolumeSpec{
+			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+		},
+	}
+	st := nvcav1new.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns1"},
+		Spec: nvcav1new.StorageRequestSpec{
+			Type:            nvcav1new.ModelCacheRequest,
+			ICMSRequestName: "icms-" + handle,
+			ModelCache:      &nvcav1new.ModelCacheSpec{CacheHandle: handle},
+		},
+		Status: nvcav1new.StorageRequestStatus{Phase: nvcav1new.StorageInitRunning},
+	}
+	stCopy := st.DeepCopy()
+	lease := newInitLease(stCopy)
+	acquired := metav1.NewMicroTime(time.Now())
+	lease.Spec.AcquireTime = &acquired
+	lease.Spec.RenewTime = &acquired
+
+	throttled := fmt.Errorf("list volume attachments: %w", apierrors.NewTooManyRequests("throttled", 1))
+	require.True(t, k8sutil.IsTransientK8sError(throttled), "fixture error must be classified transient")
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(initJob, rwPVC, pv, lease).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*storagev1.VolumeAttachmentList); ok {
+					return throttled
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+	r := &Reconciler{
+		Client:        c,
+		metrics:       newTestMetrics(),
+		fff:           &featureflagmock.Fetcher{},
+		nowFunc:       time.Now,
+		k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+		initStatuses:  newInitStatusCache(c),
+	}
+
+	res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	require.NoError(t, err)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0), "transient error must schedule a retry")
+	assert.LessOrEqual(t, res.RequeueAfter, volumeDetachRequeueInterval,
+		"lease renewal deadline must not delay the retry after a transient error")
+	got := &corev1.PersistentVolume{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, got))
+	assert.NotContains(t, got.Labels, primaryPVLabelKey, "primary PV must not be published when attachment state is unknown")
+}

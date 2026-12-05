@@ -1419,8 +1419,11 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 				detached, err := r.isVolumeDetached(ctx, rwPVC.Spec.VolumeName)
 				if err != nil {
 					if k8sutil.IsTransientK8sError(err) {
+						// An explicit interval, not a bare Requeue: the lease
+						// wrapper would otherwise fall back to its renewal
+						// deadline and delay this retry by half the lease duration.
 						log.V(1).Info("Transient error checking writer volume attachment, requeuing", "error", err)
-						return reconcile.Result{Requeue: true}, nil
+						return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
 					}
 					return reconcile.Result{}, err
 				}
