@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1038,5 +1039,66 @@ func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 	<-posted
 	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"hijacked-record"`) }) {
 		t.Error("what the hijacked handler queued on cancellation was not exported in the drain")
+	}
+}
+
+// failingTask fails every Sweep with an error whose text is request data,
+// and every Flush with request data around a disk error.
+type failingTask struct{ flushes atomic.Int32 }
+
+func (f *failingTask) Sweep(context.Context) error {
+	return errors.New("tidy the side file of private-request-marker")
+}
+
+func (f *failingTask) Flush(context.Context) error {
+	f.flushes.Add(1)
+	return fmt.Errorf("spool a record for private-request-marker: %w",
+		&os.PathError{Op: "write", Path: "/spool/private-path-marker", Err: syscall.ENOSPC})
+}
+
+func (f *failingTask) FlushInterval() time.Duration { return 20 * time.Millisecond }
+
+// A spool task is the linked module's code, so its error text can hold
+// anything, request ids included: a failed sweep or flush is logged by the
+// error's type and system error only.
+func TestAFailedSpoolTaskLogsNoErrorText(t *testing.T) {
+	logs := captureLogs(t)
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	task := &failingTask{}
+	exporter := newCapture(t, backendtest.NewFake())
+	health, _ := listen(t)
+	uploader := newUploader(t, spool, exporter, service.Options{
+		Listener:  health,
+		Extension: service.Extension{Spool: task, SidePrefixes: []string{testSidePrefix}},
+	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"})
+	ctx, cancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
+	go func() { defer close(exited); _ = uploader.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-exited })
+	waitFor(t, "two periodic flushes", func() bool { return task.flushes.Load() >= 2 })
+	cancel()
+	<-exited
+	out := logs.String()
+	for _, marker := range []string{"private-request-marker", "private-path-marker"} {
+		if strings.Contains(out, marker) {
+			t.Errorf("logs hold %q from a spool task's error text", marker)
+		}
+	}
+	for msg, want := range map[string][]string{
+		"sweep extension spool files": {`"error_type":"*errors.errorString"`},
+		"flush extension spool files": {`"error_type":`, `"errno":"no space left on device"`},
+	} {
+		line := ""
+		for _, l := range strings.Split(out, "\n") {
+			if strings.Contains(l, `"msg":"`+msg+`"`) {
+				line = l
+				break
+			}
+		}
+		for _, field := range want {
+			if !strings.Contains(line, field) {
+				t.Errorf("%q line = %q, want %s", msg, line, field)
+			}
+		}
 	}
 }

@@ -389,8 +389,10 @@ extension can set any of:
   after the spool lock is held and flushed on their own interval and once
   at shutdown. A periodic flush still running when the listener stops is
   cut off, so the last flush keeps its time; a task should keep what a
-  cut-off flush did not write. Each side prefix is a family of complete files, shipped and
-  evicted like closed segments.
+  cut-off flush did not write. A failed sweep or flush is logged by the
+  error's type and any system error it wraps, never its text. Each side
+  prefix is a family of complete files, shipped and evicted like closed
+  segments.
 
 `runner.WithSettings` declares the setting names an extension reads, so
 strict loading accepts them, and `telemetry.Register` adds its metric

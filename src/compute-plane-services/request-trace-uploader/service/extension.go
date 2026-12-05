@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -74,7 +75,9 @@ type Extension struct {
 	SidePrefixes []string
 }
 
-// SpoolTask writes files to the spool while the uploader holds it.
+// SpoolTask writes files to the spool while the uploader holds it. A
+// Sweep or Flush error is logged only by its type and any system error it
+// wraps, never by its text.
 type SpoolTask interface {
 	// Sweep tidies what an earlier process left. It is called once, after
 	// the spool lock is held and before the first Flush.
@@ -166,7 +169,7 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 				span.End()
 				u.recordExtraRequest("error", time.Since(started))
 				if p != http.ErrAbortHandler {
-					slog.Error("extension handler panicked", "panic_type", panicType(p))
+					slog.Error("extension handler panicked", "panic_type", boundedType(p))
 				}
 				panic(http.ErrAbortHandler)
 			}
@@ -236,11 +239,11 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 	}
 }
 
-// panicType names a panic value's type for a log line: a named type, or a
+// boundedType names a value's type for a log line: a named type, or a
 // pointer to one, by name, and any other type only by its kind. A type
 // with no name, such as one built at run time, can spell request data in
 // its struct tags.
-func panicType(p any) string {
+func boundedType(p any) string {
 	t := reflect.TypeOf(p)
 	switch {
 	case t == nil:
@@ -360,15 +363,28 @@ func (u *Uploader) sweepSpool(ctx context.Context) {
 		return
 	}
 	if err := u.ext.Spool.Sweep(ctx); err != nil {
-		slog.Warn("sweep extension spool files", "error", safeError(err))
+		slog.Warn("sweep extension spool files", spoolErrorAttrs(err)...)
 	}
+}
+
+// spoolErrorAttrs describes a spool task's error for a log line by its
+// type and, when it wraps one, its system error. The task is the linked
+// module's code, so its error text can hold request data and is never
+// logged.
+func spoolErrorAttrs(err error) []any {
+	attrs := []any{"error_type", boundedType(err)}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		attrs = append(attrs, "errno", errno.Error())
+	}
+	return attrs
 }
 
 // flushSpool runs one extension flush. Its failure is logged, never
 // returned, so the loop does not log it again.
 func (u *Uploader) flushSpool(ctx context.Context) error {
 	if err := u.ext.Spool.Flush(ctx); err != nil && ctx.Err() == nil {
-		slog.Warn("flush extension spool files", "error", safeError(err))
+		slog.Warn("flush extension spool files", spoolErrorAttrs(err)...)
 	}
 	return nil
 }
