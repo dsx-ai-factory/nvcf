@@ -94,8 +94,10 @@ volume, so every step survives a restart.
 7. Shutdown: on SIGTERM the uploader lets work in progress finish, scans
    the spool one last time so a segment that closed after the last scan is
    not left behind, submits what is prepared, polls once more, and releases
-   the spool, all within the drain timeout. What is left stays in
-   the journal for the next start.
+   the spool, all within the drain timeout. An extension's listener stops
+   taking requests at SIGTERM, and its last spool flush runs while work in
+   progress finishes, before that last scan. What is left stays in the
+   journal for the next start.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
    or upload never delays it, the uploader measures the spool, updates the
    spool gauges, and deletes quarantine entries older than 7 days, then the
@@ -266,9 +268,26 @@ Rate, errors and duration of the export path:
   the transport the core hands it (see Traces), by the operation the
   backend names and the status class (`2xx` to `5xx`, or `error` when no
   response came back).
+- `segments_held`: prepares stopped because a linked module's media
+  decision was not ready. The segment stays unread and is prepared again on
+  a later pass; the drain decides without holding. Always zero without an
+  extension.
+- `extra_listener_failures`: times an extension's second HTTP listener
+  could not serve. The uploader keeps running without it.
+- `extra_listener_requests` (`status`) and
+  `extra_listener_request.duration` (`status`), seconds: each request on an
+  extension's second listener by status class (`1xx` to `5xx`, or `error`
+  when the handler panicked, or returned without writing anything once the
+  listener's part of the drain timeout ran out and it began closing its
+  connections), including the `503` a request gets until the uploader
+  holds the spool, while it cannot start, and after SIGTERM until the
+  listener closes. A request whose handler takes over the connection
+  before sending a status, and then returns without a panic, is not
+  counted.
 
-`prepare_duration` and `backend_call.duration` buckets run from 5 ms to 1
-hour; the other durations run from 50 ms to 24 hours. Metrics are pushed
+`prepare_duration`, `backend_call.duration` and
+`extra_listener_request.duration` buckets run from 5 ms to 1 hour; the
+other durations run from 50 ms to 24 hours. Metrics are pushed
 every 60 seconds and once more after the shutdown drain. A failed export
 never blocks an upload or changes readiness.
 
@@ -321,8 +340,13 @@ the function it receives, naming the operation, such as `submit` or
 span, a child of the step that made it, carries the W3C trace context, and
 is counted in `backend_calls` and `backend_call.duration`. The `objectstore`
 backend routes every store call through it, as operation `upload`, keeping
-its redirect check and TLS settings. Batch and queue sizes are fixed, so an
-`OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
+its redirect check and TLS settings. Each request on an extension's
+listener is a `request-trace-uploader.extension_request` server span, a
+child of the sender's W3C trace context, which the handler's request
+context carries; its `status` is the class `extra_listener_requests` uses,
+with the error status for `5xx` and `error`. It keeps only the sender's
+trace and parent ids, not its `tracestate`, and records no panic text. Batch and queue sizes are
+fixed, so an `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
 ## Stranded jobs
 
@@ -369,6 +393,56 @@ links only the backends it imports. This binary links `debug` and
 `objectstore`. A distribution that needs another backend imports it in its own
 `main`, starts through `runner`, and reuses the `config`, `backend`, `format`,
 `telemetry`, `telemetry/otlp`, and `service` packages from this module.
+
+A distribution can also add a `service.Extension` with
+`runner.WithExtension`, built on every startup attempt with a context that
+ends when that attempt returns, after its drain. This binary adds none. An
+extension can set any of:
+
+- `Media`: a `transform.MediaConfig` whose decider decides each record that
+  suppression leaves whole. Media whose exact digest the decision covers,
+  in an allowed modality, stays inline; audio and video never do. The rest
+  is redacted with a reason. A record with kept media has its own size
+  limit, and a longer one is written with all media redacted, as is one
+  that an extension's attachment takes past the row limit. A decision
+  that is not ready holds its segment (see `segments_held`). A decision's
+  `Done` runs after the journal records the segment as prepared or empty,
+  once per recorded preparation. A segment whose source is still there can
+  be prepared again later, as after a settings or backend change before it
+  was sent, and `Done` runs again then; an effect that must happen once
+  keys on an id from the record, such as the request id.
+- `Addr` and `Handler`: a second HTTP listener. Its handler is reached
+  only while the uploader holds the spool and is not stopping: a request
+  that arrives before the spool is open, while it cannot be opened, or
+  after SIGTERM gets `503`, and the listener closes soon after SIGTERM. So
+  with `Spool` set, a flush follows every request the handler takes. On a
+  normal start that wait is milliseconds; it is longer while another
+  uploader holds the spool lock. At SIGTERM, requests in flight get
+  the first half of the drain timeout, while work in progress finishes
+  apart from them; one still running then is cut off and must return
+  promptly: it gets up to a second, less when little of the listener's
+  half is left, and what it adds after that is not flushed. A handler
+  that took its connection over is waited for too, within that half. The
+  final spool flush follows, before the final intake, without waiting for a
+  backend call in progress. A handler that panics has its connection
+  closed, unless it took the connection over; the uploader logs only the
+  panic's type (its kind for a type with no name), never its value or a
+  stack trace, and logs nothing for `http.ErrAbortHandler`. A `2xx` means a flush will run, not that the
+  data is on disk: a crash before the next flush, or a flush that fails,
+  can lose it.
+- `Spool` and `SidePrefixes`: side files written to the spool, swept once
+  after the spool lock is held and flushed on their own interval and once
+  at shutdown. A periodic flush still running when the listener stops is
+  cut off, so the last flush keeps its time; a task should keep what a
+  cut-off flush did not write. A failed sweep or flush is logged by the
+  error's type and any system error it wraps, never its text. Each side
+  prefix is a family of complete files, shipped and evicted like closed
+  segments.
+
+`runner.WithSettings` declares the setting names an extension reads, so
+strict loading accepts them, and `telemetry.Register` adds its metric
+instruments before the catalog is first read, within the same label rules
+and 64 series per instrument.
 
 ## Configuration
 

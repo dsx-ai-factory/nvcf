@@ -1,0 +1,442 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"reflect"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform/redact"
+)
+
+// Extension adds a linked module's parts to the pipeline, as a backend
+// adds its destination. Every field may be left empty.
+type Extension struct {
+	// Media keeps media its decider covers instead of redacting it. A
+	// segment whose decision is not ready is skipped and read again on a
+	// later pass; the drain decides without waiting.
+	Media *transform.MediaConfig
+	// MediaDecisions, when set, gets the media decisions of each segment
+	// the journal records as prepared or empty, counted by decision, once
+	// per recorded preparation (see transform.MediaDecision.Done for when
+	// a segment is prepared again). It is not called for a segment that
+	// holds, fails or is quarantined. It is called from one goroutine at a
+	// time.
+	MediaDecisions func(map[redact.Decision]int)
+	// Addr and Handler serve a second HTTP listener, apart from health, for
+	// the life of Run. Its handler is reached only while the spool is held
+	// and the uploader is not stopping: a request that arrives before the
+	// spool is open, or after the stop request, gets 503, and the listener
+	// closes soon after the stop request. So when Spool is set, a Flush
+	// call follows every request the handler takes; whether that write
+	// succeeds is the task's. At the stop request it stops
+	// taking requests and lets those in flight finish within the first half
+	// of the drain timeout, while the pipeline's work in progress ends
+	// apart from it. A request still running then is cut off, which ends
+	// its context; its handler must then return promptly. It gets up to a
+	// second, less when little of the listener's half is left, and what it
+	// adds after that is not flushed. A handler that took its connection
+	// over is waited for too, within the listener's half, since the
+	// server's own shutdown does not wait for it. The final Spool flush
+	// follows within the drain timeout, before the final intake.
+	// A handler that panics has its connection closed, unless it took the
+	// connection over, and only the panic's type is logged, or its kind for
+	// a type with no name; a panic with http.ErrAbortHandler is not logged. One that cannot serve is logged and counted,
+	// and the uploader runs without it. Set both or neither.
+	Addr    string
+	Handler http.Handler
+	// Spool writes side files to the spool for intake to read.
+	Spool SpoolTask
+	// SidePrefixes name the families of the files Spool writes. Each must
+	// differ from the segment prefixes and every other side prefix, and
+	// none may extend another with a dot.
+	SidePrefixes []string
+}
+
+// SpoolTask writes files to the spool while the uploader holds it. A
+// Sweep or Flush error is logged only by its type and any system error it
+// wraps, never by its text.
+type SpoolTask interface {
+	// Sweep tidies what an earlier process left. It is called once, after
+	// the spool lock is held and before the first Flush.
+	Sweep(ctx context.Context) error
+	// Flush writes what is pending. Calls never overlap. A periodic call
+	// still running when the extension's listener stops has its context
+	// ended, so it should keep what it did not write for the next call. The
+	// last one comes after that and before the drain's final intake,
+	// without waiting for a backend call in progress; none comes after the
+	// spool is released.
+	Flush(ctx context.Context) error
+	// FlushInterval is the time between Flush calls. It must be positive.
+	FlushInterval() time.Duration
+}
+
+// checkExtension refuses an extension the uploader cannot run. Errors name
+// the field, never a value.
+func checkExtension(cfg config.Config, ext Extension) error {
+	switch {
+	case (ext.Addr == "") != (ext.Handler == nil):
+		return errors.New("an extension listener needs both an address and a handler")
+	case ext.Addr != "" && ext.Addr == cfg.HealthAddr:
+		return fmt.Errorf("the extension listener address must differ from %s", config.EnvHealthAddr)
+	case ext.Spool != nil && ext.Spool.FlushInterval() <= 0:
+		return errors.New("the extension spool flush interval must be positive")
+	}
+	if len(ext.SidePrefixes) > 0 {
+		if err := segment.ValidatePrefixes(append(cfg.Prefixes(), ext.SidePrefixes...)); err != nil {
+			return errors.New("extension side prefixes must have no path separator, and none may equal or extend with a dot another side or segment prefix")
+		}
+	}
+	return nil
+}
+
+// serveExtra starts the extension's listener, if it has one. It answers
+// 503 until admit is called, and again once stopReq ends or stop begins.
+// It returns admit, which does nothing after either, and the function
+// that stops the listener: it refuses new requests at once and waits,
+// within ctx, for those in flight. A listener that cannot serve is logged
+// and counted.
+func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(context.Context)) {
+	if u.ext.Handler == nil {
+		return func() {}, func(context.Context) {}
+	}
+	listener := u.extraLn
+	if listener == nil {
+		var err error
+		if listener, err = net.Listen("tcp", u.ext.Addr); err != nil {
+			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
+			slog.Error("listen for the extension; running without it", "error", err)
+			return func() {}, func(context.Context) {}
+		}
+	}
+	gate := &requestGate{stop: stopReq}
+	// closed is set when the listener's stop deadline passes, just before
+	// the server closes the connections of requests still running. A
+	// handler that returns without writing from then on is counted as an
+	// error: its connection is closed or about to be.
+	var closed atomic.Bool
+	handler := u.ext.Handler
+	propagator := propagation.TraceContext{}
+	server := newHTTPServer(u.ext.Addr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		// Each request is a server span, a child of the sender's W3C trace
+		// context, and the handler's request context carries it. Only the
+		// sender's trace and parent ids are kept: its vendor tracestate is
+		// caller data, so it is dropped.
+		parent := r.Context()
+		if sc := trace.SpanContextFromContext(propagator.Extract(parent, propagation.HeaderCarrier(r.Header))); sc.IsValid() {
+			parent = trace.ContextWithRemoteSpanContext(parent, sc.WithTraceState(trace.TraceState{}))
+		}
+		ctx, span := u.tracer.Start(parent, spanPrefix+"extension_request",
+			trace.WithSpanKind(trace.SpanKindServer),
+			trace.WithAttributes(attribute.String("backend", u.name)))
+		r = r.WithContext(ctx)
+		status := &statusWriter{ResponseWriter: w}
+		defer func() {
+			// A handler that panics, or returns cut off before it wrote
+			// anything, sends no response: count it as an error and let
+			// the panic go on to the server. A connection the handler
+			// took over is its own, and its response is not seen, so it
+			// is not counted unless the handler panicked.
+			// The span ends here, after the panic is recovered, so the
+			// tracer never records the panic's value, which can hold
+			// request data. For the same reason only its type is logged,
+			// and the server aborts the connection without logging it.
+			if p := recover(); p != nil {
+				failSpan(span, "error", "")
+				span.End()
+				u.recordExtraRequest("error", time.Since(started))
+				if p != http.ErrAbortHandler {
+					slog.Error("extension handler panicked", "panic_type", boundedType(p))
+				}
+				panic(http.ErrAbortHandler)
+			}
+			defer span.End()
+			if status.hijacked {
+				return
+			}
+			class := status.class(closed.Load())
+			span.SetAttributes(attrStatus(class))
+			if class == "error" || class == "5xx" {
+				span.SetStatus(codes.Error, class)
+			}
+			u.recordExtraRequest(class, time.Since(started))
+		}()
+		if !gate.enter() {
+			http.Error(status, "not accepting requests", http.StatusServiceUnavailable)
+			return
+		}
+		defer gate.leave()
+		handler.ServeHTTP(status, r)
+	}))
+	// Every request's context derives from base, so cutting requests off
+	// ends their contexts whether or not a handler has read its body.
+	base, cutOff := context.WithCancel(context.Background())
+	server.BaseContext = func(net.Listener) context.Context { return base }
+	go func() {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
+			slog.Error("serve the extension; running without it", "error", err)
+		}
+	}()
+	// The stop runs once, on whichever goroutine calls it first.
+	var stopped atomic.Bool
+	return gate.open, func(ctx context.Context) {
+		if !stopped.CompareAndSwap(false, true) {
+			return
+		}
+		gate.closeAndWait(0)
+		// Requests still running at the cutoff are cut off, which ends
+		// their contexts, and their handlers get a short grace to return.
+		// The grace comes out of ctx, so the stop ends by its deadline.
+		grace := handlerGrace
+		shutdownCtx := ctx
+		if deadline, ok := ctx.Deadline(); ok {
+			grace = min(grace, time.Until(deadline)/2)
+			var cancel context.CancelFunc
+			shutdownCtx, cancel = context.WithDeadline(ctx, deadline.Add(-grace))
+			defer cancel()
+		}
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			closed.Store(true)
+			_ = server.Close()
+			cutOff()
+			slog.Warn("extension requests cut short at shutdown", "error", err, "handlers_still_running", gate.closeAndWait(grace))
+			return
+		}
+		// Shutdown does not wait for a handler that took its connection
+		// over, so wait here, within what is left of ctx, for each
+		// admitted handler to return before the last flush runs.
+		cutOff()
+		if deadline, ok := ctx.Deadline(); ok {
+			grace = time.Until(deadline)
+		}
+		if running := gate.closeAndWait(grace); running > 0 {
+			slog.Warn("extension handlers still running at shutdown", "handlers_still_running", running)
+		}
+	}
+}
+
+// boundedType names a value's type for a log line: a named type, or a
+// pointer to one, by name, and any other type only by its kind. A type
+// with no name, such as one built at run time, can spell request data in
+// its struct tags.
+func boundedType(p any) string {
+	t := reflect.TypeOf(p)
+	switch {
+	case t == nil:
+		return "nil"
+	case t.Name() != "", t.Kind() == reflect.Pointer && t.Elem().Name() != "":
+		return t.String()
+	default:
+		return t.Kind().String()
+	}
+}
+
+// recordExtraRequest counts and times one request on the extension's
+// listener by status class.
+func (u *Uploader) recordExtraRequest(class string, took time.Duration) {
+	labels := telemetry.Labels{"status": class}
+	u.metrics.Add(telemetry.ExtraListenerRequests, 1, labels)
+	u.metrics.Observe(telemetry.ExtraListenerRequestDuration, took.Seconds(), labels)
+}
+
+// statusWriter remembers the status the server commits for a request. It
+// keeps the writer's Flusher and Hijacker, so a handler that asserts them
+// works as without it, and ResponseController reaches the rest through
+// Unwrap.
+type statusWriter struct {
+	http.ResponseWriter
+	status   int
+	hijacked bool
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	// 1xx codes other than 101 are interim; the final status follows.
+	if w.status == 0 && (code >= http.StatusOK || code == http.StatusSwitchingProtocols) {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	w.commit()
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush flushes, ignoring the error, for a handler that asserts
+// http.Flusher.
+func (w *statusWriter) Flush() { _ = w.FlushError() }
+
+// FlushError flushes and returns the writer's error, so a handler using
+// ResponseController sees a failed or unsupported flush. A supported
+// flush commits an implicit 200, as the server does, even when it fails.
+func (w *statusWriter) FlushError() error {
+	err := http.NewResponseController(w.ResponseWriter).Flush()
+	if !errors.Is(err, http.ErrNotSupported) {
+		w.commit()
+	}
+	return err
+}
+
+// Hijack hands the connection to the handler. Its response from then on
+// is not seen, so a request taken over before a status is not counted.
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil && w.status == 0 {
+		w.hijacked = true
+	}
+	return conn, rw, err
+}
+
+// Unwrap lets http.ResponseController reach the connection's writer.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *statusWriter) commit() {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+}
+
+// class is the committed status class. A handler that wrote nothing gets
+// the server's implicit 200, unless the listener had begun closing
+// connections at its stop deadline: error. A request context that ended
+// for another reason, such as a client that stopped sending, still gets
+// the 200.
+func (w *statusWriter) class(closed bool) string {
+	if w.status == 0 {
+		if closed {
+			return "error"
+		}
+		return "2xx"
+	}
+	return strconv.Itoa(w.status/100) + "xx"
+}
+
+// handlerGrace is how long a cut-off extension handler has to return.
+const handlerGrace = time.Second
+
+// stopExtension stops the extension's listener, letting its requests
+// finish within stopCtx, then ends the flush loop, cutting off a periodic
+// flush still running, and flushes its spool task once more within
+// flushCtx. It runs apart from the pipeline's
+// join, so a backend call in progress does not hold it back, and the
+// returned channel closes when it is done.
+func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), endFlushLoop func()) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stopExtra(stopCtx)
+		endFlushLoop()
+		if u.ext.Spool != nil {
+			_ = u.flushSpool(flushCtx)
+		}
+	}()
+	return done
+}
+
+// sweepSpool runs the extension's sweep once the spool is held.
+func (u *Uploader) sweepSpool(ctx context.Context) {
+	if u.ext.Spool == nil {
+		return
+	}
+	if err := u.ext.Spool.Sweep(ctx); err != nil {
+		slog.Warn("sweep extension spool files", spoolErrorAttrs(err)...)
+	}
+}
+
+// spoolErrorAttrs describes a spool task's error for a log line by its
+// type and, when it wraps one, its system error. The task is the linked
+// module's code, so its error text can hold request data and is never
+// logged.
+func spoolErrorAttrs(err error) []any {
+	attrs := []any{"error_type", boundedType(err)}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		attrs = append(attrs, "errno", errno.Error())
+	}
+	return attrs
+}
+
+// flushSpool runs one extension flush. Its failure is logged, never
+// returned, so the loop does not log it again.
+func (u *Uploader) flushSpool(ctx context.Context) error {
+	if err := u.ext.Spool.Flush(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("flush extension spool files", spoolErrorAttrs(err)...)
+	}
+	return nil
+}
+
+// requestGate admits extension requests from when it opens until it
+// closes, and counts those admitted and not yet returned. It never opens
+// again once closed.
+type requestGate struct {
+	// stop is the uploader's stop request; once it ends, nothing is
+	// admitted, whether or not the listener has begun to stop.
+	stop   context.Context
+	mu     sync.Mutex
+	opened bool
+	closed bool
+	active int
+}
+
+func (g *requestGate) open() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.opened = !g.closed && g.stop.Err() == nil
+}
+
+func (g *requestGate) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.opened || g.closed || g.stop.Err() != nil {
+		return false
+	}
+	g.active++
+	return true
+}
+
+func (g *requestGate) leave() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.active--
+}
+
+// closeAndWait admits no more requests and waits up to grace for those
+// admitted to return. It returns how many are still running.
+func (g *requestGate) closeAndWait(grace time.Duration) int {
+	deadline := time.Now().Add(grace)
+	for {
+		g.mu.Lock()
+		g.closed = true
+		active := g.active
+		g.mu.Unlock()
+		left := time.Until(deadline)
+		if active == 0 || left <= 0 {
+			return active
+		}
+		time.Sleep(min(10*time.Millisecond, left))
+	}
+}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/record"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
@@ -43,7 +44,7 @@ type fileIdentity struct {
 // at once, and recorded in spool order; intake returns once every segment
 // it started is recorded.
 func (u *Uploader) intake(ctx context.Context, final bool) error {
-	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(u.cfg.SourceDir, u.families())
 	if err != nil {
 		return fmt.Errorf("scan the spool: %w", err)
 	}
@@ -254,14 +255,14 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return u.quarantineSegment(seg.ID, item.Index, result.Quarantine, item.Path)
 	case len(outputs) == 0:
 		span.SetAttributes(attrStatus("empty"))
-		return u.store.MarkEmpty(seg.ID)
+		return u.recorded(u.store.MarkEmpty(seg.ID), result)
 	}
 	span.SetAttributes(attrStatus("prepared"))
 	transports := make(map[string]journal.Transport, len(outputs))
 	for _, output := range outputs {
 		transports[laneOf(output.Destination)] = journal.Transport{Path: output.Path, SHA256: output.SHA256, Rows: output.Rows, Bytes: output.Bytes, Policy: u.prepPolicy}
 	}
-	if err := u.store.MarkPrepared(seg.ID, u.name, transports); err != nil {
+	if err := u.recorded(u.store.MarkPrepared(seg.ID, u.name, transports), result); err != nil {
 		return err
 	}
 	u.point(PointPrepared)
@@ -270,6 +271,30 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		backlog.notePrepared()
 	}
 	return nil
+}
+
+// recorded finishes the journal transition that err is the result of. Once
+// the transition took effect, the segment's media is reported, even when
+// only its directory sync failed (journalfs.ErrNotSynced: the record is in
+// place and the segment is not prepared again); err is returned as is.
+func (u *Uploader) recorded(err error, result transform.Result) error {
+	if err == nil || errors.Is(err, journalfs.ErrNotSynced) {
+		u.mediaRecorded(result)
+	}
+	return err
+}
+
+// mediaRecorded reports the segment's media decisions and runs each decided
+// record's Done once the journal has recorded the segment as prepared or
+// empty, so a failed journal write or a quarantine never counts a record
+// and a retry counts it once.
+func (u *Uploader) mediaRecorded(result transform.Result) {
+	if u.ext.MediaDecisions != nil && len(result.MediaDecisions) > 0 {
+		u.ext.MediaDecisions(result.MediaDecisions)
+	}
+	for _, done := range result.MediaDone {
+		done()
+	}
 }
 
 // recordSchemaVersion is the version of what the core hands a format writer
