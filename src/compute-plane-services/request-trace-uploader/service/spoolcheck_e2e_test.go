@@ -16,6 +16,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/service"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform"
@@ -69,19 +70,25 @@ func (w slowWriter) Write(r transform.Record) error {
 	return w.Writer.Write(r)
 }
 
-// runUploader runs uploader until the test ends.
-func runUploader(t *testing.T, uploader *service.Uploader, slow slowPrepare) {
+// runUploader runs the uploader until the test ends, or until stop, which
+// releases the held prepare and waits for Run to return.
+func runUploader(t *testing.T, uploader *service.Uploader, slow slowPrepare) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()
-	t.Cleanup(func() {
-		slow.Release()
-		cancel()
-		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-			t.Errorf("Run() error = %v", err)
-		}
-	})
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			slow.Release()
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() error = %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
 func waitStarted(t *testing.T, slow slowPrepare) {
@@ -168,7 +175,7 @@ func TestEvictionWaitsForTheNextSegmentBoundary(t *testing.T) {
 		config.EnvScanInterval:       "1h",
 		config.EnvSpoolCheckInterval: "1s",
 	})
-	runUploader(t, uploader, slow)
+	stop := runUploader(t, uploader, slow)
 	waitStarted(t, slow)
 
 	// The first segment is being prepared when the spool fills to 95%.
@@ -190,12 +197,43 @@ func TestEvictionWaitsForTheNextSegmentBoundary(t *testing.T) {
 
 	slow.Release()
 	// The next scan is an hour away, so only the segment boundary in this
-	// pass can evict. Freeing to 75% takes the oldest closed segment.
-	waitFor(t, "an eviction at the next segment boundary", func() bool {
+	// pass can evict. Freeing to 75% takes the oldest closed segment. The
+	// same pass then uploads the second, and a confirmed upload deletes its
+	// file too, so the journal, not the files, says which way each went.
+	evicted := func() float64 {
 		got, _ := metrics.Value(telemetry.SegmentsEvicted, nil)
-		return got == 1
-	})
-	if !gone(closed[0]) || gone(closed[1]) {
-		t.Fatalf("first gone %v second gone %v, want only the oldest evicted", gone(closed[0]), gone(closed[1]))
+		return got
 	}
+	waitFor(t, "an eviction at the next segment boundary", func() bool { return evicted() >= 1 })
+	waitFor(t, "the batch after the eviction to land", func() bool {
+		return landedJobs(slow.Fake) == 1 || evicted() > 1
+	})
+	stop()
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A segment evicted before the uploader took it in has no entry.
+	entries := map[string]journal.Segment{}
+	for _, seg := range journalSegments(t, spool) {
+		entries[seg.Name] = seg
+	}
+	if got := entries[filepath.Base(closed[0])].Reason; got != journal.ReasonEvicted {
+		t.Errorf("oldest segment ended as %q, want %q", got, journal.ReasonEvicted)
+	}
+	if second, ok := entries[filepath.Base(closed[1])]; !ok || second.Reason == journal.ReasonEvicted {
+		t.Errorf("second segment was evicted (in journal %v, reason %q), want only the oldest evicted", ok, second.Reason)
+	}
+	if got := evicted(); got != 1 {
+		t.Errorf("segments_evicted = %v, want 1", got)
+	}
+}
+
+func landedJobs(fake *backendtest.Fake) int {
+	landed := 0
+	for _, job := range fake.Jobs() {
+		if job.Landed {
+			landed++
+		}
+	}
+	return landed
 }

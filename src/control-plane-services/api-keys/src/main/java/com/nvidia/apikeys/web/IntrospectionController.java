@@ -48,7 +48,7 @@ public class IntrospectionController {
             @RequestBody IntrospectionRequest request) {
 
         return ResponseEntity.ok()
-                .cacheControl(CacheControl.maxAge(360, TimeUnit.SECONDS))
+                .cacheControl(CacheControl.maxAge(360, TimeUnit.SECONDS).cachePrivate())
                 .body(facade.introspect(request));
     }
 

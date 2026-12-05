@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 
@@ -132,6 +133,16 @@ func (s *Server) peerAddCheckpoint(w http.ResponseWriter, r *http.Request) {
 	// local cache is out of sync (probably a stale entry).
 	if _, err := s.catalog.GetCheckpoint(id); err != nil {
 		http.Error(w, fmt.Sprintf("checkpoint not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	if why := s.peerURLMismatch(r.Context(), req.NodeName, req.AgentURL); why != "" {
+		s.log.WithFields(logrus.Fields{
+			"checkpoint_id": id,
+			"node_name":     req.NodeName,
+			"reason":        why,
+		}).Warn("peer-add refused: agent_url is not the agent on node_name")
+		http.Error(w, "agent_url is not the agent on node_name: "+why, http.StatusForbidden)
 		return
 	}
 

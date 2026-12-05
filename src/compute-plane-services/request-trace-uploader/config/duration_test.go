@@ -38,6 +38,12 @@ func TestDurationSettings(t *testing.T) {
 			bad:   []string{"86400", "0", "0s", "-6h", "soon", "59s", "169h"},
 		},
 		{
+			name:  EnvPendingJobLimit,
+			get:   func(c Config) time.Duration { return c.PendingJobLimit },
+			valid: map[string]time.Duration{"30m": 30 * time.Minute, "0s": 0, "1m": time.Minute, "5h": 5 * time.Hour},
+			bad:   []string{"1800", "0", "-30m", "soon", "59s", "500ms", "169h"},
+		},
+		{
 			name:  EnvStatusInterval,
 			get:   func(c Config) time.Duration { return c.StatusInterval },
 			valid: map[string]time.Duration{"10s": 10 * time.Second, "1s": time.Second, "1h": time.Hour},
@@ -99,6 +105,44 @@ func TestOldSecondsNamesStopStartup(t *testing.T) {
 		_, err := LoadStrict(mapLookup(requiredEnv(map[string]string{old: "30"})), []string{old + "=30"})
 		if err == nil || !strings.Contains(err.Error(), old) {
 			t.Errorf("%s: LoadStrict() error = %v, want it rejected by name", old, err)
+		}
+	}
+}
+
+// A pending job limit at or past the max job age would never act: the job is
+// stranded first. Startup refuses it instead of ignoring it.
+func TestPendingJobLimitMustBeBelowTheMaxJobAge(t *testing.T) {
+	for _, tt := range []struct{ limit, maxAge string }{
+		{"6h", ""},
+		{"2h", "2h"},
+		{"3h", "2h"},
+	} {
+		env := map[string]string{EnvPendingJobLimit: tt.limit}
+		if tt.maxAge != "" {
+			env[EnvMaxJobAge] = tt.maxAge
+		}
+		_, err := LoadStrict(mapLookup(requiredEnv(env)), nil)
+		if err == nil || !strings.Contains(err.Error(), EnvPendingJobLimit) || !strings.Contains(err.Error(), EnvMaxJobAge) {
+			t.Errorf("limit %s, max job age %q: LoadStrict() error = %v, want an error naming both settings", tt.limit, tt.maxAge, err)
+		}
+	}
+	cfg, err := LoadStrict(mapLookup(requiredEnv(map[string]string{EnvPendingJobLimit: "0s", EnvMaxJobAge: "1m"})), nil)
+	if err != nil || cfg.PendingJobLimit != 0 {
+		t.Fatalf("limit 0s = %v, error %v; want the limit off whatever the max job age", cfg.PendingJobLimit, err)
+	}
+}
+
+// A deployment that set a short max job age before the limit existed keeps
+// starting: the default limit is off when the max job age strands a pending
+// job no later than the default would act.
+func TestTheDefaultPendingJobLimitIsOffUnderAShortMaxJobAge(t *testing.T) {
+	for maxAge, want := range map[string]time.Duration{"1m": 0, "30m": 0, "31m": DefaultPendingJobLimit} {
+		cfg, err := LoadStrict(mapLookup(requiredEnv(map[string]string{EnvMaxJobAge: maxAge})), nil)
+		if err != nil {
+			t.Fatalf("max job age %s: LoadStrict() error = %v", maxAge, err)
+		}
+		if cfg.PendingJobLimit != want {
+			t.Fatalf("max job age %s: pending job limit = %v, want %v", maxAge, cfg.PendingJobLimit, want)
 		}
 	}
 }

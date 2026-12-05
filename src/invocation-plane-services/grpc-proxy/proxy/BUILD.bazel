@@ -18,6 +18,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "proxy",
     srcs = [
+        "acquisition_wait.go",
         "director.go",
         "h1.go",
         "h2.go",
@@ -88,6 +89,7 @@ alias(
 go_test(
     name = "proxy_test",
     srcs = [
+        "acquisition_wait_test.go",
         "connection_logging_test.go",
         "director_test.go",
         "health_test.go",
