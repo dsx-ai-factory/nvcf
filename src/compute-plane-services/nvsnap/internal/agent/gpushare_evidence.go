@@ -188,10 +188,10 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 	return newGPUShareEvidence(pod, name, t, evs).encode()
 }
 
-// logFailedRunTail logs the end of container's previous run's log: the
+// logFailedRunTail logs, as msg, the end of container's failed run's log: the
 // workload's own output, kept in the agent's log (and its retention) only,
 // never on the record.
-func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry) {
+func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
 	lctx, span := tracing.Tracer().Start(lctx, "gpushare.evidence.log_tail", trace.WithSpanKind(trace.SpanKindClient))
@@ -207,7 +207,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		l.WithError(err).Info("gpushare: cannot read the failed run's log")
 		return
 	}
-	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn("gpushare: the end of the failed run's log, before the pod is replaced")
+	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
 }
 
 // failedRunLogOptions reads the log of the run lastFailure chose: the

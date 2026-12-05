@@ -210,3 +210,56 @@ func TestFailedRunLogOptions(t *testing.T) {
 		}
 	}
 }
+
+// The first failed run under the library is the one that says why: by the
+// time the pod is replaced the kubelet keeps only the last run's log, and
+// in a gang that run often fails only because a peer restarted. Its log
+// tail goes to the agent's log at the first failure, once per pod.
+func TestConsiderGPUShareFailure_LogsTheFirstFailedRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod) // the pod's next event: not logged again
+	if n := strings.Count(agentLog.String(), "the first failed run's log under the library"); n != 1 {
+		t.Fatalf("first failed run logged %d times, want 1:\n%s", n, agentLog.String())
+	}
+	if !strings.Contains(agentLog.String(), "fake logs") {
+		t.Errorf("no log tail:\n%s", agentLog.String())
+	}
+	if cm, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(fnKey(t, a)), metav1.GetOptions{}); err == nil && cm.Data[groupGPUShareEvidenceKey] != "" {
+		t.Error("one failure marked the configuration")
+	}
+	if _, err := cs.CoreV1().Pods("fn").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		t.Errorf("one failure replaced the pod: %v", err)
+	}
+}
+
+// A pod without the library is not the library's: its first failure is
+// not logged.
+func TestConsiderGPUShareFailure_NoFirstRunLogWithoutTheLibrary(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(agentLog.String(), "first failed run") {
+		t.Errorf("logged a pod without the library:\n%s", agentLog.String())
+	}
+}
