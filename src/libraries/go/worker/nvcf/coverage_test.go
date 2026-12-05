@@ -22,9 +22,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -982,4 +985,98 @@ func startEmbeddedNatsRecordingLogins(t *testing.T) (string, <-chan string) {
 	}
 	t.Cleanup(srv.Shutdown)
 	return srv.ClientURL(), recorder.tokens
+}
+
+// TestSharedTokenFilesConcurrentSafe covers the file utils writes to a volume shared with the other
+// replicas of an HA instance: the metadata credentials token. The ESS assertion token is on a per-pod volume, so it
+// has one writer. Several writers refresh the same file at once while a reader reads it. No write may fail, and every
+// read must be one complete token.
+func TestSharedTokenFilesConcurrentSafe(t *testing.T) {
+	dir := t.TempDir()
+	prev := MetadataCredsTokenFile
+	MetadataCredsTokenFile = filepath.Join(dir, "info", "self")
+	t.Cleanup(func() { MetadataCredsTokenFile = prev })
+
+	c := &Client{}
+	writers := map[string]func(string) error{
+		"metadata credentials": func(v string) error { return c.metadataCredentialsCallback(token.Token{Token: v}) },
+	}
+	paths := map[string]string{"metadata credentials": MetadataCredsTokenFile}
+	// Writers 0 to 7 write fixed-length tokens, so a torn prefix of one token can never look like another.
+	const written = `tok-[0-7]-\d{9}`
+	complete := regexp.MustCompile(`^(tok-seed|` + written + `)$`)
+
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, write("tok-seed"))
+			// A read counts as overlapping only if a writer was active for the whole read. The writers keep
+			// refreshing until enough reads overlapped them, so the check does not depend on scheduling luck.
+			const minWrites, minOverlap = 40, 20
+			var writing, overlapped atomic.Int64
+			var badRead, writeErr atomic.Value // string, error
+			stop := make(chan struct{})
+			readerDone := make(chan struct{})
+			go func() {
+				defer close(readerDone)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					activeBefore := writing.Load() > 0
+					// The file was seeded and is only replaced by rename, so it must always exist.
+					data, err := os.ReadFile(paths[name])
+					if err != nil {
+						badRead.Store(err.Error())
+						return
+					}
+					if !complete.Match(data) {
+						badRead.Store(fmt.Sprintf("partial or unknown token %q", data))
+						return
+					}
+					if activeBefore && writing.Load() > 0 {
+						overlapped.Add(1)
+					}
+				}
+			}()
+
+			deadline := time.Now().Add(10 * time.Second)
+			var wg sync.WaitGroup
+			for w := 0; w < 8; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := 0; i < minWrites || (overlapped.Load() < minOverlap && time.Now().Before(deadline)); i++ {
+						if badRead.Load() != nil {
+							return
+						}
+						writing.Add(1)
+						err := write(fmt.Sprintf("tok-%d-%09d", w, i))
+						writing.Add(-1)
+						if err != nil {
+							writeErr.CompareAndSwap(nil, err)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			close(stop)
+			<-readerDone
+			if v := writeErr.Load(); v != nil {
+				t.Fatalf("a concurrent write failed: %v", v)
+			}
+			if v := badRead.Load(); v != nil {
+				t.Fatalf("a concurrent read failed: %s", v)
+			}
+			require.GreaterOrEqual(t, overlapped.Load(), int64(minOverlap), "reads overlapped the writes")
+			data, err := os.ReadFile(paths[name])
+			require.NoError(t, err)
+			assert.Regexp(t, `^`+written+`$`, string(data), "the file holds one complete token a writer wrote")
+			entries, err := os.ReadDir(filepath.Dir(paths[name]))
+			require.NoError(t, err)
+			assert.Len(t, entries, 1, "no temporary files are left behind")
+		})
+	}
 }
