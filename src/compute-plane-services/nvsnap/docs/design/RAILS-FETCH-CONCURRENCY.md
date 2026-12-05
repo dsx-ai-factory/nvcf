@@ -60,7 +60,7 @@ of the host namespace). It uses the physical functions while the workers keep th
 shares the port bandwidth with the workers' traffic. During a restore the destination node serves nothing yet, so
 the sharing is on the source nodes. `railsPod` (`internal/agent/rails_fetch.go`) builds every mode.
 
-Host NICs need physical functions with addresses in the host's network namespace. On the OCI GB300 cluster ct4
+Host NICs need physical functions with addresses in the host's network namespace. On a GB300 cluster with SR-IOV RDMA
 they have none: the rails `rdma_rail0..3` carry no GIDs there, and RDMA from the host network fails with
 `GID index -1` (found 2026-11-30 with NCCL and NIXL on that cluster). Section 2.2 covers that cluster.
 
@@ -71,8 +71,7 @@ With `agent.rails.nicMode=resource` the rails pod requests the NICs as a worker 
 `k8s.v1.cni.cncf.io/networks` annotation. It is not privileged and not on the host network; it keeps `IPC_LOCK`
 only, and bedrock-peer takes the NICs of its own network namespace (`--devices netns`).
 
-How a ct4 worker gets its NICs (read on 2026-12-04 from a running decode worker of function
-`bf301010-c927-44d7-8b24-4fdc659e6d26` on node 7.252.1.51):
+How a worker on such a cluster gets its NICs (read on 2026-12-04 from a running decode worker):
 
 - Its main container requests `nvidia.com/mlnxnics: 4` beside `nvidia.com/gpu: 4`, with capability `IPC_LOCK`
   and no privilege; the pod is not on the host network.
@@ -85,7 +84,7 @@ How a ct4 worker gets its NICs (read on 2026-12-04 from a running decode worker 
   per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape bedrock-peer pairs by plane
   ([nvstor peer-copy.md](../../../nvstor/docs/peer-copy.md), "Rails, pairing and routes").
 
-The cost is that NICs a rails pod holds are not free for workers. On ct4 every GPU node has 4 NICs and 4 GPUs,
+The cost is that NICs a rails pod holds are not free for workers. On that cluster every GPU node has 4 NICs and 4 GPUs,
 and every worker read on 2026-12-04 requested one NIC per GPU, so a node has free NICs only when it has idle
 GPUs. On that day 33 of 34 GPU nodes had all 4 NICs requested. So:
 
@@ -103,7 +102,7 @@ GPUs. On that day 33 of 34 GPU nodes had all 4 NICs requested. So:
   ends the fetch at once (it is ended, not pending); a pod the scheduler cannot place is given up after 15 s.
 
 A restore's own pod requests its NICs before the restore fetches, so a worker that takes every NIC of its node
-(a 4-GPU decode worker on ct4) leaves none for the destination's rails pod, and its checkpoint comes over HTTP as
+(a 4-GPU decode worker there) leaves none for the destination's rails pod, and its checkpoint comes over HTTP as
 before. The rails help there when the restoring pod leaves NICs free (a smaller worker on a node of its own) or
 the node already runs a rails pod. Section 2.3 removes this limit.
 
@@ -175,13 +174,13 @@ to the next tier), 2 each by default: under 10 GiB together. Computed from the f
 start holds the agent's table of servers only to reserve its slot: other requests do not wait for it, and a
 second request for the same checkpoint waits for it to listen.
 
-Throughput. Each ct4 VF is 200 Gb/s, so a node's 4 rails carry 100 GB/s raw, about 90 GB/s of payload: 4.5 to
+Throughput. Each VF there is 200 Gb/s, so a node's 4 rails carry 100 GB/s raw, about 90 GB/s of payload: 4.5 to
 7 s for 400 to 600 GB if the network is the limit. The DRA rails on GB300 moved 838 GB at 13.25 GiB/s (section
 1), limited by the disks; at that rate 400 to 600 GB takes 30 to 45 s, against 3 min 40 s to 5 min 6 s over HTTP
-on ct4 (6 parallel fetches). Not measured on ct4. The copy runs in the agent's cgroup, so the
+there (6 parallel fetches). Not measured. The copy runs in the agent's cgroup, so the
 agent's CPU limit (`agent.resources.limits.cpu`, 4 by default) also bounds it.
 
-Not verified on ct4: TCP to a rail address takes one of the pod's four router-advertised defaults; if that
+Not verified: TCP to a rail address takes one of the pod's four router-advertised defaults; if that
 default leaves by another rail and the rails are not routed to each other, the bootstrap fails and the copy falls
 through to HTTP after `--wait-s 60`. A hostPath of device files mounted `nodev` by the runtime would refuse the
 open.

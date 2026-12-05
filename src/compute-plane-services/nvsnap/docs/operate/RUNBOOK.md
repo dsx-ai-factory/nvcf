@@ -211,10 +211,10 @@ node. `record retirement: the checkpoint disk is still short` means everything l
 
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`, `podNICs`)
 
-On a cluster whose RDMA NICs are a device-plugin resource (ct4: `nvidia.com/mlnxnics`, 4 per node), a rails
+On a cluster whose RDMA NICs are a device-plugin resource (for example `nvidia.com/mlnxnics`, 4 per node), a rails
 pod requests free NICs only. A restore that found none copies over HTTP, and the agent logs which node had none:
 
-```
+```bash
 kubectl -n nvsnap-system logs <agent pod on the restoring node> | grep -E 'rails: (fetch|source node cannot)|every nvidia.com/mlnxnics'
 kubectl -n nvsnap-system get pods -l app.kubernetes.io/component=rails-serve -o wide
 ```

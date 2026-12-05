@@ -2541,7 +2541,7 @@ mod sysfs_tests {
 
     const ZERO: &str = "0000:0000:0000:0000:0000:0000:0000:0000";
 
-    // ct4's shape: this pod's VF, another pod's VF, a physical function
+    // A GB300 SR-IOV cluster's shape: this pod's VF, another pod's VF, a physical function
     // without GIDs. Only this pod's VF is opened.
     #[test]
     fn netns_candidates_are_this_namespaces_vfs_only() {

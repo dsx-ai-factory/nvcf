@@ -78,7 +78,7 @@ func fakeProcNet(t *testing.T, procBase string, pid int, ifInet6, fibTrie string
 const zeroGID = "0000:0000:0000:0000:0000:0000:0000:0000"
 
 // The pod's NICs are the devices whose routable RoCE v2 GID is an address
-// of its network namespace, read on ct4 2026-12-04: this pod's four VFs,
+// of its network namespace, read on a GB300 cluster 2026-12-04: this pod's four VFs,
 // not another pod's VF, not the physical functions (no GIDs), not a
 // link-local or RoCE v1 entry.
 func TestRailsNetnsNICs_ThePodsVFsOnly(t *testing.T) {
