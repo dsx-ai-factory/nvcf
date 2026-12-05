@@ -33,6 +33,7 @@ import com.nvidia.nvcf.configuration.AwsConfiguration.AwsProperties;
 import com.nvidia.nvcf.configuration.nats.NatsConfiguration.NatsProperties;
 import com.nvidia.nvcf.icms.client.IcmsClient;
 import com.nvidia.nvcf.persistence.function.entity.FunctionType;
+import com.nvidia.nvcf.service.token.WorkerTokenIntrospectionService;
 import com.nvidia.nvcf.proto.ArtifactsRequest;
 import com.nvidia.nvcf.proto.ArtifactsResponse;
 import com.nvidia.nvcf.proto.ArtifactsResponse.ArtifactResponse;
@@ -103,6 +104,7 @@ public class GrpcWorkerService extends WorkerImplBase {
     private final RegistryArtifactService artifactService;
     private final WorkerUrlGeneratorService workerUrlGeneratorService;
     private final IcmsClient icmsClient;
+    private final WorkerTokenIntrospectionService workerTokenIntrospectionService;
 
     @Override
     public void connectOnce(
@@ -114,7 +116,8 @@ public class GrpcWorkerService extends WorkerImplBase {
                 SPAN_TAG_INSTANCE_ID, request.getInstanceId()));
         var functionId = UUID.fromString(request.getFunctionId());
         var functionVersionId = UUID.fromString(request.getFunctionVersionId());
-        var workerToken = validateWorkerToken(functionId, functionVersionId);
+        var validated = validateWorkerToken(functionId, functionVersionId);
+        var workerToken = validated.token();
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(
                 SPAN_TAG_ISSUED_AT, workerToken.issuedAt().toString()));
         var otherRegions =
@@ -136,15 +139,18 @@ public class GrpcWorkerService extends WorkerImplBase {
                             region, functionVersionId));
         }
 
-        // return response
-        responseObserver.onNext(WorkerConnectOnceResponse.newBuilder()
-                                        .setConnectedRegion(natsProperties.getRegion())
-                                        .addAllOtherRegions(otherRegions)
-                                        .setNvcfWorkerToken(grpcTokenService.issueToken(
-                                                functionId, functionVersionId,
-                                                TokenType.WORKER))
-                                        .setExpiration(toTimestamp(Instant.now().plus(VALIDITY)))
-                                        .build());
+        var response = WorkerConnectOnceResponse.newBuilder()
+                .setConnectedRegion(natsProperties.getRegion())
+                .addAllOtherRegions(otherRegions);
+        if (validated.delegated()) {
+            // The mounted PSAT stays the worker's credential; no NVCF-issued token replaces it.
+            response.setExpiration(toTimestamp(validated.expiresAt()));
+        } else {
+            response.setNvcfWorkerToken(grpcTokenService.issueToken(
+                            functionId, functionVersionId, TokenType.WORKER))
+                    .setExpiration(toTimestamp(Instant.now().plus(VALIDITY)));
+        }
+        responseObserver.onNext(response.build());
         responseObserver.onCompleted();
     }
 
@@ -153,7 +159,7 @@ public class GrpcWorkerService extends WorkerImplBase {
     public void requestArtifacts(
             ArtifactsRequest request,
             StreamObserver<ArtifactsResponse> responseObserver) {
-        var nvcfIssuedToken = grpcTokenService.validateToken(getToken(), TokenType.WORKER);
+        var nvcfIssuedToken = resolveWorkerToken(getToken());
         var functionId = nvcfIssuedToken.functionId();
         var functionVersionId = nvcfIssuedToken.functionVersionId();
 
@@ -196,7 +202,7 @@ public class GrpcWorkerService extends WorkerImplBase {
     public void streamArtifacts(
             ArtifactsRequest request,
             StreamObserver<StreamedArtifactFile> responseObserver) {
-        var nvcfIssuedToken = grpcTokenService.validateToken(getToken(), TokenType.WORKER);
+        var nvcfIssuedToken = resolveWorkerToken(getToken());
         var functionId = nvcfIssuedToken.functionId();
         var functionVersionId = nvcfIssuedToken.functionVersionId();
 
@@ -236,14 +242,89 @@ public class GrpcWorkerService extends WorkerImplBase {
                 functionId, functionVersionId);
     }
 
-    private NvcfIssuedToken validateWorkerToken(UUID functionId, UUID functionVersionId) {
-        var token = getToken();
-        var nvcfIssuedToken = grpcTokenService.validateToken(token, TokenType.WORKER);
-        if (nvcfIssuedToken.functionId().equals(functionId)
-                && nvcfIssuedToken.functionVersionId().equals(functionVersionId)) {
-            return nvcfIssuedToken;
+    /**
+     * A worker identity accepted for the requested function version.
+     *
+     * @param token     the function-bound identity; for delegated tokens it is built from the
+     *                  ICMS-resolved binding, never from the request
+     * @param delegated true when the worker authenticated with a mounted PSAT
+     * @param expiresAt expiry of the presented credential
+     */
+    record ValidatedWorker(NvcfIssuedToken token, boolean delegated, Instant expiresAt) {
+    }
+
+    private ValidatedWorker validateWorkerToken(UUID functionId, UUID functionVersionId) {
+        return validateWorkerToken(getToken(), functionId, functionVersionId);
+    }
+
+    /**
+     * Selects the legacy or delegated path by token shape. A legacy JWE that does not match the
+     * requested function is rejected outright and is never retried through introspection; a
+     * delegated PSAT is accepted only when ICMS reports it active and bound to exactly the
+     * requested function version.
+     */
+    ValidatedWorker validateWorkerToken(String token, UUID functionId, UUID functionVersionId) {
+        if (!WorkerTokenIntrospectionService.isDelegatedToken(token)) {
+            var nvcfIssuedToken = grpcTokenService.validateToken(token, TokenType.WORKER);
+            if (nvcfIssuedToken.functionId().equals(functionId)
+                    && nvcfIssuedToken.functionVersionId().equals(functionVersionId)) {
+                return new ValidatedWorker(nvcfIssuedToken, false,
+                                           nvcfIssuedToken.issuedAt().plus(VALIDITY));
+            }
+            throw new ForbiddenException("invalid worker token");
         }
-        throw new ForbiddenException("invalid worker token");
+
+        var validated = introspectDelegatedToken(token);
+        var bound = validated.token();
+        if (!bound.functionId().equals(functionId)
+                || !bound.functionVersionId().equals(functionVersionId)) {
+            log.warn("delegated worker token bound to function {} version {} used for function {} "
+                             + "version {}", bound.functionId(), bound.functionVersionId(),
+                     functionId, functionVersionId);
+            throw new ForbiddenException("worker token not bound to requested workload");
+        }
+        return validated;
+    }
+
+    /**
+     * Resolves the worker's function binding for calls that carry no function in the request, such
+     * as artifact downloads by worker-init. A legacy JWE carries its binding; a delegated PSAT gets
+     * it from ICMS introspection, so a worker that keeps its mounted token (connectOnce returns no
+     * NVCF-issued token on the delegated path) can still fetch artifacts.
+     */
+    NvcfIssuedToken resolveWorkerToken(String token) {
+        if (!WorkerTokenIntrospectionService.isDelegatedToken(token)) {
+            return grpcTokenService.validateToken(token, TokenType.WORKER);
+        }
+        return introspectDelegatedToken(token).token();
+    }
+
+    private ValidatedWorker introspectDelegatedToken(String token) {
+        if (!workerTokenIntrospectionService.isEnabled()) {
+            throw new ForbiddenException("delegated worker tokens are not enabled");
+        }
+        var result = workerTokenIntrospectionService.introspect(token);
+        if (!result.isActive()) {
+            log.warn("worker token introspection returned active=false: {}", result.getError());
+            throw new ForbiddenException("worker token not active");
+        }
+        UUID boundFunctionId;
+        UUID boundFunctionVersionId;
+        try {
+            boundFunctionId = UUID.fromString(result.getFunctionId());
+            boundFunctionVersionId = UUID.fromString(result.getFunctionVersionId());
+        } catch (IllegalArgumentException | NullPointerException e) {
+            log.warn("worker token introspection returned malformed binding, instance_id={}",
+                     result.getInstanceId());
+            throw new ForbiddenException("worker token not active");
+        }
+        log.debug("worker authorized via delegated token, instance_id={} cluster_id={}",
+                  result.getInstanceId(), result.getClientId());
+        var expiresAt = Instant.ofEpochSecond(result.getExp());
+        return new ValidatedWorker(
+                new NvcfIssuedToken(boundFunctionId, boundFunctionVersionId, Instant.now(),
+                                    TokenType.WORKER),
+                true, expiresAt);
     }
 
     private static String getToken() {
@@ -281,11 +362,21 @@ public class GrpcWorkerService extends WorkerImplBase {
     @Override
     public StreamObserver<RefreshAssetDownloadCredentialsRequest> refreshAssetDownloadCredentials(
             StreamObserver<RefreshAssetDownloadCredentialsResponse> responseObserver) {
-        var nvcfIssuedToken = grpcTokenService.validateToken(getToken(), TokenType.WORKER);
-        return new RefreshAssetDownloadCredentialsRequestStreamObserver(nvcfIssuedToken,
-                                                                        responseObserver,
-                                                                        workerNatsService,
-                                                                        workerUrlGeneratorService);
+        // The function binding arrives with the first streamed message, so capture the bearer
+        // token now (the security context is not available on the stream thread) and validate
+        // it against that binding on first use. Both legacy and delegated tokens take this path.
+        var token = getToken();
+        return new RefreshAssetDownloadCredentialsRequestStreamObserver(
+                (functionId, functionVersionId) ->
+                        validateWorkerToken(token, functionId, functionVersionId).token(),
+                responseObserver,
+                workerNatsService,
+                workerUrlGeneratorService);
+    }
+
+    @FunctionalInterface
+    interface WorkerTokenValidator {
+        NvcfIssuedToken validate(UUID functionId, UUID functionVersionId);
     }
 
     @RequiredArgsConstructor
@@ -293,7 +384,7 @@ public class GrpcWorkerService extends WorkerImplBase {
             StreamObserver<RefreshAssetDownloadCredentialsRequest> {
 
         private String ncaId;
-        private final NvcfIssuedToken nvcfIssuedToken;
+        private final WorkerTokenValidator tokenValidator;
         private final StreamObserver<RefreshAssetDownloadCredentialsResponse> responseObserver;
         private final WorkerNatsService workerNatsService;
         private final WorkerUrlGeneratorService workerUrlGeneratorService;
@@ -304,12 +395,7 @@ public class GrpcWorkerService extends WorkerImplBase {
                 var firstRequestId = UUID.fromString(request.getRequestId());
                 var functionId = UUID.fromString(request.getFunctionId());
                 var functionVersionId = UUID.fromString(request.getFunctionVersionId());
-                var requestId = UUID.fromString(request.getRequestId());
-                if (!nvcfIssuedToken.functionId().equals(functionId)
-                        || !nvcfIssuedToken.functionVersionId().equals(functionVersionId)
-                        || !firstRequestId.equals(requestId)) {
-                    throw new ForbiddenException("invalid worker token");
-                }
+                tokenValidator.validate(functionId, functionVersionId);
                 var invocationRequest = workerNatsService.lookupFunctionInvocationRequest(
                         UUID.fromString(request.getFunctionVersionId()), firstRequestId);
 
