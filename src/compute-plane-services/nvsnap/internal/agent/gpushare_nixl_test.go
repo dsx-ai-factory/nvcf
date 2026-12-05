@@ -680,7 +680,7 @@ func TestNIXLOptInFromPod(t *testing.T) {
 		{"did not ask", true, false, false, "engine", false, ""},
 		{"switch off", false, true, true, "engine", false, "does not enable"},
 		{"admitted without the env", true, true, false, "engine", false, "admitted without"},
-		{"env in the spec, no annotation", true, false, true, "engine", false, "not annotated"},
+		{"env in the spec, no annotation, no NIXL", true, false, true, "engine", false, "does not ask for nixl-pause"},
 		{"another container", true, true, true, "sidecar", false, "admitted without"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -944,5 +944,29 @@ func TestNIXLResumeFor_BuildsTheTailsStep(t *testing.T) {
 	}
 	if !slices.Equal(*calls, []string{"--host 10.1.253.45 nixl-resume@99 [7]"}) {
 		t.Errorf("calls = %v, want the restored tree's resume at the new address", *calls)
+	}
+}
+
+// A pod that uses NIXL asks for nixl-pause without the annotation (the
+// rule the webhook applies, webhook.NIXLPauseRequested): marked at
+// admission, it is opted in; annotated "false", it is not, and a marker
+// in its spec is then an opt-in the cluster did not grant.
+func TestNIXLOptInFromPod_DetectedNIXL(t *testing.T) {
+	withNIXL := func(ann string, marked bool) *corev1.Pod {
+		p := nixlPod(false, marked)
+		p.Spec.Containers[1].Env = append(p.Spec.Containers[1].Env, corev1.EnvVar{Name: "VLLM_NIXL_SIDE_CHANNEL_PORT", Value: "5600"})
+		if ann != "" {
+			p.Annotations[webhook.NIXLPauseAnnotation] = ann
+		}
+		return p
+	}
+	if got, why := nixlOptInFromPod(true, withNIXL("", true), "engine"); !got {
+		t.Errorf("NIXL pod, marked: not opted in (%s)", why)
+	}
+	if got, why := nixlOptInFromPod(true, withNIXL("", false), "engine"); got || !strings.Contains(why, "admitted without") {
+		t.Errorf("NIXL pod, not marked: %v, %q; want refused as admitted without the env", got, why)
+	}
+	if got, why := nixlOptInFromPod(true, withNIXL("false", true), "engine"); got || !strings.Contains(why, "does not ask for nixl-pause") {
+		t.Errorf("NIXL pod opted out, marked: %v, %q; want not opted in", got, why)
 	}
 }

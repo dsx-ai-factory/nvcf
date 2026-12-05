@@ -396,6 +396,29 @@ func TestGPUSharePatches_FabricAnnotation(t *testing.T) {
 // socket to the GPU containers only when the cluster honors it, never to a
 // sidecar, never to a pod that is not under gpushare, and never over a
 // value the pod sets itself.
+// usesNIXLPod is a gpushare pod whose GPU container uses NIXL: with args,
+// NixlConnector on its command line; otherwise the side-channel variables,
+// the host one set by reference as the Dynamo operator does. ann, when
+// set, is its nvsnap.io/nixl-pause annotation.
+func usesNIXLPod(args []string, ann string) *corev1.Pod {
+	var env []corev1.EnvVar
+	if args == nil {
+		env = []corev1.EnvVar{
+			{Name: "VLLM_NIXL_SIDE_CHANNEL_HOST", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "status.podIP"}}},
+			{Name: "VLLM_NIXL_SIDE_CHANNEL_PORT", Value: "5600"},
+		}
+	}
+	p := gpushareTestPod(true, env)
+	p.Spec.Containers[1].Args = append(p.Spec.Containers[1].Args, args...)
+	if ann != "" {
+		if p.Annotations == nil {
+			p.Annotations = map[string]string{}
+		}
+		p.Annotations[NIXLPauseAnnotation] = ann
+	}
+	return p
+}
+
 func TestGPUSharePatches_NIXLPause(t *testing.T) {
 	both := []string{nixlPauseEnv, gpushareCtlOnCUDAUseEnv}
 	annotated := func(gpushare bool, env []corev1.EnvVar) *corev1.Pod {
@@ -418,6 +441,13 @@ func TestGPUSharePatches_NIXLPause(t *testing.T) {
 		{"on, annotated, own value kept", true,
 			annotated(true, []corev1.EnvVar{{Name: gpushareCtlOnCUDAUseEnv, Value: "0"}}),
 			map[string]string{nixlPauseEnv: "1", gpushareCtlOnCUDAUseEnv: "0"}},
+		// Without the annotation, a pod that uses NIXL is opted in: the
+		// Dynamo operator's side-channel variables (one set by reference,
+		// as the operator does), or NixlConnector on the command line.
+		{"on, NIXL side channel, not annotated", true, usesNIXLPod(nil, ""), map[string]string{nixlPauseEnv: "1", gpushareCtlOnCUDAUseEnv: "1"}},
+		{"on, NixlConnector in the arguments", true, usesNIXLPod([]string{"--kv-transfer-config", `{"kv_connector":"NixlConnector"}`}, ""), map[string]string{nixlPauseEnv: "1", gpushareCtlOnCUDAUseEnv: "1"}},
+		{"on, NIXL, annotated false: opted out", true, usesNIXLPod(nil, "false"), map[string]string{nixlPauseEnv: "", gpushareCtlOnCUDAUseEnv: ""}},
+		{"off, NIXL", false, usesNIXLPod(nil, ""), map[string]string{nixlPauseEnv: "", gpushareCtlOnCUDAUseEnv: ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &Mutator{NIXLPause: tc.enabled}

@@ -490,12 +490,13 @@ func (a *Agent) nixlPauseOn() bool { return a.config.Webhook.NIXLPause }
 // nixl-pause, from what the cluster decided at admission, not from what a
 // process's environment shows now (vLLM renames its processes with
 // setproctitle, which overwrites their environ; an image's own ENV is not
-// an opt-in): the agent's switch (on), the pod's annotation, and the
+// an opt-in): the agent's switch (on), the pod's request
+// (webhook.NIXLPauseRequested: NIXL in its spec, or the annotation), and the
 // marker the webhook set in the container's spec. why says what is
 // missing when the pod asked for nixl-pause (the annotation, or the marker
 // in its spec) but is not opted in; "" when it did not ask.
 func nixlOptInFromPod(on bool, pod *corev1.Pod, container string) (optedIn bool, why string) {
-	annotated := pod.Annotations[webhook.NIXLPauseAnnotation] == "true"
+	annotated := webhook.NIXLPauseRequested(pod)
 	marked := false
 	for _, c := range pod.Spec.Containers {
 		if c.Name != container {
@@ -513,9 +514,10 @@ func nixlOptInFromPod(on bool, pod *corev1.Pod, container string) (optedIn bool,
 	case !on:
 		return false, "this cluster does not enable nixl-pause (webhook.nixlPause.enabled)"
 	case !annotated:
-		return false, "the container sets " + nixlPauseEnv + " but the pod is not annotated " + webhook.NIXLPauseAnnotation + `: "true"`
+		return false, "the container sets " + nixlPauseEnv + " but the pod does not ask for nixl-pause (it uses no NIXL and is not annotated " +
+			webhook.NIXLPauseAnnotation + `: "true"` + ", or is annotated \"false\")"
 	case !marked:
-		return false, "the pod is annotated " + webhook.NIXLPauseAnnotation + " but was admitted without the nixl-pause environment " +
+		return false, "the pod asks for nixl-pause (it uses NIXL, or is annotated " + webhook.NIXLPauseAnnotation + ") but was admitted without the nixl-pause environment " +
 			"(admitted before the switch was on, or not under the gpushare library); recreate it"
 	}
 	return true, ""
