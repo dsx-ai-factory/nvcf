@@ -15,7 +15,7 @@ package agent
 //     from the moment its sandbox exists, before its app starts.
 //   - source: a running pod on the source node that holds VFs and whose
 //     namespace has the tenant scope the checkpoint was captured under
-//     (webhook.CRIUScopeMismatch, the rule a restore is admitted by). Only
+//     (the capture record's criu_scope, checkpointScope). Only
 //     that checkpoint's directory is served, on the pod's rail address,
 //     for the time a fetch asked for.
 //
@@ -140,6 +140,11 @@ type netnsEnterer func(procBase string, pid int, fn func() error) error
 // be moved back is left locked, so the runtime retires it with its
 // goroutine instead of reusing it in the pod's namespace.
 func enterProcNetns(procBase string, pid int, fn func() error) error {
+	return enterProcNetnsWith(unix.Setns, procBase, pid, fn)
+}
+
+// enterProcNetnsWith is enterProcNetns with setns given (tests).
+func enterProcNetnsWith(setns func(fd int, nstype int) error, procBase string, pid int, fn func() error) error {
 	target, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "ns", "net"))
 	if err != nil {
 		return err
@@ -155,13 +160,13 @@ func enterProcNetns(procBase string, pid int, fn func() error) error {
 			return
 		}
 		defer func() { _ = own.Close() }()
-		if err := unix.Setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
+		if err := setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
 			goruntime.UnlockOSThread()
 			errc <- fmt.Errorf("enter the network namespace of pid %d: %w", pid, err)
 			return
 		}
 		ferr := fn()
-		if err := unix.Setns(int(own.Fd()), unix.CLONE_NEWNET); err != nil {
+		if err := setns(int(own.Fd()), unix.CLONE_NEWNET); err != nil {
 			errc <- fmt.Errorf("leave the network namespace of pid %d: %w", pid, err) // thread stays locked: retired
 			return
 		}
@@ -519,21 +524,28 @@ func (a *Agent) stopWhenPodGone(ctx context.Context, ns, name string, uid types.
 // a container's that has since ended (a starting pod's init container).
 func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (railsProc, error),
 	read func(pid int) ([]railsNIC, error), want int64) (railsProc, []railsNIC, error) {
-	var nics []railsNIC
-	var proc railsProc
+	// The last read that found some NICs: returned when time runs out, even
+	// if a later try failed (a resolve cut off by the deadline).
+	var bestNICs []railsNIC
+	var bestProc railsProc
 	var err error
 	for {
+		var proc railsProc
 		proc, err = resolve(ctx)
 		if err == nil {
+			var nics []railsNIC
 			nics, err = read(proc.pid)
 			if err == nil && int64(len(nics)) >= max(want, 1) {
 				return proc, nics, nil
 			}
+			if err == nil && len(nics) > 0 {
+				bestProc, bestNICs = proc, nics
+			}
 		}
 		select {
 		case <-ctx.Done():
-			if err == nil && len(nics) > 0 {
-				return proc, nics, nil
+			if len(bestNICs) > 0 {
+				return bestProc, bestNICs, nil
 			}
 			if err == nil {
 				err = errors.New("no RDMA NIC with a routable RoCE v2 address")

@@ -854,28 +854,89 @@ func sameNetns(_ string, _ int, fn func() error) error { return fn() }
 
 // enterProcNetns runs fn in the namespace of the pid given and returns the
 // thread to its own: entering this process's own namespace (needs
-// CAP_SYS_ADMIN) leaves the namespace of later code unchanged.
+// CAP_SYS_ADMIN) leaves the namespace of later code unchanged, and fn sees
+// the target's namespace on its thread.
 func TestEnterProcNetns(t *testing.T) {
 	before, err := os.Readlink("/proc/thread-self/ns/net")
 	if err != nil {
 		t.Skip(err)
 	}
-	ran := false
+	target, _ := os.Readlink("/proc/" + strconv.Itoa(os.Getpid()) + "/ns/net")
+	var inside string
 	err = enterProcNetns("/proc", os.Getpid(), func() error {
-		ran = true
+		inside, _ = os.Readlink("/proc/thread-self/ns/net")
 		return errors.New("fn's error")
 	})
 	if errors.Is(err, unix.EPERM) {
 		t.Skip("no CAP_SYS_ADMIN")
 	}
-	if err == nil || err.Error() != "fn's error" || !ran {
-		t.Fatalf("got %v ran=%v, want fn's error", err, ran)
+	if err == nil || err.Error() != "fn's error" || inside != target {
+		t.Fatalf("got %v inside=%q, want fn's error in %q", err, inside, target)
 	}
 	if after, _ := os.Readlink("/proc/thread-self/ns/net"); after != before {
 		t.Errorf("namespace changed: %s -> %s", before, after)
 	}
 	if err := enterProcNetns(t.TempDir(), 42, func() error { return nil }); err == nil {
 		t.Error("no such process: entered")
+	}
+}
+
+// The order of setns calls around fn, unprivileged: enter the target's
+// namespace, run fn there, go back to the thread's own; a failed enter runs
+// nothing, a failed return is an error even when fn succeeded.
+func TestEnterProcNetnsWith_Order(t *testing.T) {
+	type call struct{ fd, nstype int }
+	run := func(fail int) (calls []call, ranAt int, err error) {
+		ranAt = -1
+		setns := func(fd, nstype int) error {
+			calls = append(calls, call{fd, nstype})
+			if len(calls) == fail {
+				return unix.EINVAL
+			}
+			return nil
+		}
+		err = enterProcNetnsWith(setns, "/proc", os.Getpid(), func() error { ranAt = len(calls); return nil })
+		return calls, ranAt, err
+	}
+	calls, ranAt, err := run(0)
+	if err != nil || len(calls) != 2 || ranAt != 1 {
+		t.Fatalf("ok path: calls=%v ranAt=%d err=%v, want 2 calls with fn between", calls, ranAt, err)
+	}
+	for _, c := range calls {
+		if c.nstype != unix.CLONE_NEWNET {
+			t.Errorf("setns type %#x, want CLONE_NEWNET", c.nstype)
+		}
+	}
+	if calls[0].fd == calls[1].fd {
+		t.Errorf("entered and left through the same fd %d", calls[0].fd)
+	}
+	if calls, ranAt, err := run(1); err == nil || ranAt != -1 || len(calls) != 1 {
+		t.Errorf("failed enter: calls=%v ranAt=%d err=%v, want error and fn not run", calls, ranAt, err)
+	}
+	if _, ranAt, err := run(2); err == nil || !strings.Contains(err.Error(), "leave") || ranAt != 1 {
+		t.Errorf("failed leave: ranAt=%d err=%v, want a leave error after fn ran", ranAt, err)
+	}
+}
+
+// Time runs out while the process is being looked up again: the NICs an
+// earlier try found are still used (fewer than wanted beats none).
+func TestWaitRailsNetnsNICs_KeepsPartialNICsWhenLookupTimesOut(t *testing.T) {
+	calls := 0
+	resolve := func(ctx context.Context) (railsProc, error) {
+		calls++
+		if calls == 1 {
+			return railsProc{pid: 7}, nil
+		}
+		<-ctx.Done()
+		return railsProc{}, ctx.Err()
+	}
+	one := []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}}
+	read := func(int) ([]railsNIC, error) { return one, nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	proc, nics, err := waitRailsNetnsNICs(ctx, resolve, read, 4)
+	if err != nil || proc.pid != 7 || len(nics) != 1 {
+		t.Fatalf("got pid=%d nics=%v err=%v, want pid 7 with 1 NIC", proc.pid, nics, err)
 	}
 }
 
