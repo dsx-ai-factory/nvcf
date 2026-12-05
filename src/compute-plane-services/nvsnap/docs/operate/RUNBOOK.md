@@ -23,7 +23,7 @@ default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
-- [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
+- [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`, `podNICs`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource-podnics)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
 
@@ -209,7 +209,7 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
 
-## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
+## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`, `podNICs`)
 
 On a cluster whose RDMA NICs are a device-plugin resource (ct4: `nvidia.com/mlnxnics`, 4 per node), a rails
 pod requests free NICs only. A restore that found none copies over HTTP, and the agent logs which node had none:
@@ -223,7 +223,14 @@ kubectl -n nvsnap-system get pods -l app.kubernetes.io/component=rails-serve -o 
 rails. A rails pod holds its NICs until its node's agent reaps it (at most about 17 min for a 400 GB copy); a
 worker pending on `Insufficient nvidia.com/mlnxnics` on a node with a rails pod waits for that. To give the
 NICs back at once, delete the pod: its copy falls over to HTTP. A lower `agent.rails.nicResource.count` leaves
-more of a node's free NICs to the next worker; `agent.rails.enabled: false` turns the rails tier off. See
+more of a node's free NICs to the next worker; `agent.rails.enabled: false` turns the rails tier off.
+
+With `agent.rails.podNICs: true` the copy runs over the restoring pod's own NICs instead. On the restoring
+node, `rails: fetch started in the restoring pod's network namespace` then `rails: fetch complete` with
+`mode=pod-nics` and its `seconds` and `gib_per_s`; on a source node, `rails: serving a checkpoint from a pod's
+network namespace` and, at its end, `rails: stopped serving`. `rails: source node serves from no pod's NICs`
+names why a source did not (no running pod of the checkpoint's tenant scope holding NICs). A server lives
+until the claim the fetcher asked for and is killed with its agent; to stop one, restart that node's agent. See
 [RAILS-FETCH-CONCURRENCY.md, 2.2](../design/RAILS-FETCH-CONCURRENCY.md#22-device-plugin-nics).
 
 ## Node model cache

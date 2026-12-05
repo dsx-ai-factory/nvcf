@@ -1,0 +1,347 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func podNICsRailsConfig(t *testing.T) RailsConfig {
+	cfg := resourceRailsConfig()
+	cfg.PodNICs = true
+	cfg.ToolsDir = t.TempDir()
+	return cfg
+}
+
+// fakeIB writes a /sys/class/infiniband: per device, GID index → (GID,
+// type).
+func fakeIB(t *testing.T, devs map[string]map[int][2]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for dev, gids := range devs {
+		port := filepath.Join(root, dev, "ports", "1")
+		for _, d := range []string{"gids", "gid_attrs/types"} {
+			if err := os.MkdirAll(filepath.Join(port, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, g := range gids {
+			_ = os.WriteFile(filepath.Join(port, "gids", strconv.Itoa(i)), []byte(g[0]+"\n"), 0o600)
+			_ = os.WriteFile(filepath.Join(port, "gid_attrs", "types", strconv.Itoa(i)), []byte(g[1]+"\n"), 0o600)
+		}
+	}
+	return root
+}
+
+// fakeProcNet writes <procBase>/<pid>/net/{if_inet6,fib_trie}.
+func fakeProcNet(t *testing.T, procBase string, pid int, ifInet6, fibTrie string) {
+	t.Helper()
+	d := filepath.Join(procBase, strconv.Itoa(pid), "net")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(d, "if_inet6"), []byte(ifInet6), 0o600)
+	_ = os.WriteFile(filepath.Join(d, "fib_trie"), []byte(fibTrie), 0o600)
+}
+
+const zeroGID = "0000:0000:0000:0000:0000:0000:0000:0000"
+
+// The pod's NICs are the devices whose routable RoCE v2 GID is an address
+// of its network namespace, read on ct4 2026-12-04: this pod's four VFs,
+// not another pod's VF, not the physical functions (no GIDs), not a
+// link-local or RoCE v1 entry.
+func TestRailsNetnsNICs_ThePodsVFsOnly(t *testing.T) {
+	ib := fakeIB(t, map[string]map[int][2]string{
+		"rdma_vf_rail0": {
+			0: {"fe80:0000:0000:0000:009f:6bff:fef9:309d", "IB/RoCE v1"},
+			1: {"fe80:0000:0000:0000:009f:6bff:fef9:309d", "RoCE v2"},
+			2: {"fdcd:8200:3957:40ea:009f:6bff:fef9:309d", "IB/RoCE v1"},
+			3: {"fdcd:8200:3957:40ea:009f:6bff:fef9:309d", "RoCE v2"},
+		},
+		"rdma_vf_rail1": {3: {"fdcd:8200:3a57:40ea:004c:dfff:fe8e:3dcd", "RoCE v2"}},
+		"other_pod_vf":  {3: {"fdcd:8200:3957:40de:003a:2fff:fe4c:65f3", "RoCE v2"}},
+		"rdma_rail0":    {0: {zeroGID, ""}},
+		"ipv4_vf":       {3: {"0000:0000:0000:0000:0000:ffff:c0a8:0105", "RoCE v2"}},
+	})
+	proc := t.TempDir()
+	fakeProcNet(t, proc, 42,
+		"fe80000000000000009f6bfffef9309d 1c 40 20 80     net3\n"+
+			"fdcd8200395740ea009f6bfffef9309d 1c 40 00 00     net3\n"+
+			"fdcd82003a5740ea004cdffffe8e3dcd 1d 40 00 00     net4\n",
+		"Local:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 192.168.1.5\n        /32 host LOCAL\n     |-- 192.168.1.0\n        /24 link UNICAST\n")
+	nics, err := railsNetnsNICs(proc, ib, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range nics {
+		got = append(got, n.dev+"="+n.addr.String())
+	}
+	want := []string{
+		"ipv4_vf=192.168.1.5",
+		"rdma_vf_rail0=fdcd:8200:3957:40ea:9f:6bff:fef9:309d",
+		"rdma_vf_rail1=fdcd:8200:3a57:40ea:4c:dfff:fe8e:3dcd",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("NICs %v, want %v", got, want)
+	}
+}
+
+func TestFibTrieLocal(t *testing.T) {
+	got := fibTrieLocal("Main:\n  +-- 0.0.0.0/0\n     |-- 10.245.46.75\n        /32 host LOCAL\n     |-- 10.245.46.0\n        /24 link UNICAST\n")
+	if !got["10.245.46.75"] || len(got) != 1 {
+		t.Errorf("local %v, want only 10.245.46.75", got)
+	}
+}
+
+// A pod on the node's network namespace is refused: its NICs are the
+// node's.
+func TestNotHostNetns(t *testing.T) {
+	proc := t.TempDir()
+	for _, p := range []string{"1", "7", "8"} {
+		_ = os.MkdirAll(filepath.Join(proc, p, "ns"), 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(proc, "1", "ns", "net"), nil, 0o600)
+	_ = os.WriteFile(filepath.Join(proc, "7", "ns", "net"), nil, 0o600)
+	if err := os.Link(filepath.Join(proc, "1", "ns", "net"), filepath.Join(proc, "8", "ns", "net")); err != nil {
+		t.Fatal(err)
+	}
+	if err := notHostNetns(proc, 7); err != nil {
+		t.Errorf("own namespace refused: %v", err)
+	}
+	if err := notHostNetns(proc, 8); err == nil {
+		t.Error("the node's namespace accepted")
+	}
+}
+
+// bedrock-peer runs in the pod's network namespace and the tools mount
+// namespace, both by descriptor, with no new privileges and only the
+// capabilities a copy needs.
+func TestRailsNetnsArgs(t *testing.T) {
+	self := os.Getpid()
+	argv, files, err := railsNetnsArgs("/proc", self, self, []string{"fetch", "--json"})
+	if err != nil {
+		t.Skipf("cannot open this process's namespaces here: %v", err)
+	}
+	defer closeFiles(files)
+	want := []string{"nsenter", "--net=/proc/self/fd/3", "--mount=/proc/self/fd/4", "--",
+		"setpriv", "--no-new-privs", "--inh-caps=-all", "--bounding-set=" + railsNetnsCaps, "--", "bedrock-peer", "fetch", "--json"}
+	if !slices.Equal(argv, want) {
+		t.Errorf("argv %q\nwant %q", argv, want)
+	}
+	if len(files) != 2 {
+		t.Errorf("%d descriptors, want 2", len(files))
+	}
+	for _, c := range []string{"sys_admin", "net_admin", "net_raw", "sys_ptrace"} {
+		if strings.Contains(railsNetnsCaps, "+"+c) {
+			t.Errorf("bounding set keeps %s", c)
+		}
+	}
+	env := railsNetnsEnv("s3cret")
+	if len(env) != 2 || !slices.Contains(env, "BEDROCK_PEER_SECRET=s3cret") {
+		t.Errorf("env %v: want only PATH and the secret", env)
+	}
+}
+
+// A source pod serves only the checkpoint's own directory, as that
+// directory, on its rail address and the slot's ports, from its devices.
+func TestRailsPodServeArgs(t *testing.T) {
+	cfg := podNICsRailsConfig(t)
+	nics := []railsNIC{{dev: "rdma_vf_rail0", addr: mustIP("fdcd:8200:3957:40ea::1")}, {dev: "rdma_vf_rail1", addr: mustIP("fdcd:8200:3a57:40ea::1")}}
+	got := strings.Join(railsPodServeArgs(cfg, "ck-1", nics, 9894, "/run/nvsnap-rails/serve-ck-1.ready"), " ")
+	want := "serve --root /data/ck-1 --export-as ck-1 --listen fdcd:8200:3957:40ea::1 --port 9894 --devices rdma_vf_rail0,rdma_vf_rail1 --max-fetchers 4 --ready-file /run/nvsnap-rails/serve-ck-1.ready"
+	if got != want {
+		t.Errorf("serve args %q\nwant %q", got, want)
+	}
+}
+
+// Only a running pod on this node, on its own network, holding NICs, of
+// the checkpoint's tenant scope, and not nvsnap's own, may serve.
+func TestRailsServeCandidates(t *testing.T) {
+	running := func(name, ns string, nics int64) *corev1.Pod {
+		p := nicWorker(name, "receiver-node", nics, corev1.PodRunning)
+		p.Namespace = ns
+		return p
+	}
+	hostNet := running("hostnet", "tenant-a", 4)
+	hostNet.Spec.HostNetwork = true
+	pending := running("pending", "tenant-a", 4)
+	pending.Status.Phase = corev1.PodPending
+	gone := running("gone", "tenant-a", 4)
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	gone.Finalizers = []string{"x"}
+	elsewhere := nicWorker("elsewhere", "node-B", 4, corev1.PodRunning)
+	elsewhere.Namespace = "tenant-a"
+	c := newRailsCluster(t,
+		running("decode", "tenant-a", 4), running("prefill", "tenant-a", 2), running("cpu-only", "tenant-a", 0),
+		running("other-tenant", "tenant-b", 4), running("rails", "nvsnap-system", 4),
+		hostNet, pending, gone, elsewhere)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	scopeOf := func(ns string) (string, error) {
+		if ns == "tenant-a" || ns == "nvsnap-system" {
+			return "", nil
+		}
+		return "the capture belongs to another tenant scope", nil
+	}
+	pods, err := a.railsServeCandidates(t.Context(), scopeOf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, p := range pods {
+		got = append(got, p.Namespace+"/"+p.Name)
+	}
+	if want := []string{"tenant-a/decode", "tenant-a/prefill"}; !slices.Equal(got, want) {
+		t.Errorf("candidates %v, want %v", got, want)
+	}
+	// A scope that cannot be read refuses the pod.
+	pods, _ = a.railsServeCandidates(t.Context(), func(string) (string, error) { return "", errors.New("no labels") })
+	if len(pods) != 0 {
+		t.Errorf("candidates %d with an unreadable scope, want none", len(pods))
+	}
+}
+
+// The restoring pod's process never shows: the copy gives up within the
+// bound and falls through, without starting anything.
+func TestFetchInPodNetns_NoProcessFallsThroughInTime(t *testing.T) {
+	defer func(d time.Duration) { railsNetnsWait = d }(railsNetnsWait)
+	railsNetnsWait = 100 * time.Millisecond
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	a.runtime = pidRuntime{}
+	pod := nicWorker("decode", "receiver-node", 4, corev1.PodPending)
+	start := time.Now()
+	_, err := a.fetchInPodNetns(t.Context(), pod, "ck", []string{"[fdcd::1]:9890"}, time.Minute)
+	if !errors.Is(err, errRailsUnavailable) {
+		t.Errorf("err %v, want errRailsUnavailable", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("gave up after %s, want about %s", d, railsNetnsWait)
+	}
+}
+
+// A fetch for an admitted restoring pod asks the source nodes' agents for
+// a server in a pod of theirs; when none has one, the fetch goes on to the
+// rails pods (here: none free, so the next tier) without entering the pod.
+func TestFetchOverRails_PodNICsNoSourcePodFallsBack(t *testing.T) {
+	peerURL, id, _ := newPeerAgent(t)
+	var asked []string
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			asked = append(asked, r.URL.Path)
+			http.Error(w, "no running pod on this node holds nvidia.com/mlnxnics in the checkpoint's tenant scope", http.StatusConflict)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer src.Close()
+	c := newRailsCluster(t,
+		nicNode("receiver-node", 4), nicNode("node-A", 4),
+		nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pod := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
+	ctx := withRailsPod(t.Context(), pod)
+	// node-A's agent: lists the checkpoint, has no pod to serve it from.
+	peers := []peerInfo{{NodeName: "node-A", AgentURL: src.URL}}
+	err := a.fetchOverRails(ctx, id, local, peers)
+	if !errors.Is(err, errRailsNoNICs) {
+		t.Errorf("err %v, want the rails pods' no-NIC fall-through", err)
+	}
+	if len(asked) != 1 || asked[0] != "/v1/rails/pod-serve/"+id {
+		t.Errorf("pod-serve requests %v, want one for %s", asked, id)
+	}
+	if len(c.createdNames()) != 0 {
+		t.Errorf("created %v, want no pod", c.createdNames())
+	}
+}
+
+// The pod-serve endpoint is off unless the agent copies over pod NICs.
+func TestRailsPodServeHandler_Off(t *testing.T) {
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/v1/rails/pod-serve/ck", strings.NewReader(`{"until":"2030-01-01T00:00:00Z"}`))
+	r = mux.SetURLVars(r, map[string]string{"id": "ck"})
+	a.railsPodServeHandler(w, r)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("status %d, want 404 with pod NICs off", w.Code)
+	}
+}
+
+func TestRequestPodServe(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 256)
+		n, _ := r.Body.Read(b)
+		body = string(b[:n])
+		_, _ = w.Write([]byte(`{"address":"[fdcd:8200:3957:40ea::1]:9890"}`))
+	}))
+	defer srv.Close()
+	until := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	addr, err := requestPodServe(context.Background(), srv.Client(), srv.URL, "ck", until)
+	if err != nil || addr != "[fdcd:8200:3957:40ea::1]:9890" {
+		t.Errorf("addr %q %v", addr, err)
+	}
+	if !strings.Contains(body, "2026-12-04T12:00:00Z") {
+		t.Errorf("body %q does not carry until", body)
+	}
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"address":"not an address"}`))
+	}))
+	defer bad.Close()
+	if _, err := requestPodServe(context.Background(), bad.Client(), bad.URL, "ck", until); err == nil {
+		t.Error("a malformed address was taken")
+	}
+}
+
+func mustIP(s string) net.IP {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		panic(s)
+	}
+	return ip
+}
+
+func TestRailsPodNICsValidate(t *testing.T) {
+	cfg := podNICsRailsConfig(t)
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("pod NICs: %v", err)
+	}
+	noDir := cfg
+	noDir.ToolsDir = ""
+	claim := testRailsConfig()
+	claim.PodNICs, claim.ToolsDir = true, "/run/nvsnap-rails"
+	for name, c := range map[string]RailsConfig{"no tools dir": noDir, "claim mode": claim} {
+		if c.Validate() == nil {
+			t.Errorf("%s validated", name)
+		}
+	}
+}

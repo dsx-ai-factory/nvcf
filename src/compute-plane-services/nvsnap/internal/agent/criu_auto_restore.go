@@ -251,6 +251,9 @@ func (c *criuAutoRestorer) prefetch(ctx context.Context, pod *corev1.Pod) {
 		defer c.attempted.Delete("fetch/" + id)
 		fctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 		defer cancel()
+		// The pod was admitted for this checkpoint (admitted): the rails
+		// may copy it over the pod's own NICs (rails_netns.go).
+		fctx = withRailsPod(fctx, pod.DeepCopy())
 		log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": id})
 		t0 := time.Now()
 		if err := c.a.EnsureLocal(fctx, id); err != nil {

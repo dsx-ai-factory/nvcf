@@ -279,6 +279,37 @@ for bad in "--set agent.rails.nicMode=resource" \
     fail "rails values should fail the render: $bad"
   fi
 done
+# Pod NICs: the agent gets the rails secret, the tools directory and the
+# rails-tools container (bedrock-peer image, unprivileged, the node's
+# /dev/infiniband read-only); refused without resource mode or hostPID.
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" --set agent.rails.podNICs=true) \
+  || fail "rails pod NICs do not render"
+echo "$OUT" | python3 -c '
+import sys, yaml
+ds = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"][0]
+spec = ds["spec"]["template"]["spec"]
+cs = {c["name"]: c for c in spec["containers"]}
+agent, tools = cs["agent"], cs.get("rails-tools")
+if tools is None: sys.exit("no rails-tools container")
+for f in ["--rails-pod-nics", "--rails-tools-dir=/run/nvsnap-rails"]:
+    if f not in agent["args"]: sys.exit("agent lacks " + f)
+if not any(e["name"] == "BEDROCK_PEER_SECRET" for e in agent["env"]): sys.exit("agent lacks the rails secret")
+sc = tools.get("securityContext", {})
+if sc.get("privileged") or sc.get("allowPrivilegeEscalation") is not False or sc["capabilities"]["drop"] != ["ALL"]:
+    sys.exit("rails-tools is not unprivileged: %r" % sc)
+m = {v["name"]: v for v in tools["volumeMounts"]}
+if not m["rails-dev-infiniband"].get("readOnly"): sys.exit("/dev/infiniband is writable in rails-tools")
+if m["checkpoints"]["mountPath"] != "/data": sys.exit("checkpoints not at /data")
+' || fail "rails pod NICs: agent pod spec"
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" | grep -q 'rails-tools' \
+  && fail "rails-tools rendered without podNICs"
+for bad in "--set agent.rails.podNICs=true" \
+  "${RES[*]} --set agent.rails.podNICs=true --set agent.hostPID=false"; do
+  # shellcheck disable=SC2086 # $bad is a list of flags
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
+    fail "rails values should fail the render: $bad"
+  fi
+done
 pass "rails NIC modes render, and bad NIC values fail the render"
 
 echo "OK — all helm chart checks passed"

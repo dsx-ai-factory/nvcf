@@ -127,6 +127,12 @@ spec:
             {{- with .devices }}
             - --rails-devices={{ . }}
             {{- end }}
+            {{- if .podNICs }}
+            # Rails over the NICs pods already hold (rails_netns.go), run
+            # in the rails-tools container's mount namespace.
+            - --rails-pod-nics
+            - --rails-tools-dir=/run/nvsnap-rails
+            {{- end }}
             {{- end }}
             {{- end }}
             - --rootfs-capture
@@ -269,6 +275,15 @@ spec:
           securityContext:
             privileged: true
           env:
+            {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+            # The rails secret, for the bedrock-peer processes the agent
+            # starts in pods' network namespaces (rails_netns.go).
+            - name: BEDROCK_PEER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nvsnap-rails
+                  key: secret
+            {{- end }}
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -378,6 +393,10 @@ spec:
               name: webhook
             {{- end }}
           volumeMounts:
+            {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+            - name: rails-tools
+              mountPath: /run/nvsnap-rails
+            {{- end }}
             # The node bundle root: the agent reads the current bundle
             # version, fetches a version a restore needs, and removes
             # unused ones (docs/design/VERSIONED-NODE-BUNDLE.md). It mounts
@@ -486,7 +505,43 @@ spec:
             failureThreshold: 6
           resources:
             {{- toYaml .Values.agent.resources | nindent 12 }}
+        {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+        # bedrock-peer's binary and libraries, its view of the checkpoints
+        # (/data) and the node's RDMA device files, for the copies the
+        # agent runs in pods' network namespaces (rails_netns.go): the
+        # agent enters this container's mount namespace. It only sleeps.
+        # Unprivileged: the device files open only from the agent's
+        # cgroup, never from this container.
+        - name: rails-tools
+          image: {{ .Values.agent.rails.image }}
+          command: ["/bin/sh", "-c", "echo $$ > /run/nvsnap-rails/tools.pid && exec sleep infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - name: rails-tools
+              mountPath: /run/nvsnap-rails
+            - name: checkpoints
+              mountPath: /data
+            - name: rails-dev-infiniband
+              mountPath: /dev/infiniband
+              readOnly: true
+        {{- end }}
       volumes:
+        {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+        - name: rails-tools
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: rails-dev-infiniband
+          hostPath:
+            path: /dev/infiniband
+            type: Directory
+        {{- end }}
         - name: checkpoints
           hostPath:
             path: {{ .Values.agent.hostPaths.checkpoints }}

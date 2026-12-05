@@ -15,6 +15,7 @@ Scope: those files and the agent chart's `rails.*` values.
 - [2. Why the transfers wait](#2-why-the-transfers-wait)
   - [2.1 Host NICs](#21-host-nics)
   - [2.2 Device-plugin NICs](#22-device-plugin-nics)
+  - [2.3 The NICs pods already hold](#23-the-nics-pods-already-hold)
 - [3. Design](#3-design)
   - [3.1 Small checkpoints: the peer tier, on clusters with no L2](#31-small-checkpoints-the-peer-tier-on-clusters-with-no-l2)
   - [3.2 One rails pod per node, shared by every transfer](#32-one-rails-pod-per-node-shared-by-every-transfer)
@@ -104,8 +105,67 @@ GPUs. On that day 33 of 34 GPU nodes had all 4 NICs requested. So:
 A restore's own pod requests its NICs before the restore fetches, so a worker that takes every NIC of its node
 (a 4-GPU decode worker on ct4) leaves none for the destination's rails pod, and its checkpoint comes over HTTP as
 before. The rails help there when the restoring pod leaves NICs free (a smaller worker on a node of its own) or
-the node already runs a rails pod. Fetching through the restoring pod's own NICs would remove this limit; it is
-not built.
+the node already runs a rails pod. Section 2.3 removes this limit.
+
+### 2.3 The NICs pods already hold
+
+With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that pods already hold
+(`internal/agent/rails_netns.go`):
+
+- **Destination.** The restorer admits a placeholder for its checkpoint (`restore_trust.go`: a capture of the
+  pod's tenant scope, or its group record) and only then prefetches it, passing the admitted pod in the fetch's
+  context. The agent finds a running container of that pod through the runtime (CRI-O or containerd), waits up to
+  15 s (`railsNetnsWait`: a router advertisement answers within 0.5 s and duplicate address detection takes 1 s)
+  for the pod's VFs to have routable RoCE v2 addresses, and runs `bedrock-peer fetch` in the pod's network
+  namespace. Nothing found in time, or the copy failing, falls through to HTTP.
+- **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
+  token) for a server. That agent picks a running pod on its node that holds `nicResource.name`, is not on the
+  host network, is not in nvsnap's namespace, and whose namespace has the tenant scope the checkpoint's capture
+  record names (`webhook.CRIUScopeMismatch`, the rule a restore is admitted by; an unreadable scope refuses the
+  pod). It serves that checkpoint's directory only (`--root /data/<id> --export-as <id>`), on the pod's first
+  rail address (`--listen`), on ports `port + 4·slot` (up to 4 checkpoints per pod), until the time the
+  fetcher asked for (at most 12 h), then kills it. A source node with no such pod answers 409 at once; with no
+  source served this way the fetch goes on to the rails pods (2.2), then HTTP.
+
+How it runs. The agent pod gets a `rails-tools` container (the bedrock-peer image, unprivileged, all capabilities
+dropped, sleeping) that mounts the checkpoint directory at `/data` and the node's `/dev/infiniband` read-only.
+The agent starts `nsenter` with the pod's network namespace and the tools container's mount namespace, both by
+descriptor after checking each process is in the initial user namespace without `CAP_SYS_ADMIN`
+(`nsenterByFD`), and refuses a pod in the node's network namespace. nsenter runs `setpriv --no-new-privs
+--inh-caps=-all --bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+dac_read_search,+fsetid` and then
+bedrock-peer, with only `PATH` and the rails secret in its environment, killed if the agent exits (`Pdeathsig`).
+The process stays in the agent's cgroup, whose device rules let it open the RDMA device files the tools
+container cannot. The agent passes the exact devices of the pod (`--devices` names: the devices whose routable
+RoCE v2 GID is an address of the pod's namespace), and bedrock-peer opens only those (nvstor `fix(nvstor): open
+only the RDMA devices --devices selects`).
+
+What the agent does in a tenant pod's network namespace, and nothing else:
+
+| | Destination (restoring pod) | Source (pod of the checkpoint's tenant scope) |
+|---|---|---|
+| Enters | its network namespace only | its network namespace only |
+| Reads | its interface addresses (`/proc/<pid>/net`) | the same |
+| Opens | its own VFs' RDMA devices | its own VFs' RDMA devices |
+| Listens | nothing | one TCP port per rail on the pod's rail address, authenticated by the rails secret |
+| Connects | to the sources' rail addresses | answers fetchers |
+| Writes | the checkpoint into the node's checkpoint directory | nothing; reads that checkpoint's directory only |
+| For | the copy (its size at 1 GiB/s plus 5 min, at most) | the copy's claim; killed after it |
+
+It writes nothing into the pod's filesystem and starts no process the pod can see; its addresses, routes and
+interfaces are left as they are. The data is the checkpoint of the pod's own tenant scope in both directions.
+The listener on a source pod's rail address is reachable from the rail fabric for the length of the claim and
+answers only a peer presenting the rails secret, the same secret every rails pod uses.
+
+Throughput. Each ct4 VF is 200 Gb/s, so a node's 4 rails carry 100 GB/s raw, about 90 GB/s of payload: 4.5 to
+7 s for 400 to 600 GB if the network is the limit. The DRA rails on GB300 moved 838 GB at 13.25 GiB/s (section
+1), limited by the disks; at that rate 400 to 600 GB takes 30 to 45 s, against 3 min 40 s to 5 min 6 s over HTTP
+on ct4 (6 parallel fetches). Not measured on ct4. The copy runs in the agent's cgroup, so the
+agent's CPU limit (`agent.resources.limits.cpu`, 4 by default) also bounds it.
+
+Not verified on ct4: TCP to a rail address takes one of the pod's four router-advertised defaults; if that
+default leaves by another rail and the rails are not routed to each other, the bootstrap fails and the copy falls
+through to HTTP after `--wait-s 60`. A hostPath of device files mounted `nodev` by the runtime would refuse the
+open.
 
 ## 3. Design
 
@@ -211,7 +271,12 @@ through to the next tier, while a cancelled fetch that may still run does not; t
 device-plugin NICs (`rails_nic_resource_test.go`): the pod's resource, attachments and privileges; validation;
 free NICs counted as the scheduler counts them; a pod asking for the free NICs only; no pod on any node when this
 node or every source has none free; a node's running rails pod used whatever its NICs. The chart check
-(`scripts/test-helm-chart.sh`, 8) covers the flags each mode renders and the values it refuses.
+(`scripts/test-helm-chart.sh`, 8) covers the flags each mode renders and the values it refuses. Pod NICs
+(`rails_netns_test.go`): the pod's devices from its addresses (this pod's VFs, not another's or a PF), a pod
+on the node's network refused, the nsenter/setpriv command and environment, the source's serve arguments, the
+source candidates by node, phase, network, NICs and tenant scope, the bounded give-up when the pod has no
+process, the fall-back to the rails pods when no source pod serves, and validation; the chart check covers the
+rails-tools container and the refused values.
 
 ## 6. Not addressed here
 

@@ -248,6 +248,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/checkpoints/{id}/file` | GET | `readCheckpointFileHandler` |
 | `/v1/checkpoints/{id}/manifest` | GET | `checkpointManifestHandler`: Phase 5d.1: peer-fanout manifest endpoint. |
 | `/v1/checkpoints/{id}/ensure-local` | POST | `ensureLocalHandler`: Phase 5d.1: cascading fetch entrypoint. |
+| `/v1/rails/pod-serve/{id}` | POST | `railsPodServeHandler`: Rails over pods' own NICs: serve a checkpoint from a pod of its tenant scope on this node, for a fetch on another (rails_netns.go). |
 | `/debug/pprof/` | any | `pprof.Index`: Pprof — for diagnosing cascade throughput on the actual cluster. |
 | `/debug/pprof/cmdline` | any | `pprof.Cmdline` |
 | `/debug/pprof/profile` | any | `pprof.Profile` |

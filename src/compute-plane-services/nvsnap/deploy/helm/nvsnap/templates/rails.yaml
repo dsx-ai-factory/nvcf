@@ -11,6 +11,11 @@
 {{-   if lt (int ($nic.count | default 0)) 1 }}
 {{-     fail "agent.rails.nicResource.count must be at least 1" }}
 {{-   end }}
+{{-   if and .Values.agent.rails.podNICs (not .Values.agent.hostPID) }}
+{{-     fail "agent.rails.podNICs needs agent.hostPID: the agent enters pods' network namespaces by their processes" }}
+{{-   end }}
+{{- else if .Values.agent.rails.podNICs }}
+{{-   fail "agent.rails.podNICs needs agent.rails.nicMode=resource: it finds the pods that hold NICs by agent.rails.nicResource.name" }}
 {{- else if $nic.name }}
 {{-   fail (printf "agent.rails.nicResource is set but agent.rails.nicMode is %q: device-plugin NICs need nicMode=resource (and take no deviceClass)" $mode) }}
 {{- end }}

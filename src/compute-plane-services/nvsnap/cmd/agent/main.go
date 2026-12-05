@@ -331,6 +331,10 @@ func main() {
 		"Most NICs a rails pod requests with --rails-nic-mode=resource; it takes the node's free ones, at least one.")
 	flag.StringVar(&config.Rails.NICNetwork, "rails-nic-network", "",
 		"Network attachment (namespace/name) named once per NIC in a rails pod's k8s.v1.cni.cncf.io/networks annotation, with --rails-nic-mode=resource.")
+	flag.BoolVar(&config.Rails.PodNICs, "rails-pod-nics", false,
+		"With --rails-nic-mode=resource, copy over the NICs pods already hold: the restoring pod's, and a source pod's of the checkpoint's tenant scope.")
+	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
+		"Directory shared with the agent pod's rails-tools container (bedrock-peer image), with --rails-pod-nics.")
 	flag.StringVar(&config.Rails.Devices, "rails-devices", "",
 		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,

@@ -49,6 +49,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -117,6 +118,12 @@ type RailsConfig struct {
 	// k8s.v1.cni.cncf.io/networks annotation names it once per NIC
 	// requested. Empty: no annotation.
 	NICNetwork string
+	// PodNICs (with RailsNICsResource) copies over the NICs pods already
+	// hold: the restoring pod's, and those of a pod of the checkpoint's
+	// tenant scope on a source node (rails_netns.go). ToolsDir is the
+	// directory shared with the agent pod's rails-tools container.
+	PodNICs  bool
+	ToolsDir string
 	// Devices is bedrock-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
 	// claimed NICs (the claim holds only them), "netns" on host NICs and
@@ -220,6 +227,9 @@ func (c RailsConfig) Validate() error {
 	if c.resourceNICs() != (c.NICResource != "") {
 		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
 	}
+	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "") {
+		return fmt.Errorf("rails: pod NICs need NIC mode %q and a tools directory", RailsNICsResource)
+	}
 	if c.resourceNICs() && c.NICCount < 1 {
 		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)
 	}
@@ -320,6 +330,15 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 			removeRailsEntries(localDir)
 		}
 	}()
+
+	// The restoring pod's own NICs, from pods of the checkpoint's scope on
+	// the source nodes (rails_netns.go). Without such a source, the rails
+	// pods below; without those, the next tier.
+	if pod := railsPodFrom(ctx); cfg.podNICs() && pod != nil {
+		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, timeout, log); done {
+			return err
+		}
+	}
 
 	// Device-plugin NICs: no pod anywhere unless this node and a source
 	// can run one. A pod that cannot schedule would hold up the restore,
@@ -826,4 +845,66 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 		c.SecurityContext.AllowPrivilegeEscalation = nil
 	}
 	return pod
+}
+
+// fetchOverPodNICs copies checkpointID in pod's network namespace from
+// servers in pods of the source nodes. done is false when no source node
+// could serve from a pod: the caller tries its rails pods.
+func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpointID, localDir string, sources []string, peers []peerInfo,
+	timeout time.Duration, log *logrus.Entry) (done bool, err error) {
+	agentOf := map[string]string{}
+	for _, p := range peers {
+		if _, ok := agentOf[p.NodeName]; !ok {
+			agentOf[p.NodeName] = p.AgentURL
+		}
+	}
+	until := time.Now().Add(railsNetnsWait + timeout + railsServeClaimSlack)
+	// The source nodes' agents in parallel: one that has no pod of the
+	// scope answers at once; one starting a server answers when it listens.
+	got := make([]string, len(sources))
+	var wg sync.WaitGroup
+	for i, node := range sources {
+		base := agentOf[node]
+		if base == "" {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rctx, cancel := context.WithTimeout(ctx, railsNetnsWait+railsNetnsServeReady+10*time.Second)
+			defer cancel()
+			addr, err := requestPodServe(rctx, peerHTTPClient, base, checkpointID, until)
+			if err != nil {
+				log.WithError(err).WithField("source_node", node).Info("rails: source node serves from no pod's NICs")
+				return
+			}
+			got[i] = addr
+		}()
+	}
+	wg.Wait()
+	var addrs, nodes []string
+	for i, addr := range got {
+		if addr != "" {
+			addrs = append(addrs, addr)
+			nodes = append(nodes, sources[i])
+		}
+	}
+	if len(addrs) == 0 {
+		return false, nil
+	}
+	t0 := time.Now()
+	res, err := a.fetchInPodNetns(ctx, pod, checkpointID, addrs, timeout)
+	if err != nil {
+		return true, fmt.Errorf("%w: over the restoring pod's NICs: %w", errRailsUnavailable, err)
+	}
+	log.WithFields(map[string]interface{}{
+		"mode": "pod-nics", "pod": pod.Namespace + "/" + pod.Name, "sources": addrs, "source_nodes": nodes,
+		"files": res.Files, "bytes": res.Bytes, "seconds": res.Seconds, "elapsed": time.Since(t0).Round(time.Millisecond).String(),
+		"gib_per_s": gibPerSecond(res.Bytes, res.Seconds), "retries": res.Retries, "failovers": res.Failovers,
+		"bedrock_peer": res.Version + " " + res.Commit,
+	}).Info("rails: fetch complete")
+	if fi, serr := os.Stat(filepath.Join(localDir, "inventory.img")); (serr != nil || fi.Size() == 0) && !cachedirCaptureComplete(localDir) { //nolint:gosec // localDir is CheckpointDir joined with a validated id
+		return true, fmt.Errorf("rails fetch reported success but %s has no inventory.img nor cachedir manifest", localDir)
+	}
+	return true, nil
 }
