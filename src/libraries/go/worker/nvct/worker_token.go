@@ -19,6 +19,7 @@ package nvct
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"time"
 
@@ -42,7 +43,8 @@ const (
 func (c *Client) StartWorkerTokenRefresher(ctx context.Context, enableJitter bool) {
 	if c.delegatedToken {
 		// The mounted JWT is rotated by the kubelet; NVCT issues no replacement token.
-		zap.L().Info("mounted JWT in use; worker token refresher disabled")
+		zap.L().Info("mounted JWT in use; worker token refresher disabled",
+			zap.String("taskId", c.taskId), zap.String("instanceId", c.instanceId))
 		return
 	}
 	token.StartTokenRefresher(
@@ -131,6 +133,9 @@ func calculateAssertionTokenExpiry(tokenString string) (time.Time, error) {
 	if err != nil {
 		zap.L().Error("failed to get issued at claim in token", zap.Error(err))
 		return time.Time{}, err
+	}
+	if iat == nil {
+		return time.Time{}, errors.New("token has no issued at claim")
 	}
 	// Set expiry time
 	expiryTime := iat.Add(expiryIntervalInMins * time.Minute)

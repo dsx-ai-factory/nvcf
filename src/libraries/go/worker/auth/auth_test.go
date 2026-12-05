@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/oauth"
 )
 
@@ -63,8 +64,11 @@ func TestRequireTransportSecurity(t *testing.T) {
 		require.True(t, src.RequireTransportSecurity())
 	})
 	t.Run("GrpcTokenFromSource propagates the flag", func(t *testing.T) {
-		require.NotNil(t, GrpcTokenFromSource(stubTokenSource{}, true))
-		require.NotNil(t, GrpcTokenFromSource(stubTokenSource{}, false))
+		for _, requireTLS := range []bool{true, false} {
+			opt, ok := GrpcTokenFromSource(stubTokenSource{}, requireTLS).(grpc.PerRPCCredsCallOption)
+			require.True(t, ok, "GrpcTokenFromSource must return per-RPC credentials")
+			require.Equal(t, requireTLS, opt.Creds.RequireTransportSecurity())
+		}
 	})
 }
 
