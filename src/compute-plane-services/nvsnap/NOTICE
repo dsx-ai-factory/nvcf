@@ -44,3 +44,22 @@ See `go.mod` and `go.sum` for the full transitive dependency list and pinned
 versions. License attribution for each Go module is preserved in its vendor
 directory (if vendored) or available via `go list -m -json all` against the
 module proxy.
+
+The following Go module contains code licensed under the Mozilla Public
+License 2.0 (MPL-2.0) and is compiled, unmodified, into the nvsnap-agent
+binary.
+
+----
+github.com/cyphar/filepath-securejoin v0.5.1
+  Upstream: https://github.com/cyphar/filepath-securejoin
+  License: BSD-3-Clause AND MPL-2.0. Each file states its own license; see
+           COPYING.md in the module. The pathrs-lite/ subtree and
+           deprecated_linux.go are MPL-2.0. The other files are BSD-3-Clause.
+  Copyright (C) 2014-2015 Docker Inc & Go Authors.
+  Copyright (C) 2017-2025 SUSE LLC.
+  Copyright (C) 2024-2025 Aleksa Sarai.
+  Used through github.com/opencontainers/selinux.
+  Source Code Form of the MPL-2.0 files:
+    https://github.com/cyphar/filepath-securejoin/tree/v0.5.1
+    https://proxy.golang.org/github.com/cyphar/filepath-securejoin/@v/v0.5.1.zip
+  MPL-2.0 license text: https://www.mozilla.org/en-US/MPL/2.0/

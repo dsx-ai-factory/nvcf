@@ -39,6 +39,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/requestid"
 )
 
 const (
@@ -46,7 +47,6 @@ const (
 	HeaderRequestID          = "X-Request-ID"
 	HeaderTargetRegion       = "X-NVCF-Target-Region"
 	HeaderLegacyTargetRegion = "X-Groq-Region"
-	maxRequestIDLength       = 128
 
 	// Anthropic SDKs read the request ID only from this header.
 	headerMessagesRequestID = "Request-Id"
@@ -66,7 +66,7 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 			gc := NewGatewayContext(ec)
 			requestStart := time.Now()
 
-			requestID := requestIDHeader(gc.Request().Header)
+			requestID := requestIDHeader(gc.Request().Context(), gc.Request().Header)
 			gc.Request().Header.Set(HeaderRequestID, requestID)
 			gc.store.Set(contextKeyRequestID, requestID)
 			// The error handler receives the original echo context.
@@ -172,30 +172,14 @@ func logRequestBodyReadFailure(ctx context.Context, err error) {
 		Msg("failed to read request body")
 }
 
-func requestIDHeader(headers http.Header) string {
-	if requestID := headers.Get(HeaderRequestID); requestID != "" {
-		if validRequestID(requestID) {
-			return requestID
-		}
+func requestIDHeader(ctx context.Context, headers http.Header) string {
+	id := headers.Get(HeaderRequestID)
+	reason := requestid.Validate(id)
+	if reason == requestid.Valid {
+		return id
 	}
+	telemetry.RecordCallerRequestIDReplacement(ctx, reason)
 	return uuid.NewString()
-}
-
-func validRequestID(id string) bool {
-	if len(id) == 0 || len(id) > maxRequestIDLength {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		if (c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == ':' || c == '-' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func storeRequestContext(

@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,32 +153,42 @@ func TestInvalidCallerRequestIDsAreRegenerated(t *testing.T) {
 		{"maximum length and allowed characters", strings.Repeat("a", 122) + "._:-Z9", true},
 		{"too long", strings.Repeat("a", 129), false},
 		{"space", "caller id", false},
+		{"invalid UTF-8", "abc\xff", false},
 		{"disallowed character", "caller+id", false},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			requests := make(chan capturedRequest, 1)
-			upstream := captureServer(t, requests, func(w http.ResponseWriter, _ *http.Request) {
-				io.WriteString(w, `{}`)
-			})
-			mux := openAIMux(t, requestIDMappings(), upstream.URL, upstream.URL)
-			req := openAIRequest(t, "/v1/chat/completions", `{"model":"nvcf/model","messages":[]}`)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set(xRequestIDHeader, tc.inboundID)
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, req)
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, route := range []struct {
+		path, body string
+		messages   bool
+	}{
+		{"/v1/chat/completions", `{"model":"nvcf/model","messages":[]}`, false},
+		{"/v1/messages", `{"model":"` + publicModel + `","max_tokens":8,"messages":[]}`, true},
+	} {
+		for _, tc := range tests {
+			t.Run(route.path+"/"+tc.name, func(t *testing.T) {
+				requests := make(chan capturedRequest, 1)
+				upstream := captureServer(t, requests, func(w http.ResponseWriter, _ *http.Request) {
+					io.WriteString(w, `{}`)
+				})
+				mux := openAIMux(t, requestIDMappings(), upstream.URL, upstream.URL)
+				req := openAIRequest(t, route.path, route.body)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set(xRequestIDHeader, tc.inboundID)
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-			id := requireOneRequestID(t, rec.Header(), false)
-			if tc.wantKept {
-				require.Equal(t, tc.inboundID, id)
-			} else {
-				require.NotEqual(t, tc.inboundID, id)
-				require.Len(t, id, 36, "regenerated request ID should be a UUID")
-			}
-			received := awaitRequest(t, requests)
-			require.Equal(t, []string{id}, received.headers.Values(xRequestIDHeader))
-		})
+				id := requireOneRequestID(t, rec.Header(), route.messages)
+				if tc.wantKept {
+					require.Equal(t, tc.inboundID, id)
+				} else {
+					require.NotEqual(t, tc.inboundID, id)
+					_, err := uuid.Parse(id)
+					require.NoError(t, err)
+				}
+				received := awaitRequest(t, requests)
+				require.Equal(t, []string{id}, received.headers.Values(xRequestIDHeader))
+			})
+		}
 	}
 }
 
@@ -291,4 +302,17 @@ func TestUnroutedHostGetsNoRequestID(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Header().Values(xRequestIDHeader))
+}
+
+func TestMessagesInvalidCallerRequestIDError(t *testing.T) {
+	mux := openAIMux(t, requestIDMappings(), "http://nvcf.invalid", "http://llm.invalid")
+	req := openAIRequest(t, "/v1/messages", `{`)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(xRequestIDHeader, "bad+id")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	id := requireOneRequestID(t, rec.Header(), true)
+	_, err := uuid.Parse(id)
+	require.NoError(t, err)
 }

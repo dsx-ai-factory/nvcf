@@ -276,3 +276,20 @@ func TestOpenFileAgeIsPresetWithoutExtraLabels(t *testing.T) {
 		t.Fatalf("initial open_file_age = %v, %v; want 0, true", value, ok)
 	}
 }
+
+func TestRecordsUploadedCatalogAndPreset(t *testing.T) {
+	t.Run("catalog", func(t *testing.T) {
+		instrument, ok := Lookup("records_uploaded")
+		if !ok {
+			t.Fatal("records_uploaded is missing from the catalog")
+		}
+		if instrument.Name != "records_uploaded" || instrument.Kind != Counter || instrument.Unit != "1" || len(instrument.Labels) != 0 {
+			t.Errorf("instrument = %+v, want records_uploaded counter with unit 1 and no labels", instrument)
+		}
+	})
+	t.Run("preset", func(t *testing.T) {
+		if got, ok := newMemory(t).Value("records_uploaded", nil); !ok || got != 0 {
+			t.Errorf("records_uploaded = %v, present %v; want 0, true", got, ok)
+		}
+	})
+}

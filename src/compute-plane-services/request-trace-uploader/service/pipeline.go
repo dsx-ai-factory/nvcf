@@ -150,13 +150,6 @@ func faultText(fault backend.Fault) string {
 	return fmt.Sprintf("class=%s scope=%s reason=%s", fault.Class, fault.Scope, fault.Reason)
 }
 
-func shortID(id string) string {
-	if len(id) > 12 {
-		return id[:12]
-	}
-	return id
-}
-
 // withTimeout bounds one backend call, so a call that stalls does not hold
 // the pass. Zero leaves the call bounded only by ctx.
 func withTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {

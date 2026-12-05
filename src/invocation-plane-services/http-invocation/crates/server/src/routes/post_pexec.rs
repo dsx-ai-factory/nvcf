@@ -51,7 +51,7 @@ use axum_extra::headers::authorization::Bearer;
 use axum_extra::headers::Authorization;
 use axum_extra::TypedHeader;
 use bytes::Bytes;
-use futures::future::try_join_all;
+use futures::{stream, Future, StreamExt, TryStreamExt};
 use http::Extensions;
 use problem_details::ProblemDetails;
 use rand::{self, seq::IndexedRandom};
@@ -577,9 +577,9 @@ async fn request_assets(
     allowed_functions: &AllowedFunctionInvocations,
     asset_ids: &[Uuid],
 ) -> Result<Vec<InputAssetReference>, AppError> {
-    try_join_all(asset_ids.iter().map(|asset_id| {
-        s3_service.get_asset_dto(&allowed_functions.authed_client_nca_id, *asset_id)
-    }))
+    lookup_bounded(asset_ids, MAX_CONCURRENT_ASSET_LOOKUPS, |asset_id| {
+        s3_service.get_asset_dto(&allowed_functions.authed_client_nca_id, asset_id)
+    })
     .await
     .map_err(|err| match err {
         Error::NotFound { .. } => AppError(
@@ -587,6 +587,26 @@ async fn request_assets(
         ),
         Error::Other(err) => err.context("failed to get asset dtos").into(),
     })
+}
+
+/// Upper bound on concurrent object-store lookups for one invocation.
+const MAX_CONCURRENT_ASSET_LOOKUPS: usize = 8;
+
+/// Runs `lookup` for each asset id with at most `limit` lookups in flight,
+/// preserving input order and stopping at the first error.
+async fn lookup_bounded<T, E, F, Fut>(
+    asset_ids: &[Uuid],
+    limit: usize,
+    lookup: F,
+) -> Result<Vec<T>, E>
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    stream::iter(asset_ids.iter().copied().map(lookup))
+        .buffered(limit.max(1))
+        .try_collect()
+        .await
 }
 
 pub const NVCF_POLL_SECONDS: HeaderName = HeaderName::from_static("nvcf-poll-seconds");
@@ -674,6 +694,49 @@ mod tests {
     use testcontainers_modules::nats::Nats;
     use testcontainers_modules::testcontainers::core::Mount;
     use testcontainers_modules::testcontainers::{runners::AsyncRunner, ContainerAsync, ImageExt};
+
+    #[tokio::test]
+    async fn lookup_bounded_caps_concurrent_lookups_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let asset_ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();
+
+        let looked_up = lookup_bounded(&asset_ids, 4, |asset_id| {
+            let in_flight = &in_flight;
+            let peak = &peak;
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, ()>(asset_id)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(looked_up, asset_ids);
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert!(peak.load(Ordering::SeqCst) > 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_bounded_stops_at_first_error() {
+        let asset_ids: Vec<Uuid> = (0..16).map(|_| Uuid::new_v4()).collect();
+        let failing = asset_ids[3];
+        let result = lookup_bounded(&asset_ids, 2, |asset_id| async move {
+            if asset_id == failing {
+                Err(asset_id)
+            } else {
+                Ok(asset_id)
+            }
+        })
+        .await;
+        assert_eq!(result, Err(failing));
+    }
 
     #[test]
     fn gateway_timeout_response_records_function_error_metric() {

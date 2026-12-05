@@ -54,6 +54,39 @@ It checks rolling workloads and the upgrade receipt. It does not apply an
 upgrade, replace OnDelete pods, or qualify data preservation across an
 upgrade. Run it alongside the live upgrade rehearsal.
 
+TestAPIKeysUpgrade needs an installation that runs the release before
+multi-tenant API Keys Milestone 0 (M0). On an installation that is already
+upgraded it fails at its first check. The test upgrades the installation to M0
+itself, then checks that a key created before the upgrade still works and that
+new keys carry the account ID. Each run changes the installation, so reinstall
+the release before M0 before running it again.
+
+The upgrade runs `make -C deploy/stacks/self-managed install
+HELMFILE_ENV=$UPGRADE_ENV KUBECONFIG_FILE=$UPGRADE_KUBECONFIG`. The make target
+takes no kube context, so the test first checks that the kubeconfig's current
+context is `UPGRADE_CONTEXT`. Set `UPGRADE_APPLY_COMMAND` to replace the default
+command, for example while the M0 images are not published.
+
+Export these before the run. The harness exports `NVCF_CLI` and `REPO_ROOT`.
+
+| Variable | Meaning |
+|----------|---------|
+| `UPGRADE_CLI_CONFIG` | nvcf-cli config for the installation. |
+| `UPGRADE_KUBECONFIG`, `UPGRADE_CONTEXT` | Kubeconfig and context of the control-plane cluster. |
+| `UPGRADE_NCA_ID` | Account ID API Keys is configured with (`NVCF_NCA_ID`, default `nvcf-default`). |
+| `UPGRADE_ENV` | Helmfile environment, for the default upgrade. |
+| `UPGRADE_APPLY_COMMAND` | Optional. Replaces the default upgrade command. |
+
+The key migration waits 30 minutes by default and the test waits up to 45. On a
+test cluster, lower `APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY` for the
+upgrade. `helm`, `jq` and `kubectl` must be on the PATH.
+
+```sh
+unset BDD_CLEANUP_MODE
+cd tests/bdd
+go test -count=1 -run '^TestAPIKeysUpgrade$' -timeout 90m -v
+```
+
 Wiring tests use a fake CommandRunner and do not touch a cluster. Safe in
 CI; fast.
 
@@ -129,6 +162,18 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_LLM_DECISIONS_IMAGE=<optional-image-reference-enables-decision-routes> \
   go test -run '^TestSingleClusterHelmfile$' -timeout 90m -v
 
+# Full local installation, upgrade to an explicit candidate agent, and saturated
+# capacity recovery in dynamic and static discovery modes. Build the candidate
+# in the selected sample repository and import it into each local k3d node (or
+# publish it to a registry you control). The released pin does not test a patch.
+# Requires the NGC variables above; Helm sample charts are not needed.
+# For local import, prepare a fresh ncp-local topology using the documented local
+# development workflow, then load the tagged candidate before running this test:
+# k3d image import nvcr.io/<org>/<team>/nvca:<candidate-image-tag> --cluster ncp-local
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  CAPACITY_NVCA_AGENT_VERSION=<candidate-image-tag> \
+  go test -run '^TestSingleClusterCapacityRecovery$' -timeout 90m -v
+
 # Single-cluster HA Helmfile feature: installs the control plane with
 # highAvailability.mode preferred and checks that nvcf-api runs 2 Ready
 # replicas on distinct nodes with a PDB and a surge-first rollout strategy.
@@ -153,6 +198,7 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_HELM_FUNCTION_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
   SAMPLE_HELM_TASK_CHART=<chart-url-or-oci-reference> \
   SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  BDD_GRPC_ACQUISITION_WAIT=<optional-set-to-run-grpc-acquisition-wait> \
   go test -run '^TestMultiClusterHelmfile$' -timeout 90m -v
 
 # Multi-cluster last-cluster affinity feature: control plane on
@@ -170,6 +216,95 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   go test -run '^TestMultiClusterHelmfileLLMLastClusterAffinity$' -timeout 120m -v
 ```
 
+The capacity checks fill all four simulated GPUs with independent one-worker
+functions using minInstances=maxInstances=1. Each verifies the candidate image and
+its occupied heartbeat after a complete agent restart, removes one worker, and
+requires released capacity within 60 seconds and a replacement Ready within
+180 seconds. Both checks must also finish before the next periodic heartbeat,
+measured from the occupied heartbeat's receive time, even if allocation release
+is slow. Blocking observations use the remaining deadline budget, and late
+responses cannot pass. The check also requires a successful heartbeat log with
+`heartbeat_trigger=capacity`, so an immediate or randomly offset startup
+heartbeat cannot satisfy publication.
+The successful publication log remains valid if replacement placement consumes
+the free capacity before the next availability read; readiness is checked separately.
+Run evidence is written under
+`out/capacity-recovery-*`; the check deletes only its own function definitions
+and deployments on completion or
+failure. Static discovery explicitly disables the dynamic discovery gate and
+uses `fixtures/capacity-gpus.json`. The probe waits for the generated discovery
+configuration and restarts the agent if its startup settings are stale.
+It also waits for all test capacity to be available before creating functions,
+including when workers from the preceding example are still terminating.
+The general Helmfile suite excludes this candidate-only scenario. This validates
+real Kubernetes and control-plane behavior with simulated GPUs and a CPU sample, and does not
+validate physical GPU or application-specific shutdown behavior.
+
+After a full installation, use `TestExistingClusterCapacityRecovery` with the
+same environment to rerun only the two recovery cases on that local stack. Keep
+the generated compute-plane registration values from the full installation.
+
+The capacity probe's pure checks can also run without a cluster:
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_capacity_recovery.py'
+```
+
+### Fake Kit session lifecycle on an existing local stack
+
+`TestExistingClusterFakeKitSessions` exercises real NVCA agents, NVCF services,
+the kubelet, and the normal utils HTTP readiness probe. A small Python fixture
+implements Resume and End. End returns a successful response and then exits
+the inference process with code zero or one. Use a published image with Python
+and no fixed entrypoint; the existing load tester sample supports the explicit
+container arguments used by this fixture. The filler image must serve `/echo`
+and `/health` on port 8000.
+
+Build a red-control agent in a separate checkout by applying
+`fixtures/legacy-restart-control.patch`, then load that image into every local
+node. It restores only the cumulative-restart predicate and is not a released
+older stack. The green image must match the currently installed candidate and
+contain both the clean-exit handling and prompt capacity publication fixes.
+
+From `tests/bdd`, with the installed `ncp-local` stack idle:
+
+```bash
+FAKE_KIT_RED_AGENT_VERSION=<control-tag> \
+CAPACITY_NVCA_AGENT_VERSION=<installed-candidate-tag> \
+FAKE_KIT_RUNTIME_IMAGE=<published-python-capable-image> \
+FAKE_KIT_FILLER_IMAGE=<published-http-echo-image> \
+  go test -run '^TestExistingClusterFakeKitSessions$' -timeout 90m -v
+```
+
+Leave `BDD_CLEANUP_MODE` unset. The scenario occupies all four GPU slots,
+waits for actual Pod age above 600 seconds in each red/green phase, and performs
+four clean session ends. The red control must purge the original worker; the
+green agent must preserve it. After each restart, the fixture warms up for
+30 seconds and the driver requires utils readiness to fall and recover before
+the next session, preventing stale Ready status from completing a cycle.
+The function stays deployed for ten minutes of
+unattended observation. A final nonzero exit must cause a purge and an automatic
+replacement, with capacity publication within 60 seconds and readiness within
+180 seconds of allocation release, both before the next periodic heartbeat.
+The periodic heartbeat remains 300 seconds. Function status reconciliation is
+separate: after the replacement Pod is Ready, the function must become ACTIVE
+within another 90 seconds and serve a status invocation. The local API defaults
+to a one-minute deployment reconciliation delay. Evidence records Pod readiness
+and function status convergence as separate measurements.
+
+Evidence under `out/fake-kit-*` includes container status watches, exit codes,
+readiness transitions, reported instance states, function state, GPU usage,
+filtered heartbeat and
+placement logs, and agent image IDs. Each invocation uses a unique CLI context,
+deletes its own function definitions, revokes its invocation key, and restores
+the original agent configuration. This simulates the application lifecycle;
+actual Kit, WebRTC, physical GPUs, and older operator compatibility require
+separate qualification.
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_fake_kit_sessions.py'
+```
+
 ### OpenBao JWT plugin lifecycle
 
 `TestOpenBaoJWTPluginLifecycle` exercises real file-backed OpenBao restarts,
@@ -178,8 +313,11 @@ cleanup. The test verifies JWT signatures, retained public keys, and recovery
 when migrations have not created their first JWT mount. It uses new disposable
 Docker containers without installing a Kubernetes stack. It starts the
 published legacy server binary, upgrades to the bridge server binary, and tests
-legacy, bridge, and target-only plugin layouts with retained storage. The test
-does not qualify Helm hooks, HA failover, or multi-architecture release images.
+legacy, bridge, and target-only plugin layouts with retained storage. A
+separate container starts the previous published release with a mount on the
+previous target, upgrades it, rolls back to the previous target, and retires
+that entry with the target-only layout. The test does not qualify Helm hooks,
+HA failover, or multi-architecture release images.
 
 Follow the root local QA rules before running. Use a fresh worktree containing
 the candidate changes, inventory existing Docker and cluster state, and choose
@@ -196,17 +334,22 @@ OPENBAO_JWT_BRIDGE_IMAGE="nvcf-openbao:jwt-bridge-$OPENBAO_JWT_TEST_ID"
 OPENBAO_JWT_TEST_IMAGE="nvcf-openbao:jwt-test-$OPENBAO_JWT_TEST_ID"
 export OPENBAO_JWT_TEST_CONTAINER="nvcf-jwt-test-$OPENBAO_JWT_TEST_ID"
 export OPENBAO_JWT_RECOVERY_CONTAINER="nvcf-jwt-recovery-$OPENBAO_JWT_TEST_ID"
+export OPENBAO_JWT_PREVIOUS_CONTAINER="nvcf-jwt-previous-$OPENBAO_JWT_TEST_ID"
 GO_IMAGE=$(sed -n 's/^ARG GO_IMAGE=//p' infra/openbao/Dockerfile)
 JWT_LEGACY_IMAGE=$(sed -n 's/^ARG JWT_LEGACY_IMAGE=//p' infra/openbao/Dockerfile)
+JWT_PREVIOUS_IMAGE=$(sed -n 's/^ARG JWT_PREVIOUS_IMAGE=//p' infra/openbao/Dockerfile)
 docker buildx build --load -t "$OPENBAO_JWT_BRIDGE_IMAGE" infra/openbao
 docker buildx build --load -f infra/openbao/tests/Dockerfile \
   --build-arg "OPENBAO_IMAGE=$OPENBAO_JWT_BRIDGE_IMAGE" \
   --build-arg "GO_IMAGE=$GO_IMAGE" \
   --build-arg "JWT_LEGACY_IMAGE=$JWT_LEGACY_IMAGE" \
+  --build-arg "JWT_PREVIOUS_IMAGE=$JWT_PREVIOUS_IMAGE" \
   -t "$OPENBAO_JWT_TEST_IMAGE" infra/openbao
 docker run -d --name "$OPENBAO_JWT_TEST_CONTAINER" \
   --network none "$OPENBAO_JWT_TEST_IMAGE"
 docker run -d --name "$OPENBAO_JWT_RECOVERY_CONTAINER" \
+  --network none "$OPENBAO_JWT_TEST_IMAGE"
+docker run -d --name "$OPENBAO_JWT_PREVIOUS_CONTAINER" \
   --network none "$OPENBAO_JWT_TEST_IMAGE"
 cd tests/bdd
 go test -run '^TestOpenBaoJWTPluginLifecycle$' -timeout 15m -v
@@ -363,6 +506,10 @@ If a new step is genuinely needed:
   invocations resolve.
 - For the Helmfile feature: `NGC_API_KEY`, `SAMPLE_NGC_ORG`,
   `SAMPLE_NGC_TEAM` env vars set.
+- For the multi-cluster gRPC acquisition wait scenario: set
+  `BDD_GRPC_ACQUISITION_WAIT=1` to opt in, and install a gRPC proxy that reads
+  `nvcf-poll-seconds`. The scenario needs `grpcurl` and `python3` on `PATH` and
+  holds a worker with `scripts/grpc-echo-delay-call.sh`.
 - For the upstream-image feature: outbound cluster access to
   `docker.io/natsio` and `docker.io/alpine`.
 

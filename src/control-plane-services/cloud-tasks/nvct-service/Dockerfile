@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Pull base image.
-FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.1.9@sha256:3160c01b86a90c2cf11cae052957ac5ce49951b3f668ced7665e12d63d5c6a83
+FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.2.3@sha256:7416508fae39c4abe8635a8dadf87896b033d36302d5b836d0f247768b4892b4
 
 # Add the service jar
 ARG APP_JAR=app.jar

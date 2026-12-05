@@ -3,17 +3,18 @@ load("@rules_go//go:def.bzl", "go_library")
 go_library(
     name = "readyreader",
     srcs = [
+        "raw_conn_linux.go",
+        "raw_conn_nonlinux.go",
         "ready_reader.go",
-    ] + select({
-        "@rules_go//go/platform:linux": [
-            "raw_conn_linux.go",
-        ],
-        "//conditions:default": [
-            "raw_conn_nonlinux.go",
-        ],
-    }),
+    ],
     importmap = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/vendor/google.golang.org/grpc/internal/transport/readyreader",
     importpath = "google.golang.org/grpc/internal/transport/readyreader",
     visibility = ["//src/compute-plane-services/nvca/vendor/google.golang.org/grpc:__subpackages__"],
     deps = ["//src/compute-plane-services/nvca/vendor/google.golang.org/grpc/mem"],
+)
+
+alias(
+    name = "go_default_library",
+    actual = ":readyreader",
+    visibility = ["//src/compute-plane-services/nvca/vendor/google.golang.org/grpc:__subpackages__"],
 )
