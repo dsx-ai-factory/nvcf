@@ -3084,3 +3084,57 @@ func TestReclaimIdleModelCaches_StampsUnstampedPopulatedClaims(t *testing.T) {
 	getErr := c.Get(ctx, client.ObjectKeyFromObject(sharedFS), &corev1.PersistentVolumeClaim{})
 	assert.True(t, apierrors.IsNotFound(getErr), "the stamped claim must be reclaimed after the idle period")
 }
+
+// TestReclaimIdleModelCaches_StampKeepsConcurrentReference covers a reference
+// stamped after the collector listed an unstamped populated claim but before
+// its stamp patch lands. The collector's older stamp must not overwrite the
+// newer reference, or idle expiry would be measured from the earlier time.
+func TestReclaimIdleModelCaches_StampKeepsConcurrentReference(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	referenced := now.Add(time.Hour)
+
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "rw-pvc-race", Namespace: ModelCacheInitNamespace,
+		Labels: map[string]string{
+			modelCacheHandleLabelKey: "race-handle",
+			cachePopulatedLabelKey:   cachePopulatedLabelValue,
+		},
+	}}
+	var raced bool
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(claim).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if !raced && obj.GetName() == claim.Name {
+					// A request touches the cache between the list and the
+					// collector's patch.
+					raced = true
+					cur := &corev1.PersistentVolumeClaim{}
+					require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(obj), cur))
+					touched := cur.DeepCopy()
+					if touched.Annotations == nil {
+						touched.Annotations = map[string]string{}
+					}
+					touched.Annotations[primaryPVLastReferencedAnnotationKey] = referenced.Format(primaryPVLastReferencedTimeFormat)
+					require.NoError(t, cl.Patch(ctx, touched, client.MergeFrom(cur)))
+				}
+				return cl.Patch(ctx, obj, patch, opts...)
+			},
+		}).Build()
+	r := &Reconciler{
+		Client:        c,
+		metrics:       newTestMetrics(),
+		fff:           &featureflagmock.Fetcher{},
+		nowFunc:       func() time.Time { return now },
+		k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+	}
+
+	require.NoError(t, r.reclaimIdleSharedFSModelCaches(ctx, &nvcav1new.StorageRequestList{}))
+	require.True(t, raced, "the concurrent reference must have been injected")
+
+	got := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(claim), got), "the referenced claim must not be reclaimed")
+	assert.Equal(t, referenced.Format(primaryPVLastReferencedTimeFormat),
+		got.Annotations[primaryPVLastReferencedAnnotationKey],
+		"the collector must not overwrite a reference stamped after its list")
+}

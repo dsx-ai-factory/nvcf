@@ -694,7 +694,10 @@ func (r *Reconciler) reclaimIdleSambaModelCaches(ctx context.Context, stList *nv
 
 // stampMissingLastReferenced records now as the last-referenced time on a
 // populated cache claim that has none, so the idle garbage collector can
-// reclaim it one idle period later. It never overwrites an existing stamp.
+// reclaim it one idle period later. It never overwrites an existing stamp:
+// the patch carries the listed resourceVersion, so if a reference was stamped
+// (or anything else changed) after the list, the patch is rejected with a
+// conflict and the claim is left for the next pass to re-read.
 func (r *Reconciler) stampMissingLastReferenced(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
 	if _, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]; ok {
 		return nil
@@ -704,7 +707,14 @@ func (r *Reconciler) stampMissingLastReferenced(ctx context.Context, pvc *corev1
 		pvc.Annotations = map[string]string{}
 	}
 	pvc.Annotations[primaryPVLastReferencedAnnotationKey] = r.nowFunc().Format(primaryPVLastReferencedTimeFormat)
-	if err := r.Client.Patch(ctx, pvc, client.MergeFrom(old)); err != nil && !apierrors.IsNotFound(err) {
+	err := r.Client.Patch(ctx, pvc, client.MergeFromWithOptions(old, client.MergeFromWithOptimisticLock{}))
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case apierrors.IsConflict(err):
+		logf.FromContext(ctx).Info("Model cache claim changed since listed; leaving its last-referenced stamp to the next pass", "pvc", pvc.Name)
+		return nil
+	case err != nil:
 		return fmt.Errorf("stamp model cache last-referenced on %s: %w", pvc.Name, err)
 	}
 	logf.FromContext(ctx).Info("Stamped populated model cache with no last-referenced time", "pvc", pvc.Name)
