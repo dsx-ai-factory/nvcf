@@ -59,6 +59,7 @@ if [ -n "${RUNTIME_IMAGE:-}" ]; then
       . /openbao/jwt-plugin-versions.env
       test ! -e /openbao/plugins/vault-plugin-secrets-jwt
       test ! -e "/openbao/plugins/vault-plugin-secrets-jwt-$JWT_PLUGIN_OLD_VERSION"
+      test ! -e "/openbao/plugins/vault-plugin-secrets-jwt-$JWT_PLUGIN_PREVIOUS_VERSION"
       test -x "/openbao/plugins/vault-plugin-secrets-jwt-$JWT_PLUGIN_TARGET_VERSION"
     '
   fi
@@ -73,6 +74,20 @@ if [ -n "${RUNTIME_IMAGE:-}" ]; then
     }
     printf '%s\n' "$current"
     echo "legacy JWT plugin bytes match baseline"
+  fi
+  # Set PREVIOUS_IMAGE to the published image whose target is the previous version.
+  if [ -n "${PREVIOUS_IMAGE:-}" ]; then
+    previous_path="/openbao/plugins/vault-plugin-secrets-jwt-${JWT_PLUGIN_PREVIOUS_VERSION}"
+    published=$(docker run --rm --platform "linux/$arch" --entrypoint /bin/sh "$PREVIOUS_IMAGE" -ec \
+      ". /openbao/jwt-plugin-versions.env; test \"\$JWT_PLUGIN_TARGET_VERSION\" = ${JWT_PLUGIN_PREVIOUS_VERSION}; sha256sum $previous_path")
+    current=$(docker run --rm --platform "linux/$arch" --entrypoint /bin/sh "$RUNTIME_IMAGE" -ec \
+      "sha256sum $previous_path")
+    test "$current" = "$published" || {
+      echo "previous JWT plugin executable differs from its published image" >&2
+      exit 1
+    }
+    printf '%s\n' "$current"
+    echo "previous JWT plugin bytes match the published image"
   fi
 else
   echo "runtime package source contract passed; set RUNTIME_IMAGE for image verification"

@@ -1315,26 +1315,48 @@ func (c *CassandraHandler) BulkUpsertStatsV3(traceCtx context.Context, events []
 	return g.Wait()
 }
 
+// statsSelectChunkSize bounds the IN list of the pre-write stats_v3 read.
+const statsSelectChunkSize = 100
+
+// statsContextChunks returns the events' contexts in chunks of at most size.
+// BulkUpsertStatsV3 deduplicates events per context before calling, so the
+// contexts are already unique.
+func statsContextChunks(events []data_access.EventV3UpsertRecord, size int) [][]string {
+	contexts := make([]string, len(events))
+	for i, ev := range events {
+		contexts[i] = ev.Context
+	}
+	chunks := make([][]string, 0, (len(contexts)+size-1)/size)
+	for start := 0; start < len(contexts); start += size {
+		chunks = append(chunks, contexts[start:min(start+size, len(contexts))])
+	}
+	return chunks
+}
+
 // upsertPartitionStatsV3 writes stats rows that share the same namespace partition.
 func (c *CassandraHandler) upsertPartitionStatsV3(traceCtx context.Context, namespace string, events []data_access.EventV3UpsertRecord) error {
 	logger := logging.GetLogger(traceCtx)
 
 	return c.executeWithSessionRecreation(traceCtx, func() error {
-		selectQuery := `SELECT context, created_at, timestamp FROM stats_v3 WHERE namespace = ?`
-		iter := c.session.Query(selectQuery, namespace).WithContext(traceCtx).Iter()
+		// Read only the rows for this batch's contexts. Reading the whole
+		// namespace partition made every write cost grow with partition size.
+		selectQuery := `SELECT context, created_at, timestamp FROM stats_v3 WHERE namespace = ? AND context IN ?`
 		existingCreatedAt := make(map[string]time.Time)
 		existingTimestamp := make(map[string]time.Time)
 		var scannedContext string
 		var scannedCreatedAt, scannedTimestamp time.Time
-		for iter.Scan(&scannedContext, &scannedCreatedAt, &scannedTimestamp) {
-			existingCreatedAt[scannedContext] = scannedCreatedAt
-			existingTimestamp[scannedContext] = scannedTimestamp
-		}
-		if err := iter.Close(); err != nil {
-			logger.ErrorContext(traceCtx, "Failed to fetch existing stats for namespace",
-				zap.String("namespace", namespace),
-				zap.Error(err))
-			return fmt.Errorf("failed to fetch existing stats for namespace %s: %w", namespace, err)
+		for _, contexts := range statsContextChunks(events, statsSelectChunkSize) {
+			iter := c.session.Query(selectQuery, namespace, contexts).WithContext(traceCtx).Iter()
+			for iter.Scan(&scannedContext, &scannedCreatedAt, &scannedTimestamp) {
+				existingCreatedAt[scannedContext] = scannedCreatedAt
+				existingTimestamp[scannedContext] = scannedTimestamp
+			}
+			if err := iter.Close(); err != nil {
+				logger.ErrorContext(traceCtx, "Failed to fetch existing stats for namespace",
+					zap.String("namespace", namespace),
+					zap.Error(err))
+				return fmt.Errorf("failed to fetch existing stats for namespace %s: %w", namespace, err)
+			}
 		}
 
 		batch := c.session.NewBatch(gocql.UnloggedBatch).WithContext(traceCtx)

@@ -339,3 +339,51 @@ func TestOpenFileAgeTracksMetadataAcrossAppendsAndRollover(t *testing.T) {
 		t.Fatalf("dropped metrics = %d", metrics.Dropped())
 	}
 }
+
+// A segment confirmed because a held destination gave it up never reached
+// that destination, so a confirmation of the other destination that the
+// give-up overtook does not count its records as uploaded.
+func TestRecordsOfAGivenUpSegmentAreNotCountedAsUploaded(t *testing.T) {
+	f := newEvictionFixture(t)
+	metrics, err := telemetry.NewMemory("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.u.metrics = metrics
+	size, mtime := f.fileIdentity(t)
+	seg := f.discover(t, strings.Repeat("5", 64), size, mtime)
+	if err := f.u.store.BeginPrepare(seg.ID); err != nil {
+		t.Fatal(err)
+	}
+	transports := map[string]journal.Transport{}
+	for _, lane := range []string{"primary", "secondary"} {
+		path := journalfs.TransportPath(f.u.store.TransportDir(), seg.ID, lane, ".jsonl.gz")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		transports[lane] = journal.Transport{Path: path, Bytes: 1, Rows: 3}
+	}
+	if err := f.u.store.MarkPrepared(seg.ID, "fake", transports); err != nil {
+		t.Fatal(err)
+	}
+	b := journal.Batch{ID: "b-secondary", Backend: "fake", Destination: "secondary", Members: []journal.Member{{SegmentID: seg.ID, Path: transports["secondary"].Path, Rows: 3}}}
+	if err := f.u.store.CreateBatch(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.u.store.SetReceipt(b.ID, journal.Receipt{Backend: "fake", ID: "job", Exported: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.u.store.ConfirmBatch(b.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The give-up lands between the confirmation and its accounting.
+	if err := f.u.store.GiveUpDestinations(seg.ID, []string{"primary"}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.u.observeConfirmedSegments(b)
+
+	if got, _ := metrics.Value(telemetry.RecordsUploaded, nil); got != 0 {
+		t.Fatalf("records_uploaded = %v, want 0: the segment never reached primary", got)
+	}
+}

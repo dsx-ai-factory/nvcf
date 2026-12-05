@@ -687,3 +687,51 @@ func TestRecoverLeavesADoneTombstoneWhoseBatchWasSwept(t *testing.T) {
 		t.Fatalf("%s = %d, want 0 for a swept confirmed batch", CounterBatchesAmbiguous, got)
 	}
 }
+
+// A segment reset for a backend switch while a released resend still holds
+// it keeps that resend counted, even when settling the resend failed first.
+func TestABackendResetKeepsAResendNotYetSettled(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	id := discover(t, store, h.writeSegment(1, "segment one"))
+	transports := prepare(t, store, id, "old", "primary")
+	b := batchFor("b1", "primary", []string{id}, []map[string]journal.Transport{transports})
+	b.Backend = "old"
+	createBatch(t, store, b)
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "old", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	// The release is written and the member's settle is not.
+	store.hooks.beforeRename = func(file string) error {
+		if file != batchFileName("b1") {
+			return errCrash
+		}
+		return nil
+	}
+	if err := store.ReleaseForResend("b1"); err == nil {
+		t.Fatal("ReleaseForResend hid the failed member write")
+	}
+
+	// After a switch to another backend, the settle fails again and the
+	// reset that follows it is written.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	failed := false
+	store, err := openWithHooks(h, hooks{beforeRename: func(string) error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return errCrash
+	}})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_, _ = store.Recover(RecoverOptions{Backend: "new"})
+	store = h.restart(store)
+	seg := mustState(t, store, id, journal.StateDiscovered)
+	if got := seg.ResendsTo("primary"); got != 1 {
+		t.Fatalf("primary resends = %d after the reset, want the released resend counted", got)
+	}
+}

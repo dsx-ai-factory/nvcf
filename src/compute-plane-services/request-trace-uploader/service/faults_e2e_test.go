@@ -8,6 +8,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -822,4 +824,351 @@ func TestARecordOverTheSizeLimitIsRejectedUnparsed(t *testing.T) {
 	if string(kept) != big+"\n" {
 		t.Errorf("reject artifact holds %d bytes, want the %d-byte record unchanged", len(kept), len(big)+1)
 	}
+}
+
+// primaryFailing is a two-destination backend whose primary destination
+// fails every job the way a destination that cannot take the data does,
+// while the secondary destination works. failures counts the primary's
+// failed submits and failed status reads.
+// laneFailing fails every job sent to a lane in fail while that lane's flag
+// is set, and passes the rest to the dual backend. A failing lane either
+// refuses the submit or accepts the job and reports it failed when polled.
+type laneFailing struct {
+	dualBackend
+	fail     map[backend.Destination]*atomic.Bool
+	failures map[backend.Destination]*atomic.Int32
+	jobs     *atomic.Int32
+	refuse   bool
+	// uncertain makes a refused submit one that may have landed.
+	uncertain bool
+}
+
+func newLaneFailing(dual dualBackend, refuse bool, lanes ...backend.Destination) laneFailing {
+	b := laneFailing{dualBackend: dual, fail: map[backend.Destination]*atomic.Bool{}, failures: map[backend.Destination]*atomic.Int32{}, jobs: &atomic.Int32{}, refuse: refuse}
+	for _, lane := range []backend.Destination{"primary", "secondary"} {
+		b.fail[lane] = &atomic.Bool{}
+		b.failures[lane] = &atomic.Int32{}
+	}
+	for _, lane := range lanes {
+		b.fail[lane].Store(true)
+	}
+	return b
+}
+
+const failingJobPrefix = "failing-job-"
+
+func (b laneFailing) Submit(ctx context.Context, request backend.SubmitRequest) (string, error) {
+	if !b.fail[request.Destination].Load() {
+		return b.dualBackend.Submit(ctx, request)
+	}
+	if b.refuse {
+		b.failures[request.Destination].Add(1)
+		if b.uncertain {
+			return "", &backend.Fault{Class: backend.ClassUncertain, Scope: backend.ScopeUnknown, Reason: backend.ReasonTimeout, Err: errors.New("timeout")}
+		}
+		return refusingBackend{}.Submit(ctx, request)
+	}
+	return fmt.Sprintf("%s%s-%d", failingJobPrefix, request.Destination, b.jobs.Add(1)), nil
+}
+
+func (b laneFailing) Status(ctx context.Context, id string) (backend.Status, error) {
+	if rest, ok := strings.CutPrefix(id, failingJobPrefix); ok {
+		lane, _, _ := strings.Cut(rest, "-")
+		b.failures[backend.Destination(lane)].Add(1)
+		return backend.StatusFailed, &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed, Err: errors.New("processing failed")}
+	}
+	return b.dualBackend.Status(ctx, id)
+}
+
+// attempts counts the submits a lane failed so far: refused, or accepted
+// and then failed.
+func (b laneFailing) attempts(lane backend.Destination) int {
+	return int(b.failures[lane].Load())
+}
+
+// confirmedIn counts the distinct transports a destination confirmed: jobs
+// that were polled and succeed on their first poll.
+func confirmedIn(fake *backendtest.Fake, lane backend.Destination) int {
+	files := map[string]bool{}
+	for _, job := range fake.Jobs() {
+		if job.Destination != lane || job.StatusCalls == 0 {
+			continue
+		}
+		for _, file := range job.Files {
+			files[file.Path] = true
+		}
+	}
+	return len(files)
+}
+
+// runApart runs passes and polls in two loops until the test ends, as Run
+// runs them, so a submit waiting on a hold does not keep a confirmation
+// from being read.
+func runApart(t *testing.T, uploader *service.Uploader) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	var loops sync.WaitGroup
+	for _, step := range []func(context.Context) error{uploader.Pass, uploader.Poll} {
+		loops.Go(func() {
+			for ctx.Err() == nil {
+				_ = step(ctx)
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+	t.Cleanup(func() { cancel(); loops.Wait() })
+}
+
+// earlyThenLater starts a spool with early closed segments and returns a
+// func that closes later more, the active one included.
+func earlyThenLater(t *testing.T, early int) (*uploadertest.Spool, func(later int)) {
+	t.Helper()
+	var lines [][]string
+	for i := range early {
+		lines = append(lines, []string{uploadertest.RequestEnd(fmt.Sprintf("early%d", i), uint64(i+1))})
+	}
+	spool, _ := spoolWith(t, lines...)
+	return spool, func(later int) {
+		for i := range later {
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd(fmt.Sprintf("later%d", i), uint64(100+i))).Bytes())
+		}
+	}
+}
+
+// waitUntil polls cond for up to d and reports whether it held.
+func waitUntil(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return true
+}
+
+// While one destination fails every job, segments that close later still
+// reach the other destination. Each case first lets one destination fail on
+// several segments, then closes more segments and expects the other to
+// confirm all of them within a few seconds. Holds last an hour here, so a
+// hold that stops every submit, not only the failing destination's, shows as
+// the other destination never confirming the later segments.
+func TestADestinationThatFailsEveryJobDoesNotStopTheOtherDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failing backend.Destination
+		refuse  bool
+	}{
+		{"both destinations work", "", false},
+		{"first destination job fails in processing", "primary", false},
+		{"first destination submit refused", "primary", true},
+		{"second destination job fails in processing", "secondary", false},
+		{"second destination submit refused", "secondary", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const early, later = 4, 4
+			spool, roll := earlyThenLater(t, early)
+			dual := newDualBackend(false, "")
+			healthy := backend.Destination("secondary")
+			var lanes []backend.Destination
+			if tc.failing != "" {
+				lanes = append(lanes, tc.failing)
+				if tc.failing == healthy {
+					healthy = "primary"
+				}
+			}
+			client := newLaneFailing(dual, tc.refuse, lanes...)
+			faults := fastFaults()
+			faults.Transient = retry.Backoff{Base: time.Hour, Max: time.Hour}
+			runApart(t, newUploader(t, spool, client, service.Options{Faults: faults}, nil))
+
+			if tc.failing != "" {
+				// Enough distinct segments failing makes the fault look like
+				// the whole destination's.
+				waitFor(t, "the failing destination to fail on several segments", func() bool {
+					return client.attempts(tc.failing) >= retry.DefaultBackendScopeSegments
+				})
+			} else {
+				waitFor(t, "the early segments", func() bool { return confirmedIn(dual.Fake, healthy) >= early })
+			}
+			// The segment that was active closes too, so later+1 more.
+			roll(later + 1)
+			want := early + later + 1
+			waitUntil(3*time.Second, func() bool { return confirmedIn(dual.Fake, healthy) >= want })
+			if got := confirmedIn(dual.Fake, healthy); got != want {
+				t.Errorf("%s confirmed %d of %d closed segments within 3s; want all, whatever the other destination does", healthy, got, want)
+			}
+		})
+	}
+}
+
+// A destination that failed every job for a while and then recovers gets
+// its backlog once: every segment reaches both destinations, each exactly
+// once, and every source is deleted.
+func TestAFailingDestinationDrainsItsBacklogOnceWhenItRecovers(t *testing.T) {
+	for _, failing := range []backend.Destination{"primary", "secondary"} {
+		t.Run(string(failing), func(t *testing.T) {
+			const early, later = 4, 4
+			spool, roll := earlyThenLater(t, early)
+			dual := newDualBackend(false, "")
+			client := newLaneFailing(dual, false, failing)
+			faults := fastFaults()
+			faults.Transient = retry.Backoff{Base: 200 * time.Millisecond, Max: 200 * time.Millisecond}
+			runApart(t, newUploader(t, spool, client, service.Options{Faults: faults}, nil))
+
+			waitFor(t, "the failing destination to fail on several segments", func() bool {
+				return client.attempts(failing) >= retry.DefaultBackendScopeSegments
+			})
+			roll(later + 1)
+			want := early + later + 1
+			healthy := backend.Destination("primary")
+			if failing == healthy {
+				healthy = "secondary"
+			}
+			waitFor(t, "the healthy destination to confirm every segment", func() bool { return confirmedIn(dual.Fake, healthy) >= want })
+
+			client.fail[failing].Store(false)
+			waitFor(t, "the recovered destination to drain its backlog", func() bool { return confirmedIn(dual.Fake, failing) >= want })
+			waitFor(t, "every closed source to be deleted", func() bool { return len(closedSources(t, spool)) == 0 })
+			if n := dual.Duplicates(); n != 0 {
+				t.Errorf("%d transports landed twice in one destination, want none", n)
+			}
+			for _, lane := range []backend.Destination{"primary", "secondary"} {
+				if got := confirmedIn(dual.Fake, lane); got != want {
+					t.Errorf("%s confirmed %d transports, want %d", lane, got, want)
+				}
+			}
+		})
+	}
+}
+
+// When both destinations fail every job, nothing more is sent to either
+// until the hold ends, as when one destination is the whole backend.
+func TestBothDestinationsFailingHoldEverySubmit(t *testing.T) {
+	spool, roll := earlyThenLater(t, 4)
+	client := newLaneFailing(newDualBackend(false, ""), true, "primary", "secondary")
+	faults := fastFaults()
+	faults.Transient = retry.Backoff{Base: time.Hour, Max: time.Hour}
+	runApart(t, newUploader(t, spool, client, service.Options{Faults: faults}, nil))
+
+	total := func() int { return client.attempts("primary") + client.attempts("secondary") }
+	// The hold is in place once both destinations have failed and no more
+	// submits come for a while.
+	settled := 0
+	waitFor(t, "submits to both destinations to stop", func() bool {
+		now := total()
+		stopped := now == settled && client.attempts("primary") > 0 && client.attempts("secondary") > 0
+		settled = now
+		if !stopped {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return stopped
+	})
+	roll(3)
+	if waitUntil(time.Second, func() bool { return total() > settled }) {
+		t.Errorf("submits went on while both destinations were held: %d before the new segments, %d after", settled, total())
+	}
+}
+
+// Submits that may have landed are sent again and counted as possibly
+// duplicated, but only when they are sent: while their destination is
+// held, the count stays where it is.
+func TestAmbiguousSubmitsAreNotCountedWhileTheirDestinationIsHeld(t *testing.T) {
+	spool, _ := earlyThenLater(t, 4)
+	client := newLaneFailing(newDualBackend(false, ""), true, "primary")
+	client.uncertain = true
+	metrics, err := telemetry.NewMemory("fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	faults := fastFaults()
+	faults.Transient = retry.Backoff{Base: time.Hour, Max: time.Hour}
+	runApart(t, newUploader(t, spool, client, service.Options{Faults: faults, Metrics: metrics}, nil))
+
+	settled := 0
+	waitFor(t, "submits to the first destination to stop", func() bool {
+		now := client.attempts("primary")
+		stopped := now == settled && now >= retry.DefaultBackendScopeSegments
+		settled = now
+		if !stopped {
+			time.Sleep(300 * time.Millisecond)
+		}
+		return stopped
+	})
+	before, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil)
+	time.Sleep(time.Second)
+	after, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil)
+	if after != before || client.attempts("primary") != settled {
+		t.Errorf("while the first destination was held: submits_ambiguous went from %v to %v and submits from %d to %d, want both unchanged", before, after, settled, client.attempts("primary"))
+	}
+}
+
+// While one destination fails every job for longer than the spool can hold
+// its backlog, the other destination still gets every segment: once the
+// spool is above its high watermark, the held destination gives up its
+// oldest segments that the other destination confirmed, instead of the
+// spool pausing and evicting segments that no destination has.
+func TestTheOtherDestinationKeepsFlowingWhenTheSpoolFillsDuringAnOutage(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		refuse bool
+	}{
+		{"job fails in processing", false},
+		{"submit refused", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const early, later = 4, 12
+			spool, roll := earlyThenLater(t, early)
+			// The spool holds 8 segment files: relief starts at 7 and
+			// frees down to 6.
+			volume := &segmentVolume{dir: spool.Dir}
+			volume.total.Store(volume.segmentBytes() / (early + 1) * 8)
+			metrics, err := telemetry.NewMemory("fake")
+			if err != nil {
+				t.Fatal(err)
+			}
+			dual := newDualBackend(false, "")
+			client := newLaneFailing(dual, tc.refuse, "primary")
+			faults := fastFaults()
+			faults.Transient = retry.Backoff{Base: time.Hour, Max: time.Hour}
+			runApart(t, newUploader(t, spool, client, service.Options{Faults: faults, Volume: volume, Metrics: metrics}, nil))
+
+			waitFor(t, "the first destination to fail on several segments", func() bool {
+				return client.attempts("primary") >= retry.DefaultBackendScopeSegments
+			})
+			waitFor(t, "the second destination to confirm the early segments", func() bool { return confirmedIn(dual.Fake, "secondary") >= early })
+			for i := range later {
+				roll(1)
+				want := early + i + 1
+				if !waitUntil(3*time.Second, func() bool { return confirmedIn(dual.Fake, "secondary") >= want }) {
+					evicted, _ := metrics.Value(telemetry.SegmentsEvicted, nil)
+					t.Fatalf("second destination confirmed %d of %d closed segments; it stalled once the spool filled (segments_evicted %v)", confirmedIn(dual.Fake, "secondary"), want, evicted)
+				}
+			}
+			if evicted, _ := metrics.Value(telemetry.SegmentsEvicted, nil); evicted != 0 {
+				t.Errorf("segments_evicted = %v, want 0: every segment reached the second destination", evicted)
+			}
+			if gaveUp, _ := metrics.Value(telemetry.SegmentsGivenUp, telemetry.Labels{"destination": "primary"}); gaveUp == 0 {
+				t.Errorf("segments_given_up for the first destination = 0, want the segments it gave up counted")
+			}
+			if n := len(closedSources(t, spool)); n > 7 {
+				t.Errorf("%d closed sources left, want the spool held under its high watermark", n)
+			}
+		})
+	}
+}
+
+// closedSources lists the segment files left in the spool but the newest,
+// which the writer still owns.
+func closedSources(t *testing.T, spool *uploadertest.Spool) []string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(spool.Dir, spool.Prefix+".*.jsonl.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(paths)
+	if len(paths) == 0 {
+		return nil
+	}
+	return paths[:len(paths)-1]
 }

@@ -80,16 +80,21 @@ func (u *Uploader) clean(ctx context.Context, cleaner *cleanup.Cleaner, seg jour
 	return u.store.FinishNotExported(seg.ID)
 }
 
+// exportedEverywhere reports whether every destination that got the segment
+// exported it. A destination given up to free the spool never got it and is
+// skipped, but at least one destination must have exported it.
 func exportedEverywhere(seg journal.Segment) bool {
-	if len(seg.Destinations) == 0 {
-		return false
-	}
+	exported := false
 	for _, dest := range seg.Destinations {
+		if dest.State == journal.StateQuarantined {
+			continue
+		}
 		if !dest.Exported {
 			return false
 		}
+		exported = true
 	}
-	return true
+	return exported
 }
 
 func (u *Uploader) cleanEmpty(ctx context.Context, cleaner *cleanup.Cleaner, seg journal.Segment) error {

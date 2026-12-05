@@ -334,6 +334,13 @@ type Agent struct {
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
 
+	// peerURLCheck replaces peerURLMismatch (peer_verify.go) in tests
+	// whose peers are local test servers. Nil in production.
+	peerURLCheck func(ctx context.Context, nodeName, agentURL string) string
+	// peerKube verifies catalog peers when the agent has no kubeClient
+	// (--rootfs-capture off); built once, on first use (peer_verify.go).
+	peerKube     kubernetes.Interface
+	peerKubeOnce sync.Once
 	// drivers is the cluster's GPU drivers as the agents report them
 	// (driver_gate.go).
 	drivers driverView

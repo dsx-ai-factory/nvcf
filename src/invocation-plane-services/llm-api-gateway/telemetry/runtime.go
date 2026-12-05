@@ -160,10 +160,11 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// newResource leaves the schema URL to the SDK detectors. Pinning a semconv
+// schema here fails with a conflict whenever the SDK moves to a newer one.
 func newResource() (*resource.Resource, error) {
 	return resource.New(
 		context.Background(),
-		resource.WithSchemaURL(semconv.SchemaURL),
 		resource.WithAttributes(semconv.ServiceName(ServiceName())),
 		resource.WithTelemetrySDK(),
 		resource.WithContainerID(),
