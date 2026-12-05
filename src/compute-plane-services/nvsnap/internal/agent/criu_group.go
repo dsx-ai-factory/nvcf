@@ -1754,7 +1754,8 @@ var (
 )
 
 // placeholderWaitError is why the wait for the placeholders of leader's
-// instance (group key) ran out, pods being the namespace's last listed:
+// instance (group key) ran out, pods being the namespace as listed when
+// it ran out (never an older listing):
 // errPlaceholdersUnschedulable when one of them is unschedulable. Only the
 // instance's own placeholders count: another instance of the same
 // configuration in the namespace shares the key, and its unschedulable
@@ -1809,12 +1810,23 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				return
 			}
 		} else {
-			waitErr = err
+			// An older listing says nothing about the placeholders now: one
+			// unschedulable then may be scheduled since, its wait the
+			// capture's to answer for.
+			waitErr, listed = err, nil
 		}
 		if ctx.Err() != nil {
 			return // the agent stops; the next one drives the restore
 		}
 		if time.Since(t0) > groupPlaceholderWait {
+			if listed == nil {
+				// The last listing failed: the wait is classified from a
+				// fresh one, so a placeholder still unschedulable remains a
+				// node refusal. None to be had, it is a stall.
+				if pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{}); err == nil {
+					listed = pods.Items
+				}
+			}
 			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, leader, key, waitErr), log)
 			return
 		}

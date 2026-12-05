@@ -1021,6 +1021,97 @@ func TestRestoreGroup_PlaceholderWaitClassifiesUnschedulable(t *testing.T) {
 	}
 }
 
+// The wait is classified from the namespace as it is when the wait runs
+// out, never from an older listing: with the listing of the last poll
+// failed, a placeholder unschedulable earlier but scheduled since (pulling,
+// init) is a stall, and one still unschedulable a node refusal. With no
+// listing to be had at all, a stall.
+func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	// One poll before the wait runs out, the next one past it: the pods
+	// of the namespace are listed once, then (failing) at the poll the
+	// wait runs out on.
+	groupPlaceholderWait, groupPlaceholderPoll = 30*time.Millisecond, 60*time.Millisecond
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name          string
+		scheduled     bool // kimi-1 is scheduled once listed unschedulable
+		failedListing int  // listings from the second on that fail
+		wantRefusal   bool
+	}{
+		{"scheduled since the older listing", true, 1, false},
+		{"still unschedulable", false, 1, true},
+		{"no listing to be had", false, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader, rank *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+				}
+				p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				} else {
+					rank = p
+				}
+			}
+			var lists int // the listings of the instance's namespace
+			kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != "fn" {
+					return false, nil, nil // the agents' pods
+				}
+				lists++
+				if lists < 2 || lists > 1+tc.failedListing {
+					return false, nil, nil
+				}
+				if lists == 2 && tc.scheduled {
+					p := rank.DeepCopy()
+					p.Spec.NodeName = "node-kimi-1"
+					p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+					if err := kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), p, "fn"); err != nil {
+						t.Error(err)
+					}
+				}
+				return true, nil, errors.New("the API server is unavailable")
+			})
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			if lists < 2+tc.failedListing {
+				t.Fatalf("pods listed %d times: the wait ran out before the failing listing", lists)
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
+	}
+}
+
 // A record found but not used says why, once.
 func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
 	c, kc, _ := groupFixture(t)
