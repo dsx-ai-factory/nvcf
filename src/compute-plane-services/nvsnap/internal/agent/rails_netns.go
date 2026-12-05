@@ -59,6 +59,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -843,12 +844,23 @@ func (a *Agent) checkpointScope(ctx context.Context, id string) (func(ns string)
 	if got := webhook.CRIUCheckpointID(man); got != id {
 		return nil, fmt.Errorf("the capture record of checkpoint %s names %q", id, got)
 	}
+	// Only the tenant scope matters here, not CRIUScopeMismatch: that is
+	// the guard of a lone pod restoring from the checkpoint, and it refuses
+	// every rank of an instance (group) capture, which would leave no pod
+	// to serve a group capture's checkpoints from.
+	captured := man.SourcePodMeta[checkpointstore.CRIUScopeMetaKey]
+	if captured == "" {
+		return nil, fmt.Errorf("checkpoint %s: the capture records no tenant scope", id)
+	}
 	return func(ns string) (string, error) {
 		scope, err := a.criuGroupScope(ctx, ns)
 		if err != nil {
 			return "", err
 		}
-		return webhook.CRIUScopeMismatch(man, scope), nil
+		if scope != captured {
+			return "the capture belongs to another tenant scope", nil
+		}
+		return "", nil
 	}, nil
 }
 

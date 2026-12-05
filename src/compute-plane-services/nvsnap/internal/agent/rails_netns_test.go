@@ -781,6 +781,36 @@ func TestCheckpointScope(t *testing.T) {
 	if why, err := scopeOf("tenant-b"); err != nil || why == "" {
 		t.Errorf("other tenant: %q %v, want a refusal", why, err)
 	}
+	// A rank of an instance (group) capture: served from pods of its scope
+	// (the lone-pod restore guard refuses such ranks; rails must not).
+	const rankHash = "e9a846172fb1663b4e26ea05c4425ab454386b7dd45d5c01bafbd42445439f93"
+	if err := cm.RecordManifest(t.Context(), rankHash, checkpointstore.Manifest{Hash: rankHash, CaptureMethod: "criu",
+		SourcePodMeta: map[string]string{"engine": "criu", "checkpoint_id": "ck-rank",
+			checkpointstore.InstanceCaptureMetaKey: "true",
+			checkpointstore.CRIUScopeMetaKey:       webhook.CRIUNamespaceScope("tenant-a")}}); err != nil {
+		t.Fatal(err)
+	}
+	writeMeta("ck-rank", rankHash)
+	scopeOf, err = a.checkpointScope(t.Context(), "ck-rank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if why, err := scopeOf("tenant-a"); err != nil || why != "" {
+		t.Errorf("instance-capture rank, own scope: %q %v", why, err)
+	}
+	if why, err := scopeOf("tenant-b"); err != nil || why == "" {
+		t.Errorf("instance-capture rank, other tenant: %q %v, want a refusal", why, err)
+	}
+	// A record without a scope serves from no pod.
+	const noScopeHash = "f9a846172fb1663b4e26ea05c4425ab454386b7dd45d5c01bafbd42445439f93"
+	if err := cm.RecordManifest(t.Context(), noScopeHash, checkpointstore.Manifest{Hash: noScopeHash, CaptureMethod: "criu",
+		SourcePodMeta: map[string]string{"engine": "criu", "checkpoint_id": "ck-noscope"}}); err != nil {
+		t.Fatal(err)
+	}
+	writeMeta("ck-noscope", noScopeHash)
+	if _, err := a.checkpointScope(t.Context(), "ck-noscope"); err == nil {
+		t.Error("no scope recorded: scoped")
+	}
 }
 
 // initOnlyRuntime has one running container in the pod: an init one.
