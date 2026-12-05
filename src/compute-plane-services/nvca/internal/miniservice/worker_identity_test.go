@@ -19,17 +19,22 @@ package mscontroller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -68,12 +73,18 @@ func TestEnsureWorkerIdentity_CreatesObjects(t *testing.T) {
 
 	rb := &rbacv1.RoleBinding{}
 	require.NoError(t, c.Get(ctx, key, rb))
-	assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: miniservice.WorkerServiceAccountName}, rb.RoleRef)
-	assert.Equal(t, []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: miniservice.WorkerServiceAccountName, Namespace: ns}}, rb.Subjects)
+	workerName := miniservice.WorkerServiceAccountName
+	assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: workerName}, rb.RoleRef)
+	assert.Equal(t, []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: workerName, Namespace: ns}}, rb.Subjects)
 	assertWorkerIdentityMeta(t, rb.ObjectMeta, msName)
 
-	// Idempotent.
+	// A repeat pass changes nothing.
 	require.NoError(t, ensureWorkerIdentity(ctx, c, ns, msName))
+	for _, obj := range []client.Object{sa, role, rb} {
+		again := obj.DeepCopyObject().(client.Object)
+		require.NoError(t, c.Get(ctx, key, again))
+		assert.Equal(t, obj.GetResourceVersion(), again.GetResourceVersion(), "%T must not be rewritten", obj)
+	}
 }
 
 func TestEnsureWorkerIdentity_ResetsDriftedRoleAndBinding(t *testing.T) {
@@ -113,6 +124,43 @@ func TestEnsureWorkerIdentity_ResetsDriftedRoleAndBinding(t *testing.T) {
 		"worker RoleBinding must be reset to the single worker subject")
 }
 
+// roleRef is immutable: a binding with another roleRef is replaced, not updated.
+func TestEnsureWorkerIdentity_ReplacesBindingWithOtherRoleRef(t *testing.T) {
+	ctx := context.Background()
+	const ns, msName = "inst-789", "sr-inst-789-miniservice"
+	name := miniservice.WorkerServiceAccountName
+
+	foreign := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: "old-uid"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "edit"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: ns}},
+	}
+	c := fake.NewClientBuilder().WithScheme(newWorkerIdentityScheme(t)).WithObjects(foreign).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(
+				ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption,
+			) error {
+				if rb, ok := obj.(*rbacv1.RoleBinding); ok {
+					stored := &rbacv1.RoleBinding{}
+					err := c.Get(ctx, client.ObjectKeyFromObject(rb), stored)
+					if err == nil && stored.RoleRef != rb.RoleRef {
+						gk := schema.GroupKind{Group: rbacv1.GroupName, Kind: "RoleBinding"}
+						return apierrors.NewInvalid(gk, rb.Name, nil)
+					}
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).Build()
+
+	require.NoError(t, ensureWorkerIdentity(ctx, c, ns, msName))
+	require.NoError(t, ensureWorkerIdentity(ctx, c, ns, msName), "a repeat pass must succeed")
+
+	rb := &rbacv1.RoleBinding{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, rb))
+	assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, rb.RoleRef)
+	assert.NotEqual(t, foreign.UID, rb.UID, "the binding must be a new object")
+}
+
 func TestInjectWorkerTokenVolume(t *testing.T) {
 	pod := &corev1.Pod{
 		Spec: corev1.PodSpec{
@@ -130,7 +178,7 @@ func TestInjectWorkerTokenVolume(t *testing.T) {
 
 	require.Len(t, pod.Spec.Volumes, 1)
 	vol := pod.Spec.Volumes[0]
-	assert.Equal(t, miniserviceWorkerTokenVolumeName, vol.Name)
+	assert.Equal(t, miniserviceWorkerSATVolumeName, vol.Name)
 	require.NotNil(t, vol.Projected)
 	require.Len(t, vol.Projected.Sources, 1)
 	sat := vol.Projected.Sources[0].ServiceAccountToken
@@ -142,11 +190,73 @@ func TestInjectWorkerTokenVolume(t *testing.T) {
 
 	for _, ctr := range pod.Spec.Containers {
 		require.Len(t, ctr.VolumeMounts, 1, ctr.Name)
-		assert.Equal(t, miniserviceWorkerTokenMountPath, ctr.VolumeMounts[0].MountPath)
+		assert.Equal(t, miniserviceWorkerSATMountPath, ctr.VolumeMounts[0].MountPath)
 		assert.True(t, ctr.VolumeMounts[0].ReadOnly)
 		assert.Contains(t, ctr.Env, corev1.EnvVar{Name: "NVCF_TOKEN_FILE_PATH", Value: "/var/run/secrets/tokens/token"})
 		assert.Contains(t, ctr.Env, corev1.EnvVar{Name: "NVCF_IDENTITY_SOURCE", Value: "psat"})
 	}
 	assert.Empty(t, pod.Spec.InitContainers[0].VolumeMounts, "init containers must not receive the worker token")
 	assert.Empty(t, pod.Spec.InitContainers[0].Env)
+}
+
+func TestEnsureUtilsPodWorkerIdentity_ErrorClasses(t *testing.T) {
+	saResource := schema.GroupResource{Resource: "serviceaccounts"}
+	tests := []struct {
+		name      string
+		createErr error
+		wantReady bool
+		wantErr   string
+	}{
+		{name: "success injects the token", wantReady: true},
+		{name: "transient error requeues silently", createErr: apierrors.NewServerTimeout(saResource, "create", 1)},
+		{
+			name:      "conflict requeues silently",
+			createErr: apierrors.NewConflict(saResource, miniservice.WorkerServiceAccountName, fmt.Errorf("test")),
+		},
+		{
+			name:      "non-transient error is returned",
+			createErr: apierrors.NewForbidden(saResource, miniservice.WorkerServiceAccountName, fmt.Errorf("test")),
+			wantErr:   "ensure worker identity for MiniService ms-1",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(newWorkerIdentityScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(
+					ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption,
+				) error {
+					if _, ok := obj.(*corev1.ServiceAccount); ok && tt.createErr != nil {
+						return tt.createErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &Reconciler{Client: c, ControllerOptions: ControllerOptions{ClusterID: "cl-abc"}}
+			ms := &v1alpha1.MiniService{
+				ObjectMeta: metav1.ObjectMeta{Name: "ms-1"},
+				Spec:       v1alpha1.MiniServiceSpec{Namespace: "inst-1"},
+			}
+			pod := &corev1.Pod{Spec: corev1.PodSpec{
+				ServiceAccountName: "default",
+				Containers:         []corev1.Container{{Name: "utils"}},
+			}}
+
+			ready, err := r.ensureUtilsPodWorkerIdentity(context.Background(), ms, pod)
+			assert.Equal(t, tt.wantReady, ready)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.False(t, isTerminal(err))
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.wantReady {
+				assert.Equal(t, miniservice.WorkerServiceAccountName, pod.Spec.ServiceAccountName)
+			} else {
+				assert.Equal(t, "default", pod.Spec.ServiceAccountName,
+					"the pod must not run as the worker SA without its identity objects")
+				assert.Empty(t, pod.Spec.Volumes)
+			}
+		})
+	}
 }

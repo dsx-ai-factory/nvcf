@@ -214,8 +214,8 @@ func startControllerManagerForAgent(
 			CustomAnnotations:          a.backendk8scache.customAnnotations,
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
-			WorkerIdentityEnabled: a.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.SelfHosted) &&
-				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT,
+			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
 			ClusterID: a.ClusterID,
 		},
 	); err != nil {
@@ -296,4 +296,18 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 			log.Error(err, "Failed to delete system job")
 		}
 	}
+}
+
+// workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
+// token, workerAuth registration) for MiniService utils pods. It needs a self-hosted cluster, the PSAT identity source,
+// and the DelegatedWorkerTokens feature flag. An empty source means PSAT, as in the config defaults and the NATS queue
+// setup. The operator defaults self-hosted clusters to PSAT, so the flag is what keeps the feature off until the
+// control plane accepts delegated tokens.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+	if tokenSource == "" {
+		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
+	}
+	return ff.IsFeatureFlagEnabled(featureflag.SelfHosted) &&
+		ff.IsFeatureFlagEnabled(featureflag.DelegatedWorkerTokens) &&
+		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
 }

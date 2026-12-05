@@ -26,6 +26,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
@@ -53,9 +54,9 @@ func IsWorkerServiceAccountName(name string) bool {
 
 // ValidateWorkloadObject rejects a workload (Helm chart) object that could assume or alter the
 // worker identity: a pod template running as the worker ServiceAccount, an identity object that
-// reuses its name, a RoleBinding that grants it permissions, or any object claiming to be NVCA
-// infrastructure. Kubernetes RBAC cannot express this restriction because it authorizes the
-// creator of a Pod, not the ServiceAccount the Pod runs as.
+// reuses its name, a RoleBinding that grants it permissions, a token Secret for it, or any object
+// or pod template claiming to be NVCA infrastructure. Kubernetes RBAC cannot express this
+// restriction because it authorizes the creator of a Pod, not the ServiceAccount the Pod runs as.
 func ValidateWorkloadObject(obj client.Object) error {
 	if obj == nil {
 		return nil
@@ -66,21 +67,36 @@ func ValidateWorkloadObject(obj client.Object) error {
 	}
 
 	var ps *corev1.PodSpec
+	// Template metadata is copied onto the objects the workload controllers create.
+	var templateMetas []metav1.ObjectMeta
 	switch t := obj.(type) {
 	case *corev1.Pod:
 		ps = &t.Spec
+	case *corev1.ReplicationController:
+		if t.Spec.Template == nil {
+			return nil
+		}
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *appsv1.Deployment:
-		ps = &t.Spec.Template.Spec
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *appsv1.ReplicaSet:
-		ps = &t.Spec.Template.Spec
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *appsv1.StatefulSet:
-		ps = &t.Spec.Template.Spec
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *appsv1.DaemonSet:
-		ps = &t.Spec.Template.Spec
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *batchv1.Job:
-		ps = &t.Spec.Template.Spec
+		ps, templateMetas = &t.Spec.Template.Spec, []metav1.ObjectMeta{t.Spec.Template.ObjectMeta}
 	case *batchv1.CronJob:
 		ps = &t.Spec.JobTemplate.Spec.Template.Spec
+		templateMetas = []metav1.ObjectMeta{t.Spec.JobTemplate.ObjectMeta, t.Spec.JobTemplate.Spec.Template.ObjectMeta}
+	case *corev1.Secret:
+		// A ServiceAccount token Secret makes the API server mint a token for the ServiceAccount it names.
+		saName := t.Annotations[corev1.ServiceAccountNameKey]
+		if t.Type == corev1.SecretTypeServiceAccountToken && IsWorkerServiceAccountName(saName) {
+			return fmt.Errorf("workload Secret %q requests a token for worker ServiceAccount %q", t.Name, saName)
+		}
+		return nil
 	case *corev1.ServiceAccount:
 		if IsWorkerServiceAccountName(t.Name) {
 			return fmt.Errorf("workload ServiceAccount %q uses a reserved worker identity name", t.Name)
@@ -96,8 +112,9 @@ func ValidateWorkloadObject(obj client.Object) error {
 			return fmt.Errorf("workload RoleBinding %q uses a reserved worker identity name", t.Name)
 		}
 		for _, s := range t.Subjects {
-			if s.Kind == rbacv1.ServiceAccountKind && IsWorkerServiceAccountName(s.Name) {
-				return fmt.Errorf("workload RoleBinding %q grants permissions to worker ServiceAccount %q", t.Name, s.Name)
+			if bindsWorkerServiceAccount(s) {
+				return fmt.Errorf("workload RoleBinding %q grants permissions to worker ServiceAccount %q",
+					t.Name, s.Name)
 			}
 		}
 		return nil
@@ -105,10 +122,40 @@ func ValidateWorkloadObject(obj client.Object) error {
 		return nil
 	}
 
-	if IsWorkerServiceAccountName(ps.ServiceAccountName) {
-		return fmt.Errorf("workload pods may not use worker ServiceAccount %q", ps.ServiceAccountName)
+	for _, m := range templateMetas {
+		if m.Annotations[nvcatypes.InfraObjectAnnotationKey] != "" {
+			return fmt.Errorf("workload object %s/%s may not carry the %s annotation in its template",
+				obj.GetNamespace(), obj.GetName(), nvcatypes.InfraObjectAnnotationKey)
+		}
+	}
+
+	// The API server copies the deprecated serviceAccount field into serviceAccountName when the latter is empty,
+	// so both fields name the ServiceAccount the pods run as.
+	for _, sa := range []string{ps.ServiceAccountName, ps.DeprecatedServiceAccount} {
+		if IsWorkerServiceAccountName(sa) {
+			return fmt.Errorf("workload pods may not use worker ServiceAccount %q", sa)
+		}
 	}
 	return nil
+}
+
+// bindsWorkerServiceAccount reports whether s names a worker ServiceAccount, as a ServiceAccount subject or as the
+// equivalent User subject system:serviceaccount:<namespace>:<name>. Group subjects are not matched: groups such as
+// system:serviceaccounts:<namespace> also hold every ServiceAccount a chart legitimately uses.
+func bindsWorkerServiceAccount(s rbacv1.Subject) bool {
+	switch s.Kind {
+	case rbacv1.ServiceAccountKind:
+		return IsWorkerServiceAccountName(s.Name)
+	case rbacv1.UserKind:
+		rest, ok := strings.CutPrefix(s.Name, "system:serviceaccount:")
+		if !ok {
+			return false
+		}
+		_, name, ok := strings.Cut(rest, ":")
+		return ok && IsWorkerServiceAccountName(name)
+	default:
+		return false
+	}
 }
 
 // ValidateWorkloadObjects applies ValidateWorkloadObject to every object and joins the errors.

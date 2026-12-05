@@ -199,7 +199,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		// Inject span data from the request.
 		ctx = nvcaotel.ContextWithParentSpanFromICMS(ctx, icmsReq.Spec.GetTraceContext())
 		// TODO: trace for reconciles like in storage request controller
-		// https://github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
+		// https://github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
 	} else {
 		log.Info("ICMSRequest for MiniService was deleted, cleaning up",
 			"icmsRequest", ms.Spec.ICMSRequestName)
@@ -628,6 +628,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// Workload charts must never assume or alter the worker identity. This check runs regardless
+	// of HelmRBACEnforcement and before any infrastructure is created; the admission webhook applies
+	// the same rule as defense in depth. The update path returns a non-terminal error instead.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		return reconcile.Result{}, reconcile.TerminalError(
+			fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+	}
 	// Persist workload config decoded from the rendered workload config ConfigMap so later
 	// reconciles (e.g. status) can source it from the spec.
 	if err := r.saveWorkloadConfig(ctx, ms, workloadConfig); err != nil {
@@ -854,10 +861,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	}
 
 	if r.WorkerIdentityEnabled {
-		if err := ensureWorkerIdentity(ctx, r.Client, ms.Spec.Namespace, ms.Name); err != nil {
-			return reconcile.Result{}, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
+		ready, err := r.ensureUtilsPodWorkerIdentity(ctx, ms, utilsPod)
+		if err != nil {
+			return reconcile.Result{}, err
 		}
-		injectWorkerTokenVolume(utilsPod, r.ClusterID)
+		if !ready {
+			return reconcile.Result{Requeue: true}, nil
+		}
 	}
 
 	infraObjs = append(infraObjs, utilsPod)
@@ -903,12 +913,6 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	} else {
 		log.Error(err, "Non-transient error getting utils pod")
 		return reconcile.Result{}, err
-	}
-
-	// Workload charts must never assume or alter the worker identity. This check runs regardless
-	// of HelmRBACEnforcement; the admission webhook applies the same rule as defense in depth.
-	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
-		return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
 	}
 
 	err = r.applyWorkload(ctx, ms, genericWorkloadMutator, workloadObjs...)
@@ -1066,8 +1070,13 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		return reconcile.Result{}, err
 	}
 
+	// Same rule as install, but a running workload keeps running: return a non-terminal error, as for
+	// the terminal preparation and apply errors above and below.
 	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
-		return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+		err = fmt.Errorf("workload objects violate worker identity restrictions: %w", err)
+		log.Error(err, "Updated workload objects rejected. "+
+			"MiniService must be updated with new values to progress update")
+		return reconcile.Result{}, err
 	}
 
 	if err := r.applySSAWorkload(ctx, ms, genericWorkloadMutator, workloadObjs...); err != nil {

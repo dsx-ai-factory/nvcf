@@ -19,12 +19,15 @@ package mscontroller
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -49,6 +52,7 @@ import (
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 )
 
 const (
@@ -268,6 +272,118 @@ func TestDoUpdateWorkload_UnwrapsTerminalApplyError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "terminal error")
 	assert.Equal(t, 1, patchCalls, "expected one SSA patch attempt for workload object")
 	assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
+}
+
+// A workload update that breaks the worker identity rule is refused, but the error is not terminal: the running
+// workload keeps running and the MiniService stays installing until new values arrive.
+func TestDoUpdateWorkload_WorkerIdentityViolationIsNotTerminal(t *testing.T) {
+	ctx := newTestContext()
+	testScheme := mgrScheme
+
+	sa := &corev1.ServiceAccount{
+		TypeMeta:   metav1.TypeMeta{APIVersion: corev1.SchemeGroupVersion.String(), Kind: "ServiceAccount"},
+		ObjectMeta: metav1.ObjectMeta{Name: miniservice.WorkerServiceAccountName},
+	}
+	rawObj, err := json.Marshal(sa)
+	require.NoError(t, err)
+	renderedData, err := json.Marshal([]json.RawMessage{rawObj})
+	require.NoError(t, err)
+
+	patchCalls := 0
+	c, _ := newFakeClientWithInterceptors(testScheme,
+		interceptor.Funcs{
+			Patch: func(
+				ctx context.Context, c client.WithWatch, obj client.Object,
+				patch client.Patch, opts ...client.PatchOption,
+			) error {
+				if obj.GetNamespace() == updateTestNamespace {
+					patchCalls++
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: updateTestNamespace}},
+		newReadyUtilsPod(),
+	)
+	r := newUpdateTestReconciler(t, c, testScheme)
+	ms := newUpdateMiniService(`{"key":"value-v2"}`)
+	icmsReq := newUpdateICMSRequest(true)
+	require.NoError(t, r.saveRenderedData(ctx, ms, renderedData))
+
+	gotRes, err := r.doUpdateWorkload(ctx, ms, icmsReq)
+	require.Error(t, err)
+	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.ErrorContains(t, err, "workload objects violate worker identity restrictions")
+	assert.False(t, isTerminal(err), "update-time violation must not be terminal")
+	assert.Equal(t, 0, patchCalls, "no workload object may be applied")
+	assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
+}
+
+// On install the same violation is terminal and is found before any infrastructure (identity objects, utils pod,
+// metadata ConfigMap) is created.
+func TestDoInstall_WorkerIdentityViolationIsTerminalBeforeInfra(t *testing.T) {
+	ctx := newTestContext()
+	testScheme := mgrScheme
+
+	sa := &corev1.ServiceAccount{
+		TypeMeta:   metav1.TypeMeta{APIVersion: corev1.SchemeGroupVersion.String(), Kind: "ServiceAccount"},
+		ObjectMeta: metav1.ObjectMeta{Name: miniservice.WorkerServiceAccountName},
+	}
+	rawObj, err := json.Marshal(sa)
+	require.NoError(t, err)
+	renderedData, err := json.Marshal([]json.RawMessage{rawObj})
+	require.NoError(t, err)
+
+	var writes []string
+	c, _ := newFakeClientWithInterceptors(testScheme,
+		interceptor.Funcs{
+			Create: func(
+				ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption,
+			) error {
+				writes = append(writes, fmt.Sprintf("create %T %s/%s", obj, obj.GetNamespace(), obj.GetName()))
+				return c.Create(ctx, obj, opts...)
+			},
+			Patch: func(
+				ctx context.Context, c client.WithWatch, obj client.Object,
+				patch client.Patch, opts ...client.PatchOption,
+			) error {
+				writes = append(writes, fmt.Sprintf("patch %T %s/%s", obj, obj.GetNamespace(), obj.GetName()))
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: updateTestNamespace}},
+	)
+	r := newUpdateTestReconciler(t, c, testScheme)
+	r.WorkerIdentityEnabled = true
+	ms := newUpdateMiniService(`{"key":"value-v2"}`)
+	b64 := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	auths := `{"auths":{"registry.example.test":{"auth":"` + b64("test-user:"+"test-pass") + `"}}}`
+	icmsReq := newUpdateICMSRequest(false)
+	icmsReq.Spec.Action = common.FunctionCreationAction
+	icmsReq.Spec.FunctionDetails = function.Details{FunctionID: "function-id", FunctionVersionID: "function-version-id"}
+	icmsReq.Spec.CreationMsgInfo.Action = common.FunctionCreationAction
+	icmsReq.Spec.CreationMsgInfo.FunctionLaunchSpecification = &function.LaunchSpecification{
+		EnvironmentB64: base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{
+			common.UtilsImageEnv + "=registry.example.test/utils:latest",
+			common.InitImageEnv + "=registry.example.test/init:latest",
+			"INFERENCE_PORT=8000",
+			"CONTAINER_REGISTRIES_CREDENTIALS=" + b64(`{"k8sSecrets":[`+auths+`]}`),
+			"SIDECAR_REGISTRY_CREDENTIAL=" + b64(auths),
+		}, "\n"))),
+		ICMSEnvironment: "test",
+		CloudProvider:   "ON_PREM",
+		HelmChartLaunchSpecification: &common.HelmChartLaunchSpecification{
+			HelmChartURL: "https://charts.example.test/sample.tgz",
+		},
+	}
+	require.NoError(t, r.saveRenderedData(ctx, ms, renderedData))
+	writes = nil
+
+	_, err = r.doInstall(ctx, ms, icmsReq)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "workload objects violate worker identity restrictions")
+	assert.True(t, isTerminal(err), "install-time violation must be terminal")
+	assert.Empty(t, writes, "no object may be created before the workload is validated")
 }
 
 func TestDoUpdateWorkload_ApplyFailureRetainsRenderedCache(t *testing.T) {
