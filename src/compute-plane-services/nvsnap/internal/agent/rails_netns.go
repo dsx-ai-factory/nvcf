@@ -1126,15 +1126,38 @@ func memoScope(scopeOf func(ns string) (string, error)) func(ns string) (string,
 	}
 }
 
+// podConditionReady reports a pod whose PodReady condition is True: for a
+// restore placeholder, only once its restore is done (the restored
+// condition gates its readiness).
+func podConditionReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// podRestoring reports a restore placeholder (a lone restore's or a
+// group's, the webhook's annotations) that is not Ready and was not
+// started cold: its restore is under way, or done but held behind its
+// group's network lock until every member is restored. Its network
+// namespace serves no copy, and waiting for it can need the very copy
+// being waited on.
+func podRestoring(p *corev1.Pod) bool {
+	placeholder := p.Annotations[webhook.CRIURestoreAnnotation] != "" || p.Annotations[webhook.CRIUGroupAnnotation] != ""
+	return placeholder && !coldStarted(p) && !podConditionReady(p)
+}
+
 // railsServeCandidates are the pods on this node whose network namespace
 // may serve a checkpoint: bound here and not ended or being deleted, not
 // on the host network, holding NICResource, of the checkpoint's tenant
-// scope. A pod still starting counts: its VFs are in its sandbox's network
-// namespace from the moment the sandbox exists (a new instance's restore
-// placeholders, in their init containers, are often the only pods of the
-// scope on a source node). Running pods come first; the namespace is
-// entered through any running container, init ones included
-// (railsPodProc, which waits railsNetnsWait for one).
+// scope, and Ready (PodReady True) and not a restore placeholder still
+// restoring (podRestoring). A pod still starting, or a placeholder under
+// restore, is never entered: a group placeholder holds its network
+// namespace locked until every member of its group is restored, and the
+// restore may need this very copy. The namespace is entered through any
+// running container (railsPodProc, which waits railsNetnsWait for one).
 func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string) (string, error)) ([]*corev1.Pod, error) {
 	if a.kubeClient == nil {
 		return nil, errors.New("rails over pod NICs: the agent has no Kubernetes client")
@@ -1148,7 +1171,8 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 	for i := range list.Items {
 		p := &list.Items[i]
 		if p.Spec.NodeName != a.config.NodeName || podEnded(p) || p.DeletionTimestamp != nil ||
-			p.Spec.HostNetwork || podResourceRequest(p, res) < 1 || p.Namespace == a.config.Rails.Namespace {
+			p.Spec.HostNetwork || podResourceRequest(p, res) < 1 || p.Namespace == a.config.Rails.Namespace ||
+			!podConditionReady(p) || podRestoring(p) {
 			continue
 		}
 		why, err := scopeOf(p.Namespace)

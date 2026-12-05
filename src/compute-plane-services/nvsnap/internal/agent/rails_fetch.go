@@ -960,10 +960,13 @@ func askPodServes(ctx context.Context, agentOf map[string]string, nodes []string
 
 // tenantPodNodes returns those of nodes where a pod of pod's namespace that
 // holds the NIC resource is scheduled and has not ended: a node that may
-// serve from a pod's NICs, now or once that pod has started. With
-// starting, only a pod not Ready yet counts: one that is Ready and did not
-// serve will not serve on being asked again. The namespace stands for the
-// tenant scope here; the source checks the scope itself.
+// serve from a pod's NICs, now or once that pod has started. A restore
+// placeholder still restoring (podRestoring) never counts: the source does
+// not serve from it, and it becomes Ready only once its restore (or its
+// whole group's) is done, which may need this fetch. With starting, only a
+// pod not Ready yet counts: one that is Ready and did not serve will not
+// serve on being asked again. The namespace stands for the tenant scope
+// here; the source checks the scope itself.
 func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []string, starting bool) []string {
 	if a.kubeClient == nil || pod == nil || len(nodes) == 0 {
 		return nil
@@ -978,7 +981,8 @@ func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []str
 	has := map[string]bool{}
 	for i := range list.Items {
 		p := &list.Items[i]
-		if p.Spec.NodeName == "" || (p.UID == pod.UID && p.Name == pod.Name) || podEnded(p) || p.DeletionTimestamp != nil || podResourceRequest(p, res) < 1 {
+		if p.Spec.NodeName == "" || (p.UID == pod.UID && p.Name == pod.Name) || podEnded(p) || p.DeletionTimestamp != nil || podResourceRequest(p, res) < 1 ||
+			podRestoring(p) {
 			continue
 		}
 		if starting && podReady(p) {
@@ -1007,7 +1011,7 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 		}
 	}
 	// A source node whose pod of the restoring pod's namespace is still
-	// starting (a placeholder admitted moments before, its sandbox not up)
+	// starting (not Ready yet, and not a restore placeholder: tenantPodNodes)
 	// is asked again for up to podSourceWait(size): no longer than the
 	// rails copy would save over HTTP, so a small checkpoint is asked once.
 	// The first ask runs whole; the asks again, the pod lists and the

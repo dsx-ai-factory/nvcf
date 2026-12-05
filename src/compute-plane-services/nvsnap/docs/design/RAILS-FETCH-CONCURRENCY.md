@@ -122,8 +122,9 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   two-into-one-node rails rates, capped at 2 min); under 5 s it is asked once (a 50 GiB checkpoint is not waited
   for, a 110 GiB one 11 s, 680 GB about 63 s).
 - **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
-  token) for a server. That agent picks a pod on its node, running or still starting (its VFs are in its sandbox
-from the start: a new instance's restore placeholders are often the only pods of the scope there), that holds
+  token) for a server. That agent picks a pod on its node that is Ready (PodReady True) and is not a restore placeholder still
+restoring (`podRestoring`: a group placeholder keeps its network namespace locked until every member is restored,
+and the restore may need this copy; the destination does not wait for such a pod either), that holds
 `nicResource.name`, is not on the
   host network, is not in nvsnap's namespace, and whose namespace has the tenant scope the checkpoint's capture
   record names (`checkpointScope`: the record's `criu_scope` against the namespace's scope as `criuGroupScope`

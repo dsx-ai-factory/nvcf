@@ -514,17 +514,33 @@ func TestRailsPodServeArgs(t *testing.T) {
 	}
 }
 
-// Only a running pod on this node, on its own network, holding NICs, of
-// the checkpoint's tenant scope, and not nvsnap's own, may serve.
+// Only a Ready pod on this node, on its own network, holding NICs, of the
+// checkpoint's tenant scope, not a placeholder still restoring, and not
+// nvsnap's own, may serve.
 func TestRailsServeCandidates(t *testing.T) {
 	running := func(name, ns string, nics int64) *corev1.Pod {
 		p := nicWorker(name, "receiver-node", nics, corev1.PodRunning)
 		p.Namespace = ns
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 		return p
 	}
+	notReady := func(p *corev1.Pod) *corev1.Pod {
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+		return p
+	}
+	// A group placeholder under restore (its network locked until the
+	// group is restored), and a lone one: never entered.
+	groupRestoring := notReady(running("group-restoring", "tenant-a", 4))
+	groupRestoring.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "k1", webhook.CRIURestoredAnnotation: "2026-12-05T00:00:00Z"}
+	loneRestoring := notReady(running("lone-restoring", "tenant-a", 4))
+	loneRestoring.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "ck__1"}
+	// A placeholder whose restore is done (Ready): a tenant pod like any.
+	restored := running("restored", "tenant-a", 4)
+	restored.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "k1", webhook.CRIURestoredAnnotation: "2026-12-05T00:00:00Z"}
+	unready := notReady(running("unready", "tenant-a", 4))
 	hostNet := running("hostnet", "tenant-a", 4)
 	hostNet.Spec.HostNetwork = true
-	pending := running("pending", "tenant-a", 4)
+	pending := notReady(running("pending", "tenant-a", 4))
 	pending.Status.Phase = corev1.PodPending
 	gone := running("gone", "tenant-a", 4)
 	now := metav1.Now()
@@ -537,7 +553,7 @@ func TestRailsServeCandidates(t *testing.T) {
 	c := newRailsCluster(t,
 		running("decode", "tenant-a", 4), running("prefill", "tenant-a", 2), running("cpu-only", "tenant-a", 0),
 		running("other-tenant", "tenant-b", 4), running("rails", "nvsnap-system", 4),
-		hostNet, pending, gone, elsewhere, ended)
+		hostNet, pending, gone, elsewhere, ended, groupRestoring, loneRestoring, restored, unready)
 	a, _ := railsAgent(t, "", c)
 	a.config.Rails = podNICsRailsConfig(t)
 	scopeOf := func(ns string) (string, error) {
@@ -554,10 +570,9 @@ func TestRailsServeCandidates(t *testing.T) {
 	for _, p := range pods {
 		got = append(got, p.Namespace+"/"+p.Name)
 	}
-	// A pod still starting (a new instance's restore placeholder in its
-	// init containers) already holds its VFs in its sandbox: a candidate,
-	// after the running ones.
-	if want := []string{"tenant-a/decode", "tenant-a/prefill", "tenant-a/pending"}; !slices.Equal(got, want) {
+	// A pod not Ready (starting, or a placeholder under restore) is not a
+	// candidate; a Ready one, a restored placeholder included, is.
+	if want := []string{"tenant-a/decode", "tenant-a/prefill", "tenant-a/restored"}; !slices.Equal(got, want) {
 		t.Errorf("candidates %v, want %v", got, want)
 	}
 	// A scope that cannot be read refuses the pod.
@@ -1870,5 +1885,34 @@ func TestFetchOverRails_PodNICsSmallCheckpointDoesNotWait(t *testing.T) {
 	}
 	if d := time.Since(start); d >= railsPodSourceWait {
 		t.Errorf("went on after %s: waited for the source", d)
+	}
+}
+
+// The destination never waits on, nor ranks first, a node whose only pod
+// of the namespace is a placeholder still restoring: the source will not
+// serve from it, and it is Ready only once the restore that may need this
+// fetch is done. A plain starting pod is still waited on, and a Ready pod
+// still ranks its node.
+func TestTenantPodNodes_SkipsRestoringPlaceholders(t *testing.T) {
+	restoring := nicWorker("prefill-0", "node-A", 4, corev1.PodRunning)
+	restoring.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupOrdinalAnnotation: "0", webhook.CRIUGroupSizeAnnotation: "11"}
+	lone := nicWorker("decode-1", "node-D", 4, corev1.PodPending)
+	lone.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "ck__1"}
+	starting := nicWorker("decode-2", "node-B", 4, corev1.PodPending)
+	ready := nicWorker("decode-3", "node-C", 4, corev1.PodRunning)
+	ready.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Ready: true}}
+	ready.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	cold := nicWorker("decode-4", "node-E", 4, corev1.PodPending)
+	cold.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "ck__2", webhook.ColdStartedAnnotation: "true"}
+	c := newRailsCluster(t, restoring, lone, starting, ready, cold)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	self := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
+	nodes := []string{"node-A", "node-B", "node-C", "node-D", "node-E"}
+	if got := a.tenantPodNodes(t.Context(), self, nodes, true); !slices.Equal(got, []string{"node-B", "node-E"}) {
+		t.Errorf("starting: %v, want node-B and node-E (not the restoring placeholders, not the Ready pod)", got)
+	}
+	if got := a.tenantPodNodes(t.Context(), self, nodes, false); !slices.Equal(got, []string{"node-B", "node-C", "node-E"}) {
+		t.Errorf("ranking: %v, want node-B, node-C and node-E", got)
 	}
 }
