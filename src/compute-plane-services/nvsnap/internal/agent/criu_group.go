@@ -382,10 +382,46 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 			return webhook.CRIUGroup{}, false
 		}
 		g, ok := parseCRIUGroup(target, cm.Data)
+		if !ok {
+			a.recordNotUsed(target, cm.Data)
+		}
 		g.Slots = slots
 		return g, ok
 	}
-	return parseCRIUGroup(key, cm.Data)
+	g, ok := parseCRIUGroup(key, cm.Data)
+	if !ok {
+		a.recordNotUsed(key, cm.Data)
+	}
+	return g, ok
+}
+
+// recordNotUsed logs, once per record and reason, why a complete group
+// record admission found is not restored from: a capture that silently
+// starts every pod cold cannot be told from one that was never taken.
+func (a *Agent) recordNotUsed(key string, d map[string]string) {
+	why := recordNotUsedWhy(d, time.Now())
+	if why == "" {
+		return
+	}
+	if _, seen := a.recordNotUsedSeen.LoadOrStore(key+"\x00"+why, struct{}{}); seen {
+		return
+	}
+	a.log.WithFields(logrus.Fields{"criuGroup": key, "reason": why}).Warn("CRIU group restore: the capture is not used; cold start")
+}
+
+// recordNotUsedWhy is why parseCRIUGroup refuses a complete record d, ""
+// for a record not complete or refused for another reason.
+func recordNotUsedWhy(d map[string]string, now time.Time) string {
+	if d["state"] != criuGroupStateComplete {
+		return ""
+	}
+	if n, _ := strconv.Atoi(d["stalls"]); n >= criuGroupMaxStalls {
+		return fmt.Sprintf("its restores stalled %d times (last: %s)", n, d["lastStall"])
+	}
+	if nodeRefusalsHold(d, now) {
+		return fmt.Sprintf("%s restores were refused by their nodes (last: %s); cold until %s after %s", d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey], criuGroupNodeRefusalHold, d[groupLastNodeRefusalAtKey])
+	}
+	return ""
 }
 
 // hasInstance reports whether the pod belongs to a workload instance: a
@@ -1702,6 +1738,31 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 	return true
 }
 
+// errPlaceholdersUnschedulable: a placeholder of the restore could not be
+// scheduled, as the cluster has no room for it. That says nothing about the
+// capture: the restore counts as a node refusal (the configuration starts
+// cold for criuGroupNodeRefusalHold), not as a stall, which after
+// criuGroupMaxStalls retires a complete capture for good.
+var errPlaceholdersUnschedulable = errors.New("a placeholder cannot be scheduled: the cluster has no room for it")
+
+// placeholderWaitError is why the wait for the placeholders of group key
+// ran out, pods being the namespace's last listed: errPlaceholdersUnschedulable
+// when one of them is unschedulable.
+func placeholderWaitError(pods []corev1.Pod, key string, waitErr error) error {
+	for i := range pods {
+		p := &pods[i]
+		if p.Annotations[webhook.CRIUGroupAnnotation] != key || p.Spec.NodeName != "" || p.Status.Phase != corev1.PodPending {
+			continue
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+				return fmt.Errorf("placeholders not running after %s: %w: %s/%s: %w", criuGroupPlaceholderWait, errPlaceholdersUnschedulable, p.Namespace, p.Name, waitErr)
+			}
+		}
+	}
+	return fmt.Errorf("placeholders not running after %s: %w", criuGroupPlaceholderWait, waitErr)
+}
+
 func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod, key string, size int) {
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"criuGroup": key, "pod": leader.Namespace + "/" + leader.Name, "size": size})
@@ -1711,9 +1772,11 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	t0 := time.Now()
 	var ranks []*corev1.Pod
 	var waitErr error
+	var listed []corev1.Pod
 	for {
 		pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 		if err == nil {
+			listed = pods.Items
 			if err := doubledSlot(pods.Items, leader, key); err != nil {
 				// No restore can use both; replacements are admitted anew.
 				c.failGroup(ctx, leader, key, false, err, log)
@@ -1741,7 +1804,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			return // the agent stops; the next one drives the restore
 		}
 		if time.Since(t0) > criuGroupPlaceholderWait {
-			c.failGroup(ctx, leader, key, false, fmt.Errorf("placeholders not running after %s: %w", criuGroupPlaceholderWait, waitErr), log)
+			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, key, waitErr), log)
 			return
 		}
 		time.Sleep(5 * time.Second)
@@ -2111,7 +2174,7 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(cause.Error(), groupReasonMax)
 		return true
 	}
-	if errors.Is(cause, errNIXLResumeUnavailable) {
+	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
 		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)

@@ -884,3 +884,73 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
 	}
 }
+
+// A wait that ran out because a placeholder could not be scheduled (the
+// cluster has no room) says nothing about the capture: it is a node
+// refusal, held off for a while, never a stall that retires the record for
+// good. Three capacity-starved restores on a full cluster used to leave a
+// complete capture unusable, silently.
+func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	pending := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rank-6", Namespace: "fn",
+		Annotations: map[string]string{webhook.CRIUGroupAnnotation: "k1"}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+			{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}}
+	cause := placeholderWaitError([]corev1.Pod{pending}, "k1", errors.New("rank 6 of 11 is not ready"))
+	if !errors.Is(cause, errPlaceholdersUnschedulable) || !strings.Contains(cause.Error(), "fn/rank-6") {
+		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/rank-6", cause)
+	}
+	for range 3 {
+		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "3" {
+		t.Errorf("record = stalls %q node refusals %q, want no stall and 3 refusals", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey])
+	}
+	// Held off for criuGroupNodeRefusalHold, then usable again.
+	if _, ok := parseCRIUGroup("k1", cm.Data); ok {
+		t.Error("usable right after 3 refusals")
+	}
+	cm.Data[groupLastNodeRefusalAtKey] = time.Now().Add(-criuGroupNodeRefusalHold - time.Minute).UTC().Format(time.RFC3339)
+	if _, ok := parseCRIUGroup("k1", cm.Data); !ok {
+		t.Error("not usable again after the hold")
+	}
+}
+
+// Placeholders that are scheduled but not running yet (pulling, init) are
+// the capture's to answer for: still a stall.
+func TestPlaceholderWaitError_ScheduledButNotRunningIsAStall(t *testing.T) {
+	slow := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rank-6", Namespace: "fn",
+		Annotations: map[string]string{webhook.CRIUGroupAnnotation: "k1"}},
+		Spec:   corev1.PodSpec{NodeName: "n6"},
+		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}}
+	other := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "fn", Annotations: map[string]string{webhook.CRIUGroupAnnotation: "other"}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+			{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}}
+	cause := placeholderWaitError([]corev1.Pod{slow, other}, "k1", errors.New("rank 6 of 11 is not ready"))
+	if errors.Is(cause, errPlaceholdersUnschedulable) {
+		t.Errorf("cause %v counted as a refusal", cause)
+	}
+}
+
+// A record found but not used says why, once.
+func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
+	c, kc, _ := groupFixture(t)
+	var logs bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&logs)
+	c.a.log = l
+	setRecord(t, kc, map[string]string{"stalls": strconv.Itoa(criuGroupMaxStalls), "lastStall": "placeholders not running"})
+	for range 2 {
+		if _, ok := c.a.lookupCRIUGroup(context.Background(), "k1"); ok {
+			t.Fatal("a stalled record was used")
+		}
+	}
+	if n := strings.Count(logs.String(), "CRIU group restore: the capture is not used"); n != 1 {
+		t.Errorf("logged %d times, want once:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "stalled") {
+		t.Errorf("no reason:\n%s", logs.String())
+	}
+}
