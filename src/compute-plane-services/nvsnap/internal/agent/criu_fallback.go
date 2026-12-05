@@ -1077,8 +1077,8 @@ func cachedirCaptureComplete(dir string) bool {
 // kubelet keeps only the last run's log; in a gang that run often fails
 // only because a peer restarted, and the first one says why.
 func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Pod) {
-	name, t, failures := lastFailure(pod)
-	if t == nil || failures != 1 || !c.a.gpushareEnabledFor(pod) {
+	name, t, ok := firstFailedRun(pod)
+	if !ok || !c.a.gpushareEnabledFor(pod) {
 		return
 	}
 	if _, done := c.attempted.LoadOrStore("gpushare-first/"+string(pod.UID), struct{}{}); done {
@@ -1087,4 +1087,33 @@ func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Po
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
 	c.a.logFailedRunTail(ctx, pod, name, log, "gpushare: the first failed run's log under the library")
+}
+
+// firstFailedRun reports whether the failed run lastFailure chose is the
+// GPU container's first failed run. lastFailure counts every restart as a
+// failure, which is right for failedStart's threshold but not here: a
+// current run that failed after exactly one earlier run that exited zero
+// is still the first failure, and its log is still readable.
+func firstFailedRun(pod *corev1.Pod) (name string, t *corev1.ContainerStateTerminated, ok bool) {
+	name, t, failures := lastFailure(pod)
+	if t == nil {
+		return name, nil, false
+	}
+	if failures == 1 {
+		return name, t, true
+	}
+	if failures != 2 {
+		return name, t, false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != name {
+			continue
+		}
+		// Two failures from one restart: the current run failed, and the
+		// one before it is the only earlier run.
+		prev := cs.LastTerminationState.Terminated
+		return name, t, cs.RestartCount == 1 && prev != nil && prev.ExitCode == 0 && prev.Signal == 0
+	}
+	return name, t, false
 }

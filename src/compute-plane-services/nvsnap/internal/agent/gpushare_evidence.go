@@ -199,7 +199,12 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 	// The kubelet cuts LimitBytes from the start of the tail; the end, where
 	// a failure says why, is kept here instead. The limit only bounds the
 	// read.
-	b, err := a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, failedRunLogOptions(pod, container)).DoRaw(lctx)
+	opts := failedRunLogOptions(pod, container)
+	want, _ := containerRestartCount(pod, container)
+	read := func() ([]byte, error) {
+		return a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(lctx)
+	}
+	b, err := read()
 	l := log.WithField("container", container)
 	if err != nil {
 		span.RecordError(err)
@@ -207,7 +212,43 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		l.WithError(err).Info("gpushare: cannot read the failed run's log")
 		return
 	}
+	// A log read names no run, only the current or the previous one when
+	// the kubelet serves it. It is of the run the pod showed only if the
+	// container has not restarted since. If that run was the current one
+	// and the container restarted once, it is now the previous one: read
+	// it again.
+	now, ok := a.liveRestartCount(lctx, pod, container)
+	if ok && now == want+1 && !opts.Previous {
+		opts.Previous = true
+		if b2, err := read(); err == nil {
+			b, want = b2, want+1
+			now, ok = a.liveRestartCount(lctx, pod, container)
+		}
+	}
+	if !ok || now != want {
+		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
+	}
 	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
+}
+
+// containerRestartCount is container's restart count in pod's status.
+func containerRestartCount(pod *corev1.Pod, container string) (int32, bool) {
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
+			return cs.RestartCount, true
+		}
+	}
+	return 0, false
+}
+
+// liveRestartCount is container's restart count in the pod's live status,
+// if the pod is still the same one.
+func (a *Agent) liveRestartCount(ctx context.Context, pod *corev1.Pod, container string) (int32, bool) {
+	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil || live.UID != pod.UID {
+		return 0, false
+	}
+	return containerRestartCount(live, container)
 }
 
 // failedRunLogOptions reads the log of the run lastFailure chose: the
