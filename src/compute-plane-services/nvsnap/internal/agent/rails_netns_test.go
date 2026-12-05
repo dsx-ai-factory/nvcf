@@ -1532,6 +1532,7 @@ func (r *orderRuntime) FindContainerByPod(_ context.Context, _, _, name string) 
 func TestFetchOverRails_PodNICsAsksAStartingSourceAgain(t *testing.T) {
 	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
 	railsPodSourceWait, railsPodSourceRetry = 300*time.Millisecond, 50*time.Millisecond
+	alwaysWaitForPodSources(t)
 	peerURL, id, _ := newPeerAgent(t)
 	var asked atomic.Int32
 	target, _ := url.Parse(peerURL)
@@ -1599,6 +1600,7 @@ func TestRailsSources_PrefersANodeWithATenantPod(t *testing.T) {
 func TestFetchOverRails_PodNICsDoesNotWaitOnAReadySource(t *testing.T) {
 	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
 	railsPodSourceWait, railsPodSourceRetry = 2*time.Second, 50*time.Millisecond
+	alwaysWaitForPodSources(t)
 	peerURL, id, _ := newPeerAgent(t)
 	var asked atomic.Int32
 	target, _ := url.Parse(peerURL)
@@ -1653,6 +1655,7 @@ func TestRailsSources_BusyNodeStaysLastWithTenantRanking(t *testing.T) {
 func TestFetchOverRails_PodNICsAsksAgainWithinTheWait(t *testing.T) {
 	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
 	railsPodSourceWait, railsPodSourceRetry = 400*time.Millisecond, 100*time.Millisecond
+	alwaysWaitForPodSources(t)
 	peerURL, id, _ := newPeerAgent(t)
 	var mu sync.Mutex
 	var untils []time.Time
@@ -1791,5 +1794,81 @@ func TestPrefetch_CarriesThePlaceholderToThePodNICs(t *testing.T) {
 			t.Fatal("the prefetch did not finish")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// alwaysWaitForPodSources makes podSourceWait railsPodSourceWait whatever
+// the checkpoint's size (the tests' checkpoints are a few bytes).
+func alwaysWaitForPodSources(t *testing.T) {
+	t.Helper()
+	h, f := railsHTTPRateEstimate, railsPodSourceWaitFloor
+	t.Cleanup(func() { railsHTTPRateEstimate, railsPodSourceWaitFloor = h, f })
+	railsHTTPRateEstimate, railsPodSourceWaitFloor = 1, 0
+}
+
+// The wait for a source's tenant pod is what the rails copy saves over
+// HTTP, at most railsPodSourceWait; none when that saving is small.
+func TestPodSourceWait(t *testing.T) {
+	const gib = int64(1) << 30
+	// At 5 GiB/s HTTP and 10 GiB/s rails, rails saves size/(10 GiB/s).
+	if w := podSourceWait(20 * gib); w != 0 {
+		t.Errorf("20 GiB: waits %s, want none (saves 2 s)", w)
+	}
+	if w := podSourceWait(50 * gib); w != 0 {
+		t.Errorf("50 GiB: waits %s, want none (saves 5 s, the floor)", w)
+	}
+	if w := podSourceWait(110 * gib); w != 11*time.Second {
+		t.Errorf("110 GiB (a decode rank, ~22 s over HTTP): waits %s, want 11s, not the 2 min cap", w)
+	}
+	if w := podSourceWait(400 * gib); w != 40*time.Second {
+		t.Errorf("400 GiB: waits %s, want 40s", w)
+	}
+	if w := podSourceWait(680e9); w <= 50*time.Second || w > railsPodSourceWait {
+		t.Errorf("680 GB (a prefill rank): waits %s, want about 63s", w)
+	}
+	for _, size := range []int64{2000 * gib, 1 << 50} {
+		if w := podSourceWait(size); w != railsPodSourceWait {
+			t.Errorf("%d bytes: waits %s, want the cap %s", size, w, railsPodSourceWait)
+		}
+	}
+	if w := podSourceWait(0); w != 0 {
+		t.Errorf("unknown size: waits %s", w)
+	}
+}
+
+// A small checkpoint does not wait for a source's tenant pod that is
+// still starting: one ask, then the next tier at once.
+func TestFetchOverRails_PodNICsSmallCheckpointDoesNotWait(t *testing.T) {
+	defer func(w, e time.Duration) { railsPodSourceWait, railsPodSourceRetry = w, e }(railsPodSourceWait, railsPodSourceRetry)
+	railsPodSourceWait, railsPodSourceRetry = 2*time.Second, 50*time.Millisecond
+	peerURL, id, _ := newPeerAgent(t)
+	var asked atomic.Int32
+	target, _ := url.Parse(peerURL)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/rails/pod-serve/") {
+			asked.Add(1)
+			http.Error(w, "no running pod on this node holds nvidia.com/mlnxnics in the checkpoint's tenant scope", http.StatusConflict)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer src.Close()
+	c := newRailsCluster(t, nicNode("receiver-node", 4), nicNode("node-A", 4),
+		nicWorker("decode", "receiver-node", 4, corev1.PodRunning), nicWorker("prefill-src", "node-A", 4, corev1.PodPending))
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
+	start := time.Now()
+	_ = a.fetchOverRails(ctx, id, local, []peerInfo{{NodeName: "node-A", AgentURL: src.URL}})
+	if n := asked.Load(); n != 1 {
+		t.Errorf("asked %d times, want once", n)
+	}
+	if d := time.Since(start); d >= railsPodSourceWait {
+		t.Errorf("went on after %s: waited for the source", d)
 	}
 }

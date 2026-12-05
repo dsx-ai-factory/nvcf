@@ -117,7 +117,10 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   for the pod's VFs to have routable RoCE v2 addresses, and runs `bedrock-peer fetch` in the pod's network
   namespace. Nothing found in time, or the copy failing, ends the rails tier (the rails pods are not tried once a
   source has served): `EnsureLocal` goes on to the shared filesystem and the L2 volume when configured, then the
-  HTTP peers.
+  HTTP peers. A source node whose tenant pod is still starting is asked again for at most what the rails copy
+  would save over HTTP (`podSourceWait`: size / 5 GiB/s − size / 10 GiB/s, the measured single-source HTTP and
+  two-into-one-node rails rates, capped at 2 min); under 5 s it is asked once (a 50 GiB checkpoint is not waited
+  for, a 110 GiB one 11 s, 680 GB about 63 s).
 - **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
   token) for a server. That agent picks a pod on its node, running or still starting (its VFs are in its sandbox
 from the start: a new instance's restore placeholders are often the only pods of the scope there), that holds

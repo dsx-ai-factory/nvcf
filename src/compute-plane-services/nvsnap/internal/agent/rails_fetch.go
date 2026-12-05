@@ -350,7 +350,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	// the source nodes (rails_netns.go). Without such a source, the rails
 	// pods below; without those, the next tier.
 	if pod := railsPodFrom(ctx); cfg.podNICs() && pod != nil {
-		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, timeout, log); done {
+		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, size, timeout, log); done {
 			return err
 		}
 	} else if cfg.podNICs() {
@@ -893,6 +893,36 @@ var (
 	railsPodSourceRetry = 10 * time.Second
 )
 
+// The copy rates the wait for a source's tenant pod is weighed with
+// (bytes/s). Measured on GB300 nodes, 2026-12: an HTTP copy from a single
+// source ran at 4.4-7 GiB/s (5 GiB/s taken); a rails copy ran at 5.6-7.7
+// GiB/s with two copies into one node and 14.7 GiB/s alone (10 GiB/s
+// taken). Variables for tests.
+var (
+	railsHTTPRateEstimate float64 = 5 << 30
+	railsRateEstimate     float64 = 10 << 30
+	// railsPodSourceWaitFloor: a wait that could save no more than this is
+	// not worth starting.
+	railsPodSourceWaitFloor = 5 * time.Second
+)
+
+// podSourceWait is how long a destination may wait for a source's tenant
+// pod to serve a size-byte checkpoint: no longer than the copy over HTTP
+// would take beyond the copy over rails (waiting longer loses even if the
+// rails copy then runs), and at most railsPodSourceWait. Zero when that
+// gain is under railsPodSourceWaitFloor: the fetch asks once and goes on.
+func podSourceWait(size int64) time.Duration {
+	if size <= 0 || railsHTTPRateEstimate <= 0 || railsRateEstimate <= 0 {
+		return 0
+	}
+	gain := time.Duration((float64(size)/railsHTTPRateEstimate - float64(size)/railsRateEstimate) * float64(time.Second))
+	w := min(railsPodSourceWait, gain)
+	if w <= railsPodSourceWaitFloor {
+		return 0
+	}
+	return w
+}
+
 // askPodServes asks the agents of nodes, in parallel, for a server of
 // checkpointID in a pod of theirs; it returns the addresses got and their
 // nodes. One that has no pod of the scope answers at once; one starting a
@@ -969,7 +999,7 @@ func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []str
 // servers in pods of the source nodes. done is false when no source node
 // could serve from a pod: the caller tries its rails pods.
 func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpointID, localDir string, sources []string, peers []peerInfo,
-	timeout time.Duration, log *logrus.Entry) (done bool, err error) {
+	size int64, timeout time.Duration, log *logrus.Entry) (done bool, err error) {
 	agentOf := map[string]string{}
 	for _, p := range peers {
 		if _, ok := agentOf[p.NodeName]; !ok {
@@ -978,12 +1008,14 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 	}
 	// A source node whose pod of the restoring pod's namespace is still
 	// starting (a placeholder admitted moments before, its sandbox not up)
-	// is asked again for up to railsPodSourceWait: a copy over HTTP takes
-	// longer than that wait. The first ask runs whole (it is shorter than
-	// the wait); the asks again, the pod lists and the pauses end with it
-	// (dctx), so no ask starts or runs past it. ctx stays for the copy.
+	// is asked again for up to podSourceWait(size): no longer than the
+	// rails copy would save over HTTP, so a small checkpoint is asked once.
+	// The first ask runs whole; the asks again, the pod lists and the
+	// pauses end with the wait (dctx), so no ask starts or runs past it.
+	// ctx stays for the copy.
 	asking := sources
-	dctx, dcancel := context.WithTimeout(ctx, railsPodSourceWait)
+	wait := podSourceWait(size)
+	dctx, dcancel := context.WithTimeout(ctx, wait)
 	defer dcancel()
 	var addrs, nodes []string
 	for first := true; ; first = false {
@@ -1003,6 +1035,10 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 			asking = a.tenantPodNodes(dctx, pod, asking, true)
 		}
 		if len(asking) == 0 || dctx.Err() != nil {
+			if wait == 0 {
+				log.WithFields(map[string]interface{}{"bytes": size, "source_nodes": sources}).
+					Info("rails: not waiting for a source's tenant pod: the checkpoint is too small for the wait to pay off")
+			}
 			// The destination enters its pod only with a source to read from.
 			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
 				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
