@@ -14,7 +14,9 @@ again. The test checks that
   * in the namespace of the first call, UCX's own functions answer;
   * in a new one, the routes are read again, from every table (loopback is
     local, a TEST-NET address has no route, and one with a route only in
-    table 200, as the RoCE interfaces in a pod have, has one), for UCX 1.21 and 1.22;
+    table 200, as the RoCE interfaces in a pod have, has one), for UCX 1.21 to 1.23
+    (1.23's ucs_netlink_route_matches, best and relaxed, and
+    ucs_netlink_foreach_route too);
   * any other UCX version keeps UCX's answers;
   * a route the kernel lists after more than 1,024 others still counts;
   * a dump the kernel marks interrupted (the tables changed during it) is
@@ -43,6 +45,9 @@ struct sockaddr;
 int ucs_netlink_route_exists(int i, const struct sockaddr *s, int *len) { (void)i; (void)s; if (len) *len = 99; return 1; }
 int ucs_netlink_is_best_route(int i, const struct sockaddr *s) { (void)i; (void)s; return 1; }
 int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *s) { (void)s; return 42; }
+int ucs_netlink_route_matches(int i, const struct sockaddr *s, int c) { (void)i; (void)s; (void)c; return 1; }
+void ucs_netlink_foreach_route(int i, void (*cb)(const struct sockaddr *, unsigned, unsigned char, void *), void *a)
+{ (void)i; cb(0, 99, 0, a); }
 """
 
 UCP = r"""
@@ -59,6 +64,18 @@ UCT = r"""
 int ucs_netlink_route_exists(int, const struct sockaddr *, int *);
 int ucs_netlink_is_best_route(int, const struct sockaddr *);
 int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *);
+int ucs_netlink_route_matches(int, const struct sockaddr *, int);
+void ucs_netlink_foreach_route(int, void (*)(const struct sockaddr *, unsigned, unsigned char, void *), void *);
+/* foreach_route on lo: how many routes, and the length of a /24 in table 200 (198.51.100.0) seen. */
+struct each { int n, tbl; };
+static void each(const struct sockaddr *d, unsigned len, unsigned char type, void *arg)
+{
+    struct each *e = arg;
+    (void)type;
+    e->n++;
+    if (d && d->sa_family == AF_INET && ((const struct sockaddr_in *)d)->sin_addr.s_addr == inet_addr("198.51.100.0"))
+        e->tbl = (int)len;
+}
 void probe(const char *tag)
 {
     struct sockaddr_in lo = { .sin_family = AF_INET }, far = lo, tbl = lo;
@@ -72,6 +89,13 @@ void probe(const char *tag)
            tag, ucs_netlink_route_exists(1, (struct sockaddr *)&far, NULL), tag,
            ucs_netlink_is_best_route(1, (struct sockaddr *)&lo), tag,
            ucs_netlink_get_local_route_ndev_index((struct sockaddr *)&lo), tag, tok, tag, tlen);
+    struct each e = { 0, -1 };
+    ucs_netlink_foreach_route(1, each, &e);
+    /* 1 = UCS_NETLINK_ROUTE_CHECK_RELAXED, 0 = BEST */
+    printf("%s_m_lo=%d %s_m_far=%d %s_m_tbl_relaxed=%d %s_each_n=%d %s_each_tbl=%d\n", tag,
+           ucs_netlink_route_matches(1, (struct sockaddr *)&lo, 0), tag,
+           ucs_netlink_route_matches(1, (struct sockaddr *)&far, 1), tag,
+           ucs_netlink_route_matches(1, (struct sockaddr *)&tbl, 1), tag, e.n, tag, e.tbl);
 }
 """
 
@@ -215,10 +239,24 @@ class UcxRoutes(unittest.TestCase):
         self.assertEqual((out["then_tbl"], out["then_tbl_len"]), ("1", "24"), out)
         self.assertIn("UCX route checks read the routes again", err)
 
+    def test_ucx_123_reads_routes_again(self):
+        out, err = self.run_probe(23, True)
+        self.assert_ucx(out, "first")
+        self.assertEqual((out["first_m_lo"], out["first_each_n"], out["first_each_tbl"]), ("1", "1", "-1"), out)
+        self.assertEqual((out["then_tbl"], out["then_tbl_len"]), ("1", "24"), out)
+        self.assertEqual(out["then_m_lo"], "1", out)  # best: 127.0.0.1/32 via lo
+        self.assertEqual(out["then_m_far"], "0", out)  # no route at all
+        self.assertEqual(out["then_m_tbl_relaxed"], "1", out)  # the /24 in table 200
+        self.assertEqual(out["then_each_tbl"], "24", out)
+        self.assertGreater(int(out["then_each_n"]), 1, out)
+        self.assertIn("UCX route checks read the routes again", err)
+
     def test_other_ucx_version_keeps_ucx_answers(self):
-        out, err = self.run_probe(20, True)
-        self.assert_ucx(out, "then")
-        self.assertIn("is not 1.21 or 1.22", err)
+        for minor in (20, 24):
+            out, err = self.run_probe(minor, True)
+            self.assert_ucx(out, "then")
+            self.assertEqual((out["then_m_far"], out["then_each_n"]), ("1", "1"), out)  # UCX's stubs
+            self.assertIn("is not 1.21, 1.22 or 1.23", err)
 
 
 # Calls the route lookup in the library's own code, with recv wrapped: the
