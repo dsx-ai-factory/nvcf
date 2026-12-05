@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,6 +33,7 @@ import (
 	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"github.com/sirupsen/logrus"
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	nvcfdra "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/dra"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
@@ -86,6 +89,10 @@ type miniserviceMutatingWebhook struct {
 	lastAccessedMu   sync.Mutex
 	metaLastAccessed map[string]time.Time
 
+	// utilsOwners reads the ReplicaSet and Deployment of a pod that carries the utils role label, to recognize the
+	// replicas of NVCA's utils Deployment through the owner chain. Nil means only the bare pod named utils is a utils pod.
+	utilsOwners utilsOwnerLookup
+
 	// For testing.
 	now func() time.Time
 }
@@ -115,6 +122,9 @@ func newMiniserviceMutatingWebhook(ctx context.Context, k8sClient kubernetes.Int
 		metaCache:            make(map[string]nvcatypes.MiniserviceMetadata),
 		metaLastAccessed:     make(map[string]time.Time),
 		now:                  time.Now,
+	}
+	if k8sClient != nil {
+		wh.utilsOwners = kubeUtilsOwnerLookup{k8sClient}
 	}
 
 	go wh.metaCacheCleanup(ctx)
@@ -240,7 +250,19 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 
 	isCreate := req.Operation == admissionv1.Create
 
-	if pod, ok := obj.(*corev1.Pod); ok && pod.Name == translatecommon.UtilsPodName {
+	isUtils := false
+	if pod, ok := obj.(*corev1.Pod); ok {
+		var retryResp *admission.Response
+		if isUtils, retryResp = w.isUtilsPod(ctx, req, pod); retryResp != nil {
+			if !isCreate {
+				// A utils replica is not mutated on update, and an update cannot change what was injected at creation,
+				// so a failed owner read lets the update through unchanged instead of blocking it.
+				return admission.Allowed("could not read the owners of the utils pod: update admitted unchanged")
+			}
+			return *retryResp
+		}
+	}
+	if isUtils {
 		if isCreate {
 			// Shared storage mutation does not need metadata.
 			if _, _, err := w.sharedStorageMutator.mutate(ctx, obj, nvcatypes.MiniserviceMetadata{}); err != nil {
@@ -286,6 +308,120 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			fmt.Errorf("marshal mutated %s: %w", gvk, err))
 	}
 	return admission.PatchResponseFromRaw(req.Object.Raw, mutated)
+}
+
+// classifyBudget bounds the owner lookups of one classification.
+const classifyBudget = 3 * time.Second
+
+// utilsOwnerLookup reads the owners a utils replica is recognized by.
+type utilsOwnerLookup interface {
+	GetReplicaSet(ctx context.Context, namespace, name string) (*appsv1.ReplicaSet, error)
+	GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error)
+}
+
+type kubeUtilsOwnerLookup struct{ client kubernetes.Interface }
+
+func (k kubeUtilsOwnerLookup) GetReplicaSet(ctx context.Context, namespace, name string) (*appsv1.ReplicaSet, error) {
+	return k.client.AppsV1().ReplicaSets(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+func (k kubeUtilsOwnerLookup) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
+	return k.client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
+		}
+	}
+	return nil
+}
+
+// admittedPodName names the admitted pod in logs. A ReplicaSet creates its pods with generateName, so a pod being
+// created has no name yet: its generateName prefix is used then.
+func admittedPodName(req admission.Request, pod *corev1.Pod) string {
+	if pod.Name != "" {
+		return pod.Name
+	}
+	if pod.GenerateName != "" {
+		return pod.GenerateName
+	}
+	return req.Name
+}
+
+// isUtilsPod reports whether pod is a utils pod. The bare pod is recognized by its name, as before. A replica of the
+// utils Deployment is recognized through the owner chain by UID: the pod carries the utils role label, its controller
+// is a ReplicaSet, whose controller is the Deployment named utils, whose controller is a MiniService. Only a pod with
+// both utils Deployment selector labels, the infra annotation and a ReplicaSet named after that Deployment is looked
+// up. If a lookup fails
+// for a reason other than not found, the returned response refuses the request so it is retried: treating a replica
+// as a chart pod would inject the wrong metadata and cannot be repaired afterward.
+func (w *miniserviceMutatingWebhook) isUtilsPod(ctx context.Context, req admission.Request, pod *corev1.Pod) (bool, *admission.Response) {
+	if pod.Name == translatecommon.UtilsPodName {
+		return true, nil
+	}
+	// NVCA's infra mutators put the infra annotation on the utils Deployment's pod template. A chart pod without it is
+	// never looked up, so a failing lookup cannot refuse it.
+	if w.utilsOwners == nil || pod.Labels[nvcatypes.PodRoleLabelKey] != nvcatypes.PodRoleValueUtils ||
+		pod.Labels[nvcatypes.MiniserviceNameLabel] == "" || !nvcatypes.IsInfraOwnedObject(pod) {
+		return false, nil
+	}
+	// The Deployment controller names a ReplicaSet "<deployment>-<hash>", so only a pod whose ReplicaSet could belong
+	// to the Deployment named utils is looked up. Any other pod goes through normal mutation without an API call that
+	// could refuse it.
+	rsRef := controllerRef(pod.OwnerReferences)
+	if rsRef == nil || !isOwnerKind(rsRef, appsv1.GroupName, "ReplicaSet") ||
+		!strings.HasPrefix(rsRef.Name, translatecommon.UtilsPodName+"-") {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, classifyBudget)
+	defer cancel()
+	retry := func(err error) (bool, *admission.Response) {
+		core.GetLogger(ctx).WithError(err).WithFields(logrus.Fields{"namespace": req.Namespace,
+			"pod": admittedPodName(req, pod), "miniservice": pod.Labels[nvcatypes.MiniserviceNameLabel],
+			"operation": req.Operation}).Warn("Could not read the owners of a pod that carries the utils role label")
+		resp := admission.Response{AdmissionResponse: admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Status: metav1.StatusFailure, Code: http.StatusServiceUnavailable, Reason: metav1.StatusReasonServiceUnavailable,
+				Message: "could not read the owners of the utils pod, retry: " + err.Error(),
+			},
+		}}
+		return false, &resp
+	}
+	rs, err := w.utilsOwners.GetReplicaSet(ctx, req.Namespace, rsRef.Name)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return retry(err)
+	case rs.UID != rsRef.UID:
+		return false, nil
+	}
+	depRef := controllerRef(rs.OwnerReferences)
+	if depRef == nil || !isOwnerKind(depRef, appsv1.GroupName, "Deployment") ||
+		depRef.Name != translatecommon.UtilsPodName {
+		return false, nil
+	}
+	dep, err := w.utilsOwners.GetDeployment(ctx, req.Namespace, depRef.Name)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return retry(err)
+	case dep.UID != depRef.UID:
+		return false, nil
+	}
+	// The MiniService is matched by kind and API group only: the webhook has no client for the MiniService CRD.
+	msRef := controllerRef(dep.OwnerReferences)
+	return msRef != nil && isOwnerKind(msRef, v1alpha1.SchemeGroupVersion.Group, "MiniService"), nil
+}
+
+// isOwnerKind reports whether ref names an object of the given kind in the given API group.
+func isOwnerKind(ref *metav1.OwnerReference, group, kind string) bool {
+	gv, err := schema.ParseGroupVersion(ref.APIVersion)
+	return err == nil && gv.Group == group && ref.Kind == kind
 }
 
 // decodeObject decodes raw admission bytes into a typed client.Object for known GVKs,
