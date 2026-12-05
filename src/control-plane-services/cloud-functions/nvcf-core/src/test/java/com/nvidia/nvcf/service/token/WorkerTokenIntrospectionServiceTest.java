@@ -17,6 +17,7 @@
 package com.nvidia.nvcf.service.token;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -30,9 +31,13 @@ import com.nimbusds.jwt.PlainJWT;
 import com.nimbusds.jwt.SignedJWT;
 import com.nvidia.nvcf.icms.client.IcmsClient;
 import com.nvidia.nvcf.icms.client.IcmsStubService;
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -49,13 +54,48 @@ class WorkerTokenIntrospectionServiceTest {
     @Mock
     private IcmsClient icmsClient;
 
+    private MutableClock clock;
+    private final AtomicLong cacheTickerNanos = new AtomicLong();
     private WorkerTokenIntrospectionService service;
     private WorkerTokenIntrospectionService disabledService;
 
     @BeforeEach
     void setUp() {
-        service = new WorkerTokenIntrospectionService(icmsClient, true);
-        disabledService = new WorkerTokenIntrospectionService(icmsClient, false);
+        clock = new MutableClock(Instant.ofEpochSecond(Instant.now().getEpochSecond()));
+        // The cache ticker moves only when a test moves it, so cache eviction never races the
+        // expiry checks under test.
+        service = new WorkerTokenIntrospectionService(icmsClient, true, clock,
+                                                      cacheTickerNanos::get);
+        disabledService = new WorkerTokenIntrospectionService(icmsClient, false, clock,
+                                                              cacheTickerNanos::get);
+    }
+
+    /** A clock the test moves by hand, so expiry boundaries are exact. */
+    private static final class MutableClock extends Clock {
+        private Instant now;
+
+        MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        void advanceSeconds(long seconds) {
+            now = now.plusSeconds(seconds);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
+        }
     }
 
     static String signedJwt(List<String> audience) throws Exception {
@@ -69,7 +109,7 @@ class WorkerTokenIntrospectionServiceTest {
         return jwt.serialize();
     }
 
-    private static IcmsStubService.WorkerTokenIntrospectResult.WorkerTokenIntrospectResultBuilder
+    private IcmsStubService.WorkerTokenIntrospectResult.WorkerTokenIntrospectResultBuilder
     boundActive() {
         return IcmsStubService.WorkerTokenIntrospectResult.builder()
                 .active(true)
@@ -80,7 +120,7 @@ class WorkerTokenIntrospectionServiceTest {
                 .requestId("sr-1")
                 .functionId(FUNCTION_ID)
                 .functionVersionId(VERSION_ID)
-                .exp(Instant.now().plusSeconds(900).getEpochSecond());
+                .exp(clock.instant().plusSeconds(900).getEpochSecond());
     }
 
     @Test
@@ -134,16 +174,48 @@ class WorkerTokenIntrospectionServiceTest {
     }
 
     @Test
-    void introspect_doesNotCache_whenInactive() {
+    void introspect_inactive_isCachedForTheShortTtlOnly() {
         var inactiveResult = IcmsStubService.WorkerTokenIntrospectResult.builder()
                 .active(false)
                 .error("JWT verification failed")
                 .build();
-        when(icmsClient.introspectWorkerToken(any())).thenReturn(inactiveResult);
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(inactiveResult)
+                .thenReturn(boundActive().build());
+        long ttlNanos = WorkerTokenIntrospectionService.INACTIVE_CACHE_TTL.toNanos();
 
-        service.introspect("bad.token.here");
-        service.introspect("bad.token.here");
+        assertThat(service.introspect("bad.token.here").isActive()).isFalse();
+        cacheTickerNanos.set(ttlNanos - 1);
+        assertThat(service.introspect("bad.token.here").isActive()).isFalse();
+        verify(icmsClient, times(1)).introspectWorkerToken(any());
 
+        // Once the short TTL has passed, ICMS is asked again and can report the token active.
+        cacheTickerNanos.set(ttlNanos);
+        assertThat(service.introspect("bad.token.here").isActive()).isTrue();
+        verify(icmsClient, times(2)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_inactiveForOneToken_doesNotAffectAnother() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(IcmsStubService.WorkerTokenIntrospectResult.builder()
+                                    .active(false).build())
+                .thenReturn(boundActive().build());
+
+        assertThat(service.introspect("token.rejected").isActive()).isFalse();
+        assertThat(service.introspect("token.accepted").isActive()).isTrue();
+        verify(icmsClient, times(2)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_icmsError_isNotCached() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenThrow(new IllegalStateException("ICMS unavailable"))
+                .thenReturn(boundActive().build());
+
+        assertThatThrownBy(() -> service.introspect("token.icms.down"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(service.introspect("token.icms.down").isActive()).isTrue();
         verify(icmsClient, times(2)).introspectWorkerToken(any());
     }
 
@@ -173,16 +245,125 @@ class WorkerTokenIntrospectionServiceTest {
     }
 
     @Test
-    void introspect_activeAlreadyExpired_isNotServedFromCache() {
+    void introspect_activeWithoutRequestBinding_becomesInactive_andIsNotCached() {
         when(icmsClient.introspectWorkerToken(any()))
-                .thenReturn(boundActive().exp(Instant.now().minusSeconds(5).getEpochSecond())
+                .thenReturn(boundActive().requestId(null).build())
+                .thenReturn(boundActive().requestId(" ").build());
+
+        var first = service.introspect("token.no.req");
+        var second = service.introspect("token.no.req");
+
+        assertThat(first.isActive()).isFalse();
+        assertThat(first.getError())
+                .isEqualTo(WorkerTokenIntrospectionService.ERROR_MISSING_BINDING);
+        assertThat(second.isActive()).isFalse();
+        assertThat(second.getError())
+                .isEqualTo(WorkerTokenIntrospectionService.ERROR_MISSING_BINDING);
+        verify(icmsClient, times(2)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_malformedFunctionBinding_becomesInactive_andIsNotCached() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(boundActive().functionId("not-a-uuid").build())
+                .thenReturn(boundActive().functionVersionId("not-a-uuid").build())
+                .thenReturn(boundActive().build());
+
+        var badFunction = service.introspect("token.bad.uuid");
+        var badVersion = service.introspect("token.bad.uuid");
+        var corrected = service.introspect("token.bad.uuid");
+
+        assertThat(badFunction.isActive()).isFalse();
+        assertThat(badFunction.getError())
+                .isEqualTo(WorkerTokenIntrospectionService.ERROR_MALFORMED_BINDING);
+        assertThat(badVersion.isActive()).isFalse();
+        assertThat(badVersion.getError())
+                .isEqualTo(WorkerTokenIntrospectionService.ERROR_MALFORMED_BINDING);
+        assertThat(corrected.isActive()).isTrue();
+        verify(icmsClient, times(3)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_emptyResponse_becomesInactive_andIsNotCached() {
+        when(icmsClient.introspectWorkerToken(any())).thenReturn(null);
+
+        var first = service.introspect("token.empty");
+        var second = service.introspect("token.empty");
+
+        assertThat(first.isActive()).isFalse();
+        assertThat(first.getError())
+                .isEqualTo(WorkerTokenIntrospectionService.ERROR_EMPTY_RESPONSE);
+        assertThat(second.isActive()).isFalse();
+        verify(icmsClient, times(2)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_activeAlreadyExpired_becomesInactive_andIsNotCached() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(boundActive().exp(clock.instant().minusSeconds(5).getEpochSecond())
                                     .build());
 
-        service.introspect("token.expired");
-        service.introspect("token.expired");
+        var first = service.introspect("token.expired");
+        var second = service.introspect("token.expired");
 
-        // A zero remaining lifetime yields a zero cache TTL, so the second call reaches ICMS.
+        assertThat(first.isActive()).isFalse();
+        assertThat(first.getError()).isEqualTo(WorkerTokenIntrospectionService.ERROR_EXPIRED);
+        assertThat(second.isActive()).isFalse();
         verify(icmsClient, times(2)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_expiryBoundary_expAtNowIsInactive_expOneSecondLaterIsActive() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(boundActive().exp(clock.instant().getEpochSecond()).build())
+                .thenReturn(boundActive().exp(clock.instant().plusSeconds(1).getEpochSecond())
+                                    .build());
+
+        var atNow = service.introspect("token.at.now");
+        var justAfter = service.introspect("token.just.after");
+
+        assertThat(atNow.isActive()).isFalse();
+        assertThat(atNow.getError()).isEqualTo(WorkerTokenIntrospectionService.ERROR_EXPIRED);
+        assertThat(justAfter.isActive()).isTrue();
+    }
+
+    @Test
+    void introspect_expiryOutOfRange_becomesInactive_andIsNotCached() {
+        long max = WorkerTokenIntrospectionService.MAX_EXP_EPOCH_SECONDS;
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(boundActive().exp(max + 1).build())
+                .thenReturn(boundActive().exp(Long.MAX_VALUE).build())
+                .thenReturn(boundActive().exp(Long.MIN_VALUE).build())
+                .thenReturn(boundActive().exp(max).build());
+
+        for (var i = 0; i < 3; i++) {
+            var result = service.introspect("token.out.of.range");
+            assertThat(result.isActive()).isFalse();
+            assertThat(result.getError())
+                    .isEqualTo(WorkerTokenIntrospectionService.ERROR_INVALID_EXPIRY);
+        }
+        assertThat(service.introspect("token.out.of.range").isActive()).isTrue();
+        verify(icmsClient, times(4)).introspectWorkerToken(any());
+    }
+
+    @Test
+    void introspect_cachedResult_isNotServedAfterTokenExpiry() {
+        when(icmsClient.introspectWorkerToken(any()))
+                .thenReturn(boundActive().exp(clock.instant().plusSeconds(10).getEpochSecond())
+                                    .build());
+
+        assertThat(service.introspect("token.short").isActive()).isTrue();
+        clock.advanceSeconds(9);
+        assertThat(service.introspect("token.short").isActive()).isTrue();
+        verify(icmsClient, times(1)).introspectWorkerToken(any());
+
+        clock.advanceSeconds(1);
+        var expired = service.introspect("token.short");
+
+        assertThat(expired.isActive()).isFalse();
+        assertThat(expired.getError()).isEqualTo(WorkerTokenIntrospectionService.ERROR_EXPIRED);
+        // The expired entry was served from the cache check, not from a new ICMS call.
+        verify(icmsClient, times(1)).introspectWorkerToken(any());
     }
 
     @Test

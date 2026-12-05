@@ -443,7 +443,7 @@ public interface IcmsStubService {
         @Nullable String error;
     }
 
-    @PostExchange(url = "/v1/icms/workers/tokens/introspect",
+    @PostExchange(url = "/v1/workers/tokens/introspect",
                   accept = APPLICATION_JSON_VALUE,
                   contentType = APPLICATION_JSON_VALUE)
     WorkerTokenIntrospectResult introspectWorkerToken(

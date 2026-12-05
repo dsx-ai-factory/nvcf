@@ -178,6 +178,19 @@ class GrpcWorkerServiceValidateWorkerTokenTest {
     }
 
     @Test
+    void delegated_activeWithoutExp_isRejectedAsForbidden() {
+        when(introspectionService.isEnabled()).thenReturn(true);
+        when(introspectionService.introspect(psat)).thenReturn(
+                IcmsStubService.WorkerTokenIntrospectResult.builder()
+                        .active(true).functionId(FUNCTION_ID.toString())
+                        .functionVersionId(VERSION_ID.toString()).build());
+
+        assertThatThrownBy(() -> service.validateWorkerToken(psat, FUNCTION_ID, VERSION_ID))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining("not active");
+    }
+
+    @Test
     void delegated_featureDisabled_isRejectedWithoutIntrospection() {
         when(introspectionService.isEnabled()).thenReturn(false);
 
@@ -220,6 +233,47 @@ class GrpcWorkerServiceValidateWorkerTokenTest {
 
         assertThatThrownBy(() -> service.validateWorkerToken(LEGACY_TOKEN, FUNCTION_ID, VERSION_ID))
                 .isInstanceOf(ForbiddenException.class);
+        verify(introspectionService, never()).introspect(anyString());
+    }
+
+    @Test
+    void resolve_delegatedActive_returnsIcmsBinding() {
+        when(introspectionService.isEnabled()).thenReturn(true);
+        when(introspectionService.introspect(psat)).thenReturn(active(FUNCTION_ID, VERSION_ID));
+
+        var token = service.resolveWorkerToken(psat);
+
+        assertThat(token.functionId()).isEqualTo(FUNCTION_ID);
+        assertThat(token.functionVersionId()).isEqualTo(VERSION_ID);
+        assertThat(token.type()).isEqualTo(TokenType.WORKER);
+        verify(grpcTokenService, never()).validateToken(anyString(), any());
+    }
+
+    @Test
+    void resolve_delegatedInactive_isRejected() {
+        when(introspectionService.isEnabled()).thenReturn(true);
+        when(introspectionService.introspect(psat)).thenReturn(
+                IcmsStubService.WorkerTokenIntrospectResult.builder().active(false).build());
+
+        assertThatThrownBy(() -> service.resolveWorkerToken(psat))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void resolve_delegatedDisabled_isRejectedWithoutIntrospection() {
+        when(introspectionService.isEnabled()).thenReturn(false);
+
+        assertThatThrownBy(() -> service.resolveWorkerToken(psat))
+                .isInstanceOf(ForbiddenException.class);
+        verify(introspectionService, never()).introspect(anyString());
+    }
+
+    @Test
+    void resolve_legacy_usesNvcfIssuedToken() {
+        var issued = new NvcfIssuedToken(FUNCTION_ID, VERSION_ID, Instant.now(), TokenType.WORKER);
+        when(grpcTokenService.validateToken(LEGACY_TOKEN, TokenType.WORKER)).thenReturn(issued);
+
+        assertThat(service.resolveWorkerToken(LEGACY_TOKEN)).isEqualTo(issued);
         verify(introspectionService, never()).introspect(anyString());
     }
 }

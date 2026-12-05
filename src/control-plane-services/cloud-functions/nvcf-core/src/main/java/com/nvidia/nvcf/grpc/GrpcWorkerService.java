@@ -159,7 +159,7 @@ public class GrpcWorkerService extends WorkerImplBase {
     public void requestArtifacts(
             ArtifactsRequest request,
             StreamObserver<ArtifactsResponse> responseObserver) {
-        var nvcfIssuedToken = grpcTokenService.validateToken(getToken(), TokenType.WORKER);
+        var nvcfIssuedToken = resolveWorkerToken(getToken());
         var functionId = nvcfIssuedToken.functionId();
         var functionVersionId = nvcfIssuedToken.functionVersionId();
 
@@ -202,7 +202,7 @@ public class GrpcWorkerService extends WorkerImplBase {
     public void streamArtifacts(
             ArtifactsRequest request,
             StreamObserver<StreamedArtifactFile> responseObserver) {
-        var nvcfIssuedToken = grpcTokenService.validateToken(getToken(), TokenType.WORKER);
+        var nvcfIssuedToken = resolveWorkerToken(getToken());
         var functionId = nvcfIssuedToken.functionId();
         var functionVersionId = nvcfIssuedToken.functionVersionId();
 
@@ -274,6 +274,32 @@ public class GrpcWorkerService extends WorkerImplBase {
             throw new ForbiddenException("invalid worker token");
         }
 
+        var validated = introspectDelegatedToken(token);
+        var bound = validated.token();
+        if (!bound.functionId().equals(functionId)
+                || !bound.functionVersionId().equals(functionVersionId)) {
+            log.warn("delegated worker token bound to function {} version {} used for function {} "
+                             + "version {}", bound.functionId(), bound.functionVersionId(),
+                     functionId, functionVersionId);
+            throw new ForbiddenException("worker token not bound to requested workload");
+        }
+        return validated;
+    }
+
+    /**
+     * Resolves the worker's function binding for calls that carry no function in the request, such
+     * as artifact downloads by worker-init. A legacy JWE carries its binding; a delegated PSAT gets
+     * it from ICMS introspection, so a worker that keeps its mounted token (connectOnce returns no
+     * NVCF-issued token on the delegated path) can still fetch artifacts.
+     */
+    NvcfIssuedToken resolveWorkerToken(String token) {
+        if (!WorkerTokenIntrospectionService.isDelegatedToken(token)) {
+            return grpcTokenService.validateToken(token, TokenType.WORKER);
+        }
+        return introspectDelegatedToken(token).token();
+    }
+
+    private ValidatedWorker introspectDelegatedToken(String token) {
         if (!workerTokenIntrospectionService.isEnabled()) {
             throw new ForbiddenException("delegated worker tokens are not enabled");
         }
@@ -284,25 +310,18 @@ public class GrpcWorkerService extends WorkerImplBase {
         }
         UUID boundFunctionId;
         UUID boundFunctionVersionId;
+        Instant expiresAt;
         try {
             boundFunctionId = UUID.fromString(result.getFunctionId());
             boundFunctionVersionId = UUID.fromString(result.getFunctionVersionId());
+            expiresAt = Instant.ofEpochSecond(result.getExp());
         } catch (IllegalArgumentException | NullPointerException e) {
             log.warn("worker token introspection returned malformed binding, instance_id={}",
                      result.getInstanceId());
             throw new ForbiddenException("worker token not active");
         }
-        if (!boundFunctionId.equals(functionId)
-                || !boundFunctionVersionId.equals(functionVersionId)) {
-            log.warn("delegated worker token bound to function {} version {} used for function {} "
-                             + "version {}, instance_id={}", boundFunctionId,
-                     boundFunctionVersionId, functionId, functionVersionId,
-                     result.getInstanceId());
-            throw new ForbiddenException("worker token not bound to requested workload");
-        }
         log.debug("worker authorized via delegated token, instance_id={} cluster_id={}",
                   result.getInstanceId(), result.getClientId());
-        var expiresAt = Instant.ofEpochSecond(result.getExp());
         return new ValidatedWorker(
                 new NvcfIssuedToken(boundFunctionId, boundFunctionVersionId, Instant.now(),
                                     TokenType.WORKER),
