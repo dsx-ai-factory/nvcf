@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/sirupsen/logrus"
@@ -99,7 +100,7 @@ func TestRailsNetnsNICs_ThePodsVFsOnly(t *testing.T) {
 			"fdcd8200395740ea009f6bfffef9309d 1c 40 00 00     net3\n"+
 			"fdcd82003a5740ea004cdffffe8e3dcd 1d 40 00 00     net4\n",
 		"Local:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 192.168.1.5\n        /32 host LOCAL\n     |-- 192.168.1.0\n        /24 link UNICAST\n")
-	nics, err := railsNetnsNICs(proc, ib, 42)
+	nics, err := railsNetnsNICs(proc, ib, 42, sameNetns)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -845,5 +846,35 @@ func TestRailsPodProc_InitContainerOfAStartingPod(t *testing.T) {
 	p, err := a.railsPodProc(ctx, pod)
 	if err != nil || p.pid != self.pid {
 		t.Errorf("proc %+v %v, want the init container's", p, err)
+	}
+}
+
+// sameNetns is the netnsEnterer of tests: the fake sysfs is read as is.
+func sameNetns(_ string, _ int, fn func() error) error { return fn() }
+
+// enterProcNetns runs fn in the namespace of the pid given and returns the
+// thread to its own: entering this process's own namespace (needs
+// CAP_SYS_ADMIN) leaves the namespace of later code unchanged.
+func TestEnterProcNetns(t *testing.T) {
+	before, err := os.Readlink("/proc/thread-self/ns/net")
+	if err != nil {
+		t.Skip(err)
+	}
+	ran := false
+	err = enterProcNetns("/proc", os.Getpid(), func() error {
+		ran = true
+		return errors.New("fn's error")
+	})
+	if errors.Is(err, unix.EPERM) {
+		t.Skip("no CAP_SYS_ADMIN")
+	}
+	if err == nil || err.Error() != "fn's error" || !ran {
+		t.Fatalf("got %v ran=%v, want fn's error", err, ran)
+	}
+	if after, _ := os.Readlink("/proc/thread-self/ns/net"); after != before {
+		t.Errorf("namespace changed: %s -> %s", before, after)
+	}
+	if err := enterProcNetns(t.TempDir(), 42, func() error { return nil }); err == nil {
+		t.Error("no such process: entered")
 	}
 }

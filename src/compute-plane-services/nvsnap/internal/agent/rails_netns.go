@@ -54,6 +54,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -113,11 +114,66 @@ type railsNIC struct {
 // railsNetnsNICs lists the RDMA devices whose routable RoCE v2 GID is an
 // address of process pid's network namespace: that pod's VFs, by device
 // name. sysfsIB is /sys/class/infiniband; procBase the node's /proc.
-func railsNetnsNICs(procBase, sysfsIB string, pid int) ([]railsNIC, error) {
+//
+// The GID table is read from inside pid's network namespace (enter): the
+// kernel answers a GID attribute of a netdev in another namespace with
+// EINVAL, so the agent (on the host's) would see no RoCE v2 GID at all.
+func railsNetnsNICs(procBase, sysfsIB string, pid int, enter netnsEnterer) ([]railsNIC, error) {
 	addrs, err := netnsAddrs(procBase, pid)
 	if err != nil {
 		return nil, err
 	}
+	var out []railsNIC
+	err = enter(procBase, pid, func() error {
+		out, err = railsGIDNICs(sysfsIB, addrs)
+		return err
+	})
+	return out, err
+}
+
+// netnsEnterer runs fn with the calling thread in process pid's network
+// namespace.
+type netnsEnterer func(procBase string, pid int, fn func() error) error
+
+// enterProcNetns is the netnsEnterer of the agent: fn runs on a locked OS
+// thread moved into pid's network namespace and back. A thread that cannot
+// be moved back is left locked, so the runtime retires it with its
+// goroutine instead of reusing it in the pod's namespace.
+func enterProcNetns(procBase string, pid int, fn func() error) error {
+	target, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "ns", "net"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = target.Close() }()
+	errc := make(chan error, 1)
+	go func() {
+		goruntime.LockOSThread()
+		own, err := os.Open("/proc/thread-self/ns/net")
+		if err != nil {
+			goruntime.UnlockOSThread()
+			errc <- err
+			return
+		}
+		defer func() { _ = own.Close() }()
+		if err := unix.Setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
+			goruntime.UnlockOSThread()
+			errc <- fmt.Errorf("enter the network namespace of pid %d: %w", pid, err)
+			return
+		}
+		ferr := fn()
+		if err := unix.Setns(int(own.Fd()), unix.CLONE_NEWNET); err != nil {
+			errc <- fmt.Errorf("leave the network namespace of pid %d: %w", pid, err) // thread stays locked: retired
+			return
+		}
+		goruntime.UnlockOSThread()
+		errc <- ferr
+	}()
+	return <-errc
+}
+
+// railsGIDNICs lists the devices of sysfsIB whose routable RoCE v2 GID is
+// one of addrs.
+func railsGIDNICs(sysfsIB string, addrs map[string]bool) ([]railsNIC, error) {
 	devs, err := os.ReadDir(sysfsIB)
 	if err != nil {
 		return nil, err
@@ -461,7 +517,7 @@ func waitRailsNetnsNICs(ctx context.Context, procBase string, pid int, want int6
 	var nics []railsNIC
 	var err error
 	for {
-		nics, err = railsNetnsNICs(procBase, railsSysfsIB, pid)
+		nics, err = railsNetnsNICs(procBase, railsSysfsIB, pid, enterProcNetns)
 		if err == nil && int64(len(nics)) >= max(want, 1) {
 			return nics, nil
 		}
