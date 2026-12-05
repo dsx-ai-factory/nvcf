@@ -862,6 +862,22 @@ int main(int argc, char **argv)
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
         return 0;
     }
+    if (!strcmp(c, "dupwrid")) {
+        /* Receive A is outstanding as wr_id 7; the provider rejects receive
+         * B, also wr_id 7 (an unknown key). A must stay recorded, B not. */
+        up(1);
+        struct ibv_sge sa = { (uintptr_t)buf, 4, mr->lkey }, sb = { (uintptr_t)buf + 32, 4, 0xdead };
+        struct ibv_recv_wr a = { .wr_id = 7, .sg_list = &sa, .num_sge = 1 }, b = { .wr_id = 7, .sg_list = &sb, .num_sge = 1 }, *rb;
+        struct vqp *q = (struct vqp *)qa;
+        int n0 = q->n_recvs;
+        qa->context->ops.post_recv(qa, &a, &rb);
+        int rej = qa->context->ops.post_recv(qa, &b, &rb) != 0 && rb == &b;
+        int kept_a = 0, kept_b = 0;
+        for (int i = 0; i < q->n_recvs; i++)
+            if (q->recvs[i].wr_id == 7) kept_a += q->recvs[i].sg[0].addr == sa.addr, kept_b += q->recvs[i].sg[0].addr == sb.addr;
+        printf("rejected=%d added=%d kept_a=%d kept_b=%d\n", rej, q->n_recvs - n0, kept_a, kept_b);
+        return 0;
+    }
     if (!strcmp(c, "failedwc")) {
         /* A send fails; its completion's opcode is a receive's, and its
          * wr_id that of a receive still outstanding on the queue pair. */
@@ -1811,6 +1827,12 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["fence"], "0", out)
         self.assertEqual(out["fence_again"], "0", out)
         self.assertEqual(out["markers_to_nccl"], "0", "a fence write's completion went to NCCL")
+
+    def test_rejected_receive_keeps_an_older_one_with_the_same_wr_id(self):
+        out = self.probe("dupwrid")
+        self.assertEqual(out["rejected"], "1", out)
+        self.assertEqual((out["added"], out["kept_a"], out["kept_b"]), ("1", "1", "0"),
+                         "a rejected receive removed the outstanding one with its wr_id")
 
     def test_failed_completion_refuses_the_checkpoint(self):
         out = self.probe("failedwc")
