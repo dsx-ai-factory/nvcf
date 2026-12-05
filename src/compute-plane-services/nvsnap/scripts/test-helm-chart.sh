@@ -247,4 +247,12 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
+# The driver pod remounts its root under /run/nvidia on every start: the
+# agent's view of it must follow (HostToContainer), or an agent started
+# before a driver restart finds no nvidia-smi or libcuda there.
+AGENT_DS=$(awk '/^kind: DaemonSet/{d=1} /^---/{d=0} d' <<<"$RENDER")
+grep -A3 'mountPath: /host/run/nvidia$' <<<"$AGENT_DS" | grep -q 'mountPropagation: HostToContainer' \
+  || fail "the agent's /host/run/nvidia mount does not follow host remounts (mountPropagation: HostToContainer)"
+pass "the agent sees driver-pod remounts under /host/run/nvidia"
+
 echo "OK — all helm chart checks passed"
