@@ -878,3 +878,74 @@ func TestEnterProcNetns(t *testing.T) {
 		t.Error("no such process: entered")
 	}
 }
+
+// The process found first ends (a starting pod's init container): the
+// wait finds the pod's process again and reads that one's namespace.
+func TestWaitRailsNetnsNICs_FindsTheProcessAgain(t *testing.T) {
+	procs := []int{101, 202}
+	calls := 0
+	resolve := func(context.Context) (railsProc, error) {
+		p := procs[min(calls, len(procs)-1)]
+		calls++
+		return railsProc{pid: p}, nil
+	}
+	read := func(pid int) ([]railsNIC, error) {
+		if pid == 101 {
+			return nil, os.ErrNotExist // the init container ended
+		}
+		return []railsNIC{{dev: "rdma_vf_rail0", addr: net.ParseIP("fdcd::1")}, {dev: "rdma_vf_rail1", addr: net.ParseIP("fdcd::2")}}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	p, nics, err := waitRailsNetnsNICs(ctx, resolve, read, 2)
+	if err != nil || p.pid != 202 || len(nics) != 2 {
+		t.Fatalf("got %+v %v %v, want pid 202 and 2 NICs", p, nics, err)
+	}
+	// A namespace that never shows a NIC: an error once ctx ends.
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 600*time.Millisecond)
+	defer cancel2()
+	if _, _, err := waitRailsNetnsNICs(ctx2, resolve, func(int) ([]railsNIC, error) { return nil, nil }, 1); err == nil {
+		t.Error("no NIC: no error")
+	}
+	// The first read's ended process is not returned when ctx ends.
+	ctx3, cancel3 := context.WithTimeout(t.Context(), 600*time.Millisecond)
+	defer cancel3()
+	if _, _, err := waitRailsNetnsNICs(ctx3, func(context.Context) (railsProc, error) { return railsProc{pid: 101}, nil }, read, 1); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ended process: %v, want ErrNotExist", err)
+	}
+}
+
+// An app container is looked up before an init one, which may end.
+func TestRailsPodProc_PrefersAppContainers(t *testing.T) {
+	self := selfContainer(t)
+	c := newRailsCluster(t)
+	a, _ := railsAgent(t, "", c)
+	a.config.Rails = podNICsRailsConfig(t)
+	pod := nicWorker("placeholder", "receiver-node", 4, corev1.PodRunning)
+	pod.UID = "p1"
+	pod.Spec.InitContainers = []corev1.Container{{Name: "nvsnap-reserve-pids"}}
+	r := &orderRuntime{proc: self, podUID: "p1"}
+	a.runtime = r
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := a.railsPodProc(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.asked) == 0 || r.asked[0] != pod.Spec.Containers[0].Name {
+		t.Errorf("looked up %v, want the app container first", r.asked)
+	}
+}
+
+// orderRuntime records the containers looked up; every one is self.
+type orderRuntime struct {
+	runtime.Runtime
+	proc   railsProc
+	podUID string
+	asked  []string
+}
+
+func (r *orderRuntime) FindContainerByPod(_ context.Context, _, _, name string) (*runtime.ContainerInfo, error) {
+	r.asked = append(r.asked, name)
+	return &runtime.ContainerInfo{Name: name, PID: uint32(r.proc.pid), ID: r.proc.container, //nolint:gosec // a test pid
+		Labels: map[string]string{"io.kubernetes.pod.uid": r.podUID}}, nil
+}

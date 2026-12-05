@@ -325,11 +325,13 @@ func (a *Agent) railsContainerProc(ctx context.Context, procBase, ns, name strin
 // namespace; the placeholder's first init container starts right after its
 // sandbox.
 func (a *Agent) railsPodProc(ctx context.Context, pod *corev1.Pod) (railsProc, error) {
+	// App containers first: they run as long as the pod; an init one (a
+	// restore placeholder's nvsnap-reserve-pids) may end a moment later.
 	var names []string
-	for _, c := range pod.Spec.InitContainers {
+	for _, c := range pod.Spec.Containers {
 		names = append(names, c.Name)
 	}
-	for _, c := range pod.Spec.Containers {
+	for _, c := range pod.Spec.InitContainers {
 		names = append(names, c.Name)
 	}
 	var last error
@@ -510,29 +512,44 @@ func (a *Agent) stopWhenPodGone(ctx context.Context, ns, name string, uid types.
 	}
 }
 
-// waitRailsNetnsNICs waits, until ctx ends, for pid's namespace to show
-// want NICs with a routable GID, and returns the ones it shows then (none
-// is an error).
-func waitRailsNetnsNICs(ctx context.Context, procBase string, pid int, want int64) ([]railsNIC, error) {
+// waitRailsNetnsNICs waits, until ctx ends, for the namespace of the
+// process resolve finds to show want NICs with a routable GID (read), and
+// returns that process and the NICs it shows then (none is an error). The
+// process is found again after each failed try: the one found first may be
+// a container's that has since ended (a starting pod's init container).
+func waitRailsNetnsNICs(ctx context.Context, resolve func(context.Context) (railsProc, error),
+	read func(pid int) ([]railsNIC, error), want int64) (railsProc, []railsNIC, error) {
 	var nics []railsNIC
+	var proc railsProc
 	var err error
 	for {
-		nics, err = railsNetnsNICs(procBase, railsSysfsIB, pid, enterProcNetns)
-		if err == nil && int64(len(nics)) >= max(want, 1) {
-			return nics, nil
+		proc, err = resolve(ctx)
+		if err == nil {
+			nics, err = read(proc.pid)
+			if err == nil && int64(len(nics)) >= max(want, 1) {
+				return proc, nics, nil
+			}
 		}
 		select {
 		case <-ctx.Done():
-			if len(nics) > 0 {
-				return nics, nil
+			if err == nil && len(nics) > 0 {
+				return proc, nics, nil
 			}
 			if err == nil {
 				err = errors.New("no RDMA NIC with a routable RoCE v2 address")
 			}
-			return nil, fmt.Errorf("%w after %s", err, railsNetnsWait)
+			return railsProc{}, nil, fmt.Errorf("%w after %s", err, railsNetnsWait)
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// podNetnsNICs is waitRailsNetnsNICs for pod, on the node.
+func (a *Agent) podNetnsNICs(ctx context.Context, pod *corev1.Pod) (railsProc, []railsNIC, error) {
+	procBase := hostProcBase()
+	return waitRailsNetnsNICs(ctx, func(ctx context.Context) (railsProc, error) { return a.railsPodProc(ctx, pod) },
+		func(pid int) ([]railsNIC, error) { return railsNetnsNICs(procBase, railsSysfsIB, pid, enterProcNetns) },
+		podResourceRequest(pod, corev1.ResourceName(a.config.Rails.NICResource)))
 }
 
 func nicNames(nics []railsNIC) string {
@@ -554,11 +571,7 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	}
 	defer a.railsNetnsFetches.Add(-1)
 	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
-	proc, err := a.railsPodProc(wctx, pod)
-	var nics []railsNIC
-	if err == nil {
-		nics, err = waitRailsNetnsNICs(wctx, hostProcBase(), proc.pid, podResourceRequest(pod, corev1.ResourceName(a.config.Rails.NICResource)))
-	}
+	proc, nics, err := a.podNetnsNICs(wctx, pod)
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("%w: pod %s/%s: %w", errRailsUnavailable, pod.Namespace, pod.Name, err)
@@ -967,11 +980,7 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time) (*railsPodServe, error) {
 	cfg := a.config.Rails
 	wctx, cancel := context.WithTimeout(ctx, railsNetnsWait)
-	proc, err := a.railsPodProc(wctx, pod)
-	var nics []railsNIC
-	if err == nil {
-		nics, err = waitRailsNetnsNICs(wctx, hostProcBase(), proc.pid, podResourceRequest(pod, corev1.ResourceName(cfg.NICResource)))
-	}
+	proc, nics, err := a.podNetnsNICs(wctx, pod)
 	cancel()
 	if err != nil {
 		return nil, err
