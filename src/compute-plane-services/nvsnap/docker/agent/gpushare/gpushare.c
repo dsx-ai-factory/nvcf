@@ -941,7 +941,8 @@ static int n_legacy;  /* imports through the driver's own CUDA IPC */
 
 /* Two gates hold the app's CUDA calls during a checkpoint. "quiesce" closes
  * the launch gate (kernels, graphs) and drains the GPU, then closes the
- * memory gate (copies, memsets, stream memory operations) and drains again.
+ * memory gate (copies, memsets, stream memory operations, allocations) and
+ * drains again.
  * Copies wait for the drain to finish before they are held: NCCL's proxy
  * thread issues copies that its kernels in flight need to complete. */
 struct gate { int closed, inflight, waiting, pass; };
@@ -3582,7 +3583,7 @@ static CUmemAllocationProp valloc_prop(CUdevice dev)
     return p;
 }
 
-static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+static CUresult alloc_sync(CUdeviceptr *dptr, size_t size)
 {
     CUdevice dev;
     if (size < VMM_MIN || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
@@ -3615,6 +3616,22 @@ free_va:
     CU(cuMemAddressFree, va, size);
 free_h:
     REAL(r_release, "cuMemRelease")(h);
+    return r;
+}
+
+/* Synchronous allocations wait in the memory gate, as stream-ordered ones
+ * do: from a "quiesce" until "release" or "resume", the GPU memory a
+ * process holds must stay what "plan" measured, or the checkpoint copies
+ * more than the tool approved, after peer nodes voted on it (see
+ * plan_guard in nvsnap-gpu-suspend.c). One already past the gate when
+ * "quiesce" closes it is waited for, bookkeeping included, so "plan" and
+ * "release" see it. The shim's own allocations call the driver directly
+ * and never wait here. */
+static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+{
+    gate_enter(&mgate);
+    CUresult r = alloc_sync(dptr, size);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4288,8 +4305,8 @@ static CUresult w_dev_attr(int *v, CUdevice_attribute a, CUdevice dev)
  * exported as a POSIX fd: a restored process may not use fabric handles,
  * and its peers re-import it as an fd instead (see refetch). */
 
-static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
-                             unsigned long long flags)
+static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                           unsigned long long flags)
 {
     if ((p->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) && fabric_hidden()) return CUDA_ERROR_NOT_PERMITTED;
     CUmemAllocationProp q = *p;
@@ -4309,6 +4326,16 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_alloc. */
+static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                             unsigned long long flags)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_create(h, size, p, flags);
+    gate_exit(&mgate);
     return r;
 }
 

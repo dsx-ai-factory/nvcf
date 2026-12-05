@@ -23,6 +23,9 @@ SYNC_MS and counts its calls. The test checks that
     when the state lock is busy at that moment (retried until it is free),
     and also after a "resume" from it that failed, or an "open" that found
     nothing to open;
+  * synchronous allocations (cuMemAlloc, cuMemCreate) wait at the memory
+    gate, so the memory "plan" measured after "quiesce" still holds at
+    "release";
   * a batched copy (CUDA 12 and 13 entry points) waits at the memory gate,
     and a lookup through cuGetProcAddress gets the wrapper of the version
     and stream it asked for, even at an address no exported name has.
@@ -54,6 +57,11 @@ CUresult cuDevicePrimaryCtxRetain(void **c, int d) { (void)d; *c = (void *)1; re
 CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
 CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
 CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
+int stub_allocs;
+CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
+{ (void)n; *d = 0x1000; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
+{ (void)n; (void)p; (void)f; *h = 7; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -128,6 +136,21 @@ static void *waiter(void *arg) { gate_enter(&lgate); gate_exit(&lgate); *(int *)
 static CUresult (*batch_fn)(CUdeviceptr *, CUdeviceptr *, size_t *, size_t, CUmemcpyAttributes *, size_t *,
                             size_t, size_t *, CUstream);
 static void *batcher(void *arg) { (void)arg; batch_fn(NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL); return NULL; }
+extern int stub_allocs;
+static void *allocator(void *arg)
+{
+    CUdeviceptr d = 0;
+    w_alloc(&d, 4096);  /* under VMM_MIN: the driver's cuMemAlloc */
+    return arg;
+}
+static void *creator(void *arg)
+{
+    CUmemGenericAllocationHandle h = 0;
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                              .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+    w_mem_create(&h, 2 << 20, &p, 0);
+    return arg;
+}
 
 int main(int argc, char **argv)
 {
@@ -396,6 +419,21 @@ int main(int argc, char **argv)
         printf("copied_after_open=%d\n", stub_batches);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "alloc")) {
+        /* Between "quiesce" and "release" or "resume" the memory gate is
+         * closed: a synchronous allocation would grow what "plan" measured. */
+        mgate.closed = 1;
+        pthread_t a, c;
+        pthread_create(&a, NULL, allocator, NULL);
+        pthread_create(&c, NULL, creator, NULL);
+        wait_waiting(&mgate, 2);
+        printf("allocated_while_closed=%d\n", __atomic_load_n(&stub_allocs, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(a, NULL);
+        pthread_join(c, NULL);
+        printf("allocated_after_open=%d\n", stub_allocs);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -556,6 +594,12 @@ class GateSync(unittest.TestCase):
         self.assertEqual((out["v1"], out["v2"]), ("1", "1"), out)
         self.assertEqual(out["copied_while_closed"], "0", "a batched copy passed the closed memory gate")
         self.assertEqual(out["copied_after_open"], "1", out)
+
+    def test_synchronous_allocations_wait_at_the_memory_gate(self):
+        out = self.probe("alloc")
+        self.assertEqual(out["allocated_while_closed"], "0",
+                         "cuMemAlloc or cuMemCreate passed the closed memory gate: the memory plan no longer holds")
+        self.assertEqual(out["allocated_after_open"], "2")
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")

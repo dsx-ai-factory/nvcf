@@ -641,10 +641,13 @@ rollback.
 - Held calls: while suspended, the shim holds launches, copies, memsets and
   stream memory operations made through the CUDA runtime or the driver's
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
-  copies, managed-memory prefetches and stream-ordered allocations. Not
-  held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
-  `cuLaunchGridAsync`, and calls a program links directly against
-  `libcuda`.
+  copies, managed-memory prefetches and stream-ordered allocations. From
+  `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
+  `cuMemCreate` are held too, so the memory plan stays true while the nodes
+  vote. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
+  `cuLaunchGridAsync`, allocators the shim does not wrap
+  (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls a program
+  links directly against `libcuda`.
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
@@ -677,7 +680,10 @@ rollback.
   subtracts that from NVML's figure; without one, `release` keeps what it
   saves in host memory, so all of NVML's figure counts. It compares the
   result with the same headroom, after every successful `quiesce` (a
-  retried vote lets the processes allocate between attempts). If it
+  retried vote lets the processes allocate between attempts). From that
+  `quiesce` until `release`, the shim holds the processes' `cuMemAlloc` and
+  `cuMemCreate` calls (see Held calls), so the figure still holds when
+  `release` starts, however long the vote takes. If it
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
   released` (`... kept in host memory by release (no --store)` without one).
