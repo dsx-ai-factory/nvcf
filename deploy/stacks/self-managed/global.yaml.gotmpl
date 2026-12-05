@@ -931,6 +931,11 @@ natsAuthCalloutService:
 {{- $llmRequestRouterWorkerAddress := dig "llmRequestRouterAddress" "" $workerEndpoints | trim | default $llmRequestRouterDefaultAddress }}
 {{- $llmRequestRouterWorkerAuthority := $llmRequestRouterWorkerAddress }}
 {{- $delegatedWorkerTokensEnabled := dig "security" "delegatedWorkerTokens" "enabled" false .Values }}
+{{- /* Workers present their mounted delegated token only over TLS, so the worker-facing NVCF API gRPC endpoint must be
+       https. Without it every Helm function worker fails at startup; refuse to render instead. */}}
+{{- if and $delegatedWorkerTokensEnabled (not (hasPrefix "https://" ($nvcfWorkerGrpcServiceURL | toString | trim))) }}
+{{- fail "security.delegatedWorkerTokens.enabled requires global.workerEndpoints.nvcfGrpcServiceURL to be an https:// URL: workers present their mounted token only over TLS. Route the NVCF API worker gRPC through an HTTPS listener (ingress.gatewayApi.routes.nvcfApi.grpc) and give the compute plane the CA that signs it (global.nvcaOperator.agent.workerCallbackCaPem). grpc-proxy follows this URL unless grpcproxy.nvcfGrpcServiceURL is set" }}
+{{- end }}
 {{- $llmRequestRouterDNSAddressPattern := `^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*:[0-9]{1,5}$` }}
 {{- if hasPrefix "https://" $llmRequestRouterWorkerAuthority }}
 {{- $llmRequestRouterWorkerAuthority = trimPrefix "https://" $llmRequestRouterWorkerAuthority }}
@@ -1064,7 +1069,9 @@ natsAuthCalloutService:
 {{- if $llmEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "llm" (dict "request-router" (dict "worker-address" $llmRequestRouterWorkerAddress)) }}
 {{- end }}
+{{- if $delegatedWorkerTokensEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "worker" (dict "delegated-token" (dict "enabled" $delegatedWorkerTokensEnabled)) }}
+{{- end }}
 {{- if $stackNvcfRemoteConfig }}
 {{- $_ := set $stackApiRemoteConfigData "nvcf" $stackNvcfRemoteConfig }}
 {{- end }}
@@ -1225,7 +1232,16 @@ api:
   {{- $apiEnv = mergeOverwrite $apiEnv $renderedApiEnv }}
   env:
     {{- toYaml $apiEnv | nindent 4 }}
-  {{- with dig "api" "podAnnotations" dict .Values }}
+  {{- /* NVCF API reads the delegated token setting from remote config once at
+         startup, so the stack rolls the pods when the setting changes. */}}
+  {{- $apiPodAnnotations := deepCopy (dig "api" "podAnnotations" dict .Values) }}
+  {{- if hasKey $apiPodAnnotations "nvcf.nvidia.com/delegated-worker-tokens" }}
+  {{- fail "api.podAnnotations: nvcf.nvidia.com/delegated-worker-tokens is reserved for the stack" }}
+  {{- end }}
+  {{- if $delegatedWorkerTokensEnabled }}
+  {{- $_ := set $apiPodAnnotations "nvcf.nvidia.com/delegated-worker-tokens" "enabled" }}
+  {{- end }}
+  {{- with $apiPodAnnotations }}
   podAnnotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}

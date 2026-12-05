@@ -20,6 +20,7 @@ printf '{}\n' >"$secrets_file"
 
 write_environment() {
   local enabled="$1"
+  local nvcf_grpc_url="${2:-}"
 
   if [ -z "$enabled" ]; then
     printf '{}\n' >"$environment_file"
@@ -30,6 +31,25 @@ write_environment() {
     '  delegatedWorkerTokens:' \
     "    enabled: $enabled" \
     >"$environment_file"
+  if [ -n "$nvcf_grpc_url" ]; then
+    printf '%s\n' \
+      'global:' \
+      '  workerEndpoints:' \
+      "    nvcfGrpcServiceURL: $nvcf_grpc_url" \
+      >>"$environment_file"
+  fi
+}
+
+# Delegated tokens without an https worker endpoint must not render: workers would fail at startup.
+assert_render_refused() {
+  local case_name="$1"
+  local output
+
+  if output="$(render_values api "$work_dir/$case_name-api-values.yaml" 2>&1)"; then
+    fail "$case_name: render succeeded, expected a refusal for a non-https worker endpoint"
+  fi
+  grep -q 'requires global.workerEndpoints.nvcfGrpcServiceURL to be an https:// URL' <<<"$output" ||
+    fail "$case_name: render failed without the https worker endpoint message"
 }
 
 render_values() {
@@ -150,10 +170,22 @@ assert_rendered() {
   render_values api "$api_values" >/dev/null
   render_values nvct-api "$nvct_values" >/dev/null
 
-  actual="$(read_nvcf_delegated_token_enabled "$api_values")" ||
-    fail "$case_name: nvcf.worker.delegated-token.enabled was not rendered in API remote config"
+  # The API chart renders remote config only when the stack needs it. When delegated tokens are off, the key may be
+  # absent: the NVCF API default (nvcf.worker.delegated-token.enabled: false) applies.
+  if ! actual="$(read_nvcf_delegated_token_enabled "$api_values")"; then
+    test "$expected" = false ||
+      fail "$case_name: nvcf.worker.delegated-token.enabled was not rendered in API remote config"
+    actual=false
+  fi
   test "$actual" = "$expected" ||
     fail "$case_name: expected nvcf.worker.delegated-token.enabled=$expected, got $actual"
+
+  # NVCF API reads the setting once at startup, so the stack rolls its pods through this annotation.
+  if grep -Eq '^ +nvcf\.nvidia\.com/delegated-worker-tokens: "?enabled"?$' "$api_values"; then
+    test "$expected" = true || fail "$case_name: API roll annotation rendered while delegated tokens are off"
+  else
+    test "$expected" = false || fail "$case_name: API roll annotation missing while delegated tokens are on"
+  fi
 
   actual="$(read_nvct_delegated_token_enabled "$nvct_values")" ||
     fail "$case_name: NVCT_WORKER_DELEGATEDTOKEN_ENABLED was not rendered in nvctApi.env"
@@ -174,7 +206,13 @@ assert_rendered default false
 write_environment false
 assert_rendered disabled false
 
-write_environment true
+write_environment true https://api-grpc.example.com
 assert_rendered enabled true
+
+write_environment true
+assert_render_refused enabled-without-worker-endpoint
+
+write_environment true http://api.nvcf.svc.cluster.local:9090
+assert_render_refused enabled-with-plaintext-worker-endpoint
 
 echo "delegated-worker-tokens: all checks passed"

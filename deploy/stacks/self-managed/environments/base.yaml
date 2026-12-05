@@ -635,6 +635,16 @@ security:
   # ServiceAccount tokens verified through ICMS introspection. Enable together
   # with NVCA cluster OIDC identity. The NVCF and NVCT service credentials must
   # carry the worker-token-introspect scope for ICMS to serve introspection.
+  # Workers present the mounted token only over TLS: enabling this requires
+  # global.workerEndpoints.nvcfGrpcServiceURL to be https (for example the
+  # ingress.gatewayApi.routes.nvcfApi.grpc route on an HTTPS listener), and the
+  # compute plane must trust its CA (global.nvcaOperator.agent.workerCallbackCaPem).
+  # grpc-proxy uses that URL too unless grpcproxy.nvcfGrpcServiceURL is set; keep
+  # it on the in-cluster address (http://api.nvcf.svc.cluster.local:9090) when the
+  # https endpoint is not reachable or not trusted from the control plane.
+  # Enable order: apply the control plane first, then the compute plane with the
+  # same value. No manual restart is needed: the stack rolls NVCF API (pod
+  # annotation), NVCT API (env) and the NVCA agent when this setting changes.
   delegatedWorkerTokens:
     enabled: false
 
