@@ -565,7 +565,7 @@ func (w *NVCFWorker) workSession(ctx context.Context) error {
 					FunctionId:        w.config.FunctionId,
 					FunctionVersionId: w.config.FunctionVersionId,
 					RegionToProvision: region,
-				}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
+				}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider, w.nvcfClient.DelegatedToken()))
 				return err
 			}, w.config.FunctionVersionId, connectedRegion.Primary, connectedRegion.Secondaries, w.config.MaxRequestConcurrency)
 		}, zap.String("function_id", w.config.FunctionId), zap.String("nca_id", w.config.NcaId))

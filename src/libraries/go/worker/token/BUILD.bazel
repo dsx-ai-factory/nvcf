@@ -17,7 +17,11 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "token",
-    srcs = ["token.go"],
+    srcs = [
+        "psat_select.go",
+        "psat_source.go",
+        "token.go",
+    ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/token",
     visibility = ["//visibility:public"],
     deps = [
@@ -30,7 +34,10 @@ go_library(
 
 go_test(
     name = "token_test",
-    srcs = ["token_test.go"],
+    srcs = [
+        "psat_source_test.go",
+        "token_test.go",
+    ],
     embed = [":token"],
     deps = [
         "@com_github_stretchr_testify//require",

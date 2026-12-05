@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -35,6 +36,7 @@ import (
 	nvauth "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/ca"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/proto/nvct"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/token"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/utils"
@@ -60,6 +62,10 @@ type Client struct {
 	// token. NVCT then issues no replacement token and the client persists none.
 	delegatedToken bool
 }
+
+// DelegatedToken reports whether the client authenticates with a mounted projected ServiceAccount token. Callers that
+// attach NvctTokenProvider to their own gRPC calls pass it on, so the token is only sent over TLS.
+func (c *Client) DelegatedToken() bool { return c.delegatedToken }
 
 func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, taskId string, instanceType string, nvctClientTimeout time.Duration, sharedConfigDir string) (*Client, error) {
 	workerClient, err := createWorkerClient(nvctFqdn, nvctClientTimeout)
@@ -158,11 +164,13 @@ func createWorkerClient(nvctFqdn string, timeout time.Duration) (pb.WorkerClient
 		return nil, err
 	}
 
+	tlsOptions, err := workerTLSOptions(nvctUrl)
+	if err != nil {
+		return nil, err
+	}
 	grpcClientConfig := clients.GRPCClientConfig{BaseClientConfig: &clients.BaseClientConfig{
 		Addr: nvctUrl.Host,
-		TLS: nvauth.TLSConfigOptions{
-			Enabled: nvctUrl.Scheme == "https",
-		},
+		TLS:  tlsOptions,
 	}}
 	dialOptions, err := grpcClientConfig.DialOptions()
 	if err != nil {
@@ -210,4 +218,19 @@ func createWorkerClient(nvctFqdn string, timeout time.Duration) (pb.WorkerClient
 	}
 	workerClient := pb.NewWorkerClient(conn)
 	return workerClient, nil
+}
+
+// workerTLSOptions enables TLS for an https endpoint and trusts the worker CA pool: the system roots plus any CA
+// supplied through NVCF_PROXY_CA_FILE or NVCF_PROXY_CA_PEM (see package ca). A self-managed cluster with a private CA
+// sets one of those, so a worker that must use TLS (for example to present a mounted delegated token) can verify the
+// endpoint.
+func workerTLSOptions(u *url.URL) (nvauth.TLSConfigOptions, error) {
+	if u.Scheme != "https" {
+		return nvauth.TLSConfigOptions{}, nil
+	}
+	pool, err := ca.ProxyCAs()
+	if err != nil {
+		return nvauth.TLSConfigOptions{}, fmt.Errorf("load worker CA pool: %w", err)
+	}
+	return nvauth.TLSConfigOptions{Enabled: true, RootCAPool: pool}, nil
 }

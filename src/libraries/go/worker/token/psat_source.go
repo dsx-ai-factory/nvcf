@@ -109,7 +109,10 @@ func resolveMountedTokenPath(override string) (string, error) {
 			zap.String("path", override), zap.String("allowedRoot", MountedTokenRoot))
 		return "", ErrNoMountedToken
 	}
-	return resolved, nil
+	// Return the path as given, not the resolved one: kubelet rotates a projected token by
+	// swapping a timestamped directory behind the ..data symlink and deleting the old one, so a
+	// resolved path stops existing after the first rotation.
+	return cleaned, nil
 }
 
 // Token reads the mounted JWT and returns it as an oauth2.Token.

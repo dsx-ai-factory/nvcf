@@ -293,3 +293,59 @@ func TestParseJWTExpiry_PaddingVariants(t *testing.T) {
 		})
 	}
 }
+
+// TestMountedJWTTokenSource_Token_KubeletAtomicRotation reproduces how kubelet rotates a projected
+// token: token -> ..data/token, ..data -> ..<timestamp>, and a rotation points ..data at a new
+// timestamped directory and deletes the old one.
+func TestMountedJWTTokenSource_Token_KubeletAtomicRotation(t *testing.T) {
+	root := useTempMountRoot(t)
+	writeVersion := func(dir string, exp int64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "token"), []byte(buildFakeJWT(exp)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapData := func(dir string) {
+		t.Helper()
+		tmp := filepath.Join(root, "..data_tmp")
+		if err := os.Symlink(dir, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(root, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exp1 := time.Now().Add(10 * time.Minute).Unix()
+	writeVersion("..2026_11_27_18_08_45.1", exp1)
+	swapData("..2026_11_27_18_08_45.1")
+	if err := os.Symlink(filepath.Join("..data", "token"), filepath.Join(root, "token")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(MountedTokenPathEnvKey, filepath.Join(root, "token"))
+
+	src, err := NewMountedJWTSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := src.Token(); err != nil || tok.Expiry.Unix() != exp1 {
+		t.Fatalf("first read: tok=%v err=%v", tok, err)
+	}
+
+	exp2 := time.Now().Add(25 * time.Minute).Unix()
+	writeVersion("..2026_11_27_18_20_45.2", exp2)
+	swapData("..2026_11_27_18_20_45.2")
+	if err := os.RemoveAll(filepath.Join(root, "..2026_11_27_18_08_45.1")); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := src.Token()
+	if err != nil {
+		t.Fatalf("read after rotation: %v", err)
+	}
+	if tok.Expiry.Unix() != exp2 {
+		t.Errorf("Expiry after rotation = %v, want %v", tok.Expiry, time.Unix(exp2, 0))
+	}
+}
