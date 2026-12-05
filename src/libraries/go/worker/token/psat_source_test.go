@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -277,19 +276,174 @@ func TestParseJWTExpiry_BadFormat(t *testing.T) {
 	}
 }
 
-// Exercise that the JSON payload round-trips cleanly (regression for padding issues).
+// TestParseJWTExpiry_PaddingVariants varies the payload length so its base64url encoding
+// ends on every padding boundary, and checks the expiry is parsed each time.
 func TestParseJWTExpiry_PaddingVariants(t *testing.T) {
 	exp := time.Now().Add(time.Hour).Unix()
-	for _, pad := range []string{"", "a", "ab", "abc"} {
-		t.Run("pad="+pad, func(t *testing.T) {
-			claims := map[string]int64{"exp": exp}
-			b, _ := json.Marshal(claims)
-			payload := base64.RawURLEncoding.EncodeToString(b)
-			jwtStr := "hdr." + payload + ".sig"
-			// Inject a suffix to vary the part count (exercises structural validation).
-			jwtStr = strings.Replace(jwtStr, ".sig", pad+".sig", 1)
-			// Must not panic; errors are acceptable for structurally invalid input.
-			_, _ = parseJWTExpiry(jwtStr)
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	seen := map[int]bool{}
+	for _, filler := range []string{"", "a", "ab", "abc"} {
+		t.Run("filler="+filler, func(t *testing.T) {
+			b, err := json.Marshal(map[string]interface{}{"exp": exp, "filler": filler})
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen[len(b)%3] = true
+			jwtStr := header + "." + base64.RawURLEncoding.EncodeToString(b) + ".sig"
+			got, err := parseJWTExpiry(jwtStr)
+			if err != nil {
+				t.Fatalf("parseJWTExpiry: %v", err)
+			}
+			if got.Unix() != exp {
+				t.Errorf("expiry = %d, want %d", got.Unix(), exp)
+			}
 		})
+	}
+	if len(seen) != 3 {
+		t.Errorf("payload lengths covered %d of 3 base64 padding cases", len(seen))
+	}
+}
+
+// TestParseJWTExpiry_RejectsInvalidJWS checks compact JWS syntax: content with a valid payload
+// but a malformed header or signature segment is not a JWT.
+func TestParseJWTExpiry_RejectsInvalidJWS(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	payload := base64.RawURLEncoding.EncodeToString(
+		[]byte(fmt.Sprintf(`{"exp":%d}`, time.Now().Add(time.Hour).Unix())))
+	cases := map[string]string{
+		"header not base64url":    "!." + payload + ".sig",
+		"signature not base64url": header + "." + payload + ".!",
+		"both invalid":            "!." + payload + ".!",
+		"empty header":            "." + payload + ".sig",
+		"empty signature":         header + "." + payload + ".",
+		"header not JSON":         base64.RawURLEncoding.EncodeToString([]byte("hdr")) + "." + payload + ".sig",
+		"header JSON null":        base64.RawURLEncoding.EncodeToString([]byte("null")) + "." + payload + ".sig",
+		"header JSON array":       base64.RawURLEncoding.EncodeToString([]byte("[]")) + "." + payload + ".sig",
+		"newline in header":       header[:4] + "\n" + header[4:] + "." + payload + ".sig",
+		"CR in payload":           header + "." + payload[:4] + "\r" + payload[4:] + ".sig",
+		"newline in signature":    header + "." + payload + ".si\ng",
+		"padded signature":        header + "." + payload + ".c2ln==",
+	}
+	for name, jwtStr := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseJWTExpiry(jwtStr); err == nil {
+				t.Errorf("parseJWTExpiry(%q) succeeded, want an error", jwtStr)
+			}
+		})
+	}
+}
+
+// TestNewMountedJWTSource_InvalidJWSIsNotMounted checks that a mounted file whose payload has
+// an exp claim but whose header and signature are not base64url is treated as not mounted,
+// so the bootstrap credential is kept.
+func TestNewMountedJWTSource_InvalidJWSIsNotMounted(t *testing.T) {
+	root := useTempMountRoot(t)
+	path := filepath.Join(root, "token")
+	if err := os.WriteFile(path, []byte("!.eyJleHAiOjIwMDAwMDAwMDB9.!"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(MountedTokenPathEnvKey, path)
+	if _, err := NewMountedJWTSource(); !errors.Is(err, ErrNoMountedToken) {
+		t.Errorf("expected ErrNoMountedToken for invalid JWS syntax, got %v", err)
+	}
+}
+
+// TestMountedJWTTokenSource_Token_KubeletAtomicRotation reproduces how kubelet rotates a projected
+// token: token -> ..data/token, ..data -> ..<timestamp>, and a rotation points ..data at a new
+// timestamped directory and deletes the old one.
+func TestMountedJWTTokenSource_Token_KubeletAtomicRotation(t *testing.T) {
+	root := useTempMountRoot(t)
+	writeVersion := func(dir string, exp int64) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "token"), []byte(buildFakeJWT(exp)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapData := func(dir string) {
+		t.Helper()
+		tmp := filepath.Join(root, "..data_tmp")
+		if err := os.Symlink(dir, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(root, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exp1 := time.Now().Add(10 * time.Minute).Unix()
+	writeVersion("..2026_11_27_18_08_45.1", exp1)
+	swapData("..2026_11_27_18_08_45.1")
+	if err := os.Symlink(filepath.Join("..data", "token"), filepath.Join(root, "token")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(MountedTokenPathEnvKey, filepath.Join(root, "token"))
+
+	src, err := NewMountedJWTSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := src.Token(); err != nil || tok.Expiry.Unix() != exp1 {
+		t.Fatalf("first read: tok=%v err=%v", tok, err)
+	}
+
+	exp2 := time.Now().Add(25 * time.Minute).Unix()
+	writeVersion("..2026_11_27_18_20_45.2", exp2)
+	swapData("..2026_11_27_18_20_45.2")
+	if err := os.RemoveAll(filepath.Join(root, "..2026_11_27_18_08_45.1")); err != nil {
+		t.Fatal(err)
+	}
+
+	tok, err := src.Token()
+	if err != nil {
+		t.Fatalf("read after rotation: %v", err)
+	}
+	if tok.Expiry.Unix() != exp2 {
+		t.Errorf("Expiry after rotation = %v, want %v", tok.Expiry, time.Unix(exp2, 0))
+	}
+}
+
+// TestMountedJWTTokenSource_Token_RejectsLinkRepointedOutsideRoot checks the root containment on
+// every read: a link that passed the check at construction and is later repointed outside
+// MountedTokenRoot must not be read.
+func TestMountedJWTTokenSource_Token_RejectsLinkRepointedOutsideRoot(t *testing.T) {
+	root := useTempMountRoot(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	inside := filepath.Join(root, "..data")
+	if err := os.MkdirAll(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inside, "token"), []byte(buildFakeJWT(exp)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "token")
+	if err := os.Symlink(filepath.Join(inside, "token"), link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(MountedTokenPathEnvKey, link)
+
+	src, err := NewMountedJWTSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.Token(); err != nil {
+		t.Fatalf("read inside the root: %v", err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(outside, []byte(buildFakeJWT(exp)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(root, "token_tmp")
+	if err := os.Symlink(outside, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := src.Token(); !errors.Is(err, errMountedTokenOutsideRoot) {
+		t.Fatalf("Token() after repointing outside the root: err = %v, want errMountedTokenOutsideRoot", err)
 	}
 }

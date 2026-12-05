@@ -47,7 +47,7 @@ func SelectMountedToken(provider TokenSourceSetter, apiFqdn string, service stri
 	}
 	apiUrl, err := utils.PortSafeUrl(apiFqdn)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("parse %s endpoint %q: %w", service, apiFqdn, err)
 	}
 	if apiUrl.Scheme != "https" {
 		return false, fmt.Errorf("mounted JWT requires TLS but %s endpoint %q is not https", service, apiFqdn)

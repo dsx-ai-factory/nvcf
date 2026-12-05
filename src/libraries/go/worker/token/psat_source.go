@@ -47,6 +47,9 @@ var MountedTokenRoot = "/var/run/secrets/tokens/"
 // Callers should fall back to the bootstrap token.
 var ErrNoMountedToken = errors.New("no mounted JWT token available")
 
+// errMountedTokenOutsideRoot reports a mounted JWT path that resolves outside MountedTokenRoot.
+var errMountedTokenOutsideRoot = errors.New("mounted JWT path resolves outside the allowed directory")
+
 // MountedJWTTokenSource reads a projected ServiceAccount Token (PSAT) from a fixed mount
 // path. It implements oauth2.TokenSource.
 //
@@ -54,13 +57,17 @@ var ErrNoMountedToken = errors.New("no mounted JWT token available")
 // picked up automatically without a process restart.
 type MountedJWTTokenSource struct {
 	path string
+	// checkRoot is set for an overridden path, which must resolve under MountedTokenRoot on every
+	// read, not only at construction: its symlinks can be repointed later.
+	checkRoot bool
 }
 
 // NewMountedJWTSource returns a MountedJWTTokenSource for the mounted JWT, or
 // ErrNoMountedToken when none is usable. Any other error is an I/O failure on an
 // otherwise valid path and should not be treated as "no token mounted".
 func NewMountedJWTSource() (*MountedJWTTokenSource, error) {
-	path, err := resolveMountedTokenPath(os.Getenv(MountedTokenPathEnvKey))
+	override := os.Getenv(MountedTokenPathEnvKey)
+	path, err := resolveMountedTokenPath(override)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +90,7 @@ func NewMountedJWTSource() (*MountedJWTTokenSource, error) {
 			zap.String("path", path), zap.Error(err))
 		return nil, ErrNoMountedToken
 	}
-	return &MountedJWTTokenSource{path: path}, nil
+	return &MountedJWTTokenSource{path: path, checkRoot: override != ""}, nil
 }
 
 // resolveMountedTokenPath returns the path to read, enforcing that any override stays
@@ -93,7 +100,24 @@ func resolveMountedTokenPath(override string) (string, error) {
 		return DefaultMountedTokenPath, nil
 	}
 	cleaned := filepath.Clean(override)
-	resolved, err := filepath.EvalSymlinks(cleaned)
+	if _, err := resolveUnderRoot(cleaned); err != nil {
+		if errors.Is(err, errMountedTokenOutsideRoot) {
+			zap.L().Warn("ignoring mounted token path outside the allowed directory",
+				zap.String("path", override), zap.String("allowedRoot", MountedTokenRoot))
+			return "", ErrNoMountedToken
+		}
+		return "", err
+	}
+	// Return the path as given, not the resolved one: kubelet rotates a projected token by
+	// swapping a timestamped directory behind the ..data symlink and deleting the old one, so a
+	// resolved path stops existing after the first rotation.
+	return cleaned, nil
+}
+
+// resolveUnderRoot resolves the symlinks in path and returns the result when it lies under
+// MountedTokenRoot, or errMountedTokenOutsideRoot when it does not.
+func resolveUnderRoot(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", ErrNoMountedToken
@@ -105,18 +129,39 @@ func resolveMountedTokenPath(override string) (string, error) {
 		root = filepath.Clean(MountedTokenRoot)
 	}
 	if !strings.HasPrefix(resolved, strings.TrimSuffix(root, "/")+"/") {
-		zap.L().Warn("ignoring mounted token path outside the allowed directory",
-			zap.String("path", override), zap.String("allowedRoot", MountedTokenRoot))
-		return "", ErrNoMountedToken
+		return "", errMountedTokenOutsideRoot
 	}
 	return resolved, nil
+}
+
+// readMountedToken reads the mounted JWT. For an overridden path it reads the symlink-resolved
+// file after checking it lies under MountedTokenRoot, and resolves once more if a kubelet
+// rotation deleted that file between the two steps.
+func (s *MountedJWTTokenSource) readMountedToken() ([]byte, error) {
+	if !s.checkRoot {
+		return os.ReadFile(s.path)
+	}
+	var raw []byte
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		var resolved string
+		resolved, err = resolveUnderRoot(s.path)
+		if err != nil {
+			return nil, err
+		}
+		raw, err = os.ReadFile(resolved)
+		if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	return raw, err
 }
 
 // Token reads the mounted JWT and returns it as an oauth2.Token.
 // The expiry is parsed from the JWT exp claim so the token source signals
 // rotation at the right time. Content that is not a JWT is an error.
 func (s *MountedJWTTokenSource) Token() (*oauth2.Token, error) {
-	raw, err := os.ReadFile(s.path)
+	raw, err := s.readMountedToken()
 	if err != nil {
 		return nil, fmt.Errorf("read mounted JWT: %w", err)
 	}
@@ -133,11 +178,36 @@ func (s *MountedJWTTokenSource) Token() (*oauth2.Token, error) {
 	}, nil
 }
 
-// parseJWTExpiry extracts the exp claim from a JWT without verifying the signature.
+// parseJWTExpiry checks compact JWS syntax and extracts the exp claim without verifying the
+// signature: three base64url segments (no padding, CR or LF; header and signature non-empty), a
+// JSON object header and a payload with exp.
 func parseJWTExpiry(jwtStr string) (time.Time, error) {
 	parts := strings.Split(jwtStr, ".")
 	if len(parts) != 3 {
 		return time.Time{}, fmt.Errorf("not a JWT: expected 3 parts, got %d", len(parts))
+	}
+	// The base64 decoder skips CR and LF, so check the alphabet before decoding.
+	for _, part := range parts {
+		if !isBase64URL(part) {
+			return time.Time{}, errors.New("not a JWT: segment is not base64url")
+		}
+	}
+	header, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return time.Time{}, fmt.Errorf("decode JWT header: %w", err)
+	}
+	var headerFields map[string]json.RawMessage
+	if err := json.Unmarshal(header, &headerFields); err != nil {
+		return time.Time{}, fmt.Errorf("unmarshal JWT header: %w", err)
+	}
+	if headerFields == nil {
+		return time.Time{}, errors.New("JWT header is not a JSON object")
+	}
+	if parts[0] == "" || parts[2] == "" {
+		return time.Time{}, errors.New("JWT has an empty header or signature")
+	}
+	if _, err := base64.RawURLEncoding.DecodeString(parts[2]); err != nil {
+		return time.Time{}, fmt.Errorf("decode JWT signature: %w", err)
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -153,4 +223,16 @@ func parseJWTExpiry(jwtStr string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("JWT has no exp claim")
 	}
 	return time.Unix(claims.Exp, 0), nil
+}
+
+// isBase64URL reports whether s uses only the unpadded base64url alphabet.
+func isBase64URL(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }

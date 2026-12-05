@@ -97,6 +97,18 @@ type Client struct {
 	CurrentNatsConsumer    atomic.Pointer[consumer.GlobalNatsConsumer]
 }
 
+// errNatsTokenModeWithMountedToken is returned when a mounted ServiceAccount token is selected
+// but no NATS nkey seed was provided, which is what NATS token mode (nats.workerAuth: token) does.
+var errNatsTokenModeWithMountedToken = errors.New("a mounted ServiceAccount token (delegated worker token) " +
+	"requires NATS nkey authentication, but no NKEY_SEED was provided: NATS token mode " +
+	"(nats.workerAuth: token) is not supported with delegated worker tokens; " +
+	"set nats.workerAuth to nkey so workers receive NKEY_SEED")
+
+// DelegatedToken reports whether the client authenticates with a mounted projected ServiceAccount token. Callers that
+// attach NvcfTokenProvider to their own gRPC calls pass it to auth.GrpcTokenFromSource, so the token is only sent over
+// TLS.
+func (c *Client) DelegatedToken() bool { return c.delegatedToken }
+
 // ClientOption customizes CreateClient.
 type ClientOption func(*clientOptions)
 
@@ -118,17 +130,12 @@ func CreateClient(nvcfFqdn string, nvcfFqdnNats *string, nvcfWorkerToken string,
 		opt(&options)
 	}
 
-	workerClient, err := createWorkerClient(nvcfFqdn, nvcfClientTimeout)
-	if err != nil {
-		return nil, err
-	}
-
 	nvcfToken := &oauth2.Token{
 		AccessToken: nvcfWorkerToken,
 	}
 
 	// By design, NVCA and newt will always mount sharedConfigDir in the worker spec
-	_, err = os.Stat(sharedConfigDir)
+	_, err := os.Stat(sharedConfigDir)
 	if errors.Is(err, os.ErrNotExist) {
 		// Support local dev and Slurm cluster environments where the dirs might need to be created
 		zap.L().Warn("couldn't find directory, assuming it is not mounted via cluster agent. Attempting to create", zap.String("sharedConfigDir", sharedConfigDir))
@@ -157,6 +164,18 @@ func CreateClient(nvcfFqdn string, nvcfFqdnNats *string, nvcfWorkerToken string,
 	// Prefer a mounted projected ServiceAccount Token (PSAT) over the bootstrap token
 	// when running on a self-hosted cluster with worker identity enabled.
 	delegatedToken, err := token.SelectMountedToken(tokenProvider, nvcfFqdn, "NVCF")
+	if err != nil {
+		return nil, err
+	}
+	// Without an nkey, NATS logs in with the token from tokenProvider. Never send the mounted
+	// token there: the NATS connection may be plaintext and the NATS auth callout accepts only
+	// NVCF-issued worker tokens. NATS token mode and a mounted token are mutually exclusive.
+	if delegatedToken && nvcfFqdnNats != nil && nkeySeed == nil {
+		return nil, errNatsTokenModeWithMountedToken
+	}
+
+	// Dial only after the checks above so a refused configuration leaves no gRPC connection behind.
+	workerClient, err := createWorkerClient(nvcfFqdn, nvcfClientTimeout)
 	if err != nil {
 		return nil, err
 	}

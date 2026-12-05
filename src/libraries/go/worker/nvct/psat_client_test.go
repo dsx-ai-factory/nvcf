@@ -20,13 +20,18 @@ package nvct
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+
+	pb "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/proto/nvct"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/test/testutils"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/token"
 )
@@ -40,8 +45,9 @@ func fakePSAT(exp int64) string {
 	return header + "." + claims + ".fakesig"
 }
 
-// mountPSAT writes a JWT under a temporary allowed root and points the env var at it.
-func mountPSAT(t *testing.T) string {
+// useTempMountRoot points token.MountedTokenRoot at a fresh temporary directory for the test
+// and returns it, so mounted-token overrides pass the root check.
+func useTempMountRoot(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -50,6 +56,13 @@ func mountPSAT(t *testing.T) string {
 	old := token.MountedTokenRoot
 	token.MountedTokenRoot = root + "/"
 	t.Cleanup(func() { token.MountedTokenRoot = old })
+	return root
+}
+
+// mountPSAT writes a JWT under a temporary allowed root and points the env var at it.
+func mountPSAT(t *testing.T) string {
+	t.Helper()
+	root := useTempMountRoot(t)
 	jwt := fakePSAT(time.Now().Add(15 * time.Minute).Unix())
 	path := filepath.Join(root, "token")
 	if err := os.WriteFile(path, []byte(jwt), 0600); err != nil {
@@ -69,7 +82,7 @@ func bootstrapJWT(t *testing.T) string {
 }
 
 func TestCreateClient_NoMountedJWT_UsesBootstrap(t *testing.T) {
-	t.Setenv(token.MountedTokenPathEnvKey, filepath.Join(t.TempDir(), "absent"))
+	t.Setenv(token.MountedTokenPathEnvKey, filepath.Join(useTempMountRoot(t), "absent"))
 	bootstrap := bootstrapJWT(t)
 
 	c, err := CreateClient(nvctFQDN, bootstrap, instanceId, taskId, instanceType, DefaultNvctClientTimeout, t.TempDir())
@@ -134,11 +147,17 @@ func TestStartWorkerTokenRefresher_DelegatedTokenIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var refreshCalls atomic.Int32
+	c.Client = countingRefreshClient{calls: &refreshCalls}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	c.StartWorkerTokenRefresher(ctx, false)
+	// The refresher asks for a token as soon as it starts, so a missing guard shows up here.
 	time.Sleep(500 * time.Millisecond)
+	if n := refreshCalls.Load(); n != 0 {
+		t.Errorf("refresher called NVCT RefreshToken %d times on the delegated path", n)
+	}
 
 	tok, err := c.NvctTokenProvider.Token()
 	if err != nil {
@@ -149,5 +168,44 @@ func TestStartWorkerTokenRefresher_DelegatedTokenIsNoop(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(c.sharedConfigDir, cachedNvctTokenFilename)); !os.IsNotExist(statErr) {
 		t.Error("no token may be persisted on the delegated path")
+	}
+}
+
+// countingRefreshClient counts RefreshToken calls and fails each one.
+type countingRefreshClient struct {
+	pb.WorkerClient
+	calls *atomic.Int32
+}
+
+func (c countingRefreshClient) RefreshToken(context.Context, *pb.RefreshTokenRequest, ...grpc.CallOption) (*pb.RefreshTokenResponse, error) {
+	c.calls.Add(1)
+	return nil, errors.New("unexpected RefreshToken call")
+}
+
+// streamCredsRecorder records whether SendResultMetadata got credentials that require TLS.
+type streamCredsRecorder struct {
+	pb.WorkerClient
+	requireTLS *[]bool
+}
+
+func (r streamCredsRecorder) SendResultMetadata(_ context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[pb.ResultMetadataRequest, pb.ResultMetadataResponse], error) {
+	for _, opt := range opts {
+		if creds, ok := opt.(grpc.PerRPCCredsCallOption); ok {
+			*r.requireTLS = append(*r.requireTLS, creds.Creds.RequireTransportSecurity())
+		}
+	}
+	return nil, errors.New("recorded")
+}
+
+func TestStreamingClient_PassesRequireTLSToTheStream(t *testing.T) {
+	for _, requireTLS := range []bool{true, false} {
+		var got []bool
+		c := NewStreamingClient(context.Background(), streamCredsRecorder{requireTLS: &got}, nil, requireTLS)
+		if _, err := c.getStreamer(context.Background()); err == nil {
+			t.Fatal("expected the recorder's error")
+		}
+		if len(got) != 1 || got[0] != requireTLS {
+			t.Errorf("requireTLS=%v: stream credentials require TLS = %v", requireTLS, got)
+		}
 	}
 }

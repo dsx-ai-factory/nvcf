@@ -46,7 +46,7 @@ func (w *NVCFWorker) getValidLargeResponseUrl(ctx context.Context, work *pb.Work
 		RequestId:         work.RequestId,
 		FunctionId:        w.config.FunctionId,
 		FunctionVersionId: w.config.FunctionVersionId,
-	}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
+	}, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider, w.nvcfClient.DelegatedToken()))
 	if err != nil {
 		return "", err
 	}
@@ -67,7 +67,7 @@ func (w *NVCFWorker) getValidAssets(ctx context.Context, work *pb.WorkerInvokeFu
 	group, ctx := errgroup.WithContext(ctx)
 
 	refreshedInputAssets := make([]*pb.InputAssetReference, 0, len(work.InputAssetReference))
-	requestStream, err := client.RefreshAssetDownloadCredentials(ctx, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider))
+	requestStream, err := client.RefreshAssetDownloadCredentials(ctx, auth.GrpcTokenFromSource(w.nvcfClient.NvcfTokenProvider, w.nvcfClient.DelegatedToken()))
 	if err != nil {
 		return nil, err
 	}

@@ -327,6 +327,7 @@ func (w *NVCTWorker) Run(ctx context.Context, withHttpServer bool) error {
 		ctx,
 		w.nvctClient.Client,
 		w.nvctClient.NvctTokenProvider,
+		w.nvctClient.DelegatedToken(),
 	)
 	w.streamingClient = streamingClient
 	defer utils.ClosePreservingError(&err, streamingClient)

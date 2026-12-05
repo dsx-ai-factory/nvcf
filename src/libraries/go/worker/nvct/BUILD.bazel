@@ -50,6 +50,7 @@ go_test(
     srcs = [
         "client_test.go",
         "coverage_test.go",
+        "psat_client_test.go",
     ],
     embed = [":nvct"],
     visibility = ["//visibility:public"],
