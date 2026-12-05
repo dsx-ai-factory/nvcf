@@ -60,6 +60,7 @@ test:
 	@tests/ha-value-wiring.sh
 	@tests/ha-chart-render.sh
 	@tests/worker-callback-proxy-wiring.sh
+	@tests/delegated-worker-tokens.sh
 
 test-published-charts:
 	@: "$${NVCF_PUBLISHED_CHART_REGISTRY:?NVCF_PUBLISHED_CHART_REGISTRY is required}"
@@ -70,7 +71,6 @@ test-published-charts:
 	@tests/state-metrics-chart-contract.sh
 	@tests/state-metrics-published-network-policy.sh
 	@tests/cassandra-autoscaler-published-compatibility.sh
-	@tests/delegated-worker-tokens.sh
 
 test-state-metrics-published-network-policy:
 	@tests/state-metrics-published-network-policy.sh

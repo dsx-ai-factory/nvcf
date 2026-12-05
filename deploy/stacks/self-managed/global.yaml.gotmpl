@@ -931,6 +931,21 @@ natsAuthCalloutService:
 {{- $llmRequestRouterWorkerAddress := dig "llmRequestRouterAddress" "" $workerEndpoints | trim | default $llmRequestRouterDefaultAddress }}
 {{- $llmRequestRouterWorkerAuthority := $llmRequestRouterWorkerAddress }}
 {{- $delegatedWorkerTokensEnabled := dig "security" "delegatedWorkerTokens" "enabled" false .Values }}
+{{- /* Workers present their mounted delegated token only over TLS, so the worker-facing NVCF API gRPC endpoint must be
+       https. Without it every Helm function worker fails at startup; refuse to render instead. */}}
+{{- if and $delegatedWorkerTokensEnabled (not (hasPrefix "https://" ($nvcfWorkerGrpcServiceURL | toString | trim))) }}
+{{- fail "security.delegatedWorkerTokens.enabled requires global.workerEndpoints.nvcfGrpcServiceURL to be an https:// URL: workers present their mounted token only over TLS. Route the NVCF API worker gRPC through an HTTPS listener (ingress.gatewayApi.routes.nvcfApi.grpc) and give the compute plane the CA that signs it (global.nvcaOperator.agent.workerCallbackCaPem). grpc-proxy follows this URL unless grpcproxy.nvcfGrpcServiceURL is set" }}
+{{- end }}
+{{- /* NVCT task workers present the same token. An empty NVCT URL keeps the NVCT service default, so check it only when
+       set. */}}
+{{- if and $delegatedWorkerTokensEnabled $nvctWorkerGrpcServiceURL (not (hasPrefix "https://" ($nvctWorkerGrpcServiceURL | toString | trim))) }}
+{{- fail "security.delegatedWorkerTokens.enabled requires global.workerEndpoints.nvctGrpcServiceURL, when set, to be an https:// URL: task workers present their mounted token only over TLS. Route the NVCT API worker gRPC through an HTTPS listener (ingress.gatewayApi.routes.nvctApi.grpc) and give the compute plane the CA that signs it (global.nvcaOperator.agent.workerCallbackCaPem)" }}
+{{- end }}
+{{- /* In token mode the NATS auth callout forwards each worker's token to the NVCF API webhook. A mounted delegated
+       token must not cross that hop in plaintext either. */}}
+{{- if and $delegatedWorkerTokensEnabled (eq $natsWorkerAuth "token") (not (hasPrefix "https://" ($natsWorkerWebhookUrl | trim))) }}
+{{- fail "security.delegatedWorkerTokens.enabled with nats.workerAuth token requires nats.authCallout.workerTokenAuth.webhookUrl to be an https:// URL: the auth callout forwards each worker's mounted token to it. Use nats.workerAuth nkey, or serve the NVCF API webhook over HTTPS" }}
+{{- end }}
 {{- $llmRequestRouterDNSAddressPattern := `^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*:[0-9]{1,5}$` }}
 {{- if hasPrefix "https://" $llmRequestRouterWorkerAuthority }}
 {{- $llmRequestRouterWorkerAuthority = trimPrefix "https://" $llmRequestRouterWorkerAuthority }}
@@ -1064,7 +1079,9 @@ natsAuthCalloutService:
 {{- if $llmEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "llm" (dict "request-router" (dict "worker-address" $llmRequestRouterWorkerAddress)) }}
 {{- end }}
+{{- if $delegatedWorkerTokensEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "worker" (dict "delegated-token" (dict "enabled" $delegatedWorkerTokensEnabled)) }}
+{{- end }}
 {{- if $stackNvcfRemoteConfig }}
 {{- $_ := set $stackApiRemoteConfigData "nvcf" $stackNvcfRemoteConfig }}
 {{- end }}
@@ -1223,6 +1240,21 @@ api:
   {{- $_ := set $apiEnv "NVCF_NATS_REPLICAS" . }}
   {{- end }}
   {{- $apiEnv = mergeOverwrite $apiEnv $renderedApiEnv }}
+  {{- /* api.env can override the worker endpoint the API advertises, so check the merged value too. */}}
+  {{- if and $delegatedWorkerTokensEnabled (not (hasPrefix "https://" (dig "NVCF_GLOBAL_FQDN_GRPC" "" $apiEnv | toString | trim))) }}
+  {{- fail "security.delegatedWorkerTokens.enabled requires the NVCF API worker gRPC endpoint to be an https:// URL, but api.env.NVCF_GLOBAL_FQDN_GRPC overrides global.workerEndpoints.nvcfGrpcServiceURL with a non-https value: workers present their mounted token only over TLS" }}
+  {{- end }}
+  {{- /* In token mode the worker also logs in to NATS with its mounted token, so every worker NATS URL the API
+         advertises must be TLS. An empty value keeps the in-cluster plaintext NATS default. Workers refuse a plaintext
+         URL at startup; refuse to render instead. The merged value covers an api.env override. */}}
+  {{- if and $delegatedWorkerTokensEnabled (eq $natsWorkerAuth "token") }}
+  {{- range splitList "," (dig "NVCF_NATS_WORKER_URL" "" $apiEnv | toString) }}
+  {{- $u := . | trim | lower }}
+  {{- if not (or (hasPrefix "tls://" $u) (hasPrefix "wss://" $u)) }}
+  {{- fail "security.delegatedWorkerTokens.enabled with nats.workerAuth token requires the worker NATS URL (global.workerEndpoints.nvcfNatsServiceURL, or api.env.NVCF_NATS_WORKER_URL) to list only tls:// or wss:// URLs: workers send their mounted token to NATS. Use nats.workerAuth nkey, or give workers a TLS NATS URL" }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   env:
     {{- toYaml $apiEnv | nindent 4 }}
   {{- with dig "api" "podAnnotations" dict .Values }}
