@@ -15,7 +15,10 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // A pod replaced after failing under the library leaves on its record
@@ -208,5 +211,192 @@ func TestFailedRunLogOptions(t *testing.T) {
 		if o.Container != "inference" || *o.TailLines != gpushareLogTailLines {
 			t.Errorf("%s: options %+v", name, o)
 		}
+	}
+}
+
+// The first failed run under the library is the one that says why: by the
+// time the pod is replaced the kubelet keeps only the last run's log, and
+// in a gang that run often fails only because a peer restarted. Its log
+// tail goes to the agent's log at the first failure, once per pod.
+func TestConsiderGPUShareFailure_LogsTheFirstFailedRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod) // the pod's next event: not logged again
+	if n := strings.Count(agentLog.String(), "the first failed run's log under the library"); n != 1 {
+		t.Fatalf("first failed run logged %d times, want 1:\n%s", n, agentLog.String())
+	}
+	if !strings.Contains(agentLog.String(), "fake logs") {
+		t.Errorf("no log tail:\n%s", agentLog.String())
+	}
+	if cm, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(fnKey(t, a)), metav1.GetOptions{}); err == nil && cm.Data[groupGPUShareEvidenceKey] != "" {
+		t.Error("one failure marked the configuration")
+	}
+	if _, err := cs.CoreV1().Pods("fn").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		t.Errorf("one failure replaced the pod: %v", err)
+	}
+}
+
+// A pod without the library is not the library's: its first failure is
+// not logged.
+func TestConsiderGPUShareFailure_NoFirstRunLogWithoutTheLibrary(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(agentLog.String(), "first failed run") {
+		t.Errorf("logged a pod without the library:\n%s", agentLog.String())
+	}
+}
+
+// The first failed run is the first run that failed, not the first
+// restart: a run that failed after one that exited zero is still the first
+// failure. Any second failure is not.
+func TestFirstFailedRun(t *testing.T) {
+	failed := &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}
+	exitedZero := &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	for name, tc := range map[string]struct {
+		restarts  int32
+		last, cur *corev1.ContainerStateTerminated
+		want      bool
+	}{
+		"failed once, restarted":              {1, failed, nil, true},
+		"failed once, not restarted":          {0, nil, failed, true},
+		"failed after a run that exited zero": {1, exitedZero, failed, true},
+		"failed twice":                        {1, failed, failed, false},
+		"failed after two restarts":           {2, failed, nil, false},
+		"failed after an unknown earlier run": {1, nil, failed, false},
+		"failed third run after a zero exit":  {2, exitedZero, failed, false},
+		"only exited zero":                    {1, exitedZero, nil, false},
+	} {
+		pod := enginePod(0)
+		st := corev1.ContainerStatus{Name: "engine", RestartCount: tc.restarts, State: waiting}
+		if tc.last != nil {
+			st.LastTerminationState = corev1.ContainerState{Terminated: tc.last}
+		}
+		if tc.cur != nil {
+			st.State = corev1.ContainerState{Terminated: tc.cur}
+		}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{st}
+		if _, _, got := firstFailedRun(pod); got != tc.want {
+			t.Errorf("%s: firstFailedRun = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// logReads records the options of every log read on cs and, on the first
+// one, sets the engine container's restart count to restartTo (when >= 0):
+// the kubelet restarting it while the agent reads.
+func logReads(t *testing.T, cs *fake.Clientset, restartTo int32) *[]corev1.PodLogOptions {
+	t.Helper()
+	var reads []corev1.PodLogOptions
+	cs.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ga, ok := action.(k8stesting.GenericAction)
+		if !ok || action.GetSubresource() != "log" {
+			return false, nil, nil
+		}
+		reads = append(reads, *ga.GetValue().(*corev1.PodLogOptions))
+		if len(reads) == 1 && restartTo >= 0 {
+			gvr := corev1.SchemeGroupVersion.WithResource("pods")
+			obj, err := cs.Tracker().Get(gvr, "fn", "engine-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := obj.(*corev1.Pod).DeepCopy()
+			p.Status.ContainerStatuses[0].RestartCount = restartTo
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+			if err := cs.Tracker().Update(gvr, p, "fn"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	return &reads
+}
+
+// A log read names no run. When the failed run was the current one and the
+// container restarts during the read, that run is now the previous one: it
+// is read again, so the tail logged is the run's the pod showed.
+func TestLogFailedRunTail_RereadsAfterARestart(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, 1)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 2 || (*reads)[0].Previous || !(*reads)[1].Previous {
+		t.Fatalf("reads %+v, want current then previous", *reads)
+	}
+	if strings.Contains(agentLog.String(), "unverified") || !strings.Contains(agentLog.String(), "fake logs") {
+		t.Errorf("agent log:\n%s", agentLog.String())
+	}
+}
+
+// When the run read cannot be the one the pod showed (it was the previous
+// run and the container restarted again), the tail says so.
+func TestLogFailedRunTail_FlagsALaterRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, 2)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 1 || !(*reads)[0].Previous {
+		t.Fatalf("reads %+v, want one of the previous run", *reads)
+	}
+	if !strings.Contains(agentLog.String(), "may be a later run") {
+		t.Errorf("a later run's tail not flagged:\n%s", agentLog.String())
+	}
+}
+
+// With no restart during the read, the tail is logged once and unflagged.
+func TestLogFailedRunTail_NoRestartReadsOnce(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, -1)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 1 || strings.Contains(agentLog.String(), "unverified") {
+		t.Errorf("reads %+v, agent log:\n%s", *reads, agentLog.String())
 	}
 }
