@@ -145,8 +145,10 @@ capture the preflight refused (`criu_group.go` `recordRefusal`) and one whose ca
 | `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU, of a pod with a group record (a group's, a single-rank group's included); a restore of a checkpoint without one (no `nvsnap.io/criu-group` annotation) has no record to keep it on, and leaves only the agent's log |
 
 `restoreEvidence` is the last such restore's only: a later one, a stall included, replaces it, and a restore that
-serves afterwards leaves it in place. A restore whose pod is gone before its evidence is read records its failure with no
-evidence, and the earlier restore's `restoreEvidence` stays: compare the evidence's `pod` and its events' times with the
+serves afterward leaves it in place. A one-pod restore whose pod is gone before its evidence is read
+(`criu_auto_restore.go`, `podEvidence`) records its failure with no evidence, and the earlier restore's
+`restoreEvidence` stays; a group restore, and a restored pod that fails later (`restored_watch.go`), keep the evidence
+of the pods as they last saw them (`currentPods`), so it replaces the earlier one. In either case, compare the evidence's `pod` and its events' times with the
 record's `lastRestoreFailure`, `lastStall` or `reason` before taking it for the last failure, never as the state of the
 capture now.
 
@@ -154,7 +156,8 @@ Each is JSON of at most 48 KiB: the lead pod's last failed termination, its prob
 `PolicyViolation` events left out and counted in `policyEventsDropped`), and `logTails`: the last 50 lines (at most
 8 KiB) of up to 3 containers: the lead's GPU container always (failed or not), then containers that failed (other pods'
 GPU containers, then the lead's others), then other pods' GPU containers. Each tail's `run` says which run it is:
-`previous` (the failed run, when the container restarted) or `current` (the running or terminated run, read when the
+`previous` (the run before the current one: the failed run when the container failed, but for a container that has not
+failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or terminated run, read when the
 previous run's log is empty or unreadable). A `current` tail of a container that is running again is its new run, not
 the failure. A log that could not be read leaves its `error`. Secrets and tokens of known shapes in the log lines, the termination message and
 the events are `[REDACTED]` (`redactSecrets`, `internal/agent/gpushare_evidence.go`); a credential of another shape is
