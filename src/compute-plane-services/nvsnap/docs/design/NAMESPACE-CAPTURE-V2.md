@@ -7,9 +7,11 @@ SPDX-License-Identifier: Apache-2.0
 
 Status: being built behind `agent.namespaceCapture` (default off). The v1
 group capture path is unchanged with the flag off. Code:
-`internal/nscapture` (every decision), `internal/agent/ns_capture.go`
-(the capture and restore drivers), `internal/webhook/ns_capture.go`
-(admission).
+`internal/nscapture` (every decision, and the fake-cluster end-to-end
+tests), `internal/agent/ns_capture.go` (the capture and restore drivers).
+Not built yet: admission (the fingerprint stamp, the edge-only readiness
+gate and placeholder admission through the restore session); until it
+is, the flag must stay off on any cluster.
 
 All pods of a function namespace, except the platform's own, are captured
 together and restored together. Which pods are members, what slot each

@@ -36,6 +36,7 @@ go_test(
     name = "nscapture_test",
     srcs = [
         "capture_test.go",
+        "e2e_test.go",
         "engine_test.go",
         "fixtures_test.go",
         "nscapture_test.go",

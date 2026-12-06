@@ -42,6 +42,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -248,8 +249,10 @@ func nodeRefusalsHold(d map[string]string, now time.Time) bool {
 }
 
 // parseCRIUGroup reads a complete group record.
+// A record of any schema version is not one: v1 records carry none, and
+// namespace capture's (schemaVersion 2) are read by internal/nscapture.
 func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool) {
-	if !recordUsable(data) {
+	if _, versioned := data[nscapture.SchemaVersionKey]; versioned || !recordUsable(data) {
 		return webhook.CRIUGroup{}, false
 	}
 	if n, _ := strconv.Atoi(data["stalls"]); n >= criuGroupMaxStalls {

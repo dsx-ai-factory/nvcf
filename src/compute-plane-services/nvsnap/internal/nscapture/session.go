@@ -43,8 +43,12 @@ const (
 // Placeholder annotations: the record a pod restores from and the slot
 // (by index in the record) it holds.
 const (
+	// SessionAnnotation names the namespace capture record a placeholder
+	// was admitted to restore from, through its namespace's restore session.
 	SessionAnnotation = "nvsnap.io/ns-session"
-	SlotAnnotation    = "nvsnap.io/ns-slot"
+	// SlotAnnotation is the slot, by index in the record, a placeholder
+	// holds in its namespace's restore session.
+	SlotAnnotation = "nvsnap.io/ns-slot"
 )
 
 // SessionConfigMapPrefix names a namespace's session ConfigMap, kept in

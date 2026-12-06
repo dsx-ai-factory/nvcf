@@ -50,6 +50,7 @@ where the files column says.
 | `nvsnap.io/cache-volume` | `CacheVolumeAnnotation` (internal/webhook/cache_volume.go)<br>`cacheVolumeAnnotation` (internal/agent/modelvolume_controller.go) | Names the emptyDir volume holding the cache. |
 | `nvsnap.io/capture` | `CaptureLabel` (internal/webhook/mutate.go)<br>`DefaultCaptureLabel` (internal/rootfsonly/watcher.go)<br>`rootfsCaptureLabel` (internal/server/server.go) | Is the pod-label key the agent watches for capture candidates. |
 | `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go)<br>`writerHashAnnotation` (internal/checkpointstore/percapture_pvc.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
+| `nvsnap.io/capture-in-progress` | `CaptureInProgressAnnotation` (internal/nscapture/capture.go) | Marks a namespace while nvsnap captures it: the platform does not report its instance ready or route to it while it is set (the routing-gate contract). |
 | `nvsnap.io/capture-method` | `CaptureMethodAnnotation` (internal/webhook/criu_fallback.go) | Names how a pod of a CRIU cluster is captured when it is not by CRIU: "cachedir" for a fallback pod. |
 | `nvsnap.io/capture-settled` | inline: internal/capturehold/capturehold.go |  |
 | `nvsnap.io/checkpoint` | `railsAnnoCheckpoint` (internal/agent/rails_fetch.go) |  |
@@ -113,8 +114,8 @@ where the files column says.
 | `nvsnap.io/namespace` | `LabelNamespace` (internal/fnstatus/fnstatus.go)<br>`labelNamespace` (internal/checkpointstore/promoter_shared.go) |  |
 | `nvsnap.io/nixl-pause` | `NIXLPauseAnnotation` (internal/webhook/gpushare.go) | Opts a gpushare pod in to nixl-pause when it is "true" and webhook.nixlPause.enabled is on (default off; alone, the annotation does nothing). |
 | `nvsnap.io/ns-fingerprint` | `FingerprintAnnotation` (internal/nscapture/slot.go) | Stamps a member with the fingerprint of its spec as it was submitted, before any admission patch: the capture reads the stamp, since the running pod's spec carries the webhook's patches. |
-| `nvsnap.io/ns-session` | `SessionAnnotation` (internal/nscapture/session.go) |  |
-| `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) |  |
+| `nvsnap.io/ns-session` | `SessionAnnotation` (internal/nscapture/session.go) | Names the namespace capture record a placeholder was admitted to restore from, through its namespace's restore session. |
+| `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) | Is the slot, by index in the record, a placeholder holds in its namespace's restore session. |
 | `nvsnap.io/path` | `annPath` (internal/server/manifests.go) |  |
 | `nvsnap.io/per-capture` | inline: internal/checkpointstore/percapture_pvc.go, internal/checkpointstore/promoter_shared.go, internal/checkpointstore/promoter_snapshot.go |  |
 | `nvsnap.io/port` | `annPort` (internal/server/manifests.go) |  |
