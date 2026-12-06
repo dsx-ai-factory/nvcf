@@ -68,8 +68,10 @@ they have none: the rails `rdma_rail0..3` carry no GIDs there, and RDMA from the
 
 With `agent.rails.nicMode=resource` the rails pod requests the NICs as a worker does: the device-plugin resource
 `agent.rails.nicResource.name`, and the network attachment `agent.rails.nicResource.network` once per NIC in its
-`k8s.v1.cni.cncf.io/networks` annotation. It is not privileged and not on the host network; it keeps `IPC_LOCK`
-only, and nvstor-peer takes the NICs of its own network namespace (`--devices netns`).
+`k8s.v1.cni.cncf.io/networks` annotation. It is not privileged and not on the host network; its container adds
+`IPC_LOCK` and drops `NET_RAW`, and keeps the runtime's other default capabilities. nvstor-peer takes the NICs of its
+own network namespace: `--devices netns` is the default when `agent.rails.devices` is empty, and a value set there
+is passed instead to both serve and fetch, so a host device name there can keep a copy off the pod's NICs.
 
 How a worker on such a cluster gets its NICs (read on 2026-12-04 from a running decode worker):
 
@@ -117,10 +119,13 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   for the pod's VFs to have routable RoCE v2 addresses, and runs `nvstor-peer fetch` in the pod's network
   namespace. Nothing found in time, or the copy failing, ends the rails tier (the rails pods are not tried once a
   source has served): `EnsureLocal` goes on to the shared filesystem and the L2 volume when configured, then the
-  HTTP peers. A source node whose tenant pod is still starting is asked again for at most what the rails copy
-  would save over HTTP (`podSourceWait`: size / 5 GiB/s − size / 10 GiB/s, the measured single-source HTTP and
-  two-into-one-node rails rates, capped at 2 min); under 5 s it is asked once (a 50 GiB checkpoint is not waited
-  for, a 110 GiB one 11 s, 680 GB about 63 s).
+  HTTP peers. A source node whose tenant pod is still starting (not on the host network, which the source never
+  enters) is asked again for at most what the rails copy would save over HTTP (`podSourceWait`: size / 5 GiB/s −
+  size / 10 GiB/s, the measured single-source HTTP and two-into-one-node rails rates, capped at 2 min); at 5 s or
+  less it is asked once (a 50 GiB checkpoint is not waited for, a 110 GiB one 11 s, 680 GB about 63 s). That
+  budget bounds the asks after the first, 10 s apart or a quarter of the budget if shorter; the first ask is not
+  bounded by it and may take up to 85 s (`railsNetnsWait` + `railsNetnsServeReady` + 10 s) while a source starts
+  its server.
 - **Source.** The fetcher asks each source node's agent (`POST /v1/rails/pod-serve/{id}`, the agents' bearer
   token) for a server. That agent picks a pod on its node that is Ready (PodReady True) and is not a restore placeholder still
 restoring (`podRestoring`: a group placeholder keeps its network namespace locked until every member is restored,
