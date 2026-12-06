@@ -435,9 +435,11 @@ func railsNetnsEnv(secret string) []string {
 	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", railsPeerSecretEnv + "=" + secret}
 }
 
-// railsNetnsCommand builds the exec.Cmd of railsNetnsArgs. The caller
-// closes files once the command has started (startPinned).
-func (a *Agent) railsNetnsCommand(ctx context.Context, net railsProc, args []string) (*exec.Cmd, []*os.File, error) {
+// railsNetnsCommand builds the exec.Cmd of railsNetnsArgs. ctx bounds the
+// preparation (the rails-tools lookup); run bounds the process's life, and
+// may outlive ctx (a server outlives its request). The caller closes files
+// once the command has started (startPinned).
+func (a *Agent) railsNetnsCommand(ctx, run context.Context, net railsProc, args []string) (*exec.Cmd, []*os.File, error) {
 	// Read when needed, from the mounted Secret: never in the agent's own
 	// environment, where every process it starts would inherit it.
 	b, err := os.ReadFile(a.config.Rails.SecretFile)
@@ -453,7 +455,7 @@ func (a *Agent) railsNetnsCommand(ctx context.Context, net railsProc, args []str
 	if err != nil {
 		return nil, nil, err
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // fixed tool; the arguments are built here
+	cmd := exec.CommandContext(run, argv[0], argv[1:]...) //nolint:gosec // fixed tool; the arguments are built here
 	cmd.ExtraFiles = files
 	cmd.Env = railsNetnsEnv(secret)
 	// Gone with the agent: nothing keeps a copy or a server in a pod's
@@ -670,7 +672,7 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	// The copy is the pod's: it ends with the pod.
 	var gone atomic.Value
 	go a.stopWhenPodGone(fctx, pod.Namespace, pod.Name, pod.UID, func(why string) { gone.Store(why); fcancel() })
-	cmd, files, err := a.railsNetnsCommand(fctx, proc, args)
+	cmd, files, err := a.railsNetnsCommand(fctx, fctx, proc, args)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRailsUnavailable, err)
 	}
@@ -710,17 +712,23 @@ func lastLine(s string) string {
 	return s
 }
 
-// limitedBuffer keeps the first max bytes written to it.
+// limitedBuffer keeps the last max bytes written to it: a process's last
+// lines (its final error) are what its caller reports.
 type limitedBuffer struct {
 	buf *bytes.Buffer
 	max int
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if room := l.max - l.buf.Len(); room > 0 {
-		l.buf.Write(p[:min(len(p), room)])
+	n := len(p)
+	if len(p) > l.max {
+		p = p[len(p)-l.max:]
 	}
-	return len(p), nil
+	l.buf.Write(p)
+	if over := l.buf.Len() - l.max; over > 0 {
+		l.buf.Next(over)
+	}
+	return n, nil
 }
 
 // ── Source side ─────────────────────────────────────────────────────────
@@ -911,7 +919,7 @@ func (a *Agent) reusePodServe(ctx context.Context, id string, until time.Time, s
 			a.stopPodServe(id, cur, "its pod's namespace left the checkpoint's scope: "+why)
 			continue
 		}
-		addr, ok, expired := s.renew(id, cur, until, time.Now())
+		addr, ok, expired := s.renew(id, cur, until)
 		if ok {
 			return addr, true, nil
 		}
@@ -960,12 +968,14 @@ func (s *railsPodServes) current(ctx context.Context, id string) (*railsPodServe
 // renew extends srv's time to until, capped at what a fetch of its
 // checkpoint may take from now, and returns its address; false when srv is
 // no longer id's running server or is being stopped. A server whose time
-// had passed at now is not renewed, even before the reaper has seen it
-// (expired: the caller stops it): the expiry is decided under the same
-// lock as the renewal, as in expire.
-func (s *railsPodServes) renew(id string, srv *railsPodServe, until, now time.Time) (addr string, ok, expired bool) {
+// has passed is not renewed, even before the reaper has seen it (expired:
+// the caller stops it): the clock is read once the lock is held, so the
+// expiry is decided under the same lock as the renewal, as in expire, and
+// a wait for the lock cannot carry a server past its time.
+func (s *railsPodServes) renew(id string, srv *railsPodServe, until time.Time) (addr string, ok, expired bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	if s.m[id] != srv || srv.stopping || !srv.running() {
 		return "", false, false
 	}
@@ -1206,7 +1216,7 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, slot int, until time.Time, size int64,
 	scopeOf func(ns string) (string, error)) (*railsPodServe, error) {
 	cfg := a.config.Rails
-	proc, nics, err := a.podNetnsNICs(ctx, pod)
+	proc, nics, err := railsPodNetnsNICs(a, ctx, pod)
 	if err == nil {
 		nics, err = selectNICs(cfg, nics)
 	}
@@ -1224,9 +1234,15 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	// would fill the small rails-tools volume.
 	defer func() { _ = os.Remove(ready) }()
 	args := railsPodServeArgs(cfg, id, nics, port, ready)
-	// Not the request's context: the server outlives the request.
-	cmd, files, err := a.railsNetnsCommand(context.WithoutCancel(ctx), proc, args)
+	// The preparation ends with the request; the server's life does not:
+	// it outlives the request.
+	cmd, files, err := a.railsNetnsCommand(ctx, context.WithoutCancel(ctx), proc, args)
 	if err != nil {
+		return nil, err
+	}
+	// The preparation may have outlasted the request or the claim.
+	if err := podServeMayStart(ctx, until, time.Now()); err != nil {
+		closeFiles(files)
 		return nil, err
 	}
 	var stderr bytes.Buffer
@@ -1239,33 +1255,50 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	srv := &railsPodServe{pod: pod.UID, ns: pod.Namespace, name: pod.Name, slot: slot, until: until, size: size, cmd: cmd, done: make(chan struct{}),
 		addr: net.JoinHostPort(nics[0].addr.String(), strconv.Itoa(port))}
 	go func() { <-waited; close(srv.done) }()
+	if err := waitPodServeListening(ctx, srv, ready, &stderr); err != nil {
+		return nil, err
+	}
+	a.log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "checkpoint_id": id,
+		"address": srv.addr, "devices": nicNames(nics), "until": until.UTC().Format(time.RFC3339)}).
+		Info("rails: serving a checkpoint from a pod's network namespace")
+	return srv, nil
+}
+
+// railsPodNetnsNICs is (*Agent).podNetnsNICs; a variable for tests.
+var railsPodNetnsNICs = (*Agent).podNetnsNICs
+
+// waitPodServeListening waits for srv's process to write ready, for up to
+// railsNetnsServeReady. It ends, killing the process and waiting for it,
+// when the request ends (ctx) or srv's claim (srv.until) passes, listening
+// or not: a server is not kept for a fetcher that has gone, nor past its
+// claim. stderr is the process's, read for its reason if it exits.
+func waitPodServeListening(ctx context.Context, srv *railsPodServe, ready string, stderr *bytes.Buffer) error {
+	stop := func(err error) error {
+		_ = srv.cmd.Process.Kill()
+		<-srv.done
+		return err
+	}
 	deadline := time.Now().Add(railsNetnsServeReady)
 	for {
+		if err := podServeMayStart(ctx, srv.until, time.Now()); err != nil {
+			return stop(fmt.Errorf("while nvstor-peer serve started: %w", err))
+		}
 		if _, err := os.Stat(ready); err == nil {
-			if err := podServeMayStart(ctx, until, time.Now()); err != nil {
-				_ = cmd.Process.Kill()
-				<-srv.done
-				return nil, err
-			}
-			a.log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "checkpoint_id": id,
-				"address": srv.addr, "devices": nicNames(nics), "until": until.UTC().Format(time.RFC3339)}).
-				Info("rails: serving a checkpoint from a pod's network namespace")
-			return srv, nil
+			return nil
+		}
+		poll := 250 * time.Millisecond
+		if left := time.Until(srv.until); left < poll {
+			poll = max(left, time.Millisecond)
 		}
 		select {
 		case <-srv.done:
 			// Read after the exit: Wait has copied all of stderr.
-			return nil, serveExitError(cmd, stderr.String())
+			return serveExitError(srv.cmd, stderr.String())
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			<-srv.done
-			return nil, fmt.Errorf("the request ended while nvstor-peer serve started: %w", ctx.Err())
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(poll):
 		}
 		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			<-srv.done
-			return nil, fmt.Errorf("nvstor-peer serve not listening after %s", railsNetnsServeReady)
+			return stop(fmt.Errorf("nvstor-peer serve not listening after %s", railsNetnsServeReady))
 		}
 	}
 }

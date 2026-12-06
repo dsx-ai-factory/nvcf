@@ -801,7 +801,7 @@ func TestPodServes_ExpiredServerIsNotRenewed(t *testing.T) {
 	if s.expire(srv, time.Now()) {
 		t.Error("marked stopping twice")
 	}
-	if addr, ok, _ := s.renew("ck", srv, time.Now().Add(time.Hour), time.Now()); ok || addr != "" {
+	if addr, ok, _ := s.renew("ck", srv, time.Now().Add(time.Hour)); ok || addr != "" {
 		t.Errorf("a stopping server renewed: %q", addr)
 	}
 	if _, err := s.reserve("ck", "u1", 9); !errors.Is(err, errServeBusy) {
@@ -837,14 +837,14 @@ func TestPodServes_ExpiredServerIsNotRenewed(t *testing.T) {
 	// shortened.
 	live := &railsPodServe{pod: "u2", addr: "[fdcd::2]:9890", until: time.Now().Add(time.Minute), size: 1 << 30, done: make(chan struct{})}
 	s.m["ck-live"] = live
-	if addr, ok, _ := s.renew("ck-live", live, time.Now().Add(24*time.Hour), time.Now()); !ok || addr != live.addr {
+	if addr, ok, _ := s.renew("ck-live", live, time.Now().Add(24*time.Hour)); !ok || addr != live.addr {
 		t.Fatalf("renew: %q %v", addr, ok)
 	}
 	if limit := podServeLimit(time.Now(), live.size); live.until.After(limit) {
 		t.Errorf("renewed to %s, past the limit %s", live.until, limit)
 	}
 	before := live.until
-	s.renew("ck-live", live, time.Now(), time.Now())
+	s.renew("ck-live", live, time.Now())
 	if !live.until.Equal(before) {
 		t.Error("a renewal shortened the server's time")
 	}
@@ -1038,7 +1038,7 @@ func TestPodServes_RenewAfterTheClaimEndedStopsTheServer(t *testing.T) {
 	a.railsPodServes.mu.Lock()
 	a.railsPodServes.m = map[string]*railsPodServe{"ck": srv}
 	a.railsPodServes.mu.Unlock()
-	if addr, ok, expired := a.railsPodServes.renew("ck", srv, time.Now().Add(time.Hour), time.Now()); ok || !expired || addr != "" {
+	if addr, ok, expired := a.railsPodServes.renew("ck", srv, time.Now().Add(time.Hour)); ok || !expired || addr != "" {
 		t.Fatalf("renew of an expired server: %q ok=%v expired=%v", addr, ok, expired)
 	}
 	if !srv.until.Equal(until) {
@@ -1189,7 +1189,7 @@ func TestRailsNetnsCommand_SecretFromFile(t *testing.T) {
 	a.config.Rails = podNICsRailsConfig(t)
 	a.config.Rails.SecretFile = filepath.Join(t.TempDir(), "secret")
 	t.Setenv("NVSTOR_PEER_SECRET", "from-env")
-	if _, _, err := a.railsNetnsCommand(t.Context(), railsProc{pid: 99}, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "no rails secret") {
+	if _, _, err := a.railsNetnsCommand(t.Context(), t.Context(), railsProc{pid: 99}, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "no rails secret") {
 		t.Errorf("without the file: %v, want no rails secret (the environment is not read)", err)
 	}
 }

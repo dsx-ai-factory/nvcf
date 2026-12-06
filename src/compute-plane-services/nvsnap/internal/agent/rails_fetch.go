@@ -935,6 +935,15 @@ func podSourceWait(size int64) time.Duration {
 	return w
 }
 
+// podSourceRetry is the pause between asks of a starting source within a
+// wait of wait: railsPodSourceRetry, shortened to a quarter of a short
+// wait so the wait still holds asks after the first (an 8 s wait would
+// otherwise end before the 10 s pause). A wait of zero asks once and
+// never pauses.
+func podSourceRetry(wait time.Duration) time.Duration {
+	return min(railsPodSourceRetry, wait/4)
+}
+
 // askPodServes asks the agents of nodes, in parallel, for a server of
 // checkpointID in a pod of theirs; it returns the addresses got and their
 // nodes. One that has no pod of the scope answers at once; one starting a
@@ -972,7 +981,9 @@ func askPodServes(ctx context.Context, agentOf map[string]string, nodes []string
 
 // tenantPodNodes returns those of nodes where a pod of pod's namespace that
 // holds the NIC resource is scheduled and has not ended: a node that may
-// serve from a pod's NICs, now or once that pod has started. A restore
+// serve from a pod's NICs, now or once that pod has started. A pod on the
+// host network never counts: the source never enters one
+// (railsServeCandidates). A restore
 // placeholder still restoring (podRestoring) never counts: the source does
 // not serve from it, and it becomes Ready only once its restore (or its
 // whole group's) is done, which may need this fetch. With starting, only a
@@ -994,7 +1005,7 @@ func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []str
 	for i := range list.Items {
 		p := &list.Items[i]
 		if p.Spec.NodeName == "" || (p.UID == pod.UID && p.Name == pod.Name) || podEnded(p) || p.DeletionTimestamp != nil || podResourceRequest(p, res) < 1 ||
-			podRestoring(p) {
+			p.Spec.HostNetwork || podRestoring(p) {
 			continue
 		}
 		if starting && podReady(p) {
@@ -1067,7 +1078,7 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
 				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
 			return false, nil
-		case <-time.After(railsPodSourceRetry):
+		case <-time.After(podSourceRetry(wait)):
 		}
 	}
 	t0 := time.Now()
