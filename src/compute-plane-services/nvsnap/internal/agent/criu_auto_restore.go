@@ -340,6 +340,13 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		outcome = metrics.RestoreGPUFault
 	}
 	c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, outcome, err, 0, log)
+	// What the failure leaves on the record outlives the pod, deleted
+	// below (gpushare_evidence.go).
+	evidence := ""
+	if groupKey != "" {
+		evidence = a.podEvidence(context.WithoutCancel(ctx), ns, pod, uid, log)
+	}
+	recordFailed := func(change func(map[string]string) bool) { record(withRestoreEvidence(evidence, change)) }
 	inPlace := false
 	switch {
 	case errors.Is(err, errNIXLResumeUnavailable):
@@ -347,15 +354,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// stall (recordFailure). The pod starts cold in place, where a
 		// replacement could land on this node again.
 		log.WithError(err).Warn("CRIU auto-restore refused: this node cannot resume the pod's NIXL KV connector; the pod starts cold in place")
-		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+		recordFailed(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
 		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case fault != nil:
 		log.WithError(err).Warn("CRIU auto-restore failed on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
-		record(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
+		recordFailed(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
 	case errors.Is(err, errCheckpointUnavailable):
 		log.WithError(err).Warn("CRIU auto-restore did not run; deleting the pod so its replacement tries again")
-		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
-	case c.failedRestoreBlocks(context.WithoutCancel(ctx), groupKey, id, err, log):
+		recordFailed(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+	case c.failedRestoreBlocks(context.WithoutCancel(ctx), groupKey, id, err, evidence, log):
 		log.WithError(err).Error("CRIU auto-restore failed; blocking the checkpoint and deleting the pod so its replacement starts fresh")
 		if merr := c.markFailed(context.WithoutCancel(ctx), id, err); merr != nil {
 			log.WithError(merr).Error("CRIU auto-restore: could not record the failed checkpoint; its next pods will try it again")

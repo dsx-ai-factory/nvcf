@@ -124,16 +124,29 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 1. records `state=gpushare-failed` on the configuration's group record, with the bundle version and the last
    termination (reason, exit code, the container's termination message, and for a SIGKILL that was not an OOM
    kill the kubelet's account from the pod's events, such as a failed liveness probe), creating the record if needed. A usable record (a complete CRIU capture) is left
-   alone. The mark keeps `gpushareEvidence` too: the last termination with its times, the container's probes and
-   grace period, and the pod's last 20 events, within 16 KiB (`gpushare_evidence.go`);
-2. before it deletes the pod, logs the end of the failed run's log (200 lines, 16 KiB) in its own log, never on the
-   record: it is the workload's output;
+   alone. The mark keeps `gpushareEvidence` too, within 48 KiB (`gpushare_evidence.go`): the last termination with
+   its times, the container's probes and grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are
+   left out first and only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the
+   scheduler's), and `logTails`: the last 50 lines (at most 8 KiB) of each failed container's failed run, the GPU
+   container first, at most 3 containers. The previous run is read, or the current one when that is empty; a read
+   that fails leaves its `error` and the record is written anyway. All the reads (events and logs, in parallel, and
+   the agent's own log tail in step 2) share one 5 s budget, so a hung read delays the pod's replacement by 5 s at most. Anything that looks like a secret or a token
+   (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
+   private keys), in the log lines, the termination message and the events, is replaced by `[REDACTED]` before the lines
+   are cut; a credential of another shape is kept, so the evidence is read as workload text. When the evidence is still too large, the
+   oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go. Captures and
+   restores that fail keep the same evidence of their instance (`captureEvidence`, `restoreEvidence`; see the
+   runbook's "Failure evidence on the record");
+2. before it deletes the pod, logs the end of the failed run's log (200 lines, 16 KiB, redacted the same way) in its
+   own log;
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 
 - A workload that fails for its own reason is also marked. When a pod of a marked configuration, admitted without the
   library, fails twice the same way, the mark is cleared and the next pod gets the library again. This also undoes a
   wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
+  The record then also keeps that pod's evidence as `fallbackEvidence` (same shape and bounds as `gpushareEvidence`),
+  beside the mark's.
 - The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 

@@ -481,7 +481,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		return
 	}
 	if without {
-		cleared, err := c.clearGPUShareFailed(ctx, key, bundle, failure)
+		cleared, err := c.clearGPUShareFailed(ctx, key, bundle, failure, c.a.gpushareFailureEvidence(ctx, pod, log))
 		switch {
 		case err != nil:
 			retryLater()
@@ -491,7 +491,11 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		}
 		return
 	}
-	evidence := c.a.gpushareFailureEvidence(ctx, pod, log)
+	// The evidence, and the agent's own tail of the log below, are read
+	// within one failureEvidenceBudget: the pod is replaced only after.
+	ectx, ecancel := context.WithTimeout(ctx, failureEvidenceBudget)
+	defer ecancel()
+	evidence := c.a.gpushareFailureEvidence(ectx, pod, log)
 	marked, err := c.markGPUShareFailed(ctx, key, bundle, failure, evidence, pod, ordinal)
 	if err != nil {
 		retryLater()
@@ -512,7 +516,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	}
 	log.Warn("gpushare: the pod never started under the library; its configuration falls back to the cachedir without it, and the pod is replaced")
 	// Its logs go with it: the end of the failed run's, into the agent's.
-	c.a.logFailedRunTail(ctx, pod, gpuContainer(pod), log)
+	c.a.logFailedRunTail(ectx, pod, gpuContainer(pod), log)
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Warn("gpushare: cannot delete the pod; its replacement will be admitted without the library")
 	}
@@ -604,8 +608,9 @@ func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, 
 }
 
 // clearGPUShareFailed clears the mark of bundle on the group record of key
-// (its instance's through an alias).
-func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle, failure string) (bool, error) {
+// (its instance's through an alias), keeping the failed pod's evidence
+// (gpushare_evidence.go) beside the one the mark kept.
+func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle, failure, evidence string) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -621,6 +626,9 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 	cleared := false
 	err = c.updateGroupRecord(ctx, target, func(d map[string]string) bool {
 		cleared = clearGPUShare(d, bundle, failure)
+		if cleared && evidence != "" {
+			d[groupFallbackEvidenceKey] = evidence
+		}
 		return cleared
 	})
 	if apierrors.IsNotFound(err) {
