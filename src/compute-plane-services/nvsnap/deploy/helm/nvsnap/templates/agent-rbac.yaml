@@ -126,10 +126,14 @@ rules:
     resources: ["podcliquescalinggroups"]
     verbs: ["list"]
   {{- if .Values.agent.namespaceGroupCapture }}
-  # A namespace captured as one group waits until every PodClique with GPUs
-  # runs all its pods (criu_namespace_group.go, agent.namespaceGroupCapture).
+  # A namespace captured as one group waits until every PodClique or
+  # StatefulSet with GPUs runs all its pods (criu_namespace_group.go,
+  # agent.namespaceGroupCapture).
   - apiGroups: ["grove.io"]
     resources: ["podcliques"]
+    verbs: ["list"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
     verbs: ["list"]
   {{- end }}
   # A Dynamo worker that registers through Kubernetes: its capture keeps

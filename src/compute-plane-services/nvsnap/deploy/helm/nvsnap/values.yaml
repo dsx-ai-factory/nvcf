@@ -126,11 +126,12 @@ agent:
   restoreCapturedAddress: false
 
   # Capture a disaggregated NVCF instance (an sr-* function namespace whose
-  # Grove GPU pods of more than one role, prefill and decode, exchange KV
-  # over NIXL) as one group: every GPU pod of the namespace, led by decode
-  # rank 0, with the companions they use, instead of the decode gang alone
-  # and each prefill pod on its own, and restore a new instance of it as
-  # one group. Other namespaces are captured and restored as before.
+  # GPU pods run more than one role, prefill and decode, as Grove PodCliques
+  # or StatefulSets) as one group: every GPU pod of the namespace, led by
+  # decode rank 0, with the companions they use, instead of each worker on
+  # its own, and restore a new instance of it as one group. Such a namespace
+  # that cannot be one group (a GPU pod of another controller, say) is not
+  # captured at all. Other namespaces are captured and restored as before.
   # docs/design/STOP-THE-WORLD-CAPTURE.md.
   namespaceGroupCapture: false
 

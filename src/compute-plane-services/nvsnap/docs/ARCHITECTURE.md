@@ -275,10 +275,12 @@ cannot be read stops the capture or restore.
 
 One exception, opt-in with `agent.namespaceGroupCapture` (default off, and off
 outside test clusters): a disaggregated NVCF instance, an `sr-*` function
-namespace whose GPU pods are all Grove PodClique pods, at least two of them use
-NIXL, and they run more than one role (prefill and decode), is captured as one
-group of every GPU pod of the namespace, every replica included, with the
-companions they use (`internal/agent/criu_namespace_group.go`). The
+namespace whose GPU pods run more than one role (prefill and decode), all run
+by one kind of controller (Grove PodCliques or StatefulSets), is captured as
+one group of every GPU pod of the namespace, every replica included, with the
+companions they use (`internal/agent/criu_namespace_group.go`). Such a
+namespace whose GPU pods cannot be one group (another controller, none, a
+LeaderWorkerSet, or both kinds) is not captured at all. The
 shared-companions rule above does not apply to it, since nothing outside the
 group uses its companions. Its leader is decode rank 0, and the other GPU pods
 stay held until it decides. A new instance restores it as one group, driven
@@ -304,7 +306,7 @@ refuses unless every check passes:
 | Every node agent runs the same revision | `criu_group_guard.go` `agentsSettled` |
 | Every member passes the preflight (spec and host checks) | `capture_preflight.go` `capturePreflight` |
 | No GPU pod names its own instance in a way a restore would break | `criu_group.go` `identityBlocksCapture` |
-| With `agent.namespaceGroupCapture` on, a qualifying namespace is captured by its leader only, as one group, once every PodClique with GPUs runs all its pods Ready (at most 10 minutes after the leader is warm) | `criu_namespace_group.go` `namespaceGroupWanted`, `namespaceGroupRanks` |
+| With `agent.namespaceGroupCapture` on, a qualifying namespace is captured by its leader only, as one group, once every PodClique or StatefulSet with GPUs runs all its pods Ready (at most 10 minutes after the leader is warm) | `criu_namespace_group.go` `namespaceGroupWanted`, `namespaceGroupRanks` |
 
 The preflight's host checks read every member's processes on its node. Two kinds of state CRIU cannot dump block
 the capture before anything is frozen, each finding naming the process:

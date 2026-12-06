@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -285,8 +286,9 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 	}
 }
 
-// The trigger: an NVCF function namespace of Grove GPU pods, two or more
-// using NIXL, of more than one role. Anything else keeps today's rules.
+// The trigger: an NVCF function namespace of GPU pods of more than one
+// role, slotted by one kind of controller, whatever KV transport their
+// pod specs show. Anything else keeps today's rules.
 func TestNamespaceGroupWanted(t *testing.T) {
 	const ns = "sr-ds-want"
 	labels := functionNamespace(ns).Labels
@@ -316,11 +318,17 @@ func TestNamespaceGroupWanted(t *testing.T) {
 		}), true},
 		{"not a function namespace", "dsv", labels, mutate(func(p []*corev1.Pod) []*corev1.Pod { return p }), false},
 		{"no function label", ns, map[string]string{"other": "x"}, mutate(func(p []*corev1.Pod) []*corev1.Pod { return p }), false},
-		{"one pod uses NIXL", ns, labels, mutate(func(ps []*corev1.Pod) []*corev1.Pod {
-			for _, p := range ps[1:] {
+		// SGLang and TRT-LLM name their KV transport where a pod spec does
+		// not show it (a flag of their own, an engine config file); the
+		// companions are shared whatever it is.
+		{"no pod names NIXL", ns, labels, mutate(func(ps []*corev1.Pod) []*corev1.Pod {
+			for _, p := range ps {
 				withoutNIXL(p)
 			}
 			return ps
+		}), true},
+		{"a StatefulSet's GPU pod beside Grove's", ns, labels, mutate(func(ps []*corev1.Pod) []*corev1.Pod {
+			return append(ps, glmWorker(ns, glmPrefill, 0, "trtllm", "prefill"))
 		}), false},
 		{"one role", ns, labels, mutate(func(ps []*corev1.Pod) []*corev1.Pod { return ps[:4] }), false},
 		{"a GPU pod Grove did not create", ns, labels, mutate(func(ps []*corev1.Pod) []*corev1.Pod {
@@ -1344,6 +1352,553 @@ func TestNamespaceGroupCached(t *testing.T) {
 	}
 }
 
+// The GLM-5.3 disaggregated functions as NVCA deploys them (2026-12-06):
+// prefill and decode are StatefulSets NVCA makes from the Dynamo workers
+// config, every pod a whole engine (an instance of one pod by its own
+// annotations), in one namespace with one etcd, one NATS and a frontend
+// StatefulSet. No Grove. vLLM names NixlConnector on its command line;
+// SGLang names its KV transfer backend with a flag of its own, and TRT-LLM
+// in its engine config file, so neither shows NIXL in its pod spec.
+const (
+	glmDecode   = "dynamo-worker-glm-decode"
+	glmPrefill  = "dynamo-worker-glm-prefill"
+	glmFrontend = "dynamo-frontend"
+)
+
+// glmEngineArgs is the engine command of each GLM function, by engine.
+var glmEngineArgs = map[string]string{
+	"vllm":   `python3 -m dynamo.vllm --model /config/models/glm --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}' --disaggregation-mode %s`,
+	"sglang": `python3 -m dynamo.sglang --model-path /config/models/glm --disaggregation-transfer-backend nixl --disaggregation-mode %s`,
+	"trtllm": `python3 -m dynamo.trtllm --model /config/models/glm --extra-engine-args /config/engine/engine_config.yaml --disaggregation-mode %s`,
+}
+
+// glmStatefulSet is StatefulSet name of ns, of replicas pods that request
+// GPUs or not, created in parallel, as NVCA makes them.
+func glmStatefulSet(ns, name string, replicas int32, gpu bool) *appsv1.StatefulSet {
+	c := corev1.Container{Name: "main"}
+	if gpu {
+		c.Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}
+	}
+	return &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID(ns + "/sts/" + name)},
+		Spec: appsv1.StatefulSetSpec{Replicas: &replicas, PodManagementPolicy: appsv1.ParallelPodManagement,
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{c}}}}}
+}
+
+// stsPod is pod ordinal of StatefulSet sts in ns, Ready, with the labels
+// the StatefulSet controller gives it.
+func stsPod(ns, sts string, ordinal int) *corev1.Pod {
+	yes := true
+	name := fmt.Sprintf("%s-%d", sts, ordinal)
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID(ns + "/" + name),
+			Labels: map[string]string{"statefulset.kubernetes.io/pod-name": name, "apps.kubernetes.io/pod-index": strconv.Itoa(ordinal)},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: sts,
+				UID: types.UID(ns + "/sts/" + sts), Controller: &yes}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+}
+
+// glmWorker is GPU pod ordinal of worker StatefulSet sts, of role (prefill
+// or decode), running engine, admitted by nvsnap as an instance of one pod.
+func glmWorker(ns, sts string, ordinal int, engine, role string) *corev1.Pod {
+	p := stsPod(ns, sts, ordinal)
+	p.Labels["dynamo.nvidia.com/worker-name"] = strings.TrimPrefix(sts, "dynamo-worker-")
+	p.Labels["dynamo.nvidia.com/replica-slot"] = "0"
+	p.Labels["worker-group"] = "dynamo-workers"
+	p.Annotations = map[string]string{cacheURIAnnotation: "cache://" + sts,
+		modelvolume.CacheOrdinalAnnotation: "0", modelvolume.CacheGroupSizeAnnotation: "1"}
+	c := &p.Spec.Containers[0]
+	c.Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}
+	c.Env = []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "dynamo"}, {Name: "ETCD_ENDPOINTS", Value: "mini-service-etcd:2379"}}
+	c.Command = []string{"sh", "-c"}
+	c.Args = []string{fmt.Sprintf(glmEngineArgs[engine], role)}
+	return p
+}
+
+// glmPods is a GLM function's namespace: four decode pods, one prefill
+// pod, the frontend, etcd, NATS and NVCA's pods.
+func glmPods(ns, engine string) []*corev1.Pod {
+	var pods []*corev1.Pod
+	for i := 0; i < 4; i++ {
+		pods = append(pods, glmWorker(ns, glmDecode, i, engine, "decode"))
+	}
+	pods = append(pods, glmWorker(ns, glmPrefill, 0, engine, "prefill"))
+	pods = append(pods, stsPod(ns, glmFrontend, 0))
+	yes := true
+	for _, name := range []string{"mini-service-etcd-84d7897bfd-c46ck", "mini-service-nats-fcd667794-5x2kf"} {
+		pods = append(pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID(ns + "/" + name),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name[:strings.LastIndexByte(name, '-')], Controller: &yes}}},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}})
+	}
+	for _, name := range []string{nvcaSMBServerPodName, nvcaUtilsPodName} {
+		pods = append(pods, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID(ns + "/" + name)},
+			Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "c"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}})
+	}
+	return pods
+}
+
+// glmObjects is the GLM namespace ns with pods and its StatefulSets.
+func glmObjects(ns string, pods []*corev1.Pod) []runtime.Object {
+	return append(objects(functionNamespace(ns), pods),
+		glmStatefulSet(ns, glmDecode, 4, true), glmStatefulSet(ns, glmPrefill, 1, true), glmStatefulSet(ns, glmFrontend, 1, false))
+}
+
+// stsSlots is the slots of StatefulSet name's ordinals.
+func stsSlots(name string, ordinals ...int) []string {
+	var out []string
+	for _, o := range ordinals {
+		out = append(out, fmt.Sprintf("StatefulSet/%s/%d", name, o))
+	}
+	return out
+}
+
+// A disaggregated namespace of StatefulSet workers is one group, whatever
+// its engine's KV transport and whether or not its pods carry Dynamo's
+// labels: every GPU pod of it, with one leader.
+func TestNamespaceGroup_StatefulSetDisaggFormsGroup(t *testing.T) {
+	for _, engine := range []string{"vllm", "sglang", "trtllm"} {
+		for _, dynamoLabels := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s dynamo-labels=%v", engine, dynamoLabels), func(t *testing.T) {
+				ns := fmt.Sprintf("sr-glm-%s-%v", engine, dynamoLabels)
+				pods := glmPods(ns, engine)
+				if !dynamoLabels {
+					for _, p := range pods {
+						for k := range p.Labels {
+							if strings.HasPrefix(k, "dynamo.nvidia.com/") || k == "worker-group" {
+								delete(p.Labels, k)
+							}
+						}
+					}
+				}
+				if !namespaceGroupWanted(ns, functionNamespace(ns).Labels, gpuOf(pods)) {
+					t.Fatal("the namespace is not taken for one group")
+				}
+				c, _ := nsGroupAgent(t, true, nil, nil, glmObjects(ns, pods)...)
+				var leader types.UID
+				for _, p := range pods {
+					g, err := c.a.namespaceGroupOf(context.Background(), p, nil)
+					if err != nil {
+						t.Fatalf("%s: %v", p.Name, err)
+					}
+					if !hasGPU(p) {
+						if g != nil {
+							t.Errorf("%s, no GPU, is in the group", p.Name)
+						}
+						continue
+					}
+					if g == nil || len(g.members) != 5 {
+						t.Fatalf("%s: group %v; want all 5 GPU pods", p.Name, g)
+					}
+					if leader == "" {
+						leader = g.leader.UID
+					} else if g.leader.UID != leader {
+						t.Errorf("%s: leader %s, another pod's group has %s", p.Name, g.leader.UID, leader)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The leader of a StatefulSet namespace is decode's pod 0, in slot 0,
+// whatever order the pods are listed in and however the StatefulSets'
+// names sort; the others follow by StatefulSet name and ordinal.
+func TestNamespaceInstanceGroup_StatefulSetLeaderAndOrder(t *testing.T) {
+	const ns = "sr-glm-order"
+	rng := rand.New(rand.NewSource(2))
+	for _, names := range [][2]string{{glmDecode, glmPrefill}, {"b-decode", "a-prefill"}} {
+		dec, pre := names[0], names[1]
+		var pods []*corev1.Pod
+		for i := 0; i < 4; i++ {
+			pods = append(pods, glmWorker(ns, dec, i, "trtllm", "decode"))
+		}
+		pods = append(pods, glmWorker(ns, pre, 0, "trtllm", "prefill"), glmWorker(ns, pre, 1, "trtllm", "prefill"))
+		var want []string
+		if dec < pre {
+			want = append(append(want, stsSlots(dec, 0, 1, 2, 3)...), stsSlots(pre, 0, 1)...)
+		} else {
+			want = append(append(append(want, stsSlots(dec, 0)...), stsSlots(pre, 0, 1)...), stsSlots(dec, 1, 2, 3)...)
+		}
+		for round := 0; round < 5; round++ {
+			shuffled := append([]*corev1.Pod{}, pods...)
+			rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+			g, err := namespaceInstanceGroup(gpuOf(shuffled))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.leader.Name != dec+"-0" || g.members[0] != g.leader {
+				t.Errorf("%v round %d: leader %s, want %s-0 in slot 0", names, round, g.leader.Name, dec)
+			}
+			got := make([]string, len(g.slots))
+			for i, s := range g.slots {
+				got[i] = s.String()
+				if g.members[i].Name != fmt.Sprintf("%s-%d", s.template, s.ordinal) {
+					t.Errorf("%v round %d: member %d is %s, slot %s", names, round, i, g.members[i].Name, s)
+				}
+			}
+			if strings.Join(got, " ") != strings.Join(want, " ") {
+				t.Errorf("%v round %d: slots\n %v\nwant\n %v", names, round, got, want)
+			}
+		}
+	}
+}
+
+// The capture of a StatefulSet namespace waits for every pod of every
+// StatefulSet with GPUs, read from the API, and fails closed when they
+// cannot be read.
+func TestNamespaceGroupRanks_StatefulSet(t *testing.T) {
+	const ns = "sr-glm-ranks"
+	ctx := context.Background()
+	ready := func(p *corev1.Pod) bool { return p.Status.Conditions[0].Status == corev1.ConditionTrue }
+	pods := glmPods(ns, "sglang")
+	group := func(pods []*corev1.Pod) *namespaceGroup {
+		g, err := namespaceInstanceGroup(gpuOf(pods))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	agent := func(objs ...runtime.Object) *Agent {
+		return &Agent{kubeClient: fake.NewSimpleClientset(objs...), groveCliques: cliquesOf(nil, errors.New("no Grove here"))}
+	}
+	sts := func(decode int32) []runtime.Object {
+		return []runtime.Object{glmStatefulSet(ns, glmDecode, decode, true), glmStatefulSet(ns, glmPrefill, 1, true), glmStatefulSet(ns, glmFrontend, 1, false)}
+	}
+	g := group(pods)
+	ranks, err := agent(sts(4)...).namespaceGroupRanks(ctx, g, ready)
+	if err != nil || len(ranks) != 5 || ranks[0].Name != glmDecode+"-0" {
+		t.Fatalf("whole namespace: %d ranks (err %v), want 5 led by decode pod 0", len(ranks), err)
+	}
+	// A decode pod not created yet (or deleted and not yet replaced).
+	var short []*corev1.Pod
+	for _, p := range pods {
+		if p.Name != glmDecode+"-2" {
+			short = append(short, p)
+		}
+	}
+	if _, err := agent(sts(4)...).namespaceGroupRanks(ctx, group(short), ready); err == nil || !strings.Contains(err.Error(), "StatefulSet "+glmDecode+" runs 3 of its 4 GPU pods") {
+		t.Errorf("a missing decode pod: err %v", err)
+	}
+	// A StatefulSet with GPUs none of whose pods runs yet.
+	if _, err := agent(append(sts(4), glmStatefulSet(ns, "dynamo-worker-glm-extra", 1, true))...).namespaceGroupRanks(ctx, g, ready); err == nil || !strings.Contains(err.Error(), "dynamo-worker-glm-extra runs 0 of its 1") {
+		t.Errorf("a GPU StatefulSet with no pod: err %v", err)
+	}
+	// Scaled down to 3, pod 3 not deleted yet, or scaled up past the pods.
+	if _, err := agent(sts(3)...).namespaceGroupRanks(ctx, g, ready); err == nil {
+		t.Error("decode scaled to 3 with 4 pods: the capture went ahead")
+	}
+	if _, err := agent(sts(5)...).namespaceGroupRanks(ctx, g, ready); err == nil {
+		t.Error("decode scaled to 5 with 4 pods: the capture went ahead")
+	}
+	// Numbered from 1: no rank 0 to lead; refused, not waited on.
+	numbered := sts(4)
+	numbered[0].(*appsv1.StatefulSet).Spec.Ordinals = &appsv1.StatefulSetOrdinals{Start: 1}
+	if _, err := agent(numbered...).namespaceGroupRanks(ctx, g, ready); !errors.Is(err, errNamespaceGroupRefused) {
+		t.Errorf("a StatefulSet numbered from 1: err %v; want a refusal", err)
+	}
+	// Ordinals 0, 1, 2 and 7 of a StatefulSet of 4: four pods, not its four.
+	odd := append([]*corev1.Pod{}, short...)
+	odd = append(odd, glmWorker(ns, glmDecode, 7, "sglang", "decode"))
+	if _, err := agent(sts(4)...).namespaceGroupRanks(ctx, group(odd), ready); err == nil || !strings.Contains(err.Error(), glmDecode+"-7") {
+		t.Errorf("a pod past its StatefulSet's ordinals: err %v", err)
+	}
+	// Decode created one pod at a time (OrderedReady, the API default):
+	// refused, not waited on; a prefill StatefulSet of one pod so is not.
+	ordered := sts(4)
+	ordered[0].(*appsv1.StatefulSet).Spec.PodManagementPolicy = ""
+	if _, err := agent(ordered...).namespaceGroupRanks(ctx, g, ready); !errors.Is(err, errNamespaceGroupRefused) || !strings.Contains(err.Error(), "OrderedReady") {
+		t.Errorf("an OrderedReady decode StatefulSet: err %v; want a refusal", err)
+	}
+	ordered = sts(4)
+	ordered[1].(*appsv1.StatefulSet).Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+	if _, err := agent(ordered...).namespaceGroupRanks(ctx, g, ready); err != nil {
+		t.Errorf("an OrderedReady prefill StatefulSet of one pod: err %v", err)
+	}
+	// A member's StatefulSet not listed, or the StatefulSets unreadable.
+	if _, err := agent(sts(4)[1:]...).namespaceGroupRanks(ctx, g, ready); err == nil {
+		t.Error("a GPU pod of an unlisted StatefulSet: the capture went ahead")
+	}
+	kc := fake.NewSimpleClientset(sts(4)...)
+	kc.PrependReactor("list", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("forbidden")
+	})
+	if _, err := (&Agent{kubeClient: kc}).namespaceGroupRanks(ctx, g, ready); err == nil {
+		t.Error("unreadable StatefulSets: the capture went ahead")
+	}
+	// A member not ready.
+	podNamed(g.members, glmPrefill+"-0").Status.Conditions[0].Status = corev1.ConditionFalse
+	if _, err := agent(sts(4)...).namespaceGroupRanks(ctx, g, ready); err == nil || !strings.Contains(err.Error(), glmPrefill+"-0") {
+		t.Errorf("a member not ready: err %v", err)
+	}
+}
+
+// Wiring (captureGroup): with the switch on, the leader of a StatefulSet
+// namespace takes its 5 GPU pods as its ranks, past the shared-companions
+// guard that refused it before (another Dynamo worker shares the
+// companions); a prefill pod captures nothing of its own; a missing decode
+// pod makes the capture wait. With the switch off the guard refuses, as
+// before.
+func TestCaptureGroup_StatefulSetNamespaceGroup(t *testing.T) {
+	saved := groupWarmupWait
+	groupWarmupWait = 0
+	t.Cleanup(func() { groupWarmupWait = saved })
+	run := func(t *testing.T, on bool, pods []*corev1.Pod, ns, leader string) (bool, string, *fake.Clientset) {
+		c, kc := nsGroupAgent(t, on, nil, nil, glmObjects(ns, pods)...)
+		var buf bytes.Buffer
+		c.a.log.SetOutput(&buf)
+		retry := c.captureGroup(context.Background(), podNamed(pods, leader), "function-version/fv-"+ns, 1)
+		return retry, buf.String(), kc
+	}
+	for _, on := range []bool{true, false} {
+		t.Run(fmt.Sprintf("switch %v", on), func(t *testing.T) {
+			ns := fmt.Sprintf("sr-glm-capture-%v", on)
+			pods := glmPods(ns, "trtllm")
+			retry, out, kc := run(t, on, pods, ns, glmDecode+"-0")
+			grouped := strings.Contains(out, "captured as one group of every GPU pod") && strings.Contains(out, "ranks=5")
+			guarded := strings.Contains(out, "of another instance")
+			if on && (!grouped || guarded || !retry) {
+				t.Errorf("switch on: grouped %v, guard refused %v, retry %v (nodes are absent, so companions are tried again); log:\n%s", grouped, guarded, retry, out)
+			}
+			if !on && (grouped || !guarded || retry) {
+				t.Errorf("switch off: grouped %v, guard refused %v, retry %v; want the guard to refuse; log:\n%s", grouped, guarded, retry, out)
+			}
+			if cms, _ := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{}); len(cms.Items) != 0 {
+				t.Errorf("%d records written", len(cms.Items))
+			}
+		})
+	}
+	t.Run("prefill pod", func(t *testing.T) {
+		const ns = "sr-glm-capture-prefill"
+		retry, out, _ := run(t, true, glmPods(ns, "trtllm"), ns, glmPrefill+"-0")
+		if !retry || !strings.Contains(out, "which another pod leads") {
+			t.Errorf("a prefill pod led a capture of its own (retry %v); log:\n%s", retry, out)
+		}
+	})
+	t.Run("OrderedReady decode", func(t *testing.T) {
+		const ns = "sr-glm-capture-ordered"
+		pods := glmPods(ns, "trtllm")
+		objs := glmObjects(ns, pods)
+		for _, o := range objs {
+			if s, ok := o.(*appsv1.StatefulSet); ok && s.Name == glmDecode {
+				s.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+			}
+		}
+		c, kc := nsGroupAgent(t, true, nil, nil, objs...)
+		var buf bytes.Buffer
+		c.a.log.SetOutput(&buf)
+		retry := c.captureGroup(context.Background(), podNamed(pods, glmDecode+"-0"), "function-version/fv-"+ns, 1)
+		if out := buf.String(); retry || !strings.Contains(out, "cannot be captured as one group") || !strings.Contains(out, "OrderedReady") {
+			t.Errorf("retry %v; want a refusal naming OrderedReady; log:\n%s", retry, out)
+		}
+		if cms, _ := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{}); len(cms.Items) != 0 {
+			t.Errorf("%d records written", len(cms.Items))
+		}
+	})
+	t.Run("missing decode pod", func(t *testing.T) {
+		const ns = "sr-glm-capture-missing"
+		var pods []*corev1.Pod
+		for _, p := range glmPods(ns, "trtllm") {
+			if p.Name != glmDecode+"-3" {
+				pods = append(pods, p)
+			}
+		}
+		retry, out, _ := run(t, true, pods, ns, glmDecode+"-0")
+		if !retry || !strings.Contains(out, "waiting for the whole instance") || !strings.Contains(out, "runs 3 of its 4 GPU pods") {
+			t.Errorf("a missing decode pod: retry %v; want a wait for it; log:\n%s", retry, out)
+		}
+	})
+}
+
+// A disaggregated namespace whose GPU pods cannot be one group (a GPU pod
+// of no controller, of a controller with no stable slot, of a
+// LeaderWorkerSet, or of two kinds of controller) is refused as a whole,
+// with the reason, and never captured piecemeal; its pods are released
+// into service on the decision, not held.
+func TestCaptureGroup_NamespaceGroupRefused(t *testing.T) {
+	saved := groupWarmupWait
+	groupWarmupWait = 0
+	t.Cleanup(func() { groupWarmupWait = saved })
+	yes := true
+	for name, tc := range map[string]struct {
+		mutate func(ns string, pods []*corev1.Pod) []*corev1.Pod
+		reason string
+	}{
+		"Grove beside StatefulSets": {func(ns string, pods []*corev1.Pod) []*corev1.Pod {
+			p := grovePod(ns, "glm-prefill-b", 0, "cache://pb", 0, 1, true)
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--disaggregation-mode", "prefill")
+			return append(pods, p)
+		}, "PodClique and StatefulSet"},
+		"a ReplicaSet's GPU pod": {func(ns string, pods []*corev1.Pod) []*corev1.Pod {
+			p := glmWorker(ns, glmPrefill, 0, "trtllm", "prefill")
+			p.Name, p.UID = "dynamo-worker-glm-prefill-7c9d-x2x4q", "rs-prefill"
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "dynamo-worker-glm-prefill-7c9d", Controller: &yes}}
+			return append(pods, p)
+		}, "ReplicaSet"},
+		"a GPU pod of no controller": {func(ns string, pods []*corev1.Pod) []*corev1.Pod {
+			p := glmWorker(ns, glmPrefill, 0, "trtllm", "prefill")
+			p.Name, p.UID, p.OwnerReferences = "bare-prefill", "bare", nil
+			delete(p.Labels, "apps.kubernetes.io/pod-index")
+			return append(pods, p)
+		}, "no controller"},
+		"LeaderWorkerSet": {func(ns string, pods []*corev1.Pod) []*corev1.Pod {
+			for _, p := range pods {
+				if hasGPU(p) {
+					p.Labels["leaderworkerset.sigs.k8s.io/name"] = "glm"
+				}
+			}
+			return pods
+		}, "LeaderWorkerSet"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ns := "sr-glm-refused-" + strings.ToLower(strings.ReplaceAll(name, " ", "-"))
+			ns = strings.ReplaceAll(strings.ReplaceAll(ns, "'", ""), "--", "-")
+			pods := tc.mutate(ns, glmPods(ns, "trtllm"))
+			c, kc := nsGroupAgent(t, true, nil, nil, glmObjects(ns, pods)...)
+			var buf bytes.Buffer
+			c.a.log.SetOutput(&buf)
+			leader := podNamed(pods, glmDecode+"-0")
+			retry := c.captureGroup(context.Background(), leader, "function-version/fv-"+ns, 1)
+			out := buf.String()
+			if retry || strings.Contains(out, "captured as one group of every GPU pod") || !strings.Contains(out, "cannot be captured as one group") || !strings.Contains(out, tc.reason) {
+				t.Errorf("retry %v; want a refusal naming %q; log:\n%s", retry, tc.reason, out)
+			}
+			if cms, _ := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{}); len(cms.Items) != 0 {
+				t.Errorf("%d records written", len(cms.Items))
+			}
+			// No GPU pod of it is a group, so none waits on a leader: a
+			// held pod is released on its own decision.
+			for _, p := range pods {
+				if !hasGPU(p) {
+					continue
+				}
+				if g, err := c.a.namespaceGroupOf(context.Background(), p, nil); g != nil || err != nil {
+					t.Errorf("%s: group %v err %v; want none", p.Name, g, err)
+				}
+			}
+			h := held(*podNamed(pods, glmPrefill+"-0"), time.Now())
+			if _, err := kc.CoreV1().Pods(ns).Update(context.Background(), h, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerCaptureHold(context.Background(), h, false)
+			if !settled(t, kc, h) {
+				t.Error("a decided pod of a refused namespace stays held")
+			}
+		})
+	}
+}
+
+// A namespace group of StatefulSets restores into a new namespace (the
+// next instance of the function): each GPU pod there, listed in any order,
+// restores the rank its own StatefulSet and ordinal had in the capture, as
+// the record names it; a pod of another slot, or of a Grove PodClique of
+// the same name, restores none.
+func TestNamespaceGroupRestore_StatefulSetSlotsMapIntoNewNamespace(t *testing.T) {
+	const from, to = "sr-glm-captured", "sr-glm-next"
+	g, err := namespaceInstanceGroup(gpuOf(glmPods(from, "vllm")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]string{"state": criuGroupStateComplete, "size": strconv.Itoa(len(g.members) + 1)}
+	for i := 0; i <= len(g.members); i++ {
+		data[fmt.Sprintf("checkpoint.%d", i)] = fmt.Sprintf("ck-%d", i)
+	}
+	data[fmt.Sprintf("companion.%d", len(g.members))] = "true"
+	recordNamespaceGroup(data, g)
+	rec, ok := parseCRIUGroup("nsg-key", data)
+	if !ok || !rec.NamespaceGroup {
+		t.Fatalf("record not read as a namespace group: %v", rec)
+	}
+	next := gpuOf(glmPods(to, "vllm"))
+	rand.New(rand.NewSource(3)).Shuffle(len(next), func(i, j int) { next[i], next[j] = next[j], next[i] })
+	for _, p := range next {
+		want := -1
+		for i, m := range g.members {
+			if m.Name == p.Name {
+				want = i
+			}
+		}
+		if got := rec.RankSlot(p); got != want || want < 0 {
+			t.Errorf("%s/%s restores rank %d, want %d (its slot in the capture)", p.Namespace, p.Name, got, want)
+		}
+	}
+	if got := rec.RankSlot(glmWorker(to, glmDecode, 4, "vllm", "decode")); got != -1 {
+		t.Errorf("a fifth decode pod restores rank %d", got)
+	}
+	if got := rec.RankSlot(grovePod(to, glmDecode, 0, "cache://"+glmDecode, 0, 1, true)); got != -1 {
+		t.Errorf("a Grove pod of a PodClique named as the StatefulSet restores rank %d", got)
+	}
+}
+
+// Wiring (considerCaptureHold): a StatefulSet namespace group's member
+// waits for its leader while the leader is warm (the leader's own wait
+// bounds it), and while the member is warm for less than
+// namespaceGroupCompleteWait; past that, with a leader that is not warm
+// (Pending, failing) or gone, it is released into service rather than held
+// until the hold limit.
+func TestCaptureHold_StatefulSetMemberLeaderNotWarm(t *testing.T) {
+	ctx := context.Background()
+	long := time.Now().Add(-namespaceGroupCompleteWait - time.Minute)
+	for _, tc := range []struct {
+		name         string
+		memberWarm   time.Time
+		leaderWarm   bool
+		leaderAbsent bool
+		release      bool
+	}{
+		{"leader warm", long, true, false, false},
+		{"member warm briefly", time.Now().Add(-time.Minute), false, false, false},
+		{"leader not warm", long, false, false, true},
+		{"leader gone", long, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := "sr-glm-hold-" + strings.ReplaceAll(tc.name, " ", "-")
+			pods := glmPods(ns, "trtllm")
+			var objs []runtime.Object
+			for i, p := range pods {
+				if !hasGPU(p) {
+					continue
+				}
+				warmAt := tc.memberWarm
+				pods[i] = held(*p, warmAt)
+				if p.Name == glmDecode+"-0" && !tc.leaderWarm {
+					pods[i].Status.Conditions[1].Status = corev1.ConditionFalse
+				}
+			}
+			for _, o := range glmObjects(ns, pods) {
+				if p, ok := o.(*corev1.Pod); ok && tc.leaderAbsent && p.Name == glmDecode+"-0" {
+					continue
+				}
+				objs = append(objs, o)
+			}
+			c, kc := nsGroupAgent(t, true, nil, nil, objs...)
+			// The group as told before the leader went (cached).
+			if _, err := c.a.namespaceGroupCached(ctx, podNamed(pods, glmPrefill+"-0")); err != nil && !tc.leaderAbsent {
+				t.Fatal(err)
+			}
+			if tc.leaderAbsent {
+				g, err := namespaceInstanceGroup(gpuOf(pods))
+				if err != nil {
+					t.Fatal(err)
+				}
+				e := namespaceGroupEntry{g: g, gpu: map[string]bool{}, at: time.Now()}
+				for _, p := range gpuOf(pods) {
+					e.gpu[string(p.UID)] = true
+				}
+				namespaceGroupCache.Store(ns, e)
+			}
+			member := podNamed(pods, glmPrefill+"-0")
+			c.considerCaptureHold(ctx, member, false)
+			if got := settled(t, kc, member); got != tc.release {
+				t.Errorf("member released %v, want %v", got, tc.release)
+			}
+		})
+	}
+}
+
 // A namespace group record whose GPU ranks name other slots (a PodClique
 // renamed, its configuration kept) is another configuration: the namespace
 // is not taken for captured, and the record is replaced.
@@ -1592,4 +2147,45 @@ func TestCaptureGroup_PublishedAliases(t *testing.T) {
 			t.Errorf("the verification message is gone for an ordinary group; log:\n%s", b.logs.String())
 		}
 	})
+}
+
+// A StatefulSet namespace whose decode StatefulSet has not run its pods
+// yet (the prefill pod alone) is pending, naming it, as a PodClique
+// namespace is; whole, it is not. A capture that began as one instance
+// sees a StatefulSet with GPUs scaled since (gpuWorkloadCounts).
+func TestNamespaceGroupPending_StatefulSet(t *testing.T) {
+	const ns = "sr-glm-pending"
+	ctx := context.Background()
+	all := glmPods(ns, "sglang")
+	prefill := podNamed(all, glmPrefill+"-0")
+	labels := functionNamespace(ns).Labels
+	agent := func(pods []*corev1.Pod) *Agent {
+		a := &Agent{kubeClient: fake.NewSimpleClientset(glmObjects(ns, pods)...), groveCliques: cliquesOf(nil, errors.New("no Grove here"))}
+		a.config.NamespaceGroupCapture = true
+		return a
+	}
+	err := agent([]*corev1.Pod{prefill}).namespaceGroupPending(ctx, prefill, labels, gpuOf([]*corev1.Pod{prefill}))
+	if err == nil || !strings.Contains(err.Error(), glmDecode) || !strings.Contains(err.Error(), "runs 0 of its 4") {
+		t.Errorf("prefill alone: %v; want pending on the decode StatefulSet", err)
+	}
+	if err := agent(all).namespaceGroupPending(ctx, prefill, labels, gpuOf(all)); err != nil {
+		t.Errorf("whole namespace: %v; want not pending", err)
+	}
+	a := agent(all)
+	counts, err := a.gpuWorkloadCounts(ctx, prefill)
+	if err != nil || counts[glmDecode] != 4 || counts[glmPrefill] != 1 || len(counts) != 2 {
+		t.Fatalf("counts %v, err %v; want the two GPU StatefulSets", counts, err)
+	}
+	five := int32(5)
+	sts, err := a.kubeClient.AppsV1().StatefulSets(ns).Get(ctx, glmDecode, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sts.Spec.Replicas = &five
+	if _, err := a.kubeClient.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := a.gpuWorkloadCounts(ctx, prefill); now[glmDecode] != 5 {
+		t.Errorf("after the scale-up: %v; want decode at 5", now)
+	}
 }

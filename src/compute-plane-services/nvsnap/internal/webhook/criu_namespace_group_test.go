@@ -117,7 +117,7 @@ func TestPodCliqueSlot(t *testing.T) {
 	for _, tc := range []struct{ clique, idx, want string }{
 		{"pa", "3", "pa/3"}, {"pa", "", ""}, {"", "1", ""}, {"pa", "-1", ""}, {"pa", "01", ""}, {"pa", "x", ""},
 	} {
-		if got := PodCliqueSlot(cliquePod(tc.clique, tc.idx)); got != tc.want {
+		if got := WorkloadSlotOf(cliquePod(tc.clique, tc.idx)).String(); got != tc.want {
 			t.Errorf("%q/%q: %q, want %q", tc.clique, tc.idx, got, tc.want)
 		}
 	}
@@ -147,5 +147,95 @@ func TestCRIUGroupRestore_NamespaceGroupClaimsLast(t *testing.T) {
 	}
 	if claimed != 0 {
 		t.Errorf("a pod that starts cold claimed its slot %d time(s)", claimed)
+	}
+}
+
+// stsPod is GPU pod ordinal of StatefulSet sts as its controller creates
+// it: named <sts>-<ordinal>, with its pod-index label (index "" for none).
+func stsPod(sts, name, index string) *corev1.Pod {
+	yes := true
+	p := cliquePod("", "")
+	p.Name, p.Labels = name, map[string]string{}
+	if index != "" {
+		p.Labels["apps.kubernetes.io/pod-index"] = index
+	}
+	if sts != "" {
+		p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: sts, Controller: &yes}}
+	}
+	return p
+}
+
+// A GPU pod's slot comes from the controller that runs it: a Grove
+// PodClique and index (as before), or a StatefulSet and ordinal. A pod of
+// any other controller, a LeaderWorkerSet's or of none has no slot.
+func TestWorkloadSlot(t *testing.T) {
+	yes := true
+	rs := stsPod("", "w-7c9d-x2x4q", "")
+	rs.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "w-7c9d", Controller: &yes}}
+	lws := stsPod("glm-0", "glm-0-1", "1")
+	lws.Labels["leaderworkerset.sigs.k8s.io/name"] = "glm"
+	notController := stsPod("dec", "dec-0", "0")
+	notController.OwnerReferences[0].Controller = nil
+	groveAndSts := stsPod("dec", "dec-0", "0")
+	groveAndSts.Labels[GroveCliqueLabel], groveAndSts.Labels[GroveCliquePodIndexLabel] = "pa", "3"
+	for _, tc := range []struct {
+		name string
+		pod  *corev1.Pod
+		kind string
+		slot string
+	}{
+		{"Grove", cliquePod("pa", "3"), "PodClique", "pa/3"},
+		{"Grove labels win", groveAndSts, "PodClique", "pa/3"},
+		{"StatefulSet", stsPod("dec", "dec-2", "2"), "StatefulSet", "StatefulSet/dec/2"},
+		{"StatefulSet, no index label", stsPod("dec", "dec-12", ""), "StatefulSet", "StatefulSet/dec/12"},
+		{"StatefulSet, index and name disagree", stsPod("dec", "dec-2", "3"), "StatefulSet", ""},
+		{"StatefulSet, name not its own", stsPod("dec", "other-2", ""), "StatefulSet", ""},
+		{"StatefulSet, leading zero", stsPod("dec", "dec-02", ""), "StatefulSet", ""},
+		{"owner not the controller", notController, "", ""},
+		{"ReplicaSet", rs, "ReplicaSet", ""},
+		{"LeaderWorkerSet", lws, "LeaderWorkerSet", ""},
+		{"no controller", stsPod("", "bare", ""), "", ""},
+	} {
+		s := WorkloadSlotOf(tc.pod)
+		if s.Kind != tc.kind || s.String() != tc.slot {
+			t.Errorf("%s: kind %q slot %q, want %q %q", tc.name, s.Kind, s.String(), tc.kind, tc.slot)
+		}
+	}
+}
+
+// A GPU pod of a namespace group captured from StatefulSets restores, in
+// a new namespace, the rank of its own StatefulSet and ordinal.
+func TestCRIUGroupRestore_NamespaceGroupPlacesStatefulSetSlot(t *testing.T) {
+	g := CRIUGroup{NamespaceGroup: true,
+		Checkpoints: []string{"d0__1", "d1__1", "p0__1", "fe__1"},
+		Nodes:       []string{"n0", "n1", "n2", "n3"},
+		Companion:   []bool{false, false, false, true},
+		RankSlots:   []string{"StatefulSet/dec/0", "StatefulSet/dec/1", "StatefulSet/pre/0", ""},
+		GPUShare:    true}
+	m, _ := groupMutator(t, g, "")
+	m.CRIUGroupSlot = func(_ context.Context, _ *corev1.Pod, _ CRIUGroup, slots []int) (int, error) { return slots[0], nil }
+	m.CRIUGroupAdmits = func(context.Context, *corev1.Pod, CRIUGroup) (bool, string) { return true, "" }
+	for _, tc := range []struct {
+		pod     *corev1.Pod
+		ordinal string
+		ckpt    string
+	}{
+		{stsPod("pre", "pre-0", "0"), "2", "p0__1"},
+		{stsPod("dec", "dec-1", "1"), "1", "d1__1"},
+		{stsPod("dec", "dec-0", "0"), "0", "d0__1"},
+	} {
+		patches, err := m.Mutate(context.Background(), tc.pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := applyPatches(t, tc.pod, patches).Annotations
+		if a[CRIURestoreAnnotation] != tc.ckpt || a[CRIUGroupOrdinalAnnotation] != tc.ordinal || a[CRIUNamespaceGroupAnnotation] != "true" {
+			t.Errorf("%s: annotations %v; want rank %s (%s)", tc.pod.Name, a, tc.ordinal, tc.ckpt)
+		}
+	}
+	for _, p := range []*corev1.Pod{stsPod("dec", "dec-2", "2"), cliquePod("dec", "0"), stsPod("other", "other-0", "0")} {
+		if patches := m.criuGroupRestorePatches(context.Background(), p); patches != nil {
+			t.Errorf("%s: a pod with no rank of its slot was admitted as a placeholder", p.Name)
+		}
 	}
 }

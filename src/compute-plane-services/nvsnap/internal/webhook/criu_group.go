@@ -20,6 +20,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
@@ -48,7 +49,7 @@ const (
 	CRIUNamespaceGroupAnnotation = "nvsnap.io/criu-namespace-group"
 	// GroveCliqueLabel names a Grove pod's PodClique, and
 	// GroveCliquePodIndexLabel its index there: a GPU rank's slot in a
-	// namespace group (PodCliqueSlot).
+	// namespace group (WorkloadSlotOf).
 	GroveCliqueLabel         = "grove.io/podclique"
 	GroveCliquePodIndexLabel = "grove.io/podclique-pod-index"
 	// CRIUGroupLabel carries the group record key as a label too, so
@@ -106,25 +107,112 @@ type CRIUGroup struct {
 	// of an NVCF instance, internal/agent/criu_namespace_group.go): a GPU
 	// pod restores the rank whose slot (RankSlots) is its own.
 	NamespaceGroup bool
-	// RankSlots holds, by GPU rank, a namespace group's slots:
-	// "<PodClique>/<index>" (PodCliqueSlot).
+	// RankSlots holds, by GPU rank, a namespace group's slots
+	// (WorkloadSlot.String): "<PodClique>/<index>" for a Grove pod,
+	// "StatefulSet/<name>/<ordinal>" for a StatefulSet's.
 	RankSlots []string
 }
 
-// PodCliqueSlot is a Grove pod's slot in its namespace,
-// "<PodClique>/<index>"; "" for a pod Grove did not create.
-func PodCliqueSlot(pod *corev1.Pod) string {
-	t, idx := pod.Labels[GroveCliqueLabel], pod.Labels[GroveCliquePodIndexLabel]
-	if n, err := strconv.Atoi(idx); t == "" || err != nil || n < 0 || strconv.Itoa(n) != idx {
-		return ""
-	}
-	return t + "/" + idx
+// Kinds of the controllers a namespace group's GPU pods may be run by
+// (WorkloadSlot.Kind), and LeaderWorkerSetKind, whose pods have no slot.
+const (
+	PodCliqueKind       = "PodClique"
+	StatefulSetKind     = "StatefulSet"
+	LeaderWorkerSetKind = "LeaderWorkerSet"
+)
+
+// lwsLabelPrefix starts the labels LeaderWorkerSet gives its pods.
+const lwsLabelPrefix = "leaderworkerset.sigs.k8s.io/"
+
+// WorkloadSlot is a GPU pod's slot in its namespace: the controller that
+// runs it and its stable index there, which the pod that replaces it in
+// the same or a new namespace has too.
+type WorkloadSlot struct {
+	// Kind is the controller's kind: PodCliqueKind, StatefulSetKind, or
+	// another (LeaderWorkerSetKind, ReplicaSet, ...) whose pods have no
+	// slot; "" for a pod no controller runs.
+	Kind string
+	// Name is the controller's name; "" when the pod has no slot.
+	Name    string
+	Ordinal int
 }
 
-// RankSlot returns the GPU rank of namespace group g whose slot is pod's,
-// or -1.
+// String is the slot as a namespace group record names it: "" for none,
+// "<PodClique>/<index>" for a Grove pod (as before StatefulSets were
+// slotted, so earlier records keep their meaning),
+// "StatefulSet/<name>/<ordinal>" for a StatefulSet's. A PodClique's name
+// holds no "/", so the two never collide.
+func (s WorkloadSlot) String() string {
+	switch {
+	case s.Name == "":
+		return ""
+	case s.Kind == PodCliqueKind:
+		return s.Name + "/" + strconv.Itoa(s.Ordinal)
+	default:
+		return s.Kind + "/" + s.Name + "/" + strconv.Itoa(s.Ordinal)
+	}
+}
+
+// canonicalOrdinal parses s, a non-negative integer written without
+// leading zeros or sign.
+func canonicalOrdinal(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	return n, err == nil && n >= 0 && strconv.Itoa(n) == s
+}
+
+// WorkloadSlotOf is pod's slot, read from what its controller sets on
+// every pod it creates, so that capture and admission agree:
+//   - a Grove pod (its PodClique labels): the PodClique and the pod's index;
+//   - a StatefulSet's pod (its controller reference): the StatefulSet and
+//     the ordinal its name ends with, which its pod-index label, when set,
+//     must agree with;
+//   - a LeaderWorkerSet's pod (its labels; its pods are a StatefulSet's
+//     too): no slot. A LeaderWorkerSet recreates a group's pods together
+//     and splits it over a leader and a worker StatefulSet, which no
+//     namespace group restore handles.
+//
+// Any other controller, or none, gives no slot.
+func WorkloadSlotOf(pod *corev1.Pod) WorkloadSlot {
+	if t, idx := pod.Labels[GroveCliqueLabel], pod.Labels[GroveCliquePodIndexLabel]; t != "" || idx != "" {
+		if n, ok := canonicalOrdinal(idx); ok && t != "" {
+			return WorkloadSlot{Kind: PodCliqueKind, Name: t, Ordinal: n}
+		}
+		return WorkloadSlot{Kind: PodCliqueKind}
+	}
+	for k := range pod.Labels {
+		if strings.HasPrefix(k, lwsLabelPrefix) {
+			return WorkloadSlot{Kind: LeaderWorkerSetKind}
+		}
+	}
+	if pod.Annotations[lwsSizeAnnotation] != "" {
+		return WorkloadSlot{Kind: LeaderWorkerSetKind}
+	}
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil {
+		return WorkloadSlot{}
+	}
+	if ref.Kind != StatefulSetKind || (ref.APIVersion != "" && !strings.HasPrefix(ref.APIVersion, "apps/")) {
+		return WorkloadSlot{Kind: ref.Kind}
+	}
+	none := WorkloadSlot{Kind: StatefulSetKind}
+	n, ok := canonicalOrdinal(strings.TrimPrefix(pod.Name, ref.Name+"-"))
+	if !ok || !strings.HasPrefix(pod.Name, ref.Name+"-") {
+		return none
+	}
+	if idx, set := pod.Labels[statefulSetPodIndexLabel]; set && idx != strconv.Itoa(n) {
+		return none
+	}
+	return WorkloadSlot{Kind: StatefulSetKind, Name: ref.Name, Ordinal: n}
+}
+
+// statefulSetPodIndexLabel is the ordinal the StatefulSet controller
+// labels its pods with (Kubernetes 1.28 and later).
+const statefulSetPodIndexLabel = "apps.kubernetes.io/pod-index"
+
+// RankSlot returns the GPU rank of namespace group g whose slot
+// (WorkloadSlotOf) is pod's, or -1.
 func (g CRIUGroup) RankSlot(pod *corev1.Pod) int {
-	s := PodCliqueSlot(pod)
+	s := WorkloadSlotOf(pod).String()
 	if s == "" {
 		return -1
 	}
@@ -240,10 +328,11 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		ordinal = podOrdinal(pod)
 		if g.NamespaceGroup {
 			// A rank of a whole namespace's capture: the rank of its own
-			// slot (PodClique and index), whatever its own group's size.
+			// slot (its controller and index there), whatever its own
+			// group's size.
 			ranks, ordinal = g.Ranks(), g.RankSlot(pod)
 			if ordinal < 0 {
-				log.WithField("slot", PodCliqueSlot(pod)).Info("CRIU group restore: the namespace's capture has no rank of this pod's slot; cold start")
+				log.WithField("slot", WorkloadSlotOf(pod).String()).Info("CRIU group restore: the namespace's capture has no rank of this pod's slot; cold start")
 				admit(metrics.AdmitCold, "size-mismatch")
 				return nil
 			}
