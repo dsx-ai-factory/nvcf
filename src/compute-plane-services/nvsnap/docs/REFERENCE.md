@@ -50,7 +50,6 @@ where the files column says.
 | `nvsnap.io/cache-volume` | `CacheVolumeAnnotation` (internal/webhook/cache_volume.go)<br>`cacheVolumeAnnotation` (internal/agent/modelvolume_controller.go) | Names the emptyDir volume holding the cache. |
 | `nvsnap.io/capture` | `CaptureLabel` (internal/webhook/mutate.go)<br>`DefaultCaptureLabel` (internal/rootfsonly/watcher.go)<br>`rootfsCaptureLabel` (internal/server/server.go) | Is the pod-label key the agent watches for capture candidates. |
 | `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go)<br>`writerHashAnnotation` (internal/checkpointstore/percapture_pvc.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
-| `nvsnap.io/capture-in-progress` | `CaptureInProgressAnnotation` (internal/nscapture/capture.go) | Marks a namespace while nvsnap captures it: the platform does not report its instance ready or route to it while it is set (the routing-gate contract). |
 | `nvsnap.io/capture-method` | `CaptureMethodAnnotation` (internal/webhook/criu_fallback.go) | Names how a pod of a CRIU cluster is captured when it is not by CRIU: "cachedir" for a fallback pod. |
 | `nvsnap.io/capture-settled` | inline: internal/capturehold/capturehold.go |  |
 | `nvsnap.io/checkpoint` | `railsAnnoCheckpoint` (internal/agent/rails_fetch.go) |  |
@@ -86,6 +85,7 @@ where the files column says.
 | `nvsnap.io/gpushare-ibv` | `GPUShareIBVAnnotation` (internal/webhook/gpushare.go) | ("true") sets NCCL_IBVERBS_LIB to libnvsnap_ibv.so in each GPU container that gets the gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not set that variable in its env, so that a pod whose NCCL uses RDMA (IB or RoCE) can… |
 | `nvsnap.io/hash` | `HashAnnotation` (internal/election/election.go)<br>`HashLabel` (internal/election/election.go)<br>`stampedHashAnnotation` (internal/rootfsonly/watcher.go) | Carries the full cache hash the webhook composed at admission. |
 | `nvsnap.io/hash-short` | `labelHashShort` (internal/checkpointstore/promoter_shared.go) |  |
+| `nvsnap.io/hold-invocations` | `HoldAnnotation` (internal/nscapture/hold.go) | Is the hold deadline, RFC3339 UTC, on every pod with a worker container of a namespace that may still be captured. |
 | `nvsnap.io/inject` | `InjectLabel` (internal/webhook/mutate.go) | On a pod (or, via the registration's namespaceSelector, on its namespace) set to InjectDisabled opts the pod out of every nvsnap mutation. |
 | `nvsnap.io/keep-inits` | `KeepInitsAnnotation` (internal/webhook/unused_volumes.go) | Keeps every init a group placeholder would skip for unused volumes, when set to any value on a workload's pods: for a workload that reads its setup's output again after it starts. |
 | `nvsnap.io/kind` | `CMLabelKind` (internal/checkpointstore/cmregistry.go)<br>`LeaseKindLabel` (internal/election/election.go) | Marks ConfigMaps managed by nvsnap so list/cleanup queries can filter them. |
@@ -240,6 +240,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/restore` | POST | `restoreHandler` |
 | `/v1/pods/{namespace}/{pod}/peers` | GET | `peersHandler`: Instance companions (criu_companion.go): a rank's connections, and the continue of a companion restored stopped. |
 | `/v1/pods/{namespace}/{pod}/inbound` | GET | `inboundHandler`: A namespace capture's edge check (ns_capture.go). |
+| `/v1/pods/{namespace}/{pod}/worker-state` | GET | `workerStateHandler` |
 | `/v1/capture-preflight/pod/{namespace}/{pod}` | GET | `podPreflightHandler`: Capture preflight (capture_preflight.go): an instance's report, and the host checks of a pod on this node. |
 | `/v1/capture-preflight/{namespace}/{pod}` | GET | `instancePreflightHandler` |
 | `/v1/bundles/{id}` | GET | `bundleHandler`: A node bundle version, for a peer whose restore placeholder needs it (bundle_versions.go). |
