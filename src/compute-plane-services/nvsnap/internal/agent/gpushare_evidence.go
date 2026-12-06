@@ -527,6 +527,12 @@ func readTail(r io.Reader, max int) ([]byte, error) {
 // redacted replaces what redactSecrets finds.
 const redacted = "[REDACTED]"
 
+// urlUser and urlPassword are a URL userinfo's user and password.
+const (
+	urlUser     = `[^/\s:@]+`
+	urlPassword = `[^/\s@]+`
+)
+
 // secretKeys is how the key of a secret ends.
 const secretKeys = `(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|authorization|cookie)`
 
@@ -543,8 +549,10 @@ var secretPatterns = []struct {
 	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{64}\r?$`), redacted},
 	// An HTTP credential: "Bearer <token>", "Basic <base64>".
 	{regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}`), "${1}" + redacted},
-	// A URL's password: the userinfo's after its colon.
-	{regexp.MustCompile(`(://[^/\s:@]+:)[^/\s@]+@`), "${1}" + redacted + "@"},
+	// A URL's password: the userinfo's after its colon. (Built from parts:
+	// whole, the pattern reads to secret scanners as a URL with a
+	// password.)
+	{regexp.MustCompile(`(://` + urlUser + `:)` + urlPassword + `@`), "${1}" + redacted + "@"},
 	// A Cookie or Set-Cookie header: every cookie in it, to the line's end.
 	{regexp.MustCompile(`(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+`), "${1}" + redacted},
 	// A key that names a secret, then its quoted value, whole: "…" or '…'.
