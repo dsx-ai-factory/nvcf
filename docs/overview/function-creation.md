@@ -35,7 +35,7 @@ sequenceDiagram
     participant ESS as ESS
     participant OB as OpenBao
     participant DB as Cassandra
-    participant REG as Image registry
+    participant REG as Registry
 
     C->>GW: POST /v2/nvcf/functions (Host: api.{domain})
     GW->>API: HTTPRoute nvcf-api
@@ -48,23 +48,30 @@ sequenceDiagram
         ESS->>ESS: decrypt with cached encryption key
         ESS-->>API: registry credential
     end
-    API->>REG: HEAD image manifest (token exchange if required)
-    REG-->>API: manifest exists
-    Note over API,REG: creation is rejected if the image check fails
+    alt container function
+        API->>REG: check image manifest (token exchange if required)
+        REG-->>API: manifest found
+    else Helm function
+        API->>REG: check Helm chart
+        REG-->>API: chart found
+    end
+    Note over API,REG: a failed check rejects creation, unless artifact validation is set to log only
     API->>DB: store function and version (INACTIVE)
     API-->>C: functionId, versionId, status INACTIVE
 ```
 
-Deploying the function asks SIS for instances. SIS publishes a creation
-message to the registered GPU cluster, and the NVIDIA Cluster Agent (NVCA)
-starts the function pod.
+When a deployment requests instances, NVCF API asks SIS for them. SIS
+publishes a creation message to the registered GPU cluster, and the NVIDIA
+Cluster Agent (NVCA) starts the function pod. If every deployment
+specification has `minInstances` set to 0, no instances start until the
+autoscaler adds them.
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant GW as Envoy Gateway
     participant API as NVCF API
-    participant REG as Image registry
+    participant REG as Registry
     participant DB as Cassandra
     participant SIS as SIS
     participant NATS as NATS JetStream
@@ -73,11 +80,11 @@ sequenceDiagram
 
     C->>GW: POST /v2/nvcf/deployments/functions/{functionId}/versions/{versionId}
     GW->>API: HTTPRoute nvcf-api
-    API->>REG: HEAD image manifest
-    alt minInstances is 0
+    API->>REG: check container image or Helm chart
+    alt every deployment specification has minInstances 0
         API->>DB: store deployment (ACTIVE)
         Note over API: the autoscaler deploys instances when needed
-    else minInstances greater than 0
+    else at least one specification has minInstances greater than 0
         API->>SIS: POST /v1/si?Action=RequestInstances
         SIS->>DB: read cluster info
         SIS->>NATS: publish Create.NVCA message for the cluster
@@ -90,12 +97,20 @@ sequenceDiagram
     NATS->>NVCA: Create.NVCA message
     NVCA->>K8S: create ICMSRequest, then Pod or Helm release
     NVCA->>GW: PUT /v1/sirs/{requestId} (Host: sis.{domain})
-    GW->>SIS: instance request status
+    GW->>SIS: acknowledge the instance request
+    NVCA->>GW: POST /v1/sirs/{requestId}/{instanceId}
+    GW->>SIS: instance status
     loop scheduled reconciliation, default every minute
         API->>SIS: get instances for the deployment
         SIS-->>API: instance states
+        alt every specification meets its minimum instance count
+            API->>DB: DEPLOYING to ACTIVE
+        else instances reported but the minimum is not met
+            API->>DB: DEPLOYING to ERROR
+        else instances still starting
+            Note over API: stays DEPLOYING, may request more instances
+        end
     end
-    API->>DB: DEPLOYING to ACTIVE
 ```
 
 ## Invocation Types

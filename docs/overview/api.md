@@ -77,11 +77,22 @@ sequenceDiagram
     AIP->>OB: sign admin-scoped JWT
     OB-->>AIP: signed JWT
     AIP-->>CLI: admin token (NVCF_TOKEN)
-    CLI->>GW: nvcf-cli api-key generate: POST /v1/keys, Bearer admin token
+    CLI->>GW: nvcf-cli api-key generate --for function: POST /v1/keys, Bearer admin token
     GW->>AK: route to API Keys
     AK->>DB: store key
     AK-->>CLI: nvapi- key
 ```
+
+Without `--for`, `nvcf-cli api-key generate` repeats the API key request three
+times and creates a function key, a task key, and an Event Ledger key.
+
+The `/v1/admin/keys` route is exposed on the gateway only when
+`adminIssuerProxy.gateway.enabled` is `true`, which is the default. When it is
+`false`, the endpoint is reachable only from inside the cluster. Admin Issuer
+Proxy does not authenticate callers, so anyone who can reach the route can
+obtain an admin-scoped token. Put authentication in front of the route before
+you expose it. See [Gateway Routing](../self-managed/gateway-routing.md) and
+[Disabling Admin Issuer Proxy](../self-managed/control-plane-operations.md#disabling-admin-issuer-proxy).
 
 `nvcf-cli init` calls the API Keys admin endpoint and mints the JWT used as
 `NVCF_TOKEN`. The CLI saves the token in `~/.nvcf-cli.state` for the default
