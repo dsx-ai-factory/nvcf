@@ -13,15 +13,17 @@ would call NULL and crash, with or without ModelExpress or NCCL.
 
 No GPU and no old glibc: a probe includes the library with dlvsym wrapped
 to act as glibc before 2.34 (no GLIBC_2.34 version of dlsym), and to wait
-2 ms before each other lookup to widen the window. One thread calls dlsym
-in a loop while another runs the first pause's RDMA check. The test checks
-that
+2 ms before each other lookup to widen the window. A fake libnvsnap_ibv
+is loaded, so the check looks up its functions through the real dlsym, as
+in a worker running NCCL through it. One thread calls dlsym in a loop while
+another runs the first pause's RDMA check. The test checks that
 
   * with old glibc, every dlsym call in the loop returns the right symbol
     (none crashes or fails), in several runs;
   * the same with the current glibc;
   * dlsym still finds a function the first time it is called during that
-    check (the loop's very first call races the resolve too).
+    check (the loop's very first call races the check's own resolve);
+  * the check found the library's functions (it resolved through dlsym).
 
 Run: python3 -I tests/gpushare/host/test_dlsym_race.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -37,6 +39,15 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_dlsym_next import CUDA_INC, SRC, STUB  # noqa: E402
+
+# A fake libnvsnap_ibv: every function the pause looks up, no devices.
+IBV = r"""
+int nvsnap_ibv_count(void) { return 0; }
+#define F(n) int n(void) { return -1; }
+F(nvsnap_ibv_fence) F(nvsnap_ibv_suspend) F(nvsnap_ibv_restore) F(nvsnap_ibv_map)
+F(nvsnap_ibv_connect) F(nvsnap_ibv_open) F(nvsnap_ibv_fds) F(nvsnap_ibv_doomed)
+F(nvsnap_ibv_doom_if_fenced)
+"""
 
 # Force-included before the library: dlvsym as glibc before 2.34 answers.
 OLD_GLIBC = r"""
@@ -76,7 +87,8 @@ int main(int argc, char **argv)
 {
     /* warm: the loop's dlsym has run once before the pause; cold: the
      * loop's first call races the pause's resolve. */
-    int warm = argc > 1 && !strcmp(argv[1], "warm");
+    int warm = argc > 2 && !strcmp(argv[1], "warm");
+    if (argc < 3 || !dlopen(argv[2], RTLD_NOW | RTLD_GLOBAL)) { puts(dlerror()); return 3; }
     if (warm && dlsym(RTLD_DEFAULT, "setenv") != (void *)setenv) { puts("first dlsym failed"); return 2; }
     pthread_t t;
     pthread_create(&t, NULL, loop, NULL);
@@ -88,7 +100,7 @@ int main(int argc, char **argv)
     nanosleep(&ts, NULL);
     __atomic_store_n(&done, 1, __ATOMIC_SEQ_CST);
     pthread_join(t, NULL);
-    printf("check=%d calls_ok=%d bad=%ld\n", r, calls > 0, bad);
+    printf("check=%d resolved=%d calls_ok=%d bad=%ld\n", r, ibv.count != NULL, calls > 0, bad);
     return 0;
 }
 """
@@ -102,7 +114,7 @@ class DlsymRace(unittest.TestCase):
         if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
             raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
         cls.tmp = t = tempfile.mkdtemp()
-        for name, text in (("stub.c", STUB), ("old_glibc.h", OLD_GLIBC), ("probe.c", PROBE)):
+        for name, text in (("stub.c", STUB), ("ibv.c", IBV), ("old_glibc.h", OLD_GLIBC), ("probe.c", PROBE)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
 
@@ -110,6 +122,8 @@ class DlsymRace(unittest.TestCase):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args],
                            check=True)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libnvsnap_ibv.so", "-o", os.path.join(t, "libnvsnap_ibv.so"),
+           os.path.join(t, "ibv.c"))
         for out, extra in (("probe-old", ["-include", os.path.join(t, "old_glibc.h")]), ("probe", [])):
             cc("-Wno-unused-function", *extra, "-o", os.path.join(t, out), os.path.join(t, "probe.c"),
                os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
@@ -119,11 +133,12 @@ class DlsymRace(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def probe(self, prog, mode):
-        p = subprocess.run([os.path.join(self.tmp, prog), mode], capture_output=True, text=True, timeout=60)
+        p = subprocess.run([os.path.join(self.tmp, prog), mode, os.path.join(self.tmp, "libnvsnap_ibv.so")],
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, "%s %s: exit %d (a dlsym call found it unset): %s"
                          % (prog, mode, p.returncode, p.stdout + p.stderr))
         out = dict(kv.split("=", 1) for kv in p.stdout.split())
-        self.assertEqual((out["check"], out["calls_ok"], out["bad"]), ("0", "1", "0"), out)
+        self.assertEqual((out["check"], out["resolved"], out["calls_ok"], out["bad"]), ("0", "1", "1", "0"), out)
 
     def test_old_glibc_dlsym_during_the_first_pause(self):
         for _ in range(RUNS):
