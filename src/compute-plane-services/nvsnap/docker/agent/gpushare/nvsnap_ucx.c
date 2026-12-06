@@ -410,13 +410,19 @@ static unsigned ux_generation;   /* rebuilds so far */
 static pthread_mutex_t ux_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ux_gate_cv = PTHREAD_COND_INITIALIZER;
 
+/* Set on the control thread while it progresses workers with the gate
+ * closed (ux_drain): a completion callback UCX runs from that progress may
+ * call UCX again (send the next message, free its request), and must not
+ * wait for the gate this same thread holds closed. */
+static __thread int ux_driving;
+
 /* Enter UCX for work that may wait (wait = 1) or not (returns -1 while
  * released: progress and queries on a released worker do nothing). */
 static int ux_enter(int wait)
 {
     for (;;) {
         __atomic_add_fetch(&ux_inflight, 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&ux_closed, __ATOMIC_SEQ_CST)) return 0;
+        if (!__atomic_load_n(&ux_closed, __ATOMIC_SEQ_CST) || ux_driving) return 0;
         __atomic_sub_fetch(&ux_inflight, 1, __ATOMIC_SEQ_CST);
         if (!wait) return -1;
         pthread_mutex_lock(&ux_gate_mu);
@@ -1232,16 +1238,29 @@ static double ux_now(void)
 }
 
 /* Wait until no call is inside UCX and the app has freed every request it
- * was given, keeping the workers progressing. */
+ * was given, keeping the workers progressing. The progress runs without
+ * ux_mu and with ux_driving set: UCX calls the app's completion callbacks
+ * from it, on this thread, and those may call UCX again (ux_look takes
+ * ux_mu; ux_enter would wait for the gate). Each worker is looked up under
+ * ux_mu just before its progress, as such a call may add or remove
+ * objects. A callback that keeps sending keeps a request outstanding: the
+ * deadline ends that as busy. */
 static int ux_drain(double deadline)
 {
     while (__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST) || __atomic_load_n(&ux_outstanding, __ATOMIC_SEQ_CST) > 0) {
         if (ux_now() > deadline) return -1;
-        pthread_mutex_lock(&ux_mu);
-        for (int k = 0; k < ux_n_objs; k++)
-            if (ux_objs[k]->kind == K_WORKER && ux_objs[k]->real && !__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST))
-                ux_objs[k]->lib->worker_progress(ux_objs[k]->real);
-        pthread_mutex_unlock(&ux_mu);
+        for (int k = 0;; k++) {
+            pthread_mutex_lock(&ux_mu);
+            while (k < ux_n_objs && (ux_objs[k]->kind != K_WORKER || !ux_objs[k]->real)) k++;
+            struct ux_ucpl *l = k < ux_n_objs ? ux_objs[k]->lib : NULL;
+            void *w = k < ux_n_objs ? ux_objs[k]->real : NULL;
+            pthread_mutex_unlock(&ux_mu);
+            if (!w) break;
+            if (__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST)) continue;  /* another thread is inside UCX */
+            ux_driving = 1;
+            l->worker_progress(w);
+            ux_driving = 0;
+        }
         usleep(200);
     }
     return 0;

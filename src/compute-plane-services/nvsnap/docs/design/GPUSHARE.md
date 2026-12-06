@@ -575,7 +575,10 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
 
 - **`quiesce`**, once the GPU work has drained: refuse what could not be
   released (below), hold new UCX work, and drain outstanding work (up to
-  2 s). Nothing is destroyed: the RDMA check leaves UCX's own device files
+  2 s). The drain progresses the workers on the control thread; a
+  completion callback UCX runs from that progress may call UCX again (send
+  the next message, free its request) and is not held, as the control
+  thread never waits on the gate it closed. Nothing is destroyed: the RDMA check leaves UCX's own device files
   out (those opened while UCX made a context or worker), as it does
   NCCL's, and a quiesce that goes no further (refused later, given up,
   `resume`, or the launch lease running out) lets UCX work run on as it

@@ -148,7 +148,19 @@ ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
         a->address = (ucp_address_t *)stamp(w), a->address_length = sizeof(struct stamp);
     return UCS_OK;
 }
-unsigned ucp_worker_progress(ucp_worker_h w) { ok(w, 2); return 0; }
+/* A request with a send callback completes at the next progress, which
+ * calls the callback (as UCX does, from inside ucp_worker_progress). */
+static void *pend_req, *pend_data;
+static ucp_send_nbx_callback_t pend_cb;
+unsigned ucp_worker_progress(ucp_worker_h w)
+{
+    ok(w, 2);
+    void *r = pend_req;
+    if (!r) return 0;
+    pend_req = NULL;
+    pend_cb(r, UCS_OK, pend_data);
+    return 1;
+}
 ucs_status_t ucp_worker_get_efd(ucp_worker_h w, int *fd) { if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM; *fd = ((struct o *)w)->fd; return UCS_OK; }
 ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
 ucs_status_t ucp_worker_signal(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
@@ -200,7 +212,11 @@ static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *
 {
     if (!ok(e, 3) || (k && !ok(k, 5))) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
     if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) && !ok(p->memh, 4)) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
-    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA)) return mk(6);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA)) {
+        struct o *r = mk(6);
+        if (p->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) pend_req = r, pend_cb = p->cb.send, pend_data = p->user_data;
+        return r;
+    }
     return NULL;
 }
 ucs_status_ptr_t ucp_put_nbx(ucp_ep_h e, const void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
@@ -250,6 +266,20 @@ static int put(ucp_ep_h e, ucp_rkey_h k, int keep)
     return 0;
 }
 
+/* As an engine's completion callback does: send the next message, from
+ * inside the progress that completed this one, and free the request. */
+static int cb_puts, cb_put_status = -1;
+static void resend(void *req, ucs_status_t st, void *data)
+{
+    (void)st; (void)data;
+    ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+    ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+    cb_put_status = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    if (UCS_PTR_IS_PTR(r)) ucp_request_free(r);
+    cb_puts++;
+    ucp_request_free(req);
+}
+
 static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
 {
     ucp_ep_params_t ep_p = { .field_mask = 0 };
@@ -292,6 +322,12 @@ int plugin(char c, char *out, size_t n)
     else if (c == 'n') { s = link_up(&ep2, &rkey2); if (!s) s = put(ep2, rkey2, 0); }
     else if (c == 'h') s = put(ep, rkey, 1);                        /* keep the request */
     else if (c == 'f') { ucp_request_free(held_req); held_req = NULL; }
+    else if (c == 'R') {                                            /* a put whose callback sends again */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_USER_DATA |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = resend };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'e') {                                            /* is efd the live worker's event fd? */
@@ -389,9 +425,9 @@ class UcxRelease(unittest.TestCase):
         self.w.stdin.flush()
         return self.w.stdout.readline().strip()
 
-    def ctl(self, cmd):
+    def ctl(self, cmd, timeout=30):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        s.settimeout(30)
+        s.settimeout(timeout)
         s.connect("\0nvsnap-gpushare.%d" % self.w.pid)
         s.send(cmd.encode() + b"\0")
         rep = s.recv(4096).rstrip(b"\0").decode()
@@ -492,6 +528,21 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,1 uaf=0")  # nothing destroyed; work goes on
         self.assertEqual(self.do("f"), "0 live=1,1,1,1,1,0 uaf=0")
         self.cycle()
+
+    def test_a_callback_sending_from_the_quiesce_drain_does_not_block_it(self):
+        # The drain progresses the worker on the control thread with UCX work
+        # held; the completion callback it runs sends again. That send must
+        # not wait for the gate the same thread holds closed.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("R"), "0 live=1,1,1,1,1,1 uaf=0")  # a request outstanding
+        try:
+            rep = self.ctl("quiesce", timeout=10)
+        except socket.timeout:
+            self.fail("quiesce hung: the callback's send waited on the gate the draining control thread holds")
+        self.assertEqual(rep, "ok quiesced")
+        self.assertEqual(self.do("k"), "100 live=1,1,1,1,1,0 uaf=0")  # one callback, its put went through
+        self.cycle()  # the release and rebuild go on from that quiesce
 
     def test_allocated_memory_refuses(self):
         self.start()
