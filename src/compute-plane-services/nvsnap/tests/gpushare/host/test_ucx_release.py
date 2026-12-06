@@ -89,6 +89,7 @@ static void *stamp(void *p)
 int stub_live[8];   /* by kind: 1 ctx 2 worker 3 ep 4 memh 5 rkey 6 request */
 int stub_uaf;       /* calls on a destroyed object */
 int stub_efd = -1;  /* the live worker's event fd */
+int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREACHABLE) */
 
 static struct o *mk(int kind)
 {
@@ -176,6 +177,7 @@ ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h w, const ucp_request_param_t 
 ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e)
 {
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    if (stub_fail_ep_create > 0) { stub_fail_ep_create--; return UCS_ERR_UNREACHABLE; }
     if ((p->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !stamp_live(p->address, 2)) return UCS_ERR_UNREACHABLE;
     *e = (ucp_ep_h)mk(3);
     return UCS_OK;
@@ -339,6 +341,7 @@ int plugin(char c, char *out, size_t n)
         if (!s) s = ucp_ep_rkey_unpack(ep2, cached_rkey, &rkey2);
         if (!s) s = put(ep2, rkey2, 0);
     } else if (c == 'Q') s = put(ep2, rkey2, 0);                   /* on the endpoint 'O' made */
+    else if (c == 'X') { extern int stub_fail_ep_create; stub_fail_ep_create = 1; }  /* the next endpoint create fails */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
     snprintf(out, n, "%d", s);
     return s;
@@ -505,6 +508,25 @@ class UcxRelease(unittest.TestCase):
         self.cycle(rebind=True)
         self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # made without an address: stays dead
+
+    def test_an_endpoint_the_rebind_cannot_make_again_fails_the_remap(self):
+        # The peer sent its map, but UCX cannot make the endpoint again: the
+        # remap must say so, not report success with the app's handle dead.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        self.assertEqual(self.do("X"), "0 live=1,1,0,1,0,0 uaf=0")
+        rep = self.ctl("remap " + m)
+        self.assertTrue(rep.startswith("err UCX endpoint to a rebound peer could not be made again"), rep)
+        # A retry makes it again, and the app's handles work.
+        self.assertTrue(self.ctl("remap " + m).startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_without_rebind_an_endpoint_to_a_peer_stays_dead(self):
         self.start()

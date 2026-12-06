@@ -1646,10 +1646,14 @@ static const struct ux_blob *ux_rebound_prefix(char type, const unsigned char *p
  * again from the peer's new keys. The app's handles then work as before
  * the release, with no reconnect (an engine that never dials again, as
  * vLLM's NIXL connector, goes on). An endpoint whose peer sent no map (a
- * clone's sources) stays dead. Returns how many endpoints. */
-int nvsnap_ucx_revive(void)
+ * clone's sources) stays dead. One whose peer sent a map but that UCX
+ * cannot make again (or its rkey unpack again) fails the remap: the app
+ * would go on with a handle that only returns errors, and the remap would
+ * say it worked. Returns how many endpoints, or -1 with reply "err ..."
+ * (the others are still made again; a retry tries the dead ones again). */
+int nvsnap_ucx_revive(char *reply, size_t n)
 {
-    int ne = 0, nk = 0;
+    int ne = 0, nk = 0, bad = 0;
     pthread_mutex_lock(&ux_mu);
     for (int k = 0; k < ux_n_objs; k++) {
         struct ux_obj *o = ux_objs[k];
@@ -1668,6 +1672,7 @@ int nvsnap_ucx_revive(void)
         ucs_status_t st = o->lib->ep_create(o->parent->real, &p, &real);
         if (st != UCS_OK) {
             ux_ulog("endpoint to a rebound peer could not be made again (status %d): stays dead", (int)st);
+            if (!bad++) snprintf(reply, n, "err UCX endpoint to a rebound peer could not be made again (status %d)", (int)st);
             continue;
         }
         o->real = real;
@@ -1686,6 +1691,7 @@ int nvsnap_ucx_revive(void)
         ucs_status_t st = o->lib->ep_rkey_unpack(o->parent->real, b->cur, &real);
         if (st != UCS_OK) {
             ux_ulog("rkey on a revived endpoint could not be unpacked again (status %d): stays dead", (int)st);
+            if (!bad++) snprintf(reply, n, "err UCX rkey on a revived endpoint could not be unpacked again (status %d)", (int)st);
             continue;
         }
         o->real = real;
@@ -1694,5 +1700,5 @@ int nvsnap_ucx_revive(void)
     }
     pthread_mutex_unlock(&ux_mu);
     if (ne || nk) ux_ulog("rebound %d endpoint(s), %d rkey(s) to their peers' new addresses and keys", ne, nk);
-    return ne;
+    return bad ? -1 : ne;
 }

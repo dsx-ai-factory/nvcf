@@ -609,7 +609,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   the release are made again to that peer's new address at `remap`, under
   the values the app holds, with their rkeys: an engine that never dials
   again (vLLM's NIXL connector) goes on with the handles it has. One whose
-  peer sent no map, or made without an address, stays dead. The tool exchanges lists between the pids it drives also when
+  peer sent no map, or made without an address, stays dead. One whose
+  peer sent a map but that UCX cannot make again (or whose rkey it cannot
+  unpack again) fails the `remap` (`err UCX endpoint to a rebound peer
+  could not be made again ...`), with UCX work still held; a retry tries
+  again. The tool exchanges lists between the pids it drives also when
   only UCX is in use (`ucx` verb). Processes restored as clones are not in
   their sources' exchange: their peers outside it keep the sources.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
