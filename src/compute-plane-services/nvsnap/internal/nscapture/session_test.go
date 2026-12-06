@@ -1,0 +1,401 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+// casConfigMaps makes the fake API server refuse a ConfigMap update made
+// from a stale read, and a second create of one name, as the real one
+// does; the tracker is guarded so concurrent admissions race for real.
+func casConfigMaps(kc *fake.Clientset) {
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	var mu sync.Mutex
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		cur, err := kc.Tracker().Get(gvr, cm.Namespace, cm.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		rv := cur.(*corev1.ConfigMap).ResourceVersion
+		if cm.ResourceVersion != rv {
+			return true, nil, apierrors.NewConflict(gvr.GroupResource(), cm.Name, fmt.Errorf("stale resource version %s, now %s", cm.ResourceVersion, rv))
+		}
+		n, _ := strconv.Atoi(rv)
+		cm.ResourceVersion = strconv.Itoa(n + 1)
+		return true, cm, kc.Tracker().Update(gvr, cm, cm.Namespace)
+	})
+	kc.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		cm.ResourceVersion = "1"
+		if err := kc.Tracker().Create(gvr, cm, cm.Namespace); err != nil {
+			return true, nil, err
+		}
+		return true, cm, nil
+	})
+	kc.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		g := action.(k8stesting.GetAction)
+		obj, err := kc.Tracker().Get(gvr, g.GetNamespace(), g.GetName())
+		if err != nil {
+			return true, nil, err
+		}
+		return true, obj.(*corev1.ConfigMap).DeepCopy(), nil
+	})
+}
+
+// fakeScale answers /scale reads from a map of controller name to
+// replicas; a name not in it does not exist.
+type fakeScale struct {
+	mu       sync.Mutex
+	replicas map[string]int32
+	err      error
+	reads    int
+}
+
+func (f *fakeScale) Replicas(_ context.Context, _, _, resource, name string) (int32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	if f.err != nil {
+		return 0, f.err
+	}
+	n, ok := f.replicas[name]
+	if !ok {
+		return 0, apierrors.NewNotFound(schema.GroupResource{Resource: resource}, name)
+	}
+	return n, nil
+}
+
+type sessionBed struct {
+	kc    *fake.Clientset
+	s     *Sessions
+	scale *fakeScale
+	mu    sync.Mutex
+	now   time.Time
+	rec   Record
+}
+
+func (b *sessionBed) clock() time.Time {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.now
+}
+
+func (b *sessionBed) advance(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.now = b.now.Add(d)
+}
+
+// newSessionBed records a capture of shape sh in namespace sr-src and
+// returns sessions for a new namespace.
+func newSessionBed(t *testing.T, sh shape) *sessionBed {
+	t.Helper()
+	c := DefaultConfig()
+	p, err := c.Plan("sr-src", fnLabels, sh.pods("sr-src", "1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &sessionBed{kc: fake.NewSimpleClientset(), scale: &fakeScale{replicas: map[string]int32{}}, now: t0.Add(time.Hour)}
+	casConfigMaps(b.kc)
+	b.s = &Sessions{Client: b.kc, Namespace: "nvsnap-system", Config: c, Scale: b.scale, Now: b.clock}
+	ids := make([]string, len(p.Members))
+	gpus := make([]bool, len(p.Members))
+	for i, m := range p.Members {
+		ids[i] = "ckpt-" + strconv.Itoa(i)
+		gpus[i] = m.GPU
+		ref := metav1.GetControllerOf(m.Pod)
+		b.scale.replicas[ref.Name] = int32(p.Controllers[m.Slot.ControllerKey()])
+	}
+	b.rec = Record{Key: RecordKey(p.Scope, 0), State: StateComplete, Scope: p.Scope, Slots: p.Slots(), Checkpoints: ids, GPU: gpus, Controllers: p.Controllers}
+	return b
+}
+
+// submitted is pod as a controller submits it in a new namespace: no
+// name yet for a pod made from a generateName, no status, no stamp.
+func submitted(p corev1.Pod, ns string) *corev1.Pod {
+	q := p.DeepCopy()
+	q.Namespace = ns
+	q.Status = corev1.PodStatus{}
+	q.Annotations = map[string]string{}
+	q.UID = ""
+	if _, ok := q.Labels["pod-template-hash"]; ok || strings.HasPrefix(q.Name, "dsv-") {
+		q.GenerateName, q.Name = q.Name[:strings.LastIndex(q.Name, "-")+1], ""
+	}
+	return q
+}
+
+// admitted is the placeholder an admission made of pod for slot.
+func admitted(p *corev1.Pod, key string, slot int, name string) corev1.Pod {
+	q := p.DeepCopy()
+	if q.Name == "" {
+		q.Name = name
+	}
+	q.Annotations[SessionAnnotation] = key
+	q.Annotations[SlotAnnotation] = strconv.Itoa(slot)
+	return *q
+}
+
+func TestSessionAdmitsEveryShapeOncePerSlot(t *testing.T) {
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			b := newSessionBed(t, sh)
+			ctx := context.Background()
+			var live []corev1.Pod
+			seen := map[int]bool{}
+			for i, p := range sh.pods("sr-new", "9") {
+				pod := submitted(p, "sr-new")
+				a, err := b.s.Admit(ctx, pod, b.rec, live)
+				if err != nil || !a.Restore {
+					t.Fatalf("pod %d: %+v %v", i, a, err)
+				}
+				if seen[a.Slot] || !b.rec.Slots[a.Slot].Matches(mustSlot(t, b.s.Config, pod)) {
+					t.Fatalf("pod %d got slot %d (seen %v)", i, a.Slot, seen)
+				}
+				seen[a.Slot] = true
+				live = append(live, admitted(pod, b.rec.Key, a.Slot, fmt.Sprintf("p%d", i)))
+			}
+			sess, _ := b.s.Get(ctx, "sr-new")
+			if sess.State != SessionPending || len(sess.Claims) != len(b.rec.Slots) {
+				t.Fatalf("session %+v", sess)
+			}
+			// One more pod than the capture: the namespace is not the
+			// captured shape, and every pod starts cold.
+			extra := submitted(sh.pods("sr-new", "9")[0], "sr-new")
+			extra.Labels["apps.kubernetes.io/pod-index"] = "7"
+			extra.Labels["grove.io/podclique-pod-index"] = "7"
+			extra.Labels["statefulset.kubernetes.io/pod-name"] = "x-7"
+			extra.Labels["leaderworkerset.sigs.k8s.io/worker-index"] = "7"
+			if a, _ := b.s.Admit(ctx, extra, b.rec, live); a.Restore {
+				t.Fatalf("an extra pod restored into slot %d", a.Slot)
+			}
+			if sess, _ := b.s.Get(ctx, "sr-new"); sess.State != SessionCold {
+				t.Fatalf("session %s, want cold", sess.State)
+			}
+		})
+	}
+}
+
+func mustSlot(t *testing.T, c Config, p *corev1.Pod) Slot {
+	s, err := c.SlotOfSubmitted(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// Admissions race: a Deployment's pods are admitted at once by several
+// agents' webhooks. Each gets its own slot, never one twice, and the
+// session is created once.
+func TestSessionConcurrentAdmissions(t *testing.T) {
+	b := newSessionBed(t, shapes[2]) // Deployment: a pool of two frontends
+	ctx := context.Background()
+	fe := shapes[2].pods("sr-new", "9")[0]
+	b.scale.replicas[metav1.GetControllerOf(&fe).Name] = 2
+	var wg sync.WaitGroup
+	results := make([]Admission, 6)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], _ = b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, nil)
+		}(i)
+	}
+	wg.Wait()
+	got := map[int]int{}
+	restored := 0
+	for _, a := range results {
+		if a.Restore {
+			restored++
+			got[a.Slot]++
+		}
+	}
+	for s, n := range got {
+		if n > 1 {
+			t.Fatalf("slot %d admitted %d times", s, n)
+		}
+	}
+	if restored > 2 {
+		t.Fatalf("%d restores for a pool of 2", restored)
+	}
+	// Six pods for a pool of two: the third flips the session cold.
+	if sess, _ := b.s.Get(ctx, "sr-new"); sess.State != SessionCold {
+		t.Fatalf("session %s", sess.State)
+	}
+	cms, _ := b.kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	if len(cms.Items) != 1 {
+		t.Fatalf("%d sessions", len(cms.Items))
+	}
+}
+
+func TestSessionScale(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	pods := shapes[0].pods("sr-new", "9")
+	// A controller not created yet is pending, not a mismatch.
+	delete(b.scale.replicas, "worker")
+	if a, err := b.s.Admit(ctx, submitted(pods[0], "sr-new"), b.rec, nil); err != nil || !a.Restore {
+		t.Fatalf("pending controller: %+v %v", a, err)
+	}
+	// Scaled to 3 where the capture has 2: cold, once, stored.
+	b.scale.replicas["worker"] = 3
+	a, _ := b.s.Admit(ctx, submitted(pods[1], "sr-new"), b.rec, nil)
+	if a.Restore || !strings.Contains(a.Reason, "wants 3 pods, the capture has 2") {
+		t.Fatalf("mismatch: %+v", a)
+	}
+	b.scale.replicas["worker"] = 2
+	if a, _ := b.s.Admit(ctx, submitted(pods[2], "sr-new"), b.rec, nil); a.Restore || !strings.Contains(a.Reason, "cold") {
+		t.Fatalf("decided once: %+v", a)
+	}
+	// An unreadable /scale fails closed.
+	b2 := newSessionBed(t, shapes[0])
+	b2.scale.err = fmt.Errorf("forbidden")
+	if a, _ := b2.s.Admit(ctx, submitted(pods[0], "sr-other"), b2.rec, nil); a.Restore {
+		t.Fatal("unreadable /scale restored")
+	}
+}
+
+func TestSessionColdCases(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	pods := shapes[0].pods("sr-new", "9")
+
+	// A pod whose spec differs from its slot's: no slot matches.
+	changed := submitted(pods[0], "sr-new")
+	changed.Spec.Containers[0].Image = "registry.example/engine:2.0"
+	if a, _ := b.s.Admit(ctx, changed, b.rec, nil); a.Restore || !strings.Contains(a.Reason, "no slot") {
+		t.Fatalf("changed spec: %+v", a)
+	}
+
+	// The wait ran out.
+	b = newSessionBed(t, shapes[0])
+	if a, _ := b.s.Admit(ctx, submitted(pods[0], "sr-late"), b.rec, nil); !a.Restore {
+		t.Fatal(a.Reason)
+	}
+	b.advance(b.s.Config.RestoreWait + time.Second)
+	if a, _ := b.s.Admit(ctx, submitted(pods[1], "sr-late"), b.rec, nil); a.Restore || !strings.Contains(a.Reason, "waited") {
+		t.Fatalf("expired: %+v", a)
+	}
+
+	// A controller the capture does not have.
+	b = newSessionBed(t, shapes[0])
+	other := newPod("sr-x", "sidecar-0", ownedBy("apps/v1", "StatefulSet", "sidecar"))
+	if a, _ := b.s.Admit(ctx, other, b.rec, nil); a.Restore || !strings.Contains(a.Reason, "not one of the capture's") {
+		t.Fatalf("foreign controller: %+v", a)
+	}
+
+	// A pod no controller owns.
+	b = newSessionBed(t, shapes[0])
+	if a, _ := b.s.Admit(ctx, newPod("sr-y", "bare"), b.rec, nil); a.Restore {
+		t.Fatal("bare pod")
+	}
+
+	// A session of another record.
+	b = newSessionBed(t, shapes[0])
+	if _, err := b.s.Begin(ctx, "sr-z", "ns2-other"); err != nil {
+		t.Fatal(err)
+	}
+	if a, _ := b.s.Admit(ctx, submitted(pods[0], "sr-z"), b.rec, nil); a.Restore {
+		t.Fatal("another record's session")
+	}
+}
+
+func TestSessionLivePlaceholderHoldsItsSlot(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[2])
+	fe := shapes[2].pods("sr-new", "9")[0]
+	a1, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, nil)
+	live := []corev1.Pod{admitted(submitted(fe, "sr-new"), b.rec.Key, a1.Slot, "fe-1")}
+	// Past the claim's TTL the live pod still holds the slot.
+	b.advance(ClaimTTL + time.Second)
+	a2, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, live)
+	if !a2.Restore || a2.Slot == a1.Slot {
+		t.Fatalf("second: %+v (first %d)", a2, a1.Slot)
+	}
+	// A placeholder deleted before the restore frees its slot for its
+	// replacement.
+	gone := admitted(submitted(fe, "sr-new"), b.rec.Key, a2.Slot, "fe-2")
+	gone.DeletionTimestamp = &metav1.Time{Time: b.clock()}
+	b.advance(ClaimTTL + time.Second)
+	a3, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, append(live, gone))
+	if !a3.Restore || a3.Slot != a2.Slot {
+		t.Fatalf("replacement: %+v, want slot %d", a3, a2.Slot)
+	}
+}
+
+func TestPlaceholders(t *testing.T) {
+	b := newSessionBed(t, shapes[0])
+	run := func(*corev1.Pod) bool { return true }
+	mk := func(slot int, name string) corev1.Pod {
+		return admitted(newPod("sr-new", name), b.rec.Key, slot, name)
+	}
+	pods := []corev1.Pod{mk(0, "a"), mk(2, "c")}
+	if _, w, err := Placeholders(pods, b.rec, run); err != nil || !strings.Contains(w, "slot 1") {
+		t.Fatalf("missing: %q %v", w, err)
+	}
+	pods = append(pods, mk(1, "b"))
+	if _, w, _ := Placeholders(pods, b.rec, func(p *corev1.Pod) bool { return p.Name != "b" }); !strings.Contains(w, "not running") {
+		t.Fatalf("not running: %q", w)
+	}
+	out, w, err := Placeholders(pods, b.rec, run)
+	if err != nil || w != "" || out[0].Name != "a" || out[1].Name != "b" || out[2].Name != "c" {
+		t.Fatalf("ready: %v %q %v", out, w, err)
+	}
+	if _, _, err := Placeholders(append(pods, mk(1, "b2")), b.rec, run); err == nil {
+		t.Fatal("a doubled slot")
+	}
+}
+
+func TestSessionResetAndMark(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	if _, err := b.s.Begin(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := b.s.FlipCold(ctx, "sr-a", "test"); !ok {
+		t.Fatal("flip")
+	}
+	if ok, _ := b.s.FlipCold(ctx, "sr-a", "again"); ok {
+		t.Fatal("a decided session flips once")
+	}
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || len(s.Claims) != 0 {
+		t.Fatalf("reset: %+v", s)
+	}
+	if ok, _ := b.s.Mark(ctx, "sr-a", SessionPending, SessionRestoring); !ok {
+		t.Fatal("mark")
+	}
+	if ok, _ := b.s.Mark(ctx, "sr-a", SessionPending, SessionRestoring); ok {
+		t.Fatal("two drivers: only one moves it")
+	}
+	if a, _ := b.s.Admit(ctx, submitted(shapes[0].pods("sr-a", "1")[0], "sr-a"), b.rec, nil); a.Restore {
+		t.Fatal("a restoring session admits no new placeholder")
+	}
+	if s, _ := b.s.Get(ctx, "sr-none"); s != nil {
+		t.Fatal("no session")
+	}
+}

@@ -1,0 +1,422 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+// The restore session. A namespace's pods are admitted one at a time, by
+// any agent's webhook, often before they have a name, and a controller
+// that waits creates its pods later still: no single admission sees the
+// whole set. So the decision to restore is the namespace's, made once and
+// stored: the first member admitted in a namespace whose function version
+// has a usable capture creates the namespace's session by compare-and-swap
+// (pending); each member then claims a matching slot of the capture and is
+// admitted as that slot's placeholder; anything that does not fit (a pod
+// with no free matching slot, a controller whose /scale differs from the
+// capture's count, the wait running out, a failed restore) flips the
+// session to cold, once. A cold session admits every later pod cold, and
+// the agents delete the placeholders it had admitted, whose replacements
+// start cold. Nothing loops: the session is never pending again.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
+)
+
+// Session states.
+const (
+	SessionPending   = "pending"
+	SessionRestoring = "restoring"
+	SessionRestored  = "restored"
+	SessionCold      = "cold"
+)
+
+// Placeholder annotations: the record a pod restores from and the slot
+// (by index in the record) it holds.
+const (
+	SessionAnnotation = "nvsnap.io/ns-session"
+	SlotAnnotation    = "nvsnap.io/ns-slot"
+)
+
+// SessionConfigMapPrefix names a namespace's session ConfigMap, kept in
+// nvsnap's own namespace (a tenant cannot write it).
+const SessionConfigMapPrefix = "nvsnap-ns-session-"
+
+// SessionName is the ConfigMap name of namespace ns's session.
+func SessionName(ns string) string { return SessionConfigMapPrefix + ns }
+
+// ClaimTTL is how long a slot claim holds its slot before the admitted pod
+// exists: longer than the API server takes to persist an admitted pod.
+const ClaimTTL = 2 * time.Minute
+
+// Session is a namespace's restore decision.
+type Session struct {
+	Namespace string
+	Record    string
+	State     string
+	Reason    string
+	CreatedAt time.Time
+	// Claims are the slots claimed at admission, by index, with when.
+	Claims map[int]time.Time
+}
+
+func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
+	d := cm.Data
+	at, err := time.Parse(time.RFC3339Nano, d["createdAt"])
+	if err != nil {
+		return nil, fmt.Errorf("session %s: createdAt %q", cm.Name, d["createdAt"])
+	}
+	s := &Session{Namespace: d["namespace"], Record: d["record"], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{}}
+	for k, v := range d {
+		if !strings.HasPrefix(k, "claim.") {
+			continue
+		}
+		i, err := strconv.Atoi(strings.TrimPrefix(k, "claim."))
+		t, terr := time.Parse(time.RFC3339Nano, v)
+		if err == nil && terr == nil {
+			s.Claims[i] = t
+		}
+	}
+	return s, nil
+}
+
+// ScaleReader reads a controller's desired pods from its /scale
+// subresource. A controller that does not exist returns an error
+// apierrors.IsNotFound recognises.
+type ScaleReader interface {
+	Replicas(ctx context.Context, namespace, apiVersion, resource, name string) (int32, error)
+}
+
+// Sessions keeps the restore sessions.
+type Sessions struct {
+	Client kubernetes.Interface
+	// Namespace is where session ConfigMaps live (nvsnap's own).
+	Namespace string
+	Config    Config
+	Scale     ScaleReader
+	Now       func() time.Time
+}
+
+func (s *Sessions) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// Get returns namespace ns's session, nil when it has none.
+func (s *Sessions) Get(ctx context.Context, ns string) (*Session, error) {
+	cm, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Get(ctx, SessionName(ns), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return sessionFrom(cm)
+}
+
+// Begin returns namespace ns's session for record, creating it pending
+// when there is none. Two admissions that race create one: the loser
+// reads the winner's.
+func (s *Sessions) Begin(ctx context.Context, ns, record string) (*Session, error) {
+	cm := s.newSessionCM(ns, record)
+	_, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+	if err != nil && !apierrors.IsAlreadyExists(err) {
+		return nil, err
+	}
+	return s.Get(ctx, ns)
+}
+
+// Reset starts namespace ns's session afresh, pending for record: the
+// captured namespace, whose members are deleted next, restores from its
+// own capture to verify it, whatever an earlier session there decided.
+func (s *Sessions) Reset(ctx context.Context, ns, record string) error {
+	cms := s.Client.CoreV1().ConfigMaps(s.Namespace)
+	cm := s.newSessionCM(ns, record)
+	_, err := cms.Create(ctx, cm, metav1.CreateOptions{})
+	if !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	cur, err := cms.Get(ctx, cm.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	cur.Data = cm.Data
+	_, err = cms.Update(ctx, cur, metav1.UpdateOptions{})
+	return err
+}
+
+func (s *Sessions) newSessionCM(ns, record string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns), Namespace: s.Namespace,
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/ns-session": "true"}},
+		Data: map[string]string{"namespace": ns, "record": record, "state": SessionPending,
+			"createdAt": s.now().UTC().Format(time.RFC3339Nano)},
+	}
+}
+
+// update applies change to namespace ns's session by compare-and-swap,
+// retrying on a conflict with the session read again. change returns
+// false to leave it as it is.
+func (s *Sessions) update(ctx context.Context, ns string, change func(d map[string]string) (bool, error)) error {
+	cms := s.Client.CoreV1().ConfigMaps(s.Namespace)
+	for attempt := 0; ; attempt++ {
+		cm, err := cms.Get(ctx, SessionName(ns), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if cm.Data == nil {
+			cm.Data = map[string]string{}
+		}
+		ok, err := change(cm.Data)
+		if err != nil || !ok {
+			return err
+		}
+		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		if !apierrors.IsConflict(err) || attempt >= 20 {
+			return err
+		}
+	}
+}
+
+// FlipCold ends namespace ns's pending (or restoring) session as cold,
+// with why. A session already decided is left as it is: the decision is
+// made once. It reports whether this call made it.
+func (s *Sessions) FlipCold(ctx context.Context, ns, why string) (bool, error) {
+	flipped := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		flipped = false
+		if d["state"] != SessionPending && d["state"] != SessionRestoring {
+			return false, nil
+		}
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, 1024), s.now().UTC().Format(time.RFC3339Nano)
+		flipped = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return flipped, err
+}
+
+// Mark moves namespace ns's session from one state to another; false when
+// it was not in from (another agent decided first).
+func (s *Sessions) Mark(ctx context.Context, ns, from, to string) (bool, error) {
+	moved := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		moved = false
+		if d["state"] != from {
+			return false, nil
+		}
+		d["state"], d["decidedAt"] = to, s.now().UTC().Format(time.RFC3339Nano)
+		moved = true
+		return true, nil
+	})
+	return moved, err
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// Admission is the session's answer for one pod.
+type Admission struct {
+	// Restore: the pod is admitted as the placeholder of Slot (an index
+	// into the record's slots).
+	Restore bool
+	Slot    int
+	// Reason is why the pod starts cold.
+	Reason string
+}
+
+func cold(format string, args ...any) Admission {
+	return Admission{Reason: fmt.Sprintf(format, args...)}
+}
+
+// Admit decides pod, a member of namespace ns being admitted (its spec as
+// submitted), against rec, the namespace's usable capture. live are the
+// namespace's pods. A pod that cannot restore flips the whole session
+// cold: one member restored without the others is no restore.
+func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live []corev1.Pod) (Admission, error) {
+	ns := pod.Namespace
+	sess, err := s.Begin(ctx, ns, rec.Key)
+	if err != nil {
+		return cold("cannot read or create the namespace's restore session: %v", err), err
+	}
+	if sess.Record != rec.Key {
+		return cold("the namespace's restore session is for record %s, not %s", sess.Record, rec.Key), nil
+	}
+	if sess.State != SessionPending {
+		return cold("the namespace's restore session is %s (%s)", sess.State, sess.Reason), nil
+	}
+	flip := func(why string) (Admission, error) {
+		if _, err := s.FlipCold(ctx, ns, why); err != nil {
+			return cold("%s; the session could not be marked cold: %v", why, err), err
+		}
+		return cold("%s", why), nil
+	}
+	if s.now().Sub(sess.CreatedAt) > s.Config.RestoreWait {
+		return flip(fmt.Sprintf("the restore session has waited %s for every member", s.Config.RestoreWait))
+	}
+	slot, err := s.Config.SlotOfSubmitted(pod)
+	if err != nil {
+		return flip(fmt.Sprintf("pod %s: %v", podName(pod), err))
+	}
+	expected := rec.Controllers[slot.ControllerKey()]
+	if expected == 0 {
+		return flip(fmt.Sprintf("pod %s: its controller %s is not one of the capture's", podName(pod), slot.ControllerKey()))
+	}
+	if why, err := s.scaleMismatch(ctx, pod, slot, expected); err != nil {
+		return flip(fmt.Sprintf("pod %s: cannot read its controller's /scale: %v", podName(pod), err))
+	} else if why != "" {
+		return flip(why)
+	}
+	var candidates []int
+	for i, rs := range rec.Slots {
+		if rs.Matches(slot) {
+			candidates = append(candidates, i)
+		}
+	}
+	if len(candidates) == 0 {
+		return flip(fmt.Sprintf("pod %s: no slot of the capture matches %s", podName(pod), slot))
+	}
+	held := heldSlots(live, rec.Key)
+	claimed := -1
+	err = s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		claimed = -1
+		if d["state"] != SessionPending || d["record"] != rec.Key {
+			return false, nil
+		}
+		now := s.now()
+		for _, i := range candidates {
+			if held[i] {
+				continue
+			}
+			if at, err := time.Parse(time.RFC3339Nano, d["claim."+strconv.Itoa(i)]); err == nil && now.Sub(at) < ClaimTTL {
+				continue
+			}
+			d["claim."+strconv.Itoa(i)] = now.UTC().Format(time.RFC3339Nano)
+			claimed = i
+			return true, nil
+		}
+		return false, nil
+	})
+	if err != nil {
+		return cold("cannot claim a slot: %v", err), err
+	}
+	if claimed < 0 {
+		cur, gerr := s.Get(ctx, ns)
+		if gerr == nil && cur != nil && cur.State != SessionPending {
+			return cold("the namespace's restore session is %s (%s)", cur.State, cur.Reason), nil
+		}
+		return flip(fmt.Sprintf("pod %s: every slot of %s is held; the namespace runs more pods than the capture", podName(pod), slot))
+	}
+	return Admission{Restore: true, Slot: claimed}, nil
+}
+
+// scaleMismatch compares the pod's controller's /scale with the capture's
+// count of its members. A controller that does not exist yet is pending,
+// not a mismatch.
+func (s *Sessions) scaleMismatch(ctx context.Context, pod *corev1.Pod, slot Slot, expected int) (string, error) {
+	ref := metav1.GetControllerOf(pod)
+	if ref == nil || s.Scale == nil {
+		return "", errors.New("no controller or no /scale reader")
+	}
+	res, ok := s.Config.ScaleResources[slot.Group+"/"+slot.Kind]
+	if !ok {
+		return "", fmt.Errorf("no /scale configured for %s/%s", slot.Group, slot.Kind)
+	}
+	n, err := s.Scale.Replicas(ctx, pod.Namespace, ref.APIVersion, res, ref.Name)
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if int(n) != expected {
+		return fmt.Sprintf("%s %s wants %d pods, the capture has %d", slot.Kind, ref.Name, n, expected), nil
+	}
+	return "", nil
+}
+
+// heldSlots are the slots of record key that a live placeholder in the
+// namespace holds.
+func heldSlots(pods []corev1.Pod, key string) map[int]bool {
+	out := map[int]bool{}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != key {
+			continue
+		}
+		if n, err := strconv.Atoi(p.Annotations[SlotAnnotation]); err == nil {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+func podName(p *corev1.Pod) string {
+	if p.Name != "" {
+		return p.Name
+	}
+	return p.GenerateName + "*"
+}
+
+// Placeholders returns the placeholder of each slot of rec among pods,
+// in slot order, once every slot has exactly one live placeholder that
+// running reports ready to restore into. waiting says what is missing
+// otherwise. A slot held by two placeholders is an error: no restore can
+// use both.
+func Placeholders(pods []corev1.Pod, rec Record, running func(*corev1.Pod) bool) (out []*corev1.Pod, waiting string, err error) {
+	bySlot := make([]*corev1.Pod, len(rec.Slots))
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key {
+			continue
+		}
+		n, perr := strconv.Atoi(p.Annotations[SlotAnnotation])
+		if perr != nil || n < 0 || n >= len(rec.Slots) {
+			return nil, "", fmt.Errorf("pod %s holds slot %q, which the capture does not have", p.Name, p.Annotations[SlotAnnotation])
+		}
+		if bySlot[n] != nil {
+			return nil, "", fmt.Errorf("pods %s and %s both hold slot %d", bySlot[n].Name, p.Name, n)
+		}
+		bySlot[n] = p
+	}
+	for i, p := range bySlot {
+		if p == nil {
+			return nil, fmt.Sprintf("slot %d (%s) has no placeholder yet", i, rec.Slots[i]), nil
+		}
+		if !running(p) {
+			return nil, fmt.Sprintf("placeholder %s of slot %d is not running yet", p.Name, i), nil
+		}
+	}
+	return bySlot, "", nil
+}
+
+// Expired reports a pending session past its wait.
+func (s *Sessions) Expired(sess *Session) bool {
+	return sess.State == SessionPending && s.now().Sub(sess.CreatedAt) > s.Config.RestoreWait
+}
+
+// ScaleResourceGVR is the resource a /scale read goes to.
+func ScaleResourceGVR(apiVersion, resource string) (schema.GroupVersionResource, error) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil {
+		return schema.GroupVersionResource{}, err
+	}
+	return gv.WithResource(resource), nil
+}
