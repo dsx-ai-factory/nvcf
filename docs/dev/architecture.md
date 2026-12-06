@@ -34,8 +34,8 @@ sequenceDiagram
         IS-)RL: check rate limit (background unless already limited or sync_check)
     end
     IS->>NATS: publish request (rq.{region}.{functionVersionId}.{requestId})
-    opt no worker running (cold start)
-        Note over NATS: the request waits in JetStream until a worker starts
+    opt a new worker starts after the request is published (cold start or scale-up)
+        Note over NATS: the request waits in JetStream until a worker pulls it
         FP->>API: ConnectOnce (WorkerService gRPC)
         API-->>FP: connected region, worker token
     end
