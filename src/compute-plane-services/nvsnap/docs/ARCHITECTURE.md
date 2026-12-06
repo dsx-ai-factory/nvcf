@@ -308,7 +308,8 @@ the capture before anything is frozen, each finding naming the process:
 A refused instance keeps running. While the refusal record names its namespace and the agent bundle that refused
 it, later instances in that namespace fall back to the cachedir (`criuFallbackReason`): they restore a cachedir
 capture once one is complete, and start cold until then. A refusal froze nothing, so a later deployment of the
-configuration (another namespace) is preflighted again, and a refusal there moves the record to that namespace; a new
+configuration (another namespace) is preflighted again. A refusal recorded there (`configurationRefusal`: today an
+MPTCP socket block) moves the record to that namespace; any other block only skips that capture. A new
 bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).
 
 Companions are captured with the ranks: the pods of the namespace without GPUs
