@@ -734,10 +734,16 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	// A namespace captured as one group (criu_namespace_group.go) is every
 	// replica: the guards that keep one replica's capture from stopping
 	// what the others use do not apply to it.
-	nsg, err := a.namespaceGroupOf(ctx, leader, pods.Items)
+	nsg, refused, err := a.namespaceGroupRead(ctx, leader, pods.Items)
 	if err != nil {
 		log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
 		return true
+	}
+	if refused != "" {
+		// Its GPU pods share the namespace's companions, so no part of it
+		// is captured alone either.
+		log.WithField("reason", refused).Warn("CRIU group capture: skipped; the namespace's disaggregated workers cannot be captured as one group, so none of it is captured; its pods serve, from the caches")
+		return false
 	}
 	if nsg != nil && nsg.leader.UID != leader.UID {
 		log.WithField("leader", nsg.leader.Name).Info("CRIU group capture: the namespace is one group, which another pod leads")
@@ -773,6 +779,10 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		}
 	} else {
 		ranks, err = instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, keep)
+	}
+	if errors.Is(err, errNamespaceGroupRefused) {
+		log.WithField("reason", err.Error()).Warn("CRIU group capture: skipped; the namespace's disaggregated workers cannot be captured as one group, so none of it is captured; its pods serve, from the caches")
+		return false
 	}
 	if err != nil && nsg != nil {
 		// A namespace group holds every engine of the instance while it
@@ -988,12 +998,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	} else {
 		// A namespace that became one group since (its other roles came
 		// up) is captured as one, by its leader, not as this instance.
-		if g, err := a.namespaceGroupOf(ctx, leader, nil); err != nil {
-			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+		if g, refused, rerr := a.namespaceGroupRead(ctx, leader, nil); rerr != nil {
+			log.WithError(rerr).Info("CRIU group capture: waiting to tell the namespace's group")
 			return true
 		} else if g != nil {
 			log.WithField("leader", g.leader.Name).Info("CRIU group capture: the namespace became one group; this instance is not captured alone")
 			return true
+		} else if refused != "" {
+			log.WithField("reason", refused).Warn("CRIU group capture: skipped; the namespace's disaggregated workers cannot be captured as one group, so none of it is captured; its pods serve, from the caches")
+			return false
 		}
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
 			return again

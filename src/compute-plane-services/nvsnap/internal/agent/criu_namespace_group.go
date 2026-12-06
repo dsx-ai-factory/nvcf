@@ -4,29 +4,42 @@
 package agent
 
 // Namespace groups. An NVCF instance is one namespace. A disaggregated one
-// (a Dynamo graph whose prefill and decode engines exchange KV over NIXL)
-// runs a decode gang (a Grove scaling group), prefill pods (plain
-// PodCliques, each pod a whole engine) and the frontends they all use. Its
-// engines hold UCX endpoints to each other, which a restore can rebind only
-// between members of one capture session: captured apart, every
-// prefill<->decode endpoint of a restored instance would be dead. And the
-// decode gang's capture would freeze the frontends the prefill pods use.
+// (a Dynamo graph whose prefill and decode engines exchange KV) runs its
+// prefill and decode workers, each pod a whole engine or a rank of a
+// multi-pod one, and the etcd, NATS and frontends they all use. The workers
+// are Grove PodCliques (a decode gang in a scaling group, prefill pods in
+// plain PodCliques), or StatefulSets (NVCA makes one per entry of the
+// Dynamo workers config). Its engines hold KV transfer endpoints to each
+// other, which a restore can rebind only between members of one capture
+// session: captured apart, every prefill<->decode endpoint of a restored
+// instance would be dead. And one worker's capture would freeze the
+// companions the others use.
 //
 // So with agent.namespaceGroupCapture on, such a namespace is captured as
-// one group: every GPU pod of it, in a stable order (by PodClique, then the
-// pod's index in it), with the companions their connections find
-// (discoverCompanions over every GPU member). Its leader is decode rank 0
-// (pod 0 of replica 0 of a scaling group), else the first pod in that order.
+// one group: every GPU pod of it, in a stable order (by its slot: the
+// controller that runs it, then the pod's index there,
+// webhook.WorkloadSlotOf), with the companions their connections find
+// (discoverCompanions over every GPU member). Its leader is decode rank 0:
+// for Grove, pod 0 of replica 0 of a scaling group; for StatefulSets, pod 0
+// of the first StatefulSet whose pods are not prefill workers. Else it is
+// the first pod in that order.
 // Only the leader decides and captures; the other GPU pods stay held
 // (capture_hold.go) until it does, and start no capture of their own (no
 // identity-pool record of a prefill pod). The shared-companions guards,
 // which keep one replica's capture from stopping what the others use, do
 // not apply: the group is every replica.
 //
-// The trigger (namespaceGroupWanted) is narrow on purpose: an sr-* function
-// namespace with the platform's function label, whose GPU pods are all
-// Grove PodClique pods, at least two of them use NIXL, and they run more
-// than one role. Anything else keeps today's rules.
+// The trigger (namespaceGroupWanted): an sr-* function namespace with the
+// platform's function label whose GPU pods run more than one role
+// (rootfsonly.PodRole, read from the engine's command line), all slotted by
+// one kind of controller, Grove PodCliques or StatefulSets. It does not ask
+// which KV transport the engines use: SGLang names it with a flag of its
+// own and TRT-LLM in its engine config file, so a pod spec does not show it,
+// and the companions are shared whatever it is. Such a namespace whose GPU
+// pods cannot be one group (a GPU pod of another controller, of none, of a
+// LeaderWorkerSet, or of both kinds) is refused as a whole
+// (namespaceGroupRefusal): none of it is captured, rather than any part of
+// it. A namespace of one role keeps today's rules.
 //
 // A namespace counts its GPU pods being deleted, but not ended, as long as
 // no pod has taken their slot: while a captured instance is torn down (its
@@ -37,7 +50,7 @@ package agent
 // (namespaceGroupRecordKey), so its leader finds it before discovering
 // companions: an instance of a configuration already captured is not held
 // again. It says namespaceGroup "true", names each GPU rank's slot
-// (rankSlot.<i>: "<PodClique>/<index>"), and keeps its companions'
+// (rankSlot.<i>: webhook.WorkloadSlot), and keeps its companions'
 // configurations (namespaceGroupCompanions), a change of which is a new
 // configuration.
 //
@@ -57,12 +70,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,7 +103,7 @@ const (
 
 	// namespaceGroupCompleteWait bounds how long a namespace group's leader,
 	// warm, waits for the rest of the namespace (every pod of every
-	// PodClique with GPUs, Ready) before the capture is given up and every
+	// PodClique or StatefulSet with GPUs, Ready) before the capture is given up and every
 	// pod of the group released into service. A namespace group holds the
 	// whole instance, every GPU pod and so every engine, out of service
 	// while it waits, so the wait is far shorter than captureHoldLimit.
@@ -116,14 +129,27 @@ type groveClique struct {
 	gpu      bool
 }
 
-// groupSlot is a GPU rank's place in its namespace: its PodClique and its
-// index there.
+// groupSlot is a GPU rank's place in its namespace: the kind and name of
+// the controller that runs it (a PodClique, a StatefulSet), its template,
+// and its index there.
 type groupSlot struct {
+	kind     string
 	template string
 	ordinal  int
 }
 
-func (s groupSlot) String() string { return s.template + "/" + strconv.Itoa(s.ordinal) }
+func (s groupSlot) String() string {
+	return webhook.WorkloadSlot{Kind: s.kind, Name: s.template, Ordinal: s.ordinal}.String()
+}
+
+// workloadSize is what a namespace group needs of a controller of its GPU
+// pods: how many pods it runs, from which ordinal, and whether they
+// request GPUs. ordered marks a StatefulSet that creates its pods one at a
+// time, each once the one before is Ready.
+type workloadSize struct {
+	replicas, start int
+	gpu, ordered    bool
+}
 
 // namespaceGroup is the capture group of a whole namespace.
 type namespaceGroup struct {
@@ -172,48 +198,99 @@ func presentGPUPods(pods []corev1.Pod) []*corev1.Pod {
 	return out
 }
 
-// podCliqueSlot is p's slot from its Grove labels; false for a pod Grove
-// did not create.
-func podCliqueSlot(p *corev1.Pod) (groupSlot, bool) {
-	t := p.Labels[groveCliqueLabel]
-	o, err := strconv.Atoi(p.Labels[groveCliquePodIndexLabel])
-	if t == "" || err != nil || o < 0 {
+// workloadSlot is p's slot (webhook.WorkloadSlotOf); false for a pod of no
+// controller that gives one.
+func workloadSlot(p *corev1.Pod) (groupSlot, bool) {
+	s := webhook.WorkloadSlotOf(p)
+	if s.Name == "" {
 		return groupSlot{}, false
 	}
-	return groupSlot{template: t, ordinal: o}, true
+	return groupSlot{kind: s.Kind, template: s.Name, ordinal: s.Ordinal}, true
 }
 
-// namespaceGroupWanted reports whether namespace ns, labelled nsLabels,
-// with GPU pods gpu (presentGPUPods), is captured as one group: an NVCF function
-// namespace (sr-*, with the platform's function label that scopes its
-// records) whose GPU pods are all Grove PodClique pods, at least two of
-// which use NIXL, of more than one role (rootfsonly.PodRole; a pod that
-// names none, a decode worker say, counts as a role of its own).
-func namespaceGroupWanted(ns string, nsLabels map[string]string, gpu []*corev1.Pod) bool {
+// namespaceDisaggregated reports whether namespace ns, labelled nsLabels,
+// with GPU pods gpu (presentGPUPods), is an NVCF function namespace (sr-*,
+// with the platform's function label that scopes its records) whose GPU
+// pods run more than one role (rootfsonly.PodRole; a pod that names none,
+// a decode worker say, counts as a role of its own): workers that exchange
+// KV and share the namespace's companions.
+func namespaceDisaggregated(ns string, nsLabels map[string]string, gpu []*corev1.Pod) bool {
 	if !strings.HasPrefix(ns, nvcaFunctionNSPrefix) || !strings.HasPrefix(criuScopeOf(ns, nsLabels), "function-version/") {
 		return false
 	}
-	nixl := 0
 	roles := map[string]bool{}
 	for _, p := range gpu {
-		if _, ok := podCliqueSlot(p); !ok {
-			return false
-		}
-		if webhook.UsesNIXL(p) {
-			nixl++
-		}
 		roles[rootfsonly.PodRole(p)] = true
 	}
-	return nixl >= 2 && len(roles) > 1
+	return len(roles) > 1
+}
+
+// namespaceGroupShape says why GPU pods gpu cannot be one namespace group:
+// a pod with no slot (no controller, or one that gives none), or pods
+// slotted by two kinds of controller. "" when they can.
+func namespaceGroupShape(gpu []*corev1.Pod) string {
+	sorted := append([]*corev1.Pod{}, gpu...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	byKind := map[string]string{} // kind -> a pod of it
+	for _, p := range sorted {
+		s := webhook.WorkloadSlotOf(p)
+		switch {
+		case s.Name != "":
+			if _, seen := byKind[s.Kind]; !seen {
+				byKind[s.Kind] = p.Name
+			}
+			continue
+		case s.Kind == "":
+			return fmt.Sprintf("GPU pod %s has no controller, so no stable slot to restore it into", p.Name)
+		case s.Kind == webhook.LeaderWorkerSetKind:
+			return fmt.Sprintf("GPU pod %s is a LeaderWorkerSet's; namespace groups of LeaderWorkerSet pods are not supported (a LeaderWorkerSet recreates a group's pods together, over a leader and a worker StatefulSet)", p.Name)
+		case s.Kind == webhook.PodCliqueKind || s.Kind == webhook.StatefulSetKind:
+			return fmt.Sprintf("GPU pod %s of a %s has no index there to restore it into", p.Name, s.Kind)
+		default:
+			return fmt.Sprintf("GPU pod %s is run by a %s, which gives its pods no stable slot to restore them into", p.Name, s.Kind)
+		}
+	}
+	if len(byKind) > 1 {
+		kinds := make([]string, 0, len(byKind))
+		for k := range byKind {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		return fmt.Sprintf("the namespace's GPU pods are run by %s and %s controllers (%s, %s); a namespace group is of one kind",
+			kinds[0], kinds[1], byKind[kinds[0]], byKind[kinds[1]])
+	}
+	return ""
+}
+
+// namespaceGroupWanted reports whether namespace ns, labelled nsLabels,
+// with GPU pods gpu (presentGPUPods), is captured as one group: a
+// disaggregated NVCF function namespace (namespaceDisaggregated) whose GPU
+// pods can be one group (namespaceGroupShape).
+func namespaceGroupWanted(ns string, nsLabels map[string]string, gpu []*corev1.Pod) bool {
+	return namespaceDisaggregated(ns, nsLabels, gpu) && namespaceGroupShape(gpu) == ""
+}
+
+// namespaceGroupRefusal says why namespace ns, a disaggregated NVCF
+// function namespace (namespaceDisaggregated), is neither one group nor any
+// smaller capture: its GPU pods share its companions but cannot be one
+// group (namespaceGroupShape). "" for any other namespace.
+func namespaceGroupRefusal(ns string, nsLabels map[string]string, gpu []*corev1.Pod) string {
+	if !namespaceDisaggregated(ns, nsLabels, gpu) {
+		return ""
+	}
+	return namespaceGroupShape(gpu)
 }
 
 // namespaceInstanceGroup orders gpu, the namespace's GPU pods
-// (presentGPUPods), by PodClique and index, and picks the leader: decode
-// rank 0 (pod 0 of replica 0 of a scaling group, a prefill one last), else
-// the first pod. The leader is moved to the front (slot 0). A pod being deleted keeps its slot until another takes it:
-// the leader stays decode rank 0 while it is deleted, and never passes to a
-// pod that cannot lead. err when two pods not being deleted (or two being
-// deleted) claim one slot, or a pod has none.
+// (presentGPUPods), by slot (controller, then index), and picks the
+// leader: decode rank 0, else the first pod. For Grove that is pod 0 of
+// replica 0 of a scaling group, a prefill one last; for StatefulSets pod 0
+// of the first StatefulSet in order whose pod is not a prefill worker. The
+// leader is moved to the front (slot 0). A pod being deleted keeps its slot
+// until another takes it: the leader stays decode rank 0 while it is
+// deleted, and never passes to a pod that cannot lead. err when two pods
+// not being deleted (or two being deleted) claim one slot, a pod has none,
+// or pods are slotted by two kinds of controller.
 func namespaceInstanceGroup(gpu []*corev1.Pod) (*namespaceGroup, error) {
 	if len(gpu) == 0 {
 		return nil, fmt.Errorf("no GPU pod")
@@ -224,9 +301,17 @@ func namespaceInstanceGroup(gpu []*corev1.Pod) (*namespaceGroup, error) {
 	}
 	bySlot := map[groupSlot]*corev1.Pod{}
 	for _, p := range gpu {
-		s, ok := podCliqueSlot(p)
+		s, ok := workloadSlot(p)
 		if !ok {
-			return nil, fmt.Errorf("GPU pod %s has no PodClique index", p.Name)
+			return nil, fmt.Errorf("GPU pod %s has no slot (a PodClique or StatefulSet index)", p.Name)
+		}
+		if len(bySlot) > 0 {
+			for o := range bySlot {
+				if o.kind != s.kind {
+					return nil, fmt.Errorf("GPU pods of a %s and a %s: a namespace group is of one kind", o.kind, s.kind)
+				}
+				break
+			}
 		}
 		other, dup := bySlot[s]
 		switch {
@@ -252,7 +337,14 @@ func namespaceInstanceGroup(gpu []*corev1.Pod) (*namespaceGroup, error) {
 	for i, m := range ms {
 		g.members[i], g.slots[i] = m.p, m.slot
 	}
-	for _, m := range g.members {
+	for i, m := range g.members {
+		if g.slots[i].kind == webhook.StatefulSetKind {
+			// Pod 0 of the first StatefulSet in order that is not prefill.
+			if g.leader == nil && g.slots[i].ordinal == 0 && rootfsonly.PodRole(m) != "prefill" {
+				g.leader = m
+			}
+			continue
+		}
 		if m.Labels[webhook.GroveScalingGroupLabel] == "" || m.Labels[webhook.GroveScalingGroupReplicaLabel] != "0" ||
 			m.Labels[webhook.GroveScalingGroupPodLabel] != "0" {
 			continue
@@ -291,32 +383,40 @@ func (a *Agent) namespaceGroupCandidate(pod *corev1.Pod) bool {
 // pods, listed now when nil. err when the namespace or its pods cannot be
 // read, or its group cannot be told yet: the caller does not decide.
 func (a *Agent) namespaceGroupOf(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod) (*namespaceGroup, error) {
+	g, _, err := a.namespaceGroupRead(ctx, pod, pods)
+	return g, err
+}
+
+// namespaceGroupRead is namespaceGroupOf, and when pod is of no group, why
+// its namespace may not be captured at all (namespaceGroupRefusal): ""
+// when its own rules decide.
+func (a *Agent) namespaceGroupRead(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod) (*namespaceGroup, string, error) {
 	if !a.namespaceGroupCandidate(pod) || pod.DeletionTimestamp != nil {
-		return nil, nil
+		return nil, "", nil
 	}
 	labels, err := a.namespaceLabels(ctx, pod.Namespace)
 	if err != nil {
-		return nil, fmt.Errorf("read namespace %s: %w", pod.Namespace, err)
+		return nil, "", fmt.Errorf("read namespace %s: %w", pod.Namespace, err)
 	}
 	if pods == nil {
 		list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return nil, fmt.Errorf("list the namespace's pods: %w", err)
+			return nil, "", fmt.Errorf("list the namespace's pods: %w", err)
 		}
 		pods = list.Items
 	}
 	gpu := presentGPUPods(pods)
 	if !namespaceGroupWanted(pod.Namespace, labels, gpu) {
-		return nil, nil
+		return nil, namespaceGroupRefusal(pod.Namespace, labels, gpu), nil
 	}
 	g, err := namespaceInstanceGroup(gpu)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if !g.has(pod) {
-		return nil, nil
+		return nil, "", nil
 	}
-	return g, nil
+	return g, "", nil
 }
 
 // groveCliqueReplicas returns the PodCliques of namespace ns by name.
@@ -348,31 +448,102 @@ func (a *Agent) groveCliqueReplicas(ctx context.Context, ns string) (map[string]
 	return out, nil
 }
 
+// statefulSetSizes returns the StatefulSets of namespace ns by name.
+func (a *Agent) statefulSetSizes(ctx context.Context, ns string) (map[string]workloadSize, error) {
+	list, err := a.kubeClient.AppsV1().StatefulSets(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list StatefulSets in %s: %w", ns, err)
+	}
+	out := make(map[string]workloadSize, len(list.Items))
+	for i := range list.Items {
+		s := &list.Items[i]
+		w := workloadSize{replicas: 1} // the API default
+		if s.Spec.Replicas != nil {
+			w.replicas = int(*s.Spec.Replicas)
+		}
+		if s.Spec.Ordinals != nil {
+			w.start = int(s.Spec.Ordinals.Start)
+		}
+		w.ordered = s.Spec.PodManagementPolicy != appsv1.ParallelPodManagement // OrderedReady, the API default
+		for j := range s.Spec.Template.Spec.Containers {
+			c := &s.Spec.Template.Spec.Containers[j]
+			_, limit := c.Resources.Limits["nvidia.com/gpu"]
+			_, request := c.Resources.Requests["nvidia.com/gpu"]
+			if limit || request {
+				w.gpu = true
+			}
+		}
+		out[s.Name] = w
+	}
+	return out, nil
+}
+
+// workloadSizes returns the controllers of kind (a namespace group's) in
+// namespace ns by name.
+func (a *Agent) workloadSizes(ctx context.Context, ns, kind string) (map[string]workloadSize, error) {
+	switch kind {
+	case webhook.PodCliqueKind:
+		cliques, err := a.groveCliqueReplicas(ctx, ns)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]workloadSize, len(cliques))
+		for name, cl := range cliques {
+			out[name] = workloadSize{replicas: cl.replicas, gpu: cl.gpu}
+		}
+		return out, nil
+	case webhook.StatefulSetKind:
+		return a.statefulSetSizes(ctx, ns)
+	}
+	return nil, fmt.Errorf("no namespace group of %s pods", kind)
+}
+
+// errNamespaceGroupRefused is a namespace group that is never captured as
+// it is: waiting would not change it.
+var errNamespaceGroupRefused = errors.New("the namespace cannot be captured as one group")
+
 // namespaceGroupRanks returns g's GPU members, in slot order, once the
-// whole namespace runs: every PodClique with GPUs runs all its pods, and
-// every member passes keep. err names what is missing: the capture waits.
-// Fail closed: PodCliques that cannot be read count as missing pods.
+// whole namespace runs: every controller of their kind with GPUs (a
+// PodClique, a StatefulSet) runs all its pods, a StatefulSet's at its own
+// ordinals, and every member passes keep. err names what is missing: the
+// capture waits. Fail closed: controllers that cannot be read count as
+// missing pods. errNamespaceGroupRefused for a StatefulSet of several GPU
+// pods that creates them in order (OrderedReady): its pods after the first
+// would be created only once the first is Ready, which its restore
+// placeholder is not until the whole group restores, so it never would.
 func (a *Agent) namespaceGroupRanks(ctx context.Context, g *namespaceGroup, keep func(*corev1.Pod) bool) ([]*corev1.Pod, error) {
-	cliques, err := a.groveCliqueReplicas(ctx, g.leader.Namespace)
+	kind := g.slots[0].kind
+	sizes, err := a.workloadSizes(ctx, g.leader.Namespace, kind)
 	if err != nil {
 		return nil, err
 	}
 	running := map[string]int{}
 	for i, m := range g.members {
-		t := g.slots[i].template
-		if cl, ok := cliques[t]; !ok || !cl.gpu {
-			return nil, fmt.Errorf("GPU pod %s is of PodClique %s, which the namespace does not list with GPUs", m.Name, t)
+		s := g.slots[i]
+		w, ok := sizes[s.template]
+		if !ok || !w.gpu {
+			return nil, fmt.Errorf("GPU pod %s is of %s %s, which the namespace does not list with GPUs", m.Name, kind, s.template)
 		}
-		running[t]++
+		if kind == webhook.StatefulSetKind && w.start != 0 {
+			return nil, fmt.Errorf("%w: StatefulSet %s numbers its pods from %d, so no pod of it is rank 0", errNamespaceGroupRefused, s.template, w.start)
+		}
+		if kind == webhook.StatefulSetKind && (s.ordinal < w.start || s.ordinal >= w.start+w.replicas) {
+			return nil, fmt.Errorf("GPU pod %s is pod %d of StatefulSet %s, which runs pods %d to %d", m.Name, s.ordinal, s.template, w.start, w.start+w.replicas-1)
+		}
+		running[s.template]++
 	}
-	names := make([]string, 0, len(cliques))
-	for name := range cliques {
+	names := make([]string, 0, len(sizes))
+	for name := range sizes {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if cl := cliques[name]; cl.gpu && running[name] != cl.replicas {
-			return nil, fmt.Errorf("PodClique %s runs %d of its %d GPU pods", name, running[name], cl.replicas)
+		w := sizes[name]
+		if w.gpu && w.ordered && w.replicas > 1 && kind == webhook.StatefulSetKind {
+			return nil, fmt.Errorf("%w: StatefulSet %s creates its %d GPU pods one at a time (podManagementPolicy OrderedReady), so its restore could never run them all", errNamespaceGroupRefused, name, w.replicas)
+		}
+		if w.gpu && running[name] != w.replicas {
+			return nil, fmt.Errorf("%s %s runs %d of its %d GPU pods", kind, name, running[name], w.replicas)
 		}
 	}
 	for _, m := range g.members {

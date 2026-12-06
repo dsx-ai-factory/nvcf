@@ -128,26 +128,63 @@ restore those instances as groups:
 A disaggregated NVCF instance is captured as one group of its whole
 namespace, behind `agent.namespaceGroupCapture` (default off;
 `internal/agent/criu_namespace_group.go`). It applies to an `sr-*` function
-namespace whose GPU pods are all Grove PodClique pods, at least two of them
-use NIXL, and they run more than one role (prefill and decode):
+namespace whose GPU pods run more than one role (prefill and decode, read
+from the engine's command line), whatever controller runs them and whatever
+KV transport they use.
 
-- The group is every GPU pod of the namespace, ordered by PodClique and the
-  pod's index in it, with the companions their connections find. The rules
+Each GPU pod has a slot from the controller that runs it
+(`webhook.WorkloadSlotOf`), which its replacement in the same or a new
+namespace has too:
+
+| Controller | Slot | Replica count |
+|---|---|---|
+| Grove PodClique | `<PodClique>/<index>` (its labels) | the PodClique's `spec.replicas` |
+| StatefulSet | `StatefulSet/<name>/<ordinal>` (its controller and the ordinal its name ends with) | the StatefulSet's `spec.replicas`, from `spec.ordinals.start` |
+| LeaderWorkerSet, ReplicaSet, any other, none | none | – |
+
+Such a namespace is refused as a whole, with the reason in the agent's log,
+when a GPU pod of it has no slot, when its GPU pods are slotted by both
+PodCliques and StatefulSets, when a StatefulSet numbers its pods from other
+than 0 (no rank 0 to lead), or when a StatefulSet of several GPU pods creates
+them one at a time (`podManagementPolicy: OrderedReady`: its later pods would
+wait for the first to be Ready, which its restore placeholder is not until
+the whole group restores). None of it is captured, rather than any part of
+it, and its pods are released into service. A LeaderWorkerSet recreates a
+group's pods together and splits it over a leader and a worker StatefulSet,
+which the restore does not handle; it is refused rather than slotted as two
+StatefulSets.
+
+The trigger does not ask which KV transport the engines use. It used to
+require two pods naming NIXL in their pod spec, which only vLLM does
+(`NixlConnector` on its command line): SGLang names its transport with
+`--disaggregation-transfer-backend` and TRT-LLM in its engine config file,
+so their disaggregated functions were never grouped, and their workers share
+the namespace's companions whatever the transport.
+
+- The group is every GPU pod of the namespace, ordered by slot (controller
+  name, then index), with the companions their connections find. The rules
   above for several replicas do not apply to it: it is every replica.
-- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group), else
-  the first pod in that order. Only the leader captures. The other GPU pods
-  stay held until it decides and start no capture of their own.
-- The capture waits until every PodClique with GPUs runs all its pods, Ready,
-  for at most 10 minutes after the leader is warm; then every pod of the group
-  is released and serves cold. It checks again just before the hold that the
-  namespace's GPU pods are the same.
+- Its leader is decode rank 0: for Grove, pod 0 of replica 0 of a scaling
+  group; for StatefulSets, pod 0 of the first StatefulSet in order that is not
+  a prefill worker. Else it is the first pod in that order. Only the leader
+  captures. The other GPU pods stay held until it decides and start no
+  capture of their own.
+- The capture waits until every PodClique or StatefulSet with GPUs runs all
+  its pods (a StatefulSet's at its own ordinals), Ready, for at most 10
+  minutes after the leader is warm; then every pod of the group is released
+  and serves cold. A member warm for 10 minutes whose leader is not warm
+  (Pending, failing) or gone is released too, rather than held to the hold
+  limit; the capture is then skipped, as one of its pods serves. A
+  controller that cannot be read counts as missing pods.
+  It checks again just before the hold that the namespace's GPU pods are the
+  same.
 - Pods being deleted still count, so a namespace torn down after its capture
   stays one group, and a prefill pod never falls back to the rules of a lone
   pod.
 - The record is keyed by the GPU ranks' configurations, so a new instance of
   a configuration already captured (or being captured) is not held again. It
-  says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
-  `<PodClique>/<index>`) and keeps the companions' configurations.
+  says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`,
+  as in the table above) and keeps the companions' configurations.
 
 A new instance of the configuration (a new `sr-*` namespace, or the captured
 namespace's replacements) restores as one group:
@@ -170,7 +207,7 @@ namespace's replacements) restores as one group:
   whose write failed. Pods already restored from a retired record run on,
   watched through their agent's own restore record.
 - Admission places each GPU pod in the rank of its own slot (its PodClique
-  and index), whatever its own group's size, and claims it on the record as a
+  or StatefulSet and index), whatever its own group's size, and claims it on the record as a
   companion's slot is, last, so a pod that fails admission holds no claim.
   Companions keep their slots. Every placeholder is marked
   `nvsnap.io/criu-namespace-group`. A GPU pod of the namespace that already

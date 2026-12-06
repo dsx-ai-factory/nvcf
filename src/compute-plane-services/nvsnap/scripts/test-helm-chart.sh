@@ -247,4 +247,22 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
+# With agent.namespaceGroupCapture on, the agent lists the PodCliques and
+# StatefulSets of a namespace it captures as one group, to wait for every
+# pod of every one with GPUs (criu_namespace_group.go); off, it reads
+# neither list.
+nsg_agent_cr() {
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "$@" \
+    | awk 'BEGIN{RS="\n---\n"} /kind: ClusterRole/ && /name: nvsnap-agent/ && !n++ {print}'
+}
+NSG_ON=$(nsg_agent_cr --set agent.namespaceGroupCapture=true) || fail "helm template failed with agent.namespaceGroupCapture=true"
+grep -A2 'apiGroups: \["apps"\]' <<<"$NSG_ON" | grep -A1 'resources: \["statefulsets"\]' | grep -q 'verbs: \["list"\]' \
+  || fail "namespaceGroupCapture on: the agent ClusterRole does not allow list on apps statefulsets"
+grep -A2 'apiGroups: \["grove.io"\]' <<<"$NSG_ON" | grep -A1 'resources: \["podcliques"\]' | grep -q 'verbs: \["list"\]' \
+  || fail "namespaceGroupCapture on: the agent ClusterRole does not allow list on grove.io podcliques"
+NSG_OFF=$(nsg_agent_cr) || fail "helm template failed"
+grep -A2 'apiGroups: \["apps"\]' <<<"$NSG_OFF" | grep -A1 'resources: \["statefulsets"\]' | grep -q 'verbs: \["list"\]' \
+  && fail "namespaceGroupCapture off: the agent ClusterRole allows list on apps statefulsets"
+pass "the agent lists PodCliques and StatefulSets only with agent.namespaceGroupCapture on"
+
 echo "OK — all helm chart checks passed"

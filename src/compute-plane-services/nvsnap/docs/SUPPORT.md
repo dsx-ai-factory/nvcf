@@ -58,6 +58,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | A Dynamo GPU pod with no etcd or NATS of its namespace to capture with it | `a Dynamo rank is connected to no etcd or NATS of its namespace` |
 | Workers sharing their companions (etcd, NATS, frontend) with other instances | `which share their companions`, `also runs Dynamo worker ... of another instance` |
 | A single-pod instance whose companions other replicas use | `which use the same companions` |
+| A disaggregated function (`agent.namespaceGroupCapture` on) whose GPU workers cannot be one group: a GPU pod of a LeaderWorkerSet, of a controller other than a Grove PodClique or a StatefulSet, or of none; PodCliques and StatefulSets together; a StatefulSet of several GPU pods with `podManagementPolicy: OrderedReady` | `disaggregated workers cannot be captured as one group` |
 | A pod whose configuration names its own namespace | `the pod names its own instance in its configuration` |
 | NIXL with ModelExpress in one pod | `NIXL KV and ModelExpress in one pod are not supported yet` |
 | NIXL in an engine that spans nodes | `nixl-pause is not supported for an engine that spans nodes yet` |

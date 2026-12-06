@@ -98,6 +98,10 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 			cur, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, nsg.leader.Name, metav1.GetOptions{})
 			if err == nil && cur.UID == nsg.leader.UID && !capturehold.Held(cur) {
 				c.releaseCaptureHold(ctx, pod, "LeaderSettled", "the namespace's leader is not held for a capture")
+				return
+			}
+			if namespaceMemberWaitOver(pod, cur, err == nil && cur.UID == nsg.leader.UID, time.Now()) {
+				c.releaseCaptureHold(ctx, pod, "LeaderNotWarm", fmt.Sprintf("the namespace's leader did not become warm within %s of this pod", namespaceGroupCompleteWait))
 			}
 			return
 		}
@@ -116,6 +120,27 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 		return
 	}
 	c.releaseInstanceHold(ctx, pod, "NotCaptured", "no capture of the instance applies")
+}
+
+// namespaceMemberWaitOver reports whether pod, a namespace group's GPU
+// member other than its leader, has waited long enough for the leader:
+// warm for namespaceGroupCompleteWait while the leader (leader, read when
+// found) is not warm, or is gone. The leader's own wait for the rest
+// (namespaceGroupCompleteWait from its warmth) bounds the wait once it is
+// warm; this bounds it before, so that a leader that never warms (Pending,
+// failing) does not hold the others out of service until the hold limit.
+// A member released so is serving, so the leader's capture, if it comes,
+// is skipped (holdForCapture).
+func namespaceMemberWaitOver(pod, leader *corev1.Pod, found bool, now time.Time) bool {
+	since, warm := capturehold.WarmSince(pod)
+	if !warm || now.Sub(since) <= namespaceGroupCompleteWait {
+		return false
+	}
+	if !found {
+		return true
+	}
+	_, leaderWarm := capturehold.WarmSince(leader)
+	return !leaderWarm
 }
 
 // leaderServes reports whether rank, a rank other than 0 of a multi-pod
