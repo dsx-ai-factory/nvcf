@@ -329,9 +329,9 @@ go_test(
     data = glob(["testdata/**"]) + [
         ":go_srcs",
         "//src/compute-plane-services/nvsnap/cmd/nvsnap-idle:c/nvsnap-idle.c",
-        "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules-health.yaml",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.test.yaml",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.yaml",
+        "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules-health.yaml",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/templates/agent-rbac.yaml",
         "//src/compute-plane-services/nvsnap/docs/operate:RUNBOOK.md",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore:go_srcs",
