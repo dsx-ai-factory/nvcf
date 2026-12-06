@@ -60,6 +60,9 @@ const (
 	MiniServiceStatusReasonPendingTimeout = "ObjectsTimedOutPending"
 	// Waiting on objects to be ready.
 	MiniServiceStatusReasonWaitingObjectReadiness = "WaitingOnObjectReadiness"
+	// Objects are ready, but NvSnap is capturing the instance's namespace, so the
+	// MiniService is held out of Running until the capture ends.
+	MiniServiceStatusReasonCaptureInProgress = "CaptureInProgress"
 	// When collection of object statuses encountered errors.
 	MiniServiceStatusReasonObjectStatusErrors     = "ObjectStatusErrors"
 	MiniServiceStatusReasonUnexpectedInstallError = "UnexpectedInstallError"

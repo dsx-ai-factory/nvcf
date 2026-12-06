@@ -42,6 +42,8 @@ const (
 	defaultFailingObjectsBackoffRequeueInterval      = 30 * time.Second
 	defaultWorkerContainerRestartCountToFailInstance = RestartCountToFailInstance
 	defaultWorkerContainerRestartScoreDecayPeriod    = time.Hour
+	// NVCF SRE owns this value. 70 minutes is the initial bound requested by the NvSnap integration.
+	defaultNvSnapCaptureInProgressMaxAge = 70 * time.Minute
 )
 
 type TimeConfig struct {
@@ -88,6 +90,10 @@ type TimeConfig struct {
 	// CountAllWorkerRestarts turns off the worker restart score. When true, every worker restart counts toward
 	// WorkerContainerRestartCountToFailInstance and no score is recorded.
 	CountAllWorkerRestarts bool
+	// NvSnapCaptureInProgressMaxAge bounds how long an nvsnap.io/capture-in-progress namespace annotation can hold a
+	// MiniService out of Running. An older (or unparseable) marker is ignored, so a capture that never clears its
+	// marker cannot keep an instance out of service. NVCF SRE owns this value.
+	NvSnapCaptureInProgressMaxAge time.Duration
 }
 
 // optionalTimeConfigFields are the TimeConfig fields whose zero value is a valid setting.
@@ -111,6 +117,15 @@ func (t *TimeConfig) workerRestartScoreDecayPeriod() time.Duration {
 		return defaultWorkerContainerRestartScoreDecayPeriod
 	}
 	return t.WorkerContainerRestartScoreDecayPeriod
+}
+
+// NvSnapCaptureMaxAge returns the configured capture-in-progress bound, or the default when the TimeConfig was not
+// completed. A zero bound would ignore every marker.
+func (t *TimeConfig) NvSnapCaptureMaxAge() time.Duration {
+	if t.NvSnapCaptureInProgressMaxAge <= 0 {
+		return defaultNvSnapCaptureInProgressMaxAge
+	}
+	return t.NvSnapCaptureInProgressMaxAge
 }
 
 // Complete sets defaults on TimeConfig. It panics if some field is not set or defaulted.
@@ -168,6 +183,9 @@ func (t *TimeConfig) Complete() *TimeConfig {
 	}
 	if t.WorkerContainerRestartScoreDecayPeriod <= 0 {
 		t.WorkerContainerRestartScoreDecayPeriod = defaultWorkerContainerRestartScoreDecayPeriod
+	}
+	if t.NvSnapCaptureInProgressMaxAge <= 0 {
+		t.NvSnapCaptureInProgressMaxAge = defaultNvSnapCaptureInProgressMaxAge
 	}
 
 	// Detect unset fields, which could cause downstream errors.

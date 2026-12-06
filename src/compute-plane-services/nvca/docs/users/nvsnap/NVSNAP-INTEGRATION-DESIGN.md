@@ -143,6 +143,31 @@ Failure modes (fail-open):
 - Checkpoint fails (CRIU error, GPU state issue) → log + report metric;
   function-version's hash isn't updated; subsequent pods cold-start.
 
+### Capture-in-progress gate (MiniService instances)
+
+NvSnap captures a function instance's namespace on its first cold start,
+before the instance serves. While it does, it sets the namespace annotation
+`nvsnap.io/capture-in-progress: <RFC3339 start time>` and removes it when the
+capture ends.
+
+While that annotation holds a fresh timestamp, the MiniService controller
+does not move the MiniService into `Running` (so the instance is not routed
+to). It keeps the phase `Starting`, sets `ObjectsHealthy` (or
+`WorkersHealthy` under `StatusByWorkerReadiness`) to `False` with reason
+`CaptureInProgress`, and re-checks every 15 s. Code:
+`internal/miniservice/nvsnap_capture_gate.go`.
+
+- It only blocks the transition into `Running`; a `Running` MiniService is
+  never moved back.
+- Fail-open: an unparseable value, a timestamp more than 2 minutes in the
+  future, a timestamp older than `NvSnapCaptureInProgressMaxAge` (workload
+  time config, default 70 min, owned by NVCF SRE), or a failed namespace read
+  is logged and ignored.
+- Kill switch: feature flag `NvSnapCaptureInProgressGate` (default on;
+  without the annotation it changes nothing).
+- Pod instances are not gated: they share one namespace across functions, so
+  a namespace annotation cannot target one of them.
+
 ## NvSnap APIs NVCA consumes
 
 ```text

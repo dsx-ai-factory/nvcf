@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "nvsnap",
-    srcs = ["client.go"],
+    srcs = [
+        "capture_in_progress.go",
+        "client.go",
+    ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/nvsnap",
     visibility = ["//visibility:public"],
 )
@@ -15,6 +18,9 @@ alias(
 
 go_test(
     name = "nvsnap_test",
-    srcs = ["client_test.go"],
+    srcs = [
+        "capture_in_progress_test.go",
+        "client_test.go",
+    ],
     embed = [":nvsnap"],
 )

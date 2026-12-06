@@ -100,6 +100,12 @@ var (
 	// overrides land in a follow-up CRD update.
 	NvSnapCheckpointRestore = newFeatureFlag("NvSnapCheckpointRestore", newBool(false))
 
+	// NvSnapCaptureInProgressGate holds a MiniService out of Running while its
+	// namespace carries a fresh nvsnap.io/capture-in-progress annotation, which
+	// NvSnap sets while it captures the namespace. Enabled by default: without
+	// the annotation nothing changes, so the flag is only a kill switch.
+	NvSnapCaptureInProgressGate = newFeatureFlag("NvSnapCaptureInProgressGate", newBool(true))
+
 	// CountAllWorkerRestarts counts every NVCA worker container restart toward the worker restart threshold. When
 	// off, the worker restart score drops by 1 every worker restart score decay period.
 	CountAllWorkerRestarts = newFeatureFlag("CountAllWorkerRestarts", newBool(false))

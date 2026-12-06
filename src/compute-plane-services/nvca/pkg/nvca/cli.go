@@ -252,6 +252,7 @@ func newCobraCommand(
 					FailingObjectsBackoffRequeueInterval:      cfg.Workload.FailingObjectsBackoffRequeueInterval,
 					WorkerContainerRestartCountToFailInstance: cfg.Workload.WorkerContainerRestartCountToFailInstance,
 					WorkerContainerRestartScoreDecayPeriod:    cfg.Workload.WorkerContainerRestartScoreDecayPeriod,
+					NvSnapCaptureInProgressMaxAge:             cfg.Workload.NvSnapCaptureInProgressMaxAge,
 					CountAllWorkerRestarts:                    featureflag.CountAllWorkerRestarts.Enabled(),
 				},
 				FunctionEnvOverrides: cfg.Workload.EffectiveFunctionEnvOverrides(),

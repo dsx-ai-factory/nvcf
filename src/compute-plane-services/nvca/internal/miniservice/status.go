@@ -425,6 +425,15 @@ func (r *Reconciler) doStatusAggressive(
 				Reason:  v1alpha1.MiniServiceStatusReasonObjectStatusErrors,
 				Message: rerr.Error(),
 			})
+		} else if msg, hold := r.nvsnapCaptureHold(ctx, ms); hold {
+			ms.Status.Phase = v1alpha1.MiniServiceStarting
+			meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+				Type:    v1alpha1.MiniServiceConditionObjectsHealthy,
+				Status:  metav1.ConditionFalse,
+				Reason:  v1alpha1.MiniServiceStatusReasonCaptureInProgress,
+				Message: msg,
+			})
+			res.RequeueAfter = nvsnapCaptureRequeueInterval
 		} else {
 			log.Info("All objects have good statuses, MiniService is now running")
 			ms.Status.Phase = v1alpha1.MiniServiceRunning
@@ -511,8 +520,18 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		return reconcile.Result{}, err
 	}
 
-	// If the worker container is ready, then the miniservice is running.
+	// If the worker container is ready, then the miniservice is running, unless NvSnap is still capturing it.
 	if workerContainerStatus.Ready {
+		if msg, hold := r.nvsnapCaptureHold(ctx, ms); hold {
+			ms.Status.Phase = v1alpha1.MiniServiceStarting
+			meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+				Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
+				Status:  metav1.ConditionFalse,
+				Reason:  v1alpha1.MiniServiceStatusReasonCaptureInProgress,
+				Message: msg,
+			})
+			return reconcile.Result{RequeueAfter: nvsnapCaptureRequeueInterval}, nil
+		}
 		ms.Status.Phase = v1alpha1.MiniServiceRunning
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 			Type:   v1alpha1.MiniServiceConditionWorkersHealthy,

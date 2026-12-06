@@ -1146,6 +1146,8 @@ const (
 	defaultFailingObjectsBackoffRequeueInterval      = 30 * time.Second
 	defaultWorkerContainerRestartCountToFailInstance = int32(3)
 	defaultWorkerContainerRestartScoreDecayPeriod    = time.Hour
+	// NVCF SRE owns this value. 70 minutes is the initial bound requested by the NvSnap integration.
+	defaultNvSnapCaptureInProgressMaxAge = 70 * time.Minute
 )
 
 type WorkloadTimeConfig struct {
@@ -1186,6 +1188,9 @@ type WorkloadTimeConfig struct {
 	// by 1. Each worker restart adds 1, and the instance is marked failed when the score reaches
 	// WorkerContainerRestartCountToFailInstance.
 	WorkerContainerRestartScoreDecayPeriod time.Duration `yaml:",omitempty"`
+	// NvSnapCaptureInProgressMaxAge bounds how long an nvsnap.io/capture-in-progress namespace annotation can hold a
+	// function instance out of Running. An older marker is ignored. NVCF SRE owns this value.
+	NvSnapCaptureInProgressMaxAge time.Duration `yaml:",omitempty"`
 }
 
 // Complete sets defaults on WorkloadTimeConfig. It panics if some field is not set or defaulted.
@@ -1240,6 +1245,9 @@ func (t WorkloadTimeConfig) Complete() WorkloadTimeConfig {
 	}
 	if t.WorkerContainerRestartScoreDecayPeriod <= 0 {
 		t.WorkerContainerRestartScoreDecayPeriod = defaultWorkerContainerRestartScoreDecayPeriod
+	}
+	if t.NvSnapCaptureInProgressMaxAge <= 0 {
+		t.NvSnapCaptureInProgressMaxAge = defaultNvSnapCaptureInProgressMaxAge
 	}
 
 	panicOnUnsetFields(t)

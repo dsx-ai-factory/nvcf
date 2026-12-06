@@ -104,6 +104,12 @@ func TestTimeConfigComplete(t *testing.T) {
 	if tCfg.WorkerContainerRestartCountToFailInstance != defaultWorkerContainerRestartCountToFailInstance {
 		t.Errorf("Expected WorkerContainerRestartCountToFailInstance to be %v, got %v", defaultWorkerContainerRestartCountToFailInstance, tCfg.WorkerContainerRestartCountToFailInstance)
 	}
+	if tCfg.NvSnapCaptureInProgressMaxAge != defaultNvSnapCaptureInProgressMaxAge {
+		t.Errorf("Expected NvSnapCaptureInProgressMaxAge to be %v, got %v", defaultNvSnapCaptureInProgressMaxAge, tCfg.NvSnapCaptureInProgressMaxAge)
+	}
+	if got := (&TimeConfig{}).NvSnapCaptureMaxAge(); got != defaultNvSnapCaptureInProgressMaxAge {
+		t.Errorf("Expected uncompleted NvSnapCaptureMaxAge to default to %v, got %v", defaultNvSnapCaptureInProgressMaxAge, got)
+	}
 	if tCfg.CountAllWorkerRestarts {
 		t.Errorf("Expected CountAllWorkerRestarts to stay off by default")
 	}

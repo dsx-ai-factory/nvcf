@@ -538,6 +538,7 @@ func TestWorkloadTimeConfig_Complete(t *testing.T) {
 		assert.Equal(t, defaultNamespaceStuckTimeout, completed.NamespaceStuckTimeout)
 		assert.Equal(t, defaultFailingObjectsBackoffTimeout, completed.FailingObjectsBackoffTimeout)
 		assert.Equal(t, defaultFailingObjectsBackoffRequeueInterval, completed.FailingObjectsBackoffRequeueInterval)
+		assert.Equal(t, defaultNvSnapCaptureInProgressMaxAge, completed.NvSnapCaptureInProgressMaxAge)
 	})
 
 	t.Run("preserves_set_values", func(t *testing.T) {
