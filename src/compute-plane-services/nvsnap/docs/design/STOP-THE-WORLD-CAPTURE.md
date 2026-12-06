@@ -66,7 +66,9 @@ An instance resumed after a failed capture was left half dead.
    `--leave-running`, and its pods are deleted. Their controllers replace them,
    and the webhook admits the replacements as the restore's placeholders: the
    instance comes back by restoring from its own capture. The restore's time
-   namespace hides the gap, as for any restore.
+   namespace hides the gap, as for any restore. A namespace group's capture
+   (below) does the same: only the captured namespace finds it until it is
+   verified.
 3. **A capture is published only once it has served.** The group record is
    `verifying` (with `sourceNamespace`) until a restore of it serves: only the
    replacement pods of the captured instance restore from it. Restored
@@ -134,9 +136,16 @@ use NIXL, and they run more than one role (prefill and decode):
 - The group is every GPU pod of the namespace, ordered by PodClique and the
   pod's index in it, with the companions their connections find. The rules
   above for several replicas do not apply to it: it is every replica.
-- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group), else
-  the first pod in that order. Only the leader captures. The other GPU pods
-  stay held until it decides and start no capture of their own.
+- Its leader is decode rank 0 (pod 0 of replica 0 of a scaling group); with
+  none, a prefill scaling group's rank 0, even if another pod comes first in
+  that order; the first pod in that order only when no pod is rank 0 of a
+  scaling group (`namespaceInstanceGroup`). Only the leader captures. The
+  other GPU pods stay held until it decides and start no capture of their
+  own.
+- While the namespace does not qualify yet but a PodClique with GPUs runs
+  fewer pods than it wants (its other roles not created yet), its GPU pods
+  are not decided as lone pods: they stay held until it is whole, or for at
+  most 10 minutes after each is warm (`namespaceGroupPending`).
 - The capture waits until every PodClique with GPUs runs all its pods, Ready,
   for at most 10 minutes after the leader is warm; then every pod of the group
   is released and serves cold. It checks again just before the hold that the
@@ -147,7 +156,10 @@ use NIXL, and they run more than one role (prefill and decode):
 - The record is keyed by the GPU ranks' configurations, so a new instance of
   a configuration already captured (or being captured) is not held again. It
   says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
-  `<PodClique>/<index>`) and keeps the companions' configurations.
+  `<PodClique>/<index>`) and keeps the companions' configurations. Other
+  slots or companions are another configuration: the record is replaced
+  once the 30-minute cooldown has passed, even while it is `verifying`, but
+  never while it is being captured (`replaceableRecord`).
 
 A new instance of the configuration (a new `sr-*` namespace, or the captured
 namespace's replacements) restores as one group:
