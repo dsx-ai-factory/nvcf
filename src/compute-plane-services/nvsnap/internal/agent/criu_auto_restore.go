@@ -156,13 +156,15 @@ func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
 	go func() {
 		// Records of pods deleted while no agent ran.
 		if cache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
-			onNode := map[types.UID]bool{}
+			onNode, names := map[types.UID]bool{}, map[string]bool{}
 			for _, obj := range informer.GetStore().List() {
 				if pod, ok := obj.(*corev1.Pod); ok {
 					onNode[pod.UID] = true
+					names[pod.Namespace+"/"+pod.Name] = true
 				}
 			}
 			c.sweepRestoreRecords(onNode)
+			c.sweepRestoredRoots(names)
 		}
 	}()
 	a.log.WithField("node", a.config.NodeName).Info("CRIU auto-restore: watching this node's pods")

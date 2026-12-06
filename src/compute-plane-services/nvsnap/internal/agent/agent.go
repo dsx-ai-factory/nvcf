@@ -389,7 +389,9 @@ type Agent struct {
 	runtime    runtime.Runtime
 	containerd *containerd.Client // non-nil only when runtime is containerd (for containerd-specific calls)
 	cuda       *cuda.Manager
-	server     *http.Server
+	// findGPUProcesses replaces cuda.FindGPUProcesses in tests.
+	findGPUProcesses func(context.Context) ([]int, error)
+	server           *http.Server
 
 	// captureBackend is the rootfs-only auto-capture loop's backend
 	// (Local hostpath + ConfigMap manifest registry). Non-nil only

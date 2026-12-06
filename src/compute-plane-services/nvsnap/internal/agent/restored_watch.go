@@ -129,11 +129,20 @@ func (c *criuAutoRestorer) restoredEngineGone(ctx context.Context, pod *corev1.P
 	if _, err := os.Stat("/host/proc"); err == nil {
 		procBase = "/host/proc"
 	}
+	if root, ok := c.restoredRootOf(info.ID); ok {
+		// The engine is the restored tree: its root ended, the engine is
+		// gone, whatever else of the pod holds a GPU.
+		if processEnded(procBase, root.PID, root.Start) {
+			return fmt.Sprintf("the restored process tree's root (pid %d) has ended", root.PID), true
+		}
+		return "", false
+	}
 	if !onlyPlaceholderLeft(procBase, int(info.PID)) {
 		return "", false
 	}
-	// A GPU process of the pod anywhere (the restored tree may hang off
-	// another parent) means the engine runs.
+	// No record of the restored root (a restore by an agent before this
+	// one): a GPU process of the pod anywhere (the restored tree may hang
+	// off another parent) means the engine runs.
 	if gpuPID, err := c.a.gpuProcessInSamePidNS(ctx, procBase, int(info.PID)); err != nil || gpuPID != 0 {
 		return "", false
 	}

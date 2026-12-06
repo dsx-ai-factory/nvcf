@@ -519,6 +519,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil, err
 	}
 
+	// The engine is this tree: the restored-pod watch checks its root.
+	if rootPID, rerr := restoredRootHostPID(procBase, hostPID, pidnsCapture); rerr != nil {
+		log.WithError(rerr).Warn("criu-v2: cannot find the restored tree's root; the restored-pod watch falls back to the pod's GPU processes")
+	} else if start, serr := procStartTime(procBase, rootPID); serr != nil {
+		log.WithError(serr).Warn("criu-v2: cannot read the restored root's start time; the restored-pod watch falls back to the pod's GPU processes")
+	} else if werr := a.criuRestorer().recordRestoredRoot(placeholderInfo.ID, restoredRoot{PID: rootPID, Start: start, Namespace: group.Namespace, Pod: group.Pod}); werr != nil {
+		log.WithError(werr).Warn("criu-v2: cannot record the restored root; the restored-pod watch falls back to the pod's GPU processes")
+	}
+
 	duration := time.Since(startTime).Seconds()
 	log.WithField("duration", fmt.Sprintf("%.2fs", duration)).Info("criu-v2: restore completed")
 	if ci := metadata.CatalogInfo; ci != nil && ci.GPUCount > 0 {
@@ -572,7 +581,11 @@ func (a *Agent) gpuProcessInSamePidNS(ctx context.Context, procBase string, cont
 	if err != nil {
 		return 0, err
 	}
-	gpuPIDs, err := a.cuda.FindGPUProcesses(ctx)
+	find := a.findGPUProcesses
+	if find == nil {
+		find = a.cuda.FindGPUProcesses
+	}
+	gpuPIDs, err := find(ctx)
 	if err != nil {
 		return 0, err
 	}
