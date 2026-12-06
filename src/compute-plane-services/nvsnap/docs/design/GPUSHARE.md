@@ -678,7 +678,9 @@ rollback.
 - Memory plan, the same check before any process releases: once the
   processes are quiesced, and before this node votes `ok`, `suspend` asks
   each for what `release` would save (`plan`: its `cuMemAlloc` allocations
-  and the app's own device allocations it would drop). With `--store` it
+  and the app's own device allocations it would free; a shared one the app
+  still holds a handle reference to, beyond the one `release` drops, stays
+  resident and is not counted). With `--store` it
   subtracts that from NVML's figure; without one, `release` keeps what it
   saves in host memory, so all of NVML's figure counts. It compares the
   result with the same headroom, after every successful `quiesce` (a

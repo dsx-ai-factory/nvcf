@@ -47,6 +47,7 @@ CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 
 STUB = r"""
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 typedef int CUresult;
 int stub_syncs;
@@ -62,16 +63,36 @@ int stub_allocs;
 CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
 { (void)n; *d = 0x1000; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
-{ (void)n; (void)p; (void)f; *h = 7; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
-/* Mapping calls fail, so the probe's bookkeeping and control thread stay
- * out of it: the test counts calls that reach the driver. */
-int stub_maps;
+{ (void)n; (void)p; (void)f; *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+/* Mapping calls fail unless stub_map_ok, so the probe's bookkeeping and
+ * control thread stay out of the gate test, which counts calls that reach
+ * the driver. With stub_map_ok they succeed, and a retain returns the
+ * handle mapped at the address, as the driver does. */
+int stub_maps, stub_map_ok;
+static unsigned long long map_va[64], map_h[64];
+static int n_map;
 CUresult cuMemMap(unsigned long long va, size_t n, size_t o, unsigned long long h, unsigned long long f)
-{ (void)va; (void)n; (void)o; (void)h; (void)f; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
+{
+    (void)n; (void)o; (void)f;
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    if (!stub_map_ok || n_map == 64) return 1;
+    map_va[n_map] = va; map_h[n_map++] = h;
+    return 0;
+}
 CUresult cuMemUnmap(unsigned long long va, size_t n)
 { (void)va; (void)n; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
 CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
-{ (void)h; (void)a; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
+{
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; stub_map_ok && i < n_map; i++)
+        if (map_va[i] == (unsigned long long)a) { *h = map_h[i]; return 0; }
+    return 1;
+}
+CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
+/* Device memory: CUmemAllocationProp's location.type (the probe checks
+ * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
+CUresult cuMemGetAllocationPropertiesFromHandle(int *p, unsigned long long h)
+{ (void)h; memset(p, 0, 4 * sizeof(int)); p[2] = 1; return 0; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -162,7 +183,10 @@ static void *creator(void *arg)
     return arg;
 }
 
-extern int stub_maps;
+extern int stub_maps, stub_map_ok;
+_Static_assert(offsetof(CUmemAllocationProp, location.type) == 2 * sizeof(int) &&
+               CU_MEM_LOCATION_TYPE_DEVICE == 1 && sizeof(CUmemAllocationProp) >= 4 * sizeof(int),
+               "the stub cuMemGetAllocationPropertiesFromHandle writes the first 4 ints, location.type at int 2");
 static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return arg; }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
 static void *retainer(void *arg)
@@ -470,6 +494,41 @@ int main(int argc, char **argv)
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "plan")) {
+        /* "plan" counts only what "release" frees. A reference the app
+         * still holds to a shared allocation (cuMemRetainAllocationHandle
+         * not released, or its cuMemCreate handle after releasing a
+         * retained one) keeps it resident after "release": not freed. */
+        static const struct { const char *name; int shared, retain, release_retained, release_created, late; } c[] = {
+            { "shared_retained_held", 1, 1, 0, 0 },
+            { "shared_retained_released_created_held", 1, 1, 1, 0 },
+            { "shared_created_held", 1, 0, 0, 0 },   /* release drops the app's reference */
+            { "unshared_created_held", 0, 0, 0, 0 },
+            { "shared_created_released", 1, 0, 0, 1 },  /* the unmap frees it */
+            { "shared_retained_all_released", 1, 1, 1, 1 },
+            /* its handle released, then a reference taken again */
+            { "shared_created_released_then_retained", 1, 1, 0, 1, 1 },
+        };
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                      .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+            CUmemGenericAllocationHandle h = 0, rh = 0;
+            CUdeviceptr va = 0x10000000ULL + i * (4ULL << 20);
+            if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=%s\n", c[i].name); return 3; }
+            if (c[i].shared) { pthread_mutex_lock(&mu); xreg_id(va, 0); pthread_mutex_unlock(&mu); }  /* exported */
+            if (c[i].late) w_release(h);
+            if (c[i].retain && w_retain(&rh, (void *)(uintptr_t)va)) { printf("setup_failed=%s\n", c[i].name); return 3; }
+            if (c[i].release_retained) w_release(rh);
+            if (c[i].release_created && !c[i].late) w_release(h);
+        }
+        char rep[64];
+        do_plan(rep, sizeof(rep));
+        unsigned long long b = 0;
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -644,6 +703,13 @@ class GateSync(unittest.TestCase):
                          "the memory plan no longer holds")
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
+
+    def test_plan_counts_only_what_release_frees(self):
+        out = self.probe("plan")
+        # Of the seven 2 MiB device allocations, the three the app still
+        # holds a reference to beyond what "release" drops stay resident.
+        self.assertEqual(out["plan"], str(4 * (2 << 20)),
+                         "plan counted an allocation release leaves resident: the memory guard under-counts")
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")
