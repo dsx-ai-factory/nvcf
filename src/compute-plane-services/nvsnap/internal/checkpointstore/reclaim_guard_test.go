@@ -163,6 +163,12 @@ func TestSharedVolumePromote_BacksOutOfAPrimaryBeingReclaimed(t *testing.T) {
 				t.Fatalf("Promote err=%v, want ErrNotFound", err)
 			}
 			assertViewGone(t, kc, secondaryPVName(delHash))
+			if when == "before Promote" {
+				// The early guard refuses before Promote touches the primary.
+				if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimDelete {
+					t.Errorf("primary reclaim=%s after a Promote that found it reclaim-pending, want Delete", got)
+				}
+			}
 			if _, err := kc.CoreV1().PersistentVolumeClaims("capture-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Errorf("rox claim left (err=%v)", err)
 			}
