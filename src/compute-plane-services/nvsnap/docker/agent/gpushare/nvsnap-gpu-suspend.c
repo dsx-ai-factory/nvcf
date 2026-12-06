@@ -221,6 +221,7 @@ static int res_n;
 static int res_started;   /* past the usage checks: a failure is no longer "usage" */
 static int res_none;      /* probe: no line */
 static int res_unsynced;  /* SYNC_OPEN_UNSYNCED printed */
+static const char *res_ok_source;  /* state: what it saw, not the verb's default */
 
 /* s if it is one of set's strings, else dflt; set's own copy either way. */
 static const char *res_pick(const char *s, const char *const *set, const char *dflt)
@@ -247,6 +248,7 @@ static int verb_is(const char *const *list)
 /* Where a verb leaves the workload when it succeeds. */
 static const char *ok_source(void)
 {
+    if (res_ok_source) return res_ok_source;
     static const char *const susp[] = {"suspend", "stop", "full-save", "checkpoint", NULL};
     static const char *const locked[] = {"lock", "restore", NULL};
     return verb_is(susp) ? "suspended" : verb_is(locked) ? "locked" : "resumed";
@@ -999,9 +1001,12 @@ static int ctl(int pid, const char *cmd) { return ctl_rep(pid, cmd, NULL, 0, 0);
 /* Reopen every pid's gates after a failed or abandoned quiesce: each pid,
  * even after one fails (ctl_all would stop there and leave the rest held).
  * Failures are printed by ctl. */
-static void resume_all(const int *pids, int n)
+/* Returns how many pids did not resume: their launches stay held. */
+static int resume_all(const int *pids, int n)
 {
-    for (int i = 0; i < n; i++) ctl(pids[i], "resume");
+    int bad = 0;
+    for (int i = 0; i < n; i++) bad += ctl(pids[i], "resume") < 0;
+    return bad;
 }
 
 /* Run cmd on every pid that shares GPU memory. Returns the first error
@@ -1920,8 +1925,9 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     int ok = 0;
 
     if (load_api(pids, n) < 0) { set_result("refused", "resumed", "cuda"); goto out; }
-    /* A quiesce that fails resumes every pid (resume_all). */
-    set_result("failed", "resumed", "quiesce");
+    /* A quiesce that fails resumes every pid (resume_all); a pid whose
+     * resume failed (unresumed, from the last resume_all) stays held. */
+    int unresumed = 0;
 
     /* Processes that share GPU memory drop their shared mappings first:
      * CUDA calls block once locked. "hold" holds the app's launches in
@@ -1960,16 +1966,16 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         }
         if (!catchup) r = ctl_all(pids, n, "quiesce");
         nudge = 0;
-        if (r < 0 && r != -2) { resume_all(pids, n); goto out; }
+        if (r < 0 && r != -2) { unresumed = resume_all(pids, n); goto quiesce_failed; }
         /* Busy with no other node to wait for (or an older library): start over. */
-        if (r == -2 && (!holding || !fabric_dir)) resume_all(pids, n), holding = 0;
+        if (r == -2 && (!holding || !fabric_dir)) unresumed = resume_all(pids, n), holding = 0;
         if (fabric_dir) {  /* every node must be quiesced before any releases */
             int v = node_vote(tries, r >= 0, deadline);
-            if (v < 0) { resume_all(pids, n); goto out; }
+            if (v < 0) { unresumed = resume_all(pids, n); goto quiesce_failed; }
             if (v == 1) { shared = r > 0; break; }
             if (holding && (tries + 1) % HOLD_ROUNDS) nudge = r >= 0;  /* keep holding: catch up */
             else {
-                if (r >= 0 || holding) resume_all(pids, n);
+                if (r >= 0 || holding) unresumed = resume_all(pids, n);
                 holding = 0;
             }
         } else if (r >= 0) {
@@ -1977,10 +1983,10 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             break;
         }
         if (now_ms() >= deadline) {
-            if (holding) resume_all(pids, n);
+            if (holding) unresumed = resume_all(pids, n);
             printf("quiesce: not quiesced after %d attempt(s) in %u ms: rolling back\n", tries + 1,
                    timeout_ms + (fabric_dir ? 60000 : 0));
-            goto out;
+            goto quiesce_failed;
         }
         if (!holding) usleep(250000);
     }
@@ -2012,6 +2018,11 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         goto out;
     }
     ok = 1;
+    goto out;
+
+quiesce_failed:
+    if (unresumed) fprintf(stderr, "quiesce failed and %d pid(s) did not resume: their GPU launches stay held\n", unresumed);
+    set_result("failed", unresumed ? "unknown" : "resumed", "quiesce");
 
 out:;
     /* Block the control signals before anyone can learn this holder exists:
@@ -2631,6 +2642,9 @@ static int run(int argc, char **argv)
                 CUprocessState s;
                 r = get_state(pids[i], &s);
                 if (r == 0) printf("pid=%d state=%s\n", pids[i], state_name(s));
+                /* The least running pid's state: suspended, then locked. */
+                if (r == 0 && s == CU_PROCESS_STATE_CHECKPOINTED) res_ok_source = "suspended";
+                else if (r == 0 && s == CU_PROCESS_STATE_LOCKED && !res_ok_source) res_ok_source = "locked";
             } else if (action[0] == 'c') {
                 r = do_checkpoint(pids[i]);
             } else if (action[0] == 'r') {

@@ -21,9 +21,13 @@ every outcome, the line and the exit status:
   * refused: a usage error, an unknown action, a second suspend of a
     suspended pid, a stop with no holder, a pid that does not exist
     (source exited);
-  * failed, source resumed: a lock that fails and is rolled back;
+  * ok for `state`: the state it saw (resumed, locked or suspended);
+  * failed, source resumed: a lock that fails and is rolled back, a
+    quiesce that fails and every rank resumed;
   * failed, source suspended: a lock that fails and whose rollback fails
     too, and a resume after stop whose CUDA restore fails;
+  * failed, source unknown: a quiesce that fails and a rank that does not
+    resume (its launches stay held);
 
 and that the line is the last line of stderr, printed once, valid JSON,
 and that the text an older agent matches is still printed.
@@ -71,6 +75,29 @@ CUresult cuCheckpointProcessGetState(int pid, int *s) { (void)pid; *s = state; r
 CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *tid = 0; return 0; }
 """
 
+# A rank whose library cannot quiesce ("err ..."), and whose "resume"
+# works or not (argv[1] "resumes" / "stuck"). No "hold": the tool quiesces
+# one rank at a time, as with an older library.
+RANK_NO_QUIESCE = r"""
+import os, socket, sys
+resumes = sys.argv[1] == "resumes"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+s.bind("\0nvsnap-gpushare.%d" % os.getpid())
+s.listen(16)
+print("ready", flush=True)
+while True:
+    c, _ = s.accept()
+    cmd = c.recv(4096).rstrip(b"\0").decode()
+    if cmd == "quiesce":
+        rep = "err cannot release an IPC export"
+    elif cmd == "resume":
+        rep = "ok resumed" if resumes else "err state lock held"
+    else:
+        rep = "err unknown command"
+    c.send(rep.encode() + b"\0")
+    c.close()
+"""
+
 EXIT = {("ok", None): 0, ("refused", None): 10, ("failed", "resumed"): 20, ("failed", "other"): 30}
 
 
@@ -116,6 +143,14 @@ class ResultLine(unittest.TestCase):
         self.addCleanup(p.kill)
         self.pid = p.pid
 
+    def other_rank(self, *argv):
+        p = subprocess.Popen([sys.executable, "-I", "-c", RANK_NO_QUIESCE, *argv], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "ready")
+        return p.pid
+
     def tool_run(self, *args, fail="", state=0):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL=fail, STUB_STATE=str(state))
         return subprocess.run([self.tool, *args], env=env, capture_output=True, text=True, timeout=60)
@@ -154,6 +189,10 @@ class ResultLine(unittest.TestCase):
         self.result(self.tool_run("stop", str(self.pid)), "stop", "ok", "suspended", "none")
         self.result(self.tool_run("resume", str(self.pid), state=2), "resume", "ok", "resumed", "none")
 
+    def test_state_reports_what_it_saw(self):
+        for state, source in ((0, "resumed"), (1, "locked"), (2, "suspended")):
+            self.result(self.tool_run("state", str(self.pid), state=state), "state", "ok", source, "none")
+
     # refused
 
     def test_usage_error_is_refused(self):
@@ -191,7 +230,19 @@ class ResultLine(unittest.TestCase):
         # The text an agent without the line reads.
         self.assertIn("suspend failed; rolled back, the workload runs as before", p.stdout + p.stderr)
 
-    # failed, source suspended
+    def test_failed_quiesce_resumed(self):
+        pid = self.other_rank("resumes")
+        p = self.tool_run("suspend", str(pid))
+        self.result(p, "suspend", "failed", "resumed", "quiesce")
+
+    # failed, source suspended (or another state that is not "resumed")
+
+    def test_failed_quiesce_whose_resume_fails(self):
+        # The rank's launches stay held: the source does not run as before.
+        pid = self.other_rank("stuck")
+        p = self.tool_run("suspend", str(pid))
+        self.result(p, "suspend", "failed", "unknown", "quiesce")
+        self.assertIn("did not resume", p.stdout + p.stderr)  # the holder logs to stdout
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")

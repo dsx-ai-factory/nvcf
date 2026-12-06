@@ -30,6 +30,7 @@ tests for amd64 and arm64 with warnings as errors.
 - [How it works](#how-it-works)
   - [Control socket access](#control-socket-access)
 - [Usage](#usage)
+  - [Result line](#result-line)
   - [Chunk store](#chunk-store)
 - [Use through nvsnap](#use-through-nvsnap)
   - [Workloads that span nodes](#workloads-that-span-nodes)
