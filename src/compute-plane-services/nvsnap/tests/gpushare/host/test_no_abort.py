@@ -112,6 +112,7 @@ CUresult cuMemGetAccess(unsigned long long *f, const void *l, H va) { (void)l; (
 CUresult cuMemGetAllocationPropertiesFromHandle(int *p, H h) { (void)h; memset(p, 0, 64); p[0] = 1; p[2] = 1; p[3] = 0; return 0; }
 CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); return 0; }
 CUresult cuMemcpyHtoD_v2(H d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+CUresult cuMemcpyDtoD_v2(H d, H s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemAlloc_v2(H *p, size_t s) { (void)s; *p = 0xA0000000ULL; stub_allocs++; return 0; }
 H stub_freed; void *stub_freed_host;
 CUresult cuMemFree_v2(H p) { stub_freed = p; return 0; }
@@ -335,13 +336,44 @@ int main(int argc, char **argv)
         xdrops = malloc(sizeof(x));
         xdrops[0] = x;
         n_xdrops = cap_xdrops = 1;
-        /* loadrel: the app released its handle: no swap is needed. */
-        xdrops[0].app_rel = !strcmp(argv[2] ? argv[2] : "", "rel");
+        /* rel: the app released its handle: no swap is needed. swapped: a
+         * swap already translates it (full vector): none new is needed. */
+        const char *v = argv[2] ? argv[2] : "";
+        xdrops[0].app_rel = !strcmp(v, "rel");
+        if (!strcmp(v, "swapped")) {
+            swaps = malloc(sizeof(*swaps));
+            swaps[0] = (struct swap){ 0x5000, x.old, 0, 0 };
+            n_swaps = cap_swaps = 1;
+        }
         rep[0] = 0;
         fail_realloc = 1;
         do_load(rep, sizeof(rep), NULL);
         fail_realloc = 0;
-        printf("creates=%d xdrops=%d swaps=%d reply=%s\n", stub_creates, n_xdrops, n_swaps,
+        printf("creates=%d xdrops=%d swaps=%d reply=%s swap_moved=%d\n", stub_creates, n_xdrops, n_swaps,
+               strstr(rep, "out of memory") ? "oom" : !strncmp(rep, "ok", 2) ? "ok" : rep,
+               n_swaps == 1 && swaps[0].cur_h != 0x99);
+        return 0;
+    }
+    if (!strcmp(c, "fabload")) {
+        /* After a release: a fabric export of an allocation of the app,
+         * mapped before the checkpoint. "load" replaces the memory and
+         * exports it again; with no room to list the new export (argv[2]
+         * "oom"), it must leave the memory as it is. */
+        CUmemGenericAllocationHandle h;
+        CUdeviceptr va = 0x7b0000000000ULL;
+        CUmemFabricHandle fh;
+        if (w_mem_create(&h, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h, 0) ||
+            w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || n_fexps != 1 || !fexps[0].id || n_lmaps != 1)
+            return 3;
+        lmaps[0].fresh = 0;  /* pre-checkpoint */
+        CUmemGenericAllocationHandle before = lmaps[0].h;
+        int creates = stub_creates;
+        int oom = argv[2] && !strcmp(argv[2], "oom");
+        rep[0] = 0;
+        fail_realloc = oom;
+        do_load(rep, sizeof(rep), NULL);
+        fail_realloc = 0;
+        printf("replaced=%d same_handle=%d pubs=%d reply=%s\n", stub_creates - creates, lmaps[0].h == before, n_pubs,
                strstr(rep, "out of memory") ? "oom" : !strncmp(rep, "ok", 2) ? "ok" : rep);
         return 0;
     }
@@ -822,6 +854,19 @@ static char rep[256];""", 1)
     def test_load_creates_nothing_it_cannot_record(self):
         kv, out = self.run_probe("gprobe", "load")
         self.assertEqual((kv.get("creates"), kv.get("xdrops"), kv.get("reply")), ("0", "1", "oom"), out)
+
+    def test_load_of_an_allocation_a_swap_translates_needs_no_new_swap(self):
+        kv, out = self.run_probe("gprobe", "load", "swapped")
+        self.assertEqual((kv.get("creates"), kv.get("xdrops"), kv.get("swaps"), kv.get("reply"), kv.get("swap_moved")),
+                         ("1", "0", "1", "ok", "1"), out)
+
+    def test_load_reserves_the_fabric_export_before_replacing_the_memory(self):
+        kv, out = self.run_probe("gprobe", "fabload")
+        self.assertEqual((kv.get("replaced"), kv.get("same_handle"), kv.get("pubs"), kv.get("reply")),
+                         ("1", "0", "1", "ok"), out)
+        kv, out = self.run_probe("gprobe", "fabload", "oom")
+        self.assertEqual((kv.get("replaced"), kv.get("same_handle"), kv.get("pubs"), kv.get("reply")),
+                         ("0", "1", "0", "oom"), out)
 
     def test_load_of_an_allocation_the_app_released_needs_no_swap(self):
         kv, out = self.run_probe("gprobe", "load", "rel")

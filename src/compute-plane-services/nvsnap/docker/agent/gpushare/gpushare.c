@@ -1551,8 +1551,12 @@ static void do_quiesce(char *reply, size_t n)
                  "cannot dump them", ro, rm);
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
-    if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
-        snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
+    if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0) {
+        if (!strncmp(fq, "err not capturable", 18))
+            snprintf(reply, n, "%s", fq);  /* for good (shim_oom): not busy, which the tool retries */
+        else
+            snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
+    }
     if (reply[0]) gate_open();
     else {
         verify_log("quiesce");
@@ -4091,10 +4095,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
 {
     CUresult r = CUDA_SUCCESS;
     int i = 0;
-    /* Each one whose handle the app still holds needs a swap (below): room
-     * for all, before any. */
+    /* Each one whose handle the app still holds, and that no swap already
+     * translates, needs a new swap (below): room for all, before any. */
     int need = 0;
-    for (int j = 0; j < n_xdrops; j++) need += !xdrops[j].app_rel;
+    for (int j = 0; j < n_xdrops; j++) {
+        if (xdrops[j].app_rel) continue;
+        int s = 0;  /* the swap the loop below takes for it, if any */
+        while (s < n_swaps && (swaps[s].loaded || swaps[s].cur_h != xdrops[j].old)) s++;
+        need += s == n_swaps || swaps[s].ret;  /* else translated in place */
+    }
     if (RESERVE(swaps, need)) {
         snprintf(reply, n, "err load %d shared allocation(s): out of memory", n_xdrops);
         return CUDA_ERROR_OUT_OF_MEMORY;

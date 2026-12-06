@@ -228,7 +228,8 @@ int main(int argc, char **argv)
     printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d quiesce_shim_oom=%d\n", q, strstr(rep, "shim_oom") != NULL);
+    printf("quiesce_ok=%d quiesce_shim_oom=%d quiesce_busy=%d\n", q, strstr(rep, "shim_oom") != NULL,
+           !strncmp(rep, "err busy", 8));
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -370,6 +371,8 @@ class RdmaNCCL(unittest.TestCase):
         # could not record): quiesce must ask it, and pass the refusal on.
         out = self.probe("owned", FENCE_REFUSE="err not capturable: shim_oom (out of memory recording NCCL's verbs objects)")
         self.assertEqual((out["quiesce_ok"], out["quiesce_shim_oom"]), ("0", "1"), out)
+        # Not "busy", which the tool retries until its deadline: it refuses for good.
+        self.assertEqual(out["quiesce_busy"], "0", out)
 
     def test_unreadable_files_fail_the_pause_and_quiesce(self):
         out = self.probe("owned", prog="probe-noproc")
