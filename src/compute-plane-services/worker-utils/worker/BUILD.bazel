@@ -4,6 +4,7 @@ go_library(
     name = "worker",
     srcs = [
         "cancel.go",
+        "hold.go",
         "large.go",
         "refresh.go",
         "shutdown.go",
@@ -67,6 +68,7 @@ go_test(
         "consumer_setup_test.go",
         "embedded_nats_test.go",
         "fixedports_test.go",
+        "hold_test.go",
         "integration_test.go",
         "large_helpers_test.go",
         "main_test.go",
@@ -85,6 +87,7 @@ go_test(
     deps = [
         "//src/compute-plane-services/worker-utils/internal/testsupport",
         "//src/compute-plane-services/worker-utils/worker/httpstream",
+        "//src/compute-plane-services/worker-utils/worker/metrics",
         "@com_github_cenkalti_backoff_v4//:backoff",
         "@com_github_google_uuid//:uuid",
         "@com_github_nats_io_nats_go//:nats_go",
@@ -96,6 +99,7 @@ go_test(
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_worker//proto/nvcf",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_worker//proxy",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_worker//test/testutils",
+        "@com_github_prometheus_client_golang//prometheus",
         "@com_github_samber_lo//:lo",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",

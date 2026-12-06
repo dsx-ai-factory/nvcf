@@ -35,6 +35,12 @@ const (
 	ProgressMonitorNamespace = metrics.NvcfRootNamespace + "_progress_monitor"
 )
 
+// Fully qualified names of the invocation hold metrics.
+const (
+	HoldActiveName  = metrics.NvcfRootNamespace + "_hold_active"
+	HoldSecondsName = metrics.NvcfRootNamespace + "_hold_seconds_total"
+)
+
 var (
 	AssetDownloadCounter = promauto.NewCounter(
 		prometheus.CounterOpts{
@@ -111,6 +117,20 @@ var (
 			Namespace: metrics.NvcfRootNamespace,
 			Name:      "post_inference_seconds_total",
 			Help:      "total seconds spent on request after making inference request",
+		})
+
+	HoldActiveGauge = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: metrics.NvcfRootNamespace,
+			Name:      "hold_active",
+			Help:      "1 while an invocation hold keeps the worker from pulling its first request, else 0",
+		})
+
+	HoldSecondsCounter = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: metrics.NvcfRootNamespace,
+			Name:      "hold_seconds_total",
+			Help:      "total seconds the worker waited in an invocation hold before pulling its first request",
 		})
 
 	InferenceRequestLatencyHistogram = promauto.NewHistogram(
