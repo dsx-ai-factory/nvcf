@@ -132,7 +132,8 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    that fails leaves its `error` and the record is written anyway. All the reads (events and logs, in parallel, and
    the agent's own log tail in step 2) share one 5 s budget, so a hung read delays the pod's replacement by 5 s at most. Anything that looks like a secret or a token
    (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
-   private keys) is replaced by `[REDACTED]` before the lines are cut. When the evidence is still too large, the
+   private keys), in the log lines, the termination message and the events, is replaced by `[REDACTED]` before the lines
+   are cut; a credential of another shape is kept, so the evidence is read as workload text. When the evidence is still too large, the
    oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go. Captures and
    restores that fail keep the same evidence of their instance (`captureEvidence`, `restoreEvidence`; see the
    runbook's "Failure evidence on the record");

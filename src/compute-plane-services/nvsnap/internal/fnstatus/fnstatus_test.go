@@ -5,6 +5,7 @@ package fnstatus
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -211,5 +212,23 @@ func TestConfiguration_ReasonPointsAtTheEvidence(t *testing.T) {
 	}
 	if r := configuration("k1", map[string]string{"state": StateComplete, "captureEvidence": "{}"}, nil).Reason; r != "" {
 		t.Errorf("a configuration that has not failed has reason %q", r)
+	}
+}
+
+// A configuration whose restores stalled MaxStalls times says why, the
+// last stall, and where its record keeps the evidence; one that stalled
+// fewer times is complete and says nothing.
+func TestConfiguration_StalledReasonIsTheLastStall(t *testing.T) {
+	d := map[string]string{"state": StateComplete, "size": "1", "checkpoint.0": "c",
+		"stalls": strconv.Itoa(MaxStalls), "lastStall": "restore did not reach Ready in 10m0s",
+		"restoreEvidence": "{}"}
+	cfg := configuration("k1", d, nil)
+	want := "restore did not reach Ready in 10m0s (evidence: nvsnap-criu-group-k1 restoreEvidence)"
+	if cfg.State != StateStalled || cfg.Reason != want {
+		t.Errorf("state %q reason %q, want %q and %q", cfg.State, cfg.Reason, StateStalled, want)
+	}
+	d["stalls"] = strconv.Itoa(MaxStalls - 1)
+	if cfg := configuration("k1", d, nil); cfg.State != StateComplete || cfg.Reason != "" {
+		t.Errorf("below the stall bound: state %q reason %q, want %q and none", cfg.State, cfg.Reason, StateComplete)
 	}
 }

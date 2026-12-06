@@ -138,7 +138,9 @@ func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerS
 	if t != nil {
 		e.LastState = fmt.Sprintf("reason %s, exit code %d, signal %d, ran %s to %s", t.Reason, t.ExitCode, t.Signal,
 			t.StartedAt.UTC().Format(time.RFC3339), t.FinishedAt.UTC().Format(time.RFC3339))
-		if m := strings.TrimSpace(t.Message); m != "" {
+		// The termination message is the workload's own text (the end of
+		// its log, with FallbackToLogsOnError): redacted as its log is.
+		if m := strings.TrimSpace(redactSecrets(t.Message)); m != "" {
 			e.LastState += ": " + truncateMiddle(m, terminationMessageMax)
 		}
 	}
@@ -176,7 +178,7 @@ func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerS
 		if ev.InvolvedObject.FieldPath != "" {
 			line += " " + ev.InvolvedObject.FieldPath
 		}
-		e.Events = append(e.Events, line+": "+truncateMiddle(strings.TrimSpace(ev.Message), gpushareEventMessageMax))
+		e.Events = append(e.Events, line+": "+truncateMiddle(strings.TrimSpace(redactSecrets(ev.Message)), gpushareEventMessageMax))
 	}
 	return e
 }
@@ -261,13 +263,41 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 // leading (a capture's or a restore's instance, or one pod): the lead's
 // GPU container's last failed termination when it has one, its probes and
 // its events, and the log tails of logTargets(pods). "" without a kube
-// client or pods. Its reads run in parallel, all within
-// failureEvidenceBudget; a read that fails or runs out of it leaves out
-// what it would have read.
+// client or pods. pods' status is read again first (currentPods): a
+// capture's members were read before their checkpoint, and a container
+// that exited during it is the failure. Its reads run in parallel, all
+// within failureEvidenceBudget; a read that fails or runs out of it
+// leaves out what it would have read.
 func (a *Agent) podsFailureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) string {
+	if a.kubeClient == nil || len(pods) == 0 || pods[0] == nil {
+		return ""
+	}
 	bctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
 	defer cancel()
-	return a.failureEvidence(bctx, pods, log)
+	return a.failureEvidence(bctx, a.currentPods(bctx, pods), log)
+}
+
+// currentPods is pods as the API server has them now, read in parallel
+// within ctx's deadline: each pod still the same pod (its UID), else as
+// it was given (gone, replaced, or unreadable).
+func (a *Agent) currentPods(ctx context.Context, pods []*corev1.Pod) []*corev1.Pod {
+	out := make([]*corev1.Pod, len(pods))
+	var wg sync.WaitGroup
+	for i, p := range pods {
+		out[i] = p
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if cur, err := a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{}); err == nil && cur.UID == p.UID {
+				out[i] = cur
+			}
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 // failureEvidence is podsFailureEvidence within ctx's deadline.
@@ -547,17 +577,18 @@ var secretPatterns = []struct {
 	// A PEM body line (64 base64 characters alone), as of a private key
 	// whose BEGIN line the log's tail cut off.
 	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{64}\r?$`), redacted},
-	// An HTTP credential: "Bearer <token>", "Basic <base64>".
-	{regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}`), "${1}" + redacted},
+	// An HTTP credential, however short: "Bearer <token>", "Basic <base64>".
+	{regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+`), "${1}" + redacted},
 	// A URL's password: the userinfo's after its colon. (Built from parts:
 	// whole, the pattern reads to secret scanners as a URL with a
 	// password.)
 	{regexp.MustCompile(`(://` + urlUser + `:)` + urlPassword + `@`), "${1}" + redacted + "@"},
 	// A Cookie or Set-Cookie header: every cookie in it, to the line's end.
 	{regexp.MustCompile(`(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+`), "${1}" + redacted},
-	// A key that names a secret, then its quoted value, whole: "…" or '…'.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)"[^"\r\n]*"`), "${1}\"" + redacted + "\""},
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)'[^'\r\n]*'`), "${1}'" + redacted + "'"},
+	// A key that names a secret, then its quoted value, whole: "…" or '…',
+	// escaped characters (\" in JSON) included.
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*"`), "${1}\"" + redacted + "\""},
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*'`), "${1}'" + redacted + "'"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": "…",
 	// api-key: …; not max_tokens=…, whose key does not end in one.
 	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*["']?)[^\s"',;&}]+`), "${1}" + redacted},

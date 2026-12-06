@@ -140,7 +140,7 @@ the function's namespace and the agent's pod. The NvsnapFunction's `reason` ends
 | `captureEvidence` | a capture failed |
 | `gpushareEvidence` | pods failed to start under the GPU library (`gpushare-failed`) |
 | `fallbackEvidence` | pods admitted without the library failed too |
-| `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU (a group's or a lone pod's) |
+| `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU, of a pod with a group record (a group's, a single-rank group's included); a restore of a checkpoint without one (no `nvsnap.io/criu-group` annotation) has no record to keep it on, and leaves only the agent's log |
 
 `restoreEvidence` is the last such restore's only: a later one, a stall included, replaces it, and a restore that
 serves afterwards leaves it in place. Read it with the record's `lastRestoreFailure`, `lastStall` or `reason` and their
@@ -148,8 +148,11 @@ times, not as the state of the capture now.
 
 Each is JSON of at most 48 KiB: the lead pod's last failed termination, its probes and its last 20 events (Kyverno
 `PolicyViolation` events left out and counted in `policyEventsDropped`), and `logTails`: the last 50 lines (at most
-8 KiB) of up to 3 containers' failed runs, the lead's GPU container first, then other pods' that failed. Secrets and
-tokens in the lines are `[REDACTED]`; a log that could not be read leaves its `error`. All of one failure's reads run
+8 KiB) of up to 3 containers' failed runs, the lead's GPU container first, then other pods' that failed. A log that
+could not be read leaves its `error`. Secrets and tokens of known shapes in the log lines, the termination message and
+the events are `[REDACTED]` (`redactSecrets`, `internal/agent/gpushare_evidence.go`); a credential of another shape is
+kept as the workload printed it. Anyone who can read ConfigMaps in `nvsnap-system` can read this workload text: look
+through it before sharing it outside. All of one failure's reads run
 in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start at most
 that (`error: … context deadline exceeded`).
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -261,9 +262,14 @@ func recordEvidence(t *testing.T, a *Agent) (gpushareEvidence, string) {
 // gpushareRecordLogMax bytes.
 func TestConsiderGPUShareFailure_KeepsBoundedLogTails(t *testing.T) {
 	a, _ := fallbackAgent(t)
-	var reads []string
+	var (
+		mu    sync.Mutex // the reads run in parallel
+		reads []string
+	)
 	a.podLogs = func(_ context.Context, ns, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		mu.Lock()
 		reads = append(reads, o.Container)
+		mu.Unlock()
 		if o.TailLines == nil || *o.TailLines > 200 || !o.Previous {
 			t.Errorf("read %s: options %+v", o.Container, o)
 		}
@@ -368,12 +374,18 @@ func TestConsiderGPUShareFailure_RedactsTheLogTail(t *testing.T) {
 
 func TestRedactSecrets(t *testing.T) {
 	for in, want := range map[string]string{
-		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):                  "HF_TOKEN=[REDACTED]",
-		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"):          "NGC_API_KEY=[REDACTED]",
-		`{"password": "hunter2", "user": "me"}`:                                            `{"password": "[REDACTED]", "user": "me"}`,
-		"api-key: s3cr3tvalue":                                                             "api-key: [REDACTED]",
-		"Authorization: Bearer abcdef0123456789":                                           "Authorization: [REDACTED] [REDACTED]",
-		"calling with bearer abcdef0123456789xyz":                                          "calling with bearer [REDACTED]",
+		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):         "HF_TOKEN=[REDACTED]",
+		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"): "NGC_API_KEY=[REDACTED]",
+		`{"password": "hunter2", "user": "me"}`:                                   `{"password": "[REDACTED]", "user": "me"}`,
+		"api-key: s3cr3tvalue":                                                    "api-key: [REDACTED]",
+		"Authorization: Bearer abcdef0123456789":                                  "Authorization: [REDACTED] [REDACTED]",
+		"calling with bearer abcdef0123456789xyz":                                 "calling with bearer [REDACTED]",
+		// Short HTTP credentials, whole.
+		"Authorization: Bearer abc123": "Authorization: [REDACTED] [REDACTED]",
+		"auth Basic abc123 sent":       "auth Basic [REDACTED] sent",
+		// A quoted value with an escaped quote in it, whole.
+		`{"password":"alpha\"BETA12345","user":"me"}`:                                      `{"password":"[REDACTED]","user":"me"}`,
+		`password='alpha\'BETA12345' next`:                                                 `password='[REDACTED]' next`,
 		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://user:", redacted, "@registry.example.com/v2/"),
 		// A Cookie header, every cookie in it.
 		"Cookie: route=node1; sessionid=opaque-session-value": "Cookie: [REDACTED]",
@@ -395,6 +407,27 @@ func TestRedactSecrets(t *testing.T) {
 		if got := redactSecrets(in); got != want {
 			t.Errorf("redactSecrets(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The termination message (the end of the workload's log, under
+// FallbackToLogsOnError) and the events' messages are redacted as the
+// log tails are.
+func TestGPUShareEvidence_RedactsTerminationAndEvents(t *testing.T) {
+	secret := fakeSecret("hf_", "terminationsecretterminat03")
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "HF_TOKEN=" + secret + "\nRuntimeError: CUDA error"
+	evs := []corev1.Event{{Reason: "Failed", Message: "exec failed: HF_TOKEN=" + secret}}
+	e := newGPUShareEvidence(pod, "engine", pod.Status.ContainerStatuses[0].LastTerminationState.Terminated, evs)
+	raw := e.encode()
+	if strings.Contains(raw, secret) {
+		t.Errorf("the evidence keeps the secret: %s", raw)
+	}
+	if !strings.Contains(e.LastState, "HF_TOKEN=[REDACTED]") || !strings.Contains(e.LastState, "RuntimeError: CUDA error") {
+		t.Errorf("last state %q", e.LastState)
+	}
+	if len(e.Events) != 1 || !strings.HasSuffix(e.Events[0], "exec failed: HF_TOKEN=[REDACTED]") {
+		t.Errorf("events %q", e.Events)
 	}
 }
 
@@ -452,10 +485,14 @@ func TestGPUShareEvidence_EscapedLogTailsStayBounded(t *testing.T) {
 func fakeSecret(parts ...string) string { return strings.Join(parts, "") }
 
 // logsWithSecret answers every log read with the pod's and container's
-// name and a secret, and records what it read.
+// name and a secret, and records what it read. The reads run in
+// parallel; reads is safe to look at once they have returned.
 func logsWithSecret(secret string, reads *[]string) func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+	var mu sync.Mutex
 	return func(_ context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		mu.Lock()
 		*reads = append(*reads, pod+"/"+o.Container)
+		mu.Unlock()
 		return []byte(pod + "/" + o.Container + " ran\nHF_TOKEN=" + secret + "\nRuntimeError: CUDA error\n"), nil
 	}
 }
@@ -604,6 +641,40 @@ func TestCaptureFailed_KeepsEvidence(t *testing.T) {
 		t.Errorf("record %v", data)
 	}
 	checkEvidence(t, "capture", data[groupCaptureEvidenceKey], secret, "kimi-0/engine", "kimi-1/engine")
+}
+
+// A capture whose leader's GPU container exits during the checkpoint
+// keeps that exit, read when the capture fails, not the leader as it was
+// (Ready) when the capture chose it.
+func TestCaptureFailed_ReadsTheLeadersCurrentStatus(t *testing.T) {
+	c, _, leader := groupFixture(t)
+	var reads []string
+	c.a.podLogs = logsWithSecret(fakeSecret("hf_", "capturesecretcapturesecret02"), &reads)
+	ctx := context.Background()
+	cur := leader.DeepCopy()
+	gpu := gpuContainer(cur)
+	if gpu == "" {
+		t.Fatal("the leader has no GPU container")
+	}
+	cur.Status.Conditions = nil
+	cur.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpu, RestartCount: 1,
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "Error"}},
+		State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+	if _, err := c.a.kubeClient.CoreV1().Pods("fn").UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]string{"state": criuGroupStateCapturing}
+	c.captureFailed(ctx, data, []*corev1.Pod{leader}, errors.New("checkpoint kimi-0: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
+	}
+	if e.RestartCount != 1 || !strings.Contains(e.LastState, "exit code 137") {
+		t.Errorf("restarts %d, last state %q: want the exit during the checkpoint", e.RestartCount, e.LastState)
+	}
+	if len(e.LogTails) != 1 || e.LogTails[0].Run != "previous" {
+		t.Errorf("log tails %+v, want the failed run's", e.LogTails)
+	}
 }
 
 // Many failed members keep at most gpushareLogTailContainers tails: the
