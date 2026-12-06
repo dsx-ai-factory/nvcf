@@ -31,7 +31,10 @@ SPDX-License-Identifier: Apache-2.0
  * and left after it, keeps "quiesce" and "release" out while the call runs
  * without mu, and what other threads do to the handle meanwhile is
  * recorded where the wrapper finds it (struct pend). See "Driver calls
- * under mu" for the calls that stay under mu, and why each may.
+ * under mu" for the calls that stay under mu, and why each may. Binds and
+ * unbinds of one multicast object run one at a time (mcobj.bindop), so
+ * that its mcbinds entries are in the driver's order; they wait for each
+ * other with mu released (bind_cv).
  */
 #define _GNU_SOURCE
 #include <cuda.h>
@@ -455,6 +458,7 @@ struct mcobj {
     int fab;                             /* imported as a fabric handle */
     CUmemFabricHandle fh;                /* from another node: its handle */
     int ufd;                             /* creator not found yet: a dup of the fd (0 = none) */
+    int bindop;                          /* a bind or unbind of it is in the driver (see mc_bind) */
 };
 /* Memory this process bound to a multicast object. */
 struct mcbind {
@@ -561,9 +565,12 @@ static CUmemGenericAllocationHandle real_h(CUmemGenericAllocationHandle h)
  * join the handle to a multicast object. Each looks here (mu held), so that
  * the outcome is the one it would be had the map been recorded first:
  *   - an import being mapped is in use (imp_live): w_release keeps the fd
- *     that finds its exporter, w_unmap does not drop its entry (so its
- *     index stays valid), and imp_to_mc does not take it for a multicast
- *     object;
+ *     that finds its exporter, and w_unmap does not drop its entry. A join
+ *     or bind may take it for a multicast object (imp_to_mc) meanwhile: the
+ *     map then records its mapping on that object, as if the join had come
+ *     first (the calls overlapped, so either order is the app's). A failed
+ *     map of an import the app released closes the fd if nothing else
+ *     uses the import;
  *   - w_release of a local allocation being mapped sets app_rel here, for
  *     w_map to put in the lmap it records, and marks the allocation's
  *     exports that have no id yet (rel) instead of forgetting them. A map
@@ -3552,9 +3559,12 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     while (pends[p].id != id) p++;
     int app_rel = pends[p].app_rel;
     DEL(pends, p);
+    if (i >= 0 && (i = imp_at(i, app, h)) < 0)
+        m = mc_at(-1, app, h);  /* a join took it for a multicast object meanwhile (imp_to_mc) */
+    else if (m >= 0)
+        m = mc_at(m, app, h);
     if (r == CUDA_SUCCESS) {
-        if (i >= 0 && (i = imp_at(i, app, h)) < 0) untracked("mapping", app);
-        if (m >= 0 && (m = mc_at(m, app, h)) < 0) untracked("mapping", app);
+        if (!local && i < 0 && m < 0) untracked("mapping", app);
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else if (local) {
@@ -3576,6 +3586,11 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
             if (exps[j].rel && !exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
         for (int j = n_fexps - 1; j >= 0; j--)
             if (fexps[j].rel && !fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+    } else if (i >= 0 && imps[i].ufd && !imp_live(i)) {
+        /* The app released the import while this map was in the driver
+         * (w_release kept the fd for it), and nothing else uses it now. */
+        close(imps[i].ufd);
+        imps[i].ufd = 0;
     }
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
@@ -4505,7 +4520,7 @@ static CUresult w_mc_create(CUmemGenericAllocationHandle *h, const CUmulticastOb
 static int imp_to_mc(CUmemGenericAllocationHandle h)
 {
     int i = find_imp(h);
-    if (i < 0 || imps[i].peer || imp_pending(i)) return -1;
+    if (i < 0 || imps[i].peer) return -1;
     for (int j = 0; j < n_maps; j++)
         if (maps[j].imp == i) return -1;
     PUSH(mcs, ((struct mcobj){ .app_h = imps[i].app_h, .cur_h = imps[i].cur_h, .fab = imps[i].fab,
@@ -4543,6 +4558,26 @@ static CUresult w_mc_add(CUmemGenericAllocationHandle h, CUdevice dev)
     return r;
 }
 
+/* Binds and unbinds of multicast object m run one at a time (mu held;
+ * m < 0: an object not tracked, nothing recorded). The driver's order of
+ * two of them is then the order of their mcbinds updates: an unbind does
+ * not drop a bind of the same range that the driver made after it. Waiting
+ * here adds no wait the driver did not have: a bind waits for the object's
+ * team (every device joined), and a join takes no bindop. */
+static pthread_cond_t bind_cv = PTHREAD_COND_INITIALIZER;
+static void bindop_begin(int m)
+{
+    if (m < 0) return;
+    while (mcs[m].bindop) pthread_cond_wait(&bind_cv, &mu);
+    mcs[m].bindop = 1;
+}
+static void bindop_end(int m)
+{
+    if (m < 0) return;
+    mcs[m].bindop = 0;
+    pthread_cond_broadcast(&bind_cv);
+}
+
 /* Binding blocks until every device has joined: not under mu, which the
  * control thread needs to serve the peers' exports. In the memory gate, as
  * every driver call made without mu: "release" must not drop the object
@@ -4558,27 +4593,27 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     if (memh) memh = own_h(memh);
     unsigned long long id = next_pend++;
     if (memh) PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1 }));  /* see replace_alloc */
+    bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = memh ? REAL(r_mc_bind_mem, "cuMulticastBindMem")(mch, mcoff, memh, memoff, size, flags)
                       : REAL(r_mc_bind_addr, "cuMulticastBindAddr")(mch, mcoff, addr, size, flags);
-    if (memh) {
-        pthread_mutex_lock(&mu);
-        int p = 0;
-        while (pends[p].id != id) p++;
-        DEL(pends, p);
-        pthread_mutex_unlock(&mu);
-    }
-    if (r != CUDA_SUCCESS || m < 0) { gate_exit(&mgate); return r; }
     int dev = -1;
-    if (memh) {
+    if (r == CUDA_SUCCESS && m >= 0 && memh) {
         CUmemAllocationProp p;
         if (CU(cuMemGetAllocationPropertiesFromHandle, &p, memh) == CUDA_SUCCESS) dev = p.location.id;
-    } else {
+    } else if (r == CUDA_SUCCESS && m >= 0) {
         CU(cuPointerGetAttribute, &dev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, addr);
     }
     pthread_mutex_lock(&mu);
-    PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
-                                    .memh = memh, .memoff = memoff, .addr = addr }));
+    if (memh) {
+        int p = 0;
+        while (pends[p].id != id) p++;
+        DEL(pends, p);
+    }
+    if (r == CUDA_SUCCESS && m >= 0)
+        PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
+                                        .memh = memh, .memoff = memoff, .addr = addr }));
+    bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
     return r;
@@ -4599,7 +4634,8 @@ static CUresult w_mc_bind_addr(CUmemGenericAllocationHandle mch, size_t mcoff, C
 /* The driver (RM) detaches the memory under its own locks; libcuda's side
  * is not documented (bind and map wait for the object's team), so the
  * unbind runs as a call that may wait: without mu, in the memory gate (see
- * "Locking"). mcbinds entries are found again by their fields. */
+ * "Locking"), one at a time with the object's binds (bindop_begin).
+ * mcbinds entries are found again by their fields. */
 static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size_t mcoff, size_t size)
 {
     CUmemGenericAllocationHandle app = mch;
@@ -4607,17 +4643,18 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
     pthread_mutex_lock(&mu);
     int m = find_mc(mch);
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);
+    bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = REAL(r_mc_unbind, "cuMulticastUnbind")(mch, dev, mcoff, size);
-    if (r == CUDA_SUCCESS && m >= 0) {
-        pthread_mutex_lock(&mu);
-        if ((m = mc_at(m, app, mch)) < 0) untracked("unbind", app);
-        for (int i = n_mcbinds - 1; m >= 0 && i >= 0; i--)
-            if (mcbinds[i].mc == m && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff &&
-                mcbinds[i].mcoff < mcoff + size)
-                DEL(mcbinds, i);
-        pthread_mutex_unlock(&mu);
-    }
+    pthread_mutex_lock(&mu);
+    int k = m;
+    if (r == CUDA_SUCCESS && k >= 0 && (k = mc_at(k, app, mch)) < 0) untracked("unbind", app);
+    for (int i = n_mcbinds - 1; r == CUDA_SUCCESS && k >= 0 && i >= 0; i--)
+        if (mcbinds[i].mc == k && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff &&
+            mcbinds[i].mcoff < mcoff + size)
+            DEL(mcbinds, i);
+    bindop_end(m);
+    pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
     return r;
 }

@@ -21,9 +21,11 @@ SPDX-License-Identifier: Apache-2.0
  * Run:   ./test_mc_map_export                                       (control)
  *        LD_PRELOAD=.../libnvsnap_gpushare.so ./test_mc_map_export
  *        (needs 2 GPUs with multicast support, e.g. GB200 or GB300)
- * Prints PASS and exits 0 when the map returns; also prints how long the map
- * took, which is about 1 s if the driver waited for device 1 (if it is much
- * less, this driver does not wait and the test cannot show the deadlock).
+ * Prints PASS and exits 0 when the map returned once device 1 was being
+ * added (the driver waited, and the export got through). If the map returns
+ * before that, this driver does not wait and the test shows nothing: it
+ * prints INCONCLUSIVE and exits 2. Prints how long the map took (about 1 s
+ * when the driver waits).
  *
  * The same deadlock through NCCL (2.31 or later; 4 GPUs on one node):
  * mpirun -np 4, each rank ncclCommInitRank, ncclMemAlloc(3 MiB), then
@@ -72,6 +74,8 @@ static void on_alarm(int s)
 
 /* The late peer: export the object (as NCCL's proxy thread does for it),
  * then join the last device. */
+static int joining;  /* device 1 is being added (set just before the call) */
+
 static void *late_peer(void *a)
 {
     (void)a;
@@ -80,6 +84,7 @@ static void *late_peer(void *a)
     int fd = -1;
     CK(cuMemExportToShareableHandle(&fd, mc, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
     printf("exported fd %d\n", fd);
+    __atomic_store_n(&joining, 1, __ATOMIC_SEQ_CST);
     CK(cuMulticastAddDevice(mc, dev1));
     printf("device 1 joined\n");
     close(fd);
@@ -120,14 +125,18 @@ int main(void)
     double t0 = now();
     CK(cuMemMap(va, gran, 0, mc, 0));
     double took = now() - t0;
+    int waited = __atomic_load_n(&joining, __ATOMIC_SEQ_CST);
     alarm(0);
     pthread_join(t, NULL);
-    printf("cuMemMap returned after %.2f s%s\n", took,
-           took < 0.5 ? " (before device 1 joined: this driver does not wait, the test shows nothing)" : "");
+    printf("cuMemMap returned after %.2f s, %s device 1 was added\n", took, waited ? "once" : "before");
 
     CK(cuMemUnmap(va, gran));
     CK(cuMemAddressFree(va, gran));
     CK(cuMemRelease(mc));
+    if (!waited) {
+        printf("INCONCLUSIVE: this driver maps the object before every device joined; the test shows nothing\n");
+        return 2;
+    }
     printf("PASS\n");
     return 0;
 }

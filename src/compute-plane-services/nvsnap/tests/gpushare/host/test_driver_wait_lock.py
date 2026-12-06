@@ -28,11 +28,15 @@ into a failure. The test checks that
   * what another thread does to the handle while a map is in the driver is
     kept: a cuMemRelease marks the new mapping released and keeps its
     export, which gets its id; if the map fails, the export is forgotten;
-    a released import stays tracked (its fd too) and is not taken for a
-    multicast object; a failed map changes no table;
+    a released import stays tracked (its fd too), and its fd is closed if
+    the map fails; a join during the map of an import is recorded (on the
+    multicast object it makes of the import, with the mapping); a failed map
+    changes no table;
+  * an unbind in the driver keeps a new bind of the same range out until
+    it has recorded itself, so it does not drop the new bind's entry;
   * "quiesce" waits for a map that needs the state lock to record itself,
     "release" needs both gates closed, a peer's export does not replace an
-    allocation under a map in the driver, an export released during a map
+    allocation under a map or a bind in the driver, an export released during a map
     goes only to that map, and a join of an import being mapped gets the
     driver's handle.
 
@@ -64,6 +68,7 @@ int stub_map_go;
 CUmemGenericAllocationHandle stub_add_h;  /* the handle the last join got */
 int stub_fail_map;   /* cuMemMap fails */
 int stub_wait_export;  /* 1 join, 2 unbind, 4 bind: wait until an export */
+int stub_hold_bind, stub_hold_unbind;  /* bind (unbind) waits while set */
 /* Read by the probe. */
 int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
 int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases;
@@ -118,6 +123,7 @@ static CUresult bind(void)
 {
     INC(stub_in_bind);
     if (LD(stub_wait_export) & 4) until_export();
+    while (LD(stub_hold_bind)) usleep(1000);
     INC(stub_binds);
     return 0;
 }
@@ -131,6 +137,7 @@ CUresult cuMulticastUnbind(CUmemGenericAllocationHandle mc, CUdevice d, size_t m
     (void)mc; (void)d; (void)mo; (void)s;
     INC(stub_in_unbind);
     if (LD(stub_wait_export) & 2) until_export();
+    while (LD(stub_hold_unbind)) usleep(1000);
     INC(stub_unbinds);
     return 0;
 }
@@ -165,7 +172,7 @@ PROBE = r"""
 #include "gpushare.c"
 #include <signal.h>
 
-extern int stub_hold_map, stub_map_go, stub_fail_map, stub_wait_export;
+extern int stub_hold_map, stub_map_go, stub_fail_map, stub_wait_export, stub_hold_bind, stub_hold_unbind;
 extern CUmemGenericAllocationHandle stub_add_h;
 extern int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
 extern int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases;
@@ -268,6 +275,11 @@ static void *mapper2(void *a)
     th_r3 = w_map(VA + 8 * SZ, SZ, 0, th_h, 0);
     return NULL;
 }
+static CUmemGenericAllocationHandle th_mem;
+static CUresult th_rb = 99;
+static void *binder_mem(void *a) { (void)a; th_rb = w_mc_bind_mem(th_h, 0, th_mem, 0, SZ, 0); return NULL; }
+static void *binder_addr(void *a) { (void)a; th_rb = w_mc_bind_addr(th_h, 0, VA, SZ, 0); return NULL; }
+static void *unbinder(void *a) { (void)a; th_r = w_mc_unbind(th_h, 0, 0, SZ); return NULL; }
 static char q_rep[256];
 static void *quiescer(void *a) { (void)a; do_quiesce(q_rep, sizeof(q_rep)); return NULL; }
 
@@ -378,15 +390,14 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "imptrim")) {
-        /* While an import's map is in the driver: the app joins it as a
-         * multicast object (it is not one: it is being mapped), releases
-         * it, and unmaps something else (which trims released imports). */
+        /* While an import's map is in the driver: the app releases it and
+         * unmaps something else (which trims released imports). */
         th_h = imp_new();
         int ufd = imps[0].ufd;
         ST(stub_hold_map, 1);
         pthread_create(&t, NULL, mapper, NULL);
         until(&stub_in_map, 1);
-        CUresult ra = w_mc_add(th_h, 0);
+        CUresult ra = 0;
         CUresult rr = w_release(th_h);
         CUresult ru = w_unmap(VA + 64 * SZ, SZ);
         ST(stub_hold_map, 0);
@@ -399,14 +410,15 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "quiescemap")) {
         /* quiesce starts while a map is in the driver; the map returns
-         * 300 ms later and then needs mu to record itself. */
+         * once quiesce waits for the memory gate to drain, and then needs
+         * mu to record itself. */
         th_h = mem_new();
         ST(stub_hold_map, 1);
         pthread_create(&t, NULL, mapper, NULL);
         until(&stub_in_map, 1);
         pthread_t q;
         pthread_create(&q, NULL, quiescer, NULL);
-        usleep(300000);
+        until(&mgate.closed, 1);
         ST(stub_hold_map, 0);
         pthread_join(t, NULL);
         pthread_join(q, NULL);
@@ -493,8 +505,81 @@ int main(int argc, char **argv)
         ST(stub_fail_map, 1);
         int bad = 0;
         for (int i = 0; i < 3; i++) bad += w_map(VA, SZ, 0, hs[i], 0) == CUDA_SUCCESS;
-        printf("succeeded=%d maps=%d mcmaps=%d lmaps=%d imps=%d released=%d\n", bad, n_maps, n_mcmaps, n_lmaps,
-               n_imps, imps[0].app_released);
+        printf("succeeded=%d maps=%d mcmaps=%d lmaps=%d imps=%d released=%d pends=%d inflight=%d\n", bad, n_maps,
+               n_mcmaps, n_lmaps, n_imps, imps[0].app_released, n_pends, LD(mgate.inflight));
+        return 0;
+    }
+    if (!strcmp(c, "joinmap") || !strcmp(c, "joinmapfail")) {
+        /* The app joins an import (a multicast object whose creator was
+         * not found) while its map is in the driver. joinmapfail: the map
+         * fails. The join is recorded either way. */
+        int fail = !strcmp(c, "joinmapfail");
+        th_h = imp_new();
+        ST(stub_hold_map, 1);
+        ST(stub_fail_map, fail);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        CUresult ra = w_mc_add(th_h, 0);
+        ST(stub_hold_map, 0);
+        pthread_join(t, NULL);
+        int m = mc_index(th_h);
+        printf("map=%d add=%d mcs=%d ndev=%d mcmaps=%d maps=%d untracked=%d\n", th_r, ra, n_mcs,
+               m < 0 ? -1 : mcs[m].ndev, n_mcmaps, n_maps, n_untracked);
+        return 0;
+    }
+    if (!strcmp(c, "impfailfd")) {
+        /* The app releases an import while its map is in the driver; the
+         * map fails. Nothing uses the import then: its fd is closed. */
+        th_h = imp_new();
+        int ufd = imps[0].ufd;
+        ST(stub_hold_map, 1);
+        ST(stub_fail_map, 1);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        CUresult rr = w_release(th_h);
+        int kept = fcntl(ufd, F_GETFD) >= 0;
+        ST(stub_hold_map, 0);
+        pthread_join(t, NULL);
+        printf("map=%d release=%d kept_during=%d closed_after=%d ufd=%d\n", th_r, rr, kept,
+               fcntl(ufd, F_GETFD) < 0, n_imps ? imps[0].ufd : 0);
+        return 0;
+    }
+    if (!strcmp(c, "unbindbind")) {
+        /* An unbind is in the driver when another thread binds the same
+         * device and range again. The bind waits for the unbind's record,
+         * so the unbind does not drop the new bind's entry. */
+        th_h = mc_new(1);
+        if (w_mc_add(th_h, 0) || w_mc_bind_addr(th_h, 0, VA, SZ, 0)) return 5;
+        ST(stub_hold_unbind, 1);
+        pthread_create(&t, NULL, unbinder, NULL);
+        until(&stub_in_unbind, 1);
+        int before = LD(stub_binds);
+        pthread_t b;
+        pthread_create(&b, NULL, binder_addr, NULL);
+        for (int k = 0; k < 300 && LD(stub_binds) == before; k++) usleep(1000);
+        int overlapped = LD(stub_binds) > before;
+        ST(stub_hold_unbind, 0);
+        pthread_join(t, NULL);
+        pthread_join(b, NULL);
+        printf("unbind=%d bind=%d overlapped=%d binds=%d\n", th_r, th_rb, overlapped, n_mcbinds);
+        return 0;
+    }
+    if (!strcmp(c, "replacebind")) {
+        /* A peer's export replaces an allocation (replace_alloc) while a
+         * cuMulticastBindMem of it is in the driver. */
+        th_mem = mem_new();
+        if (w_map(VA, SZ, 0, th_mem, 0) != CUDA_SUCCESS) return 5;
+        th_h = mc_new(1);
+        if (w_mc_add(th_h, 0)) return 5;
+        ST(stub_hold_bind, 1);
+        pthread_create(&t, NULL, binder_mem, NULL);
+        until(&stub_in_bind, 1);
+        pthread_mutex_lock(&mu);
+        CUresult rr = replace_alloc(0);
+        pthread_mutex_unlock(&mu);
+        ST(stub_hold_bind, 0);
+        pthread_join(t, NULL);
+        printf("replace=%d bind=%d binds=%d\n", rr, th_rb, n_mcbinds);
         return 0;
     }
     return 2;
@@ -574,7 +659,6 @@ class DriverWaitLock(unittest.TestCase):
     def test_import_released_during_a_map_stays_tracked(self):
         out = self.probe("imptrim")
         self.assertEqual((out["map"], out["add"], out["release"], out["unmap"]), ("0", "0", "0", "0"), out)
-        self.assertEqual(out["mcs"], "0", "an import being mapped was taken for a multicast object: %s" % out)
         self.assertEqual((out["maps"], out["imp_ok"]), ("1", "1"), "the mapping lost its import: %s" % out)
         self.assertEqual(out["ufd_kept"], "1", "the fd that finds the exporter was closed: %s" % out)
 
@@ -613,6 +697,43 @@ class DriverWaitLock(unittest.TestCase):
         self.assertEqual(out["succeeded"], "0", out)
         self.assertEqual((out["maps"], out["mcmaps"], out["lmaps"], out["imps"], out["released"]),
                          ("0", "0", "0", "1", "0"), out)
+        self.assertEqual((out["pends"], out["inflight"]), ("0", "0"),
+                         "a failed map left its pending record or its place in the memory gate: %s" % out)
+
+    def test_join_during_a_map_of_the_import_is_recorded(self):
+        out = self.probe("joinmap")
+        self.assertEqual((out["map"], out["add"]), ("0", "0"), out)
+        self.assertEqual((out["mcs"], out["ndev"]), ("1", "1"), "the join was not recorded: %s" % out)
+        self.assertEqual((out["mcmaps"], out["maps"], out["untracked"]), ("1", "0", "0"),
+                         "the mapping was not recorded on the multicast object: %s" % out)
+
+    def test_join_during_a_failed_map_of_the_import_is_recorded(self):
+        out = self.probe("joinmapfail")
+        self.assertNotEqual(out["map"], "0", out)
+        self.assertEqual(out["add"], "0", out)
+        self.assertEqual((out["mcs"], out["ndev"]), ("1", "1"), "the join was not recorded: %s" % out)
+        self.assertEqual((out["mcmaps"], out["maps"], out["untracked"]), ("0", "0", "0"), out)
+
+    def test_failed_map_closes_the_fd_of_an_import_released_meanwhile(self):
+        out = self.probe("impfailfd")
+        self.assertNotEqual(out["map"], "0", out)
+        self.assertEqual((out["release"], out["kept_during"]), ("0", "1"),
+                         "the release closed the fd of an import being mapped: %s" % out)
+        self.assertEqual((out["closed_after"], out["ufd"]), ("1", "0"),
+                         "the fd of a released, never mapped import stayed open: %s" % out)
+
+    def test_unbind_does_not_drop_a_bind_made_after_it(self):
+        out = self.probe("unbindbind")
+        self.assertEqual((out["unbind"], out["bind"]), ("0", "0"), out)
+        self.assertEqual(out["overlapped"], "0", "a bind of the object ran while its unbind was in the driver: %s"
+                         % out)
+        self.assertEqual(out["binds"], "1", "the bind made after the unbind is not recorded: %s" % out)
+
+    def test_allocation_is_not_replaced_under_a_bind_in_the_driver(self):
+        out = self.probe("replacebind")
+        self.assertEqual(out["replace"], "801", "replace_alloc ran while a bind of the allocation was in the driver: "
+                         "%s" % out)  # CUDA_ERROR_NOT_SUPPORTED
+        self.assertEqual((out["bind"], out["binds"]), ("0", "1"), out)
 
 
 if __name__ == "__main__":
