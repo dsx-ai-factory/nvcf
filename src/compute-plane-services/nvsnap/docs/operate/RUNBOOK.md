@@ -121,7 +121,10 @@ until its record is retired, 7 days after its last use. Failures of the workload
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
    `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`
 3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probes, last 20
-   events). The end of the failed run's log is in the agent's log: search "the end of the failed run's log".
+   events without Kyverno `PolicyViolation` noise, and `logTails`: the last 50 lines of each failed container's failed
+   run, secrets redacted). It outlives the function's namespace and the agent's pod:
+   `kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o jsonpath='{.data.gpushareEvidence}' | jq -r '.logTails[] | .container, .lines // .error'`.
+   More of the log (200 lines) is in the agent's log while it lasts: search "the end of the failed run's log".
 
 ### Leave-running capture failures
 
