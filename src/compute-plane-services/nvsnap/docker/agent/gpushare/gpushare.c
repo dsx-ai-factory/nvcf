@@ -4237,8 +4237,15 @@ static CUresult w_ipc_close(CUdeviceptr va)
  * node, where POSIX fds would do. So unless NVSNAP_GPUSHARE_FABRIC=1, the
  * shim hides fabric support: the device attribute reads 0 and fabric
  * creates fail as without an IMEX channel (NOT_PERMITTED), and those
- * libraries fall back to POSIX fds. Multi-node NVLink needs fabric
- * handles: set NVSNAP_GPUSHARE_FABRIC=1 there (not checkpointable). */
+ * libraries fall back to POSIX fds. Not all code falls back: NCCL's
+ * symmetric windows (ncclCommWindowRegister, from NCCL-EP) spun in
+ * cuMemMap forever without it in a one-pod GB300 engine (2026-12-06).
+ * Hiding it changes what the workload can do, so the webhook sets
+ * NVSNAP_GPUSHARE_FABRIC=1 for a pod that may hold an IMEX channel (any
+ * DRA resource claim) and for an engine that spans pods, where multi-node
+ * NVLink needs fabric handles (internal/webhook/gpushare.go
+ * gpushareMode); see docs/design/GPUSHARE.md for what a capture can do
+ * then. */
 static int fabric_hidden(void)
 {
     static int hidden = -1;

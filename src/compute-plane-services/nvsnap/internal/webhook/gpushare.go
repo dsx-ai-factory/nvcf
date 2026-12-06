@@ -138,11 +138,18 @@ func (m *Mutator) nixlPauseWanted(pod *corev1.Pod) bool {
 // whether the library shares its GPU memory over multi-node NVLink
 // (fabric). The library runs when annotated, or by default where CRIU is
 // the capture method (it keeps GPU memory out of the CRIU image), unless
-// annotated "false". An engine that spans pods needs fabric: without it
-// the library hides multi-node NVLink memory, and the engine never
-// finishes its distributed setup (kimi-k3 TP=8 on two GB300 nodes hung 30
-// minutes in its first collective, 2026-10-08). nvsnap.io/gpushare-fabric
-// set either way wins.
+// annotated "false". Fabric stays on where hiding it would change what
+// the workload can do:
+//   - an engine that spans pods: without fabric the library hides
+//     multi-node NVLink memory, and the engine never finishes its
+//     distributed setup (kimi-k3 TP=8 on two GB300 nodes hung 30 minutes
+//     in its first collective, 2026-10-08);
+//   - a pod that may hold an IMEX channel (imexClaims): it can create
+//     fabric memory on one node, and code that requires it does not fall
+//     back (a single-pod 4-GPU TRT-LLM prefill using NCCL-EP symmetric
+//     windows on GB300 spun forever in cuMemMap, 2026-12-06).
+//
+// nvsnap.io/gpushare-fabric set either way wins.
 func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fabric bool) {
 	switch pod.Annotations[GPUShareAnnotation] {
 	case "true":
@@ -168,7 +175,32 @@ func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fa
 			Info("gpushare: the engine spans pods; sharing its GPU memory over multi-node NVLink (fabric)")
 		return true, true
 	}
+	if claims := imexClaims(pod); len(claims) > 0 {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("claims", strings.Join(claims, ",")).
+			Info("gpushare: the pod has DRA resource claims, which may grant an IMEX channel; keeping CUDA fabric handle support (fabric)")
+		return true, true
+	}
 	return true, false
+}
+
+// imexClaims names the pod's DRA resource claims (spec.resourceClaims),
+// any of which may grant its containers an IMEX channel
+// (/dev/nvidia-caps-imex-channels/channelN): a ComputeDomain's channel
+// claim is how a pod gets one (NVCA adds "nvcf-cd-index-0" from the
+// template "nvcf-cd-channel-0", nvca/pkg/dra). Which device a claim
+// grants is in its ResourceClaim or ResourceClaimTemplate's device class,
+// which admission does not read (a read per pod create, and a template
+// another controller may create after the pod), and a workload may name
+// its claims anything. So every claim counts: keeping fabric where the pod
+// has no IMEX channel does not change what its workload can do (fabric
+// creates then fail in the driver as without the library), while hiding
+// it where the pod has one does.
+func imexClaims(pod *corev1.Pod) []string {
+	var names []string
+	for _, c := range pod.Spec.ResourceClaims {
+		names = append(names, c.Name)
+	}
+	return names
 }
 
 // gpushareIBV reports whether a pod under the library gets NCCL pointed at

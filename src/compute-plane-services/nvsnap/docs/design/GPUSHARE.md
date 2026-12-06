@@ -218,8 +218,9 @@ fabric session:
 
 1. The webhook turns fabric on for a pod whose engine spans pods (a
    multi-node flag, or a group of more than one pod; `--nnodes 1` and
-   `--node-rank 0` alone are a single-node engine's, `multiNodeEngineArg`)
-   and sets
+   `--node-rank 0` alone are a single-node engine's, `multiNodeEngineArg`),
+   and for a pod with a DRA resource claim, which may grant an IMEX channel
+   (see "IMEX and fabric handles" under Requirements and limits), and sets
    `NVSNAP_GPUSHARE_FABRIC=1` unless the container's `env` list names it;
    `nvsnap.io/gpushare-fabric` overrides the webhook's choice, and a value in
    the container's `env` list wins over both. The webhook does not read
@@ -598,6 +599,36 @@ rollback.
   `NOT_PERMITTED`), and those libraries fall back to POSIX fds.
   `NVSNAP_GPUSHARE_FABRIC=1` keeps fabric support, which multi-node NVLink
   needs; fabric-shared memory is then re-imported as fabric handles.
+  Not all code falls back: a single-pod 4-GPU TRT-LLM prefill using NCCL-EP
+  symmetric windows on GB300 hung forever with fabric hidden (every rank in
+  `cuMemMap` under `ncclCommWindowRegister`), and ran with it kept. Hiding
+  fabric changes what the workload can do, so the webhook also keeps it
+  (sets `NVSNAP_GPUSHARE_FABRIC=1`) for a pod that may hold an IMEX
+  channel: any pod with a DRA resource claim (`spec.resourceClaims`; a
+  ComputeDomain channel claim is how a pod gets an IMEX channel).
+  Admission does not read a claim's device class, so every claim counts
+  (`imexClaims` in `internal/webhook/gpushare.go`); where the pod has no
+  IMEX channel, fabric creates fail in the driver as they would without
+  the library. `nvsnap.io/gpushare-fabric: "false"` still hides fabric
+  for such a pod. A capture of a pod with fabric kept on one node:
+  - The agent's preflight does not refuse it: its check reads the pod's
+    spec (`webhook.EngineSpansPods`, `internal/agent/capture_preflight.go:142`),
+    which a resource claim does not change.
+  - A pod opted in to `nixl-pause` is refused before anything is paused:
+    the agent reads `NVSNAP_GPUSHARE_FABRIC=1` in its processes as an engine
+    that spans nodes (`nixlSpansNodes`,
+    `internal/agent/gpushare_nixl.go:377`). The workload runs on; the
+    refusal says the pod shares its GPU memory across nodes, which for a
+    one-pod engine is not the reason.
+  - Otherwise the capture runs with fabric memory in the process: the
+    shim's quiesce no longer refuses fabric imports it cannot trace to a
+    process on the node (`remote_ok`,
+    `docker/agent/gpushare/gpushare.c:1480`), and fabric-shared memory is
+    handled as described above. In-place suspend and resume of a one-pod
+    TP=4 engine with an IMEX channel and `NVSNAP_GPUSHARE_FABRIC=1` passed
+    (Validation). Unverified: a restore of such a pod into a new pod, and
+    any capture of an engine using NCCL-EP symmetric windows; either may
+    fail or be refused rather than the workload being changed.
 - Multi-node NVLink: fabric handles change across a restore, and a node must
   not release memory while another node's kernels read it. So
   `nvsnap-gpu-suspend --fabric-map DIR` (on `suspend` and `resume`, on every
