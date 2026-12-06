@@ -43,10 +43,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <link.h>
+#include <linux/kcmp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -56,6 +58,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <ucp/api/ucp.h>
@@ -195,6 +198,9 @@ enum ux_kind { K_CTX = 1, K_WORKER, K_EP, K_MEMH, K_RKEY, K_CONFIG, K_REQ };
 
 struct ux_conf_mod { char *name, *value; };
 
+/* An epoll set's entry on a worker's event fd (see ux_epoll_entries). */
+struct ux_epreg { int epfd; struct epoll_event ev; };
+
 /* Bytes the app was given and may have sent to peers (a worker's address,
  * a packed rkey), and what they are after the latest rebuild. */
 struct ux_blob { void *old; size_t old_len; void *cur; size_t cur_len; char type; };
@@ -223,6 +229,8 @@ struct ux_obj {
             int efd;                     /* the number the app polls, or -1 */
             int real_efd;                /* UCX's own number for it (efd until a rebuild) */
             int placeholder;             /* eventfd at efd while released */
+            struct ux_epreg *epr;        /* the app's epoll entries on efd, read at the release */
+            int n_epr;
             ucp_am_handler_param_t am[16];
             int n_am;
             int unknown;
@@ -324,6 +332,7 @@ static void ux_free_obj(struct ux_obj *o)
     if (o->kind == K_EP) free(o->u.e.name);
     if (o->kind == K_WORKER) {
         free(o->u.w.name);
+        free(o->u.w.epr);
         if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
     }
     for (int i = 0; i < o->n_blobs; i++) free(o->blobs[i].old), free(o->blobs[i].cur);
@@ -675,8 +684,6 @@ API unsigned ucp_worker_progress(ucp_worker_h worker)
     return n;
 }
 
-static void ux_efd_given(int fd);  /* the app's epoll sets on it are followed across rebuilds */
-
 API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
 {
     ux_enter(1);
@@ -688,7 +695,6 @@ API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
         if (o->u.w.efd < 0) o->u.w.efd = o->u.w.real_efd = *fd;
         *fd = o->u.w.efd;
         pthread_mutex_unlock(&ux_mu);
-        ux_efd_given(*fd);
     }
     ux_leave();
     return s;
@@ -1248,19 +1254,28 @@ static double ux_now(void)
  * ux_mu; ux_enter would wait for the gate). Each worker is looked up under
  * ux_mu just before its progress, as such a call may add or remove
  * objects. A callback that keeps sending keeps a request outstanding: the
- * deadline ends that as busy. */
+ * deadline ends that as busy.
+ *
+ * A worker is looked up only once no other call is inside UCX. Another
+ * thread inside may be destroying it (ucp_worker_destroy takes the record,
+ * then frees the worker), so a worker read before that check could be
+ * freed before its progress. After the check, with the gate closed, no
+ * other thread can enter (ux_enter counts itself before it looks at the
+ * gate), so the worker read stays alive through its progress. Only this
+ * thread's own callbacks can then change the records, and each worker is
+ * read again after them. */
 static int ux_drain(double deadline)
 {
     while (__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST) || __atomic_load_n(&ux_outstanding, __ATOMIC_SEQ_CST) > 0) {
         if (ux_now() > deadline) return -1;
         for (int k = 0;; k++) {
+            if (__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST)) break;  /* another thread is inside UCX */
             pthread_mutex_lock(&ux_mu);
             while (k < ux_n_objs && (ux_objs[k]->kind != K_WORKER || !ux_objs[k]->real)) k++;
             struct ux_ucpl *l = k < ux_n_objs ? ux_objs[k]->lib : NULL;
             void *w = k < ux_n_objs ? ux_objs[k]->real : NULL;
             pthread_mutex_unlock(&ux_mu);
             if (!w) break;
-            if (__atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST)) continue;  /* another thread is inside UCX */
             ux_driving = 1;
             l->worker_progress(w);
             ux_driving = 0;
@@ -1274,87 +1289,101 @@ static int ux_drain(double deadline)
  * destroy, so an eventfd takes the number at once (see close below). */
 static __thread int ux_keep_fd = -1, ux_keep_with = -1;
 
-/* The app's epoll registrations of a worker's event fd. The number stays
- * across a rebuild (dup2), but an epoll entry belongs to the file the
- * number had: the old file goes at the release, and its entries with it.
- * The rebuild adds each one again on the new file (ux_epoll_rearm).
- * ux_ep_mu is a leaf lock, not ux_mu: UCX calls epoll_ctl itself (its own
- * event sets), also from calls this library makes holding ux_mu. */
-struct ux_epreg { int epfd, fd; struct epoll_event ev; };
-static pthread_mutex_t ux_ep_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct ux_epreg *ux_epr;
-static int ux_n_epr, ux_cap_epr;
-static int ux_efds[256], ux_n_efds;  /* event fd numbers handed to the app */
-static int (*ux_real_epoll_ctl)(int, int, int, struct epoll_event *);
-
-/* ux_ep_mu held. Counts change with atomic stores: close and epoll_ctl
- * read them without the lock to skip it when there is nothing to do. */
-static void ux_ep_drop(int i)
+/* The app's epoll entries on a worker's event fd. The number stays across
+ * a release and a rebuild (a stand-in eventfd holds it while released),
+ * but an epoll entry belongs to the file the number had when it was added:
+ * when that file goes, its entries go with it. So the entries on the file
+ * at the number are read just before the file is replaced and added again
+ * on its successor: at the release (UCX's file, then the stand-in) and at
+ * the rebuild (the stand-in, then UCX's new file).
+ *
+ * They are read from /proc (each epoll set's fdinfo), not recorded from
+ * calls: an app may call epoll_ctl as a system call, as Go's runtime does,
+ * which no hook in this library sees, and a restore re-creates the entries
+ * through CRIU's own calls. kcmp(KCMP_EPOLL_TFD) tells an entry on the file
+ * at the number from one left for another file that had the number; where
+ * the kernel refuses kcmp, an entry for the number is taken as the file's. */
+static int ux_is_epoll(int fd)
 {
-    ux_epr[i] = ux_epr[ux_n_epr - 1];
-    __atomic_store_n(&ux_n_epr, ux_n_epr - 1, __ATOMIC_RELEASE);
+    char p[64], l[64];
+    snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fd/%d", fd);
+    ssize_t k = readlink(p, l, sizeof(l) - 1);
+    if (k <= 0) return 0;
+    l[k] = 0;
+    return !strcmp(l, "anon_inode:[eventpoll]");
 }
 
-static void ux_efd_given(int fd)
+/* The entries on the file now at fd, in every epoll set of the process,
+ * in *out (malloc'ed; *n of them). -1 (errno set) when /proc cannot be
+ * read: the entries cannot be known. */
+static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
 {
-    pthread_mutex_lock(&ux_ep_mu);
-    int seen = 0;
-    for (int i = 0; i < ux_n_efds && !seen; i++) seen = ux_efds[i] == fd;
-    if (!seen && ux_n_efds < 256) ux_efds[ux_n_efds] = fd, __atomic_store_n(&ux_n_efds, ux_n_efds + 1, __ATOMIC_RELEASE);
-    else if (!seen) {
-        static int said;
-        if (!said++) ux_ulog("more than 256 worker event fds: epoll sets on the others are not watched again after a rebuild");
-    }
-    pthread_mutex_unlock(&ux_ep_mu);
-}
-
-API int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev)
-{
-    if (!ux_real_epoll_ctl) *(void **)&ux_real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
-    int r = ux_real_epoll_ctl(epfd, op, fd, ev);
-    if (r || !__atomic_load_n(&ux_n_efds, __ATOMIC_ACQUIRE)) return r;
-    int save = errno;
-    pthread_mutex_lock(&ux_ep_mu);
-    int known = 0;
-    for (int i = 0; i < ux_n_efds && !known; i++) known = ux_efds[i] == fd;
-    int at = -1;
-    for (int i = 0; known && i < ux_n_epr && at < 0; i++) if (ux_epr[i].epfd == epfd && ux_epr[i].fd == fd) at = i;
-    if (known && op == EPOLL_CTL_DEL && at >= 0) ux_ep_drop(at);
-    else if (known && (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) && ev) {
-        if (at < 0 && ux_n_epr == ux_cap_epr) {
-            int cap = ux_cap_epr ? 2 * ux_cap_epr : 8;
-            struct ux_epreg *t = realloc(ux_epr, cap * sizeof(*t));
-            if (t) ux_epr = t, ux_cap_epr = cap;
+    static int said_kcmp;
+    *out = NULL;
+    *n = 0;
+    DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
+    if (!d) return -1;
+    int cap = 0, err = 0;
+    pid_t me = getpid();
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        int epfd = atoi(e->d_name);
+        if (epfd == fd || epfd == dirfd(d) || !ux_is_epoll(epfd)) continue;
+        char p[64], line[256];
+        snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fdinfo/%d", epfd);
+        FILE *f = fopen(p, "re");
+        if (!f) {
+            if (errno == ENOENT) continue;  /* closed meanwhile */
+            err = errno;
+            break;
         }
-        if (at < 0 && ux_n_epr < ux_cap_epr) at = ux_n_epr, __atomic_store_n(&ux_n_epr, ux_n_epr + 1, __ATOMIC_RELEASE);
-        if (at >= 0) ux_epr[at] = (struct ux_epreg){ epfd, fd, *ev };
+        unsigned toff = 0;  /* entries for the number fd seen so far in this set */
+        while (fgets(line, sizeof(line), f)) {
+            int tfd;
+            unsigned events;
+            unsigned long long data;
+            if (sscanf(line, "tfd: %d events: %x data: %llx", &tfd, &events, &data) != 3 || tfd != fd) continue;
+            struct kcmp_epoll_slot slot = { (unsigned)epfd, (unsigned)tfd, toff++ };
+            long same = syscall(SYS_kcmp, me, me, KCMP_EPOLL_TFD, fd, (unsigned long)&slot);
+            if (same > 0) continue;  /* another file's, left from when it had the number */
+            if (same < 0 && !said_kcmp++)
+                ux_ulog("kcmp(KCMP_EPOLL_TFD): %s: epoll entries for a worker's event fd number are taken as its file's",
+                        strerror(errno));
+            if (*n == cap) {
+                cap = cap ? 2 * cap : 4;
+                struct ux_epreg *t = realloc(*out, cap * sizeof(*t));
+                if (!t) {
+                    err = ENOMEM;
+                    break;
+                }
+                *out = t;
+            }
+            (*out)[(*n)++] = (struct ux_epreg){ epfd, { .events = events, .data.u64 = data } };
+        }
+        fclose(f);
+        if (err) break;
     }
-    pthread_mutex_unlock(&ux_ep_mu);
-    errno = save;
-    return r;
+    closedir(d);
+    if (err) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        errno = err;
+        return -1;
+    }
+    return 0;
 }
 
-/* After a rebuild put the new worker's file at efd: add the app's epoll
- * entries for efd again. An epoll set the app closed meanwhile (EBADF, or
- * a number now not an epoll set: EINVAL) is forgotten. */
-static void ux_epoll_rearm(int efd)
+/* Add the entries again on the file now at fd. One whose set the app
+ * closed meanwhile (EBADF, or a number now not an epoll set: EINVAL) is
+ * dropped; one already there (EEXIST: the file did not change) stays. */
+static void ux_epoll_add(int fd, const struct ux_epreg *e, int n)
 {
-    if (!ux_real_epoll_ctl) *(void **)&ux_real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
-    pthread_mutex_lock(&ux_ep_mu);
-    for (int i = 0; i < ux_n_epr;) {
-        struct ux_epreg *e = &ux_epr[i];
-        if (e->fd != efd) { i++; continue; }
-        struct epoll_event ev = e->ev;
-        int r = ux_real_epoll_ctl(e->epfd, EPOLL_CTL_ADD, efd, &ev);
-        if (r && errno == EEXIST) ev = e->ev, r = ux_real_epoll_ctl(e->epfd, EPOLL_CTL_MOD, efd, &ev);
-        if (r) {
-            ux_ulog("epoll set %d: could not watch the rebuilt worker's event fd %d again: %s", e->epfd, efd, strerror(errno));
-            ux_ep_drop(i);
-            continue;
-        }
-        i++;
+    for (int i = 0; i < n; i++) {
+        struct epoll_event ev = e[i].ev;
+        if (epoll_ctl(e[i].epfd, EPOLL_CTL_ADD, fd, &ev) && errno != EEXIST)
+            ux_ulog("epoll set %d: could not watch worker event fd %d again: %s", e[i].epfd, fd, strerror(errno));
     }
-    pthread_mutex_unlock(&ux_ep_mu);
 }
 
 API int close(int fd)
@@ -1362,13 +1391,6 @@ API int close(int fd)
     static int (*real_close)(int);
     if (!real_close) *(void **)&real_close = dlsym(RTLD_NEXT, "close");
     if (fd >= 0 && fd == ux_keep_fd) return dup2(ux_keep_with, fd) < 0 ? -1 : 0;
-    /* An epoll set closed: its entries go. close may run in a signal
-     * handler: only if the lock is free (an entry left goes at the rearm,
-     * which drops a set it cannot add to). */
-    if (fd >= 0 && __atomic_load_n(&ux_n_epr, __ATOMIC_ACQUIRE) && !pthread_mutex_trylock(&ux_ep_mu)) {
-        for (int i = 0; i < ux_n_epr;) if (ux_epr[i].epfd == fd) ux_ep_drop(i); else i++;
-        pthread_mutex_unlock(&ux_ep_mu);
-    }
     return real_close(fd);
 }
 
@@ -1388,20 +1410,26 @@ unsigned nvsnap_ucx_generation(void) { return __atomic_load_n(&ux_generation, __
 static int ux_quiesced;  /* held and drained by nvsnap_ucx_quiesce, nothing destroyed yet */
 static int ux_held_for_rebind;  /* rebuilt with UCX work held until peers' maps are in (remap) */
 
-int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
+/* ux_mu held: how many contexts are recorded; with any, why they cannot
+ * be released ("err ..." in reply, -1), else 0. */
+static int ux_refuse_locked(char *reply, size_t n, int *contexts)
 {
-    if (ux_released || ux_quiesced) return 0;
-    pthread_mutex_lock(&ux_mu);
-    int contexts = 0;
-    for (int k = 0; k < ux_n_objs; k++) contexts += ux_objs[k]->kind == K_CTX;
     char why[200];
-    const char *bad = contexts ? ux_unreleasable(why, sizeof(why)) : NULL;
+    *contexts = 0;
+    for (int k = 0; k < ux_n_objs; k++) *contexts += ux_objs[k]->kind == K_CTX;
+    const char *bad = *contexts ? ux_unreleasable(why, sizeof(why)) : NULL;
+    if (bad) snprintf(reply, n, "err UCX cannot be released: %s", bad);
+    return bad ? -1 : 0;
+}
+
+/* The checks "quiesce" refuses on: the records (as above) and what the
+ * loaded objects import. */
+static int ux_refuse(char *reply, size_t n, int *contexts)
+{
+    pthread_mutex_lock(&ux_mu);
+    int r = ux_refuse_locked(reply, n, contexts);
     pthread_mutex_unlock(&ux_mu);
-    if (!contexts) return 0;
-    if (bad) {
-        snprintf(reply, n, "err UCX cannot be released: %s", bad);
-        return -1;
-    }
+    if (r < 0 || !*contexts) return r;
     struct ux_audit a = { "", "" };
     dl_iterate_phdr(ux_audit_cb, &a);
     if (a.sym[0]) {
@@ -1409,6 +1437,15 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
                  a.sym);
         return -1;
     }
+    return 0;
+}
+
+int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
+{
+    if (ux_released || ux_quiesced) return 0;
+    int contexts;
+    if (ux_refuse(reply, n, &contexts) < 0) return -1;
+    if (!contexts) return 0;
     /* New work waits from here; the app's threads still run, and free the
      * requests they hold. */
     __atomic_store_n(&ux_closed, 1, __ATOMIC_SEQ_CST);
@@ -1416,6 +1453,15 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
         ux_open_gate();
         snprintf(reply, n, "err busy (UCX: %d call(s) in progress, %d request(s) not freed by the app)",
                  __atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST), __atomic_load_n(&ux_outstanding, __ATOMIC_SEQ_CST));
+        return -1;
+    }
+    /* The drain ran the app's completion callbacks, and calls made before
+     * the gate closed have returned: either may have made what cannot be
+     * released (memory UCX allocates, a worker on the app's event fd, a
+     * library importing a call not handled) after the checks above. Check
+     * again, now that nothing more can be made until the gate opens. */
+    if (ux_refuse(reply, n, &contexts) < 0) {
+        ux_open_gate();
         return -1;
     }
     ux_quiesced = 1;
@@ -1438,8 +1484,28 @@ int nvsnap_ucx_release(char *reply, size_t n)
     if (!ux_quiesced && nvsnap_ucx_quiesce(reply, n, 2000) < 0) return -1;
     pthread_mutex_lock(&ux_mu);
     int contexts = 0, workers = 0, eps = 0, memhs = 0, rkeys = 0;
+    /* Nothing is destroyed until all is known to be made again: the
+     * records were checked after the drain, and checking them again here
+     * costs nothing. An app's epoll entries on a worker's event fd must be
+     * read now, while UCX's file is still at its number. A refusal leaves
+     * UCX held, as the quiesce left it, and the "resume" that rolls the
+     * capture back lets it run. */
+    if (ux_refuse_locked(reply, n, &contexts) < 0) {
+        pthread_mutex_unlock(&ux_mu);
+        return -1;
+    }
+    for (int k = 0; contexts && k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_WORKER || !o->real || o->u.w.efd < 0) continue;
+        free(o->u.w.epr);
+        if (ux_epoll_entries(o->u.w.efd, &o->u.w.epr, &o->u.w.n_epr) < 0) {
+            snprintf(reply, n, "err UCX cannot be released: this process's epoll sets cannot be read (%s): the "
+                     "app's watch on a UCX worker's event fd would be lost", strerror(errno));
+            pthread_mutex_unlock(&ux_mu);
+            return -1;
+        }
+    }
     for (int k = 0; k < ux_n_objs; k++) {
-        contexts += ux_objs[k]->kind == K_CTX;
         workers += ux_objs[k]->kind == K_WORKER;
         eps += ux_objs[k]->kind == K_EP && !ux_objs[k]->dead;
         memhs += ux_objs[k]->kind == K_MEMH;
@@ -1489,6 +1555,9 @@ int nvsnap_ucx_release(char *reply, size_t n)
         o->lib->worker_destroy(o->real);
         ux_keep_fd = ux_keep_with = -1;
         o->real = NULL;
+        /* The stand-in is at efd now: the app's epoll sets watch it (and
+         * CRIU saves them so), until the rebuild moves them on. */
+        if (o->u.w.efd >= 0) ux_epoll_add(o->u.w.efd, o->u.w.epr, o->u.w.n_epr);
     }
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_CTX && ux_objs[k]->real) {
@@ -1529,6 +1598,19 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
     if (s == UCS_OK && o->u.w.efd >= 0) {
         int fd;
         if ((s = o->lib->worker_get_efd(o->real, &fd)) == UCS_OK) {
+            /* The app's epoll entries on the stand-in, as they are now: made
+             * at the release, by the app while released (by any call), or by
+             * CRIU's restore. If they cannot be read, the release's. */
+            struct ux_epreg *now;
+            int nn;
+            if (ux_epoll_entries(o->u.w.efd, &now, &nn) == 0) {
+                free(o->u.w.epr);
+                o->u.w.epr = now;
+                o->u.w.n_epr = nn;
+            } else {
+                ux_ulog("epoll sets cannot be read (%s): watching worker event fd %d again as at the release",
+                        strerror(errno), o->u.w.efd);
+            }
             uint64_t wake = 1;
             if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &wake, sizeof(wake)) < 0) {}  /* wake a poll */
             o->u.w.real_efd = fd;
@@ -1538,7 +1620,10 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             /* UCX keeps polling fd; the app polls efd: the same file now.
              * The app's epoll sets watch it again (the signal after the
              * rebuild then wakes them). */
-            if (s == UCS_OK) ux_epoll_rearm(o->u.w.efd);
+            if (s == UCS_OK) ux_epoll_add(o->u.w.efd, o->u.w.epr, o->u.w.n_epr);
+            free(o->u.w.epr);
+            o->u.w.epr = NULL;
+            o->u.w.n_epr = 0;
         }
     }
     return s;

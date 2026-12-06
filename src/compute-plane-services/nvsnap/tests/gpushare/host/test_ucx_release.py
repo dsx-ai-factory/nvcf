@@ -39,6 +39,14 @@ worker's control socket. It checks that
     destroyed;
   * memory mapped with ALLOCATE, or a ucp_* import the library does not
     handle, refuses "quiesce" with the reason, with nothing destroyed.
+  * memory a completion callback maps with ALLOCATE during the drain
+    refuses "quiesce" too (the checks run again after the drain), and
+    "release" then destroys nothing;
+  * a worker another thread destroys while the drain looks workers up is
+    not progressed after it is freed;
+  * an app's epoll set on a worker's event fd wakes after a rebuild also
+    when it was added by the raw epoll_ctl system call (as Go's runtime
+    adds it), before the release or while released.
 
 Run: python3 -I tests/gpushare/host/test_ucx_release.py
 (CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
@@ -90,6 +98,7 @@ int stub_live[8];   /* by kind: 1 ctx 2 worker 3 ep 4 memh 5 rkey 6 request */
 int stub_uaf;       /* calls on a destroyed object */
 int stub_efd = -1;  /* the live worker's event fd */
 int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREACHABLE) */
+int stub_signals;  /* ucp_worker_signal calls that reached UCX */
 
 static struct o *mk(int kind)
 {
@@ -168,6 +177,7 @@ ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR
 ucs_status_t ucp_worker_signal(ucp_worker_h w)
 {
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    stub_signals++;
     uint64_t one = 1;
     return write(((struct o *)w)->fd, &one, sizeof(one)) == sizeof(one) ? UCS_OK : UCS_ERR_IO_ERROR;
 }
@@ -290,6 +300,29 @@ static void resend(void *req, ucs_status_t st, void *data)
     ucp_request_free(req);
 }
 
+/* As a completion callback may do: map memory UCX allocates (4 KiB). */
+static int cb_map_status = -1;
+static ucp_mem_h cb_memh;
+static void map_from_cb(void *req, ucs_status_t st, void *data)
+{
+    (void)st; (void)data;
+    ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH | UCP_MEM_MAP_PARAM_FIELD_FLAGS,
+                                .length = 4096, .flags = UCP_MEM_MAP_ALLOCATE };
+    cb_map_status = ucp_mem_map(ctx, &mp, &cb_memh);
+    ucp_request_free(req);
+}
+
+/* For the race worker: destroy the worker (on its own thread), and does a
+ * ucp call reach UCX now (the gate is open)? */
+void race_destroy(void) { ucp_worker_destroy(w); w = NULL; }
+int race_gate_open(void)
+{
+    extern int stub_signals;
+    int before = stub_signals;
+    ucp_worker_signal(w);
+    return stub_signals != before;
+}
+
 static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
 {
     ucp_ep_params_t ep_p = { .field_mask = 0 };
@@ -337,7 +370,13 @@ int plugin(char c, char *out, size_t n)
                                                   UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = resend };
         ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
         s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
-    } else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
+    } else if (c == 'M') {                                          /* a put whose callback maps UCX-allocated memory */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_USER_DATA |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = map_from_cb };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
+    else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'e') {                                            /* is efd the live worker's event fd? */
@@ -354,6 +393,10 @@ int plugin(char c, char *out, size_t n)
         struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
         epfd = epoll_create1(EPOLL_CLOEXEC);
         s = epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev);
+    } else if (c == 'S') {                                          /* the same, by the raw system call (as Go's runtime) */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        if (epfd < 0) epfd = epoll_create1(EPOLL_CLOEXEC);
+        s = syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, efd, &ev);
     } else if (c == 'W') {                                          /* signal the worker: does the epoll set wake? */
         struct epoll_event ev = { 0 };
         uint64_t v;
@@ -393,6 +436,116 @@ int main(int argc, char **argv)
 }
 """
 
+# The worker, with the preloaded library's pthread_mutex_lock and _unlock
+# passing through it first (an executable's exported definitions come
+# first), to hold a ucp_worker_destroy on its own thread at the moment
+# quiesce's drain has looked a worker up, as a scheduler may:
+#   'D' starts a thread that destroys the worker. It is inside UCX (counted)
+#   and waits, before it takes the library's record lock, until a thread
+#   unlocks that lock with the gate closed (the drain has just read a
+#   worker), or 0.5 s. The drain thread then waits until the destroy is done.
+#   'F' prints whether that moment came (1) or the destroy went on alone (0).
+WORKER_RACE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <time.h>
+static int (*real_lock)(pthread_mutex_t *), (*real_unlock)(pthread_mutex_t *);
+static pthread_t destroyer;
+static int armed;              /* 1 destroyer's next lock waits; 2 waiting; 3 done */
+static pthread_mutex_t *held;  /* the lock the destroyer waits to take */
+static sem_t go, done;
+static __thread int probing;
+static int fired;
+static void (*destroy)(void);
+static int (*gate_open)(void);
+
+static void deadline(struct timespec *t, long ms)
+{
+    clock_gettime(CLOCK_REALTIME, t);
+    t->tv_nsec += ms * 1000000L;
+    t->tv_sec += t->tv_nsec / 1000000000L;
+    t->tv_nsec %= 1000000000L;
+}
+
+int pthread_mutex_lock(pthread_mutex_t *x)
+{
+    if (!real_lock) *(void **)&real_lock = dlsym(RTLD_NEXT, "pthread_mutex_lock");
+    if (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 1 && pthread_equal(pthread_self(), destroyer)) {
+        struct timespec t;
+        held = x;
+        __atomic_store_n(&armed, 2, __ATOMIC_SEQ_CST);
+        deadline(&t, 500);
+        sem_timedwait(&go, &t);
+        int two = 2;
+        __atomic_compare_exchange_n(&armed, &two, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);  /* timed out: not fired */
+    }
+    return real_lock(x);
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *x)
+{
+    if (!real_unlock) *(void **)&real_unlock = dlsym(RTLD_NEXT, "pthread_mutex_unlock");
+    int r = real_unlock(x);
+    if (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 2 && x == held && !probing &&
+        !pthread_equal(pthread_self(), destroyer)) {
+        probing = 1;
+        int open = gate_open();
+        probing = 0;
+        int two = 2;
+        if (!open && __atomic_compare_exchange_n(&armed, &two, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            struct timespec t;
+            fired = 1;
+            sem_post(&go);
+            deadline(&t, 5000);
+            sem_timedwait(&done, &t);
+        }
+    }
+    return r;
+}
+
+static void *destroyer_main(void *a)
+{
+    (void)a;
+    destroy();
+    sem_post(&done);
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    void *pl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!pl) { printf("no plugin: %s\n", dlerror()); return 1; }
+    int (*plugin)(char, char *, size_t) = (int (*)(char, char *, size_t))dlsym(pl, "plugin");
+    *(void **)&destroy = dlsym(pl, "race_destroy");
+    *(void **)&gate_open = dlsym(pl, "race_gate_open");
+    void *u = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
+    int *live = (int *)dlsym(u, "stub_live"), *uaf = (int *)dlsym(u, "stub_uaf");
+    sem_init(&go, 0, 0);
+    sem_init(&done, 0, 0);
+    printf("ready\n");
+    fflush(stdout);
+    char c, out[64];
+    (void)argc;
+    while (scanf(" %c", &c) == 1) {
+        if (c == 'D') {
+            __atomic_store_n(&armed, 1, __ATOMIC_SEQ_CST);
+            pthread_create(&destroyer, NULL, destroyer_main, NULL);
+            while (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 1) sched_yield();  /* inside UCX, waiting */
+            snprintf(out, sizeof(out), "0");
+        } else if (c == 'F') {
+            pthread_join(destroyer, NULL);
+            snprintf(out, sizeof(out), "%d", fired);
+        } else plugin(c, out, sizeof(out));
+        printf("%s live=%d,%d,%d,%d,%d,%d uaf=%d\n", out, live[1], live[2], live[3], live[4], live[5], live[6], *uaf);
+        fflush(stdout);
+    }
+    return 0;
+}
+"""
+
 # A plugin that also sends tagged messages: a call the library does not handle.
 PLUGIN_TAG = PLUGIN + r"""
 int tag_send(ucp_ep_h e) { return (int)(intptr_t)ucp_tag_send_nbx(e, buf, 1, 0, NULL); }
@@ -414,7 +567,7 @@ class UcxRelease(unittest.TestCase):
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
         for name, text in (("stub.c", STUB + CUDA_RETAIN), ("ucp.c", UCP), ("plugin.c", PLUGIN), ("plugin-tag.c", PLUGIN_TAG),
-                           ("worker.c", WORKER)):
+                           ("worker.c", WORKER), ("worker-race.c", WORKER_RACE)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
@@ -423,6 +576,7 @@ class UcxRelease(unittest.TestCase):
             cc("-shared", "-fPIC", "-o", os.path.join(t, p + ".so"), os.path.join(t, p + ".c"), "-L" + t,
                "-l:libucp-x.so", "-Wl,-rpath," + t)
         cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
+        cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
            "-o", os.path.join(t, "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
         for f in os.listdir(t):
@@ -432,10 +586,10 @@ class UcxRelease(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, plugin="plugin.so"):
+    def start(self, plugin="plugin.so", worker="worker"):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
                    LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
-        self.w = subprocess.Popen([os.path.join(self.tmp, "worker"), os.path.join(self.tmp, plugin),
+        self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
                                    os.path.join(self.tmp, "libucp-x.so")], env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.w.wait)
@@ -602,6 +756,57 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(rep, "ok quiesced")
         self.assertEqual(self.do("k"), "100 live=1,1,1,1,1,0 uaf=0")  # one callback, its put went through
         self.cycle()  # the release and rebuild go on from that quiesce
+
+    def test_an_epoll_set_added_by_the_raw_syscall_wakes_after_a_rebuild(self):
+        # Go's runtime calls epoll_ctl as a system call, not through libc:
+        # no hook sees it. The set must still watch the rebuilt worker.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("S"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the raw-syscall epoll set missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+
+    def test_an_epoll_set_added_while_released_wakes_after_the_rebuild(self):
+        # The app adds the event fd (the stand-in, then) to its epoll set
+        # between the release and the rebuild, by the raw system call.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("S"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "an epoll entry made while released was lost")
+
+    def test_memory_a_callback_allocates_during_the_drain_refuses(self):
+        # The refusal checks ran before the drain; the drain runs the app's
+        # completion callback, which maps 4 KiB UCX allocates. A release
+        # would unmap it with nothing to preserve its contents: refuse.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("M"), "0 live=1,1,1,1,1,1 uaf=0")  # a request outstanding
+        rep = self.ctl("quiesce")
+        self.assertEqual(self.do("m"), "0 live=1,1,1,2,1,0 uaf=0")  # the callback ran and mapped it
+        self.assertTrue(rep.startswith("err UCX cannot be released: UCX memory was mapped with ALLOCATE"), rep)
+        self.assertTrue(self.ctl("release").startswith("err"))      # nothing destroyed
+        self.assertEqual(self.do("p"), "0 live=1,1,1,2,1,0 uaf=0")  # the app runs on
+
+    def test_a_worker_destroyed_while_the_drain_looks_it_up_is_not_progressed(self):
+        # Another thread, already inside UCX when the gate closes, destroys
+        # the worker just after the drain read it from the records. The
+        # drain must not then progress the freed worker.
+        self.start(worker="worker-race")
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("c"), "0 live=1,1,0,1,0,0 uaf=0")  # no endpoint on it
+        self.assertEqual(self.do("D"), "0 live=1,1,0,1,0,0 uaf=0")  # the destroy waits, inside UCX
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.do("F")
+        self.assertEqual(self.do("s"), "0 live=1,0,0,1,0,0 uaf=0", "the drain progressed a destroyed worker")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_allocated_memory_refuses(self):
         self.start()

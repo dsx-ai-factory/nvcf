@@ -578,7 +578,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   2 s). The drain progresses the workers on the control thread; a
   completion callback UCX runs from that progress may call UCX again (send
   the next message, free its request) and is not held, as the control
-  thread never waits on the gate it closed. Nothing is destroyed: the RDMA check leaves UCX's own device files
+  thread never waits on the gate it closed. The refusal checks run again
+  after the drain, as such a callback may make what cannot be released
+  (memory UCX allocates), and `release` checks once more before it
+  destroys anything. A worker is progressed only once no other thread is
+  inside UCX, so none can be destroying it. Nothing is destroyed: the RDMA check leaves UCX's own device files
   out (those opened while UCX made a context or worker), as it does
   NCCL's, and a quiesce that goes no further (refused later, given up,
   `resume`, or the launch lease running out) lets UCX work run on as it
@@ -590,9 +594,14 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   made again, on the NICs the process now has. New UCX work keeps waiting
   until `remap` (with the exchange file) or `resume`. A worker's event fd
   keeps its number; an app waiting on it is woken. An epoll entry belongs
-  to the file, not the number, so the library records the app's
-  `epoll_ctl` calls on a worker's event fd and adds each entry again on
-  the rebuilt worker's file (an epoll set the app closed is dropped).
+  to the file, not the number, so the library reads the entries on a
+  worker's event fd from `/proc/self/fdinfo` of every epoll set (checked
+  with `kcmp(KCMP_EPOLL_TFD)`) and adds them again on the file that takes
+  the number: at `release` on the stand-in eventfd, at `load` on the
+  rebuilt worker's file. Reading, not recording `epoll_ctl` calls, finds
+  entries made by a raw system call (as Go's runtime makes them), while
+  released, or by CRIU's restore. When the epoll sets cannot be read,
+  `release` refuses.
 - **Clone semantics:** endpoints and rkeys from before are not made again
   unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
