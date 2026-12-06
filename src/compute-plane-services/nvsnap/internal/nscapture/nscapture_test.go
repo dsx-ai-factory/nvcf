@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func TestMembersExcludesPlatformAndTerminalPods(t *testing.T) {
+	c := DefaultConfig()
+	pods := append(shapes[0].pods("sr-a", "1"), platformPods("sr-a")...)
+	done := newPod("sr-a", "job-x", ownedBy("batch/v1", "Job", "job"))
+	done.Status.Phase = corev1.PodSucceeded
+	evicted := newPod("sr-a", "worker-old", ownedBy("apps/v1", "StatefulSet", "worker"))
+	evicted.Status.Phase = corev1.PodFailed
+	deleting := newPod("sr-a", "worker-gone", ownedBy("apps/v1", "StatefulSet", "worker"))
+	deleting.DeletionTimestamp = &metav1.Time{Time: t0}
+	optOut := newPod("sr-a", "scraper", label(ExcludeLabel, "true"))
+	worker := newPod("sr-b", "nvcf-worker", func(p *corev1.Pod) {
+		p.Spec.Containers[0].Name = "llm-worker"
+		p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "INSTANCE_ID", Value: "i"})
+	})
+	pods = append(pods, *done, *evicted, *deleting, *optOut, *worker)
+	m := c.Members(pods)
+	var names []string
+	for _, p := range m.Members {
+		names = append(names, p.Name)
+	}
+	if got := strings.Join(names, ","); got != "etcd-0,worker-0,worker-1" {
+		t.Fatalf("members = %s", got)
+	}
+	if len(m.Excluded) != 5 || m.GPU != 2 {
+		t.Fatalf("excluded %d (want utils, smb, infra, scraper, worker), gpu %d", len(m.Excluded), m.GPU)
+	}
+}
+
+func TestExcludeSelectorIsConfigurable(t *testing.T) {
+	c := DefaultConfig()
+	c.Exclude.Selector = "app=sidecar"
+	if !c.Exclude.Excluded(newPod("ns", "x", label("app", "sidecar"))) || c.Exclude.Excluded(newPod("ns", "y", label("app", "worker"))) {
+		t.Fatal("selector exclude")
+	}
+	c.Exclude = ExcludeRules{}
+	if c.Exclude.Excluded(newPod("sr-a", "utils")) {
+		t.Fatal("an empty rule set excludes nothing")
+	}
+}
+
+func TestQualifies(t *testing.T) {
+	c := DefaultConfig()
+	m := c.Members(shapes[0].pods("sr-a", "1"))
+	if s, ok := c.Qualifies(fnLabels, m); !ok || s != "function-version/fv-123" {
+		t.Fatalf("scope %q %v", s, ok)
+	}
+	if _, ok := c.Qualifies(map[string]string{"function-id": "f"}, m); ok {
+		t.Fatal("the function id is not a scope: it would mix versions")
+	}
+	if _, ok := c.Qualifies(fnLabels, c.Members(deref(etcd("sr-a")))); ok {
+		t.Fatal("a namespace without GPU members is not a unit")
+	}
+}
+
+// Every controller shape: two deploys of one function version, in
+// different namespaces with different random suffixes and template
+// hashes, give every member the same slot.
+func TestSlotsIdenticalAcrossDeploys(t *testing.T) {
+	c := DefaultConfig()
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			a, err := c.Plan("sr-aaa", fnLabels, sh.pods("sr-aaa", "1"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := c.Plan("sr-bbb", fnLabels, sh.pods("sr-bbb", "2"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Members) != sh.members {
+				t.Fatalf("%d members, want %d", len(a.Members), sh.members)
+			}
+			if DescribeSlots(a.Slots()) != DescribeSlots(b.Slots()) {
+				t.Fatalf("slots differ between deploys:\n%s\n%s", DescribeSlots(a.Slots()), DescribeSlots(b.Slots()))
+			}
+			idx := 0
+			for _, s := range a.Slots() {
+				if !s.Pool() {
+					idx++
+				}
+				if strings.Contains(s.Name, "sr-aaa") {
+					t.Fatalf("slot %s carries the namespace", s)
+				}
+			}
+			if idx != sh.indexed {
+				t.Fatalf("%d indexed slots, want %d: %s", idx, sh.indexed, DescribeSlots(a.Slots()))
+			}
+		})
+	}
+}
+
+func TestSlotParts(t *testing.T) {
+	c := DefaultConfig()
+	rs := newPod("ns", "frontend-5d8f-abcde", ownedBy("apps/v1", "ReplicaSet", "frontend-5d8f"), label("pod-template-hash", "5d8f"), stamped())
+	s, err := c.SlotOf(rs)
+	if err != nil || s.Group != "apps" || s.Kind != "ReplicaSet" || s.Name != "frontend" || !s.Pool() {
+		t.Fatalf("replicaset slot %+v %v", s, err)
+	}
+	grove := newPod("ns", "dsv-0-decode-4567", ownedBy("grove.io/v1alpha1", "PodClique", "dsv-0-decode"), label("grove.io/podclique-pod-index", "3"), stamped())
+	if s, _ := c.SlotOf(grove); s.Index != "3" || s.Group != "grove.io" || s.Name != "dsv-0-decode" {
+		t.Fatalf("grove slot %+v: the random digit suffix must never be read as an index", s)
+	}
+	sts := newPod("ns", "w-12", ownedBy("apps/v1", "StatefulSet", "w"), label("statefulset.kubernetes.io/pod-name", "w-12"), stamped())
+	if s, _ := c.SlotOf(sts); s.Index != "12" {
+		t.Fatalf("pod-name label ordinal: %+v", s)
+	}
+	embedded := newPod("sr-x-1", "e", ownedBy("apps/v1", "StatefulSet", "sr-x-1-etcd"), stamped())
+	if s, _ := c.SlotOf(embedded); s.Name != "{ns}-etcd" {
+		t.Fatalf("namespace in the controller name: %+v", s)
+	}
+	if s, _ := c.SlotOf(newPod("sr-x", "e", ownedBy("apps/v1", "StatefulSet", "sr-xy-etcd"), stamped())); s.Name != "sr-xy-etcd" {
+		t.Fatalf("only whole segments are the namespace: %+v", s)
+	}
+	if _, err := c.SlotOf(newPod("ns", "bare", stamped())); !errors.Is(err, ErrNoController) {
+		t.Fatalf("bare pod: %v", err)
+	}
+	if _, err := c.SlotOf(newPod("ns", "x", ownedBy("apps/v1", "StatefulSet", "w"))); !errors.Is(err, ErrNoFingerprint) {
+		t.Fatalf("unstamped pod: %v", err)
+	}
+	round, err := ParseSlot(s.String())
+	if err != nil || round != s {
+		t.Fatalf("round trip %v %v", round, err)
+	}
+}
+
+func TestFingerprintIsOfTheProcessNotThePlacement(t *testing.T) {
+	a := newPod("ns-a", "x", gpu(8))
+	b := newPod("ns-b", "y", gpu(8))
+	b.Spec.NodeName = "node-7"
+	b.Spec.Containers[0].Env[0].Value = "per-pod value"
+	if Fingerprint(&a.Spec) != Fingerprint(&b.Spec) {
+		t.Fatal("node and env values must not change the fingerprint")
+	}
+	c := newPod("ns", "z", gpu(8), image("registry.example/engine:2.0"))
+	d := newPod("ns", "z", gpu(4))
+	e := newPod("ns", "z", gpu(8))
+	e.Spec.Containers[0].Env = append(e.Spec.Containers[0].Env, corev1.EnvVar{Name: "NEW_SETTING"})
+	for _, p := range []*corev1.Pod{c, d, e} {
+		if Fingerprint(&p.Spec) == Fingerprint(&a.Spec) {
+			t.Fatalf("image, resources and env names are the process: %v", p.Spec.Containers[0])
+		}
+	}
+}
+
+func TestPlanRefusals(t *testing.T) {
+	c := DefaultConfig()
+	pods := shapes[0].pods("sr-a", "1")
+	bare := newPod("sr-a", "bare", stamped(), warmSince(t0, true))
+	_, err := c.Plan("sr-a", fnLabels, append(pods, *bare), nil)
+	var r *Refusal
+	if !errors.As(err, &r) || r.Reason != ReasonNoController || r.Class() != Structural {
+		t.Fatalf("a member without a controller: %v", err)
+	}
+	job := newPod("sr-a", "job", ownedBy("batch/v1", "Job", "job"), stamped(), warmSince(t0, true))
+	if _, err := c.Plan("sr-a", fnLabels, append(pods, *job), nil); !errors.As(err, &r) || r.Reason != ReasonNoScale {
+		t.Fatalf("a controller without /scale: %v", err)
+	}
+	unstamped := shapes[0].pods("sr-a", "1")
+	delete(unstamped[0].Annotations, FingerprintAnnotation)
+	if _, err := c.Plan("sr-a", fnLabels, unstamped, nil); !errors.As(err, &r) || r.Reason != ReasonNoFingerprint || r.Class() != Transient {
+		t.Fatalf("a member admitted before namespace capture: %v", err)
+	}
+	if _, err := c.Plan("sr-a", nil, pods, nil); !errors.Is(err, ErrNotQualified) {
+		t.Fatalf("no scope: %v", err)
+	}
+}
+
+func TestPlanLeaderAndControllers(t *testing.T) {
+	c := DefaultConfig()
+	p, err := c.Plan("sr-a", fnLabels, append(shapes[0].pods("sr-a", "1"), platformPods("sr-a")...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The leader is the lowest slot, whatever its role or GPU.
+	if p.Leader().Name != "etcd-0" {
+		t.Fatalf("leader %s", p.Leader().Name)
+	}
+	if p.Controllers["apps/StatefulSet/worker"] != 2 || p.Controllers["apps/StatefulSet/etcd"] != 1 {
+		t.Fatalf("controllers %v", p.Controllers)
+	}
+	if p.EdgeKnown || len(p.Edge) != 3 {
+		t.Fatalf("no edge Service: every member is the edge, got %d known=%v", len(p.Edge), p.EdgeKnown)
+	}
+}
+
+func TestWarm(t *testing.T) {
+	now := t0.Add(10 * time.Minute)
+	ready := newPod("ns", "a", warmSince(now.Add(-2*time.Minute), false)) // held: only ContainersReady
+	if ok, _, why := Warm([]*corev1.Pod{ready}, now, time.Minute); !ok {
+		t.Fatalf("a held pod whose containers are ready is warm: %s", why)
+	}
+	recent := newPod("ns", "b", warmSince(now.Add(-30*time.Second), true))
+	if ok, at, _ := Warm([]*corev1.Pod{ready, recent}, now, time.Minute); ok || !at.Equal(now.Add(30*time.Second)) {
+		t.Fatalf("warm for 30s of 60s: ok=%v at=%v", ok, at)
+	}
+	restarted := newPod("ns", "c", warmSince(now.Add(-time.Hour), true))
+	restarted.Status.ContainerStatuses[0].RestartCount = 1
+	if ok, _, why := Warm([]*corev1.Pod{restarted}, now, time.Minute); ok || !strings.Contains(why, "restarted") {
+		t.Fatalf("restarted: %v %s", ok, why)
+	}
+	pending := newPod("ns", "d")
+	pending.Status.Phase = corev1.PodPending
+	if ok, _, _ := Warm([]*corev1.Pod{pending}, now, time.Minute); ok {
+		t.Fatal("pending")
+	}
+	notStarted := newPod("ns", "e", warmSince(now.Add(-time.Hour), true))
+	no := false
+	notStarted.Status.ContainerStatuses[0].Started = &no
+	if ok, _, _ := Warm([]*corev1.Pod{notStarted}, now, time.Minute); ok {
+		t.Fatal("not started")
+	}
+}
+
+func TestOrderedStart(t *testing.T) {
+	// OrderedReady StatefulSet: worker-1 is created once worker-0 is Ready.
+	w0 := newPod("ns", "worker-0", created(t0), warmSince(t0.Add(3*time.Minute), true))
+	w1 := newPod("ns", "worker-1", created(t0.Add(3*time.Minute)), warmSince(t0.Add(6*time.Minute), true))
+	if ok, d := OrderedStart([]*corev1.Pod{w0, w1}); !ok || !strings.Contains(d, "worker-1") {
+		t.Fatalf("OrderedReady: %v %s", ok, d)
+	}
+	// Parallel: every pod created before any was Ready.
+	p0 := newPod("ns", "worker-0", created(t0), warmSince(t0.Add(3*time.Minute), true))
+	p1 := newPod("ns", "worker-1", created(t0.Add(time.Second)), warmSince(t0.Add(4*time.Minute), true))
+	e := newPod("ns", "etcd-0", created(t0), warmSince(t0.Add(5*time.Second), true))
+	if ok, d := OrderedStart([]*corev1.Pod{p0, p1, e}); !ok {
+		_ = d
+	} else {
+		t.Fatalf("parallel start read as ordered: %s", d)
+	}
+	// LWS LeaderReady: the workers' StatefulSet appears once the leader
+	// is Ready, a different controller.
+	leader := newPod("ns", "lws-0", created(t0), warmSince(t0.Add(2*time.Minute), true))
+	worker := newPod("ns", "lws-0-1", created(t0.Add(2*time.Minute+time.Second)), warmSince(t0.Add(4*time.Minute), true))
+	if ok, _ := OrderedStart([]*corev1.Pod{leader, worker}); !ok {
+		t.Fatal("LeaderReady")
+	}
+	// A held edge is not Ready: what starts after its containers are
+	// ready does not wait on it.
+	edge := newPod("ns", "frontend", created(t0), warmSince(t0.Add(time.Minute), false))
+	late := newPod("ns", "w", created(t0.Add(2*time.Minute)), warmSince(t0.Add(4*time.Minute), true))
+	if ok, d := OrderedStart([]*corev1.Pod{edge, late}); ok {
+		t.Fatalf("held edge: %s", d)
+	}
+}
+
+func TestEdge(t *testing.T) {
+	c := DefaultConfig()
+	c.EdgeServiceSelector = "nvcf.nvidia.com/ingress=true"
+	pods := shapes[1].pods("sr-a", "1")
+	svcs := []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "frontend", Labels: map[string]string{"nvcf.nvidia.com/ingress": "true"}},
+			Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}, ClusterIP: "172.20.0.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "decode"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "decode"}, ClusterIP: "172.20.0.11"}},
+	}
+	p, err := c.Plan("sr-a", fnLabels, pods, svcs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.EdgeKnown || len(p.Edge) != 1 || !strings.Contains(p.Edge[0].Name, "frontend") {
+		t.Fatalf("edge %v known=%v", p.Edge, p.EdgeKnown)
+	}
+	if e, known := c.IsEdge(&pods[2], svcs); e || !known {
+		t.Fatal("a decode pod is not the edge")
+	}
+	if e, known := c.IsEdge(&pods[0], svcs); !e || !known {
+		t.Fatal("the frontend is the edge at admission, by the Service's selector")
+	}
+	c.EdgeServiceSelector = ""
+	if _, known := c.IsEdge(&pods[0], svcs); known {
+		t.Fatal("no selector: edge unknown")
+	}
+}
+
+func TestEdgeDependency(t *testing.T) {
+	now := t0.Add(time.Hour)
+	edge := newPod("ns", "frontend", warmSince(now.Add(-10*time.Minute), false))
+	waiting := newPod("ns", "w")
+	waiting.Status.Phase = corev1.PodPending
+	if who, ok := EdgeDependency([]*corev1.Pod{edge, waiting}, []*corev1.Pod{edge}, now, 5*time.Minute); !ok || who != "w" {
+		t.Fatalf("a member pending 10 min after the edge is ready waits on it: %v %s", ok, who)
+	}
+	if _, ok := EdgeDependency([]*corev1.Pod{edge, waiting}, []*corev1.Pod{edge}, now, 15*time.Minute); ok {
+		t.Fatal("within the wait")
+	}
+	up := newPod("ns", "w", warmSince(now, true))
+	if _, ok := EdgeDependency([]*corev1.Pod{edge, up}, []*corev1.Pod{edge}, now, 5*time.Minute); ok {
+		t.Fatal("every member started")
+	}
+}
+
+func TestMemberAddrs(t *testing.T) {
+	a := newPod("ns", "a", label("app", "etcd"), ip("10.0.0.1"))
+	b := newPod("ns", "b", label("app", "fe"), ip("10.0.0.2"))
+	scraper := newPod("ns", "scraper", label("app", "fe"), ip("10.0.0.9"))
+	svcs := []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "etcd"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "etcd"}, ClusterIP: "172.20.0.5"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "fe"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "fe"}, ClusterIP: "172.20.0.6"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "hl"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "etcd"}, ClusterIP: corev1.ClusterIPNone}},
+	}
+	got := MemberAddrs([]*corev1.Pod{a, b}, deref(a, b, scraper), svcs)
+	if strings.Join(got, ",") != "10.0.0.1,10.0.0.2,172.20.0.5" {
+		t.Fatalf("addrs %v: a Service that also leads to a non-member is not a member address", got)
+	}
+}
+
+func TestActiveInbound(t *testing.T) {
+	members := []string{"10.0.0.1", "172.20.0.5"}
+	before := []Conn{
+		{Local: "10.0.0.2:8000", Remote: "10.9.9.9:5555", Inbound: true, BytesReceived: 100},
+		{Local: "10.0.0.2:8000", Remote: "10.0.0.1:4444", Inbound: true, BytesReceived: 100},
+		{Local: "10.0.0.2:8000", Remote: "10.9.9.8:5555", Inbound: true, BytesReceived: 100},
+	}
+	after := []Conn{
+		{Local: "10.0.0.2:8000", Remote: "10.9.9.9:5555", Inbound: true, BytesReceived: 180},   // traffic from outside
+		{Local: "10.0.0.2:8000", Remote: "10.0.0.1:4444", Inbound: true, BytesReceived: 900},   // a member
+		{Local: "10.0.0.2:8000", Remote: "10.9.9.8:5555", Inbound: true, BytesReceived: 100},   // idle (a scraper's keepalive)
+		{Local: "10.0.0.2:40000", Remote: "10.9.9.7:443", Inbound: false, BytesReceived: 5000}, // outbound
+		{Local: "127.0.0.1:8000", Remote: "127.0.0.1:5000", Inbound: true, BytesReceived: 50},  // loopback
+	}
+	got := ActiveInbound(before, after, members)
+	if len(got) != 1 || got[0].Remote != "10.9.9.9:5555" {
+		t.Fatalf("active inbound %v", got)
+	}
+	queued := []Conn{{Local: "10.0.0.2:8000", Remote: "10.9.9.8:5555", Inbound: true, BytesReceived: 100, RecvQ: 12}}
+	if len(ActiveInbound(before, queued, members)) != 1 {
+		t.Fatal("unread data is traffic")
+	}
+}
+
+func TestClassesAndStickyKey(t *testing.T) {
+	for reason, want := range map[string]Class{ReasonNoController: Structural, ReasonTransport: Structural,
+		ReasonEdgeNotHeld: Transient, ReasonMemberChanged: Transient, "something-new": Transient} {
+		if ClassOf(reason) != want {
+			t.Errorf("%s: %s", reason, ClassOf(reason))
+		}
+	}
+	k := StickyKey("ns2-x", "b1", map[string]string{"gpushareIBV": "false"})
+	if k == StickyKey("ns2-x", "b2", map[string]string{"gpushareIBV": "false"}) || k == StickyKey("ns2-x", "b1", map[string]string{"gpushareIBV": "true"}) {
+		t.Fatal("a bundle or shim flag change retries a structural refusal")
+	}
+}
+
+// An image with Mooncake (or NIXL, libfabric) installed but not using
+// RDMA is captured: only device files the shim did not open refuse.
+func TestForeignRDMA(t *testing.T) {
+	if got := ForeignRDMA(map[string]string{"3": "/usr/lib/libmooncake.so", "4": "socket:[1]"}, nil); len(got) != 0 {
+		t.Fatalf("installed but unused: %v", got)
+	}
+	fds := map[string]string{"7": "/dev/infiniband/uverbs0", "9": "/dev/infiniband/uverbs1"}
+	if got := ForeignRDMA(fds, []string{"7", "9"}); len(got) != 0 {
+		t.Fatalf("the shim's own: %v", got)
+	}
+	if got := ForeignRDMA(fds, []string{"7"}); len(got) != 1 || got[0] != "9->/dev/infiniband/uverbs1" {
+		t.Fatalf("foreign: %v", got)
+	}
+}
+
+func TestSameMembers(t *testing.T) {
+	c := DefaultConfig()
+	pods := shapes[0].pods("sr-a", "1")
+	p, err := c.Plan("sr-a", fnLabels, pods, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SameMembers(p, pods); err != nil {
+		t.Fatal(err)
+	}
+	restarted := shapes[0].pods("sr-a", "1")
+	restarted[1].Status.ContainerStatuses[0].RestartCount = 1
+	var r *Refusal
+	if err := c.SameMembers(p, restarted); !errors.As(err, &r) || r.Reason != ReasonMemberChanged {
+		t.Fatalf("restart: %v", err)
+	}
+	if err := c.SameMembers(p, pods[:2]); err == nil {
+		t.Fatal("a member gone")
+	}
+}
+
+func TestRecordRoundTripAndRestorable(t *testing.T) {
+	c := DefaultConfig()
+	p, err := c.Plan("sr-a", fnLabels, shapes[2].pods("sr-a", "1"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Record{Key: RecordKey(p.Scope, 580), State: StateVerifying, Scope: p.Scope, Slots: p.Slots(),
+		Checkpoints: []string{"c0", "c1", "c2", "c3"}, Nodes: []string{"n0", "n1", "n2", "n3"},
+		GPU: []bool{false, false, false, true}, Controllers: p.Controllers, SourceNamespace: "sr-a", Edge: "edge-unknown"}
+	d := map[string]string{}
+	r.Encode(d)
+	got, ok, err := DecodeRecord(r.Key, d)
+	if !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if DescribeSlots(got.Slots) != DescribeSlots(r.Slots) || got.Controllers["apps/ReplicaSet/frontend"] != 2 || got.GPU[3] != true || got.GPU[0] {
+		t.Fatalf("round trip: %+v", got)
+	}
+	if ok, why := got.Restorable("sr-b"); ok {
+		t.Fatal("verifying: only its own namespace")
+	} else if why == "" {
+		t.Fatal("no reason")
+	}
+	if ok, _ := got.Restorable("sr-a"); !ok {
+		t.Fatal("its own namespace verifies it")
+	}
+	got.State, got.OrderedStart = StateComplete, true
+	if ok, why := got.Restorable("sr-b"); ok || !strings.Contains(why, "ordered-start") {
+		t.Fatal("ordered start is never restored")
+	}
+	if _, ok, _ := DecodeRecord("abc", map[string]string{"state": "complete", "size": "2"}); ok {
+		t.Fatal("a v1 record is not read")
+	}
+	if !strings.HasPrefix(r.Key, RecordKeyPrefix) || RecordKey(p.Scope, 580) == RecordKey(p.Scope, 590) {
+		t.Fatal("key")
+	}
+}

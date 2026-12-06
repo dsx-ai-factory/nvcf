@@ -1,0 +1,163 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
+)
+
+// Config is everything controller- or platform-specific namespace capture
+// knows. Adding a controller is adding to these lists, never code.
+type Config struct {
+	// ScopeLabels are the namespace labels that name the function version
+	// a namespace runs, most specific first. A namespace without one is
+	// never captured: its scope would be the namespace alone, and no other
+	// namespace could restore from it.
+	ScopeLabels []string
+	// IndexLabelKeys are the pod labels a controller sets to a pod's index
+	// among its pods, in order of preference; the first one a pod carries
+	// is its index. A value ending in "-<n>" (a pod-name label) gives n.
+	IndexLabelKeys []string
+	// Exclude are the pods of a namespace that are never members.
+	Exclude ExcludeRules
+	// EdgeServiceSelector selects the Services whose pods are the
+	// namespace's edge: the pods traffic enters by. Empty: no edge is
+	// known, every member is held (edge-unknown).
+	EdgeServiceSelector string
+	// ScaleResources maps a controller ("<group>/<Kind>", group empty for
+	// the core group) to its resource name, whose /scale subresource gives
+	// the controller's desired pods.
+	ScaleResources map[string]string
+	// WarmFor is how long every member must have been warm before a
+	// capture starts.
+	WarmFor time.Duration
+	// RestoreWait bounds how long a restore session waits for every slot
+	// to be claimed by a running placeholder.
+	RestoreWait time.Duration
+	// EdgeDependencyWait is how long the edge may be held, its own
+	// containers ready, while another member has not started: such a
+	// member waits on the edge, and the hold is released.
+	EdgeDependencyWait time.Duration
+}
+
+// ExcludeRules are the pods a namespace runs that are not the function's
+// own: the platform's, or opted out. They are never held, frozen,
+// captured or deleted by a capture.
+type ExcludeRules struct {
+	// Label excludes a pod that carries it with the value "true".
+	Label string
+	// Annotations exclude a pod that carries any of them, whatever value.
+	Annotations []string
+	// PodNames exclude a pod by name in any namespace.
+	PodNames []string
+	// NamespacePrefixPodNames exclude a pod by name in a namespace whose
+	// name starts with the key.
+	NamespacePrefixPodNames map[string][]string
+	// WorkerContainers exclude a pod with a container of one of these
+	// names that has the env variable WorkerEnv.
+	WorkerContainers []string
+	WorkerEnv        string
+	// Selector excludes the pods it matches (a label selector); empty
+	// matches none.
+	Selector string
+}
+
+// ExcludeLabel is the label a pod opts out of namespace capture with.
+const ExcludeLabel = "nvsnap.io/exclude"
+
+// DefaultConfig is the configuration for NVCF function namespaces.
+func DefaultConfig() Config {
+	return Config{
+		ScopeLabels: []string{"function-version-id", "FUNCTION_VERSION_ID"},
+		IndexLabelKeys: []string{
+			"apps.kubernetes.io/pod-index",
+			"statefulset.kubernetes.io/pod-name",
+			"grove.io/podclique-pod-index",
+			"leaderworkerset.sigs.k8s.io/worker-index",
+		},
+		Exclude: DefaultExclude(),
+		ScaleResources: map[string]string{
+			"apps/StatefulSet":                         "statefulsets",
+			"apps/ReplicaSet":                          "replicasets",
+			"apps/Deployment":                          "deployments",
+			"grove.io/PodClique":                       "podcliques",
+			"grove.io/PodCliqueScalingGroup":           "podcliquescalinggroups",
+			"leaderworkerset.x-k8s.io/LeaderWorkerSet": "leaderworkersets",
+		},
+		WarmFor:            60 * time.Second,
+		RestoreWait:        10 * time.Minute,
+		EdgeDependencyWait: 5 * time.Minute,
+	}
+}
+
+// DefaultExclude is the NVCA platform's own pods in a function namespace
+// (the agent's nvcaPlatformPod): one NVCA annotated as its infrastructure,
+// its SMB server, and its utils pod (named so in a function namespace, or
+// by its worker container, which alone carries the instance ID); plus any
+// pod labelled nvsnap.io/exclude=true.
+func DefaultExclude() ExcludeRules {
+	return ExcludeRules{
+		Label:                   ExcludeLabel,
+		Annotations:             []string{"nvca.nvcf.nvidia.io/nvca-infra-object"},
+		PodNames:                []string{"nvcf-smb-server"},
+		NamespacePrefixPodNames: map[string][]string{"sr-": {"utils"}},
+		WorkerContainers:        []string{"utils", "llm-worker"},
+		WorkerEnv:               "INSTANCE_ID",
+	}
+}
+
+// Validate reports a configuration namespace capture cannot run with.
+func (c Config) Validate() error {
+	if len(c.ScopeLabels) == 0 {
+		return fmt.Errorf("namespace capture: no scope labels")
+	}
+	if c.EdgeServiceSelector != "" {
+		if _, err := labels.Parse(c.EdgeServiceSelector); err != nil {
+			return fmt.Errorf("namespace capture: edge service selector: %w", err)
+		}
+	}
+	if c.Exclude.Selector != "" {
+		if _, err := labels.Parse(c.Exclude.Selector); err != nil {
+			return fmt.Errorf("namespace capture: exclude selector: %w", err)
+		}
+	}
+	for k, v := range c.ScaleResources {
+		if !strings.Contains(k, "/") || v == "" {
+			return fmt.Errorf("namespace capture: scale resource %q=%q: want <group>/<Kind>=<resource>", k, v)
+		}
+	}
+	return nil
+}
+
+// ParseScaleResources reads "<group>/<Kind>=<resource>,..." into a map.
+func ParseScaleResources(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(f, "=")
+		if !ok || !strings.Contains(k, "/") || v == "" {
+			return nil, fmt.Errorf("scale resource %q: want <group>/<Kind>=<resource>", f)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+// SplitList reads a comma-separated list, dropping empty fields.
+func SplitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}

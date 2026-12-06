@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// SchemaVersion is the record schema namespace capture writes and reads.
+// It reads no record without it (a v1 group record), and a v1 agent
+// refuses a record that carries one it does not know.
+const (
+	SchemaVersion    = "2"
+	SchemaVersionKey = "schemaVersion"
+)
+
+// Record states, the same strings the v1 group records use, so the
+// agent's verification, retirement and history code reads them alike.
+const (
+	StateCapturing     = "capturing"
+	StateVerifying     = "verifying"
+	StateComplete      = "complete"
+	StateFailed        = "failed"
+	StateRestoreFailed = "restore-failed"
+)
+
+// RecordKeyPrefix starts every v2 record key: a v1 key (a hex hash) never
+// does.
+const RecordKeyPrefix = "ns2-"
+
+// RecordKey is the record of a function version's namespace, under one
+// driver major (0: none known). One function version deploys one pod set,
+// so a namespace's scope names its capture; a namespace whose pods do not
+// match its slots restores cold.
+func RecordKey(scope string, driver int) string {
+	sum := sha256.Sum256([]byte(scope + "\x00" + strconv.Itoa(driver)))
+	return RecordKeyPrefix + hex.EncodeToString(sum[:8])
+}
+
+// Record is a namespace capture as its record ConfigMap holds it.
+type Record struct {
+	Key   string
+	State string
+	Scope string
+	// Slots, Checkpoints, Nodes, Containers, GPU and Bundles are by
+	// member, in slot order (Plan.Members).
+	Slots       []Slot
+	Checkpoints []string
+	Nodes       []string
+	Containers  []string
+	GPU         []bool
+	Bundles     []string
+	// Controllers is each controller's member count, which its /scale
+	// must match at restore.
+	Controllers map[string]int
+	// OrderedStart: captured, but no restore is offered.
+	OrderedStart bool
+	// Edge is "held" when the edge Services were found, else
+	// "edge-unknown".
+	Edge string
+	// SourceNamespace is set while the record is being verified: only the
+	// captured namespace restores from it then.
+	SourceNamespace string
+	// ServiceAddrs are the capture's single-backend Service addresses
+	// (old cluster IP = old pod IP), kept so connections through them
+	// restore to the member's new pod (criu_companion.go serviceAliases).
+	ServiceAddrs string
+	GPUShare     bool
+}
+
+// Encode writes the record's fields into d, a record ConfigMap's data.
+func (r Record) Encode(d map[string]string) {
+	d[SchemaVersionKey] = SchemaVersion
+	d["state"] = r.State
+	d["scope"] = r.Scope
+	d["size"] = strconv.Itoa(len(r.Slots))
+	for i, s := range r.Slots {
+		d["slot."+strconv.Itoa(i)] = s.String()
+		put(d, "checkpoint."+strconv.Itoa(i), at(r.Checkpoints, i))
+		put(d, "node."+strconv.Itoa(i), at(r.Nodes, i))
+		put(d, "container."+strconv.Itoa(i), at(r.Containers, i))
+		put(d, "bundle."+strconv.Itoa(i), at(r.Bundles, i))
+		if i < len(r.GPU) && !r.GPU[i] {
+			d["companion."+strconv.Itoa(i)] = "true"
+		}
+	}
+	ctrl := make([]string, 0, len(r.Controllers))
+	for k, n := range r.Controllers {
+		ctrl = append(ctrl, k+"="+strconv.Itoa(n))
+	}
+	sort.Strings(ctrl)
+	put(d, "controllers", strings.Join(ctrl, ","))
+	if r.OrderedStart {
+		d["orderedStart"] = "true"
+	}
+	put(d, "edge", r.Edge)
+	put(d, "sourceNamespace", r.SourceNamespace)
+	put(d, "serviceAddrs", r.ServiceAddrs)
+	if r.GPUShare {
+		d["gpushare"] = "true"
+	}
+}
+
+func put(d map[string]string, k, v string) {
+	if v != "" {
+		d[k] = v
+	}
+}
+
+func at(s []string, i int) string {
+	if i < len(s) {
+		return s[i]
+	}
+	return ""
+}
+
+// DecodeRecord reads a v2 record. ok is false for any other record (a v1
+// group record, or one of a schema this agent does not know).
+func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
+	if d[SchemaVersionKey] != SchemaVersion {
+		return Record{}, false, nil
+	}
+	n, err := strconv.Atoi(d["size"])
+	if err != nil || n < 1 {
+		return Record{}, true, fmt.Errorf("record %s: size %q", key, d["size"])
+	}
+	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
+		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
+		Controllers: map[string]int{}}
+	for i := 0; i < n; i++ {
+		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
+		if err != nil {
+			return Record{}, true, fmt.Errorf("record %s: %w", key, err)
+		}
+		r.Slots = append(r.Slots, s)
+		r.Checkpoints = append(r.Checkpoints, d["checkpoint."+strconv.Itoa(i)])
+		r.Nodes = append(r.Nodes, d["node."+strconv.Itoa(i)])
+		r.Containers = append(r.Containers, d["container."+strconv.Itoa(i)])
+		r.Bundles = append(r.Bundles, d["bundle."+strconv.Itoa(i)])
+		r.GPU = append(r.GPU, d["companion."+strconv.Itoa(i)] != "true")
+	}
+	for _, f := range SplitList(d["controllers"]) {
+		k, v, ok := strings.Cut(f, "=")
+		c, err := strconv.Atoi(v)
+		if !ok || err != nil {
+			return Record{}, true, fmt.Errorf("record %s: controllers %q", key, d["controllers"])
+		}
+		r.Controllers[k] = c
+	}
+	return r, true, nil
+}
+
+// Restorable reports whether a pod of namespace ns may restore from r:
+// the capture is complete, or being verified by its own namespace, every
+// member has a checkpoint, and its namespace did not start in order.
+func (r Record) Restorable(ns string) (bool, string) {
+	switch {
+	case r.OrderedStart:
+		return false, "ordered-start: the namespace's pods start in order; captured, not restored"
+	case r.State == StateComplete:
+	case r.State == StateVerifying && r.SourceNamespace == ns:
+	case r.State == StateVerifying:
+		return false, "the capture is being verified by its own namespace"
+	default:
+		return false, "the capture is " + r.State
+	}
+	for i, id := range r.Checkpoints {
+		if id == "" {
+			return false, fmt.Sprintf("member %d has no checkpoint", i)
+		}
+	}
+	return true, ""
+}
