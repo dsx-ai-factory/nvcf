@@ -67,6 +67,7 @@ from test_rdma_nccl import SHIM, rdma_defines  # noqa: E402
 # first idle point 59 s after the pause asks, and the shutdown takes 2 s;
 # "pushpending": the scheduler has push work for 1 s after the first pause
 # request; "stuckwriter": the push writer thread ignores its stop event;
+# "slowwriter": it stops 7 s after its stop event is set;
 # "pendingreg": the push worker holds a decode registration no finished
 # prefill matches.
 # Env: WORKERS (TP workers, all in this process), LEASE, HELD, UCX_LIB (a
@@ -163,7 +164,12 @@ class PushWorker(Worker):
             self._push_writer_thread.start()
             log("writer-start", self.engine_id)
     def _push_writer_loop(self):
-        while not self._push_writer_stop.is_set() or MODE == "stuckwriter":
+        asked = None
+        while True:
+            if self._push_writer_stop.is_set():
+                asked = asked or time.monotonic()
+                if MODE != "stuckwriter" and (MODE != "slowwriter" or time.monotonic() - asked >= 7):
+                    break
             self._push_writer_wake.wait(0.05)
             self._push_writer_wake.clear()
         log("writer-stop", self.engine_id)
@@ -684,15 +690,42 @@ class NixlPauseResume(unittest.TestCase):
         self.start("busy")
         self.assertIn("NIXL connector (pull) released", self.ok("nixl-pause"))
 
+    def writers(self, ev):
+        """Push writer threads running, from the fake's log."""
+        return sum(e.startswith("writer-start") for e in ev) - sum(e.startswith("writer-stop") for e in ev)
+
     def test_push_writer_that_does_not_stop_fails_the_pause(self):
+        # The writer still runs on the worker's agent and KV registrations:
+        # no second worker (and writer) is created beside it, by the pause's
+        # rollback or by a later resume. The engine stays paused.
         self.start("stuckwriter", PUSH="1")
         p = self.tool("nixl-pause")
         self.assertNotEqual(p.returncode, 0, p.stdout)
         self.assertIn("the NIXL push writer thread did not stop in 5 s", p.stdout)
         self.assertIn("resuming every pid", p.stderr)
+        p = self.tool("nixl-resume")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("did not stop in 5 s", p.stdout)
+        ev = self.events()
+        self.assertEqual(ev.count("register kv0"), 1, ev)
+        self.assertEqual([e for e in ev if e.startswith("worker ")], ["worker e0"], ev)
+        self.assertEqual(self.writers(ev), 1, ev)
+        self.assertNotEqual(ev[-1], "pause_state UNPAUSED", ev)
+        self.assertNotIn("freed e0", ev)  # the writer still holds it
+
+    def test_push_writer_that_stops_late_is_replaced_by_one(self):
+        # It stops during the pause's rollback: only then is the worker
+        # re-created, and one writer runs when the engine serves again.
+        self.start("slowwriter", PUSH="1")
+        p = self.tool("nixl-pause")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("did not stop in 5 s", p.stdout)
         ev = self.events()
         self.assertEqual(ev[-1], "pause_state UNPAUSED", ev)
-        self.assertNotIn("freed e0", ev)  # the writer still holds it
+        new = [e for e in ev if e.startswith("worker ") and e != "worker e0"]
+        self.assertEqual(len(new), 1, ev)
+        self.assertLess(ev.index("writer-stop e0"), ev.index(new[0]), ev)
+        self.assertEqual(self.writers(ev), 1, ev)
 
     def test_push_drops_unmatched_decode_registrations(self):
         # A decode registration no finished prefill matches (its request
