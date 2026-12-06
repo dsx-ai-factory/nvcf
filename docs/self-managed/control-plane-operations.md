@@ -514,7 +514,7 @@ Before you turn on delegated worker tokens on an install that uses `token` mode:
 
 1. Set `nats.workerAuth: nkey` and sync the stack.
 2. Replace the running workers right away, for example by redeploying their functions, so every worker receives `NKEY_SEED`.
-3. Make sure the NVCF and NVCT endpoints the workers call use `https`. A worker sends a mounted token only over TLS, so with an `http://` endpoint it stops at start-up with an error that the mounted token requires TLS.
+3. Make sure the NVCF and NVCT endpoints the workers call use `https`. A worker sends a mounted token only over TLS, so with an `http://` endpoint it stops at start-up with an error that the mounted token requires TLS. Workers trust the system roots plus any CA given through `NVCF_PROXY_CA_FILE` or `NVCF_PROXY_CA_PEM`; set one of them when the endpoints use a private CA.
 4. Turn on delegated worker tokens in the control plane: set `security.delegatedWorkerTokens.enabled: true` in the stack environment, sync the stack, then restart the NVCF API with `kubectl rollout restart deployment/nvcf-api -n nvcf`. The sync updates its remote configuration but does not restart it. NVCA provides the mounted ServiceAccount token on self-hosted clusters that use projected ServiceAccount tokens.
 5. Replace the running workers again, so every worker presents its mounted ServiceAccount token.
 
