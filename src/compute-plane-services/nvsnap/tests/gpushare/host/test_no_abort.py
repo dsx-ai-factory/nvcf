@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""libnvsnap_gpushare and libnvsnap_ibv never end the process they are in.
+
+Both are preloaded (or loaded by NCCL) into the workload. Out of memory
+for their own records, they used to abort(), or write through a NULL
+pointer, and kill a workload that runs fine without them. Now the app's
+call goes through as it would without the shim and the process is marked
+not capturable for good ("err not capturable: shim_oom" at quiesce, so
+the tool rolls back as for any refusal); a call whose result is unusable
+without its record fails as the driver or verbs would out of memory; a
+step of a capture session fails with a reply and changes nothing it could
+not record.
+
+No GPU and no NIC: probes compile the libraries' sources in, with realloc
+(or calloc and malloc) made to fail on demand, over a stub libcuda and the
+fake verbs of test_ibv. The test checks that, out of memory,
+
+  * cuMemHostRegister goes through, and quiesce (also a later one) and a
+    release that follows a successful quiesce refuse, gates open;
+  * cuMemAlloc and cuMemHostAlloc fall back to the driver's own, which
+    cuMemFree and cuMemFreeHost then free; a multicast object before any
+    release goes to the app as the driver's handle;
+  * after a release (handle values of ours) cuMemCreate, cuMemRetain and
+    cuMemImport are undone and fail with OUT_OF_MEMORY;
+  * "release" saves no allocation it could not record, "load" creates
+    none, and a fabric map that cannot be read whole fails;
+  * NCCL's verbs objects are created and used as without the library, an
+    async event reaches NCCL as the real object, and the fence refuses
+    with shim_oom; a fence that cannot keep NCCL's completions refuses
+    without polling them, so none is lost; the translation tables, the
+    peer table and the queue pair slots fail with -1 instead of aborting;
+
+and, with the real libraries preloaded:
+
+  * a process whose record fails runs on and answers quiesce on its
+    control socket with shim_oom;
+  * a child that uses no CUDA, and an nvidia-smi-like child (NVML-style
+    driver ioctls, libcuda looked up by dlsym), run as without the shim.
+
+Run: python3 -I tests/gpushare/host/test_no_abort.py
+(CUDA_INC names the directory with cuda.h, IBV_INC the one with
+infiniband/verbs.h; defaults /usr/local/cuda/include and /usr/include.
+GPUSHARE_SRC names another source directory to build instead: negative
+controls.)
+"""
+
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.environ.get("GPUSHARE_SRC") or os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
+CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
+IBV_INC = os.environ.get("IBV_INC", "/usr/include")
+sys.path.insert(0, HERE)
+
+# A driver that succeeds, hands out distinct handles and counts what it
+# was asked to create and free.
+STUB = r"""
+#include <stdlib.h>
+#include <string.h>
+typedef int CUresult;
+typedef unsigned long long H;
+int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports;
+static H next_h = 0x1000;
+CUresult cuInit(unsigned f) { (void)f; return 0; }
+CUresult cuGetErrorName(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
+CUresult cuGetErrorString(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
+CUresult cuDeviceGetCount(int *n) { *n = 1; return 0; }
+CUresult cuDevicePrimaryCtxGetState(int d, unsigned *f, int *a) { (void)d; *f = 0; *a = 1; return 0; }
+CUresult cuDevicePrimaryCtxRetain(void **c, int d) { (void)d; *c = (void *)1; return 0; }
+CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
+CUresult cuDevicePrimaryCtxRelease_v2(int d) { (void)d; return 0; }
+CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
+CUresult cuCtxPushCurrent_v2(void *c) { (void)c; return 0; }
+CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
+CUresult cuCtxPopCurrent_v2(void **c) { *c = (void *)1; return 0; }
+CUresult cuCtxGetDevice(int *d) { *d = 0; return 0; }
+CUresult cuCtxSynchronize(void) { return 0; }
+CUresult cuMemHostRegister_v2(void *p, size_t s, unsigned f) { (void)p; (void)s; (void)f; return 0; }
+CUresult cuMemHostUnregister(void *p) { (void)p; stub_host_unregs++; return 0; }
+CUresult cuMemHostAlloc(void **p, size_t s, unsigned f) { (void)f; *p = malloc(s); stub_host_allocs++; return 0; }
+CUresult cuMemHostGetDevicePointer_v2(H *d, void *p, unsigned f) { (void)f; *d = (H)p; return 0; }
+CUresult cuMemCreate(H *h, size_t s, const void *p, unsigned long long f)
+{ (void)s; (void)p; (void)f; *h = next_h++; stub_creates++; return 0; }
+CUresult cuMulticastCreate(H *h, const void *p) { (void)p; *h = next_h++; stub_creates++; return 0; }
+CUresult cuMemRelease(H h) { (void)h; stub_releases++; return 0; }
+CUresult cuMemRetainAllocationHandle(H *h, void *a) { (void)a; *h = next_h++; return 0; }
+CUresult cuMemImportFromShareableHandle(H *h, void *os, int t) { (void)os; (void)t; *h = next_h++; stub_imports++; return 0; }
+CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
+CUresult cuMemAddressReserve(H *va, size_t s, size_t a, H addr, unsigned long long f)
+{ static H next = 0x7f0000000000ULL; (void)a; (void)addr; (void)f; *va = next; next += s; return 0; }
+CUresult cuMemAddressFree(H va, size_t s) { (void)va; (void)s; return 0; }
+CUresult cuMemMap(H va, size_t s, size_t o, H h, unsigned long long f) { (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
+CUresult cuMemUnmap(H va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
+CUresult cuMemSetAccess(H va, size_t s, const void *d, size_t n) { (void)va; (void)s; (void)d; (void)n; return 0; }
+CUresult cuMemGetAccess(unsigned long long *f, const void *l, H va) { (void)l; (void)va; *f = 3; return 0; }
+/* CUmemAllocationProp: type (PINNED = 1), then location { type (DEVICE = 1), id }. */
+CUresult cuMemGetAllocationPropertiesFromHandle(int *p, H h) { (void)h; memset(p, 0, 64); p[0] = 1; p[2] = 1; p[3] = 0; return 0; }
+CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); return 0; }
+CUresult cuMemcpyHtoD_v2(H d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+CUresult cuMemAlloc_v2(H *p, size_t s) { (void)s; *p = 0xA0000000ULL; stub_allocs++; return 0; }
+CUresult cuMemFree_v2(H p) { (void)p; return 0; }
+"""
+
+# libnvsnap_gpushare's source, with realloc failing while fail_realloc is set.
+GPROBE = r"""
+#define _GNU_SOURCE
+#include <stdlib.h>
+static int fail_realloc;
+static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : realloc(p, n); }
+#define realloc probe_realloc
+#include "gpushare.c"
+#undef realloc
+#include <sys/wait.h>
+
+extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports;
+static char rep[GPUSHARE_REPLY_MAX];
+static const char *word(const char *r) { return !strncmp(r, "err not capturable: shim_oom", 28) ? "shim_oom" : r; }
+
+int main(int argc, char **argv)
+{
+    const char *c = argc > 1 ? argv[1] : "";
+    static char buf[2][8192];
+    CUmemAllocationProp prop = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                 .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+    if (!strcmp(c, "control")) {  /* nothing fails: the stub quiesces */
+        CUresult r = w_host_reg(buf[0], sizeof(buf[0]), 0);
+        do_quiesce(rep, sizeof(rep));
+        printf("reg=%d quiesce=%s\n", r, rep);
+        gate_open();
+        return 0;
+    }
+    if (!strcmp(c, "hostreg")) {
+        fail_realloc = 1;
+        CUresult r = w_host_reg(buf[0], sizeof(buf[0]), 0);
+        fail_realloc = 0;
+        do_quiesce(rep, sizeof(rep));
+        printf("reg=%d quiesce=%s closed=%d%d\n", r, word(rep), lgate.closed, mgate.closed);
+        r = w_host_reg(buf[1], sizeof(buf[1]), 0);  /* recorded: still not capturable */
+        do_quiesce(rep, sizeof(rep));
+        printf("reg2=%d quiesce2=%s closed2=%d%d\n", r, word(rep), lgate.closed, mgate.closed);
+        return 0;
+    }
+    if (!strcmp(c, "release")) {
+        /* Quiesced; then a call of the app (its first multicast object)
+         * is not recorded. */
+        w_host_reg(buf[0], sizeof(buf[0]), 0);
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce=%s\n", rep);
+        CUmemGenericAllocationHandle h = 0;
+        CUmulticastObjectProp q = { .numDevices = 1, .size = 2 << 20 };
+        fail_realloc = 1;
+        CUresult r = w_mc_create(&h, &q);
+        fail_realloc = 0;
+        do_release(rep, sizeof(rep), NULL);
+        printf("reg=%d release=%s unregs=%d virt=%d\n", r, word(rep), stub_host_unregs, virt);
+        return 0;
+    }
+    if (!strcmp(c, "alloc")) {
+        CUdeviceptr d = 0;
+        fail_realloc = 1;
+        CUresult r = w_alloc(&d, 4 << 20);
+        fail_realloc = 0;
+        printf("alloc=%d driver=%d driver_allocs=%d creates=%d releases=%d unmaps=%d vallocs=%d\n", r,
+               d == 0xA0000000ULL, stub_allocs, stub_creates, stub_releases, stub_unmaps, n_vallocs);
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce=%s\n", word(rep));
+        return 0;
+    }
+    if (!strcmp(c, "hostalloc")) {
+        void *p = NULL;
+        fail_realloc = 1;
+        CUresult r = w_host_alloc(&p, 4096, 0);
+        fail_realloc = 0;
+        printf("hostalloc=%d driver_host_allocs=%d unregs=%d hregs=%d\n", r, stub_host_allocs, stub_host_unregs, n_hregs);
+        return 0;
+    }
+    if (!strcmp(c, "mcplain")) {  /* before any release: the driver's handle */
+        CUmemGenericAllocationHandle h = 0;
+        CUmulticastObjectProp q = { .numDevices = 1, .size = 2 << 20 };
+        fail_realloc = 1;
+        CUresult r = w_mc_create(&h, &q);
+        fail_realloc = 0;
+        printf("mc=%d driver_handle=%d releases=%d\n", r, h >= 0x1000 && h < 0x2000, stub_releases);
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce=%s\n", word(rep));
+        return 0;
+    }
+    if (!strcmp(c, "virt_create") || !strcmp(c, "virt_retain") || !strcmp(c, "virt_import")) {
+        virt = 1;  /* as after a release: the app gets values of ours */
+        CUmemGenericAllocationHandle h = 0;
+        CUresult r;
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        fail_realloc = 1;
+        if (!strcmp(c, "virt_create")) r = w_mem_create(&h, 2 << 20, &prop, 0);
+        else if (!strcmp(c, "virt_retain")) r = w_retain(&h, (void *)0x7f0000000000ULL);
+        else r = w_import(&h, (void *)(uintptr_t)fd, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        fail_realloc = 0;
+        printf("r=%d releases=%d\n", r, stub_releases);
+        return 0;
+    }
+    if (!strcmp(c, "xdrop")) {
+        /* An allocation of the app, mapped: "release" saves and frees it. */
+        CUmemGenericAllocationHandle h;
+        CUdeviceptr va = 0x7e0000000000ULL;
+        if (w_mem_create(&h, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h, 0)) return 3;
+        int nx = 0;
+        size_t nb = 0;
+        int unmaps = stub_unmaps, releases = stub_releases;
+        fail_realloc = 1;
+        pthread_mutex_lock(&mu);
+        CUresult r = xdrop_save_all(&nx, &nb);
+        pthread_mutex_unlock(&mu);
+        fail_realloc = 0;
+        printf("save=%d unmapped=%d released=%d xdrops=%d\n", r, stub_unmaps - unmaps, stub_releases - releases, n_xdrops);
+        return 0;
+    }
+    if (!strcmp(c, "load")) {
+        /* One saved allocation of the app; "load" must not create it. */
+        struct xdrop x;
+        memset(&x, 0, sizeof(x));
+        x.va = x.sv.va = 0x7d0000000000ULL;
+        x.size = x.sv.size = 4096;
+        x.old = 0x99;
+        x.prop = prop;
+        x.numa = -1;
+        x.sv.save = calloc(1, 4096);
+        x.sv.dropped = 1;
+        xdrops = malloc(sizeof(x));
+        xdrops[0] = x;
+        n_xdrops = cap_xdrops = 1;
+        int nx = 0;
+        size_t nb = 0;
+        rep[0] = 0;
+        fail_realloc = 1;
+        pthread_mutex_lock(&mu);
+        CUresult r = xdrop_load_all(&nx, &nb, rep, sizeof(rep));
+        pthread_mutex_unlock(&mu);
+        fail_realloc = 0;
+        printf("load=%d creates=%d xdrops=%d swaps=%d reply=%s\n", r, stub_creates, n_xdrops, n_swaps,
+               strstr(rep, "out of memory") ? "oom" : rep);
+        return 0;
+    }
+    if (!strcmp(c, "fabmap")) {
+        char path[] = "/tmp/fabmapXXXXXX";
+        FILE *f = fdopen(mkstemp(path), "w");
+        for (int i = 0; i < 2; i++) {
+            for (int k = 0; k < 2; k++) {
+                for (int j = 0; j < 64; j++) fprintf(f, "%02x", i * 2 + k + 1);
+                fputc(k ? '\n' : ' ', f);
+            }
+        }
+        fclose(f);
+        fail_realloc = 1;
+        int r = read_fabmap(path, rep, sizeof(rep));
+        fail_realloc = 0;
+        unlink(path);
+        printf("fabmap=%d entries=%d reply=%s\n", r, n_fmap, strstr(rep, "out of memory") ? "oom" : "other");
+        return 0;
+    }
+    printf("unknown case %s\n", c);
+    return 2;
+}
+"""
+
+# libnvsnap_ibv's source over the fake verbs, with realloc (fail_realloc)
+# or calloc and malloc (fail_calloc) failing on demand.
+IPROBE = r"""
+#define _GNU_SOURCE
+#include <stdlib.h>
+static int fail_realloc, fail_calloc;
+static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : realloc(p, n); }
+static void *probe_calloc(size_t a, size_t b) { return fail_calloc ? NULL : calloc(a, b); }
+static void *probe_malloc(size_t n) { return fail_calloc ? NULL : malloc(n); }
+#define realloc probe_realloc
+#define calloc probe_calloc
+#define malloc probe_malloc
+#include "nvsnap_ibv.c"
+#undef realloc
+#undef calloc
+#undef malloc
+/* map_put's result; 0 from a library whose map_put returns nothing (it
+ * aborts instead: the negative control builds against one). */
+#define PUT(m, k, v) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(map_put(m, k, v)), int), \
+                                           map_put(m, k, v), (map_put(m, k, v), 0))
+
+static char rep[256];
+static struct ibv_context *ctx;
+static struct ibv_pd *pd;
+static struct ibv_cq *cq;
+static struct ibv_qp *qa, *qb;
+static struct ibv_mr *mr;
+static char buf[64];
+
+/* As NCCL: a context, a registration, a completion queue and two queue
+ * pairs connected to each other. */
+static int up(void)
+{
+    int nd;
+    struct ibv_device **l = ibv_get_device_list(&nd);
+    if (!l || !(ctx = ibv_open_device(l[0]))) return -1;
+    if (!(pd = ibv_alloc_pd(ctx))) return -1;
+    if (!(mr = ibv_reg_mr(pd, buf, sizeof(buf), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE))) return -1;
+    if (!(cq = ibv_create_cq(ctx, 64, NULL, NULL, 0))) return -1;
+    struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                   .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 1 } };
+    if (!(qa = ibv_create_qp(pd, &ia)) || !(qb = ibv_create_qp(pd, &ia))) return -1;
+    union ibv_gid gid;
+    if (ibv_query_gid(ctx, 1, 3, &gid)) return -1;
+    struct ibv_port_attr pa;
+    if ((ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa)) return -1;
+    struct ibv_qp *pair[2][2] = { { qa, qb }, { qb, qa } };
+    for (int i = 0; i < 2; i++) {
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
+                                 .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                              .grh = { .dgid = gid, .sgid_index = 3 } } };
+        struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
+        if (ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) ||
+            ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN) ||
+            ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE))
+            return -1;
+    }
+    return 0;
+}
+
+static int write_signaled(uint64_t id)
+{
+    struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+    struct ibv_send_wr w = { .wr_id = id, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                             .send_flags = IBV_SEND_SIGNALED, .wr = { .rdma = { (uintptr_t)buf + 32, mr->rkey } } }, *b;
+    return qa->context->ops.post_send(qa, &w, &b);
+}
+
+static const char *word(const char *r) { return !strncmp(r, "err not capturable: shim_oom", 28) ? "shim_oom" : r; }
+
+int main(int argc, char **argv)
+{
+    const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "control")) {  /* nothing fails: the fake fences */
+        int u = up();
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        printf("up=%d fence=%d reply=%s\n", u, f, rep);
+        return 0;
+    }
+    if (!strcmp(c, "create")) {
+        /* Every record fails: NCCL's objects work as without the library. */
+        fail_realloc = 1;
+        int u = up();
+        struct ibv_recv_wr rw = { .wr_id = 5 }, *rb;
+        int pr = qb ? qb->context->ops.post_recv(qb, &rw, &rb) : -1;
+        int ps = qa ? write_signaled(7) : -1;
+        fail_realloc = 0;
+        struct ibv_wc wc[4];
+        int got = cq ? cq->context->ops.poll_cq(cq, 4, wc) : -1;
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        struct ibv_device_attr da;
+        int q = ibv_query_device(ctx, &da);  /* not held after the refusal */
+        printf("up=%d post_recv=%d post_send=%d polled=%d fence=%d reply=%s query_after=%d\n", u, pr, ps, got, f,
+               word(rep), q);
+        return 0;
+    }
+    if (!strcmp(c, "event")) {
+        if (up()) return 3;
+        fakes_raise(((struct vqp *)qa)->real);
+        struct ibv_async_event ev;
+        fail_realloc = 1;
+        int r = ibv_get_async_event(ctx, &ev);
+        fail_realloc = 0;
+        int as_real = ev.element.qp == ((struct vqp *)qa)->real;
+        ibv_ack_async_event(&ev);
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        printf("get=%d as_real=%d fence=%d reply=%s\n", r, as_real, f, word(rep));
+        return 0;
+    }
+    if (!strcmp(c, "held")) {
+        /* A completion NCCL has not polled when the fence runs. */
+        if (up() || write_signaled(7)) return 3;
+        fail_realloc = 1;
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        fail_realloc = 0;
+        struct ibv_wc wc[8];
+        int got = 0, mine = 0;
+        for (int t = 0; t < 4; t++) {
+            int k = cq->context->ops.poll_cq(cq, 8, wc);
+            for (int i = 0; i < k; i++) mine += wc[i].wr_id == 7;
+            got += k > 0 ? k : 0;
+        }
+        printf("fence=%d reply=%s kept=%d\n", f, strstr(rep, "out of memory") ? "oom" : rep, mine);
+        return 0;
+    }
+    if (!strcmp(c, "tables")) {
+        struct u32map m = { 0 };
+        fail_calloc = 1;
+        int empty = PUT(&m, 1, 2);
+        fail_calloc = 0;
+        int i, ok = 1;
+        for (i = 0; i < 32; i++) ok &= PUT(&m, 100 + i, i) == 0;  /* the first table holds 64 */
+        fail_calloc = 1;
+        int over = PUT(&m, 999, 7);  /* would grow: the old table takes it */
+        uint32_t v = 0;
+        int found = map_get(&m, 999, &v) == 0 && v == 7;
+        for (i = 0; i < 64 && PUT(&m, 2000 + i, i) == 0; i++) {}
+        int full = i;  /* how many more it took before refusing */
+        int slot = qslot_add(NULL);
+        fail_calloc = 0;
+        union ibv_gid g;
+        memset(&g, 7, sizeof(g));
+        fail_realloc = 1;
+        struct rport *rp = rport_get(&g);
+        fail_realloc = 0;
+        printf("empty=%d fill=%d over=%d found=%d full_after=%d slot=%d rport_null=%d\n", empty, ok, over, found,
+               full, slot, rp == NULL);
+        return 0;
+    }
+    printf("unknown case %s\n", c);
+    return 2;
+}
+"""
+
+# The real libraries, preloaded. APP: a CUDA process whose first record
+# fails (the library built with REALLOC_FAILS_WHEN_ENV), then waits.
+INJECT = r"""
+#define _GNU_SOURCE
+#include <stdlib.h>
+static inline void *inject_realloc(void *p, size_t n)
+{
+    const char *e = getenv("NVSNAP_TEST_FAIL_REALLOC");
+    return e && *e == '1' ? NULL : realloc(p, n);
+}
+#define realloc inject_realloc
+"""
+
+APP = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+int main(void)
+{
+    void *h = dlopen("libcuda.so.1", RTLD_NOW);
+    int (*reg)(void *, size_t, unsigned) = h ? (int (*)(void *, size_t, unsigned))dlsym(h, "cuMemHostRegister_v2") : NULL;
+    if (!reg) { printf("no cuMemHostRegister_v2\n"); return 2; }
+    static char buf[8192];
+    setenv("NVSNAP_TEST_FAIL_REALLOC", "1", 1);
+    int r = reg(buf, sizeof(buf), 0);
+    unsetenv("NVSNAP_TEST_FAIL_REALLOC");
+    printf("reg=%d\nready\n", r);
+    fflush(stdout);
+    sleep(60);
+    return 0;
+}
+"""
+
+# nvidia-smi as the shim sees it: NVML's driver ioctls (a root client, an
+# IMEX channel subscription, another root client) and libcuda through dlsym.
+# FAKE_IOCTL, after the shim in LD_PRELOAD, answers the driver's requests.
+SMI = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+struct rm_control { uint32_t hClient, hObject, cmd, flags; uint64_t params; uint32_t paramsSize, status; };
+struct rm_alloc { uint32_t hRoot, hObjectParent, hObjectNew, hClass; uint64_t pAllocParms, pRights;
+                  uint32_t paramsSize, flags, status; };
+struct rm_subscribe { uint64_t devDescriptor; uint32_t channel, pad; };
+#define NV_IOC(nr, T) ((3UL << 30) | ((unsigned long)sizeof(T) << 16) | ('F' << 8) | (nr))
+int main(void)
+{
+    int fd = open("/dev/null", O_RDWR), ch = open("/dev/null", O_RDONLY);
+    struct rm_alloc a = { .hObjectNew = 0xc1d00001, .hClass = 0x41 };
+    struct rm_subscribe s = { (uint64_t)ch, 0, 0 };
+    struct rm_control c = { a.hObjectNew, a.hObjectNew, 0xd08, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
+    struct rm_alloc b = { .hObjectNew = 0xc1d00002, .hClass = 0x41 };
+    int r1 = ioctl(fd, NV_IOC(0x2B, struct rm_alloc), &a);
+    int r2 = ioctl(fd, NV_IOC(0x2A, struct rm_control), &c);
+    int r3 = ioctl(fd, NV_IOC(0x2B, struct rm_alloc), &b);
+    void *h = dlopen("libcuda.so.1", RTLD_NOW);
+    int (*init)(unsigned) = h ? (int (*)(unsigned))dlsym(h, "cuInit") : NULL;
+    int r4 = init ? init(0) : -1;
+    printf("smi ioctls=%d,%d,%d cuInit=%d\n", r1, r2, r3, r4);
+    return 0;
+}
+"""
+
+FAKE_IOCTL = r"""
+#define _GNU_SOURCE
+#include <stdarg.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (((req >> 8) & 0xff) == 'F') return 0;  /* the driver: done, status 0 */
+    return (int)syscall(SYS_ioctl, fd, req, arg);
+}
+"""
+
+
+def cc(*args):
+    subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", *args], check=True)
+
+
+class NoAbort(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.ibv = os.path.exists(os.path.join(IBV_INC, "infiniband/verbs.h"))
+        cls.tmp = t = tempfile.mkdtemp()
+        sources = {"stub.c": STUB, "gprobe.c": GPROBE, "inject.h": INJECT, "app.c": APP, "smi.c": SMI,
+                   "fakeioctl.c": FAKE_IOCTL}
+        for name, text in sources.items():
+            with open(os.path.join(t, name), "w") as f:
+                f.write(text)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libcuda.so.1", "-o", os.path.join(t, "libcuda.so.1"),
+                        os.path.join(t, "stub.c")], check=True)
+        cc("-Wno-unused-function", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "gprobe"),
+           os.path.join(t, "gprobe.c"), "-L", t, "-l:libcuda.so.1", "-ldl", "-lpthread")
+        # The library as the agent image builds it, and the same with an
+        # injectable realloc.
+        cc("-fpatchable-function-entry=4", "-fPIC", "-shared", "-I", SRC, "-I", CUDA_INC,
+           "-o", os.path.join(t, "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
+        os.mkdir(os.path.join(t, "inject"))
+        cc("-fpatchable-function-entry=4", "-fPIC", "-shared", "-include", os.path.join(t, "inject.h"), "-I", SRC,
+           "-I", CUDA_INC, "-o", os.path.join(t, "inject", "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"),
+           "-ldl", "-lpthread")
+        cc("-o", os.path.join(t, "app"), os.path.join(t, "app.c"), "-ldl")
+        cc("-o", os.path.join(t, "smi"), os.path.join(t, "smi.c"), "-ldl")
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libfakeioctl.so"),
+                        os.path.join(t, "fakeioctl.c")], check=True)
+        if cls.ibv:
+            from test_ibv import FAKE, FAKE_MAP  # noqa: E402  (the fake verbs)
+            with open(os.path.join(t, "fake.c"), "w") as f:
+                f.write(FAKE)
+            with open(os.path.join(t, "fake.map"), "w") as f:
+                f.write(FAKE_MAP)
+            # fakes_raise: the fake's event trigger, looked up where it is.
+            iprobe = IPROBE.replace("static char rep[256];", """static void fakes_raise(struct ibv_qp *q)
+{
+    void (*f)(struct ibv_qp *) = (void (*)(struct ibv_qp *))dlsym(real_lib, "fake_raise_qp_event");
+    if (f) f(q);
+}
+static char rep[256];""", 1)
+            with open(os.path.join(t, "iprobe.c"), "w") as f:
+                f.write(iprobe)
+            subprocess.run(["gcc", "-shared", "-fPIC", "-I", IBV_INC,
+                            "-Wl,--version-script=" + os.path.join(t, "fake.map"),
+                            "-o", os.path.join(t, "libibverbs.so.1"), os.path.join(t, "fake.c")], check=True)
+            cc("-Wno-unused-function", "-I", IBV_INC, "-I", CUDA_INC, "-I", SRC, "-rdynamic",
+               "-o", os.path.join(t, "iprobe"), os.path.join(t, "iprobe.c"), "-ldl", "-lpthread")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_probe(self, probe, case):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=os.path.join(self.tmp, "libibverbs.so.1"))
+        p = subprocess.run([os.path.join(self.tmp, probe), case], capture_output=True, text=True, timeout=60, env=env)
+        # Never killed by the library: no abort, no fault.
+        self.assertEqual(p.returncode, 0, "%s %s: exit %d\n%s%s" % (probe, case, p.returncode, p.stdout, p.stderr))
+        kv = {}
+        for word in p.stdout.split():
+            if "=" in word:
+                k, v = word.split("=", 1)
+                kv[k] = v
+        return kv, p.stdout + p.stderr
+
+    # ── libnvsnap_gpushare ──────────────────────────────────────────────
+
+    def test_control_quiesces(self):
+        kv, out = self.run_probe("gprobe", "control")
+        self.assertEqual(kv.get("reg"), "0", out)
+        self.assertIn("quiesce=ok quiesced", out)
+
+    def test_host_register_goes_through_and_quiesce_refuses_for_good(self):
+        kv, out = self.run_probe("gprobe", "hostreg")
+        self.assertEqual((kv.get("reg"), kv.get("quiesce"), kv.get("closed")), ("0", "shim_oom", "00"), out)
+        self.assertEqual((kv.get("reg2"), kv.get("quiesce2"), kv.get("closed2")), ("0", "shim_oom", "00"), out)
+        self.assertIn("this process cannot be checkpointed", out)
+
+    def test_release_refuses_after_an_unrecorded_call_since_quiesce(self):
+        kv, out = self.run_probe("gprobe", "release")
+        self.assertEqual(kv.get("quiesce"), "ok", out)
+        self.assertEqual((kv.get("reg"), kv.get("release")), ("0", "shim_oom"), out)
+        # Refused before anything was dropped.
+        self.assertEqual((kv.get("unregs"), kv.get("virt")), ("0", "0"), out)
+
+    def test_alloc_falls_back_to_the_drivers(self):
+        kv, out = self.run_probe("gprobe", "alloc")
+        self.assertEqual((kv.get("alloc"), kv.get("driver"), kv.get("driver_allocs")), ("0", "1", "1"), out)
+        # Ours undone, nothing recorded.
+        self.assertEqual((kv.get("creates"), kv.get("releases"), kv.get("unmaps"), kv.get("vallocs")),
+                         ("1", "1", "1", "0"), out)
+        self.assertEqual(kv.get("quiesce"), "shim_oom", out)
+
+    def test_host_alloc_falls_back_to_the_drivers(self):
+        kv, out = self.run_probe("gprobe", "hostalloc")
+        self.assertEqual((kv.get("hostalloc"), kv.get("driver_host_allocs"), kv.get("unregs"), kv.get("hregs")),
+                         ("0", "1", "1", "0"), out)
+
+    def test_multicast_before_release_gets_the_drivers_handle(self):
+        kv, out = self.run_probe("gprobe", "mcplain")
+        self.assertEqual((kv.get("mc"), kv.get("driver_handle"), kv.get("releases")), ("0", "1", "0"), out)
+        self.assertEqual(kv.get("quiesce"), "shim_oom", out)
+
+    def test_after_release_unrecordable_handles_fail_out_of_memory(self):
+        for case in ("virt_create", "virt_retain", "virt_import"):
+            with self.subTest(case=case):
+                kv, out = self.run_probe("gprobe", case)
+                # CUDA_ERROR_OUT_OF_MEMORY, and the driver's object released.
+                self.assertEqual((kv.get("r"), kv.get("releases")), ("2", "1"), out)
+
+    def test_release_saves_nothing_it_cannot_record(self):
+        kv, out = self.run_probe("gprobe", "xdrop")
+        self.assertEqual((kv.get("save"), kv.get("unmapped"), kv.get("released"), kv.get("xdrops")),
+                         ("2", "0", "0", "0"), out)
+
+    def test_load_creates_nothing_it_cannot_record(self):
+        kv, out = self.run_probe("gprobe", "load")
+        self.assertEqual((kv.get("load"), kv.get("creates"), kv.get("xdrops"), kv.get("reply")),
+                         ("2", "0", "1", "oom"), out)
+
+    def test_fabric_map_out_of_memory_fails(self):
+        kv, out = self.run_probe("gprobe", "fabmap")
+        self.assertEqual((kv.get("fabmap"), kv.get("entries"), kv.get("reply")), ("-1", "0", "oom"), out)
+
+    # ── libnvsnap_ibv ───────────────────────────────────────────────────
+
+    def needs_ibv(self):
+        if not self.ibv:
+            self.skipTest("needs infiniband/verbs.h (IBV_INC)")
+
+    def test_ibv_control_fences(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "control")
+        self.assertEqual((kv.get("up"), kv.get("fence")), ("0", "0"), out)
+
+    def test_ibv_objects_work_unrecorded_and_fence_refuses(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "create")
+        self.assertEqual((kv.get("up"), kv.get("post_recv"), kv.get("post_send")), ("0", "0", "0"), out)
+        self.assertEqual(kv.get("polled"), "1", out)  # the write completed, as without the library
+        self.assertEqual((kv.get("fence"), kv.get("reply"), kv.get("query_after")), ("-1", "shim_oom", "0"), out)
+
+    def test_ibv_event_unrecorded_reaches_nccl_as_the_real_object(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "event")
+        self.assertEqual((kv.get("get"), kv.get("as_real")), ("0", "1"), out)
+        self.assertEqual((kv.get("fence"), kv.get("reply")), ("-1", "shim_oom"), out)
+
+    def test_ibv_fence_without_room_loses_no_completion(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "held")
+        self.assertEqual((kv.get("fence"), kv.get("reply"), kv.get("kept")), ("-1", "oom", "1"), out)
+
+    def test_ibv_tables_fail_without_abort(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "tables")
+        self.assertEqual((kv.get("empty"), kv.get("fill"), kv.get("over"), kv.get("found")), ("-1", "1", "0", "1"), out)
+        # The old table keeps one slot free, so a probe always ends.
+        self.assertEqual(kv.get("full_after"), str(64 - 33 - 1), out)
+        self.assertEqual((kv.get("slot"), kv.get("rport_null")), ("-1", "1"), out)
+
+    # ── preloaded ───────────────────────────────────────────────────────
+
+    def test_preloaded_process_runs_on_and_answers_not_capturable(self):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp,
+                   LD_PRELOAD=os.path.join(self.tmp, "inject", "libnvsnap_gpushare.so"))
+        p = subprocess.Popen([os.path.join(self.tmp, "app")], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=env)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.stdout.close)
+        lines = [p.stdout.readline().strip() for _ in range(2)]
+        if p.poll() is not None or lines[-1] != "ready":
+            p.wait(timeout=10)
+            self.fail("app: exit %s (%s), out %s, err %s" % (
+                p.returncode, signal.Signals(-p.returncode).name if p.returncode and p.returncode < 0 else "",
+                lines, p.stderr.read()))
+        self.assertEqual(lines[0], "reg=0")
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(10)
+        s.connect("\0nvsnap-gpushare.%d" % p.pid)
+        s.send(b"quiesce\0")
+        reply = s.recv(4096).rstrip(b"\0").decode()
+        s.close()
+        self.assertTrue(reply.startswith("err not capturable: shim_oom"), reply)
+        self.assertIsNone(p.poll())  # still running
+
+    def preload(self, argv, *extra):
+        libs = [os.path.join(self.tmp, "libnvsnap_gpushare.so"), *extra]
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, LD_PRELOAD=" ".join(libs))
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, env=env)
+
+    def test_non_cuda_child_runs_as_without_the_shim(self):
+        p = self.preload(["/bin/sh", "-c", "echo hi; ls / >/dev/null; " + sys.executable +
+                          " -I -c 'import fcntl, select, termios, sys; p = select.poll(); p.register(0); p.poll(0); "
+                          "print(\"py ok\")' </dev/null"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.split(), ["hi", "py", "ok"], p.stdout + p.stderr)
+        self.assertNotIn("nvsnap-gpushare", p.stderr)
+
+    def test_nvidia_smi_like_child_runs_as_without_the_shim(self):
+        p = self.preload([os.path.join(self.tmp, "smi")], os.path.join(self.tmp, "libfakeioctl.so"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.strip(), "smi ioctls=0,0,0 cuInit=0", p.stdout + p.stderr)
+        self.assertNotIn("nvsnap-gpushare", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
