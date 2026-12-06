@@ -878,6 +878,10 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		if !ready {
 			return reconcile.Result{Requeue: true}, nil
 		}
+		if mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode); utilsHAImplemented && mode != UtilsHAModeNone {
+			// HA replicas: a replacement runs worker-init after the bootstrap token has expired.
+			injectWorkerTokenIntoInit(utilsPod)
+		}
 	}
 
 	// One bare utils pod, or the HA Deployment when that path is enabled and allowed (see utilsInfraObject).

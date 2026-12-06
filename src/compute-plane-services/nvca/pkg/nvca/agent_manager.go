@@ -217,7 +217,7 @@ func startControllerManagerForAgent(
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
 			UtilsHAMode:                utilsHAMode,
 			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
-				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource, utilsHAMode),
 			ClusterID: a.ClusterID,
 		},
 	); err != nil {
@@ -302,14 +302,16 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 
 // workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
 // token, workerAuth registration) for MiniService utils pods. It needs a self-hosted cluster, the PSAT identity source,
-// and the DelegatedWorkerTokens feature flag. An empty source means PSAT, as in the config defaults and the NATS queue
-// setup. The operator defaults self-hosted clusters to PSAT, so the flag is what keeps the feature off until the
-// control plane accepts delegated tokens.
-func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+// and either the DelegatedWorkerTokens feature flag or a utils HA mode other than none: utils replicas need delegated
+// worker tokens, so turning HA on turns them on. An empty source means PSAT, as in the config defaults and the NATS
+// queue setup. The operator defaults self-hosted clusters to PSAT, so the flag and the HA mode are what keep the feature
+// off until the control plane accepts delegated tokens.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource,
+	utilsHAMode string) bool {
 	if tokenSource == "" {
 		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
 	}
 	return ff.IsFeatureFlagEnabled(featureflag.SelfHosted) &&
-		ff.IsFeatureFlagEnabled(featureflag.DelegatedWorkerTokens) &&
+		(ff.IsFeatureFlagEnabled(featureflag.DelegatedWorkerTokens) || utilsHAMode != mscontroller.UtilsHAModeNone) &&
 		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
 }

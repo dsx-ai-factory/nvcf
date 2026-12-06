@@ -37,6 +37,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
 func newWorkerIdentityScheme(t *testing.T) *runtime.Scheme {
@@ -259,4 +260,35 @@ func TestEnsureUtilsPodWorkerIdentity_ErrorClasses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInjectWorkerTokenIntoInit(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: common.InitContainerName}, {Name: "ess-init"}},
+		Containers:     []corev1.Container{{Name: "utils"}},
+	}}
+	injectWorkerTokenVolume(pod, "cl-abc123")
+	injectWorkerTokenIntoInit(pod)
+
+	hasTokenMount := func(c corev1.Container) bool {
+		for _, m := range c.VolumeMounts {
+			if m.Name == miniserviceWorkerSATVolumeName && m.MountPath == miniserviceWorkerSATMountPath && m.ReadOnly {
+				return true
+			}
+		}
+		return false
+	}
+	hasTokenEnv := func(c corev1.Container) bool {
+		for _, e := range c.Env {
+			if e.Name == miniserviceWorkerSATFilePathEnvKey && e.Value == miniserviceWorkerSATFilePath {
+				return true
+			}
+		}
+		return false
+	}
+	assert.True(t, hasTokenMount(pod.Spec.InitContainers[0]), "worker-init mounts the projected token")
+	assert.True(t, hasTokenEnv(pod.Spec.InitContainers[0]), "worker-init gets the token file env")
+	assert.False(t, hasTokenMount(pod.Spec.InitContainers[1]), "other init containers are left alone")
+	assert.True(t, hasTokenMount(pod.Spec.Containers[0]), "utils keeps its mount from injectWorkerTokenVolume")
+	assert.Len(t, pod.Spec.Volumes, 1, "the volume is added once")
 }

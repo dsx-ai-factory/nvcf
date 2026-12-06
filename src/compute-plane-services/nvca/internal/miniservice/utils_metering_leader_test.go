@@ -39,6 +39,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
@@ -480,6 +481,16 @@ func TestMeteringLeaderTemplateSupport(t *testing.T) {
 	for _, v := range bare.Spec.Volumes {
 		assert.NotEqual(t, utilsPodInfoVolume, v.Name)
 	}
+}
+
+// With delegated worker tokens the prepared utils pod runs as the worker ServiceAccount, and the HA Deployment keeps it.
+func TestUtilsDeploymentKeepsTheWorkerServiceAccount(t *testing.T) {
+	pod := preparedUtilsPod("6")
+	injectWorkerTokenVolume(pod, "cluster-1")
+	dep, _, err := buildUtilsDeployment(haMS(), pod, 2)
+	require.NoError(t, err)
+	require.NotNil(t, dep)
+	assert.Equal(t, miniservice.WorkerServiceAccountName, dep.Spec.Template.Spec.ServiceAccountName)
 }
 
 // TestMarkFirstMeteringLeaderDuringInit runs the install gate while it still waits for init containers: it marks a

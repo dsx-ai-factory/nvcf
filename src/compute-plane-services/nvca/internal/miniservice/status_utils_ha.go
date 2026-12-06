@@ -222,7 +222,7 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 		}
 		return nil, nil
 	}
-	pods, err := listReplicaPodsOf(ctx, r.Client, ms.Spec.Namespace, dep.UID)
+	pods, err := listReplicaPodsOf(ctx, r.Client, ms, dep)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +415,7 @@ func (r *Reconciler) recordUtilsReplicaHealth(ctx context.Context, ms *v1alpha1.
 	default:
 		return
 	}
-	fields := utilsReplicaLogFields(ms, s)
+	fields := utilsReplicaLogFields(ms, s, r.ClusterID)
 	if r.replicaEventLog != nil {
 		r.replicaEventLog.WithFields(fields).Log(level, msg)
 		return
@@ -443,10 +443,13 @@ func servedBeforeNVCAStart(ms *v1alpha1.MiniService, dep *appsv1.Deployment) boo
 }
 
 // utilsReplicaLogFields are the identifiers the replica event logs carry, where the MiniService carries them.
-func utilsReplicaLogFields(ms *v1alpha1.MiniService, s utilsReplicasSummary) logrus.Fields {
+func utilsReplicaLogFields(ms *v1alpha1.MiniService, s utilsReplicasSummary, clusterID string) logrus.Fields {
 	f := logrus.Fields{
 		"namespace": ms.Namespace, "name": ms.Name, "instance_namespace": ms.Spec.Namespace,
 		"desired": s.Desired, "serving": s.Serving, "starting": s.Starting, "failed": s.Failed, "terminating": s.Terminating,
+	}
+	if clusterID != "" {
+		f["cluster_id"] = clusterID
 	}
 	for field, label := range map[string]string{
 		"request_id": nvcatypes.ICMSRequestIDKey, "function_id": nvcatypes.FunctionIDKey,
