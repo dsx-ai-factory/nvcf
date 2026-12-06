@@ -20,15 +20,21 @@ fake verbs of test_ibv. The test checks that, out of memory,
   * cuMemHostRegister goes through, and quiesce (also a later one) and a
     release that follows a successful quiesce refuse, gates open;
   * cuMemAlloc and cuMemHostAlloc fall back to the driver's own, which
-    cuMemFree and cuMemFreeHost then free; a multicast object before any
-    release goes to the app as the driver's handle;
+    cuMemFree and cuMemFreeHost then free, and the process still answers
+    on its control socket; a multicast object before any release goes to
+    the app as the driver's handle; cuIpcGetMemHandle fails with
+    OUT_OF_MEMORY rather than hand out a key no importer would find; an
+    unrecorded import is unbound through its live handle;
   * after a release (handle values of ours) cuMemCreate, cuMemRetain and
     cuMemImport are undone and fail with OUT_OF_MEMORY;
   * "release" saves no allocation it could not record, "load" creates
-    none, and a fabric map that cannot be read whole fails;
-  * NCCL's verbs objects are created and used as without the library, an
-    async event reaches NCCL as the real object, and the fence refuses
-    with shim_oom; a fence that cannot keep NCCL's completions refuses
+    none, and "remap" fails on a fabric map that cannot be read whole
+    (each through its command handler);
+  * NCCL's verbs objects are created and used as without the library; an
+    async event reaches NCCL as its shadow (a spare record), or as the
+    real object once the spares run out, and every ack reaches the real
+    object; a context that cannot be recorded still counts, so gpushare
+    fences; the fence refuses with shim_oom; a fence that cannot keep NCCL's completions refuses
     without polling them, so none is lost; the translation tables, the
     peer table and the queue pair slots fail with -1 instead of aborting;
 
@@ -108,6 +114,8 @@ CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); ret
 CUresult cuMemcpyHtoD_v2(H d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemAlloc_v2(H *p, size_t s) { (void)s; *p = 0xA0000000ULL; stub_allocs++; return 0; }
 CUresult cuMemFree_v2(H p) { (void)p; return 0; }
+H stub_unbound;
+CUresult cuMulticastUnbind(H mc, int d, size_t o, size_t s) { (void)d; (void)o; (void)s; stub_unbound = mc; return 0; }
 """
 
 # libnvsnap_gpushare's source, with realloc failing while fail_realloc is set.
@@ -122,8 +130,15 @@ static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : rea
 #include <sys/wait.h>
 
 extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports;
+extern unsigned long long stub_unbound;
 static char rep[GPUSHARE_REPLY_MAX];
 static const char *word(const char *r) { return !strncmp(r, "err not capturable: shim_oom", 28) ? "shim_oom" : r; }
+/* Through the control socket, as the tool asks: -1 if there is none. */
+static int ask(const char *what)
+{
+    rep[0] = 0;
+    return request(getpid(), what, -1, rep, sizeof(rep), NULL);
+}
 
 int main(int argc, char **argv)
 {
@@ -171,8 +186,9 @@ int main(int argc, char **argv)
         fail_realloc = 0;
         printf("alloc=%d driver=%d driver_allocs=%d creates=%d releases=%d unmaps=%d vallocs=%d\n", r,
                d == 0xA0000000ULL, stub_allocs, stub_creates, stub_releases, stub_unmaps, n_vallocs);
-        do_quiesce(rep, sizeof(rep));
-        printf("quiesce=%s\n", word(rep));
+        /* The first allocation: the refusal needs the control socket. */
+        int a = ask("quiesce");
+        printf("ctl=%d quiesce=%s\n", a, word(rep));
         return 0;
     }
     if (!strcmp(c, "hostalloc")) {
@@ -181,6 +197,30 @@ int main(int argc, char **argv)
         CUresult r = w_host_alloc(&p, 4096, 0);
         fail_realloc = 0;
         printf("hostalloc=%d driver_host_allocs=%d unregs=%d hregs=%d\n", r, stub_host_allocs, stub_host_unregs, n_hregs);
+        int a = ask("quiesce");
+        printf("ctl=%d quiesce=%s\n", a, word(rep));
+        return 0;
+    }
+    if (!strcmp(c, "ipcget")) {
+        /* An allocation of ours; its IPC key cannot be recorded. */
+        CUdeviceptr d = 0;
+        if (w_alloc(&d, 4 << 20) || !n_vallocs) return 3;
+        CUipcMemHandle hd;
+        fail_realloc = 1;
+        CUresult r = w_ipc_get(&hd, d);
+        fail_realloc = 0;
+        printf("ipcget=%d xregs=%d\n", r, n_xregs);
+        return 0;
+    }
+    if (!strcmp(c, "unbind")) {
+        /* After a release, an import bound to a multicast object without a
+         * record of it as one (imp_to_mc out of memory). */
+        virt = 1;
+        CUmemGenericAllocationHandle h = 0;
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (w_import(&h, (void *)(uintptr_t)fd, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) || n_imps != 1) return 3;
+        CUresult r = w_mc_unbind(h, 0, 0, 2 << 20);
+        printf("unbind=%d app_value=%d live=%d\n", r, h != imps[0].cur_h, stub_unbound == imps[0].cur_h);
         return 0;
     }
     if (!strcmp(c, "mcplain")) {  /* before any release: the driver's handle */
@@ -212,15 +252,14 @@ int main(int argc, char **argv)
         CUmemGenericAllocationHandle h;
         CUdeviceptr va = 0x7e0000000000ULL;
         if (w_mem_create(&h, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h, 0)) return 3;
-        int nx = 0;
-        size_t nb = 0;
+        do_quiesce(rep, sizeof(rep));
+        if (strncmp(rep, "ok", 2)) return 3;
         int unmaps = stub_unmaps, releases = stub_releases;
         fail_realloc = 1;
-        pthread_mutex_lock(&mu);
-        CUresult r = xdrop_save_all(&nx, &nb);
-        pthread_mutex_unlock(&mu);
+        do_release(rep, sizeof(rep), NULL);
         fail_realloc = 0;
-        printf("save=%d unmapped=%d released=%d xdrops=%d\n", r, stub_unmaps - unmaps, stub_releases - releases, n_xdrops);
+        printf("unmapped=%d released=%d xdrops=%d reply=%s\n", stub_unmaps - unmaps, stub_releases - releases, n_xdrops,
+               !strncmp(rep, "err", 3) ? "err" : rep);
         return 0;
     }
     if (!strcmp(c, "load")) {
@@ -237,15 +276,11 @@ int main(int argc, char **argv)
         xdrops = malloc(sizeof(x));
         xdrops[0] = x;
         n_xdrops = cap_xdrops = 1;
-        int nx = 0;
-        size_t nb = 0;
         rep[0] = 0;
         fail_realloc = 1;
-        pthread_mutex_lock(&mu);
-        CUresult r = xdrop_load_all(&nx, &nb, rep, sizeof(rep));
-        pthread_mutex_unlock(&mu);
+        do_load(rep, sizeof(rep), NULL);
         fail_realloc = 0;
-        printf("load=%d creates=%d xdrops=%d swaps=%d reply=%s\n", r, stub_creates, n_xdrops, n_swaps,
+        printf("creates=%d xdrops=%d swaps=%d reply=%s\n", stub_creates, n_xdrops, n_swaps,
                strstr(rep, "out of memory") ? "oom" : rep);
         return 0;
     }
@@ -259,11 +294,12 @@ int main(int argc, char **argv)
             }
         }
         fclose(f);
+        rep[0] = 0;
         fail_realloc = 1;
-        int r = read_fabmap(path, rep, sizeof(rep));
+        do_remap(rep, sizeof(rep), path);
         fail_realloc = 0;
         unlink(path);
-        printf("fabmap=%d entries=%d reply=%s\n", r, n_fmap, strstr(rep, "out of memory") ? "oom" : "other");
+        printf("entries=%d reply=%s\n", n_fmap, strstr(rep, "out of memory") ? "oom" : rep);
         return 0;
     }
     printf("unknown case %s\n", c);
@@ -287,6 +323,9 @@ static void *probe_malloc(size_t n) { return fail_calloc ? NULL : malloc(n); }
 #undef realloc
 #undef calloc
 #undef malloc
+#ifndef SPARE_UNACKED
+#define SPARE_UNACKED 64  /* a library without spare records (negative control) */
+#endif
 /* map_put's result; 0 from a library whose map_put returns nothing (it
  * aborts instead: the negative control builds against one). */
 #define PUT(m, k, v) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(map_put(m, k, v)), int), \
@@ -375,10 +414,45 @@ int main(int argc, char **argv)
         fail_realloc = 1;
         int r = ibv_get_async_event(ctx, &ev);
         fail_realloc = 0;
-        int as_real = ev.element.qp == ((struct vqp *)qa)->real;
+        int as_shadow = ev.element.qp == qa;
         ibv_ack_async_event(&ev);
+        int un = unacked_count();
+        /* The fake refuses (EBUSY) to destroy a queue pair with an event not
+         * acknowledged. */
+        int d = ibv_destroy_qp(qa);
+        printf("get=%d as_shadow=%d unacked=%d destroy=%d marked=%d\n", r, as_shadow, un, d, oom || unsupported);
+        return 0;
+    }
+    if (!strcmp(c, "events")) {
+        /* More events outstanding than spare records. */
+        if (up()) return 3;
+        struct ibv_async_event ev[SPARE_UNACKED + 1];
+        int shadows = 0, r = 0;
+        fail_realloc = 1;
+        for (int i = 0; i <= SPARE_UNACKED; i++) {
+            fakes_raise(((struct vqp *)qa)->real);
+            r |= ibv_get_async_event(ctx, &ev[i]);
+            shadows += ev[i].element.qp == qa;
+        }
+        fail_realloc = 0;
+        int last_real = ev[SPARE_UNACKED].element.qp == ((struct vqp *)qa)->real;
+        for (int i = 0; i <= SPARE_UNACKED; i++) ibv_ack_async_event(&ev[i]);
         int f = nvsnap_ibv_fence(rep, sizeof(rep));
-        printf("get=%d as_real=%d fence=%d reply=%s\n", r, as_real, f, word(rep));
+        int un = unacked_count();
+        int d = ibv_destroy_qp(qa);
+        printf("get=%d shadows=%d last_real=%d unacked=%d fence=%d reply=%s destroy=%d\n", r, shadows, last_real, un, f,
+               word(rep), d);
+        return 0;
+    }
+    if (!strcmp(c, "ctx")) {
+        /* The first context cannot be recorded: gpushare must still fence. */
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fail_realloc = 1;
+        ctx = l ? ibv_open_device(l[0]) : NULL;
+        fail_realloc = 0;
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        printf("open=%d count=%d fence=%d reply=%s\n", ctx != NULL, nvsnap_ibv_count(), f, word(rep));
         return 0;
     }
     if (!strcmp(c, "held")) {
@@ -607,12 +681,23 @@ static char rep[256];""", 1)
         # Ours undone, nothing recorded.
         self.assertEqual((kv.get("creates"), kv.get("releases"), kv.get("unmaps"), kv.get("vallocs")),
                          ("1", "1", "1", "0"), out)
-        self.assertEqual(kv.get("quiesce"), "shim_oom", out)
+        # The tool reaches the process, which refuses.
+        self.assertEqual((kv.get("ctl"), kv.get("quiesce")), ("0", "shim_oom"), out)
 
     def test_host_alloc_falls_back_to_the_drivers(self):
         kv, out = self.run_probe("gprobe", "hostalloc")
         self.assertEqual((kv.get("hostalloc"), kv.get("driver_host_allocs"), kv.get("unregs"), kv.get("hregs")),
                          ("0", "1", "1", "0"), out)
+        self.assertEqual((kv.get("ctl"), kv.get("quiesce")), ("0", "shim_oom"), out)
+
+    def test_ipc_key_it_cannot_record_fails_out_of_memory(self):
+        kv, out = self.run_probe("gprobe", "ipcget")
+        # No handle whose key no importer would find.
+        self.assertEqual((kv.get("ipcget"), kv.get("xregs")), ("2", "0"), out)
+
+    def test_unbind_of_an_unrecorded_import_reaches_the_live_handle(self):
+        kv, out = self.run_probe("gprobe", "unbind")
+        self.assertEqual((kv.get("unbind"), kv.get("app_value"), kv.get("live")), ("0", "1", "1"), out)
 
     def test_multicast_before_release_gets_the_drivers_handle(self):
         kv, out = self.run_probe("gprobe", "mcplain")
@@ -628,17 +713,16 @@ static char rep[256];""", 1)
 
     def test_release_saves_nothing_it_cannot_record(self):
         kv, out = self.run_probe("gprobe", "xdrop")
-        self.assertEqual((kv.get("save"), kv.get("unmapped"), kv.get("released"), kv.get("xdrops")),
-                         ("2", "0", "0", "0"), out)
+        self.assertEqual((kv.get("reply"), kv.get("unmapped"), kv.get("released"), kv.get("xdrops")),
+                         ("err", "0", "0", "0"), out)
 
     def test_load_creates_nothing_it_cannot_record(self):
         kv, out = self.run_probe("gprobe", "load")
-        self.assertEqual((kv.get("load"), kv.get("creates"), kv.get("xdrops"), kv.get("reply")),
-                         ("2", "0", "1", "oom"), out)
+        self.assertEqual((kv.get("creates"), kv.get("xdrops"), kv.get("reply")), ("0", "1", "oom"), out)
 
     def test_fabric_map_out_of_memory_fails(self):
         kv, out = self.run_probe("gprobe", "fabmap")
-        self.assertEqual((kv.get("fabmap"), kv.get("entries"), kv.get("reply")), ("-1", "0", "oom"), out)
+        self.assertEqual((kv.get("entries"), kv.get("reply")), ("0", "oom"), out)
 
     # ── libnvsnap_ibv ───────────────────────────────────────────────────
 
@@ -658,11 +742,28 @@ static char rep[256];""", 1)
         self.assertEqual(kv.get("polled"), "1", out)  # the write completed, as without the library
         self.assertEqual((kv.get("fence"), kv.get("reply"), kv.get("query_after")), ("-1", "shim_oom", "0"), out)
 
-    def test_ibv_event_unrecorded_reaches_nccl_as_the_real_object(self):
+    def test_ibv_event_without_memory_reaches_nccl_as_its_shadow(self):
         self.needs_ibv()
         kv, out = self.run_probe("iprobe", "event")
-        self.assertEqual((kv.get("get"), kv.get("as_real")), ("0", "1"), out)
+        # A spare record: NCCL gets the shadow, and its ack reaches the real object.
+        self.assertEqual((kv.get("get"), kv.get("as_shadow"), kv.get("unacked")), ("0", "1", "0"), out)
+        # Nothing was lost: the process stays capturable.
+        self.assertEqual((kv.get("destroy"), kv.get("marked")), ("0", "0"), out)
+
+    def test_ibv_events_beyond_the_spare_records_refuse(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "events")
+        self.assertEqual((kv.get("get"), kv.get("shadows"), kv.get("last_real")), ("0", "64", "1"), out)
+        # Every ack reached the real object.
+        self.assertEqual((kv.get("unacked"), kv.get("destroy")), ("0", "0"), out)
         self.assertEqual((kv.get("fence"), kv.get("reply")), ("-1", "shim_oom"), out)
+
+    def test_ibv_unrecorded_context_still_counts(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "ctx")
+        # gpushare fences when the count is above 0 (ibv_devices), and the fence refuses.
+        self.assertEqual((kv.get("open"), kv.get("count"), kv.get("fence"), kv.get("reply")),
+                         ("1", "1", "-1", "shim_oom"), out)
 
     def test_ibv_fence_without_room_loses_no_completion(self):
         self.needs_ibv()

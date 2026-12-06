@@ -506,13 +506,13 @@ EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union
     /* Its type too: a restore must use an entry of the same type, or the
      * queue pair's RoCE version differs from its peer's. */
     int type = r ? -1 : gid_type(c, port, index);
-    leave();
-    if (!r) {
+    if (!r) {  /* inside the call: a suspend waits for it, so a loss here refuses that suspend */
         struct vgid g = { .port = port, .index = index, .old = *gid, .cur = *gid, .cur_index = index, .type = type };
         pthread_mutex_lock(&omu);
         if (PUSHP(c->gids, c->n_gids, g)) lost("GIDs");
         pthread_mutex_unlock(&omu);
     }
+    leave();
     return r;
 }
 
@@ -815,6 +815,11 @@ EXPORT int ibv_set_ece(struct ibv_qp *qp, struct ibv_ece *ece)
  * omu (which a suspend holds while it destroys). */
 struct unacked { void *shadow, *real; };
 static struct unacked *unacked; static int n_unacked;
+/* Records for when the list cannot grow (out of memory): an event handed
+ * out as a shadow must find its real object at the ack. They run out only
+ * with 64 events outstanding at once, none acknowledged. */
+#define SPARE_UNACKED 64
+static struct unacked spare_unacked[SPARE_UNACKED]; static int n_spare_unacked;
 static pthread_mutex_t amu = PTHREAD_MUTEX_INITIALIZER;
 
 static void **event_obj(struct ibv_async_event *e, int *cq)
@@ -836,7 +841,7 @@ static void **event_obj(struct ibv_async_event *e, int *cq)
 static int unacked_count(void)
 {
     pthread_mutex_lock(&amu);
-    int n = n_unacked;
+    int n = n_unacked + n_spare_unacked;
     pthread_mutex_unlock(&amu);
     return n;
 }
@@ -875,10 +880,14 @@ EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *
             if (*obj != real) {
                 struct unacked u = { *obj, real };
                 pthread_mutex_lock(&amu);
-                /* Not recorded: NCCL gets the real object, which its ack
-                 * then reaches as it is (a shadow there would leave the
-                 * real one unacknowledged, and its destroy waiting). */
-                if (PUSHP(unacked, n_unacked, u)) *obj = real, lost("async events");
+                /* Out of memory: a spare record. With none left, NCCL gets
+                 * the real object, whose ack then reaches it as it is (a
+                 * shadow would leave it unacknowledged, and its destroy
+                 * waiting); the process is marked, and the fence refuses. */
+                if (PUSHP(unacked, n_unacked, u)) {
+                    if (n_spare_unacked < SPARE_UNACKED) spare_unacked[n_spare_unacked++] = u;
+                    else *obj = real, lost("async events");
+                }
                 pthread_mutex_unlock(&amu);
             }
         }
@@ -894,8 +903,15 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
     void **obj = event_obj(&e, &cq);
     if (obj) {
         pthread_mutex_lock(&amu);
-        for (int i = 0; i < n_unacked; i++)
-            if (unacked[i].shadow == *obj) { *obj = unacked[i].real; unacked[i] = unacked[--n_unacked]; break; }
+        int found = 0;
+        for (int i = 0; !found && i < n_unacked; i++)
+            if (unacked[i].shadow == *obj) { *obj = unacked[i].real; unacked[i] = unacked[--n_unacked]; found = 1; }
+        for (int i = 0; !found && i < n_spare_unacked; i++)
+            if (spare_unacked[i].shadow == *obj) {
+                *obj = spare_unacked[i].real;
+                spare_unacked[i] = spare_unacked[--n_spare_unacked];
+                found = 1;
+            }
         pthread_mutex_unlock(&amu);
     }
     R.ack_async_event(&e);
@@ -2079,5 +2095,8 @@ EXPORT int nvsnap_ibv_count(void)
     pthread_mutex_lock(&omu);
     int r = n_ctxs;
     pthread_mutex_unlock(&omu);
+    /* A context it could not record (out of memory) is open too: gpushare
+     * then fences, and the fence refuses (shim_oom). */
+    if (!r && __atomic_load_n(&oom, __ATOMIC_SEQ_CST)) r = 1;
     return r;
 }

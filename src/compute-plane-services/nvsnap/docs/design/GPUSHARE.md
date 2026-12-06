@@ -218,8 +218,10 @@ Limits of the integration:
   own, `cuMemCreate`, `cuMemRetainAllocationHandle`,
   `cuMemImportFromShareableHandle` and `cuMulticastCreate` that cannot be
   recorded are undone and return `CUDA_ERROR_OUT_OF_MEMORY`, as the driver
-  would; so is `cuIpcOpenMemHandle` at any time.
-  `cuMemAlloc` and `cuMemHostAlloc` fall back to the driver's own.
+  would; so are `cuIpcOpenMemHandle` and `cuIpcGetMemHandle` (on memory
+  of the shim's) at any time. `cuMemAlloc` and `cuMemHostAlloc` fall back
+  to the driver's own. The first record lost starts the control socket,
+  so the tool always reaches the process and hears the refusal.
   libnvsnap_ibv does the same for NCCL's verbs objects (below). Tests:
   `tests/gpushare/host/test_no_abort.py`.
 
@@ -528,7 +530,11 @@ two points, and the two have different results:
   queue pair or completion queue that NCCL does not acknowledge within
   2 s (the provider cannot destroy the object before). So does any object
   the library could not record for lack of memory (`not capturable:
-  shim_oom`; NCCL's call went through). A refusal at
+  shim_oom`; NCCL's call went through; a device context it could not
+  record still counts, so gpushare fences). An async event whose record
+  cannot be stored uses one of 64 spare records, so NCCL still gets the
+  shadow object; past those it gets the real object, and the process is
+  marked. A refusal at
   `quiesce`, or at a `release` with no fence before it, lets NCCL's calls
   run again, and the workload runs on.
 - At queue creation, which fails the program at its start: a completion

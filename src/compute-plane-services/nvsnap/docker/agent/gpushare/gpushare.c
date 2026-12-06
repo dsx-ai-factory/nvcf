@@ -392,6 +392,7 @@ struct xreg {
 static int untracked;  /* set once, never cleared */
 static char untracked_why[64];
 static pthread_mutex_t untracked_mu = PTHREAD_MUTEX_INITIALIZER;
+static void start_ctl(void);
 static void mark_untracked(const char *what)
 {
     pthread_mutex_lock(&untracked_mu);
@@ -400,6 +401,10 @@ static void mark_untracked(const char *what)
     __atomic_store_n(&untracked, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&untracked_mu);
     if (first) logf_("out of memory recording %s: the app goes on, but this process cannot be checkpointed", what);
+    /* The refusal needs the control socket: without one the tool takes the
+     * process for one that does not take part, and checkpoints it. (It
+     * takes only its own lock, so callers may hold mu.) */
+    start_ctl();
 }
 /* 1 (reply set) once mark_untracked ran. */
 static int refuse_untracked(char *reply, size_t n)
@@ -516,12 +521,13 @@ VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Registry id for the allocation mapped at va (mu held). */
+/* Registry id for the allocation mapped at va (mu held); 0 (no id: ids
+ * start at 1) if out of memory, and the process is marked. */
 static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h)
 {
     for (int i = 0; i < n_xregs; i++)
         if (xregs[i].va == va) return xregs[i].id;
-    PUSH(xregs, ((struct xreg){ next_id, va, h }));
+    if (TRY_PUSH(xregs, ((struct xreg){ next_id, va, h }))) return 0;
     return next_id++;
 }
 
@@ -3467,8 +3473,11 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
             PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
-            for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
-            for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
+            /* No id (out of memory): the entry keeps its handle, as before the map. */
+            for (int j = 0; j < n_exps; j++)
+                if (exps[j].h == h && !exps[j].id && (exps[j].id = xreg_id(va, 0))) exps[j].h = 0;
+            for (int j = 0; j < n_fexps; j++)
+                if (fexps[j].h == h && !fexps[j].id && (fexps[j].id = xreg_id(va, 0))) fexps[j].h = 0;
         }
     }
     pthread_mutex_unlock(&mu);
@@ -4223,6 +4232,10 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
             w.key = xreg_id(vallocs[i].va, vallocs[i].h);  /* same id for the same allocation */
         }
     pthread_mutex_unlock(&mu);
+    /* Its key could not be recorded: no importer would find it. The memory
+     * is the shim's (cuMemCreate), not the driver's legacy IPC kind, so the
+     * driver's call cannot take over: fail as the driver would. */
+    if (w.size && !w.key) return CUDA_ERROR_OUT_OF_MEMORY;
     if (!w.size) {
         int legacy = 0;
         CUdeviceptr base = 0;
@@ -4500,7 +4513,7 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
 {
     pthread_mutex_lock(&mu);
     int m = find_mc(mch);
-    if (m >= 0) mch = mcs[m].cur_h;
+    mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* an import imp_to_mc could not record: as in w_mc_add */
     CUresult r = REAL(r_mc_unbind, "cuMulticastUnbind")(mch, dev, mcoff, size);
     for (int i = n_mcbinds - 1; r == CUDA_SUCCESS && i >= 0; i--)
         if (mcbinds[i].mc == m && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff && mcbinds[i].mcoff < mcoff + size)
