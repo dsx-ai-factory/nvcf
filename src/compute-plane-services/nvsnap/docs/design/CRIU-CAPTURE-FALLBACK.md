@@ -110,7 +110,7 @@ preflight only warns (`socketScan.findings`), and an undetected MPTCP socket sti
 
 A block every pod of the configuration would hit (today only an MPTCP socket) is recorded as a failed capture of
 the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
-`criu_group.go`), with `reason` starting `preflight: ` and `source` naming the refused leader. As nothing was
+`criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
 frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod
 restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
 
