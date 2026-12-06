@@ -65,6 +65,13 @@ func (s *Server) PostStageTransitionEvent(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if err = matchRouteIdentity(mux.Vars(r), ste.FunctionVersionId, ste.InstanceId); err != nil {
+		status := http.StatusBadRequest
+		api_error.GenerateErrorResponse(traceCtx, errType, err.Error(), r.URL.Path, status, err, w)
+		logging.LogHTTPResponse(traceCtx, logger, status, w.Header())
+		return
+	}
+
 	if !middleware.IsTenantAuthorized(traceCtx, ste.NcaId) {
 		status := http.StatusForbidden
 		err := errors.New("tenant is not authorized")

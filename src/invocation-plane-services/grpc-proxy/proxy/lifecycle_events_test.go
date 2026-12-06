@@ -109,7 +109,7 @@ func newEventDirector(t *testing.T, publisher *eventledger.Publisher) *StreamDir
 func setUpSession(t *testing.T, director *StreamDirector, requestId *uuid.UUID) (*worker.WorkerConnection, workerAuthInfo) {
 	t.Helper()
 	client, _ := net.Pipe()
-	wc, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", requestId)
+	wc, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", requestId, acquisitionWindow{})
 	require.NoError(t, err)
 	token := director.workerAuth.Get(testWorkerToken)
 	require.NotNil(t, token)
@@ -210,7 +210,7 @@ func TestRegisterWorkerAfterClientLeftPublishesNothing(t *testing.T) {
 	director := newEventDirector(t, publisher)
 	client, _ := net.Pipe()
 	tracking := worker.NewConnectionTrackingConn(client)
-	_, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil)
+	_, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil, acquisitionWindow{})
 	require.NoError(t, err)
 	info := director.workerAuth.Get(testWorkerToken).Value()
 	require.NoError(t, tracking.Close())
@@ -244,7 +244,7 @@ func TestDispatchFailurePublishesSetupFailed(t *testing.T) {
 			director.eventLedger = publisher
 			t.Cleanup(func() { _ = director.Close() })
 			client, _ := net.Pipe()
-			_, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", nil)
+			_, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", nil, acquisitionWindow{})
 			require.Error(t, err)
 			publisher.Close()
 
@@ -269,7 +269,7 @@ func TestStreamingDispatchWaitsForAWorker(t *testing.T) {
 		director.eventLedger = publisher
 		t.Cleanup(func() { _ = director.Close() })
 		client, _ := net.Pipe()
-		_, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", nil)
+		_, err := director.getAndInitWorkerConnection(t.Context(), worker.NewConnectionTrackingConn(client), "client-auth", testFunctionId, "", nil, acquisitionWindow{})
 		require.NoError(t, err)
 		return director, publisher, received, answered
 	}
@@ -358,7 +358,7 @@ func TestClientCloseAfterAttachPublishesClosed(t *testing.T) {
 	director := newEventDirector(t, publisher)
 	client, _ := net.Pipe()
 	tracking := worker.NewConnectionTrackingConn(client)
-	_, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil)
+	_, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil, acquisitionWindow{})
 	require.NoError(t, err)
 	info := director.workerAuth.Get(testWorkerToken).Value()
 	workerLink, _ := net.Pipe()
@@ -411,7 +411,7 @@ func attachThenClose(t *testing.T, director *StreamDirector, origin string) *wor
 	t.Helper()
 	client, _ := net.Pipe()
 	tracking := worker.NewConnectionTrackingConn(client)
-	wc, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil)
+	wc, err := director.getAndInitWorkerConnection(t.Context(), tracking, "client-auth", testFunctionId, "", nil, acquisitionWindow{})
 	require.NoError(t, err)
 	info := director.workerAuth.Get(testWorkerToken).Value()
 	workerLink, _ := net.Pipe()

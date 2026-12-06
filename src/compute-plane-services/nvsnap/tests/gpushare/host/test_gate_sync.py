@@ -23,6 +23,10 @@ SYNC_MS and counts its calls. The test checks that
     when the state lock is busy at that moment (retried until it is free),
     and also after a "resume" from it that failed, or an "open" that found
     nothing to open;
+  * synchronous allocations (cuMemAlloc, cuMemCreate) wait at the memory
+    gate, so the memory "plan" measured after "quiesce" still holds at
+    "release"; so do cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle,
+    which change which allocations "release" may drop;
   * a batched copy (CUDA 12 and 13 entry points) waits at the memory gate,
     and a lookup through cuGetProcAddress gets the wrapper of the version
     and stream it asked for, even at an address no exported name has.
@@ -43,6 +47,7 @@ CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 
 STUB = r"""
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 typedef int CUresult;
 int stub_syncs;
@@ -54,6 +59,88 @@ CUresult cuDevicePrimaryCtxRetain(void **c, int d) { (void)d; *c = (void *)1; re
 CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
 CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
 CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
+/* The names cuda.h maps these to (push_dev_ctx, pop_ctx). */
+CUresult cuCtxPushCurrent_v2(void *c) { (void)c; return 0; }
+CUresult cuCtxPopCurrent_v2(void **c) { *c = (void *)1; return 0; }
+CUresult cuDevicePrimaryCtxRelease_v2(int d) { (void)d; return 0; }
+int stub_allocs;
+CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
+{ (void)n; *d = 0x1000; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+/* Each handle's references, as the driver counts them: cuMemCreate makes
+ * one, cuMemRetainAllocationHandle adds one, cuMemRelease takes one.
+ * stub_over_released counts releases of a handle with none left. */
+int stub_refs[512], stub_over_released;
+unsigned long long stub_over_h;
+CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
+{
+    (void)n; (void)p; (void)f;
+    *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST);
+    if (*h < 512) stub_refs[*h] = 1;
+    return 0;
+}
+/* Mapping calls fail unless stub_map_ok, so the probe's bookkeeping and
+ * control thread stay out of the gate test, which counts calls that reach
+ * the driver. With stub_map_ok they succeed, and a retain returns the
+ * handle mapped at the address, as the driver does. */
+int stub_maps, stub_map_ok;
+static unsigned long long map_va[64], map_h[64];
+static int n_map;
+CUresult cuMemMap(unsigned long long va, size_t n, size_t o, unsigned long long h, unsigned long long f)
+{
+    (void)n; (void)o; (void)f;
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    if (!stub_map_ok || n_map == 64) return 1;
+    map_va[n_map] = va; map_h[n_map++] = h;
+    return 0;
+}
+CUresult cuMemUnmap(unsigned long long va, size_t n)
+{
+    (void)n;
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    if (!stub_map_ok) return 1;
+    for (int i = 0; i < n_map; i++) if (map_va[i] == va) map_va[i] = 0;
+    return 0;
+}
+/* stub_retain77: every retain returns handle 0x77, staying in the driver
+ * (stub_in_retain = 1) until stub_retain_go, at most 5 s. */
+int stub_retain77, stub_in_retain, stub_retain_go;
+CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
+{
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    if (stub_retain77) {
+        *h = 0x77;
+        __atomic_store_n(&stub_in_retain, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&stub_retain_go, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        return 0;
+    }
+    for (int i = n_map - 1; stub_map_ok && i >= 0; i--)
+        if (map_va[i] == (unsigned long long)a) {
+            *h = map_h[i];
+            if (*h < 512) stub_refs[*h]++;
+            return 0;
+        }
+    return 1;
+}
+CUresult cuMemRelease(unsigned long long h)
+{
+    if (h < 512 && --stub_refs[h] < 0) { stub_over_released++; stub_over_h = h; }
+    return 0;
+}
+CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
+{ (void)l; (void)va; *f = 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+/* What alloc_sync needs to back a cuMemAlloc of 2 MiB or more with cuMem. */
+CUresult cuCtxGetDevice(int *d) { *d = 0; return 0; }
+CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
+static unsigned long long next_va = 0x40000000ULL;
+CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsigned long long a, unsigned long long f)
+{ (void)al; (void)a; (void)f; *va = __atomic_fetch_add(&next_va, n + (2 << 20), __ATOMIC_SEQ_CST); return 0; }
+CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c) { (void)va; (void)n; (void)d; (void)c; return 0; }
+/* Device memory: CUmemAllocationProp's location.type (the probe checks
+ * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
+CUresult cuMemGetAllocationPropertiesFromHandle(int *p, unsigned long long h)
+{ (void)h; memset(p, 0, 4 * sizeof(int)); p[2] = 1; return 0; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -62,21 +149,6 @@ CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __AT
 static CUresult unexported(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuGetProcAddress_v2(const char *s, void **p, int v, unsigned long long f, void *q)
 { (void)s; (void)v; (void)f; (void)q; *p = (void *)unexported; return 0; }
-/* cuMemRetainAllocationHandle stays in the driver (stub_in_retain = 1)
- * until stub_retain_go, at most 5 s; every handle is 0x77. */
-int stub_in_retain, stub_retain_go;
-CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
-{
-    (void)a;
-    *h = 0x77;
-    __atomic_store_n(&stub_in_retain, 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < 5000 && !__atomic_load_n(&stub_retain_go, __ATOMIC_SEQ_CST); i++) usleep(1000);
-    return 0;
-}
-CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
-CUresult cuMemMap(unsigned long long va, size_t s, size_t o, unsigned long long h, unsigned long long f)
-{ (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
-CUresult cuMemUnmap(unsigned long long va, size_t s) { (void)va; (void)s; return 0; }
 CUresult cuCtxSynchronize(void)
 {
     const char *e = getenv("SYNC_MS");
@@ -143,11 +215,70 @@ static void *waiter(void *arg) { gate_enter(&lgate); gate_exit(&lgate); *(int *)
 static CUresult (*batch_fn)(CUdeviceptr *, CUdeviceptr *, size_t *, size_t, CUmemcpyAttributes *, size_t *,
                             size_t, size_t *, CUstream);
 static void *batcher(void *arg) { (void)arg; batch_fn(NULL, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL); return NULL; }
+extern int stub_allocs;
+static void *allocator(void *arg)
+{
+    CUdeviceptr d = 0;
+    w_alloc(&d, 4096);  /* under VMM_MIN: the driver's cuMemAlloc */
+    return arg;
+}
+static void *creator(void *arg)
+{
+    CUmemGenericAllocationHandle h = 0;
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                              .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+    w_mem_create(&h, 2 << 20, &p, 0);
+    return arg;
+}
 
-extern int stub_in_retain, stub_retain_go;
+extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released;
+extern unsigned long long stub_over_h;
+/* "release" then "load" of the app's shared allocations, as do_release and
+ * do_load run them (mu held; "release" turns on handle virtualization). */
+static void cycle(void)
+{
+    int nx = 0;
+    size_t nb = 0;
+    char rep[256] = "";
+    pthread_mutex_lock(&mu);
+    virt = 1;
+    CUresult r = xdrop_save_all(&nx, &nb);
+    if (r == CUDA_SUCCESS) r = xdrop_load_all(&nx, &nb, rep, sizeof(rep));
+    pthread_mutex_unlock(&mu);
+    if (r != CUDA_SUCCESS) { printf("cycle_failed=%d %s\n", r, rep); exit(3); }
+}
+_Static_assert(offsetof(CUmemAllocationProp, location.type) == 2 * sizeof(int) &&
+               CU_MEM_LOCATION_TYPE_DEVICE == 1 && sizeof(CUmemAllocationProp) >= 4 * sizeof(int),
+               "the stub cuMemGetAllocationPropertiesFromHandle writes the first 4 ints, location.type at int 2");
+/* A wrapped call on the control thread: it opens the gates, so it must
+ * never wait at one (*arg set once it returned). */
+static void *ctl_retainer(void *arg)
+{
+    ctl_thread = 1;  /* as ctl_main */
+    CUmemGenericAllocationHandle h = 0;
+    (void)w_retain(&h, (void *)0x200000);
+    __atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return arg; }
+static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static void *retainer(void *arg)
+{
+    CUmemGenericAllocationHandle h = 0;
+    (void)w_retain(&h, (void *)0x200000);
+    return arg;
+}
+
+extern int stub_retain77, stub_in_retain, stub_retain_go;
 static int c_done, c_eligible;
-static void *retainer(void *arg) { CUmemGenericAllocationHandle h; w_retain(&h, (void *)(uintptr_t)0x100000); (void)arg; return NULL; }
-static void *releaser(void *arg) { w_release(0x77); __atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST); return NULL; }
+static void *race_retainer(void *arg)
+{
+    CUmemGenericAllocationHandle h;
+    w_retain(&h, (void *)(uintptr_t)0x100000);
+    (void)arg;
+    return NULL;
+}
+static void *race_releaser(void *arg) { w_release(0x77); __atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST); return NULL; }
 static void *save_check(void *arg)
 {
     (void)arg;
@@ -157,66 +288,18 @@ static void *save_check(void *arg)
     __atomic_store_n(&c_done, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
+/* An unshared allocation at va (mu not held): the index of its mapping. */
+static int lmap_at(CUdeviceptr va)
+{
+    int k = 0;
+    while (k < n_lmaps && lmaps[k].va != va) k++;
+    return k < n_lmaps ? k : -1;
+}
 
 int main(int argc, char **argv)
 {
     CUresult r;
     char rep[256];
-    if (argc > 1 && !strcmp(argv[1], "retainrace")) {
-        /* The app made allocation 0x77 at 0x100000 and retained one handle
-         * of it before. Thread A retains another: its driver call has
-         * succeeded (the driver holds the reference). Meanwhile B releases
-         * the first retained handle, and the save check runs. The check
-         * must still see a retained handle: none may leave the allocation
-         * eligible while the driver holds A's reference. */
-        PUSH(lmaps, ((struct lmap){ .va = 0x100000, .size = 2 << 20, .h = 0x77 }));
-        PUSH(retained, ((struct ret_ref){ 0x77, 1 }));
-        pthread_t a, b, c;
-        int b_done = 0;
-        pthread_create(&a, NULL, retainer, NULL);
-        for (int i = 0; i < 5000 && !__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST); i++) usleep(1000);
-        if (!stub_in_retain) { printf("no_retain=1\n"); return 9; }
-        pthread_create(&b, NULL, releaser, &b_done);
-        for (int i = 0; i < 1000 && !__atomic_load_n(&b_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
-        pthread_create(&c, NULL, save_check, NULL);
-        for (int i = 0; i < 1000 && !__atomic_load_n(&c_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
-        int during = __atomic_load_n(&c_done, __ATOMIC_SEQ_CST);  /* the check ran while A was in the driver */
-        __atomic_store_n(&stub_retain_go, 1, __ATOMIC_SEQ_CST);
-        pthread_join(a, NULL), pthread_join(b, NULL), pthread_join(c, NULL);
-        int left = n_retained ? retained[0].n : 0;
-        printf("check_during_retain=%d eligible=%d retained_left=%d\n", during, c_eligible, left);
-        return 0;
-    }
-    if (argc > 1 && (!strcmp(argv[1], "retainremap") || !strcmp(argv[1], "retainremapkept"))) {
-        /* Allocation 0x77, mapped at 0x100000. "retainremap": the app
-         * releases the handle cuMemCreate gave (the mapping keeps the
-         * memory), retains one by VA, unmaps, maps the retained handle
-         * again and releases it: it holds no reference. "retainremapkept":
-         * the same without the first release: it still holds the one
-         * cuMemCreate gave. What "release" (xdrop_save_all) would hand to
-         * cuMemRelease is the app's reference only if it still holds one:
-         * otherwise the driver sees that handle released twice. */
-        int dropped_first = !strcmp(argv[1], "retainremap");
-        CUdeviceptr va = 0x100000;
-        size_t sz = 2 << 20;
-        __atomic_store_n(&stub_retain_go, 1, __ATOMIC_SEQ_CST);
-        w_map(va, sz, 0, 0x77, 0);
-        if (dropped_first) w_release(0x77);
-        CUmemGenericAllocationHandle rh;
-        w_retain(&rh, (void *)(uintptr_t)va);
-        w_unmap(va, sz);
-        w_map(va, sz, 0, rh, 0);
-        w_release(rh);
-        pthread_mutex_lock(&mu);
-        int k = 0;
-        while (k < n_lmaps && lmaps[k].va != va) k++;
-        if (k == n_lmaps) { printf("no_lmap=1\n"); return 9; }
-        printf("app_rel=%d would_release=%#llx retained=%d eligible=%d\n", lmaps[k].app_rel,
-               (unsigned long long)((lmaps[k].ours || !lmaps[k].app_rel) ? lmaps[k].h : 0), n_retained,
-               xd_eligible(k));
-        pthread_mutex_unlock(&mu);
-        return 0;
-    }
     if (argc > 1 && !strcmp(argv[1], "permit")) {
         /* A "step" permit not taken yet (the waiter has not run). */
         lgate.closed = 1;
@@ -480,6 +563,252 @@ int main(int argc, char **argv)
         printf("copied_after_open=%d\n", stub_batches);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "alloc")) {
+        /* Between "quiesce" and "release" or "resume" the memory gate is
+         * closed: a synchronous allocation would grow what "plan" measured. */
+        mgate.closed = 1;
+        pthread_t a, c;
+        pthread_create(&a, NULL, allocator, NULL);
+        pthread_create(&c, NULL, creator, NULL);
+        wait_waiting(&mgate, 2);
+        printf("allocated_while_closed=%d\n", __atomic_load_n(&stub_allocs, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(a, NULL);
+        pthread_join(c, NULL);
+        printf("allocated_after_open=%d\n", stub_allocs);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "remap")) {
+        /* A mapping, unmap or retained handle after "plan" changes which
+         * allocations "release" drops (xd_eligible): held like allocations. */
+        mgate.closed = 1;
+        pthread_t t[3];
+        pthread_create(&t[0], NULL, mapper, NULL);
+        pthread_create(&t[1], NULL, unmapper, NULL);
+        pthread_create(&t[2], NULL, retainer, NULL);
+        wait_waiting(&mgate, 3);
+        printf("mapped_while_closed=%d\n", __atomic_load_n(&stub_maps, __ATOMIC_SEQ_CST));
+        gate_open();
+        for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
+        printf("mapped_after_open=%d\n", stub_maps);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "plan")) {
+        /* "plan" counts only what "release" frees. "release" drops one
+         * reference the app holds (references are alike: its cuMemCreate
+         * handle or a retained one); a second it still holds keeps a
+         * shared allocation resident after "release": not freed. */
+        static const struct { const char *name; int shared, retain, release_retained, release_created, late; } c[] = {
+            { "shared_retained_held", 1, 1, 0, 0 },
+            { "shared_retained_released_created_held", 1, 1, 1, 0 },
+            { "shared_created_held", 1, 0, 0, 0 },   /* release drops the app's reference */
+            { "unshared_created_held", 0, 0, 0, 0 },
+            { "shared_created_released", 1, 0, 0, 1 },  /* the unmap frees it */
+            { "shared_retained_all_released", 1, 1, 1, 1 },
+            /* its handle released, then a reference taken again */
+            { "shared_created_released_then_retained", 1, 1, 0, 1, 1 },
+        };
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+            CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                      .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+            CUmemGenericAllocationHandle h = 0, rh = 0;
+            CUdeviceptr va = 0x10000000ULL + i * (4ULL << 20);
+            if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=%s\n", c[i].name); return 3; }
+            if (c[i].shared) { pthread_mutex_lock(&mu); xreg_id(va, 0); pthread_mutex_unlock(&mu); }  /* exported */
+            if (c[i].late) w_release(h);
+            if (c[i].retain && w_retain(&rh, (void *)(uintptr_t)va)) { printf("setup_failed=%s\n", c[i].name); return 3; }
+            if (c[i].release_retained) w_release(rh);
+            if (c[i].release_created && !c[i].late) w_release(h);
+        }
+        char rep[64];
+        do_plan(rep, sizeof(rep));
+        unsigned long long b = 0;
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "plan_shim")) {
+        /* Allocations the shim made or re-created: "release" drops only the
+         * shim's own reference, so one the app retained and still holds
+         * stays resident. cuMemAlloc of 2 MiB or more (a valloc), and an
+         * app allocation re-created by "load" (ours). */
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        CUdeviceptr d[3];
+        CUmemGenericAllocationHandle rh[3];
+        for (int i = 0; i < 3; i++)
+            if (w_alloc(&d[i], sz)) { printf("setup_failed=valloc%d\n", i); return 3; }
+        if (n_vallocs != 3) { printf("setup_failed=not_vallocs\n"); return 3; }
+        /* d[0]: no app reference; d[1]: retained, held; d[2]: retained, released */
+        if (w_retain(&rh[1], (void *)(uintptr_t)d[1]) || w_retain(&rh[2], (void *)(uintptr_t)d[2])) {
+            printf("setup_failed=retain\n"); return 3;
+        }
+        w_release(rh[2]);
+        /* re-created by "load": the shim's handle; then the app retains it */
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h[2];
+        CUdeviceptr va[2] = { 0x30000000ULL, 0x30400000ULL };
+        for (int i = 0; i < 2; i++) {
+            if (w_mem_create(&h[i], sz, &p, 0) || w_map(va[i], sz, 0, h[i], 0)) { printf("setup_failed=ours\n"); return 3; }
+            pthread_mutex_lock(&mu);
+            xreg_id(va[i], 0);  /* exported */
+            for (int k = 0; k < n_lmaps; k++)
+                if (lmaps[k].va == va[i]) lmaps[k].ours = 1;
+            /* the app's own reference now stands for the shim's handle */
+            struct href *hr = href_of(lmaps[n_lmaps - 1].h);
+            if (hr) DEL(hrefs, hr - hrefs);
+            pthread_mutex_unlock(&mu);
+        }
+        CUmemGenericAllocationHandle orh;
+        if (w_retain(&orh, (void *)(uintptr_t)va[0])) { printf("setup_failed=ours_retain\n"); return 3; }
+        char rep[64];
+        unsigned long long b = 0;
+        do_plan(rep, sizeof(rep));
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "reload_release")) {
+        /* After a "load", the app retains its re-created allocation and
+         * releases its first handle; a second checkpoint re-creates it as
+         * one the shim releases (ours); the app then releases its retained
+         * handle, which now stands for that one. A third "release" must not
+         * release that handle again, nor must an unmap. */
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        const CUdeviceptr va = 0x50000000ULL;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle v0 = 0, v1 = 0;
+        if (w_mem_create(&v0, sz, &p, 0) || w_map(va, sz, 0, v0, 0)) { printf("setup_failed=1\n"); return 3; }
+        pthread_mutex_lock(&mu);
+        xreg_id(va, 0);  /* exported */
+        pthread_mutex_unlock(&mu);
+        cycle();
+        if (w_retain(&v1, (void *)(uintptr_t)va) || w_release(v0)) { printf("setup_failed=2\n"); return 3; }
+        cycle();
+        if (w_release(v1)) { printf("setup_failed=3\n"); return 3; }
+        cycle();
+        if (w_unmap(va, sz)) { printf("setup_failed=4\n"); return 3; }
+        printf("over_released=%d\n", stub_over_released);
+        printf("over_released_handle=%llu\n", stub_over_h);
+        int leaked = 0;  /* references the app no longer holds, never released */
+        for (int h = 7; h < 7 + stub_allocs && h < 512; h++) leaked += stub_refs[h] > 0;
+        printf("leaked=%d\n", leaked);
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "ctl_pass")) {
+        /* The memory gate is held (after "quiesce"): an app thread's retain
+         * waits; the control thread's, as UCX's registration at "load"
+         * makes, goes through, and stays counted. */
+        mgate.closed = 1;
+        int ctl_done = 0;
+        pthread_t app, ctl;
+        pthread_create(&app, NULL, retainer, NULL);
+        wait_waiting(&mgate, 1);
+        pthread_create(&ctl, NULL, ctl_retainer, &ctl_done);
+        for (int i = 0; i < 2000 && !__atomic_load_n(&ctl_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        printf("ctl_passed=%d\n", __atomic_load_n(&ctl_done, __ATOMIC_SEQ_CST));
+        pthread_mutex_lock(&gate_mu);
+        int w = mgate.waiting;
+        pthread_mutex_unlock(&gate_mu);
+        printf("app_waiting=%d\n", w);
+        printf("inflight_held=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(app, NULL);
+        pthread_join(ctl, NULL);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "retainrace")) {
+        /* The app made allocation 0x77 at 0x100000 (its own reference) and
+         * retained one handle of it before. Thread A retains another: its
+         * driver call has succeeded (the driver holds the reference).
+         * Meanwhile B releases one, and the save check runs. The check
+         * must still see a retained handle: none may leave the allocation
+         * eligible while the driver holds A's reference. */
+        stub_retain77 = 1;
+        PUSH(lmaps, ((struct lmap){ .va = 0x100000, .size = 2 << 20, .h = 0x77 }));
+        PUSH(hrefs, ((struct href){ 0x77, 2 }));
+        pthread_t a, b, c;
+        int b_done = 0;
+        pthread_create(&a, NULL, race_retainer, NULL);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        if (!stub_in_retain) { printf("no_retain=1\n"); return 9; }
+        pthread_create(&b, NULL, race_releaser, &b_done);
+        for (int i = 0; i < 1000 && !__atomic_load_n(&b_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        pthread_create(&c, NULL, save_check, NULL);
+        for (int i = 0; i < 1000 && !__atomic_load_n(&c_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int during = __atomic_load_n(&c_done, __ATOMIC_SEQ_CST);  /* the check ran while A was in the driver */
+        __atomic_store_n(&stub_retain_go, 1, __ATOMIC_SEQ_CST);
+        pthread_join(a, NULL), pthread_join(b, NULL), pthread_join(c, NULL);
+        printf("check_during_retain=%d eligible=%d refs_left=%d\n", during, c_eligible, app_refs(0x77));
+        return 0;
+    }
+    if (argc > 1 && (!strcmp(argv[1], "retainremap") || !strcmp(argv[1], "retainremapkept"))) {
+        /* An unshared allocation the app created, mapped at va.
+         * "retainremap": the app releases the handle cuMemCreate gave (the
+         * mapping keeps the memory), retains one by VA, unmaps, maps the
+         * retained handle again and releases it: it holds no reference.
+         * "retainremapkept": the same without the first release: it still
+         * holds the one cuMemCreate gave. What "release" (xdrop_save_all)
+         * would hand to cuMemRelease is the app's reference only if it
+         * still holds one: otherwise the driver sees that handle released
+         * twice. */
+        int dropped_first = !strcmp(argv[1], "retainremap");
+        stub_map_ok = 1;
+        const CUdeviceptr va = 0x100000;
+        const size_t sz = 2 << 20;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0, rh = 0;
+        if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=1\n"); return 3; }
+        if (dropped_first) w_release(h);
+        if (w_retain(&rh, (void *)(uintptr_t)va) || w_unmap(va, sz) || w_map(va, sz, 0, rh, 0)) {
+            printf("setup_failed=2\n"); return 3;
+        }
+        w_release(rh);
+        pthread_mutex_lock(&mu);
+        int k = lmap_at(va);
+        if (k < 0) { printf("no_lmap=1\n"); return 9; }
+        CUmemGenericAllocationHandle would = (lmaps[k].ours || !lmaps[k].app_rel) ? lmaps[k].h : 0;
+        printf("app_rel=%d would_release_app=%d refs=%d eligible=%d\n", lmaps[k].app_rel,
+               would == lmaps[k].h, app_refs(lmaps[k].h), xd_eligible(k));
+        pthread_mutex_unlock(&mu);
+        return 0;
+    }
+    if (argc > 1 && (!strcmp(argv[1], "retainreleased") || !strcmp(argv[1], "retainheld"))) {
+        /* An unshared allocation the app created and mapped, then retained
+         * by VA three times: "retainreleased" releases each at once (UCX's
+         * memory type check, NCCL's buffer registration), "retainheld"
+         * keeps the last. Released: "release" must still save and free it
+         * (left to the driver, a decode pod's KV cache ran its host out of
+         * memory). Held: that reference would keep the old memory, so it is
+         * left to the driver. */
+        int held = !strcmp(argv[1], "retainheld");
+        stub_map_ok = 1;
+        const CUdeviceptr va = 0x100000;
+        const size_t sz = 2 << 20;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0, rh = 0;
+        if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=1\n"); return 3; }
+        for (int i = 0; i < 3; i++) {
+            if (w_retain(&rh, (void *)(uintptr_t)va)) { printf("setup_failed=2\n"); return 3; }
+            if (!(held && i == 2)) w_release(rh);
+        }
+        char rep2[64];
+        unsigned long long b = 0;
+        do_plan(rep2, sizeof(rep2));
+        pthread_mutex_lock(&mu);
+        int k = lmap_at(va);
+        printf("eligible=%d app_rel=%d\n", k >= 0 && xd_eligible(k), k >= 0 ? lmaps[k].app_rel : -1);
+        pthread_mutex_unlock(&mu);
+        printf("plan=%llu\n", sscanf(rep2, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -540,31 +869,6 @@ class GateSync(unittest.TestCase):
                            env=dict(os.environ, SYNC_MS=str(sync_ms), **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for line in p.stdout.split("\n") for kv in line.split() if "=" in kv)
-
-    def test_save_check_sees_a_retain_still_in_the_driver(self):
-        # A retain the driver has accepted is counted before a release of
-        # the same handle or the save check can run: the check never finds
-        # the allocation free of retained handles while one is held.
-        out = self.probe("retainrace")
-        self.assertEqual(out["eligible"], "0",
-                         "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
-        self.assertEqual(out["check_during_retain"], "0", out)
-        self.assertEqual(out["retained_left"], "1", out)
-
-    def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
-        # The app released its own handle, retained one, unmapped, mapped the
-        # retained one again and released it: it holds no reference, so
-        # "release" must not release the handle again (INVALID_VALUE).
-        out = self.probe("retainremap")
-        self.assertEqual(out["app_rel"], "1", out)
-        self.assertEqual(out["would_release"], "0", out)
-        self.assertEqual(out["retained"], "0", out)
-        # Still holding the handle cuMemCreate gave: "release" drops it.
-        out = self.probe("retainremapkept")
-        self.assertEqual(out["app_rel"], "0", out)
-        self.assertEqual(out["would_release"], "0x77", out)
-        self.assertEqual(out["retained"], "0", out)
-        self.assertEqual(out["eligible"], "1", out)
 
     def test_untaken_permit_is_busy_and_revoked(self):
         out = self.probe("permit")
@@ -665,6 +969,85 @@ class GateSync(unittest.TestCase):
         self.assertEqual((out["v1"], out["v2"]), ("1", "1"), out)
         self.assertEqual(out["copied_while_closed"], "0", "a batched copy passed the closed memory gate")
         self.assertEqual(out["copied_after_open"], "1", out)
+
+    def test_synchronous_allocations_wait_at_the_memory_gate(self):
+        out = self.probe("alloc")
+        self.assertEqual(out["allocated_while_closed"], "0",
+                         "cuMemAlloc or cuMemCreate passed the closed memory gate: the memory plan no longer holds")
+        self.assertEqual(out["allocated_after_open"], "2")
+
+    def test_mapping_changes_wait_at_the_memory_gate(self):
+        out = self.probe("remap")
+        self.assertEqual(out["mapped_while_closed"], "0",
+                         "cuMemMap, cuMemUnmap or cuMemRetainAllocationHandle passed the closed memory gate: "
+                         "the memory plan no longer holds")
+        self.assertEqual(out["mapped_after_open"], "3", out)
+        self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
+
+    def test_plan_counts_only_what_release_frees(self):
+        out = self.probe("plan")
+        # Of the seven 2 MiB device allocations, only the one the app holds
+        # two references to (its own and a retained one) stays resident:
+        # "release" drops one.
+        self.assertEqual(out["plan"], str(6 * (2 << 20)),
+                         "plan counted an allocation release leaves resident: the memory guard under-counts")
+
+    def test_plan_counts_only_what_release_frees_of_shim_allocations(self):
+        out = self.probe("plan_shim")
+        # Credited: the valloc with no app reference, the one whose retained
+        # reference the app released, and the re-created one not retained.
+        self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
+                         "plan counted a shim allocation the app still holds a reference to: " + repr(out))
+
+    def test_handle_the_app_released_after_a_reload_is_not_released_again(self):
+        out = self.probe("reload_release")
+        self.assertEqual(out.get("over_released"), "0",
+                         "a handle was released more times than it had references: " + repr(out))
+        self.assertEqual(out.get("leaked"), "0", "an allocation was left with a reference nobody holds: " + repr(out))
+
+    def test_control_thread_passes_the_memory_gate_app_threads_wait(self):
+        out = self.probe("ctl_pass")
+        self.assertEqual(out["ctl_passed"], "1",
+                         "a call on the control thread waited at the memory gate it alone opens: " + repr(out))
+        self.assertEqual(out["app_waiting"], "1", "an app thread's call passed the held memory gate: " + repr(out))
+        self.assertEqual(out["inflight_held"], "0", out)  # the control thread's call returned and exited the gate
+        self.assertEqual(out["inflight_after"], "0", out)
+
+    def test_save_check_sees_a_retain_still_in_the_driver(self):
+        # A retain the driver has accepted is counted before a release of
+        # the same handle or the save check can run: the check never finds
+        # the allocation free of retained handles while one is held.
+        out = self.probe("retainrace")
+        self.assertEqual(out["eligible"], "0",
+                         "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
+        self.assertEqual(out["check_during_retain"], "0", out)
+        self.assertEqual(out["refs_left"], "2", out)
+
+    def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
+        # The app released its own handle, retained one, unmapped, mapped the
+        # retained one again and released it: it holds no reference, so
+        # "release" must not release the handle again (INVALID_VALUE).
+        out = self.probe("retainremap")
+        self.assertEqual(out["app_rel"], "1", out)
+        self.assertEqual(out["would_release_app"], "0", out)
+        self.assertEqual(out["refs"], "0", out)
+        # Control: still holding the handle cuMemCreate gave, "release"
+        # drops it, and the allocation is saved.
+        out = self.probe("retainremapkept")
+        self.assertEqual(out["app_rel"], "0", out)
+        self.assertEqual(out["would_release_app"], "1", out)
+        self.assertEqual(out["refs"], "1", out)
+        self.assertEqual(out["eligible"], "1", out)
+
+    def test_retained_and_released_handles_do_not_keep_memory_from_release(self):
+        out = self.probe("retainreleased")
+        self.assertEqual(out["eligible"], "1",
+                         "an allocation whose retained handles were all released was left to the driver: %s" % out)
+        self.assertEqual(out["app_rel"], "0", out)  # its own handle is still held
+        self.assertEqual(out["plan"], str(2 << 20), out)
+        out = self.probe("retainheld")
+        self.assertEqual(out["eligible"], "0", "an allocation with a retained handle held was dropped: %s" % out)
+        self.assertEqual(out["plan"], "0", out)
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")

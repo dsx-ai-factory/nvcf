@@ -513,12 +513,15 @@ gateway records these failures as 502.
 
 The gateway preserves `anthropic-version`, all `anthropic-beta` values,
 `Content-Type`, `Accept`, `User-Agent`, and W3C trace headers. NVCF sets
-`X-Request-Id` from its request context and sends it to the backend. Every
-Messages response, including gateway errors, carries the same ID in the
-Anthropic `request-id` header, which Anthropic SDKs report as the request ID.
-NVCF replaces any `request-id` or `X-Request-Id` the backend returns. Error
-bodies also include it as `request_id`, including backend error bodies, where
-it replaces any backend value. Use this ID to find the request in gateway logs.
+`X-Request-Id` from its request context and sends it to the backend. The
+gateways check only the first `X-Request-Id` header value and preserve it only
+when it contains 1 to 128 ASCII letters, digits, or `.`, `_`, `:`, and `-`;
+otherwise they generate a UUID. Every Messages response, including gateway
+errors, carries the same ID in the Anthropic `request-id` header, which
+Anthropic SDKs report as the request ID. NVCF replaces any `request-id` or
+`X-Request-Id` the backend returns. Error bodies also include it as
+`request_id`, including backend error bodies, where it replaces any backend
+value. Use this ID to find the request in gateway logs.
 The gateway requests identity response encoding so usage can be observed without decoding or changing the
 response. Send the NVCF API key in
 `Authorization: Bearer` or in `x-api-key`, the Anthropic SDK default. When a

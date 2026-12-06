@@ -1384,32 +1384,57 @@ static double now_ms(void);
 #define VOTE_WITHDRAW_MS 20000  /* the driver retries a verdict each poll: every 200 ms to an agent that
                                   * refuses, about every 20 s to one that does not answer */
 
-static int write_vote(const char *q, const char *tmp, int attempt, int quiesced)
+/* The session directory belongs to the workload's user, and this tool is
+ * often root: the vote is written relative to the directory, to a file it
+ * creates itself, never through a symlink the workload planted. */
+static int write_vote(int dfd, int attempt, int quiesced)
 {
-    FILE *fp = fopen(tmp, "we");
-    if (!fp || fprintf(fp, "%d %s\n", attempt, quiesced ? "ok" : "busy") < 0 || fclose(fp) != 0 || rename(tmp, q) != 0) {
-        fprintf(stderr, "%s: %s\n", q, strerror(errno));
+    char line[64];
+    int len = snprintf(line, sizeof(line), "%d %s\n", attempt, quiesced ? "ok" : "busy");
+    unlinkat(dfd, "q.tmp", 0);
+    int fd = openat(dfd, "q.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    struct stat mine, published;
+    int ok = fd >= 0 && write(fd, line, len) == len && fstat(fd, &mine) == 0;
+    if (ok && renameat(dfd, "q.tmp", dfd, "q") != 0) ok = 0;
+    /* The workload may swap q.tmp between the write and the rename: the
+     * vote counts only if DIR/q is the file written here. */
+    if (ok && (fstatat(dfd, "q", &published, AT_SYMLINK_NOFOLLOW) != 0 ||
+               published.st_dev != mine.st_dev || published.st_ino != mine.st_ino)) {
+        errno = EEXIST;
+        ok = 0;
+    }
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+    if (!ok) {
+        fprintf(stderr, "%s/q: %s\n", fabric_dir, strerror(errno));
+        unlinkat(dfd, "q.tmp", 0);
         return -1;
     }
     return 0;
 }
 
-static int node_vote(int attempt, int quiesced, double deadline)
+/* Reads the verdict in DIR/d: non-blocking, and a regular file only (the
+ * workload could put a FIFO there). Anything else is no verdict yet. */
+static void read_verdict(int dfd, int *attempt, char verdict[16])
 {
-    char q[512], tmp[520], d[512], line[64];
-    snprintf(q, sizeof(q), "%s/q", fabric_dir);
-    snprintf(tmp, sizeof(tmp), "%s/q.tmp", fabric_dir);
-    snprintf(d, sizeof(d), "%s/d", fabric_dir);
-    if (write_vote(q, tmp, attempt, quiesced) < 0) return -1;
+    char line[64];
+    struct stat st;
+    int fd = openat(dfd, "d", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) close(fd), fd = -1;
+    if (fd < 0) return;
+    ssize_t r = read(fd, line, sizeof(line) - 1);
+    close(fd);
+    line[r > 0 ? r : 0] = 0;
+    sscanf(line, "%d %15s", attempt, verdict);
+}
+
+static int node_vote_in(int dfd, const char *d, int attempt, int quiesced, double deadline)
+{
+    if (write_vote(dfd, attempt, quiesced) < 0) return -1;
     int withdrawn = 0;
     for (;;) {
         int a = -1;
         char verdict[16] = "";
-        FILE *fp;
-        if ((fp = fopen(d, "re"))) {
-            if (fgets(line, sizeof(line), fp)) sscanf(line, "%d %15s", &a, verdict);
-            fclose(fp);
-        }
+        read_verdict(dfd, &a, verdict);
         if (a == attempt) {
             if (!strcmp(verdict, "abort")) {
                 printf("quiesce: the vote was aborted at attempt %d: rolling back\n", attempt);
@@ -1423,7 +1448,7 @@ static int node_vote(int attempt, int quiesced, double deadline)
         }
         if (now_ms() >= deadline) {
             if (withdrawn || !quiesced) break;
-            if (write_vote(q, tmp, attempt, 0) < 0) return -1;
+            if (write_vote(dfd, attempt, 0) < 0) return -1;
             withdrawn = 1;
             deadline = now_ms() + VOTE_WITHDRAW_MS;
         }
@@ -1431,6 +1456,20 @@ static int node_vote(int attempt, int quiesced, double deadline)
     }
     fprintf(stderr, "no verdict in %s for attempt %d by the deadline\n", d, attempt);
     return -1;
+}
+
+static int node_vote(int attempt, int quiesced, double deadline)
+{
+    char d[512];
+    snprintf(d, sizeof(d), "%s/d", fabric_dir);
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno));
+        return -1;
+    }
+    int r = node_vote_in(dfd, d, attempt, quiesced, deadline);
+    close(dfd);
+    return r;
 }
 
 static double now_ms(void)
@@ -1707,25 +1746,83 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * multi-node suspend needs a decision before any node releases. A session
  * of one member (a group capture's only GPU pod) refuses as on one node:
  * its rollback waits on no peer. The pids are one container's. */
-static int memory_guard(const int *pids, int n)
+/* The container's host memory headroom for pid: limit less usage plus
+ * the page cache the kernel reclaims first (see memory_guard). 0 with
+ * *room and *cache set, 1 if there is no limit, -1 if none is readable. */
+static int host_room(int pid, long long *room, long long *cache)
 {
-    char why[128] = "";
-    long long need = gpu_held(pids, n, why, sizeof(why));
     /* No read sees cache and usage at one moment: cache, usage, cache,
      * usage, and the smaller cache with the larger usage counted. Cache that
      * grows, is reclaimed, or is reclaimed and refilled between the reads
      * then makes the headroom err low, never high. */
-    long long max = cg_read(pids[0], "memory.max", NULL);
-    long long lru = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
-    long long cur = cg_read(pids[0], "memory.current", NULL);
-    long long lru2 = cg_read(pids[0], "memory.stat", "active_file+inactive_file");
-    long long cur2 = cg_read(pids[0], "memory.current", NULL);
+    long long max = cg_read(pid, "memory.max", NULL);
+    long long lru = cg_read(pid, "memory.stat", "active_file+inactive_file");
+    long long cur = cg_read(pid, "memory.current", NULL);
+    long long lru2 = cg_read(pid, "memory.stat", "active_file+inactive_file");
+    long long cur2 = cg_read(pid, "memory.current", NULL);
     if (cur2 > cur) cur = cur2;
+    if (max == -1) return 1;
+    if (max < 0 || cur < 0) return -1;
+    *cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
+    *room = max - cur + *cache;
+    return 0;
+}
+
+/* Before any process releases, while the vote can still stop every node
+ * at no cost: what the checkpoint will put into host memory is the GPU
+ * memory the pids hold (NVML) less what "release" saves ("plan") to the
+ * store. Without --store, release keeps what it saves in host memory too
+ * (valloc_save, xdrop_save_all), so all of it counts.
+ * Refuse (-1) if it would not fit the container's headroom less
+ * GUARD_MARGIN; in a --fabric-map session too, as nothing is released yet.
+ * Without NVML, a limit, or a library that answers "plan" (an older one),
+ * it says so and leaves the decision to memory_guard (0). A process too busy
+ * to answer gives -2: the caller treats the attempt as a busy quiesce. The DeepSeek
+ * capture this guards against: ~165 GB left per prefill container against
+ * ~74 GB of headroom; the copy got every container OOM-killed and no
+ * rollback could follow. */
+static int plan_guard(const int *pids, int n)
+{
+    char why[128] = "", rep[GPUSHARE_REPLY_MAX];
+    long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, room = 0, cache = 0;
+    if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
+    for (int i = 0; i < n; i++) {
+        int r = ctl_rep(pids[i], "plan", rep, sizeof(rep), 1);
+        unsigned long long b = 0;
+        if (r == 1) continue;  /* shares no GPU memory: releases nothing */
+        if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); return 0; }
+        /* Busy (its state lock): no plan, and no release without one. */
+        if (r == -2) { printf("memory plan: pid %d is busy; quiescing again\n", pids[i]); return -2; }
+        if (r < 0 || sscanf(rep, "ok plan %llu", &b) != 1) {
+            printf("memory plan: pid %d: %s; checked after release\n", pids[i], rep);
+            return 0;
+        }
+        saves += (long long)b;
+    }
+    long long need = !store_dir ? held : held > saves ? held - saves : 0;
+    const char *saved = store_dir ? "saved to the store by release" : "kept in host memory by release (no --store)";
+    int h = host_room(pids[0], &room, &cache);
+    if (h == 1) { printf("memory plan: checkpoint will copy %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (h < 0) { printf("memory plan: no cgroup v2 memory limit readable for pid %d; checked after release\n", pids[0]); return 0; }
+    if (need + GUARD_MARGIN <= room) {
+        printf("memory plan: checkpoint will copy %lld MiB into host memory (%lld MiB held, %lld MiB %s); "
+               "%lld MiB headroom\n", need >> 20, held >> 20, saves >> 20, saved, room >> 20);
+        return 0;
+    }
+    printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
+           "%lld MiB headroom (less a %lld MiB margin): %lld MiB held, %lld MiB %s; nothing released\n",
+           need >> 20, room >> 20, GUARD_MARGIN >> 20, held >> 20, saves >> 20, saved);
+    return -1;
+}
+
+static int memory_guard(const int *pids, int n)
+{
+    char why[128] = "";
+    long long need = gpu_held(pids, n, why, sizeof(why)), room = 0, cache = 0;
+    int h = host_room(pids[0], &room, &cache);
     if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
-    if (max == -1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
-    if (max < 0 || cur < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    long long cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
-    long long room = max - cur + cache;
+    if (h == 1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (h < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
     if (need + GUARD_MARGIN <= room) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
                need >> 20, room >> 20, cache >> 20);
@@ -1792,6 +1889,26 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (!catchup) r = ctl_all(pids, n, "quiesce");
         nudge = 0;
         if (r < 0 && r != -2) { resume_all(pids, n); goto out; }
+        /* Each time quiesced, before voting "ok": every process's
+         * allocations are known and none is released. Every quiesce, not
+         * the first only: between attempts the processes run (or keep
+         * running host code while held) and may allocate more. A refusal
+         * votes "busy", so no "go" counts this node, then gives up: the
+         * driver aborts the other nodes (a member that fails ends the
+         * session). */
+        int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
+        if (plan == -1) {
+            if (fabric_dir) {
+                int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (dfd >= 0) {
+                    write_vote(dfd, tries, 0);
+                    close(dfd);
+                }
+            }
+            resume_all(pids, n);
+            goto out;
+        }
         /* Busy with no other node to wait for (or an older library): start over. */
         if (r == -2 && (!holding || !fabric_dir)) resume_all(pids, n), holding = 0;
         if (fabric_dir) {  /* every node must be quiesced before any releases */

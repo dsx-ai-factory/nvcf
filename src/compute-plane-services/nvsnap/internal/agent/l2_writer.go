@@ -86,6 +86,14 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		return 0, 0, fmt.Errorf("mkdir destRoot %q: %w", destRoot, err)
 	}
+	// Everything below destRoot is reached through this root: the volume
+	// may hold entries this copy did not make, and a symlink among them
+	// must not send the copy outside it.
+	root, err := os.OpenRoot(destRoot)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open destRoot %q: %w", destRoot, err)
+	}
+	defer func() { _ = root.Close() }()
 	var totalBytes, totalFiles int64
 	for _, src := range sources {
 		kind := src.Kind
@@ -99,7 +107,7 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 			return totalBytes, totalFiles, fmt.Errorf("capture source %q: subpath %q escapes the capture tree", src.SrcPath, src.DstSubpath)
 		}
 		fullDst := filepath.Join(destRoot, src.DstSubpath)
-		if err := os.MkdirAll(filepath.Dir(fullDst), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(filepath.Clean(src.DstSubpath)), 0o755); err != nil {
 			return totalBytes, totalFiles, fmt.Errorf("mkdir parent of %q: %w", fullDst, err)
 		}
 		switch kind {
@@ -110,7 +118,7 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 				"source": src.DstSubpath,
 			}))
 			tc.SetFaithful(src.Faithful)
-			bytes, files, err := tc.Copy(ctx, fullSrc, fullDst)
+			bytes, files, err := tc.CopyInRoot(ctx, fullSrc, root, src.DstSubpath)
 			if err != nil {
 				return totalBytes, totalFiles, fmt.Errorf("%s copy %s → %s: %w", kind, fullSrc, fullDst, err)
 			}

@@ -648,10 +648,15 @@ rollback.
 - Held calls: while suspended, the shim holds launches, copies, memsets and
   stream memory operations made through the CUDA runtime or the driver's
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
-  copies, managed-memory prefetches and stream-ordered allocations. Not
-  held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
-  `cuLaunchGridAsync`, and calls a program links directly against
-  `libcuda`.
+  copies, managed-memory prefetches and stream-ordered allocations. From
+  `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
+  `cuMemCreate`, and `cuMemMap`, `cuMemUnmap` and
+  `cuMemRetainAllocationHandle` (each can change which allocations
+  `release` may drop) are held too, so the memory plan stays true while the
+  nodes vote. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
+  `cuLaunchGridAsync`, allocators the shim does not wrap
+  (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls a program
+  links directly against `libcuda`.
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
@@ -676,8 +681,34 @@ rollback.
   or no `DIR/members`, it reports an overrun (`...; not refused in a
   --fabric-map session of ...`) and goes on: by then this node, and maybe its
   peers, have released, and a rollback would wait on handles that peers
-  which suspended never send. Refusing a multi-node suspend needs a decision
-  before any node releases.
+  which suspended never send.
+- Memory plan, the same check before any process releases: once the
+  processes are quiesced, and before this node votes `ok`, `suspend` asks
+  each for what `release` would save (`plan`: its `cuMemAlloc` allocations
+  and the app's own device allocations it would free; one the app still
+  holds a handle reference to (`cuMemRetainAllocationHandle`, also on a
+  `cuMemAlloc` pointer), beyond the one `release` drops, stays resident and
+  is not counted). With `--store` it
+  subtracts that from NVML's figure; without one, `release` keeps what it
+  saves in host memory, so all of NVML's figure counts. It compares the
+  result with the same headroom, after every successful `quiesce` (a
+  retried vote lets the processes allocate between attempts). From that
+  `quiesce` until `release`, the shim holds the processes' allocations,
+  mappings and handle retains (see Held calls), so the figure still holds when
+  `release` starts, however long the vote takes. If it
+  does not fit, `suspend` exits non-zero with `refused: the checkpoint would
+  copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
+  released` (`... kept in host memory by release (no --store)` without one).
+  A process too busy to answer `plan` makes the attempt a busy quiesce: it
+  is made again (voting `busy` meanwhile), never followed by `release`.
+  With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
+  count it. It then gives up, and the driver ends the session for the
+  other members as for any member that fails. Nothing has been released or
+  locked, so every node goes on running. Otherwise it prints `memory plan:
+  checkpoint will copy N MiB ...`. With a library that does not answer
+  `plan` (an older one), or no NVML figure or limit, the check falls to the
+  guard after `release`. That guard stays as the backstop when `plan`
+  under-counts.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.

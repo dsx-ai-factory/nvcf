@@ -80,12 +80,19 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 # command that would let it run again with an error (gpushare.c, DOOMED_REPLY).
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
+# A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
+# plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
+# one from then on), as a process that allocates between attempts; "busy"
+# answers "err busy (state lock)".
+plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.bind("\0nvsnap-gpushare.%d" % os.getpid())
 s.listen(16)
 def serve():
+    global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
     held = refused = False
     while True:
@@ -100,6 +107,9 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif cmd == "plan" and plan is not None:
+            plan = plans.pop(0) if len(plans) > 1 else plans[0]
+            rep = "err busy (state lock)" if plan == "busy" else "ok plan %d" % (int(plan) << 20)
         elif cmd == "poll":
             rep = "ok idle 0"
         elif cmd == "quiesce":
@@ -121,6 +131,9 @@ def serve():
             rep = "ok opened" if held else "ok not held"
             held = False
         elif verb in ("release", "load", "fabmap", "remap"):
+            if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
+                with open(sys.argv[1] + ".freed", "w") as f:
+                    f.write(plan if verb == "release" else "0")
             rep = "ok"
         else:
             rep = "err unknown command"
