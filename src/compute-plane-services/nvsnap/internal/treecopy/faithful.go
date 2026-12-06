@@ -50,7 +50,7 @@ func keepOwnerAndMode(dst string, info os.FileInfo) error {
 		return nil
 	}
 	// After the chown, which clears setuid and setgid.
-	return syscall.Chmod(dst, st.Mode&0o7777)
+	return chmodNoFollow(dst, st.Mode&0o7777)
 }
 
 // makeSpecial makes the device node or FIFO info describes at dst.

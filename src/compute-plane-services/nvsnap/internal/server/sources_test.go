@@ -25,6 +25,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 )
 
@@ -34,7 +37,13 @@ import (
 // SQLite-in-memory catalog.
 func newTestServerWithCatalog(t *testing.T) *Server {
 	t.Helper()
-	s := newTestServer()
+	// node-A, whose agent runs on the host network at 10.0.0.1.
+	s := newTestServer(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-A"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
+			{Type: corev1.NodeInternalIP, Address: "10.0.0.1"},
+		}},
+	})
 	d, err := db.Open(":memory:")
 	if err != nil {
 		t.Fatalf("open in-mem catalog: %v", err)
@@ -122,7 +131,7 @@ func TestPeerRemoveCheckpoint_Idempotent(t *testing.T) {
 	seedCheckpointForServer(t, s, "ckpt-y")
 
 	// Add then remove twice.
-	addBody, _ := json.Marshal(peerRegisterRequest{NodeName: "node-A", AgentURL: "http://x"})
+	addBody, _ := json.Marshal(peerRegisterRequest{NodeName: "node-A", AgentURL: "http://10.0.0.1:8081"})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/checkpoints/ckpt-y/peer-add", bytes.NewReader(addBody))
 	rr := httptest.NewRecorder()
 	s.router.ServeHTTP(rr, req)

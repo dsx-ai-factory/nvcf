@@ -6,6 +6,7 @@ package journalfs
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -171,6 +172,28 @@ func (s *Store) Batches() []journal.Batch {
 	return out
 }
 
+// OldestJobAges returns, for each of states, the age at now of the oldest
+// job in that state: the largest now minus SubmittedAt of a batch with a
+// receipt. A state with none is absent. Each age is taken per batch, as a
+// caller would from a copy, so a time read in this process keeps its
+// monotonic reading. It reads the entries in place, without copying or
+// sorting them, so a gauge can call it on every round.
+func (s *Store) OldestJobAges(now time.Time, states ...journal.State) map[journal.State]time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[journal.State]time.Duration, len(states))
+	for _, b := range s.batches {
+		if b.Receipt == nil || b.SubmittedAt.IsZero() || !slices.Contains(states, b.State) {
+			continue
+		}
+		age := now.Sub(b.SubmittedAt)
+		if oldest, ok := out[b.State]; !ok || age > oldest {
+			out[b.State] = age
+		}
+	}
+	return out
+}
+
 // SetReceipt records what the backend returned for a batch, in one write to
 // the batch file, so every member becomes Submitted together. It must be
 // called as soon as a non-empty id comes back, even when the call also
@@ -301,12 +324,14 @@ func (s *Store) ReleaseBatch(batchID string) error {
 	return s.settleMembersLocked(s.batches[batchID])
 }
 
-// ReleaseForResend counts one resend on every member and then releases the
-// batch, so its members are batched and sent again as a new job.
+// ReleaseForResend releases the batch as a resend, so its members are
+// batched and sent again as a new job, each with one resend counted for the
+// batch's destination.
 //
-// The counts are written before the release, so a crash in between leaves
-// the batch submitted with its resend already counted: the next failure of
-// the same job is then kept for an operator instead of being sent again.
+// The release is written first and each member's count in the write that
+// frees it, so a stop in between leaves the members held by the released
+// batch until SettleBatches or Recover counts and frees them. A stop before
+// the release counts nothing, and the job is still sent again.
 func (s *Store) ReleaseForResend(batchID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,29 +339,55 @@ func (s *Store) ReleaseForResend(batchID string) error {
 	if !ok {
 		return fmt.Errorf("batch %s is not in the journal", shortID(batchID))
 	}
-	var errs []error
-	for _, m := range b.Members {
-		seg, ok := s.segments[m.SegmentID]
-		if !ok {
-			continue
-		}
-		if dest := seg.Destinations[b.Destination]; dest == nil || dest.BatchID != b.ID {
-			continue
-		}
-		errs = append(errs, s.updateSegmentLocked(seg.ID, func(seg *journal.Segment) error {
-			seg.UnconfirmedResends++
-			return nil
-		}))
-	}
-	if err := errors.Join(errs...); err != nil {
-		return err
-	}
-	if err := s.updateBatchLocked(batchID, func(b *journal.Batch) error {
+	return s.releaseCountedLocked(b, func(b *journal.Batch) error {
 		return batchTransition(b, journal.StateReleased)
-	}); err != nil {
+	})
+}
+
+// ReleaseStranded is an operator's release of a stranded batch for one
+// more send: it counts a resend on every member and releases the batch, as
+// ReleaseForResend does. It is the one move out of Stranded besides a late
+// success, applied here outside the transition table so that no automatic
+// path can make it. A batch that is not stranded is refused and left as it
+// is, so a repeated request changes nothing. A crash before the release is
+// written leaves the batch stranded with nothing counted, and a crash after
+// it is settled as ReleaseForResend describes.
+func (s *Store) ReleaseStranded(batchID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.openLocked(); err != nil {
 		return err
 	}
-	return s.settleMembersLocked(s.batches[batchID])
+	b, ok := s.batches[batchID]
+	if !ok {
+		return fmt.Errorf("%w: batch %s", journal.ErrNotFound, batchID)
+	}
+	if b.State != journal.StateStranded {
+		return fmt.Errorf("%w: batch %s is %s, not stranded", journal.ErrInvalidTransition, batchID, b.State)
+	}
+	return s.releaseCountedLocked(b, func(b *journal.Batch) error {
+		if b.State != journal.StateStranded {
+			return fmt.Errorf("%w: batch %s is %s, not stranded", journal.ErrInvalidTransition, b.ID, b.State)
+		}
+		b.State = journal.StateReleased
+		return nil
+	})
+}
+
+// releaseCountedLocked applies release to the batch, marked as a resend,
+// then settles its members, which counts the resend on each.
+func (s *Store) releaseCountedLocked(b *journal.Batch, release func(*journal.Batch) error) error {
+	err := s.updateBatchLocked(b.ID, func(b *journal.Batch) error {
+		if err := release(b); err != nil {
+			return err
+		}
+		b.Resend = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return s.settleMembersLocked(s.batches[b.ID])
 }
 
 // SettleBatches applies every confirmed or released batch to the members
@@ -360,7 +411,8 @@ func (s *Store) SettleBatches() error {
 
 // settleMembersLocked applies a terminal batch state to every member
 // destination that still points at the batch. It is idempotent and skips a
-// destination that is already settled.
+// destination that is already settled. A released resend counts the resend
+// in the same write that frees the destination, so it is counted once.
 func (s *Store) settleMembersLocked(b *journal.Batch) error {
 	var errs []error
 	for _, m := range b.Members {
@@ -387,12 +439,25 @@ func (s *Store) settleMembersLocked(b *journal.Batch) error {
 				if dest.State == journal.StateSubmitting {
 					dest.State = journal.StatePrepared
 				}
+				if b.Resend {
+					countResend(seg, b.Destination)
+				}
 			}
 			return s.settleInFlight(seg)
 		})
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// countResend counts one resend of seg's work to destination. The
+// segment-wide count goes up too, so an older version still sees it.
+func countResend(seg *journal.Segment, destination string) {
+	seg.UnconfirmedResends++
+	if seg.DestinationResends == nil {
+		seg.DestinationResends = map[string]int{}
+	}
+	seg.DestinationResends[destination]++
 }
 
 // settleInFlight derives a segment's state from its destinations while it is

@@ -85,6 +85,9 @@ type Config struct {
 	// unchanged. Read from NVSNAP_AGENT_TOKEN, which the chart projects
 	// from the nvsnap-agent-token Secret.
 	AgentToken string
+	// AgentNamespace is the namespace the agent DaemonSet runs in, where a
+	// peer URL's agent pod is looked up. Empty: ManifestNamespace.
+	AgentNamespace string
 }
 
 // Server is the K8s-aware NVSNAP API server.

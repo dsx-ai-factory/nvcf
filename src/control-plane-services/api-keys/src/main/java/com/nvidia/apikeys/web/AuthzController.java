@@ -53,7 +53,7 @@ public class AuthzController {
             @RequestBody AuthzRequest request) {
 
         return ResponseEntity.ok()
-                .cacheControl(CacheControl.maxAge(60, TimeUnit.SECONDS))
+                .cacheControl(CacheControl.maxAge(60, TimeUnit.SECONDS).cachePrivate())
                 .body(authzFacade.runPolicy(namespace, policyName, request));
     }
 
