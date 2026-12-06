@@ -203,7 +203,7 @@ func fakeNodeNetns(t *testing.T, base string) {
 	}
 }
 
-// bedrock-peer runs in the pod's network namespace and the tools mount
+// nvstor-peer runs in the pod's network namespace and the tools mount
 // namespace, both by descriptor, with no new privileges and only the
 // capabilities a copy needs. On a controlled /proc, so any error from
 // building the command fails the test.
@@ -218,7 +218,7 @@ func TestRailsNetnsArgs(t *testing.T) {
 	}
 	defer closeFiles(files)
 	want := []string{"nsenter", "--net=/proc/self/fd/3", "--mount=/proc/self/fd/4", "--",
-		"setpriv", "--no-new-privs", "--inh-caps=-all", "--bounding-set=" + railsNetnsCaps, "--", "bedrock-peer", "fetch", "--json"}
+		"setpriv", "--no-new-privs", "--inh-caps=-all", "--bounding-set=" + railsNetnsCaps, "--", "nvstor-peer", "fetch", "--json"}
 	if !slices.Equal(argv, want) {
 		t.Errorf("argv %q\nwant %q", argv, want)
 	}
@@ -239,7 +239,7 @@ func TestRailsNetnsArgs(t *testing.T) {
 		}
 	}
 	env := railsNetnsEnv("s3cret")
-	if len(env) != 2 || !slices.Contains(env, "BEDROCK_PEER_SECRET=s3cret") {
+	if len(env) != 2 || !slices.Contains(env, "NVSTOR_PEER_SECRET=s3cret") {
 		t.Errorf("env %v: want only PATH and the secret", env)
 	}
 	// A pod on the node's network namespace is refused, nothing left open.
@@ -1188,7 +1188,7 @@ func TestRailsNetnsCommand_SecretFromFile(t *testing.T) {
 	a, _ := railsAgent(t, "", c)
 	a.config.Rails = podNICsRailsConfig(t)
 	a.config.Rails.SecretFile = filepath.Join(t.TempDir(), "secret")
-	t.Setenv("BEDROCK_PEER_SECRET", "from-env")
+	t.Setenv("NVSTOR_PEER_SECRET", "from-env")
 	if _, _, err := a.railsNetnsCommand(t.Context(), railsProc{pid: 99}, []string{"fetch"}); err == nil || !strings.Contains(err.Error(), "no rails secret") {
 		t.Errorf("without the file: %v, want no rails secret (the environment is not read)", err)
 	}

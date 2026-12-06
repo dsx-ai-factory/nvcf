@@ -294,7 +294,7 @@ if tools is None: sys.exit("no rails-tools container")
 for f in ["--rails-pod-nics", "--rails-tools-dir=/run/nvsnap-rails"]:
     if f not in agent["args"]: sys.exit("agent lacks " + f)
 env = {e["name"]: e for e in agent["env"]}
-if "BEDROCK_PEER_SECRET" in env: sys.exit("the rails secret is in the agent environment")
+if "NVSTOR_PEER_SECRET" in env: sys.exit("the rails secret is in the agent environment")
 if "--rails-secret-file=/run/nvsnap-rails-secret/secret" not in agent["args"]: sys.exit("agent lacks --rails-secret-file")
 vols = {v["name"]: v for v in spec["volumes"]}
 if vols.get("rails-secret", {}).get("secret", {}).get("secretName") != "nvsnap-rails": sys.exit("no rails-secret volume")

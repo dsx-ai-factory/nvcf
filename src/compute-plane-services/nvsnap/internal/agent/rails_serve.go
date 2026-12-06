@@ -90,7 +90,7 @@ func railsServePod(cfg RailsConfig, node, hostRoot string, owner *metav1.OwnerRe
 	})
 	c := &pod.Spec.Containers[0]
 	c.Name = "serve"
-	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsMountPath + "/" + railsJobsDir), "bedrock-peer"}
+	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsMountPath + "/" + railsJobsDir), railsPeerBinary}
 	c.Args = []string{"serve", "--root", railsMountPath, "--devices", cfg.devices(),
 		"--port", fmt.Sprint(cfg.port()), "--max-fetchers", fmt.Sprint(cfg.serveMaxFetchers()), "--ready-file", ready}
 	c.ReadinessProbe = &corev1.Probe{

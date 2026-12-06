@@ -582,8 +582,10 @@ agent:
   # See internal/agent/rails_fetch.go.
   rails:
     enabled: false
-    # bedrock-peer image, pinned by digest.
-    image: nvcr.io/0651155215864979/ncp-dev/bedrock-peer@sha256:5246153dbda46047c1986444bfc7a329ccfb300bb4d9d1af7a031bcd2a2c190f
+    # nvstor-peer image, pinned by digest: built from
+    # src/compute-plane-services/nvstor/crates/nvstor-peer (its Dockerfile),
+    # v0.2.0-396bb1e8a, linux/amd64 + linux/arm64.
+    image: nvcr.io/0544956542906249/nvcf-production/nvstor-peer@sha256:c7e3ae055e4105fa3918277fe03ea3151ef15206679c066c647d9de03e06c125
     # DeviceClass of the RDMA NICs; the claim takes every one on the node.
     deviceClass: roce.networking.k8s.aws
     # Shared secret both ends present. Leave empty to have the chart

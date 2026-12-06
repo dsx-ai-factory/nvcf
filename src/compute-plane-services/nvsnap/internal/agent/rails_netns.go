@@ -409,7 +409,7 @@ func railsNetnsArgs(procBase string, net, tools railsProc, args []string) (cmd [
 	cmd = append(cmd, netArgs...)
 	cmd = append(cmd, mntArgs...)
 	cmd = append(cmd, "--", "setpriv", "--no-new-privs", "--inh-caps=-all", "--bounding-set="+railsNetnsCaps,
-		"--", "bedrock-peer")
+		"--", railsPeerBinary)
 	cmd = append(cmd, args...)
 	return cmd, files, nil
 }
@@ -432,7 +432,7 @@ func notHostNetnsFile(procBase string, f *os.File) error {
 // railsNetnsEnv is bedrock-peer's environment: the rails secret and a
 // path; nothing else of the agent's.
 func railsNetnsEnv(secret string) []string {
-	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "BEDROCK_PEER_SECRET=" + secret}
+	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", railsPeerSecretEnv + "=" + secret}
 }
 
 // railsNetnsCommand builds the exec.Cmd of railsNetnsArgs. The caller
@@ -682,7 +682,7 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	done, err := startPinned(cmd)
 	closeFiles(files)
 	if err != nil {
-		return nil, fmt.Errorf("%w: start bedrock-peer: %w", errRailsUnavailable, err)
+		return nil, fmt.Errorf("%w: start nvstor-peer: %w", errRailsUnavailable, err)
 	}
 	werr := <-done
 	if why, ok := gone.Load().(string); ok {
@@ -1259,13 +1259,13 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 		case <-ctx.Done():
 			_ = cmd.Process.Kill()
 			<-srv.done
-			return nil, fmt.Errorf("the request ended while bedrock-peer serve started: %w", ctx.Err())
+			return nil, fmt.Errorf("the request ended while nvstor-peer serve started: %w", ctx.Err())
 		case <-time.After(250 * time.Millisecond):
 		}
 		if time.Now().After(deadline) {
 			_ = cmd.Process.Kill()
 			<-srv.done
-			return nil, fmt.Errorf("bedrock-peer serve not listening after %s", railsNetnsServeReady)
+			return nil, fmt.Errorf("nvstor-peer serve not listening after %s", railsNetnsServeReady)
 		}
 	}
 }
@@ -1279,9 +1279,9 @@ func serveExitError(cmd *exec.Cmd, stderr string) error {
 		status = cmd.ProcessState.String()
 	}
 	if why := strings.TrimSpace(lastLine(stderr)); why != "" {
-		return fmt.Errorf("bedrock-peer serve exited before listening (%s): %s", status, why)
+		return fmt.Errorf("nvstor-peer serve exited before listening (%s): %s", status, why)
 	}
-	return fmt.Errorf("bedrock-peer serve exited before listening (%s), nothing on stderr", status)
+	return fmt.Errorf("nvstor-peer serve exited before listening (%s), nothing on stderr", status)
 }
 
 // podServeMayStart: a server may be started, or published once listening,

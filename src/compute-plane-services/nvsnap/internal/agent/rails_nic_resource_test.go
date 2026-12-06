@@ -62,7 +62,7 @@ func nicWorker(name, node string, n int64, phase corev1.PodPhase) *corev1.Pod {
 
 // The rails pod requests the NICs as a worker does: the device-plugin
 // resource, one network attachment per NIC, no DRA claim, not privileged,
-// not on the host network, IPC_LOCK only; bedrock-peer takes the VFs of
+// not on the host network, IPC_LOCK only; nvstor-peer takes the VFs of
 // its own network namespace.
 func TestRailsResourceNICMode_PodSpec(t *testing.T) {
 	cfg := resourceRailsConfig()

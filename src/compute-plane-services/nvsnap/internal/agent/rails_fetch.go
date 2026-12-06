@@ -184,9 +184,14 @@ const (
 	railsFetchSlack = 5 * time.Minute
 
 	railsMountPath = "/data"
-	// railsOwnName prefixes bedrock-peer's own entries in a destination:
-	// its staging directories and content record.
-	railsOwnName = ".bedrock-peer-"
+
+	// railsPeerBinary is the rails copy tool, nvstor-peer (the in-repo
+	// crate src/compute-plane-services/nvstor/crates/nvstor-peer), on the
+	// PATH of the rails image.
+	railsPeerBinary = "nvstor-peer"
+	// railsPeerSecretEnv is the variable nvstor-peer reads the rails
+	// secret from, on both ends.
+	railsPeerSecretEnv = "NVSTOR_PEER_SECRET"
 
 	railsLabelComponent = "app.kubernetes.io/component"
 	railsLabelFor       = "nvsnap.io/rails-for"
@@ -437,7 +442,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	log.WithFields(map[string]interface{}{
 		"files": res.Files, "bytes": res.Bytes, "seconds": res.Seconds,
 		"gib_per_s": gibPerSecond(res.Bytes, res.Seconds), "retries": res.Retries,
-		"failovers": res.Failovers, "source": res.Source, "bedrock_peer": res.Version + " " + res.Commit,
+		"failovers": res.Failovers, "source": res.Source, "nvstor_peer": res.Version + " " + res.Commit,
 	}).Info("rails: fetch complete")
 	// localDir is CheckpointDir joined with an id EnsureLocal validated.
 	if fi, err := os.Stat(filepath.Join(localDir, "inventory.img")); (err != nil || fi.Size() == 0) && !cachedirCaptureComplete(localDir) { //nolint:gosec // see above
@@ -600,7 +605,14 @@ func gibPerSecond(bytes int64, seconds float64) string {
 	return strconv.FormatFloat(float64(bytes)/(1<<30)/seconds, 'f', 2, 64)
 }
 
-// removeRailsEntries removes what bedrock-peer keeps in a destination's
+// railsOwnNames prefix the copy tool's own entries in a destination: its
+// staging directories and content record. ".bedrock-peer-" is the prefix
+// of the tool's builds before its rename to nvstor-peer: a checkpoint
+// directory a fetch of such a build left them in (a killed fetch, an agent
+// restarted mid-copy) is still cleaned.
+var railsOwnNames = []string{".nvstor-peer-", ".bedrock-peer-"}
+
+// removeRailsEntries removes what nvstor-peer keeps in a destination's
 // top directory (its content record, staging left by a killed fetch), so
 // the checkpoint directory holds only the checkpoint.
 func removeRailsEntries(dir string) {
@@ -609,7 +621,7 @@ func removeRailsEntries(dir string) {
 		return
 	}
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), railsOwnName) {
+		if slices.ContainsFunc(railsOwnNames, func(p string) bool { return strings.HasPrefix(e.Name(), p) }) {
 			_ = os.RemoveAll(filepath.Join(dir, e.Name())) //nolint:gosec // dir is the agent's own checkpoint directory; the name comes from its listing
 		}
 	}
@@ -816,7 +828,7 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 			Containers: []corev1.Container{{
 				Image: cfg.Image,
 				Env: []corev1.EnvVar{{
-					Name: "BEDROCK_PEER_SECRET",
+					Name: railsPeerSecretEnv,
 					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.SecretName},
 						Key:                  "secret",
@@ -1067,7 +1079,7 @@ func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpoin
 		"mode": "pod-nics", "pod": pod.Namespace + "/" + pod.Name, "sources": addrs, "source_nodes": nodes,
 		"files": res.Files, "bytes": res.Bytes, "seconds": res.Seconds, "elapsed": time.Since(t0).Round(time.Millisecond).String(),
 		"gib_per_s": gibPerSecond(res.Bytes, res.Seconds), "retries": res.Retries, "failovers": res.Failovers,
-		"bedrock_peer": res.Version + " " + res.Commit,
+		"nvstor_peer": res.Version + " " + res.Commit,
 	}).Info("rails: fetch complete")
 	if fi, serr := os.Stat(filepath.Join(localDir, "inventory.img")); (serr != nil || fi.Size() == 0) && !cachedirCaptureComplete(localDir) { //nolint:gosec // localDir is CheckpointDir joined with a validated id
 		return true, fmt.Errorf("rails fetch reported success but %s has no inventory.img nor cachedir manifest", localDir)
