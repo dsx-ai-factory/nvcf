@@ -25,10 +25,11 @@ sequenceDiagram
     participant NATS as NATS JetStream
     participant FP as Function Pod (worker sidecar)
 
-    FP->>API: ConnectOnce (WorkerService gRPC): region, worker token
+    FP->>API: ConnectOnce (WorkerService gRPC)
+    API-->>FP: connected region, worker token
     Note over FP,API: at worker start, renewed before the token expires
     C->>IS: POST /v2/nvcf/exec/functions/{id}
-    opt authorization not in the 60-second cache
+    opt authorization not in the cache (60 seconds by default)
         IS->>API: AuthClientInvocation (gRPC)
     end
     opt rate limiter enabled and the function version has a rate limit
@@ -36,10 +37,10 @@ sequenceDiagram
     end
     IS->>NATS: publish request (rq.{region}.{functionVersionId}.{requestId})
     FP->>NATS: fetch work (JetStream pull)
-    opt request body streamed
+    opt request body streamed, or full-request streaming requested
         FP->>IS: GET /v2/nvcf/worker/request-attach
     end
-    FP->>FP: forward to user container on 127.0.0.1:{inferencePort}
+    FP->>FP: forward to the inference endpoint (127.0.0.1:{inferencePort}, or the Helm service)
     FP->>IS: POST /v2/nvcf/worker/request-attach (response)
     IS->>C: return response
 ```
