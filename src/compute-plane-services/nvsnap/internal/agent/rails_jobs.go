@@ -7,14 +7,14 @@ package agent
 // of its node, so a node with a serve pod could not also start a fetch pod:
 // a node that had to send one checkpoint and receive another (an instance
 // restored onto its own nodes with its ranks swapped) waited out the
-// fetch pod's start and copied over HTTP. bedrock-peer processes share the
+// fetch pod's start and copied over HTTP. nvstor-peer processes share the
 // NICs, so each node runs one rails pod: it serves the node's checkpoint
 // directory, and runs the node's fetches beside the server.
 //
 // The agent hands a fetch to the pod through files in the checkpoint
 // directory, which both mount: <dir>/.rails-jobs/<job>.args holds the
 // fetch's arguments, one per line. The pod's loop renames it to .run,
-// starts bedrock-peer, writes its pid to .pid, its stdout (the --json line)
+// starts nvstor-peer, writes its pid to .pid, its stdout (the --json line)
 // to .out and its exit code to .exit. A .cancel file stops it. No exec into
 // the pod, no permission beyond creating the pod.
 
@@ -45,7 +45,7 @@ var (
 	railsJobPodCheck = 5 * time.Second
 )
 
-// railsPodScript is the rails pod's command: bedrock-peer serve in the
+// railsPodScript is the rails pod's command: nvstor-peer serve in the
 // background ("$0" "$@"), and the loop that runs the jobs in jobsDir (the
 // pod's path) until it exits.
 func railsPodScript(jobsDir string) string {
@@ -241,7 +241,7 @@ func (a *Agent) waitRailsJobGone(ctx context.Context, pod string, j railsJob) bo
 	}
 }
 
-// parseFetchOutput reads a bedrock-peer fetch's result from its exit code
+// parseFetchOutput reads a nvstor-peer fetch's result from its exit code
 // and its --json line (the last line of out). reason names how it ended
 // when it printed nothing (a signal).
 func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {

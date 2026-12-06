@@ -9,7 +9,7 @@ package agent
 // made fetches from the same node queue for its NICs, and a node that
 // served could not fetch. The pod serves the node's whole checkpoint
 // directory to up to ServeMaxFetchers fetches at once; a fetch names its
-// checkpoint with --prefix. bedrock-peer lists the directory per request,
+// checkpoint with --prefix. nvstor-peer lists the directory per request,
 // so checkpoints that land after the pod started are served too. The
 // node's own fetches run beside the server (rails_jobs.go).
 //

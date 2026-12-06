@@ -571,7 +571,7 @@ agent:
       labels: {}
 
   # Rails tier of the restore fetch: a node that lacks a checkpoint copies
-  # it from nodes that hold it over their RDMA NICs with bedrock-peer,
+  # it from nodes that hold it over their RDMA NICs with nvstor-peer,
   # before the shared-filesystem, L2 and HTTP peer tiers. Each node taking
   # part gets one rails pod, in the release namespace, deleted once no copy
   # needs it: it serves the node's checkpoints to every copy from it and
@@ -642,7 +642,7 @@ agent:
     # restoring pod's own NICs fetch, and a running pod of the
     # checkpoint's tenant scope on a source node serves only that
     # checkpoint, on its rail address, for the copy's time. The agent
-    # starts bedrock-peer in those pods' network namespaces, from a
+    # starts nvstor-peer in those pods' network namespaces, from a
     # rails-tools container (this image) added to the agent pod. A source
     # with no such pod falls back to the rails pods, then HTTP. See
     # docs/design/RAILS-FETCH-CONCURRENCY.md, 2.3.
@@ -654,7 +654,7 @@ agent:
     # Empty: 2 each.
     podServeMax: ""
     podFetchMax: ""
-    # bedrock-peer --devices: all, netns, or comma-separated RDMA device
+    # nvstor-peer --devices: all, netns, or comma-separated RDMA device
     # names. Empty: all when claiming, netns on host or device-plugin NICs.
     devices: ""
 

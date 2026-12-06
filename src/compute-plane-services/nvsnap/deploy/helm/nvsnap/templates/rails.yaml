@@ -26,7 +26,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Rails tier of the restore fetch (internal/agent/rails_fetch.go): the
-# claim template and the secret of the bedrock-peer serve and fetch pods
+# claim template and the secret of the nvstor-peer serve and fetch pods
 # the agent creates in this namespace.
 #
 {{- if eq $mode "claim" }}
@@ -50,7 +50,7 @@ spec:
             allocationMode: All
 ---
 {{- end }}
-# The secret both ends present (BEDROCK_PEER_SECRET): a serve pod refuses a
+# The secret both ends present (NVSTOR_PEER_SECRET): a serve pod refuses a
 # fetch without it. Generated once and kept across upgrades, as the agent
 # token is (templates/agent-token-secret.yaml): a rotation mid-copy would
 # fail that copy.

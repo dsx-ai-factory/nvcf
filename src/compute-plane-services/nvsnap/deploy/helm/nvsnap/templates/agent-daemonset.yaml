@@ -410,7 +410,7 @@ spec:
             {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
             - name: rails-tools
               mountPath: /run/nvsnap-rails
-            # The rails secret, read only when the agent starts bedrock-peer
+            # The rails secret, read only when the agent starts nvstor-peer
             # in a pod's network namespace; not in its environment.
             - name: rails-secret
               mountPath: /run/nvsnap-rails-secret
@@ -525,7 +525,7 @@ spec:
           resources:
             {{- toYaml .Values.agent.resources | nindent 12 }}
         {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
-        # bedrock-peer's binary and libraries, its view of the checkpoints
+        # nvstor-peer's binary and libraries, its view of the checkpoints
         # (/data) and the node's RDMA device files, for the copies the
         # agent runs in pods' network namespaces (rails_netns.go): the
         # agent enters this container's mount namespace. It only sleeps.

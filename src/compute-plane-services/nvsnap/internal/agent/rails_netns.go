@@ -7,7 +7,7 @@ package agent
 // whose workers take every device-plugin NIC of their node (OCI GB300:
 // nvidia.com/mlnxnics, 4 SR-IOV VFs per node, one per GPU), no rails pod
 // can get a NIC on a node that runs a worker, and the restoring pod holds
-// its node's VFs before the restore fetches. So bedrock-peer runs inside
+// its node's VFs before the restore fetches. So nvstor-peer runs inside
 // pods' own network namespaces instead:
 //
 //   - destination: the restore placeholder the restorer admitted for this
@@ -19,12 +19,12 @@ package agent
 //     that checkpoint's directory is served, on the pod's rail address,
 //     for the time a fetch asked for.
 //
-// The agent starts bedrock-peer with nsenter: the pod's network namespace,
+// The agent starts nvstor-peer with nsenter: the pod's network namespace,
 // and the mount namespace of the agent pod's rails-tools container (the
-// bedrock-peer image: its binary and libraries, the checkpoint directory
+// nvstor-peer image: its binary and libraries, the checkpoint directory
 // at /data, the node's /dev/infiniband). The process stays in the agent's
 // cgroup, which may open the device files; it is told the exact devices of
-// that pod (railsNetnsNICs), and bedrock-peer opens only those (nvstor
+// that pod (railsNetnsNICs), and nvstor-peer opens only those (nvstor
 // --devices NAME,...). It runs with no new privileges and a capability
 // bounding set of what a copy needs. It writes nothing into the pod and
 // sees nothing of it but its network namespace.
@@ -85,10 +85,10 @@ var railsNetnsWait = 15 * time.Second
 var railsNetnsServeReady = time.Minute
 
 // railsNetnsSourceWait bounds how long a fetch in a pod's namespace waits
-// for its sources (bedrock-peer --wait-s; its default is 30 min).
+// for its sources (nvstor-peer --wait-s; its default is 30 min).
 const railsNetnsSourceWait = time.Minute
 
-// railsNetnsCaps is the capability bounding set of bedrock-peer started in
+// railsNetnsCaps is the capability bounding set of nvstor-peer started in
 // a pod's network namespace: lock its registered buffers, and read and
 // write checkpoint files with their owners and modes.
 const railsNetnsCaps = "-all,+ipc_lock,+chown,+fowner,+dac_override,+fsetid"
@@ -210,7 +210,7 @@ func railsGIDNICs(sysfsIB string, addrs map[string]bool) ([]railsNIC, error) {
 			if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || !addrs[ip.String()] {
 				continue
 			}
-			// An IPv4 GID (::ffff:a.b.c.d) is preferred, as bedrock-peer
+			// An IPv4 GID (::ffff:a.b.c.d) is preferred, as nvstor-peer
 			// prefers it.
 			if best == nil || (ip.To4() != nil && best.To4() == nil) {
 				best = ip
@@ -362,8 +362,8 @@ func (a *Agent) railsPodProc(ctx context.Context, pod *corev1.Pod) (railsProc, e
 	}
 }
 
-// railsToolsContainer is the agent pod's container of the bedrock-peer
-// image, whose mount namespace bedrock-peer runs in.
+// railsToolsContainer is the agent pod's container of the nvstor-peer
+// image, whose mount namespace nvstor-peer runs in.
 const railsToolsContainer = "rails-tools"
 
 // railsToolsProc is the rails-tools container's process, found through the
@@ -373,7 +373,7 @@ func (a *Agent) railsToolsProc(ctx context.Context) (railsProc, error) {
 	return a.railsContainerProc(ctx, hostProcBase(), cfg.AgentPodNamespace, cfg.AgentPod, types.UID(cfg.AgentPodUID), railsToolsContainer)
 }
 
-// railsNetnsArgs is the command that runs bedrock-peer with args in the
+// railsNetnsArgs is the command that runs nvstor-peer with args in the
 // network namespace of net and the mount namespace of tools, with no new
 // privileges and the railsNetnsCaps bounding set. files go at descriptors
 // 3 onward (exec.Cmd.ExtraFiles). The namespaces are opened once; then the
@@ -429,7 +429,7 @@ func notHostNetnsFile(procBase string, f *os.File) error {
 	return nil
 }
 
-// railsNetnsEnv is bedrock-peer's environment: the rails secret and a
+// railsNetnsEnv is nvstor-peer's environment: the rails secret and a
 // path; nothing else of the agent's.
 func railsNetnsEnv(secret string) []string {
 	return []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", railsPeerSecretEnv + "=" + secret}
@@ -636,7 +636,7 @@ func nicNames(nics []railsNIC) string {
 }
 
 // fetchInPodNetns copies checkpointID from sources into localDir with
-// bedrock-peer in pod's network namespace, on pod's NICs.
+// nvstor-peer in pod's network namespace, on pod's NICs.
 func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpointID string, sources []string, timeout time.Duration) (*railsFetchResult, error) {
 	if a.kubeClient == nil {
 		// The copy is tied to its pod's life (stopWhenPodGone).
@@ -725,7 +725,7 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 
 // ── Source side ─────────────────────────────────────────────────────────
 
-// railsPodServe is a bedrock-peer server this agent runs in a pod's
+// railsPodServe is a nvstor-peer server this agent runs in a pod's
 // network namespace for one checkpoint.
 type railsPodServe struct {
 	pod      types.UID
@@ -753,13 +753,13 @@ type railsPodServes struct {
 }
 
 // railsPodServeSlotsPerRail is a pod server's registered slots per rail
-// (bedrock-peer --slots, 16 MiB each): 512 MiB a rail, 2 GiB on 4 rails,
-// half bedrock-peer's default; the server runs in the agent's cgroup.
+// (nvstor-peer --slots, 16 MiB each): 512 MiB a rail, 2 GiB on 4 rails,
+// half nvstor-peer's default; the server runs in the agent's cgroup.
 const railsPodServeSlotsPerRail = 32
 
 // railsPodServeSlots is how many checkpoints one pod serves at once; each
 // takes its own ports: railsPodServeRails of them from Port +
-// railsPodServeRails·slot (bedrock-peer serves rail k on port + k).
+// railsPodServeRails·slot (nvstor-peer serves rail k on port + k).
 const railsPodServeSlots = 4
 
 // railsPodServeRails is the most rails one pod server serves on (a GB300
@@ -1194,7 +1194,7 @@ func (a *Agent) railsServeCandidates(ctx context.Context, scopeOf func(ns string
 	return out, nil
 }
 
-// startPodServe starts bedrock-peer serve of checkpoint id (size bytes) in
+// startPodServe starts nvstor-peer serve of checkpoint id (size bytes) in
 // pod's network namespace: that directory only, on the pod's first rail
 // address, on the ports of slot, and waits for it to listen. Just before
 // the start, pod's namespace is checked against the checkpoint's scope
@@ -1270,7 +1270,7 @@ func (a *Agent) startPodServe(ctx context.Context, pod *corev1.Pod, id string, s
 	}
 }
 
-// serveExitError is the error of a bedrock-peer serve that exited before
+// serveExitError is the error of a nvstor-peer serve that exited before
 // listening: its exit status and the last line it wrote to stderr (its
 // reason), so the cause reaches the agent's log.
 func serveExitError(cmd *exec.Cmd, stderr string) error {
@@ -1320,7 +1320,7 @@ func railsPodServePort(cfg RailsConfig, slot int) int {
 	return cfg.port() + railsPodServeRails*slot
 }
 
-// railsServeReadyFile is the file bedrock-peer serve of checkpoint id
+// railsServeReadyFile is the file nvstor-peer serve of checkpoint id
 // writes in the rails-tools directory once it listens.
 func railsServeReadyFile(cfg RailsConfig, id string) string {
 	return filepath.Join(cfg.ToolsDir, "serve-"+id+".ready")

@@ -193,7 +193,7 @@ type Config struct {
 	NodeModelCache NodeModelCacheConfig
 
 	// Rails is the rails tier of EnsureLocal: checkpoint copies between
-	// nodes over their RDMA NICs with bedrock-peer (rails_fetch.go). Off
+	// nodes over their RDMA NICs with nvstor-peer (rails_fetch.go). Off
 	// unless Rails.Image is set.
 	Rails RailsConfig
 

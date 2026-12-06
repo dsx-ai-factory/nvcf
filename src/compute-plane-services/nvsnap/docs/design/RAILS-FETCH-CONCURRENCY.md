@@ -22,7 +22,7 @@ Scope: those files and the agent chart's `rails.*` values.
   - [3.3 Sources that are not busy fetching](#33-sources-that-are-not-busy-fetching)
   - [3.4 What stays as it is](#34-what-stays-as-it-is)
 - [4. Measurements behind the defaults](#4-measurements-behind-the-defaults)
-  - [Step 0: bedrock-peer behaviour](#step-0-bedrock-peer-behaviour)
+  - [Step 0: nvstor-peer behaviour](#step-0-nvstor-peer-behaviour)
   - [Step 1: the HTTP peer tier](#step-1-the-http-peer-tier)
 - [5. Tests](#5-tests)
 - [6. Not addressed here](#6-not-addressed-here)
@@ -55,7 +55,7 @@ start there. On such nodes each RDMA rail is a physical function, which stays in
 an SR-IOV virtual function that the device plugin gives a worker. Both are separate RDMA devices on the same port.
 
 With `agent.rails.nicMode=host` the rails pod claims no NIC. It runs in the host's network namespace, privileged
-to open the devices, on `agent.rails.devices` (bedrock-peer `--devices`: names, or `netns` for every active device
+to open the devices, on `agent.rails.devices` (nvstor-peer `--devices`: names, or `netns` for every active device
 of the host namespace). It uses the physical functions while the workers keep the virtual functions, and the copy
 shares the port bandwidth with the workers' traffic. During a restore the destination node serves nothing yet, so
 the sharing is on the source nodes. `railsPod` (`internal/agent/rails_fetch.go`) builds every mode.
@@ -69,7 +69,7 @@ they have none: the rails `rdma_rail0..3` carry no GIDs there, and RDMA from the
 With `agent.rails.nicMode=resource` the rails pod requests the NICs as a worker does: the device-plugin resource
 `agent.rails.nicResource.name`, and the network attachment `agent.rails.nicResource.network` once per NIC in its
 `k8s.v1.cni.cncf.io/networks` annotation. It is not privileged and not on the host network; it keeps `IPC_LOCK`
-only, and bedrock-peer takes the NICs of its own network namespace (`--devices netns`).
+only, and nvstor-peer takes the NICs of its own network namespace (`--devices netns`).
 
 How a worker on such a cluster gets its NICs (read on 2026-12-04 from a running decode worker):
 
@@ -80,7 +80,7 @@ How a worker on such a cluster gets its NICs (read on 2026-12-04 from a running 
   RDMA. The pod gets four VFs, `rdma_vf_rail0..3` as `net1..net4`, ACTIVE at 200 Gb/s, with
   `/dev/infiniband/uverbs4..7` and `rdma_cm`.
 - Each VF has a RoCE v2 GID from SLAAC, one /64 per node inside one IPv6 prefix per rail (the four rails' prefixes
-  differ in one group), and a router-advertised default route per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape bedrock-peer pairs by plane
+  differ in one group), and a router-advertised default route per rail. The pod's `eth0` has no IPv6 default. This is the SR-IOV fabric shape nvstor-peer pairs by plane
   ([nvstor peer-copy.md](../../../nvstor/docs/peer-copy.md), "Rails, pairing and routes").
 
 The cost is that NICs a rails pod holds are not free for workers. On that cluster every GPU node has 4 NICs and 4 GPUs,
@@ -114,7 +114,7 @@ With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that
   pod's tenant scope, or its group record) and only then prefetches it, passing the admitted pod in the fetch's
   context. The agent finds a running container of that pod through the runtime (CRI-O or containerd), waits up to
   15 s (`railsNetnsWait`: a router advertisement answers within 0.5 s and duplicate address detection takes 1 s)
-  for the pod's VFs to have routable RoCE v2 addresses, and runs `bedrock-peer fetch` in the pod's network
+  for the pod's VFs to have routable RoCE v2 addresses, and runs `nvstor-peer fetch` in the pod's network
   namespace. Nothing found in time, or the copy failing, ends the rails tier (the rails pods are not tried once a
   source has served): `EnsureLocal` goes on to the shared filesystem and the L2 volume when configured, then the
   HTTP peers. A source node whose tenant pod is still starting is asked again for at most what the rails copy
@@ -140,7 +140,7 @@ and the restore may need this copy; the destination does not wait for such a pod
   this way the fetch goes on to the rails pods (2.2), then the shared filesystem and L2 volume when configured,
   then HTTP.
 
-How it runs. The agent pod gets a `rails-tools` container (the bedrock-peer image, unprivileged, all capabilities
+How it runs. The agent pod gets a `rails-tools` container (the nvstor-peer image, unprivileged, all capabilities
 dropped, sleeping) that mounts the checkpoint directory at `/data` and the node's `/dev/infiniband` read-only.
 Both processes the agent enters are named by the runtime, never by a file a container wrote: the tenant pod's
 container by namespace, name and pod UID, and the tools container by the agent's own pod (`POD_NAME`,
@@ -149,7 +149,7 @@ container by namespace, name and pod UID, and the tools container by the agent's
 agent starts `nsenter` with the pod's network namespace and the tools container's mount namespace, both by
 descriptor (`nsenterByFD`: initial user namespace, no `CAP_SYS_ADMIN`), and refuses the node's network namespace
 by `fstat` of the opened descriptor. nsenter runs `setpriv --no-new-privs --inh-caps=-all
---bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+fsetid` and then bedrock-peer, with only `PATH` and
+--bounding-set=-all,+ipc_lock,+chown,+fowner,+dac_override,+fsetid` and then nvstor-peer, with only `PATH` and
 the rails secret in its environment (read from the mounted Secret when the command is built; the agent's own
 environment does not hold it). It is started and waited for from a goroutine locked to its OS thread
 (`startPinned`): `Pdeathsig` kills it when the agent exits, and only then (the signal follows the starting
@@ -158,7 +158,7 @@ replaced (checked every 2 s, `stopWhenPodGone`). A server's time is capped at wh
 take (`podServeLimit`: start, NIC wait, 1 s per GiB plus 5 min, 1 min), not the rails pod's 12 h.
 The process stays in the agent's cgroup, whose device rules let it open the RDMA device files the tools
 container cannot. The agent passes the exact devices of the pod (`--devices` names: the devices whose routable
-RoCE v2 GID is an address of the pod's namespace), and bedrock-peer opens only those (nvstor `fix(nvstor): open
+RoCE v2 GID is an address of the pod's namespace), and nvstor-peer opens only those (nvstor `fix(nvstor): open
 only the RDMA devices --devices selects`).
 
 What the agent does in a tenant pod's network namespace, and nothing else:
@@ -219,8 +219,8 @@ retried by the next restore's own fetch; it never fails the capture.
 ### 3.2 One rails pod per node, shared by every transfer
 
 - Each node has one rails pod, named `nvsnap-rails-serve-<node label value>`. It runs
-  `bedrock-peer serve --root <checkpoint dir> --max-fetchers N` in the background, and each of the node's own
-  fetches beside it, handed over through files in the checkpoint directory (`rails_jobs.go`). bedrock-peer
+  `nvstor-peer serve --root <checkpoint dir> --max-fetchers N` in the background, and each of the node's own
+  fetches beside it, handed over through files in the checkpoint directory (`rails_jobs.go`). nvstor-peer
   processes share a node's NICs (a fetch only opens outgoing connections), so a node can send and receive at
   once, which a node that is the only source of one checkpoint while fetching another needs. There are no
   fetch pods.
@@ -257,13 +257,13 @@ retried by the next restore's own fetch; it never fails the capture.
 
 Neither run below has a record under `results/`; GB300 nodes, nvsnap build not recorded.
 
-### Step 0: bedrock-peer behaviour
+### Step 0: nvstor-peer behaviour
 
-bedrock-peer 0.1.0 (fd09ff3), one serve pod, two fetch pods on other nodes:
+bedrock-peer 0.1.0 (fd09ff3), nvstor-peer's name before its rename, one serve pod, two fetch pods on other nodes:
 
 | Question | Answer |
 |---|---|
-| `--prefix` layout | Files land at the top of `--dest`, beside bedrock-peer's own `.bedrock-peer-*` entries, which the agent removes. Mode, mtime and owner are kept. |
+| `--prefix` layout | Files land at the top of `--dest`, beside nvstor-peer's own `.nvstor-peer-*` entries (`.bedrock-peer-*` in the build measured), which the agent removes. Mode, mtime and owner are kept. |
 | New checkpoints | The listing is per request: a directory created under `--root` after `serve` started was fetched. |
 | Concurrency | Two 32 GiB fetches overlapped (`active=2`, at most 4), each about 3 s, same content digest. The files were in the source's page cache, so the rate is an upper bound. |
 | Memory | 9.05 GB idle, 9.29 GB peak with two fetchers: about 9 GB fixed plus about 115 MB per fetcher. The 32 Gi limit covers `--max-fetchers 4` (`rails.serve.memory`, with `rails.serveMaxFetchers`). |
@@ -295,7 +295,7 @@ only, a failed copy does not fail the capture, and members at or above `rails.mi
 pod is created once, reused on `AlreadyExists`, not reused while terminating, and patched before a fetch is
 handed to it; the reaper deletes only after `wanted-until` with no fetch listing the node, and a precondition
 conflict leaves the pod; source ranking; `--prefix` in the job's arguments and a cancelled job stopped before
-the wait returns; the pod never Ready, the job never started, or bedrock-peer exiting non-zero each fall
+the wait returns; the pod never Ready, the job never started, or nvstor-peer exiting non-zero each fall
 through to the next tier, while a cancelled fetch that may still run does not; the start-up sweep. With
 device-plugin NICs (`rails_nic_resource_test.go`): the pod's resource, attachments and privileges; validation;
 free NICs counted as the scheduler counts them; a pod asking for the free NICs only; no pod on any node when this

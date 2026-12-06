@@ -304,7 +304,7 @@ func main() {
 
 	// Rails tier of the restore fetch (internal/agent/rails_fetch.go).
 	flag.StringVar(&config.Rails.Image, "rails-image", os.Getenv("NVSNAP_RAILS_IMAGE"),
-		"bedrock-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
+		"nvstor-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
 	flag.StringVar(&config.Rails.Namespace, "rails-namespace", os.Getenv("NVSNAP_RAILS_NAMESPACE"),
 		"Namespace of the rails serve and fetch pods, their ResourceClaimTemplate and Secret. Defaults to nvsnap-system.")
 	flag.StringVar(&config.Rails.ClaimTemplate, "rails-claim-template", "nvsnap-rails",
@@ -334,17 +334,17 @@ func main() {
 	flag.BoolVar(&config.Rails.PodNICs, "rails-pod-nics", false,
 		"With --rails-nic-mode=resource, copy over the NICs pods already hold: the restoring pod's, and a source pod's of the checkpoint's tenant scope.")
 	flag.StringVar(&config.Rails.SecretFile, "rails-secret-file", "",
-		"File holding the rails secret, for the bedrock-peer processes started in pods' namespaces (--rails-pod-nics).")
+		"File holding the rails secret, for the nvstor-peer processes started in pods' namespaces (--rails-pod-nics).")
 	flag.IntVar(&config.Rails.PodServeMax, "rails-pod-serve-max", 0, "Most checkpoints one node serves from pods' NICs at once (0: 2).")
 	flag.IntVar(&config.Rails.PodFetchMax, "rails-pod-fetch-max", 0, "Most copies one node runs over pods' NICs at once (0: 2).")
 	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
-		"Directory shared with the agent pod's rails-tools container (bedrock-peer image), with --rails-pod-nics.")
+		"Directory shared with the agent pod's rails-tools container (nvstor-peer image), with --rails-pod-nics.")
 	// The agent's own pod, for --rails-pod-nics (downward API).
 	config.Rails.AgentPod = os.Getenv("POD_NAME")
 	config.Rails.AgentPodNamespace = os.Getenv("POD_NAMESPACE")
 	config.Rails.AgentPodUID = os.Getenv("POD_UID")
 	flag.StringVar(&config.Rails.Devices, "rails-devices", "",
-		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
+		"nvstor-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 

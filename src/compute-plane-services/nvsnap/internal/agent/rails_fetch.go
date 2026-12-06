@@ -18,7 +18,7 @@ limitations under the License.
 package agent
 
 // The rails tier of EnsureLocal: copy a checkpoint from nodes that hold it
-// over the nodes' RDMA NICs with bedrock-peer, before the shared filesystem,
+// over the nodes' RDMA NICs with nvstor-peer, before the shared filesystem,
 // L2 and HTTP peer tiers.
 //
 // The agent DaemonSet never holds the NICs. One rails pod per node claims
@@ -35,7 +35,7 @@ package agent
 // waits for. Sources that are not fetching themselves come first: a node
 // that is fetching may be busier.
 //
-// Any failure (no rails pod scheduled, no NICs free, bedrock-peer exiting
+// Any failure (no rails pod scheduled, no NICs free, nvstor-peer exiting
 // non-zero) stops the fetch and falls through to the next tier.
 
 import (
@@ -64,7 +64,7 @@ import (
 
 // RailsConfig configures the rails tier. It is off unless Image is set.
 type RailsConfig struct {
-	// Image is the bedrock-peer image, pinned by digest. Empty disables
+	// Image is the nvstor-peer image, pinned by digest. Empty disables
 	// the tier.
 	Image string
 	// Namespace is where the rails pods run: the namespace of
@@ -74,7 +74,7 @@ type RailsConfig struct {
 	// NIC of a node.
 	ClaimTemplate string
 	// SecretName is the Secret whose key "secret" both ends present
-	// (BEDROCK_PEER_SECRET).
+	// (NVSTOR_PEER_SECRET).
 	SecretName string
 	// PullSecrets are imagePullSecret names for the pods.
 	PullSecrets []string
@@ -129,12 +129,12 @@ type RailsConfig struct {
 	ToolsDir                                 string
 	AgentPod, AgentPodNamespace, AgentPodUID string
 	// SecretFile holds the rails secret (the mounted Secret), read for the
-	// bedrock-peer processes the agent starts in pods' namespaces.
+	// nvstor-peer processes the agent starts in pods' namespaces.
 	SecretFile string
 	// PodServeMax and PodFetchMax bound the servers and copies one node
 	// runs over pods' NICs at once (0: 2 each).
 	PodServeMax, PodFetchMax int
-	// Devices is bedrock-peer's --devices: "all", "netns" or a
+	// Devices is nvstor-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
 	// claimed NICs (the claim holds only them), "netns" on host NICs and
 	// device-plugin NICs (the pod's own virtual functions).
@@ -307,7 +307,7 @@ func (c RailsConfig) keepFreePercent() int {
 	return railsDefaultKeepFree
 }
 
-// railsFetchResult is the line `bedrock-peer fetch --json` prints.
+// railsFetchResult is the line `nvstor-peer fetch --json` prints.
 type railsFetchResult struct {
 	OK         bool    `json:"ok"`
 	ExitCode   int     `json:"exit_code"`
@@ -342,7 +342,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	}
 
 	timeout := railsFetchTimeout(size)
-	// bedrock-peer's staging entries go with the fetch, unless it may
+	// nvstor-peer's staging entries go with the fetch, unless it may
 	// still write into them: railsFetchStillRunning removes them once it
 	// has ended.
 	defer func() {
@@ -841,7 +841,7 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 				},
 				// Root, so the source reads 0600 files and the destination
 				// keeps their owners; IPC_LOCK registers memory for RDMA.
-				// Not privileged, and no NET_ADMIN: bedrock-peer pairs rails
+				// Not privileged, and no NET_ADMIN: nvstor-peer pairs rails
 				// without routes.
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: &noEscalate,
@@ -862,7 +862,7 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 		// The device-plugin resource, as a worker requests it, and the
 		// network attachment that moves each NIC (a virtual function)
 		// into the pod's network namespace. Unprivileged: the device
-		// plugin hands over the RDMA device files, and bedrock-peer
+		// plugin hands over the RDMA device files, and nvstor-peer
 		// takes the NICs of its own namespace (--devices netns).
 		pod.Spec.ResourceClaims = nil
 		c := &pod.Spec.Containers[0]

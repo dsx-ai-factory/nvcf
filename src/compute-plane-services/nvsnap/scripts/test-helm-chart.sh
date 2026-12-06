@@ -280,7 +280,7 @@ for bad in "--set agent.rails.nicMode=resource" \
   fi
 done
 # Pod NICs: the agent gets the rails secret as a file, the tools directory and the
-# rails-tools container (bedrock-peer image, unprivileged, the node's
+# rails-tools container (nvstor-peer image, unprivileged, the node's
 # /dev/infiniband read-only); refused without resource mode or hostPID.
 OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" --set agent.rails.podNICs=true) \
   || fail "rails pod NICs do not render"
