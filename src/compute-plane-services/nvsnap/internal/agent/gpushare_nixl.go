@@ -542,7 +542,7 @@ func nixlAloneLimit(why string) string {
 // process releases the connector of every worker of the engine through
 // the engine's collective RPC, and only the session's members are dumped
 // and resumed. So every rank of its instance (sameInstance; ordinals 0 to
-// size-1, as the webhook stamped them) must be a member. A rank whose
+// size-1, as the webhook stamped them) must be a member, in its own namespace. A rank whose
 // instance's size is not stamped fails closed. Checked by the session's
 // driver before any member is asked to checkpoint: a group checkpoint
 // requested through the API names its members itself.
@@ -565,7 +565,10 @@ func nixlSessionRefusal(on bool, ranks []*corev1.Pod) string {
 		}
 		have := make([]bool, size)
 		for _, p := range ranks {
-			if p.UID != r.UID && !sameInstance(r, p) {
+			// The same instance: its namespace, then its group (sameInstance
+			// matches a Grove or LeaderWorkerSet group by name, which
+			// another namespace may use too).
+			if p.UID != r.UID && (p.Namespace != r.Namespace || !sameInstance(r, p)) {
 				continue
 			}
 			if o, s, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ok && s == size {

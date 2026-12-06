@@ -602,6 +602,11 @@ func TestGroupCheckpoint_NIXLSessionMustCoverTheEngine(t *testing.T) {
 		{"worker left out", []string{"leader", "etcd"}, true, true},
 		{"every rank", []string{"leader", "worker", "etcd"}, true, false},
 		{"switch off", []string{"leader", "etcd"}, false, false},
+		// Another namespace's instance of the same name (group key) and
+		// rank is not this engine's worker.
+		{"worker of another namespace's instance", []string{"leader", "other/worker", "etcd"}, true, true},
+		{"grove: worker of another namespace's instance", []string{"gleader", "other/gworker", "etcd"}, true, true},
+		{"grove: every rank", []string{"gleader", "gworker", "etcd"}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -622,7 +627,15 @@ func TestGroupCheckpoint_NIXLSessionMustCoverTheEngine(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			objs := []runtime.Object{spanningRank("leader", "n1", 0, 2), spanningRank("worker", "n2", 1, 2)}
+			grove := func(p *corev1.Pod) *corev1.Pod {
+				p.Labels = map[string]string{webhook.GroveScalingGroupLabel: "dsv-0-decode", webhook.GroveScalingGroupReplicaLabel: "0"}
+				return p
+			}
+			otherWorker, otherGWorker := spanningRank("worker", "n2", 1, 2), grove(spanningRank("gworker", "n2", 1, 2))
+			otherWorker.Namespace, otherWorker.UID = "other", "uid-other-worker"
+			otherGWorker.Namespace, otherGWorker.UID = "other", "uid-other-gworker"
+			objs := []runtime.Object{spanningRank("leader", "n1", 0, 2), spanningRank("worker", "n2", 1, 2), otherWorker,
+				grove(spanningRank("gleader", "n1", 0, 2)), grove(spanningRank("gworker", "n2", 1, 2)), otherGWorker}
 			etcd := memberPod("etcd", true, 0)
 			etcd.Spec.NodeName = "n1"
 			objs = append(objs, etcd)
@@ -633,7 +646,11 @@ func TestGroupCheckpoint_NIXLSessionMustCoverTheEngine(t *testing.T) {
 			ag := &Agent{kubeClient: fake.NewClientset(objs...), config: Config{ListenAddr: ":" + u.Port(), Webhook: WebhookConfig{NIXLPause: tc.on}}}
 			var reqs []CheckpointRequest
 			for _, m := range tc.members {
-				reqs = append(reqs, CheckpointRequest{Namespace: "ns", PodName: m, Companion: m == "etcd"})
+				ns, name, ok := strings.Cut(m, "/")
+				if !ok {
+					ns, name = "ns", m
+				}
+				reqs = append(reqs, CheckpointRequest{Namespace: ns, PodName: name, Companion: name == "etcd"})
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
