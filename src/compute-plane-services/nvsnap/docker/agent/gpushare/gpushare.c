@@ -588,7 +588,7 @@ struct pend {
     unsigned long long id;
     CUmemGenericAllocationHandle app_h, h;  /* as the app passed it; the driver's */
     int imp, mc;   /* the import or multicast object (index), else -1: a local allocation */
-    int app_rel;   /* a local allocation the app released meanwhile */
+    int app_rel;   /* a local allocation the app released meanwhile (a bind: memh_released) */
     int bind;      /* mc_bind of local memory h (cuMulticastBindMem), not a map */
 };
 VEC(struct pend, pends);
@@ -3640,6 +3640,9 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
     for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1;
+    /* A bind of it in the driver records its mcbind later, released. */
+    for (int k = 0; i < 0 && m < 0 && k < n_pends; k++)
+        if (pends[k].bind && pends[k].h == h) pends[k].app_rel = 1;
     /* A map of it in the driver records its lmap later (see struct pend). */
     int pending = 0;
     for (int k = 0; i < 0 && m < 0 && k < n_pends; k++)
@@ -4565,10 +4568,14 @@ static CUresult w_mc_add(CUmemGenericAllocationHandle h, CUdevice dev)
  * here adds no wait the driver did not have: a bind waits for the object's
  * team (every device joined), and a join takes no bindop. */
 static pthread_cond_t bind_cv = PTHREAD_COND_INITIALIZER;
+static int bindop_waits;  /* times a bind or unbind waited for another (the host test watches it) */
 static void bindop_begin(int m)
 {
     if (m < 0) return;
-    while (mcs[m].bindop) pthread_cond_wait(&bind_cv, &mu);
+    while (mcs[m].bindop) {
+        bindop_waits++;
+        pthread_cond_wait(&bind_cv, &mu);
+    }
     mcs[m].bindop = 1;
 }
 static void bindop_end(int m)
@@ -4605,14 +4612,17 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
         CU(cuPointerGetAttribute, &dev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, addr);
     }
     pthread_mutex_lock(&mu);
+    int released = 0;  /* the app released memh while the bind was in the driver (w_release) */
     if (memh) {
         int p = 0;
         while (pends[p].id != id) p++;
+        released = pends[p].app_rel;
         DEL(pends, p);
     }
     if (r == CUDA_SUCCESS && m >= 0)
         PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
-                                        .memh = memh, .memoff = memoff, .addr = addr }));
+                                        .memh = memh, .memoff = memoff, .addr = addr,
+                                        .memh_released = released }));
     bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);

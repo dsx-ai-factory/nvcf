@@ -33,7 +33,8 @@ into a failure. The test checks that
     multicast object it makes of the import, with the mapping); a failed map
     changes no table;
   * an unbind in the driver keeps a new bind of the same range out until
-    it has recorded itself, so it does not drop the new bind's entry;
+    it has recorded itself, so it does not drop the new bind's entry; a
+    release of memory during its bind is recorded on the bind;
   * "quiesce" waits for a map that needs the state lock to record itself,
     "release" needs both gates closed, a peer's export does not replace an
     allocation under a map or a bind in the driver, an export released during a map
@@ -546,8 +547,10 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "unbindbind")) {
         /* An unbind is in the driver when another thread binds the same
-         * device and range again. The bind waits for the unbind's record,
-         * so the unbind does not drop the new bind's entry. */
+         * device and range again. The bind waits for the unbind's record
+         * (bindop_begin), so the unbind does not drop the new bind's entry.
+         * The unbind returns only once the bind waits there; without that
+         * wait the bind never gets there, and the watchdog fails the probe. */
         th_h = mc_new(1);
         if (w_mc_add(th_h, 0) || w_mc_bind_addr(th_h, 0, VA, SZ, 0)) return 5;
         ST(stub_hold_unbind, 1);
@@ -556,12 +559,28 @@ int main(int argc, char **argv)
         int before = LD(stub_binds);
         pthread_t b;
         pthread_create(&b, NULL, binder_addr, NULL);
-        for (int k = 0; k < 300 && LD(stub_binds) == before; k++) usleep(1000);
+        until(&bindop_waits, 1);
         int overlapped = LD(stub_binds) > before;
         ST(stub_hold_unbind, 0);
         pthread_join(t, NULL);
         pthread_join(b, NULL);
         printf("unbind=%d bind=%d overlapped=%d binds=%d\n", th_r, th_rb, overlapped, n_mcbinds);
+        return 0;
+    }
+    if (!strcmp(c, "relbind")) {
+        /* The app releases memory while its cuMulticastBindMem is in the
+         * driver: the bind's record says so, as for a release after it. */
+        th_mem = mem_new();
+        th_h = mc_new(1);
+        if (w_mc_add(th_h, 0)) return 5;
+        ST(stub_hold_bind, 1);
+        pthread_create(&t, NULL, binder_mem, NULL);
+        until(&stub_in_bind, 1);
+        CUresult rr = w_release(th_mem);
+        ST(stub_hold_bind, 0);
+        pthread_join(t, NULL);
+        printf("release=%d bind=%d binds=%d memh_released=%d\n", rr, th_rb, n_mcbinds,
+               n_mcbinds ? mcbinds[0].memh_released : -1);
         return 0;
     }
     if (!strcmp(c, "replacebind")) {
@@ -728,6 +747,11 @@ class DriverWaitLock(unittest.TestCase):
         self.assertEqual(out["overlapped"], "0", "a bind of the object ran while its unbind was in the driver: %s"
                          % out)
         self.assertEqual(out["binds"], "1", "the bind made after the unbind is not recorded: %s" % out)
+
+    def test_release_during_a_bind_marks_the_bind_released(self):
+        out = self.probe("relbind")
+        self.assertEqual((out["release"], out["bind"], out["binds"]), ("0", "0", "1"), out)
+        self.assertEqual(out["memh_released"], "1", "a release during the bind was lost: %s" % out)
 
     def test_allocation_is_not_replaced_under_a_bind_in_the_driver(self):
         out = self.probe("replacebind")
