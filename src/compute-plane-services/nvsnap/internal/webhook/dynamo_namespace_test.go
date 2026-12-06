@@ -59,6 +59,19 @@ func TestDynamoNamespace(t *testing.T) {
 		{"DYN_ENDPOINT by reference: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_ENDPOINT", ValueFrom: ref}}, "", false, false},
 		{"empty DYN_NAMESPACE: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: ""}}, "", false, false},
 		{"malformed endpoint: unknown", append(dynamo, "--endpoint", "backend.generate"), nil, "", false, false},
+		// Kubernetes expands $(VAR) in args and env values from the
+		// container's env: one from the pod's namespace is the pod's
+		// namespace (implicit), a literal one is that value, anything else
+		// is unknown.
+		{"--namespace $(POD_NAMESPACE): the pod's namespace", append(dynamo, "--namespace", "$(POD_NAMESPACE)"), []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, "fn", true, true},
+		{"--namespace=$(POD_NAMESPACE)", append(dynamo, "--namespace=$(POD_NAMESPACE)"), []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, "fn", true, true},
+		{"--namespace prefixed with $(POD_NAMESPACE)", append(dynamo, "--namespace", "$(POD_NAMESPACE)-dyn"), []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, "fn-dyn", true, true},
+		{"DYN_NAMESPACE $(POD_NAMESPACE)", dynamo, []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}, {Name: "DYN_NAMESPACE", Value: "$(POD_NAMESPACE)"}}, "fn", true, true},
+		{"endpoint in $(POD_NAMESPACE)", append(dynamo, "--endpoint", "dyn://$(POD_NAMESPACE).backend.generate"), []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, "fn", true, true},
+		{"--namespace $(NS), NS literal", append(dynamo, "--namespace", "$(NS)"), []corev1.EnvVar{{Name: "NS", Value: "pool"}}, "pool", false, true},
+		{"--namespace $(NS), NS from a ConfigMap: unknown", append(dynamo, "--namespace", "$(NS)"), []corev1.EnvVar{{Name: "NS", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "ns"}}}}, "", false, false},
+		{"--namespace $(UNSET): unknown", append(dynamo, "--namespace", "$(UNSET)"), nil, "", false, false},
+		{"--namespace $$(POD_NAMESPACE): escaped, literal", append(dynamo, "--namespace", "$$(POD_NAMESPACE)"), []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, "$(POD_NAMESPACE)", false, true},
 		{"not Dynamo (vllm serve)", []string{"vllm", "serve", "m"}, nil, "", false, false},
 		{"not Dynamo (a module named like it)", []string{"python3", "-m", "dynamox.trtllm"}, nil, "", false, false},
 	} {
@@ -137,6 +150,39 @@ func TestCRIUGroupRestore_ImplicitDynamoNamespaceIdentityOnlyThere(t *testing.T)
 			w := miniMaxWorker("fn")
 			c := &pod.Spec.Containers[0]
 			c.Command, c.Args, c.Env = w.Spec.Containers[0].Command, w.Spec.Containers[0].Args, w.Spec.Containers[0].Env
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, pod, patches)
+			if admitted := got.Annotations[CRIURestoreAnnotation] != ""; admitted != tc.admitted {
+				t.Fatalf("admitted %v; want %v", admitted, tc.admitted)
+			}
+		})
+	}
+}
+
+// A worker started with --namespace $(POD_NAMESPACE) holds its pod's
+// namespace in memory as one that names none does: an identity capture of
+// it restores only in the namespace it was taken in.
+func TestCRIUGroupRestore_PodNamespaceReferenceIdentityOnlyThere(t *testing.T) {
+	ref := &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}
+	for _, tc := range []struct {
+		name, identityNS string
+		admitted         bool
+	}{
+		{"identity captured in the pod's namespace", "fn", true},
+		{"identity captured in another namespace", "fn-other", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}, Nodes: []string{"n0", "n1"}, IdentityNamespace: tc.identityNS}
+			m, _ := groupMutator(t, g, "")
+			pod := lwsRank("0")
+			c := &pod.Spec.Containers[0]
+			c.Command = []string{"python3", "-m", "dynamo.trtllm"}
+			c.Args = []string{"--namespace", "$(POD_NAMESPACE)", "--model", "/m"}
+			c.Env = []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref},
+				{Name: "NATS_SERVER", Value: "nats://mini-service-nats:4222"}, {Name: "ETCD_ENDPOINTS", Value: "mini-service-etcd:2379"}}
 			patches, err := m.Mutate(context.Background(), pod)
 			if err != nil {
 				t.Fatal(err)

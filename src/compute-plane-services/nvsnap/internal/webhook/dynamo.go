@@ -86,6 +86,17 @@ func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit,
 		}
 		return "", false, false
 	}
+	// named is a Dynamo namespace the container names, after kubelet's
+	// expansion of its $(VAR) references: implicit when it holds the pod's
+	// namespace through one, unknown (not ok) when a reference cannot be
+	// read.
+	named := func(v string) (string, bool, bool) {
+		x, dynamic, known := expandKubeRefs(pod, c, v)
+		if !known || x == "" {
+			return "", false, false
+		}
+		return x, dynamic && strings.Contains(x, pod.Namespace), true
+	}
 	ep, set := flag("--endpoint")
 	if !set {
 		v, present, literal := env(dynEndpointEnv)
@@ -95,18 +106,22 @@ func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit,
 		ep, set = v, present && v != ""
 	}
 	if set {
-		rest, found := strings.CutPrefix(ep, "dyn://")
+		x, dynamic, known := expandKubeRefs(pod, c, ep)
+		rest, found := strings.CutPrefix(x, "dyn://")
 		parts := strings.Split(rest, ".")
-		if !found || len(parts) != 3 || parts[0] == "" {
+		if !known || !found || len(parts) != 3 || parts[0] == "" {
 			return "", false, false
 		}
-		return parts[0], false, true
+		return parts[0], dynamic && strings.Contains(parts[0], pod.Namespace), true
 	}
 	if v, set := flag("--namespace"); set {
-		return v, false, v != ""
+		return named(v)
 	}
 	if v, present, literal := env(dynNamespaceEnv); present {
-		return v, false, literal && v != ""
+		if !literal {
+			return "", false, false
+		}
+		return named(v)
 	}
 	for i := 0; i+1 < len(words); i++ {
 		if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) {
@@ -114,6 +129,69 @@ func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit,
 		}
 	}
 	return "", false, false
+}
+
+// expandKubeRefs expands the $(VAR) references of v from container c's
+// env, as kubelet does for args and env values ("$$" is a literal "$", an
+// unclosed "$(" is kept as written). A reference to a variable from the
+// pod's namespace (the metadata.namespace field) makes v dynamic: it
+// differs from pod to pod, and a restored process keeps its source's. A
+// reference to a literal value is that value. Any other reference (another
+// field or object, a variable that is unset or itself refers) leaves v
+// unknown: nvsnap cannot know what the process was started with.
+func expandKubeRefs(pod *corev1.Pod, c *corev1.Container, v string) (out string, dynamic, known bool) {
+	var b strings.Builder
+	for i := 0; i < len(v); i++ {
+		if v[i] != '$' || i+1 == len(v) {
+			b.WriteByte(v[i])
+			continue
+		}
+		switch v[i+1] {
+		case '$':
+			b.WriteByte('$')
+			i++
+			continue
+		case '(':
+			end := strings.IndexByte(v[i+2:], ')')
+			if end < 0 {
+				b.WriteString(v[i:])
+				return b.String(), dynamic, true
+			}
+			val, dyn, ok := kubeEnvRef(pod, c, v[i+2:i+2+end])
+			if !ok {
+				return "", false, false
+			}
+			b.WriteString(val)
+			dynamic = dynamic || dyn
+			i += 2 + end
+			continue
+		}
+		b.WriteByte(v[i])
+	}
+	return b.String(), dynamic, true
+}
+
+// kubeEnvRef is the value a $(name) reference in c expands to: the last
+// definition of name in c's env, as kubelet takes it.
+func kubeEnvRef(pod *corev1.Pod, c *corev1.Container, name string) (value string, dynamic, ok bool) {
+	var e *corev1.EnvVar
+	for i := range c.Env {
+		if c.Env[i].Name == name {
+			e = &c.Env[i]
+		}
+	}
+	switch {
+	case e == nil:
+		return "", false, false
+	case e.ValueFrom != nil:
+		if f := e.ValueFrom.FieldRef; f != nil && f.FieldPath == "metadata.namespace" && pod.Namespace != "" {
+			return pod.Namespace, true, true
+		}
+		return "", false, false
+	case strings.Contains(e.Value, "$("):
+		return "", false, false
+	}
+	return e.Value, false, true
 }
 
 // ImplicitDynamoNamespace reports a pod whose GPU container runs Dynamo
