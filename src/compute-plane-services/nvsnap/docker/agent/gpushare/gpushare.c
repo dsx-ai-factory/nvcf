@@ -395,6 +395,16 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * until cuMemCreate hands out its value for a new allocation (see
  * xd_eligible). */
 VEC(CUmemGenericAllocationHandle, retained);
+/* The app's references to each allocation (by driver handle): one from its
+ * cuMemCreate, one more per cuMemRetainAllocationHandle (which returns the
+ * same handle, also of an allocation the shim made: cuMemAlloc, "load"),
+ * one less per cuMemRelease and per reference "release" drops for it. An
+ * allocation the app still holds a reference to beyond the one "release"
+ * drops stays resident after "release" (see xd_frees, valloc_frees).
+ * Dropped at none left, so only handles the app holds are kept; reset when
+ * a cuMemCreate, the app's or the shim's, hands out the value again. */
+struct href { CUmemGenericAllocationHandle h; int refs; };
+VEC(struct href, hrefs);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -503,6 +513,35 @@ static int lock_ctl(void)
 }
 
 static int fabric_hidden(void);
+
+/* The app's references to h (mu held); NULL: it holds none. */
+static struct href *href_of(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hrefs; i++)
+        if (hrefs[i].h == h) return &hrefs[i];
+    return NULL;
+}
+
+static int app_refs(CUmemGenericAllocationHandle h)
+{
+    const struct href *hr = href_of(h);
+    return hr ? hr->refs : 0;
+}
+
+/* The shim created h (mu held): a new allocation, of no app reference yet,
+ * whatever an old one with the same value had. */
+static void href_new(CUmemGenericAllocationHandle h)
+{
+    struct href *hr = href_of(h);
+    if (hr) DEL(hrefs, hr - hrefs);
+}
+
+/* "release" dropped the app's reference to h on its behalf (mu held). */
+static void href_drop(CUmemGenericAllocationHandle h)
+{
+    struct href *hr = href_of(h);
+    if (hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);
+}
 
 /* Entries are found by the value the app holds, never by cur_h: after a
  * remap, cur_h may equal a stale value the app holds for another entry. */
@@ -703,6 +742,7 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 static CUresult valloc_drop(struct valloc *v);
 static CUresult valloc_restore(struct valloc *v);
 static CUresult xdrop_save_all(int *nx, size_t *nb);
+static void do_plan(char *reply, size_t n);
 static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n);
 static void stage_put(void);
 #define STAGE_SIZE (64UL << 20)
@@ -940,7 +980,8 @@ static int n_legacy;  /* imports through the driver's own CUDA IPC */
 
 /* Two gates hold the app's CUDA calls during a checkpoint. "quiesce" closes
  * the launch gate (kernels, graphs) and drains the GPU, then closes the
- * memory gate (copies, memsets, stream memory operations) and drains again.
+ * memory gate (copies, memsets, stream memory operations, allocations) and
+ * drains again.
  * Copies wait for the drain to finish before they are held: NCCL's proxy
  * thread issues copies that its kernels in flight need to complete. */
 struct gate { int closed, inflight, waiting, pass; };
@@ -949,8 +990,19 @@ static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
 #define gated (lgate.closed)
 
+/* Set on the control thread (ctl_main), the thread that opens the gates: a
+ * CUDA call it makes through a wrapper never waits at one. The memory gate
+ * holds cuMemRetainAllocationHandle and allocations from "quiesce" until
+ * "resume", and a library the control thread drives at "load" (UCX's
+ * memory registration retains handles) would otherwise wait for good. */
+static __thread int ctl_thread;
+
 static void gate_enter(struct gate *g)
 {
+    if (ctl_thread) {  /* counted, so gate_exit stays paired */
+        __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
     for (;;) {
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&g->closed, __ATOMIC_SEQ_CST)) return;
@@ -2198,6 +2250,7 @@ static CUresult replace_alloc(int k)
         r = REAL(r_mem_create, "cuMemCreate")(&nh, l->size, &p, 0);
     }
     if (r != CUDA_SUCCESS) goto out;
+    href_new(nh);
     if ((r = CU(cuMemAddressReserve, &tmp, l->size, 0, 0, 0)) == CUDA_SUCCESS &&
         (r = REAL(r_map, "cuMemMap")(tmp, l->size, 0, nh, 0)) == CUDA_SUCCESS) {
         if ((r = REAL(r_set_access, "cuMemSetAccess")(tmp, l->size, &own, 1)) == CUDA_SUCCESS &&
@@ -2889,6 +2942,7 @@ static void serve(int s)
         msg_send(s, rep, -1);
     }
     else if (!strcmp(buf, "poll")) { do_poll(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "plan")) { do_plan(rep, sizeof(rep)); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "step")) { do_poll(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
@@ -2995,6 +3049,7 @@ static pid_t ctl_pid;  /* pid the control thread was started for */
 static void *ctl_main(void *arg)
 {
     wc_thread_init();
+    ctl_thread = 1;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
@@ -3379,9 +3434,17 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     return r;
 }
 
+/* The app's cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle wait in
+ * the memory gate, as its allocations do (see w_alloc): each can change
+ * which of its allocations "release" may save and free (xd_eligible). A
+ * second mapping of a handle, an unmap that keeps the handle, or a retained
+ * handle would leave memory "plan" counted as freed in place, after the
+ * nodes voted on that plan. The gate is entered before mu, never with it
+ * held; the shim's own calls use REAL and never wait here. */
 static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAllocationHandle h,
                       unsigned long long flags)
 {
+    gate_enter(&mgate);
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
     if (i >= 0) h = imps[i].cur_h;
@@ -3398,11 +3461,12 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         }
     }
     pthread_mutex_unlock(&mu);
+    gate_exit(&mgate);
     if (r == CUDA_SUCCESS && i < 0 && m < 0) start_ctl();  /* "release" must save it (xdrop) */
     return r;
 }
 
-static CUresult w_unmap(CUdeviceptr va, size_t size)
+static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
     CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
     if (r != CUDA_SUCCESS) return r;
@@ -3431,6 +3495,15 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
     return r;
 }
 
+/* In the memory gate, as w_map. */
+static CUresult w_unmap(CUdeviceptr va, size_t size)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_unmap(va, size);
+    gate_exit(&mgate);
+    return r;
+}
+
 static CUresult w_release(CUmemGenericAllocationHandle h)
 {
     pthread_mutex_lock(&mu);
@@ -3444,12 +3517,21 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
     for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1;
+    struct href *hr = i < 0 && m < 0 ? href_of(h) : NULL;
     /* Exported, never mapped: forget it before the handle value is reused. */
     for (int j = n_exps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
+    if (r == CUDA_SUCCESS && hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);  /* none left */
+    /* Not a reference the app took (retained) of one "load" re-created for
+     * it to release (ours): its value stood for the shim's handle (a
+     * retained one moved by "load", see swaps), and this release took the
+     * shim's reference. Neither the unmap nor the next "release" may
+     * release it again. */
+    for (int j = 0; r == CUDA_SUCCESS && !hr && i < 0 && m < 0 && j < n_lmaps; j++)
+        if (lmaps[j].h == h && lmaps[j].ours) lmaps[j].ours = 0;
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -3490,7 +3572,7 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
 static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 
 /* Remember which VA a retained handle came from (see do_export). */
-static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
     CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
     if (r != CUDA_SUCCESS) return r;
@@ -3505,12 +3587,25 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     int k = 0;
     while (k < n_retained && retained[k] != *h) k++;
     if (k == n_retained) PUSH(retained, *h);
+    struct href *hr = href_of(*h);
+    if (hr) hr->refs++;
+    else PUSH(hrefs, ((struct href){ *h, 1 }));  /* the app had released all of its own */
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map: a retained handle makes the allocation
+ * ineligible for "release" (xd_eligible). */
+static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_retain(h, addr);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -3580,7 +3675,7 @@ static CUmemAllocationProp valloc_prop(CUdevice dev)
     return p;
 }
 
-static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+static CUresult alloc_sync(CUdeviceptr *dptr, size_t size)
 {
     CUdevice dev;
     if (size < VMM_MIN || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
@@ -3602,6 +3697,7 @@ static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
     pthread_mutex_unlock(&mu);
     if ((r = REAL(r_set_access, "cuMemSetAccess")(va, size, a, na)) != CUDA_SUCCESS) goto unmap;
     pthread_mutex_lock(&mu);
+    href_new(h);
     PUSH(vallocs, ((struct valloc){ va, size, h, dev, 0, NULL, NULL }));
     pthread_mutex_unlock(&mu);
     start_ctl();  /* "release" must save it (valloc_drop) */
@@ -3613,6 +3709,22 @@ free_va:
     CU(cuMemAddressFree, va, size);
 free_h:
     REAL(r_release, "cuMemRelease")(h);
+    return r;
+}
+
+/* Synchronous allocations wait in the memory gate, as stream-ordered ones
+ * do: from a "quiesce" until "release" or "resume", the GPU memory a
+ * process holds must stay what "plan" measured, or the checkpoint copies
+ * more than the tool approved, after peer nodes voted on it (see
+ * plan_guard in nvsnap-gpu-suspend.c). One already past the gate when
+ * "quiesce" closes it is waited for, bookkeeping included, so "plan" and
+ * "release" see it. The shim's own allocations call the driver directly
+ * and never wait here. */
+static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+{
+    gate_enter(&mgate);
+    CUresult r = alloc_sync(dptr, size);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -3861,6 +3973,7 @@ static CUresult valloc_load(struct valloc *v)
     CUmemGenericAllocationHandle h;
     CUresult r = CU(cuMemCreate, &h, v->size, &p, 0);
     if (r != CUDA_SUCCESS) return r;
+    href_new(h);
     CUmemAccessDesc a[MAX_DEV + 1];
     int na = valloc_access(v->dev, a);
     if ((r = REAL(r_map, "cuMemMap")(v->va, v->size, 0, h, 0)) == CUDA_SUCCESS &&
@@ -3911,6 +4024,52 @@ static int xd_eligible(int k)
     for (int j = 0; j < n_retained; j++)
         if (retained[j] == l->h) return 0;
     return 1;
+}
+
+/* Does "release" free lmaps[k], not only drop it (mu held)? It drops every
+ * eligible one; one stays resident while the app holds a reference to it
+ * besides the one "release" drops: the app's cuMemCreate handle, unless the
+ * app released a value of it already (x.sv.h in xdrop_save_all), or the
+ * shim's own for one "load" re-created (ours). "plan" counts only these, so
+ * it never subtracts memory the driver checkpoint still copies. Unshared
+ * eligible ones were never retained (xd_eligible), so this changes nothing
+ * for them. */
+static int xd_frees(int k)
+{
+    if (!xd_eligible(k)) return 0;
+    const struct lmap *l = &lmaps[k];
+    return app_refs(l->h) - (!l->ours && !l->app_rel) <= 0;
+}
+
+/* Does "release" free vallocs[i] (mu held)? It drops only the shim's
+ * reference: one the app retained (cuMemRetainAllocationHandle on the
+ * cuMemAlloc pointer) and still holds stays resident. */
+static int valloc_frees(int i)
+{
+    return !vallocs[i].dropped && app_refs(vallocs[i].h) <= 0;
+}
+
+/* "plan": the GPU memory "release" would save and free, without doing it:
+ * the cuMemAlloc allocations and the app's own device allocations it
+ * frees (valloc_frees, xd_frees; host ones are not GPU memory). The tool subtracts it
+ * from what NVML says the process holds, to tell before any process
+ * releases whether the driver checkpoint will fit in host memory. */
+static void do_plan(char *reply, size_t n)
+{
+    if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    unsigned long long b = 0;
+    for (int i = 0; i < n_vallocs; i++) if (valloc_frees(i)) b += vallocs[i].size;
+    for (int k = 0; k < n_lmaps; k++) {
+        if (!xd_frees(k)) continue;
+        CUmemGenericAllocationHandle rh;
+        CUmemAllocationProp prop;
+        if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)lmaps[k].va) != CUDA_SUCCESS) continue;
+        CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
+        REAL(r_release, "cuMemRelease")(rh);
+        if (r == CUDA_SUCCESS && prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE) b += lmaps[k].size;
+    }
+    pthread_mutex_unlock(&mu);
+    snprintf(reply, n, "ok plan %llu", b);
 }
 
 /* "release": save and free them (mu held). */
@@ -3968,6 +4127,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
+        if (r == CUDA_SUCCESS && x.sv.h && !l->ours) href_drop(x.sv.h);  /* the app's, dropped */
         if (r != CUDA_SUCCESS && !x.sv.dropped) break;
         PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
@@ -4013,6 +4173,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             p.requestedHandleTypes &= ~CU_MEM_HANDLE_TYPE_FABRIC;  /* see "IMEX channel" */
             r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &p, 0);
         }
+        if (r == CUDA_SUCCESS) href_new(nh);
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
@@ -4263,8 +4424,8 @@ static CUresult w_dev_attr(int *v, CUdevice_attribute a, CUdevice dev)
  * exported as a POSIX fd: a restored process may not use fabric handles,
  * and its peers re-import it as an fd instead (see refetch). */
 
-static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
-                             unsigned long long flags)
+static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                           unsigned long long flags)
 {
     if ((p->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) && fabric_hidden()) return CUDA_ERROR_NOT_PERMITTED;
     CUmemAllocationProp q = *p;
@@ -4280,10 +4441,23 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
+    struct href *hr = href_of(*h);
+    if (hr) hr->refs = 1;
+    else PUSH(hrefs, ((struct href){ *h, 1 }));
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_alloc. */
+static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                             unsigned long long flags)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_create(h, size, p, flags);
+    gate_exit(&mgate);
     return r;
 }
 
