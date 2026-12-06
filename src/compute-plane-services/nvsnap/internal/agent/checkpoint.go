@@ -362,6 +362,13 @@ type CheckpointRequest struct {
 	// GroupFreeze makes the member wait at its group's freeze point
 	// (group_freeze.go) before its dump, so the group stops together.
 	GroupFreeze bool `json:"groupFreeze,omitempty"`
+	// KeepPeers, when set, are the addresses of a namespace capture's
+	// members (pod IPs and the cluster IPs of Services that lead only to
+	// members): once the member is released from its freeze point, every
+	// pod held, every TCP connection of its network namespace to any other
+	// peer is destroyed before the dump, so the restore does not bring
+	// back a connection whose peer has no state for it. Loopback is kept.
+	KeepPeers []string `json:"keepPeers,omitempty"`
 
 	// CaptureID names one instance capture (criu_group.go): the checkpoint
 	// gets an identity of its own instead of the content hash, which
@@ -923,8 +930,15 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// the member's capture, whatever its outcome.
 		defer a.releaseHold(holdKey(session, req.Namespace, req.PodName), log)
 		key := holdKey(session, req.Namespace, req.PodName)
+		pid := int(containerInfo.PID)
 		dopts.Freeze = func(ctx context.Context) error {
-			return a.awaitGroupFreeze(ctx, session, req.Namespace, req.PodName, log)
+			if err := a.awaitGroupFreeze(ctx, session, req.Namespace, req.PodName, log); err != nil {
+				return err
+			}
+			// After the hold, before the dump: a client cannot reconnect
+			// before the freeze, and the dump saves the socket closed.
+			closeNonMemberTCP(pid, req.KeepPeers, log)
+			return nil
 		}
 		// A held companion's container is frozen: a dump from outside
 		// seizes it frozen; one from inside thaws it first. Either hook runs

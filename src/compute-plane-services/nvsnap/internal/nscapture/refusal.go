@@ -93,24 +93,3 @@ func StickyKey(recordKey, bundle string, shimFlags map[string]string) string {
 	sum := sha256.Sum256([]byte(recordKey + "\x00" + bundle + "\x00" + strings.Join(flags, ",")))
 	return hex.EncodeToString(sum[:8])
 }
-
-// ForeignRDMA returns the RDMA device files (/dev/infiniband/uverbs*) a
-// process holds that the shim did not open: a transport the shim does not
-// release, which would be dumped half-open. Libraries a process maps but
-// does not use never count; only the device files do (rev 9, R7-7).
-// shimFDs are the shim's own, as it reports them.
-func ForeignRDMA(processFDs map[string]string, shimFDs []string) []string {
-	own := map[string]bool{}
-	for _, fd := range shimFDs {
-		own[fd] = true
-	}
-	var out []string
-	for fd, target := range processFDs {
-		if !strings.HasPrefix(target, "/dev/infiniband/uverbs") || own[fd] {
-			continue
-		}
-		out = append(out, fd+"->"+target)
-	}
-	sort.Strings(out)
-	return out
-}

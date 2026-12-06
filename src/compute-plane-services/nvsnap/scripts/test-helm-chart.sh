@@ -247,4 +247,38 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
+# Namespace capture v2 (agent.namespaceCapture): off by default, with no
+# /scale or namespace patch rule; on, the agent gets its flags, get on the
+# /scale of the controller kinds it reads, and patch on namespaces.
+echo "$RENDER" | grep -q -- '--namespace-capture' \
+  && fail "namespace capture is on by default"
+echo "$RENDER" | grep -q '/scale' \
+  && fail "the agent ClusterRole grants /scale with namespace capture off"
+NSCAP=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set agent.namespaceCapture.enabled=true \
+  --set agent.namespaceCapture.edgeServiceSelector='nvsnap.io/edge=true' --set agent.namespaceCapture.restoreWait=5m) \
+  || fail "helm template with agent.namespaceCapture.enabled=true failed"
+echo "$NSCAP" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+ds = [d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"][0]
+args = [a for c in ds["spec"]["template"]["spec"]["containers"] for a in (c.get("args") or [])]
+for want in ["--namespace-capture", "--namespace-capture-edge-service-selector=nvsnap.io/edge=true", "--namespace-capture-restore-wait=5m"]:
+    if want not in args:
+        sys.exit("agent args lack %s" % want)
+cr = [d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "nvsnap-agent"][0]
+def allows(group, res, verb):
+    return any(group in r.get("apiGroups", []) and res in r.get("resources", []) and verb in r.get("verbs", []) for r in cr["rules"])
+for group, res in [("apps", "statefulsets/scale"), ("apps", "replicasets/scale"), ("apps", "deployments/scale"),
+                   ("grove.io", "podcliques/scale"), ("grove.io", "podcliquescalinggroups/scale"),
+                   ("leaderworkerset.x-k8s.io", "leaderworkersets/scale"), ("", "namespaces")]:
+    verb = "patch" if res == "namespaces" else "get"
+    if not allows(group, res, verb):
+        sys.exit("the agent ClusterRole does not allow %s %s/%s" % (verb, group, res))
+for r in cr["rules"]:
+    for res in r.get("resources", []):
+        if res.endswith("/scale") and set(r.get("verbs", [])) != {"get"}:
+            sys.exit("the agent ClusterRole allows %s on %s; get only" % (r["verbs"], res))
+' || fail "namespace capture flags or RBAC are wrong"
+pass "namespace capture is off by default; on, it gets its flags, get on /scale of its controller kinds, and patch on namespaces"
+
 echo "OK — all helm chart checks passed"

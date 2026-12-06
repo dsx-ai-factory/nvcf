@@ -357,19 +357,6 @@ func TestClassesAndStickyKey(t *testing.T) {
 
 // An image with Mooncake (or NIXL, libfabric) installed but not using
 // RDMA is captured: only device files the shim did not open refuse.
-func TestForeignRDMA(t *testing.T) {
-	if got := ForeignRDMA(map[string]string{"3": "/usr/lib/libmooncake.so", "4": "socket:[1]"}, nil); len(got) != 0 {
-		t.Fatalf("installed but unused: %v", got)
-	}
-	fds := map[string]string{"7": "/dev/infiniband/uverbs0", "9": "/dev/infiniband/uverbs1"}
-	if got := ForeignRDMA(fds, []string{"7", "9"}); len(got) != 0 {
-		t.Fatalf("the shim's own: %v", got)
-	}
-	if got := ForeignRDMA(fds, []string{"7"}); len(got) != 1 || got[0] != "9->/dev/infiniband/uverbs1" {
-		t.Fatalf("foreign: %v", got)
-	}
-}
-
 func TestSameMembers(t *testing.T) {
 	c := DefaultConfig()
 	pods := shapes[0].pods("sr-a", "1")

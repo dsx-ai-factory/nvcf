@@ -125,6 +125,29 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
+  # Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): capture and
+  # restore a function's namespace as one unit, every member pod by slot,
+  # whatever its controller. Off keeps the per-instance group capture.
+  # Turning it on also grants the agent get on the /scale subresource of
+  # the controller kinds listed there, and patch on namespaces.
+  namespaceCapture:
+    enabled: false
+    # Label selector of the Services that front a function; the pods they
+    # select are its edge, the only pods held out of service until the
+    # capture. Empty: every member is held (edge-unknown).
+    edgeServiceSelector: ""
+    # Label selector of pods left out of a capture, besides the
+    # nvsnap.io/exclude=true label and the platform's own pods.
+    excludeSelector: ""
+    # Pod labels that carry a pod's index under its controller, first
+    # match wins. Empty: the built-in list.
+    indexLabelKeys: []
+    # How long every member must have been ready before the capture
+    # (empty: 60s), and how long a restore waits for every slot's pod
+    # before the namespace starts cold (empty: 10m).
+    warmFor: ""
+    restoreWait: ""
+
   # Namespace label naming the tenant a namespace belongs to: a label your
   # platform stamps with the account or tenant id, one namespace users
   # cannot edit (NVCF: nca-id). Captures and caches are shared only between

@@ -3,6 +3,8 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "nscapture",
     srcs = [
+        "bound.go",
+        "capture.go",
         "config.go",
         "doc.go",
         "edge.go",
@@ -33,6 +35,8 @@ go_library(
 go_test(
     name = "nscapture_test",
     srcs = [
+        "capture_test.go",
+        "engine_test.go",
         "fixtures_test.go",
         "nscapture_test.go",
         "restore_test.go",
@@ -53,4 +57,14 @@ go_test(
         "@io_k8s_client_go//kubernetes/fake",
         "@io_k8s_client_go//testing",
     ],
+)
+
+# Sources read by internal/agent's TestAgentRBACCoversItsClientCalls.
+filegroup(
+    name = "go_srcs",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//src/compute-plane-services/nvsnap/internal/agent:__pkg__"],
 )

@@ -33,6 +33,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 func main() {
@@ -330,7 +331,22 @@ func main() {
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
+	// Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md).
+	flag.BoolVar(&config.NamespaceCapture.Enabled, "namespace-capture", false,
+		"Capture and restore a function's namespace as one unit (namespace capture v2): every member pod, GPU or not, by slot. Replaces the per-instance group capture for function namespaces.")
+	flag.StringVar(&config.NamespaceCapture.EdgeServiceSelector, "namespace-capture-edge-service-selector", "",
+		"Label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: every member is held.")
+	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",
+		"Label selector of pods left out of a namespace capture, besides the nvsnap.io/exclude label and the platform's own pods.")
+	nsIndexLabels := flag.String("namespace-capture-index-labels", "",
+		"Comma-separated pod labels that carry a pod's index under its controller, first match wins. Empty: the built-in list.")
+	flag.DurationVar(&config.NamespaceCapture.WarmFor, "namespace-capture-warm-for", 0,
+		"How long every member must have been ready before its namespace is captured (0: 60s).")
+	flag.DurationVar(&config.NamespaceCapture.RestoreWait, "namespace-capture-restore-wait", 0,
+		"How long a restore waits for every slot's pod before the namespace starts cold (0: 10m).")
+
 	flag.Parse()
+	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
 	for _, s := range strings.Split(*railsPullSecrets, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			config.Rails.PullSecrets = append(config.Rails.PullSecrets, s)

@@ -178,8 +178,14 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.ensurePlaceholderBundles(ctx, pod)
 	c.considerFallback(ctx, pod)
 	c.considerReservePIDs(ctx, pod)
-	c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
-	c.considerCompanionPlaceholder(ctx, pod)
+	// A function namespace under namespace capture (ns_capture.go) is
+	// captured and restored as one unit: none of the v1 instance paths
+	// act on its pods.
+	ns2 := c.considerNamespace(ctx, pod)
+	if !ns2 {
+		c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
+		c.considerCompanionPlaceholder(ctx, pod)
+	}
 	c.considerRestored(ctx, pod)
 	c.considerRestoredCondition(ctx, pod)
 	c.considerColdStart(ctx, pod)
@@ -190,6 +196,9 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		return
 	}
 	c.prefetch(ctx, pod)
+	if ns2 {
+		return // its namespace's restore driver restores it
+	}
 	if isGroupPlaceholder(pod) {
 		c.considerGroupRestore(ctx, pod)
 		return

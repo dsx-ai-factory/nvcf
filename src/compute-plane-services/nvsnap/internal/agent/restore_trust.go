@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -338,7 +339,9 @@ func (c *criuAutoRestorer) restoreRefusal(ctx context.Context, pod *corev1.Pod) 
 	}
 	var why string
 	var err error
-	if key != "" {
+	if strings.HasPrefix(key, nscapture.RecordKeyPrefix) {
+		why, err = c.nsRestoreRefusal(ctx, pod, key, id)
+	} else if key != "" {
 		if pod.Annotations[cacheURIAnnotation] == "" {
 			// A member without a configuration of its own (a companion:
 			// etcd, NATS, a frontend) is tied to the instance by the

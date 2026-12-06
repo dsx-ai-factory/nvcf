@@ -1,0 +1,803 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): a function
+// namespace's pods captured and restored as one unit. The decisions are
+// internal/nscapture's, the same for every workload; this file gives them
+// the agent's mechanisms, called as they are: the preflight, the group
+// checkpoint (vote, holds, freeze point, post-dump barrier), the group
+// restore, the records and the capture hold. Nothing here branches on a
+// controller type, an engine or a role.
+//
+// Behind --namespace-capture (agent.namespaceCapture.enabled), off by
+// default. With it off, nothing here runs and the v1 group capture is as
+// before. With it on, every pod of a function namespace (one carrying a
+// scope label) is v2's: the v1 instance capture, its hold and its
+// companion placeholders leave such a namespace alone.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
+	"github.com/vishvananda/netlink"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// NamespaceCaptureConfig is namespace capture v2's configuration.
+type NamespaceCaptureConfig struct {
+	Enabled bool
+	// EdgeServiceSelector selects the Services traffic enters a function
+	// namespace by; empty holds every member (edge-unknown).
+	EdgeServiceSelector string
+	// ExcludeSelector excludes more pods than the platform's own.
+	ExcludeSelector string
+	// IndexLabelKeys override the pod labels that carry a pod's index.
+	IndexLabelKeys []string
+	// WarmFor and RestoreWait override nscapture's defaults when set.
+	WarmFor     time.Duration
+	RestoreWait time.Duration
+}
+
+// nsConfig is the nscapture configuration of c.
+func (c NamespaceCaptureConfig) nsConfig() nscapture.Config {
+	cfg := nscapture.DefaultConfig()
+	cfg.EdgeServiceSelector = c.EdgeServiceSelector
+	cfg.Exclude.Selector = c.ExcludeSelector
+	if len(c.IndexLabelKeys) > 0 {
+		cfg.IndexLabelKeys = c.IndexLabelKeys
+	}
+	if c.WarmFor > 0 {
+		cfg.WarmFor = c.WarmFor
+	}
+	if c.RestoreWait > 0 {
+		cfg.RestoreWait = c.RestoreWait
+	}
+	// The record key's scope is v1's (criu_group_scope.go).
+	cfg.ScopeLabels = append([]string(nil), criuScopeLabels...)
+	return cfg
+}
+
+// nsCapture is the agent's namespace capture.
+type nsCapture struct {
+	a        *Agent
+	c        *criuAutoRestorer
+	cfg      nscapture.Config
+	sessions *nscapture.Sessions
+	scale    nscapture.ScaleReader
+
+	// running: namespace -> an attempt of it runs on this agent.
+	running sync.Map
+	// next: namespace -> time.Time before which it is not attempted again.
+	next sync.Map
+	// decided: namespace -> the member snapshot an attempt decided on;
+	// the same pod set is not attempted again.
+	decided sync.Map
+	// driving: placeholder pod UID -> its namespace's restore runs here.
+	driving sync.Map
+}
+
+// namespaceCapture returns the agent's namespace capture, nil when off.
+func (a *Agent) namespaceCapture() *nsCapture {
+	if !a.config.NamespaceCapture.Enabled || a.kubeClient == nil {
+		return nil
+	}
+	a.nsCaptureOnce.Do(func() {
+		n := &nsCapture{a: a, c: a.criuRestorer(), cfg: a.config.NamespaceCapture.nsConfig()}
+		if a.dynClient != nil {
+			n.scale = nscapture.DynamicScale{Client: a.dynClient}
+		}
+		n.sessions = &nscapture.Sessions{Client: a.kubeClient, Namespace: a.criuFailedNamespace(), Config: n.cfg, Scale: n.scale}
+		if err := n.cfg.Validate(); err != nil {
+			a.log.WithError(err).Error("namespace capture: invalid configuration; it is off")
+			return
+		}
+		a.nsCapture = n
+	})
+	return a.nsCapture
+}
+
+// owns reports whether pod is namespace capture's: a pod of a function
+// namespace (one carrying a scope label). An excluded pod is owned too:
+// nothing captures it, v1 neither. ok is false when the namespace's labels
+// cannot be read: nothing acts on the pod then.
+func (n *nsCapture) owns(ctx context.Context, pod *corev1.Pod) (owned, ok bool) {
+	labels, err := n.a.namespaceLabels(ctx, pod.Namespace)
+	if err != nil {
+		return false, false
+	}
+	_, owned = n.cfg.Scope(labels)
+	return owned, true
+}
+
+// considerNamespace handles pod, a pod of this node, under namespace
+// capture. It reports whether pod is namespace capture's; when it is not,
+// the v1 paths handle it as before.
+func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Pod) bool {
+	n := c.a.namespaceCapture()
+	if n == nil {
+		return false
+	}
+	owned, ok := n.owns(ctx, pod)
+	if !ok {
+		return true // not decided: neither path acts on it until its labels read
+	}
+	if !owned {
+		return false
+	}
+	if n.cfg.Exclude.Excluded(pod) || pod.DeletionTimestamp != nil {
+		return true
+	}
+	n.considerHold(ctx, pod)
+	n.considerPlaceholder(ctx, pod)
+	n.considerAttempt(ctx, pod)
+	return true
+}
+
+// considerHold releases a held edge pod of this node past the hold limit:
+// longer than any capture takes. The capture releases the edge it decides
+// on; this covers a capture that never decides (its leader's agent gone).
+func (n *nsCapture) considerHold(ctx context.Context, pod *corev1.Pod) {
+	if capturehold.Held(pod) && holdExpired(pod) {
+		n.c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
+	}
+}
+
+// attemptEvery bounds how often one namespace is read for an attempt.
+const (
+	nsAttemptEvery   = 15 * time.Second
+	nsDecidedRecheck = time.Minute
+)
+
+// considerAttempt starts an attempt to capture pod's namespace when none
+// runs here and one is due. Only the leader's node's agent goes past the
+// plan (Capturer.Attempt).
+func (n *nsCapture) considerAttempt(ctx context.Context, pod *corev1.Pod) {
+	ns := pod.Namespace
+	if pod.Annotations[nscapture.SessionAnnotation] != "" {
+		return // a placeholder: its namespace is being restored
+	}
+	if t, ok := n.next.Load(ns); ok && time.Now().Before(t.(time.Time)) {
+		return
+	}
+	if _, busy := n.running.LoadOrStore(ns, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer n.running.Delete(ns)
+		n.next.Store(ns, time.Now().Add(n.attempt(ctx, ns)))
+	}()
+}
+
+// attempt runs one capture attempt of ns and returns how long to wait
+// before the next.
+func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
+	log := n.a.log.WithField("namespace", ns)
+	if why := n.a.driverGate(ctx); why != "" {
+		return nsDecidedRecheck
+	}
+	eng := &nsEngine{n: n, log: log, containers: map[string]string{}}
+	pods, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nsAttemptEvery
+	}
+	snap := nscapture.Snapshot(n.cfg.Members(pods.Items).Members)
+	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
+		return nsDecidedRecheck
+	}
+	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName}
+	res := capt.Attempt(ctx, ns)
+	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members}
+	if res.Refusal != nil {
+		fields["reason"], fields["class"] = res.Refusal.Reason, res.Refusal.Class()
+	}
+	switch res.Outcome {
+	case nscapture.CaptureNotApplicable, nscapture.CaptureNotLeader:
+		return nsDecidedRecheck
+	case nscapture.CaptureWait:
+		if res.Detail != "" {
+			log.WithFields(fields).WithField("detail", res.Detail).Debug("namespace capture: not yet")
+		}
+		if d := time.Until(res.RetryAt); d > 0 && d < nsDecidedRecheck {
+			return d
+		}
+		return nsAttemptEvery
+	case nscapture.CaptureCaptured:
+		log.WithFields(fields).WithField("detail", res.Detail).Info("namespace capture: captured; the namespace restores from it to verify it")
+	default:
+		log.WithFields(fields).WithField("detail", res.Detail).Warn("namespace capture: not captured; the namespace serves cold")
+	}
+	n.decided.Store(ns, snap)
+	return nsDecidedRecheck
+}
+
+// nsEngine is nscapture.CaptureEngine over the agent.
+type nsEngine struct {
+	n   *nsCapture
+	log *logrus.Entry
+	// containers: member pod name -> the container its checkpoint is
+	// taken from, chosen at the preflight.
+	containers map[string]string
+}
+
+func (e *nsEngine) Read(ctx context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
+	a := e.n.a
+	labels, err := a.namespaceLabels(ctx, ns)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pods, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	svcs, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return labels, pods.Items, svcs.Items, nil
+}
+
+// Record data keys of a structural refusal.
+const (
+	nsRefusedStickyKey = "refusedSticky"
+	nsRefusalClassKey  = "refusalClass"
+)
+
+func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string, error) {
+	cm, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	d := cm.Data
+	if d[nsRefusalClassKey] == string(nscapture.Structural) {
+		if d[nsRefusedStickyKey] == sticky {
+			return "refused for this configuration, bundle and shim flags: " + d["reason"], nil
+		}
+		return "", nil // the bundle or a shim flag changed: tried again
+	}
+	if !e.n.c.groupRecaptures(ctx, d) {
+		return "the record is " + d["state"], nil
+	}
+	return "", nil
+}
+
+func (e *nsEngine) Sticky(key string) string {
+	return nscapture.StickyKey(key, e.n.a.currentBundle(), map[string]string{
+		"gpushareIBV": strconv.FormatBool(e.n.a.config.Webhook.GPUShareIBV),
+		"nixlPause":   strconv.FormatBool(e.n.a.config.Webhook.NIXLPause),
+	})
+}
+
+// memberIPs is the set of plan's member addresses.
+func memberIPs(plan *nscapture.Plan) map[string]bool {
+	out := map[string]bool{}
+	for _, ip := range plan.Addrs {
+		out[ip] = true
+	}
+	return out
+}
+
+func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscapture.Refusal {
+	a := e.n.a
+	var ranks, companions []*corev1.Pod
+	companionContainers := map[string]string{}
+	for _, m := range plan.Members {
+		if m.GPU {
+			if !a.gpushareEnabledFor(m.Pod) {
+				return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: "pod " + m.Pod.Name + " does not run under gpushare"}
+			}
+			ranks = append(ranks, m.Pod)
+			e.containers[m.Pod.Name] = gpuContainer(m.Pod)
+			continue
+		}
+		ctr, err := a.companionContainer(ctx, m.Pod, memberIPs(plan))
+		if err != nil {
+			return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: "pod " + m.Pod.Name + ": " + err.Error()}
+		}
+		companions = append(companions, m.Pod)
+		companionContainers[m.Pod.Name] = ctr
+		e.containers[m.Pod.Name] = ctr
+	}
+	if err := freezeTolerated(plan.Pods(), a.config.Webhook.CaptureLivenessBudget); err != nil {
+		return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: err.Error()}
+	}
+	if err := a.agentsSettled(ctx, plan.Pods()); err != nil {
+		return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: err.Error()}
+	}
+	b := blocking(a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, e.log))
+	if len(b) == 0 {
+		return nil
+	}
+	return preflightRefusal(b)
+}
+
+// preflightRefusal classes blocking preflight findings: RDMA device files
+// a process holds outside the shim's (the preflight tells those by the
+// device files, not by the libraries mapped) are a transport the shim does
+// not release, structural; anything else may clear, transient.
+func preflightRefusal(b []PreflightFinding) *nscapture.Refusal {
+	reason := nscapture.ReasonPreflight
+	var why []string
+	for _, f := range b {
+		if f.Check == "rdma" {
+			reason = nscapture.ReasonTransport
+		}
+		why = append(why, f.Pod+": "+f.Check+": "+f.Detail)
+	}
+	return &nscapture.Refusal{Reason: reason, Detail: strings.Join(why, "; ")}
+}
+
+func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error) {
+	base, err := e.n.a.peerAgentURL(ctx, p.Spec.NodeName)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, peersTimeout)
+	defer cancel()
+	u := fmt.Sprintf("%s/v1/pods/%s/%s/inbound", base, url.PathEscape(p.Namespace), url.PathEscape(p.Name))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := fabricHTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	var out []nscapture.Conn
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (e *nsEngine) MarkNamespace(ctx context.Context, ns string, on bool) error {
+	var v any
+	if on {
+		v = "true"
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{nscapture.CaptureInProgressAnnotation: v}}})
+	if err != nil {
+		return err
+	}
+	_, err = e.n.a.kubeClient.CoreV1().Namespaces().Patch(ctx, ns, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
+}
+
+func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.Plan) (bool, string, error) {
+	c := e.n.c
+	rec, err := c.claimGroupRecord(ctx, key, e.n.a.keyDriver(ctx), plan.Leader(), len(plan.Members))
+	if err != nil || rec == nil {
+		return false, "", err
+	}
+	started := rec.Data["startedAt"]
+	// Read as v2 from the claim on: a v1 reader refuses it.
+	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if d["startedAt"] != started {
+			return false
+		}
+		d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion
+		delete(d, nsRefusalClassKey)
+		delete(d, nsRefusedStickyKey)
+		return true
+	})
+	return true, started, err
+}
+
+// nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
+var nsCaptureTimeout = criuGroupCaptureTimeout
+
+func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nscapture.MemberResult, bool, error) {
+	a := e.n.a
+	capture := time.Now().UTC().Format("20060102T150405.000000000")
+	reqs := make([]CheckpointRequest, len(plan.Members))
+	for i, m := range plan.Members {
+		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
+			CaptureID: capture, Companion: !m.GPU, VolumeUse: true, KeepPeers: plan.Addrs}
+	}
+	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
+	defer cancel()
+	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1}, e.log)
+	stopped := res != nil && res.Fabric.Went
+	if err != nil {
+		return nil, stopped, err
+	}
+	out := make([]nscapture.MemberResult, len(res.Members))
+	for i, m := range res.Members {
+		if m.Result == nil || m.Result.CheckpointID == "" {
+			return nil, stopped, fmt.Errorf("member %s/%s returned no checkpoint", m.Namespace, m.PodName)
+		}
+		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: reqs[i].ContainerName,
+			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
+	}
+	return out, stopped, nil
+}
+
+// nsKeptKeys are the record keys a commit keeps from the claim.
+var nsKeptKeys = []string{"captures", "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason"}
+
+func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
+	written := false
+	gpushare := false
+	for i, g := range rec.GPU {
+		gpushare = gpushare || (g && i < len(rec.Checkpoints))
+	}
+	rec.GPUShare = gpushare
+	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		written = false
+		if d["state"] != criuGroupStateCapturing || d["startedAt"] != started {
+			return false // another capture took the record over
+		}
+		kept := map[string]string{}
+		for _, k := range nsKeptKeys {
+			if v, ok := d[k]; ok {
+				kept[k] = v
+			}
+		}
+		for k := range d {
+			delete(d, k)
+		}
+		for k, v := range kept {
+			d[k] = v
+		}
+		rec.Encode(d)
+		if failure != nil {
+			d["state"], d["reason"] = criuGroupStateFailed, truncate(failure.Error(), groupReasonMax)
+		}
+		written = true
+		return true
+	})
+	return written, err
+}
+
+func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nscapture.Refusal) error {
+	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
+	data := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateFailed,
+		"reason": truncate(r.Error(), groupReasonMax), nsRefusalClassKey: string(r.Class()), nsRefusedStickyKey: sticky,
+		"startedAt": time.Now().UTC().Format(time.RFC3339)}
+	_, err := cms.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key),
+		Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}, Data: data}, metav1.CreateOptions{})
+	if !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if d["state"] != criuGroupStateFailed {
+			return false // a capture or a usable record: not a refusal's to overwrite
+		}
+		for k, v := range data {
+			d[k] = v
+		}
+		return true
+	})
+}
+
+func (e *nsEngine) ServiceAddrs(ctx context.Context, plan *nscapture.Plan) string {
+	return e.n.a.instanceServiceAliases(ctx, plan.Pods())
+}
+
+func (e *nsEngine) ResetSession(ctx context.Context, ns, key string) error {
+	return e.n.sessions.Reset(ctx, ns, key)
+}
+
+func (e *nsEngine) DeleteMembers(ctx context.Context, pods []*corev1.Pod) {
+	for _, p := range pods {
+		if err := e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
+			e.log.WithError(err).WithField("pod", p.Name).Error("namespace capture: cannot delete a member's pod")
+		}
+	}
+}
+
+func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) {
+	for _, p := range edge {
+		for attempt := 0; attempt < 3; attempt++ {
+			cur, err := e.n.a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+			if err != nil || cur.UID != p.UID || !capturehold.Held(cur) {
+				break
+			}
+			if err := e.n.a.patchCaptureHold(ctx, cur, corev1.ConditionTrue, reason, message); err == nil {
+				e.log.WithFields(logrus.Fields{"pod": p.Name, "reason": reason}).Info("namespace capture: edge pod released into service")
+				break
+			}
+		}
+	}
+}
+
+// considerPlaceholder acts on pod, a placeholder of a namespace's restore
+// session: deleted when the session went cold (its replacement starts
+// cold), and, for slot 0, the namespace's restore driven from here.
+func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
+	key := pod.Annotations[nscapture.SessionAnnotation]
+	if key == "" || pod.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		return
+	}
+	sess, err := n.sessions.Get(ctx, pod.Namespace)
+	if err != nil {
+		return
+	}
+	if sess == nil || sess.Record != key || sess.State == nscapture.SessionCold {
+		if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
+			n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key}).
+				Info("namespace restore: the session is cold; deleting the placeholder, whose replacement starts cold")
+		}
+		return
+	}
+	if pod.Annotations[nscapture.SlotAnnotation] != "0" || sess.State != nscapture.SessionPending {
+		return
+	}
+	if _, _, running := criuRestoreTarget(pod); !running {
+		return
+	}
+	if _, busy := n.driving.LoadOrStore(pod.UID, struct{}{}); busy {
+		return
+	}
+	go n.drive(ctx, pod, key)
+}
+
+// drive runs the restore of leader's namespace from record key.
+func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
+	log := n.a.log.WithFields(logrus.Fields{"namespace": leader.Namespace, "record": key})
+	cm, err := n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	var rec nscapture.Record
+	ok := false
+	if err == nil {
+		rec, ok, err = nscapture.DecodeRecord(key, cm.Data)
+	}
+	if err != nil || !ok {
+		log.WithError(err).Warn("namespace restore: the record is gone or unreadable; the namespace starts cold")
+		_, _ = n.sessions.FlipCold(context.WithoutCancel(ctx), leader.Namespace, "the record is gone or unreadable")
+		return
+	}
+	d := &nscapture.RestoreDriver{Sessions: n.sessions, Engine: &nsRestoreEngine{n: n, log: log},
+		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
+			l, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return l.Items, nil
+		}}
+	t0 := time.Now()
+	out, detail, err := d.Drive(ctx, leader.Namespace, rec)
+	fields := logrus.Fields{"outcome": out, "detail": detail, "duration": time.Since(t0).Round(time.Millisecond).String()}
+	switch {
+	case err != nil:
+		log.WithError(err).Warn("namespace restore: stopped; the next agent drives it")
+		n.driving.Delete(leader.UID)
+	case out == nscapture.OutcomeRestored:
+		log.WithFields(fields).Info("namespace restore: restored")
+	case out == nscapture.OutcomeCold:
+		log.WithFields(fields).Warn("namespace restore: the namespace starts cold")
+	}
+}
+
+// nsRestoreEngine is nscapture.RestoreEngine over the agent.
+type nsRestoreEngine struct {
+	n   *nsCapture
+	log *logrus.Entry
+}
+
+func (e *nsRestoreEngine) Running(p *corev1.Pod) bool {
+	_, _, running := criuRestoreTarget(p)
+	return running
+}
+
+func (e *nsRestoreEngine) Delete(ctx context.Context, p *corev1.Pod) error {
+	if p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		return nil
+	}
+	return e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID)
+}
+
+func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+	a, c := e.n.a, e.n.c
+	// Every placeholder's restore is its own to ask for (restore_trust.go).
+	for _, p := range ph {
+		why, err := c.restoreRefusal(ctx, p)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			return fmt.Errorf("placeholder %s: %s", p.Name, why)
+		}
+	}
+	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
+		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+	}
+	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1}
+	for i, p := range ph {
+		req.Members[i] = GroupRestoreMember{CheckpointID: p.Annotations[webhook.CRIURestoreAnnotation], PlaceholderNamespace: p.Namespace,
+			PlaceholderPodName: p.Name, PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}
+	}
+	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
+	defer cancel()
+	t0 := time.Now()
+	if _, err := a.groupRestore(rctx, req, e.log); err != nil {
+		return err
+	}
+	uids := make([]string, 0, len(ph))
+	for _, p := range ph {
+		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, e.log)
+		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
+	}
+	id := ph[0].Annotations[webhook.CRIURestoreAnnotation]
+	took, now := time.Since(t0), time.Now()
+	if err := c.updateGroupRecord(context.WithoutCancel(ctx), rec.Key, func(d map[string]string) bool {
+		// The pods this restore made: verification watches them
+		// (restored_verify.go).
+		changed := recordRestored(d, id, strings.Join(uids, ","))
+		return recordRestoreHistory(d, id, now, took, ph[0].UID) || changed
+	}); err != nil && !apierrors.IsNotFound(err) {
+		e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; their capture is not verified")
+	}
+	return nil
+}
+
+// nsRestoreRefusal is why pod may not restore checkpoint id from v2
+// record key, "" when it may: the record is v2, of the pod's namespace's
+// scope, and lists id at the slot the pod holds; a GPU member's
+// checkpoint is a capture of that scope too (rankRefusal).
+func (c *criuAutoRestorer) nsRestoreRefusal(ctx context.Context, pod *corev1.Pod, key, id string) (string, error) {
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "no record of that key", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w: the record: %w", errRestoreUnverified, err)
+	}
+	rec, ok, err := nscapture.DecodeRecord(key, cm.Data)
+	if !ok || err != nil {
+		return "the record is not a namespace capture", nil
+	}
+	scope, err := c.a.criuGroupScope(ctx, pod.Namespace)
+	if err != nil {
+		return "", fmt.Errorf("%w: the namespace's tenant scope: %w", errRestoreUnverified, err)
+	}
+	if rec.Scope != scope {
+		return "the record is of another tenant scope", nil
+	}
+	if ok, why := rec.Restorable(pod.Namespace); !ok {
+		return why, nil
+	}
+	slot, err := strconv.Atoi(pod.Annotations[nscapture.SlotAnnotation])
+	if err != nil || slot < 0 || slot >= len(rec.Checkpoints) || rec.Checkpoints[slot] != id {
+		return "the record does not list the checkpoint at the pod's slot", nil
+	}
+	if rec.GPU[slot] {
+		return c.rankRefusal(ctx, pod, id)
+	}
+	return "", nil
+}
+
+// inboundHandler serves the TCP connections of a pod's network namespace,
+// each marked inbound when its local port is one the namespace listens on
+// (nscapture.ActiveInbound).
+func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
+	v := mux.Vars(r)
+	info, err := a.runtime.FindContainerByPod(r.Context(), v["namespace"], v["pod"], "")
+	if err != nil || info == nil || info.PID == 0 {
+		http.Error(w, fmt.Sprintf("container not found: %v", err), http.StatusNotFound)
+		return
+	}
+	var conns []nscapture.Conn
+	err = inNetNS(int(info.PID), func() error {
+		for _, family := range []uint8{syscall.AF_INET, syscall.AF_INET6} {
+			resps, err := netlink.SocketDiagTCPInfo(family)
+			if err != nil {
+				return err
+			}
+			conns = append(conns, inboundConns(resps)...)
+		}
+		return nil
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(conns)
+}
+
+// inboundConns turns socket diagnostics into connections: the established
+// ones, inbound when the namespace listens on their local port.
+func inboundConns(resps []*netlink.InetDiagTCPInfoResp) []nscapture.Conn {
+	listening := map[uint16]bool{}
+	for _, r := range resps {
+		if r.InetDiagMsg != nil && r.InetDiagMsg.State == tcpStateListen {
+			listening[r.InetDiagMsg.ID.SourcePort] = true
+		}
+	}
+	var out []nscapture.Conn
+	for _, r := range resps {
+		s := r.InetDiagMsg
+		if s == nil || s.State != tcpStateEstablished {
+			continue
+		}
+		c := nscapture.Conn{
+			Local:   net.JoinHostPort(s.ID.Source.String(), strconv.Itoa(int(s.ID.SourcePort))),
+			Remote:  net.JoinHostPort(s.ID.Destination.String(), strconv.Itoa(int(s.ID.DestinationPort))),
+			Inbound: listening[s.ID.SourcePort],
+			RecvQ:   s.RQueue,
+		}
+		if r.TCPInfo != nil {
+			c.BytesReceived = r.TCPInfo.Bytes_received
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// endNamespaceRestore ends a namespace restore whose engine died in pod:
+// the failure is recorded on v2 record key (blocking the capture once it
+// is out of failures to spare, recordFailure) and every pod the session
+// restored or still holds as a placeholder is deleted, bound to its UID.
+// The replacements start cold: the session is no longer pending.
+func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.Pod, key string, cause error, log *logrus.Entry) {
+	ctx = context.WithoutCancel(ctx)
+	id := pod.Annotations[webhook.CRIURestoreAnnotation]
+	// Only a pod that may restore its checkpoint from key records against
+	// it (restore_trust.go), or one tenant could fail another's capture.
+	why, err := c.restoreRefusal(ctx, pod)
+	switch {
+	case err != nil || why != "":
+		log.WithError(err).WithField("reason", why).Warn("namespace restore: not recording the failure on a record the pod may not act under")
+	case onFaultyGPU(cause) != nil:
+		log.WithError(cause).Warn("namespace restore failed on a faulty GPU; it is not counted against the capture")
+		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool { return recordGPUFault(d, id, onFaultyGPU(cause)) }); err != nil && !apierrors.IsNotFound(err) {
+			log.WithError(err).Warn("namespace restore: cannot update the record")
+		}
+	case c.failedRestoreBlocks(ctx, key, id, cause, log):
+		log.WithError(cause).Error("namespace restore failed after it ran; the capture is blocked")
+	default:
+		log.WithError(cause).Error("namespace restore failed after it ran; its capture was verified and has failures to spare")
+	}
+	pods, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		log.WithError(err).Error("namespace restore: cannot list the namespace's pods")
+		return
+	}
+	for _, p := range sessionPods(pods.Items, key) {
+		if err := c.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
+			log.WithError(err).WithField("placeholder", p.Name).Error("namespace restore: could not delete the pod")
+		}
+	}
+}
+
+// sessionPods are the live pods admitted by the restore session of v2
+// record key.
+func sessionPods(pods []corev1.Pod, key string) []*corev1.Pod {
+	var out []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || nscapture.Terminal(p) || p.Annotations[nscapture.SessionAnnotation] != key {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}

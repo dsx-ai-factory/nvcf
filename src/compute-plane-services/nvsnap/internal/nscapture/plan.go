@@ -44,6 +44,9 @@ type Plan struct {
 	// became Ready: captured, never restored (OrderedStart).
 	OrderedStart       bool
 	OrderedStartDetail string
+	// NamesNamespace is where a member names its namespace (NamesNamespace),
+	// "" when none does: the capture restores only into this namespace.
+	NamesNamespace string
 }
 
 // Leader is the member whose node's agent drives the capture.
@@ -111,6 +114,12 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), svcs)
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
 	p.OrderedStart, p.OrderedStartDetail = OrderedStart(p.Pods())
+	for _, m := range p.Members {
+		if w := NamesNamespace(m.Pod, ns); w != "" {
+			p.NamesNamespace = m.Pod.Name + "/" + w
+			break
+		}
+	}
 	return p, nil
 }
 

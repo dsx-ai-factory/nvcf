@@ -1109,6 +1109,10 @@ type GroupCheckpointRequest struct {
 	// the network lock then holds the source pods' connections until the
 	// pods are deleted.
 	LeaveRunning bool `json:"leaveRunning"`
+	// minMembers is the fewest members the group takes; 0 is 2. Namespace
+	// capture sets 1: a namespace of one pod runs the same vote, with one
+	// voter. Not part of the HTTP request.
+	minMembers int
 }
 
 // GroupMemberResult is one member's outcome.
@@ -1130,8 +1134,12 @@ type GroupCheckpointResult struct {
 // checkpoint its pod in the session and answers the votes and the
 // exchange until all of them return.
 func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest, log *logrus.Entry) (*GroupCheckpointResult, error) {
-	if len(req.Members) < 2 {
-		return nil, errors.New("a group checkpoint needs at least two members")
+	minMembers := req.minMembers
+	if minMembers == 0 {
+		minMembers = 2
+	}
+	if len(req.Members) < minMembers {
+		return nil, fmt.Errorf("a group checkpoint needs at least %d members", minMembers)
 	}
 	if a.kubeClient == nil {
 		return nil, errors.New("a group checkpoint needs the kube client to find each member's node")

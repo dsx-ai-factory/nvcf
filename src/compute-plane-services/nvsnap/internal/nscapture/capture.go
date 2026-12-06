@@ -1,0 +1,348 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+// The capture of a namespace, the same steps for every namespace
+// (docs/design/NAMESPACE-CAPTURE-V2.md, Sequence): plan, warm, record
+// check, preflight, edge check, members unchanged, mark the namespace,
+// claim the record, checkpoint every member as one group (vote, holds,
+// close non-member connections, dump, post-dump barrier), write the
+// record, open the namespace's restore session, delete every member. Any
+// step before the dump that fails releases the edge and leaves the
+// namespace serving; a checkpoint that stopped the namespace and failed
+// replaces its pods cold.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// CaptureInProgressAnnotation marks a namespace while nvsnap captures it:
+// the platform does not report its instance ready or route to it while it
+// is set (the routing-gate contract).
+const CaptureInProgressAnnotation = "nvsnap.io/capture-in-progress"
+
+// MemberResult is one member's checkpoint.
+type MemberResult struct {
+	CheckpointID string
+	Container    string
+	Bundle       string
+}
+
+// CaptureEngine is what the capture needs from the agent.
+type CaptureEngine interface {
+	// Read returns a namespace's labels, pods and Services.
+	Read(ctx context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error)
+	// RecordBlocks reports why record key may not be captured now (one
+	// exists and is usable, being captured, out of attempts, or refused
+	// for good under the same sticky key); "" when it may.
+	RecordBlocks(ctx context.Context, key, sticky string) (string, error)
+	// Preflight returns why the plan's capture would fail before anything
+	// stops: transient (ReasonPreflight) or structural (ReasonTransport).
+	Preflight(ctx context.Context, plan *Plan) *Refusal
+	// InboundConns samples an edge pod's TCP connections.
+	InboundConns(ctx context.Context, p *corev1.Pod) ([]Conn, error)
+	// MarkNamespace sets or clears CaptureInProgressAnnotation.
+	MarkNamespace(ctx context.Context, ns string, on bool) error
+	// ClaimRecord claims record key for this capture; false when another
+	// capture holds it. started identifies the claim.
+	ClaimRecord(ctx context.Context, key string, plan *Plan) (claimed bool, started string, err error)
+	// Checkpoint dumps every member as one group, every member's
+	// connections to addresses outside plan.Addrs closed after the hold;
+	// stopped reports a failed checkpoint that got as far as stopping
+	// the namespace.
+	Checkpoint(ctx context.Context, plan *Plan) (results []MemberResult, stopped bool, err error)
+	// CommitRecord writes rec over record key, claimed at started; false
+	// when another capture took it over.
+	CommitRecord(ctx context.Context, key, started string, rec Record, failure *Refusal) (bool, error)
+	// RecordRefusal records a structural refusal under sticky.
+	RecordRefusal(ctx context.Context, key, sticky string, r *Refusal) error
+	// ServiceAddrs are the members' single-backend Service addresses,
+	// read while they serve.
+	ServiceAddrs(ctx context.Context, plan *Plan) string
+	// ResetSession opens namespace ns's restore session for record key.
+	ResetSession(ctx context.Context, ns, key string) error
+	// DeleteMembers deletes the members' pods, each bound to its UID.
+	DeleteMembers(ctx context.Context, pods []*corev1.Pod)
+	// ReleaseEdge lets the edge pods serve.
+	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
+	// Sticky is the sticky key of record key: the bundle version and shim
+	// flags with it.
+	Sticky(key string) string
+}
+
+// Capture outcomes.
+const (
+	CaptureNotApplicable = "not-applicable"
+	CaptureNotLeader     = "not-leader"
+	CaptureWait          = "wait"
+	CaptureSkipped       = "skipped"
+	CaptureRefused       = "refused"
+	CaptureFailed        = "failed"
+	CaptureCaptured      = "captured"
+)
+
+// CaptureResult is one attempt's outcome.
+type CaptureResult struct {
+	Outcome string
+	Key     string
+	Refusal *Refusal
+	// RetryAt is when a waiting attempt may go on (members warm).
+	RetryAt time.Time
+	Detail  string
+	Members int
+}
+
+// Capturer captures namespaces.
+type Capturer struct {
+	Config Config
+	Engine CaptureEngine
+	Scale  ScaleReader
+	// Driver is the cluster's driver major for the record key.
+	Driver int
+	// Node is this agent's node: only the leader's node drives.
+	Node string
+	// EdgeWindow is the time between the two inbound samples.
+	EdgeWindow time.Duration
+	Now        func() time.Time
+	Sleep      func(context.Context, time.Duration) error
+}
+
+func (c *Capturer) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
+	if c.Sleep != nil {
+		return c.Sleep(ctx, d)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// Attempt runs one capture attempt of namespace ns.
+func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
+	nsLabels, pods, svcs, err := c.Engine.Read(ctx, ns)
+	if err != nil {
+		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
+	}
+	plan, err := c.Config.Plan(ns, nsLabels, pods, svcs)
+	if errors.Is(err, ErrNotQualified) {
+		return CaptureResult{Outcome: CaptureNotApplicable}
+	}
+	key := ""
+	if scope, ok := c.Config.Scope(nsLabels); ok {
+		key = RecordKey(scope, c.Driver)
+	}
+	var ref *Refusal
+	if errors.As(err, &ref) {
+		// Only the node of the lowest member by name speaks for a
+		// namespace it cannot plan: one decision, not one per node.
+		ms := c.Config.Members(pods)
+		if len(ms.Members) > 0 && ms.Members[0].Spec.NodeName != c.Node {
+			return CaptureResult{Outcome: CaptureNotLeader}
+		}
+		return c.refuse(ctx, key, ms.Members, ref)
+	}
+	if err != nil {
+		return CaptureResult{Outcome: CaptureWait, Detail: err.Error()}
+	}
+	if plan.Leader().Spec.NodeName != c.Node {
+		return CaptureResult{Outcome: CaptureNotLeader, Key: key}
+	}
+	res := CaptureResult{Key: key, Members: len(plan.Members)}
+	if why, err := c.Engine.RecordBlocks(ctx, key, c.Engine.Sticky(key)); err != nil {
+		res.Outcome, res.Detail = CaptureWait, "cannot read the record: "+err.Error()
+		return res
+	} else if why != "" {
+		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", why)
+		res.Outcome, res.Detail = CaptureSkipped, why
+		return res
+	}
+	if ok, at, why := Warm(plan.Pods(), c.now(), c.Config.WarmFor); !ok {
+		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
+			return c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who))
+		}
+		res.Outcome, res.RetryAt, res.Detail = CaptureWait, at, why
+		return res
+	}
+	if r := c.Engine.Preflight(ctx, plan); r != nil {
+		return c.refuse(ctx, key, plan.Edge, r)
+	}
+	scale, r := c.readScale(ctx, plan)
+	if r != nil {
+		return c.refuse(ctx, key, plan.Edge, r)
+	}
+	if r := c.edgeHeld(ctx, plan); r != nil {
+		return c.refuse(ctx, key, plan.Edge, r)
+	}
+	// The pod set the plan was made of, still: a member added, gone or
+	// restarted, or a controller rescaled, is another namespace.
+	if _, now, _, err := c.Engine.Read(ctx, ns); err != nil {
+		res.Outcome, res.Detail = CaptureWait, err.Error()
+		return res
+	} else if r := c.Config.SameMembers(plan, now); r != nil {
+		return c.refuse(ctx, key, plan.Edge, asRefusal(r))
+	}
+	if again, r := c.readScale(ctx, plan); r != nil {
+		return c.refuse(ctx, key, plan.Edge, r)
+	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
+		return c.refuse(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"))
+	}
+	if err := c.Engine.MarkNamespace(ctx, ns, true); err != nil {
+		res.Outcome, res.Detail = CaptureWait, "cannot mark the namespace: "+err.Error()
+		return res
+	}
+	defer func() { _ = c.Engine.MarkNamespace(context.WithoutCancel(ctx), ns, false) }()
+	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
+	if err != nil {
+		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()
+		return res
+	}
+	if !claimed {
+		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", "another capture holds the record")
+		res.Outcome, res.Detail = CaptureSkipped, "another capture holds the record"
+		return res
+	}
+	addrs := c.Engine.ServiceAddrs(ctx, plan)
+	results, stopped, err := c.Engine.Checkpoint(ctx, plan)
+	if err == nil && len(results) != len(plan.Members) {
+		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
+	}
+	if err != nil {
+		f := refuse(ReasonCaptureFailed, "%v", err)
+		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+		if stopped {
+			// Never resumed: what keeps time around a stopped engine has
+			// seen the stop. Its controllers replace every member, cold.
+			c.Engine.DeleteMembers(context.WithoutCancel(ctx), plan.Pods())
+		} else {
+			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
+		}
+		res.Outcome, res.Refusal, res.Detail = CaptureFailed, f, f.Error()
+		return res
+	}
+	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
+		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held"}
+	if !plan.EdgeKnown {
+		rec.Edge = "edge-unknown"
+	}
+	if plan.NamesNamespace != "" {
+		rec.BoundNamespace = ns
+	}
+	for i, m := range plan.Members {
+		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
+		rec.Nodes = append(rec.Nodes, m.Pod.Spec.NodeName)
+		rec.Containers = append(rec.Containers, results[i].Container)
+		rec.Bundles = append(rec.Bundles, results[i].Bundle)
+		rec.GPU = append(rec.GPU, m.GPU)
+	}
+	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, nil)
+	if err == nil && written && !plan.OrderedStart {
+		// Before the delete: the replacements are admitted against it.
+		err = c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key)
+	}
+	// Dumped without leave-running, the members are stopped for good:
+	// deleted, their replacements restore from the capture (or, with no
+	// session or an ordered start, start cold).
+	c.Engine.DeleteMembers(context.WithoutCancel(ctx), plan.Pods())
+	switch {
+	case err != nil:
+		res.Outcome, res.Detail = CaptureFailed, "captured, but not recorded: "+err.Error()
+	case !written:
+		res.Outcome, res.Detail = CaptureFailed, "captured, but another capture took the record over"
+	default:
+		res.Outcome = CaptureCaptured
+		if plan.OrderedStart {
+			res.Detail = "ordered-start: captured, no restore offered (" + plan.OrderedStartDetail + ")"
+		}
+	}
+	return res
+}
+
+func asRefusal(err error) *Refusal {
+	var r *Refusal
+	if errors.As(err, &r) {
+		return r
+	}
+	return refuse(ReasonPreflight, "%v", err)
+}
+
+// refuse ends an attempt before anything stopped: the edge serves, and a
+// structural refusal is recorded for the configuration.
+func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal) CaptureResult {
+	if r.Class() == Structural && key != "" {
+		_ = c.Engine.RecordRefusal(ctx, key, c.Engine.Sticky(key), r)
+	}
+	c.Engine.ReleaseEdge(ctx, edge, "NotCaptured", r.Error())
+	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}
+}
+
+// readScale reads each controller's /scale through a member it owns.
+func (c *Capturer) readScale(ctx context.Context, plan *Plan) (map[string]int32, *Refusal) {
+	out := map[string]int32{}
+	for _, m := range plan.Members {
+		k := m.Slot.ControllerKey()
+		if _, done := out[k]; done {
+			continue
+		}
+		ref := metav1.GetControllerOf(m.Pod)
+		res := c.Config.ScaleResources[m.Slot.Group+"/"+m.Slot.Kind]
+		if c.Scale == nil || ref == nil || res == "" {
+			return nil, refuse(ReasonNoScale, "pod %s: no /scale for its controller", m.Pod.Name)
+		}
+		n, err := c.Scale.Replicas(ctx, plan.Namespace, ref.APIVersion, res, ref.Name)
+		if err != nil {
+			return nil, refuse(ReasonMemberChanged, "%s %s/scale: %v", m.Slot.Kind, ref.Name, err)
+		}
+		if int(n) != plan.Controllers[k] {
+			return nil, refuse(ReasonMemberChanged, "%s %s wants %d pods, %d are members", m.Slot.Kind, ref.Name, n, plan.Controllers[k])
+		}
+		out[k] = n
+	}
+	return out, nil
+}
+
+// edgeHeld samples every edge pod's inbound connections twice, a window
+// apart: data from a non-member means traffic reaches the edge, and a
+// capture would freeze requests in flight (edge-not-held).
+func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
+	window := c.EdgeWindow
+	if window == 0 {
+		window = 2 * time.Second
+	}
+	before := make([][]Conn, len(plan.Edge))
+	for i, p := range plan.Edge {
+		cs, err := c.Engine.InboundConns(ctx, p)
+		if err != nil {
+			return refuse(ReasonEdgeNotHeld, "pod %s: cannot read its connections: %v", p.Name, err)
+		}
+		before[i] = cs
+	}
+	if err := c.sleep(ctx, window); err != nil {
+		return refuse(ReasonEdgeNotHeld, "%v", err)
+	}
+	for i, p := range plan.Edge {
+		after, err := c.Engine.InboundConns(ctx, p)
+		if err != nil {
+			return refuse(ReasonEdgeNotHeld, "pod %s: cannot read its connections: %v", p.Name, err)
+		}
+		if active := ActiveInbound(before[i], after, plan.Addrs); len(active) > 0 {
+			return refuse(ReasonEdgeNotHeld, "pod %s receives traffic from outside the namespace: %s", p.Name, DescribeConns(active))
+		}
+	}
+	return nil
+}

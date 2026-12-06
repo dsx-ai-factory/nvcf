@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// Every shape is captured by the same steps: one checkpoint per member,
+// a record being verified in its namespace, the session opened before
+// the members are deleted, and the namespace marked only during the
+// attempt.
+func TestCaptureEveryShape(t *testing.T) {
+	for _, sh := range shapes {
+		t.Run(sh.name, func(t *testing.T) {
+			b := newCaptureBed(t, sh, "sr-a")
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureCaptured {
+				t.Fatalf("%+v", res)
+			}
+			rec := b.eng.records[res.Key]
+			if rec.State != StateVerifying || rec.SourceNamespace != "sr-a" || len(rec.Checkpoints) != sh.members || rec.OrderedStart {
+				t.Fatalf("record %+v", rec)
+			}
+			if rec.Edge != "edge-unknown" {
+				t.Fatalf("no edge Services: %q", rec.Edge)
+			}
+			if len(b.eng.checkpoints) != 1 || len(b.eng.deleted) != sh.members {
+				t.Fatalf("checkpoints %v deleted %v", b.eng.checkpoints, b.eng.deleted)
+			}
+			if len(b.eng.resets) != 1 || b.eng.resets[0] != "sr-a" {
+				t.Fatalf("session resets %v", b.eng.resets)
+			}
+			if s, _ := b.sessions.Get(context.Background(), "sr-a"); s == nil || s.State != SessionPending || s.Record != res.Key {
+				t.Fatalf("session %+v", s)
+			}
+			if len(b.eng.marks) != 2 || !b.eng.marks[0] || b.eng.marks[1] {
+				t.Fatalf("namespace marks %v", b.eng.marks)
+			}
+			// The members' addresses are kept; everything else is closed.
+			keep := map[string]bool{}
+			for _, a := range b.eng.keepPeers[0] {
+				keep[a] = true
+			}
+			for _, p := range sh.pods("sr-a", "1") {
+				if !keep[p.Status.PodIP] {
+					t.Fatalf("member %s (%s) not kept: %v", p.Name, p.Status.PodIP, b.eng.keepPeers[0])
+				}
+			}
+		})
+	}
+}
+
+func TestCaptureOnlyOnTheLeadersNode(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.cap.Node = "node-b"
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotLeader || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestCaptureNotAFunctionNamespace(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.nsLabels = map[string]string{}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotApplicable {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestCaptureWaitsUntilWarm(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.now = t0.Add(5*time.Minute + 30*time.Second) // ready 30s ago
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureWait || res.RetryAt.IsZero() || len(b.eng.checkpoints) != 0 || len(b.eng.released) != 0 {
+		t.Fatalf("%+v released %v", res, b.eng.released)
+	}
+}
+
+func TestCaptureNoControllerIsRefusedForGood(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.pods[0].OwnerReferences = nil
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNoController {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.refusals) != 1 || len(b.eng.released) != 1 || len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 0 {
+		t.Fatalf("refusals %v released %v", b.eng.refusals, b.eng.released)
+	}
+}
+
+// Traffic reaching the edge from outside the namespace aborts before
+// anything stops: the routing gate did not keep it out.
+func TestCaptureEdgeInboundAborts(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	edge := b.eng.pods[0].Name
+	b.eng.inbound[edge] = [][]Conn{
+		{{Local: "10.0.0.2:8000", Remote: "10.9.9.9:5555", Inbound: true, BytesReceived: 100}},
+		{{Local: "10.0.0.2:8000", Remote: "10.9.9.9:5555", Inbound: true, BytesReceived: 400}},
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonEdgeNotHeld || !strings.Contains(res.Detail, "10.9.9.9") {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 0 || len(b.eng.deleted) != 0 || len(b.eng.released) != 1 {
+		t.Fatalf("checkpoints %v marks %v deleted %v released %v", b.eng.checkpoints, b.eng.marks, b.eng.deleted, b.eng.released)
+	}
+	if len(b.eng.refusals) != 0 {
+		t.Fatal("edge-not-held is transient: not recorded for the configuration")
+	}
+}
+
+// Traffic between members is the namespace's own.
+func TestCaptureMemberTrafficIsNotEdgeTraffic(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	peer := b.eng.pods[1].Status.PodIP
+	b.eng.inbound[b.eng.pods[0].Name] = [][]Conn{
+		{{Local: "10.0.0.2:8000", Remote: peer + ":5555", Inbound: true, BytesReceived: 100}},
+		{{Local: "10.0.0.2:8000", Remote: peer + ":5555", Inbound: true, BytesReceived: 900}},
+	}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// A member restarted during the attempt is another namespace: abort and
+// let the edge serve.
+func TestCaptureMemberRestartMidAttemptAborts(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.onRead = func(n int, pods []corev1.Pod) {
+		if n >= 2 {
+			pods[1].Status.ContainerStatuses[0].RestartCount = 1
+		}
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.checkpoints) != 0 || len(b.eng.released) != 1 || len(b.eng.deleted) != 0 {
+		t.Fatalf("checkpoints %v released %v deleted %v", b.eng.checkpoints, b.eng.released, b.eng.deleted)
+	}
+}
+
+func TestCaptureScaleMismatchAborts(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.scale.replicas["worker"] = 3 // a pod not yet created
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestCaptureUnknownControllerKindHasNoScale(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	delete(b.cap.Config.ScaleResources, "apps/StatefulSet")
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNoScale || len(b.eng.refusals) != 1 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// A namespace whose members start one after another is captured, but no
+// restore is offered: its replacements start cold.
+func TestCaptureOrderedStartIsCaptureOnly(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	late := t0.Add(6 * time.Minute) // after worker-0 became Ready
+	b.eng.pods[1].CreationTimestamp = metav1.NewTime(late)
+	warmSince(late.Add(time.Minute), true)(&b.eng.pods[1])
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured || !strings.Contains(res.Detail, "ordered-start") {
+		t.Fatalf("%+v", res)
+	}
+	if !b.eng.records[res.Key].OrderedStart || len(b.eng.resets) != 0 {
+		t.Fatalf("record %+v resets %v", b.eng.records[res.Key], b.eng.resets)
+	}
+	if s, _ := b.sessions.Get(context.Background(), "sr-a"); s != nil {
+		t.Fatalf("session %+v", s)
+	}
+	if len(b.eng.deleted) != 3 {
+		t.Fatalf("deleted %v", b.eng.deleted)
+	}
+}
+
+func TestCaptureFailedCheckpoint(t *testing.T) {
+	t.Run("before the stop", func(t *testing.T) {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		b.eng.ckErr = errors.New("vote: member 1 refused")
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureFailed || len(b.eng.deleted) != 0 || len(b.eng.released) != 1 || b.eng.records[res.Key].State != StateFailed {
+			t.Fatalf("%+v deleted %v released %v", res, b.eng.deleted, b.eng.released)
+		}
+	})
+	t.Run("after the stop", func(t *testing.T) {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		b.eng.ckErr, b.eng.ckStopped = errors.New("dump of member 2 failed"), true
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureFailed || len(b.eng.deleted) != 3 || len(b.eng.released) != 0 || len(b.eng.resets) != 0 {
+			t.Fatalf("%+v deleted %v released %v", res, b.eng.deleted, b.eng.released)
+		}
+	})
+}
+
+func TestCaptureSkippedWhenTheRecordBlocks(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.blocks = "a capture exists"
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureSkipped || len(b.eng.released) != 1 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	b = newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.notClaimed = true
+	res = b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureSkipped || len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 2 {
+		t.Fatalf("%+v marks %v", res, b.eng.marks)
+	}
+}
+
+func TestCapturePreflightRefusals(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices")
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || len(b.eng.refusals) != 1 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	b = newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.preflight = refuse(ReasonPreflight, "an agent is not settled")
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureRefused || len(b.eng.refusals) != 0 {
+		t.Fatalf("%+v refusals %v", res, b.eng.refusals)
+	}
+}
+
+// A member that names its namespace (a leader address a decode worker
+// looks up again after a restore) binds the capture to that namespace:
+// Service aliases rewrite addresses, not names, and the old name does not
+// resolve in another namespace. Names without the namespace go through
+// the new pod's search path and are not bound.
+func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		set   func(c *corev1.Container)
+		bound bool
+	}{
+		{"env FQDN", func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "worker-0.worker.sr-a.svc.cluster.local"})
+		}, true},
+		{"args FQDN", func(c *corev1.Container) { c.Args = append(c.Args, "--leader=worker-0.worker.sr-a:29500") }, true},
+		{"short name", func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "worker-0.worker"})
+		}, false},
+		{"downward API", func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "NS", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}})
+		}, false},
+		{"namespace as part of a word", func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "X", Value: "usr-ab"})
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[0], "sr-a")
+			for i := range b.eng.pods {
+				tc.set(&b.eng.pods[i].Spec.Containers[0])
+				b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec)
+			}
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureCaptured {
+				t.Fatalf("%+v", res)
+			}
+			rec := b.eng.records[res.Key]
+			if (rec.BoundNamespace == "sr-a") != tc.bound {
+				t.Fatalf("bound %q, want bound %v", rec.BoundNamespace, tc.bound)
+			}
+			// Verified, the capture restores into its own namespace, and
+			// elsewhere only when it is not bound.
+			rec.State, rec.SourceNamespace = StateComplete, ""
+			d := map[string]string{}
+			rec.Encode(d)
+			back, _, err := DecodeRecord(rec.Key, d)
+			if err != nil || back.BoundNamespace != rec.BoundNamespace {
+				t.Fatalf("round trip %+v %v", back, err)
+			}
+			if ok, why := back.Restorable("sr-a"); !ok {
+				t.Fatalf("own namespace: %s", why)
+			}
+			if ok, why := back.Restorable("sr-b"); ok == tc.bound {
+				t.Fatalf("another namespace: restorable %v (%s)", ok, why)
+			}
+		})
+	}
+}
+
+func TestNamesNamespace(t *testing.T) {
+	p := newPod("sr-a", "x")
+	p.Spec.InitContainers = []corev1.Container{{Name: "init", Command: []string{"sh", "-c", "wait-for etcd.sr-a.svc"}}}
+	if got := NamesNamespace(p, "sr-a"); got != "init: args" {
+		t.Fatalf("%q", got)
+	}
+	if got := NamesNamespace(p, ""); got != "" {
+		t.Fatalf("no namespace: %q", got)
+	}
+}

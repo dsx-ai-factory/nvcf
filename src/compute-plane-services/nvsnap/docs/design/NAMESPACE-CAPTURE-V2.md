@@ -156,13 +156,24 @@ aliases (`serviceAddrs`) are kept for the restore.
   `orderedStart` and no restore is offered: its placeholders would never
   all exist. This is read from pod timestamps, the same for every
   controller.
+- **Names that carry the namespace.** A restored process keeps its
+  captured environment and arguments. Addresses are rewritten at restore
+  (member pod IPs, and single-backend Service cluster IPs through
+  `serviceAddrs`), but names are not: a name without the namespace
+  (`worker-0.worker`) resolves through the new pod's DNS search path, and
+  a name with it (`worker-0.worker.<ns>.svc`, a controller's leader
+  address env) does not resolve in another namespace. When any member's
+  literal env, command or args name its namespace, the record carries
+  `boundNamespace` and is restored only into that namespace; other
+  namespaces start cold (`Record.Restorable`, `nscapture.NamesNamespace`).
+  Env from the downward API is the new pod's and does not bind.
 
 ## Records
 
 - Key `ns2-<hash(scope, driver major)>`, one per function version and
   driver. Data carries `schemaVersion: 2`, the slots, checkpoints, nodes,
   containers and bundles by slot, each controller's member count, the edge
-  outcome and `orderedStart`.
+  outcome, `orderedStart` and `boundNamespace`.
 - v2 ignores v1 records. This build's v1 code refuses a record with a
   schema version it does not know.
 
@@ -191,7 +202,7 @@ unused; v1 records are untouched by v2.
 |---|---|---|
 | `no-controller` | structural | a member has no controller |
 | `no-scale` | structural | a member's controller kind has no configured `/scale` |
-| `transport` | structural | a process holds RDMA device files the shim did not open |
+| `transport` | structural | a process holds RDMA device files the shim does not release (the v1 preflight's `rdma` finding) |
 | `no-fingerprint` | transient | a member was admitted before v2 was on |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote |
@@ -211,3 +222,6 @@ and the shim flags, so a change of any of them retries.
   before any v2 record exists there.
 - Q4 (SRE): alert routing, paging severity and dashboards for v2 refusals
   and aborts. Placeholder: none shipped yet.
+- Q5: rewriting namespace-bearing names at restore (for example a
+  resolver alias from the old name to the new pod), so a bound capture can
+  restore into a new namespace. Until then it restores only into its own.

@@ -72,6 +72,9 @@ type Record struct {
 	// restore to the member's new pod (criu_companion.go serviceAliases).
 	ServiceAddrs string
 	GPUShare     bool
+	// BoundNamespace is set when a member names its namespace
+	// (NamesNamespace): only that namespace restores from the capture.
+	BoundNamespace string
 }
 
 // Encode writes the record's fields into d, a record ConfigMap's data.
@@ -102,6 +105,7 @@ func (r Record) Encode(d map[string]string) {
 	put(d, "edge", r.Edge)
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
+	put(d, "boundNamespace", r.BoundNamespace)
 	if r.GPUShare {
 		d["gpushare"] = "true"
 	}
@@ -132,7 +136,8 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 	}
 	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
-		Controllers: map[string]int{}}
+		BoundNamespace: d["boundNamespace"],
+		Controllers:    map[string]int{}}
 	for i := 0; i < n; i++ {
 		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
 		if err != nil {
@@ -163,6 +168,8 @@ func (r Record) Restorable(ns string) (bool, string) {
 	switch {
 	case r.OrderedStart:
 		return false, "ordered-start: the namespace's pods start in order; captured, not restored"
+	case r.BoundNamespace != "" && r.BoundNamespace != ns:
+		return false, "the capture's pods name their namespace " + r.BoundNamespace + ", a name a restore elsewhere could not resolve; it restores only there"
 	case r.State == StateComplete:
 	case r.State == StateVerifying && r.SourceNamespace == ns:
 	case r.State == StateVerifying:

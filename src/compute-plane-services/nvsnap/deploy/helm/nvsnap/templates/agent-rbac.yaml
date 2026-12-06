@@ -88,6 +88,26 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]
+  {{- if and .Values.agent.namespaceCapture .Values.agent.namespaceCapture.enabled }}
+  # Namespace capture v2 (agent.namespaceCapture,
+  # docs/design/NAMESPACE-CAPTURE-V2.md). namespaces (patch): the
+  # nvsnap.io/capture-in-progress annotation while a namespace is
+  # captured. */scale (get): each member controller's replicas, compared
+  # at capture and at restore; only the kinds in nscapture's
+  # ScaleResources (internal/nscapture/config.go).
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["patch"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets/scale", "replicasets/scale", "deployments/scale"]
+    verbs: ["get"]
+  - apiGroups: ["grove.io"]
+    resources: ["podcliques/scale", "podcliquescalinggroups/scale"]
+    verbs: ["get"]
+  - apiGroups: ["leaderworkerset.x-k8s.io"]
+    resources: ["leaderworkersets/scale"]
+    verbs: ["get"]
+  {{- end }}
   # nvsnap#63: L2 per-capture PVC backend. The agent provisions a
   # rwx-<hash> RWX PVC + writer Job + VolumeSnapshot + rox-<hash>
   # reader PVC after every successful CRIU dump. Lease is the

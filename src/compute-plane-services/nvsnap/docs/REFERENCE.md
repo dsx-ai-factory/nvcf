@@ -72,6 +72,7 @@ where the files column says.
 | `nvsnap.io/desc` | `annDesc` (internal/server/manifests.go) |  |
 | `nvsnap.io/driver-major` | `DriverMajorAnnotation` (internal/agent/driver_gate.go) | Is the NVIDIA driver major of the agent's node, on the agent's own pod. |
 | `nvsnap.io/election-id` | `ElectionIDAnnotation` (internal/election/election.go) | On the leader pod is the id the webhook minted at admission and used as the Lease holder. |
+| `nvsnap.io/exclude` | `ExcludeLabel` (internal/nscapture/config.go) | Is the label a pod opts out of namespace capture with. |
 | `nvsnap.io/fallback-capture` | `FallbackCaptureAnnotation` (internal/webhook/criu_fallback.go) | Names the cachedir capture a fallback pod is seeded from; the agent on its node fetches it. |
 | `nvsnap.io/fallback-reason` | `FallbackReasonAnnotation` (internal/webhook/criu_fallback.go) | Is the group record state that made the pod fall back; the agent captures the cachedir of a pod that carries it. |
 | `nvsnap.io/feeds` | `feedsAnnotation` (internal/agent/model_cache_flight.go) | FeedsAnnotation, on the Lease, maps each streaming pod's identity to the identity it streams from, so no source feeds more than maxFeeds. |
@@ -111,6 +112,9 @@ where the files column says.
 | `nvsnap.io/mount-holder` | inline: internal/checkpointstore/mount_holder.go |  |
 | `nvsnap.io/namespace` | `LabelNamespace` (internal/fnstatus/fnstatus.go)<br>`labelNamespace` (internal/checkpointstore/promoter_shared.go) |  |
 | `nvsnap.io/nixl-pause` | `NIXLPauseAnnotation` (internal/webhook/gpushare.go) | Opts a gpushare pod in to nixl-pause when it is "true" and webhook.nixlPause.enabled is on (default off; alone, the annotation does nothing). |
+| `nvsnap.io/ns-fingerprint` | `FingerprintAnnotation` (internal/nscapture/slot.go) | Stamps a member with the fingerprint of its spec as it was submitted, before any admission patch: the capture reads the stamp, since the running pod's spec carries the webhook's patches. |
+| `nvsnap.io/ns-session` | `SessionAnnotation` (internal/nscapture/session.go) |  |
+| `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) |  |
 | `nvsnap.io/path` | `annPath` (internal/server/manifests.go) |  |
 | `nvsnap.io/per-capture` | inline: internal/checkpointstore/percapture_pvc.go, internal/checkpointstore/promoter_shared.go, internal/checkpointstore/promoter_snapshot.go |  |
 | `nvsnap.io/port` | `annPort` (internal/server/manifests.go) |  |
@@ -234,6 +238,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/gpushare/group-restore` | POST | `groupRestoreHandler` |
 | `/v1/restore` | POST | `restoreHandler` |
 | `/v1/pods/{namespace}/{pod}/peers` | GET | `peersHandler`: Instance companions (criu_companion.go): a rank's connections, and the continue of a companion restored stopped. |
+| `/v1/pods/{namespace}/{pod}/inbound` | GET | `inboundHandler`: A namespace capture's edge check (ns_capture.go). |
 | `/v1/capture-preflight/pod/{namespace}/{pod}` | GET | `podPreflightHandler`: Capture preflight (capture_preflight.go): an instance's report, and the host checks of a pod on this node. |
 | `/v1/capture-preflight/{namespace}/{pod}` | GET | `instancePreflightHandler` |
 | `/v1/bundles/{id}` | GET | `bundleHandler`: A node bundle version, for a peer whose restore placeholder needs it (bundle_versions.go). |

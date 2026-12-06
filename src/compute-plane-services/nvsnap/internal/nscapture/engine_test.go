@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+// fakeEngine is a CaptureEngine over an in-memory namespace: the pods a
+// test gives it, records in a map, and restore sessions in a fake
+// clientset.
+type fakeEngine struct {
+	mu sync.Mutex
+
+	nsLabels map[string]string
+	pods     []corev1.Pod
+	svcs     []corev1.Service
+	// onRead runs before the nth Read (1-based) returns, to change the
+	// namespace mid-attempt.
+	onRead func(n int, pods []corev1.Pod)
+	reads  int
+
+	blocks    string
+	preflight *Refusal
+	// inbound: pod name -> its successive connection samples.
+	inbound map[string][][]Conn
+	sampled map[string]int
+
+	marks       []bool
+	notClaimed  bool
+	ckErr       error
+	ckStopped   bool
+	checkpoints [][]string
+	keepPeers   [][]string
+
+	records  map[string]Record
+	failures []*Refusal
+	refusals []*Refusal
+
+	sessions *Sessions
+	resets   []string
+	deleted  []string
+	released []string
+}
+
+func newFakeEngine(pods []corev1.Pod, sessions *Sessions) *fakeEngine {
+	return &fakeEngine{nsLabels: fnLabels, pods: pods, records: map[string]Record{}, sessions: sessions,
+		inbound: map[string][][]Conn{}, sampled: map[string]int{}}
+}
+
+func (e *fakeEngine) Read(_ context.Context, _ string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reads++
+	pods := make([]corev1.Pod, len(e.pods))
+	for i := range e.pods {
+		pods[i] = *e.pods[i].DeepCopy()
+	}
+	if e.onRead != nil {
+		e.onRead(e.reads, pods)
+	}
+	return e.nsLabels, pods, e.svcs, nil
+}
+
+func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, error) {
+	if e.blocks != "" {
+		return e.blocks, nil
+	}
+	if r, ok := e.records[key]; ok && r.State == StateComplete {
+		return "a capture exists", nil
+	}
+	return "", nil
+}
+
+func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.preflight }
+
+func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.inbound[p.Name]
+	n := e.sampled[p.Name]
+	e.sampled[p.Name]++
+	if n < len(s) {
+		return s[n], nil
+	}
+	return nil, nil
+}
+
+func (e *fakeEngine) MarkNamespace(_ context.Context, _ string, on bool) error {
+	e.marks = append(e.marks, on)
+	return nil
+}
+
+func (e *fakeEngine) ClaimRecord(context.Context, string, *Plan) (bool, string, error) {
+	return !e.notClaimed, "started-1", nil
+}
+
+func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, bool, error) {
+	var names []string
+	for _, p := range plan.Pods() {
+		names = append(names, p.Name)
+	}
+	e.checkpoints = append(e.checkpoints, names)
+	e.keepPeers = append(e.keepPeers, plan.Addrs)
+	if e.ckErr != nil {
+		return nil, e.ckStopped, e.ckErr
+	}
+	out := make([]MemberResult, len(plan.Members))
+	for i, m := range plan.Members {
+		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: m.Pod.Spec.Containers[0].Name, Bundle: "b1"}
+	}
+	return out, false, nil
+}
+
+func (e *fakeEngine) CommitRecord(_ context.Context, key, started string, rec Record, failure *Refusal) (bool, error) {
+	if started != "started-1" {
+		return false, errors.New("not the claim")
+	}
+	if failure != nil {
+		e.failures = append(e.failures, failure)
+	}
+	e.records[key] = rec
+	return true, nil
+}
+
+func (e *fakeEngine) RecordRefusal(_ context.Context, _, _ string, r *Refusal) error {
+	e.refusals = append(e.refusals, r)
+	return nil
+}
+
+func (e *fakeEngine) ServiceAddrs(context.Context, *Plan) string { return "" }
+
+func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
+	e.resets = append(e.resets, ns)
+	if e.sessions == nil {
+		return nil
+	}
+	return e.sessions.Reset(ctx, ns, key)
+}
+
+// DeleteMembers deletes the pods; a test recreates them as their
+// controllers would.
+func (e *fakeEngine) DeleteMembers(_ context.Context, pods []*corev1.Pod) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	gone := map[string]bool{}
+	for _, p := range pods {
+		e.deleted = append(e.deleted, p.Name)
+		gone[p.Name] = true
+	}
+	var keep []corev1.Pod
+	for _, p := range e.pods {
+		if !gone[p.Name] {
+			keep = append(keep, p)
+		}
+	}
+	e.pods = keep
+}
+
+func (e *fakeEngine) ReleaseEdge(_ context.Context, _ []*corev1.Pod, _, message string) {
+	e.released = append(e.released, message)
+}
+
+func (e *fakeEngine) Sticky(key string) string { return key + "|bundle-1" }
+
+// onNode places every pod on node.
+func onNode(pods []corev1.Pod, node string) []corev1.Pod {
+	for i := range pods {
+		pods[i].Spec.NodeName = node
+	}
+	return pods
+}
+
+// scaleOf is a /scale that matches pods' controllers.
+func scaleOf(t *testing.T, pods []corev1.Pod) *fakeScale {
+	t.Helper()
+	p, err := DefaultConfig().Plan("sr-x", fnLabels, pods, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeScale{replicas: map[string]int32{}}
+	for _, m := range p.Members {
+		s.replicas[metav1.GetControllerOf(m.Pod).Name] = int32(p.Controllers[m.Slot.ControllerKey()])
+	}
+	return s
+}
+
+type captureBed struct {
+	kc       *fake.Clientset
+	sessions *Sessions
+	eng      *fakeEngine
+	scale    *fakeScale
+	cap      *Capturer
+	now      time.Time
+}
+
+// newCaptureBed is shape sh running warm in namespace ns on node-a, with
+// sessions in a fake clientset.
+func newCaptureBed(t *testing.T, sh shape, ns string) *captureBed {
+	t.Helper()
+	pods := onNode(sh.pods(ns, "1"), "node-a")
+	b := &captureBed{kc: fake.NewSimpleClientset(), scale: scaleOf(t, pods), now: t0.Add(time.Hour)}
+	casConfigMaps(b.kc)
+	clock := func() time.Time { return b.now }
+	b.sessions = &Sessions{Client: b.kc, Namespace: "nvsnap-system", Config: DefaultConfig(), Scale: b.scale, Now: clock}
+	b.eng = newFakeEngine(pods, b.sessions)
+	b.cap = &Capturer{Config: DefaultConfig(), Engine: b.eng, Scale: b.scale, Node: "node-a", Now: clock,
+		Sleep: func(context.Context, time.Duration) error { return nil }}
+	return b
+}

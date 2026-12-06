@@ -79,6 +79,11 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+
+	// NamespaceCapture is namespace capture v2: a function namespace's
+	// pods captured and restored as one unit, with no controller or engine
+	// branches (docs/design/NAMESPACE-CAPTURE-V2.md). Off: none of it runs.
+	NamespaceCapture NamespaceCaptureConfig
 	// CheckpointHostDir is the host filesystem path that backs CheckpointDir
 	// inside the agent container. The capture-write writer Job consumes
 	// CaptureSource.SrcPath as a host path (joined with /host), so the
@@ -435,6 +440,11 @@ type Agent struct {
 	// a kube client.
 	dynClient dynamic.Interface
 
+	// nsCapture is namespace capture v2 (ns_capture.go), made once on
+	// first use; nil when it is off.
+	nsCaptureOnce sync.Once
+	nsCapture     *nsCapture
+
 	// groveReplicas, when set, reads a namespace's Grove scaling groups'
 	// replicas in place of the API (grove_replicas.go); for tests.
 	groveReplicas func(ctx context.Context, ns string) (map[string]int, error)
@@ -673,6 +683,8 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Instance companions (criu_companion.go): a rank's connections, and
 	// the continue of a companion restored stopped.
 	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
+	// A namespace capture's edge check (ns_capture.go).
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/inbound", a.inboundHandler).Methods("GET")
 	// Capture preflight (capture_preflight.go): an instance's report, and
 	// the host checks of a pod on this node.
 	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")

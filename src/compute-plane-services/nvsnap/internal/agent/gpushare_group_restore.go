@@ -58,6 +58,10 @@ type GroupRestoreRequest struct {
 	// that led to one of its pods at capture ("CLUSTERIP=OLDPODIP,...");
 	// connections through them are restored to that pod's new address.
 	ServiceAddrs string `json:"serviceAddrs,omitempty"`
+	// minMembers is the fewest members the restore takes; 0 is 2.
+	// Namespace capture sets 1 (a namespace of one pod). Not part of the
+	// HTTP request.
+	minMembers int
 }
 
 // GroupRestoreMemberResult is one member's outcome.
@@ -92,8 +96,14 @@ type groupRestoreEntry struct {
 // and that each maps to exactly one new pod, and returns the address map
 // every pod restores with ("OLD=NEW,...", in the instance's index order).
 func planGroupRestore(entries []groupRestoreEntry) (string, error) {
-	if len(entries) < 2 {
-		return "", errors.New("a group restore needs at least two members")
+	return planGroupRestoreMin(entries, 2)
+}
+
+// planGroupRestoreMin is planGroupRestore for a group of at least min
+// members.
+func planGroupRestoreMin(entries []groupRestoreEntry, min int) (string, error) {
+	if len(entries) < max(min, 1) {
+		return "", fmt.Errorf("a group restore needs at least %d members", max(min, 1))
 	}
 	session := ""
 	seenIndex := make(map[int]string, len(entries))
@@ -158,8 +168,12 @@ func planGroupRestore(entries []groupRestoreEntry) (string, error) {
 
 // groupRestore drives a group restore. See the file comment.
 func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *logrus.Entry) (*GroupRestoreResult, error) {
-	if len(req.Members) < 2 {
-		return nil, errors.New("a group restore needs at least two members")
+	minMembers := req.minMembers
+	if minMembers == 0 {
+		minMembers = 2
+	}
+	if len(req.Members) < minMembers {
+		return nil, fmt.Errorf("a group restore needs at least %d members", minMembers)
 	}
 	if a.kubeClient == nil {
 		return nil, errors.New("a group restore needs the kube client to find each target pod")
@@ -232,7 +246,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if err := errors.Join(fetchErrs...); err != nil {
 		return nil, err
 	}
-	addrMap, err := planGroupRestore(entries)
+	addrMap, err := planGroupRestoreMin(entries, minMembers)
 	if err != nil {
 		return nil, err
 	}
