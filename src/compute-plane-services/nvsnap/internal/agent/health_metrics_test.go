@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+)
+
+// metricCount is the value of c's series with labels want: a counter's
+// value, a histogram's number of observations; 0 when it has none.
+func metricCount(t *testing.T, c prometheus.Collector, want map[string]string) float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			got := map[string]string{}
+			for _, l := range m.GetLabel() {
+				got[l.GetName()] = l.GetValue()
+			}
+			match := len(got) == len(want)
+			for k, v := range want {
+				match = match && got[k] == v
+			}
+			if match {
+				return m.GetCounter().GetValue() + float64(m.GetHistogram().GetSampleCount())
+			}
+		}
+	}
+	return 0
+}
+
+func harm(t *testing.T, kind string) float64 {
+	return metricCount(t, metrics.HarmEvents, map[string]string{"kind": kind})
+}
+
+func holds(t *testing.T, outcome string) float64 {
+	return metricCount(t, metrics.CaptureHoldSeconds, map[string]string{"outcome": outcome})
+}
+
+// Every state a capture record is written with has its own group_records
+// value: a new state added here without the enum would be counted as
+// unknown.
+func TestRecordStatesCoverEveryRecordState(t *testing.T) {
+	for _, s := range []string{
+		criuGroupStateCapturing, criuGroupStateVerifying, criuGroupStateComplete, criuGroupStateFailed,
+		criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed, criuGroupStateAlias, captureRecordAbandoned,
+	} {
+		if !slices.Contains(metrics.RecordStates, s) || metrics.RecordState(s) != s {
+			t.Errorf("record state %q is not in metrics.RecordStates", s)
+		}
+	}
+}
+
+// The leader exports group_records by state, summed over bundles, with
+// every state present; a state outside the enum is unknown. Not leading,
+// or no longer, it exports none.
+func TestCaptureInventoryExportsGroupRecords(t *testing.T) {
+	inv := &captureInventory{}
+	t.Cleanup(inv.clear)
+	now := time.Unix(1_800_000_000, 0)
+	tally := recordTally{records: map[[2]string]int{{"complete", "v1"}: 3, {"complete", "v2"}: 1, {"weird", "v1"}: 2}}
+	inv.export(tally, now)
+	if _, ok := gaugeValue(t, metrics.GroupRecords, map[string]string{"state": "complete"}); ok {
+		t.Fatal("an agent that does not lead exported group_records")
+	}
+	inv.lead()
+	inv.export(tally, now)
+	for state, want := range map[string]float64{"complete": 4, metrics.RecordStateUnknown: 2, "verifying": 0, "abandoned": 0} {
+		if v, ok := gaugeValue(t, metrics.GroupRecords, map[string]string{"state": state}); !ok || v != want {
+			t.Errorf("group_records{state=%q} = %v (present %v), want %v", state, v, ok, want)
+		}
+	}
+	inv.clear()
+	if _, ok := gaugeValue(t, metrics.GroupRecords, map[string]string{"state": "complete"}); ok {
+		t.Error("an agent no longer the leader still exports group_records")
+	}
+}
+
+// A hold released at its limit is a harm event and an expired hold; one
+// released by a decision is a released hold, and no harm.
+func TestReleaseCaptureHoldCountsHoldAndHarm(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	expired := held(stsRank("expired", "0", "1", "rs-1", false), time.Now().Add(-captureHoldLimit-time.Minute))
+	decided := held(stsRank("decided", "0", "1", "rs-2", false), time.Now().Add(-time.Minute))
+	createPods(t, kc, expired, decided)
+	harmBefore, expBefore, relBefore := harm(t, metrics.HarmHoldExpired), holds(t, metrics.HoldExpired), holds(t, metrics.HoldReleased)
+
+	c.considerCaptureHold(ctx, expired, true)
+	if !settled(t, kc, expired) {
+		t.Fatal("a hold past its limit was not released")
+	}
+	if got := harm(t, metrics.HarmHoldExpired); got != harmBefore+1 {
+		t.Errorf("harm_events_total{kind=hold_expired} = %v, want %v", got, harmBefore+1)
+	}
+	if got := holds(t, metrics.HoldExpired); got != expBefore+1 {
+		t.Errorf("capture_hold_seconds{outcome=expired} = %v observations, want %v", got, expBefore+1)
+	}
+
+	c.releaseCaptureHold(ctx, decided, "NotCaptured", "test")
+	if got := holds(t, metrics.HoldReleased); got != relBefore+1 {
+		t.Errorf("capture_hold_seconds{outcome=released} = %v observations, want %v", got, relBefore+1)
+	}
+	if got := harm(t, metrics.HarmHoldExpired); got != harmBefore+1 {
+		t.Errorf("a decided release counted as harm: %v", got)
+	}
+	// Already released: nothing is counted again.
+	cur, err := kc.CoreV1().Pods(decided.Namespace).Get(ctx, decided.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.releaseCaptureHold(ctx, cur, "NotCaptured", "again")
+	if got := holds(t, metrics.HoldReleased); got != relBefore+1 {
+		t.Errorf("a pod released twice was counted twice: %v", got)
+	}
+}
+
+// A pod gone before its release is not counted as released.
+func TestReleaseCaptureHoldOfAGonePodCountsNothing(t *testing.T) {
+	c, _ := trustFixture(t)
+	gone := held(stsRank("gone", "0", "1", "rs-1", false), time.Now().Add(-captureHoldLimit-time.Minute))
+	harmBefore, relBefore, expBefore := harm(t, metrics.HarmHoldExpired), holds(t, metrics.HoldReleased), holds(t, metrics.HoldExpired)
+	c.releaseCaptureHold(context.Background(), gone, holdExpiredReason, "test")
+	c.releaseCaptureHold(context.Background(), gone, "NotCaptured", "test")
+	if harm(t, metrics.HarmHoldExpired) != harmBefore || holds(t, metrics.HoldReleased) != relBefore || holds(t, metrics.HoldExpired) != expBefore {
+		t.Error("the release of a pod that is gone was counted")
+	}
+}
+
+// A captured instance's held members end their holds as captured; a
+// member without the gate is not a hold.
+func TestObserveCapturedHolds(t *testing.T) {
+	before := holds(t, metrics.HoldCaptured)
+	a := held(stsRank("a", "0", "2", "rs-1", false), time.Now().Add(-2*time.Minute))
+	b := held(stsRank("b", "1", "2", "rs-1", false), time.Now().Add(-2*time.Minute))
+	plain := stsRank("plain", "0", "1", "rs-2", true)
+	observeCapturedHolds([]*corev1.Pod{a, b, &plain})
+	if got := holds(t, metrics.HoldCaptured); got != before+2 {
+		t.Errorf("capture_hold_seconds{outcome=captured} = %v observations, want %v", got, before+2)
+	}
+}
+
+// A failed capture that replaces its stopped instance is a harm event;
+// one that leaves the instance running is not.
+func TestCommitCapture_ReplacingTheSourceIsHarm(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		c, _, members := capturedInstance(t)
+		ctx := context.Background()
+		if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+			d["state"], d["startedAt"] = criuGroupStateCapturing, "t0"
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := harm(t, metrics.HarmSourceReplaced)
+		data := map[string]string{"state": criuGroupStateFailed, "reason": "dump failed", "startedAt": "t0"}
+		c.commitCapture(ctx, "k1", "t0", data, members, replace, func() {}, c.a.log.WithField("t", 1))
+		want := before
+		if replace {
+			want++
+		}
+		if got := harm(t, metrics.HarmSourceReplaced); got != want {
+			t.Errorf("replace=%v: harm_events_total{kind=source_replaced} = %v, want %v", replace, got, want)
+		}
+	}
+}
+
+// A configuration marked to start without the gpushare library is a harm
+// event.
+func TestObserveGPUShareFailedIsHarm(t *testing.T) {
+	c, _ := trustFixture(t)
+	p := stsRank("w-0", "0", "1", "rs-1", true)
+	before := harm(t, metrics.HarmGPUShareFailed)
+	c.observeGPUShareFailed(context.Background(), &p, c.a.log.WithField("t", 1))
+	if got := harm(t, metrics.HarmGPUShareFailed); got != before+1 {
+		t.Errorf("harm_events_total{kind=gpushare_failed} = %v, want %v", got, before+1)
+	}
+}
+
+// A refusal counts in not_capturable_total by its class, never its text.
+func TestObserveRefusalCountsNotCapturable(t *testing.T) {
+	c, _ := trustFixture(t)
+	p := stsRank("w-0", "0", "1", "rs-1", true)
+	mptcp := func() float64 {
+		return metricCount(t, metrics.NotCapturable, map[string]string{"reason": metrics.NotCapturableMPTCP})
+	}
+	other := func() float64 {
+		return metricCount(t, metrics.NotCapturable, map[string]string{"reason": metrics.NotCapturableOther})
+	}
+	m0, o0 := mptcp(), other()
+	log := c.a.log.WithField("t", 1)
+	c.observeRefusal(context.Background(), "k", &p, 1, "preflight: w-0: process 7 (nats-server) holds MPTCP sockets (fd 4)", log)
+	c.observeRefusal(context.Background(), "k", &p, 1, "no nvsnap agent came after 10m0s: n1", log)
+	if mptcp() != m0+1 || other() != o0+1 {
+		t.Errorf("not_capturable_total mptcp %v other %v, want %v and %v", mptcp(), other(), m0+1, o0+1)
+	}
+}

@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -78,7 +79,7 @@ func (c *criuAutoRestorer) considerCaptureHold(ctx context.Context, pod *corev1.
 	if holdExpired(pod) {
 		c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name).
 			Warn("capture hold: the pod has been held longer than any capture takes; releasing it into service")
-		c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
+		c.releaseCaptureHold(ctx, pod, holdExpiredReason, "held longer than any capture takes")
 		return
 	}
 	if o, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ranked && size > 1 && o > 0 {
@@ -207,18 +208,33 @@ func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*core
 	}
 }
 
+// holdExpiredReason is the release reason of a hold past its limit.
+const holdExpiredReason = "HoldExpired"
+
 // releaseCaptureHold sets pod's capturehold.Condition True. A pod already
-// released, gone, or not held is left as it is.
+// released, gone, or not held is left as it is. A release records the
+// hold's length (nvsnap_capture_hold_seconds); one at the limit is a harm
+// event too.
 func (c *criuAutoRestorer) releaseCaptureHold(ctx context.Context, pod *corev1.Pod, reason, message string) {
 	if !capturehold.Held(pod) {
 		return
 	}
 	log := c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name)
-	if err := c.a.patchCaptureHold(ctx, pod, corev1.ConditionTrue, reason, message); err != nil {
+	found, err := c.a.patchCaptureHoldFound(ctx, pod, corev1.ConditionTrue, reason, message)
+	if err != nil {
 		log.WithError(err).Warn("capture hold: cannot release the pod into service; tried again on its next event")
 		return
 	}
+	if !found {
+		return // gone: no hold of it is left to end
+	}
 	log.WithField("reason", reason).Info("capture hold: pod released into service")
+	if reason == holdExpiredReason {
+		metrics.ObserveCaptureHold(metrics.HoldExpired, heldWarm(pod))
+		metrics.CountHarm(metrics.HarmHoldExpired)
+		return
+	}
+	metrics.ObserveCaptureHold(metrics.HoldReleased, heldWarm(pod))
 }
 
 // patchCaptureHold sets pod's capturehold.Condition to status, only if
@@ -227,6 +243,13 @@ func (c *criuAutoRestorer) releaseCaptureHold(ctx context.Context, pod *corev1.P
 // the decision is made again on the pod's next event. A pod gone is no
 // error.
 func (a *Agent) patchCaptureHold(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) error {
+	_, err := a.patchCaptureHoldFound(ctx, pod, status, reason, message)
+	return err
+}
+
+// patchCaptureHoldFound is patchCaptureHold, and reports whether the pod
+// was there to patch.
+func (a *Agent) patchCaptureHoldFound(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (bool, error) {
 	meta := map[string]any{}
 	if pod.ResourceVersion != "" {
 		meta["resourceVersion"] = pod.ResourceVersion
@@ -239,13 +262,13 @@ func (a *Agent) patchCaptureHold(ctx context.Context, pod *corev1.Pod, status co
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}}}})
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = a.kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status")
 	if apierrors.IsNotFound(err) {
-		return nil
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 // captureHoldAdmits reports whether pod may be held out of service for its
@@ -312,4 +335,25 @@ func statefulSetOrdinal(pod *corev1.Pod) (int, bool) {
 		return 0, false
 	}
 	return o, true
+}
+
+// heldWarm is how long pod has been held while its containers were Ready:
+// the time it could have served. 0 for a pod not warm.
+func heldWarm(pod *corev1.Pod) time.Duration {
+	since, warm := capturehold.WarmSince(pod)
+	if !warm {
+		return 0
+	}
+	return time.Since(since)
+}
+
+// observeCapturedHolds records the holds of a captured instance's
+// members, which end as their pods are replaced by its restore; a member
+// without the gate was not held.
+func observeCapturedHolds(members []*corev1.Pod) {
+	for _, m := range members {
+		if capturehold.HasGate(m) {
+			metrics.ObserveCaptureHold(metrics.HoldCaptured, heldWarm(m))
+		}
+	}
 }

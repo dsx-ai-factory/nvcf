@@ -27,6 +27,8 @@ bounded.
   metrics.
 - `first_sight.go`: creates a labelled series at zero and holds its first
   observation until Prometheus has scraped the zero.
+- `health.go`: harm events, refusals by reason, capture hold times and
+  records by state, every label a fixed enum seeded at zero at start.
 
 ## Configuration
 

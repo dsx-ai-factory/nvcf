@@ -1014,6 +1014,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
+	if err == nil {
+		observeCapturedHolds(members)
+	}
 	// A failed capture that stopped the instance replaces its pods.
 	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
 	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
@@ -1046,6 +1049,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, replaceStopped bool, published func(), log *logrus.Entry) {
 	if replaceStopped {
 		log.Error("CRIU group capture: the instance was stopped for it; replacing its pods, which start fresh")
+		metrics.CountHarm(metrics.HarmSourceReplaced)
 		// No key: the record is not being verified, so no replacement of
 		// theirs restores and nothing is listed; a read of it would only
 		// hold the stopped pods back.

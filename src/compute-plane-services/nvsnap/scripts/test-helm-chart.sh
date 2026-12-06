@@ -98,6 +98,33 @@ NOLABEL=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$S
 ! grep -q "servicemonitor-discover" <<<"$NOLABEL" || fail "the default label cannot be dropped"
 pass "agent ServiceMonitor selects the nvsnap-agent Service only, renders where the cluster serves the API, in monitoring with the discover label; the agent may create events"
 
+# The health alerts render as their own PrometheusRule only with
+# agent.metrics.prometheusRule.healthAlerts, off by default, and never
+# without the main one.
+PR_API=monitoring.coreos.com/v1/PrometheusRule
+pr_names() { helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$PR_API" "$@" \
+  | python3 -c '
+import sys, yaml
+print(" ".join(sorted(d["metadata"]["name"] for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "PrometheusRule")))'; }
+[[ "$(pr_names)" == "nvsnap" ]] || fail "default PrometheusRules: $(pr_names), want only nvsnap"
+[[ "$(pr_names --set agent.metrics.prometheusRule.healthAlerts=true)" == "nvsnap nvsnap-health" ]] \
+  || fail "healthAlerts=true does not render nvsnap-health beside nvsnap"
+[[ -z "$(pr_names --set agent.metrics.prometheusRule.healthAlerts=true --set agent.metrics.prometheusRule.enabled=false)" ]] \
+  || fail "healthAlerts=true renders a PrometheusRule with prometheusRule.enabled=false"
+helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$PR_API" \
+  --set agent.metrics.prometheusRule.healthAlerts=true | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "PrometheusRule"]
+main, health = sorted(docs, key=lambda d: d["metadata"]["name"])
+if (health["metadata"]["namespace"], health["metadata"]["labels"].get("release")) != (main["metadata"]["namespace"], main["metadata"]["labels"].get("release")):
+    sys.exit("nvsnap-health is not in the namespace, or lacks the labels, of nvsnap")
+alerts = sorted(r["alert"] for g in health["spec"]["groups"] for r in g["rules"])
+want = ["NvsnapHarm", "NvsnapHarmMetricMissing", "NvsnapHoldLong", "NvsnapNoCapture24h", "NvsnapRecordsMissing"]
+if alerts != want:
+    sys.exit("nvsnap-health alerts %s, want %s" % (alerts, want))
+' || fail "nvsnap-health PrometheusRule is wrong"
+pass "health alerts render as PrometheusRule nvsnap-health only with healthAlerts=true (default off)"
+
 # 2. ClusterRole 'nvsnap-server' has the nvsnap.io rule block (nvsnap#54)
 # Split the rendered output on '---\n' (YAML doc separators), then
 # pick the document that's both a ClusterRole AND named nvsnap-server.
