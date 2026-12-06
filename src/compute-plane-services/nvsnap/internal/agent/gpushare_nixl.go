@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -352,61 +353,17 @@ func nixlGPUProcesses(procBase string, sessionHostPID int) map[int]bool {
 	return out
 }
 
-// groupSizeEnvs are variables a pod's controller sets to the number of
-// pods its engine spans (LeaderWorkerSet, Grove).
-var groupSizeEnvs = []string{"LWS_GROUP_SIZE", "GROVE_PCSG_TEMPLATE_NUM_PODS"}
-
-// nixlSpansNodes says why the engine of the container whose processes are
-// pids (host numbering) spans nodes, or "" when nothing says it does: in a
-// session (fabricSession, a group capture of the instance), its GPU ranks
-// run on more than one node (rankNodes, from the session's driver; 0, a
-// driver that does not say, counts as more than one); or any of the
-// container's processes carries the fabric marker, a group size above one,
-// or a multi-node engine flag on its command line. A session alone does
-// not: one GPU rank with its companions (etcd, NATS, a frontend) is
-// captured in one. Any process counts, since a
-// process renamed with setproctitle has lost its environ and its command
-// line; a container whose processes all lost theirs never opted in.
-func nixlSpansNodes(procBase string, pids []int, fabricSession string, rankNodes int) string {
-	if fabricSession != "" && rankNodes != 1 {
-		if rankNodes == 0 {
-			return "the capture's session " + fabricSession + " does not say on how many nodes its GPU ranks run"
-		}
-		return fmt.Sprintf("its GPU ranks run on %d nodes", rankNodes)
-	}
-	if procEnvSet(procBase, pids, fabricEnv, "1") {
-		return "the pod shares its GPU memory across nodes (" + fabricEnv + "=1)"
-	}
-	for _, pid := range pids {
-		env, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
-		for _, kv := range bytes.Split(env, []byte{0}) {
-			k, v, ok := bytes.Cut(kv, []byte("="))
-			if !ok || !slices.Contains(groupSizeEnvs, string(k)) {
-				continue
-			}
-			if n, err := strconv.Atoi(string(v)); err == nil && n > 1 {
-				return fmt.Sprintf("its pod is one of a group of %d (%s)", n, k)
-			}
-		}
-		cmd, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cmdline"))
-		if why := webhook.EngineSpansArg(strings.Split(string(cmd), "\x00")); why != "" {
-			return why
-		}
-	}
-	return ""
-}
-
 // nixlPauseLimit is why nixl-pause cannot handle the container whose
 // processes are pids, or "": ModelExpress in the same pod (each pause
-// fails while the other still holds RDMA), or an engine that spans nodes
-// (nixlSpansNodes; untested, and its remote workers are released through
-// the engine's own RPC).
-func nixlPauseLimit(procBase string, pids []int, fabricSession string, rankNodes int) string {
+// fails while the other still holds RDMA). An engine whose pods span
+// nodes is paused: the pause in its engine-core process releases the
+// connector on every worker through the engine's collective RPC, remote
+// ones included, and a worker process waits for its engine. The tool
+// still fails the pause, and the engine resumes uncaptured, if a worker
+// holds RDMA afterwards.
+func nixlPauseLimit(procBase string, pids []int) string {
 	if usesModelExpress(procBase, pids) {
 		return "the pod opted in to nixl-pause and also loads through ModelExpress; NIXL KV and ModelExpress in one pod are not supported yet"
-	}
-	if why := nixlSpansNodes(procBase, pids, fabricSession, rankNodes); why != "" {
-		return "the pod opted in to nixl-pause, but its engine spans nodes (" + why + "); nixl-pause is not supported for an engine that spans nodes yet"
 	}
 	return ""
 }
@@ -548,18 +505,114 @@ func (a *Agent) nixlOptInPod(ctx context.Context, ns, name, container string) (b
 // read for its opt-in says (nixlOptInPod: opted, pod, err), or "": a pod
 // that could not be read (its opt-in is unknown, so the capture fails
 // closed rather than suspend an engine whose connector may hold RDMA), or
-// an opted-in pod whose spec says its engine spans nodes
-// (webhook.EngineSpansPods, as the preflight checks; its processes may not
-// show it).
-func nixlCaptureRefusal(on, opted bool, pod *corev1.Pod, err error) string {
+// an opted-in pod whose spec says its engine spans pods
+// (webhook.EngineSpansPods) captured outside a group capture's session
+// (fabricSession ""; nixlAloneLimit).
+func nixlCaptureRefusal(on, opted bool, pod *corev1.Pod, err error, fabricSession string) string {
 	switch {
 	case !on:
 		return ""
 	case err != nil:
 		return "the pod's nixl-pause opt-in cannot be read, so the capture is refused: " + err.Error()
-	case opted:
+	case opted && fabricSession == "" && pod != nil:
 		if why := webhook.EngineSpansPods(pod); why != "" {
-			return "the pod opted in to nixl-pause, but its engine spans nodes (" + why + "); nixl-pause is not supported for an engine that spans nodes yet"
+			return nixlAloneLimit(why)
+		}
+	}
+	return ""
+}
+
+// nixlAloneLimit is the refusal of nixl-pause for an engine that spans
+// pods (why) captured alone, outside a group capture's session. The pause
+// in its engine-core process releases the connector of every worker
+// through the engine's collective RPC, remote workers included, but a
+// capture of one pod dumps only that pod: stopped, its remote workers
+// would be left running with their connectors closed, and nothing would
+// resume them. In a session every pod of the engine is a member, paused,
+// dumped and resumed by its own agent.
+func nixlAloneLimit(why string) string {
+	return "the pod opted in to nixl-pause and its engine spans nodes (" + why + "), but it is captured alone, " +
+		"outside a group capture of the instance: the pause would close the connector of remote workers this capture does not dump or resume"
+}
+
+// nixlSessionRefusal is why a group checkpoint whose GPU members are
+// ranks must not run, or "", by an agent whose nixl-pause switch is on
+// (on). In a session, a rank opted in to nixl-pause whose engine spans
+// pods (webhook.EngineSpansPods) is paused: the pause in its engine-core
+// process releases the connector of every worker of the engine through
+// the engine's collective RPC, and only the session's members are dumped
+// and resumed. So every rank of its instance (sameInstance; ordinals 0 to
+// size-1, as the webhook stamped them) must be a member, in its own namespace. A rank whose
+// instance's size is not stamped fails closed. Checked by the session's
+// driver before any member is asked to checkpoint: a group checkpoint
+// requested through the API names its members itself.
+func nixlSessionRefusal(on bool, ranks []*corev1.Pod) string {
+	if !on {
+		return ""
+	}
+	for _, r := range ranks {
+		if opted, _ := nixlOptInFromPod(on, r, gpuContainer(r)); !opted {
+			continue
+		}
+		why := webhook.EngineSpansPods(r)
+		if why == "" {
+			continue
+		}
+		_, size, ok := podRank(r, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+		if !ok {
+			return fmt.Sprintf("member %s opted in to nixl-pause and its engine spans pods (%s), but how many pods it spans is not known (%s): "+
+				"the pause would close the connector of any worker left out of the group checkpoint", r.Name, why, modelvolume.CacheGroupSizeAnnotation)
+		}
+		have := make([]bool, size)
+		for _, p := range ranks {
+			// The same instance: its namespace, then its group (sameInstance
+			// matches a Grove or LeaderWorkerSet group by name, which
+			// another namespace may use too).
+			if p.UID != r.UID && (p.Namespace != r.Namespace || !sameInstance(r, p)) {
+				continue
+			}
+			if o, s, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ok && s == size {
+				have[o] = true
+			}
+		}
+		for o, in := range have {
+			if !in {
+				return fmt.Sprintf("member %s opted in to nixl-pause and its engine spans pods (%s), but rank %d of its %d is not a member of the group checkpoint: "+
+					"the pause would close that worker's connector, and no member would dump or resume it", r.Name, why, o, size)
+			}
+		}
+	}
+	return ""
+}
+
+// groupSizeEnvs are variables a pod's controller sets to the number of
+// pods its engine spans (LeaderWorkerSet, Grove).
+var groupSizeEnvs = []string{"LWS_GROUP_SIZE", "GROVE_PCSG_TEMPLATE_NUM_PODS"}
+
+// nixlProcsSpanPods says why the engine of the container whose processes
+// are pids (host numbering) spans pods, from the processes alone, or "":
+// any of them carries the fabric marker, a group size above one, or a
+// multi-node engine flag on its command line. Any process counts, since a
+// process renamed with setproctitle has lost its environ and its command
+// line.
+func nixlProcsSpanPods(procBase string, pids []int) string {
+	if procEnvSet(procBase, pids, fabricEnv, "1") {
+		return "the pod shares its GPU memory across nodes (" + fabricEnv + "=1)"
+	}
+	for _, pid := range pids {
+		env, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
+		for _, kv := range bytes.Split(env, []byte{0}) {
+			k, v, ok := bytes.Cut(kv, []byte("="))
+			if !ok || !slices.Contains(groupSizeEnvs, string(k)) {
+				continue
+			}
+			if n, err := strconv.Atoi(string(v)); err == nil && n > 1 {
+				return fmt.Sprintf("its pod is one of a group of %d (%s)", n, k)
+			}
+		}
+		cmd, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cmdline"))
+		if why := webhook.EngineSpansArg(strings.Split(string(cmd), "\x00")); why != "" {
+			return why
 		}
 	}
 	return ""
@@ -567,18 +620,25 @@ func nixlCaptureRefusal(on, opted bool, pod *corev1.Pod, err error) string {
 
 // pauseNIXLFor is pauseNIXL for the capture of the container whose init is
 // sessionHostPID, when its pod opted in (nixlOptIn). A refusal from the
-// pod (nixlCaptureRefusal), and a container nixl-pause does not handle
-// (nixlPauseLimit: ModelExpress in the pod, or an engine that spans nodes,
-// from the capture's session or the container's processes), are refused
-// here, before anything is paused, whether or not a preflight ran: a
-// capture requested through POST /v1/checkpoints runs none.
-func (a *Agent) pauseNIXLFor(ctx context.Context, optedIn bool, refusal, procBase string, sessionHostPID int, fabricSession string, rankNodes int, toolText string, hostPID int, pids []int, log *logrus.Entry) ([]int, error) {
+// pod (nixlCaptureRefusal), a container nixl-pause does not handle
+// (nixlPauseLimit: ModelExpress in the pod), and, outside a group
+// capture's session (fabricSession ""), an engine whose processes say it
+// spans pods (nixlAloneLimit), are refused here, before anything is
+// paused, whether or not a preflight ran: a capture requested through
+// POST /v1/checkpoints runs none.
+func (a *Agent) pauseNIXLFor(ctx context.Context, optedIn bool, refusal, procBase string, sessionHostPID int, fabricSession, toolText string, hostPID int, pids []int, log *logrus.Entry) ([]int, error) {
 	if refusal != "" {
 		return nil, fmt.Errorf("%w: %s", errNIXLPauseUnsupported, refusal)
 	}
 	if optedIn && gpushareNIXLSupported(toolText) {
-		if why := nixlPauseLimit(procBase, sessionPIDs(procBase, sessionHostPID), fabricSession, rankNodes); why != "" {
+		procs := sessionPIDs(procBase, sessionHostPID)
+		if why := nixlPauseLimit(procBase, procs); why != "" {
 			return nil, fmt.Errorf("%w: %s", errNIXLPauseUnsupported, why)
+		}
+		if fabricSession == "" {
+			if why := nixlProcsSpanPods(procBase, procs); why != "" {
+				return nil, fmt.Errorf("%w: %s", errNIXLPauseUnsupported, nixlAloneLimit(why))
+			}
 		}
 	}
 	return pauseNIXL(ctx, optedIn, toolText, hostPID, pids, log)

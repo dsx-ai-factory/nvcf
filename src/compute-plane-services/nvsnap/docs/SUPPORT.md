@@ -32,7 +32,7 @@ caches are captured, and the engine starts again with them.
 | One engine over several pods and nodes: LeaderWorkerSet, Grove, or a StatefulSet whose pods carry a multi-node flag | Works, on request | annotate the pods `nvsnap.io/criu-capture: "true"`, or match them with `agent.criuCaptureOptIn` |
 | Dynamo + vLLM over several nodes, with the instance's own etcd and NATS (Kimi K3.1 Pro) | Works, on request | as above |
 | Dynamo disaggregated serving: prefill and decode workers of one pod each, Kubernetes discovery, NIXL KV over RDMA, several prefill replicas | Works, on request | as above, plus `webhook.nixlPause.enabled` and `nvsnap.io/nixl-pause: "true"` on the workers |
-| Dynamo disaggregated serving with a decode engine over several nodes (wide expert parallelism) | Refused | in progress |
+| Dynamo disaggregated serving with a decode engine over several nodes (wide expert parallelism) | Not tested | as the row above; the NIXL pause reaches every worker of the engine, remote ones included |
 | Dynamo + TensorRT-LLM, aggregated, one worker pod with its etcd, NATS and frontend | Works, on request | annotate the pods `nvsnap.io/criu-capture: "true"` |
 | Several Dynamo workers sharing one etcd, NATS and frontend (etcd discovery) | Refused | |
 | Pods on `hostNetwork: true` | Refused | |
@@ -60,7 +60,6 @@ What to search the agent log for. Each refusal leaves the workload running.
 | A single-pod instance whose companions other replicas use | `which use the same companions` |
 | A pod whose configuration names its own namespace | `the pod names its own instance in its configuration` |
 | NIXL with ModelExpress in one pod | `NIXL KV and ModelExpress in one pod are not supported yet` |
-| NIXL in an engine that spans nodes | `nixl-pause is not supported for an engine that spans nodes yet` |
 | RDMA devices held outside NCCL (with no NIXL opt-in) | `holds RDMA devices ...: a checkpoint cannot save RDMA state` |
 | `hostNetwork: true` | `the pod runs on the node's network; it cannot be captured` |
 | Not the whole engine (more GPUs needed than the pods hold, or a multi-node flag on one pod) | `the instance is not the whole engine` |
@@ -102,7 +101,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | One engine over several pods | same file: `sts2` (TP 2, 2 nodes) and `sts8` (TP 8, 8 nodes) passed on containerd, failed on CRI-O | `captureOptedIn`, `internal/agent/criu_group.go`; `statefulSetRanks`, `internal/webhook/cache_volume.go` |
 | Dynamo + vLLM over several nodes (Kimi) | [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) | `DynamoRestorable`, `internal/webhook/dynamo.go` |
 | Dynamo disaggregated serving | [DISAGG-DGD-GB300-2026-11.md](results/DISAGG-DGD-GB300-2026-11.md); one prefill pod without Dynamo: [DISAGG-NIXL-GB300-2026-11-25.md](results/DISAGG-NIXL-GB300-2026-11-25.md) | `pauseNIXL`, `resumeRestoredNIXL`, `internal/agent/gpushare_nixl.go`; `internal/agent/identity_pool.go` |
-| Decode over several nodes, refused | none | `nixlSpansNodes`, `internal/agent/gpushare_nixl.go` |
+| Decode over several nodes (paused like one node; not tested on GPUs) | none | `pauseNIXLFor`, `nixlPauseLimit`, `internal/agent/gpushare_nixl.go`; test `TestDumpAroundSuspend_PausesNIXLAcrossNodes` |
 | Dynamo + TensorRT-LLM | [TRTLLM-GB300-2026-11.md](results/TRTLLM-GB300-2026-11.md) | |
 | Workers sharing an etcd, refused | none | `sharedCompanionsReason`, `replicasShareCompanions`, `internal/agent/grove_replicas.go` |
 | `hostNetwork`, refused | none, and no test covers the check | `dumpPIDNamespace`, `internal/agent/pidns_capture.go` |

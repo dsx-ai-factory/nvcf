@@ -1167,6 +1167,11 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		bases[i] = base
 		members[i] = &httpFabricMember{client: fabricHTTPClient, base: base, session: session, ns: m.Namespace, pod: m.PodName}
 	}
+	// Before any member is asked to checkpoint: a NIXL pause in the session
+	// reaches every worker of its engine (nixlSessionRefusal).
+	if why := nixlSessionRefusal(a.nixlPauseOn(), rankPods); why != "" {
+		return nil, fmt.Errorf("%w: %s", errNIXLPauseUnsupported, why)
+	}
 	// Companions have no GPU state: no fabric session, no vote. Only the
 	// GPU members take part in the fabric.
 	var fabric []fabricMember
