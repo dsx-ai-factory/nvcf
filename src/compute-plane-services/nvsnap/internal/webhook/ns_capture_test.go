@@ -224,6 +224,55 @@ func TestNSCaptureHoldsOnlyTheEdge(t *testing.T) {
 	}
 }
 
+// No selector configured: a Helm function's edge is the Service its
+// worker names in HELM_CHART_INFERENCE_SERVICE_NAME, whatever its labels.
+// Members admitted before the worker are held (edge not known yet).
+func TestNSCaptureEdgeFromWorkerService(t *testing.T) {
+	b := newNSBed(t)
+	b.m.NamespaceCapture.Config.EdgeServiceSelector = ""
+	b.labels["sr-a"] = nsFnLabels
+	b.svcs["sr-a"] = []corev1.Service{{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-a", Name: "dynamo-frontend",
+		Labels: map[string]string{"FUNCTION_ID": "fn-1"}},
+		Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}, ClusterIP: "172.20.0.9"}}}
+	pods := nsShapes[1].pods("sr-a", "1")
+	if early := b.admit(t, pods[len(pods)-1]); gates(early) != 1 {
+		t.Fatalf("before the worker: %v", early.Spec.ReadinessGates)
+	}
+	u := utilsPod("sr-a")
+	u.Spec.Containers[0].Env = append(u.Spec.Containers[0].Env, corev1.EnvVar{Name: "HELM_CHART_INFERENCE_SERVICE_NAME", Value: "dynamo-frontend"})
+	b.admit(t, u)
+	for _, p := range pods[:len(pods)-1] {
+		got := b.admit(t, p)
+		edge := p.Labels["app"] == "frontend"
+		if gates(got) != map[bool]int{true: 1, false: 0}[edge] {
+			t.Fatalf("%s (edge %v): readiness gates %v", got.GenerateName, edge, got.Spec.ReadinessGates)
+		}
+	}
+}
+
+// A container function: the worker names no Service, so the pod holding
+// it is the edge and other members are not held.
+func TestNSCaptureEdgeIsTheWorkerPod(t *testing.T) {
+	b := newNSBed(t)
+	b.m.NamespaceCapture.Config.EdgeServiceSelector = ""
+	b.labels["sr-a"] = nsFnLabels
+	var gpus []*corev1.Pod
+	for _, p := range nsShapes[0].pods("sr-a", "1") {
+		if nscapture.IsGPUPod(p) {
+			gpus = append(gpus, p)
+		}
+	}
+	if len(gpus) < 2 {
+		t.Fatal("shape needs two GPU pods")
+	}
+	if got := b.admit(t, withNSWorker(gpus[0])); gates(got) != 1 {
+		t.Fatalf("worker pod: %v", got.Spec.ReadinessGates)
+	}
+	if got := b.admit(t, gpus[1]); gates(got) != 0 {
+		t.Fatalf("other member: %v", got.Spec.ReadinessGates)
+	}
+}
+
 // No edge Service known: every member is held (edge-unknown).
 func TestNSCaptureUnknownEdgeHoldsEveryMember(t *testing.T) {
 	b := newNSBed(t)

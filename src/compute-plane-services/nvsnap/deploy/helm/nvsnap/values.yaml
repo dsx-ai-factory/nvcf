@@ -132,9 +132,11 @@ agent:
   # the controller kinds listed there, and patch on namespaces.
   namespaceCapture:
     enabled: false
-    # Label selector of the Services that front a function; the pods they
-    # select are its edge, the only pods held out of service until the
-    # capture. Empty: every member is held (edge-unknown).
+    # Override: label selector of the Services that front a function; the
+    # pods they select are its edge, the only pods held out of service
+    # until the capture. Empty: the edge is the Service the NVCF worker
+    # health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or
+    # INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.
     edgeServiceSelector: ""
     # Label selector of pods left out of a capture, besides the
     # nvsnap.io/exclude=true label and the platform's own pods.

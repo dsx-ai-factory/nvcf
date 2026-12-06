@@ -25,10 +25,14 @@ type Config struct {
 	IndexLabelKeys []string
 	// Exclude are the pods of a namespace that are never members.
 	Exclude ExcludeRules
-	// EdgeServiceSelector selects the Services whose pods are the
-	// namespace's edge: the pods traffic enters by. Empty: no edge is
-	// known, every member is held (edge-unknown).
+	// EdgeServiceSelector, when set, overrides how the edge is found: the
+	// pods of the Services it selects. Empty: the edge is the pods of the
+	// Service the NVCF worker health-checks (EdgeServiceEnv), or the pod
+	// of a worker that names none (a container function).
 	EdgeServiceSelector string
+	// EdgeServiceEnv are the worker container env vars that name the
+	// Service it health-checks, in order of preference.
+	EdgeServiceEnv []string
 	// ScaleResources maps a controller ("<group>/<Kind>", group empty for
 	// the core group) to its resource name, whose /scale subresource gives
 	// the controller's desired pods.
@@ -80,7 +84,8 @@ func DefaultConfig() Config {
 			"grove.io/podclique-pod-index",
 			"leaderworkerset.sigs.k8s.io/worker-index",
 		},
-		Exclude: DefaultExclude(),
+		Exclude:        DefaultExclude(),
+		EdgeServiceEnv: []string{"HELM_CHART_INFERENCE_SERVICE_NAME", "INFERENCE_SERVICE_NAME"},
 		ScaleResources: map[string]string{
 			"apps/StatefulSet":                         "statefulsets",
 			"apps/ReplicaSet":                          "replicasets",

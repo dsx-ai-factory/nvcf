@@ -335,7 +335,7 @@ func main() {
 	flag.BoolVar(&config.NamespaceCapture.Enabled, "namespace-capture", false,
 		"Capture and restore a function's namespace as one unit (namespace capture v2): every member pod, GPU or not, by slot. Replaces the per-instance group capture for function namespaces.")
 	flag.StringVar(&config.NamespaceCapture.EdgeServiceSelector, "namespace-capture-edge-service-selector", "",
-		"Label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: every member is held.")
+		"Override: label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: the Service the NVCF worker health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.")
 	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",
 		"Label selector of pods left out of a namespace capture, besides the nvsnap.io/exclude label and the platform's own pods.")
 	nsIndexLabels := flag.String("namespace-capture-index-labels", "",

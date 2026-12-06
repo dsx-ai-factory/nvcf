@@ -158,7 +158,9 @@ func (m *Mutator) nsRecord(ctx context.Context, pod *corev1.Pod, labels map[stri
 }
 
 // nsEdgeGate holds an edge pod out of service until the capture decides:
-// a pod the edge Services select, or any member when none is known.
+// a pod of the Service the NVCF worker health-checks, or the worker's own
+// pod when it names none (nscapture.Config.IsEdge), or any member when
+// the edge is not known yet.
 func (m *Mutator) nsEdgeGate(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) []PatchOp {
 	n := m.NamespaceCapture
 	if capturehold.HasGate(pod) {
@@ -171,7 +173,15 @@ func (m *Mutator) nsEdgeGate(ctx context.Context, pod *corev1.Pod, log *logrus.E
 			log.WithError(err).Warn("namespace capture: cannot list the namespace's Services; the pod is held as if at the edge")
 		}
 	}
-	if edge, known := n.Config.IsEdge(pod, svcs); known && !edge {
+	var pods []corev1.Pod
+	if n.Pods != nil {
+		var err error
+		if pods, err = n.Pods(ctx, pod.Namespace); err != nil {
+			log.WithError(err).Warn("namespace capture: cannot list the namespace's pods; the pod is held as if at the edge")
+			pods = nil
+		}
+	}
+	if edge, known := n.Config.IsEdge(pod, pods, svcs); known && !edge {
 		return nil
 	}
 	gate := corev1.PodReadinessGate{ConditionType: capturehold.Condition}

@@ -13,23 +13,92 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// EdgeServices are the Services of a namespace the configuration names as
-// the ones traffic enters by. None without a configured selector.
-func (c Config) EdgeServices(svcs []corev1.Service) []*corev1.Service {
-	if c.EdgeServiceSelector == "" {
-		return nil
+// edgeSource is where a namespace's edge comes from, in order: the
+// configured Service selector (an override); the Service the NVCF worker
+// health-checks, named in its container's env; the pod holding a worker
+// container that names none (a container function's worker checks
+// 127.0.0.1, its own pod). With none of them the edge is unknown.
+type edgeSource struct {
+	svcs       []*corev1.Service
+	workerPods map[string]bool // namespace/name of pods whose worker names no Service
+}
+
+func (e edgeSource) known() bool {
+	return len(e.svcs) > 0 || len(e.workerPods) > 0
+}
+
+func (e edgeSource) selects(p *corev1.Pod) bool {
+	if e.workerPods[p.Namespace+"/"+p.Name] {
+		return true
 	}
-	sel, err := labels.Parse(c.EdgeServiceSelector)
-	if err != nil {
-		return nil
-	}
-	var out []*corev1.Service
-	for i := range svcs {
-		if sel.Matches(labels.Set(svcs[i].Labels)) && len(svcs[i].Spec.Selector) > 0 {
-			out = append(out, &svcs[i])
+	for _, s := range e.svcs {
+		if selects(s, p) {
+			return true
 		}
 	}
-	return out
+	return false
+}
+
+// edgeOf finds the edge source of a namespace from its pods (all of them,
+// excluded ones too: a Helm function's worker is in its own utils pod)
+// and Services.
+func (c Config) edgeOf(pods []*corev1.Pod, svcs []corev1.Service) edgeSource {
+	var e edgeSource
+	if c.EdgeServiceSelector != "" {
+		sel, err := labels.Parse(c.EdgeServiceSelector)
+		if err != nil {
+			return e
+		}
+		for i := range svcs {
+			if sel.Matches(labels.Set(svcs[i].Labels)) && len(svcs[i].Spec.Selector) > 0 {
+				e.svcs = append(e.svcs, &svcs[i])
+			}
+		}
+		return e
+	}
+	names := map[string]bool{}
+	for _, p := range pods {
+		if p == nil || p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		name, ok := c.Exclude.WorkerContainer(p)
+		if !ok {
+			continue
+		}
+		if svc := c.workerService(p, name); svc != "" {
+			names[svc] = true
+			continue
+		}
+		if e.workerPods == nil {
+			e.workerPods = map[string]bool{}
+		}
+		e.workerPods[p.Namespace+"/"+p.Name] = true
+	}
+	for i := range svcs {
+		if names[svcs[i].Name] && len(svcs[i].Spec.Selector) > 0 {
+			e.svcs = append(e.svcs, &svcs[i])
+		}
+	}
+	return e
+}
+
+// workerService is the Service the worker container of p health-checks:
+// the value of the first of EdgeServiceEnv it sets. Empty when it sets
+// none.
+func (c Config) workerService(p *corev1.Pod, container string) string {
+	for _, ct := range p.Spec.Containers {
+		if ct.Name != container {
+			continue
+		}
+		for _, key := range c.EdgeServiceEnv {
+			for _, env := range ct.Env {
+				if env.Name == key && env.Value != "" {
+					return env.Value
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // selects reports whether Service s selects pod p.
@@ -40,34 +109,38 @@ func selects(s *corev1.Service, p *corev1.Pod) bool {
 	return labels.SelectorFromSet(s.Spec.Selector).Matches(labels.Set(p.Labels))
 }
 
-// IsEdge reports whether pod p (being admitted, or running) is an edge
-// pod: one an edge Service selects. known is false when the namespace has
-// no edge Service: then every pod that may be captured is held
-// (edge-unknown, today's behaviour).
-func (c Config) IsEdge(p *corev1.Pod, svcs []corev1.Service) (edge, known bool) {
-	es := c.EdgeServices(svcs)
-	if len(es) == 0 {
+// IsEdge reports whether pod p, being admitted, is an edge pod, given the
+// namespace's live pods and Services (p is counted among the pods). known
+// is false when the namespace has no edge source yet, or its worker names
+// a Service that does not exist yet: then every pod that may be captured
+// is held (edge-unknown).
+func (c Config) IsEdge(p *corev1.Pod, pods []corev1.Pod, svcs []corev1.Service) (edge, known bool) {
+	all := []*corev1.Pod{p}
+	for i := range pods {
+		if pods[i].Namespace == p.Namespace && pods[i].Name == p.Name {
+			continue
+		}
+		all = append(all, &pods[i])
+	}
+	e := c.edgeOf(all, svcs)
+	if !e.known() {
 		return false, false
 	}
-	for _, s := range es {
-		if selects(s, p) {
-			return true, true
-		}
-	}
-	return false, true
+	return e.selects(p), true
 }
 
-// Edge returns the members the edge Services select. known is false when
-// none does (no edge Service, or one that selects no member): every
+// Edge returns the members that are the edge. known is false when the
+// namespace has no edge source, or its source selects no member: every
 // member is the edge then.
-func (c Config) Edge(members []*corev1.Pod, svcs []corev1.Service) (edge []*corev1.Pod, known bool) {
-	es := c.EdgeServices(svcs)
+func (c Config) Edge(members []*corev1.Pod, pods []corev1.Pod, svcs []corev1.Service) (edge []*corev1.Pod, known bool) {
+	all := make([]*corev1.Pod, 0, len(pods))
+	for i := range pods {
+		all = append(all, &pods[i])
+	}
+	e := c.edgeOf(all, svcs)
 	for _, p := range members {
-		for _, s := range es {
-			if selects(s, p) {
-				edge = append(edge, p)
-				break
-			}
+		if e.selects(p) {
+			edge = append(edge, p)
 		}
 	}
 	if len(edge) == 0 {

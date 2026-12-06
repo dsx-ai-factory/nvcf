@@ -111,7 +111,7 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 	if err := uniqueIndexed(p.Members); err != nil {
 		return nil, err
 	}
-	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), svcs)
+	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), pods, svcs)
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
 	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods))
 	for _, m := range p.Members {

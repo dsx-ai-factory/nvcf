@@ -47,8 +47,9 @@ import (
 // NamespaceCaptureConfig is namespace capture v2's configuration.
 type NamespaceCaptureConfig struct {
 	Enabled bool
-	// EdgeServiceSelector selects the Services traffic enters a function
-	// namespace by; empty holds every member (edge-unknown).
+	// EdgeServiceSelector, when set, overrides the edge: the Services
+	// traffic enters a function namespace by. Empty: the Service the NVCF
+	// worker health-checks, or the worker's own pod.
 	EdgeServiceSelector string
 	// ExcludeSelector excludes more pods than the platform's own.
 	ExcludeSelector string

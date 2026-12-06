@@ -258,31 +258,123 @@ func TestOrderedStart(t *testing.T) {
 	}
 }
 
-func TestEdge(t *testing.T) {
-	c := DefaultConfig()
-	c.EdgeServiceSelector = "nvcf.nvidia.com/ingress=true"
-	pods := shapes[1].pods("sr-a", "1")
-	svcs := []corev1.Service{
-		{ObjectMeta: metav1.ObjectMeta{Name: "frontend", Labels: map[string]string{"nvcf.nvidia.com/ingress": "true"}},
+// helmUtils is a Helm function's utils pod: the NVCF worker, naming the
+// Service it health-checks in env key.
+func helmUtils(ns, key, svc string) corev1.Pod {
+	u := newPod(ns, "utils", warmSince(t0, true))
+	u.Spec.Containers[0].Name = "utils"
+	u.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}, {Name: key, Value: svc}}
+	return *u
+}
+
+// frontendServices are a Dynamo namespace's Services, with only the
+// generic labels NVCF puts on them.
+func frontendServices() []corev1.Service {
+	generic := map[string]string{"FUNCTION_ID": "fn-1"}
+	return []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Name: "dynamo-frontend", Labels: generic},
 			Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}, ClusterIP: "172.20.0.10"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "decode"}, Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "decode"}, ClusterIP: "172.20.0.11"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "dynamo-decode", Labels: generic},
+			Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "decode"}, ClusterIP: "172.20.0.11"}},
 	}
+}
+
+// A Helm (or operator) function: the edge is the pods of the Service the
+// worker health-checks, named in its env.
+func TestEdgeFromWorkerService(t *testing.T) {
+	c := DefaultConfig()
+	svcs := frontendServices()
+	for _, key := range []string{"HELM_CHART_INFERENCE_SERVICE_NAME", "INFERENCE_SERVICE_NAME"} {
+		t.Run(key, func(t *testing.T) {
+			pods := append(shapes[1].pods("sr-a", "1"), helmUtils("sr-a", key, "dynamo-frontend"))
+			p, err := c.Plan("sr-a", fnLabels, pods, svcs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !p.EdgeKnown || len(p.Edge) != 1 || !strings.Contains(p.Edge[0].Name, "frontend") {
+				t.Fatalf("edge %v known=%v", p.Edge, p.EdgeKnown)
+			}
+			if e, known := c.IsEdge(&pods[2], pods, svcs); e || !known {
+				t.Fatal("a decode pod is not the edge")
+			}
+			if e, known := c.IsEdge(&pods[0], pods, svcs); !e || !known {
+				t.Fatal("the frontend is the edge at admission")
+			}
+		})
+	}
+	t.Run("the worker is admitted later", func(t *testing.T) {
+		pods := shapes[1].pods("sr-a", "1")
+		if _, known := c.IsEdge(&pods[2], pods, svcs); known {
+			t.Fatal("no worker yet: edge unknown, the pod is held")
+		}
+		// The worker itself, being admitted, names the edge; it is not on it.
+		u := helmUtils("sr-a", "HELM_CHART_INFERENCE_SERVICE_NAME", "dynamo-frontend")
+		if e, known := c.IsEdge(&u, pods, svcs); e || !known {
+			t.Fatalf("utils admitted: edge=%v known=%v", e, known)
+		}
+	})
+	t.Run("the named Service does not exist yet", func(t *testing.T) {
+		pods := append(shapes[1].pods("sr-a", "1"), helmUtils("sr-a", "HELM_CHART_INFERENCE_SERVICE_NAME", "dynamo-frontend"))
+		if _, known := c.IsEdge(&pods[2], pods, svcs[1:]); known {
+			t.Fatal("named Service missing: edge unknown")
+		}
+		p, err := c.Plan("sr-a", fnLabels, pods, svcs[1:])
+		if err != nil || p.EdgeKnown || len(p.Edge) != 4 {
+			t.Fatalf("named Service missing: every member is the edge: %v %v %v", err, p.EdgeKnown, len(p.Edge))
+		}
+	})
+}
+
+// A container function: the worker sidecar names no Service (it checks
+// 127.0.0.1), so the edge is the pod that holds it.
+func TestEdgeContainerFunction(t *testing.T) {
+	c := DefaultConfig()
+	fe := newPod("sr-a", "fn-0", ownedBy("apps/v1", "StatefulSet", "fn"), gpu(8), label("apps.kubernetes.io/pod-index", "0"),
+		stamped(), warmSince(t0, true), withWorker())
+	other := newPod("sr-a", "fn-1", ownedBy("apps/v1", "StatefulSet", "fn"), gpu(8), label("apps.kubernetes.io/pod-index", "1"),
+		stamped(), warmSince(t0, true))
+	pods := deref(fe, other)
+	svcs := frontendServices()
 	p, err := c.Plan("sr-a", fnLabels, pods, svcs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.EdgeKnown || len(p.Edge) != 1 || !strings.Contains(p.Edge[0].Name, "frontend") {
+	if !p.EdgeKnown || len(p.Edge) != 1 || p.Edge[0].Name != "fn-0" {
 		t.Fatalf("edge %v known=%v", p.Edge, p.EdgeKnown)
 	}
-	if e, known := c.IsEdge(&pods[2], svcs); e || !known {
-		t.Fatal("a decode pod is not the edge")
+	if e, known := c.IsEdge(&pods[0], pods, svcs); !e || !known {
+		t.Fatal("the worker's pod is the edge at admission")
 	}
-	if e, known := c.IsEdge(&pods[0], svcs); !e || !known {
-		t.Fatal("the frontend is the edge at admission, by the Service's selector")
+	if e, known := c.IsEdge(&pods[1], pods, svcs); e || !known {
+		t.Fatal("a pod without the worker is not the edge")
+	}
+}
+
+// The configured selector overrides the worker's Service; with no worker
+// and no selector the edge is unknown.
+func TestEdgeOverride(t *testing.T) {
+	c := DefaultConfig()
+	c.EdgeServiceSelector = "nvcf.nvidia.com/ingress=true"
+	pods := append(shapes[1].pods("sr-a", "1"), helmUtils("sr-a", "HELM_CHART_INFERENCE_SERVICE_NAME", "dynamo-frontend"))
+	svcs := frontendServices()
+	svcs[1].Labels = map[string]string{"nvcf.nvidia.com/ingress": "true"}
+	p, err := c.Plan("sr-a", fnLabels, pods, svcs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.EdgeKnown || len(p.Edge) != 2 || !strings.Contains(p.Edge[0].Name, "decode") {
+		t.Fatalf("override: edge %v known=%v", p.Edge, p.EdgeKnown)
+	}
+	if e, known := c.IsEdge(&pods[0], pods, svcs); e || !known {
+		t.Fatal("override: the worker's Service is not used")
 	}
 	c.EdgeServiceSelector = ""
-	if _, known := c.IsEdge(&pods[0], svcs); known {
-		t.Fatal("no selector: edge unknown")
+	bare := shapes[1].pods("sr-a", "1")
+	if _, known := c.IsEdge(&bare[0], bare, svcs); known {
+		t.Fatal("no selector and no worker: edge unknown")
+	}
+	if p, _ := c.Plan("sr-a", fnLabels, bare, svcs); p.EdgeKnown || len(p.Edge) != 4 {
+		t.Fatal("no source: every member is the edge")
 	}
 }
 
