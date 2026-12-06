@@ -627,8 +627,14 @@ rollback.
     `abort` every node prints a `refused:` line and rolls back: `load`, the
     handle exchange, `remap`, then its launches stay held until every node
     has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
-    no node runs multicast work before another has bound it. The driver
-    must keep serving the exchange and sync-open after an `abort`. It sends
+    no node runs multicast work before another has bound it. Every node
+    takes part, even one with no process that has a control socket (it
+    released nothing): it writes an empty `DIR/out` and `DIR/resumed`, so
+    the driver's merge and open never wait on it. The driver
+    must keep serving the exchange and sync-open after an `abort`.
+    - A node whose `release` fails votes `<attempt> refuse -1 -2` at once
+      (no figures), so the driver aborts the other nodes instead of leaving
+      them to their deadline, and rolls back with them as on `abort`. It sends
     one verdict per attempt to every node and never changes it. (The agent
     does not drive the memory vote yet: this is the contract it must meet.)
     - Claiming a vote: the driver counts only a vote it has claimed, by

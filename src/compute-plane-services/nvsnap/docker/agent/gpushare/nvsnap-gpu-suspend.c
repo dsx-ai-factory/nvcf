@@ -1901,20 +1901,48 @@ static int memory_vote(const int *pids, int n, int attempt, double deadline, str
 /* After a memory vote's "abort": every node rolls back. Their resumes
  * re-bind multicast memory across the nodes, so this node's launches stay
  * held until every node has resumed (sync-open, DIR/resumed and DIR/o),
- * or memory_vote_ms. Returns 0 if the workload runs as before. A failure
- * prints the line the agent reads as a source left suspended (gpushare.go,
- * suspendRollbackFailed). */
-static int memory_rollback(const int *pids, int n, int shared)
+ * or memory_vote_ms. Every node writes its handle list (DIR/out) and its
+ * resumed marker, even one that released nothing (no process with a
+ * control socket: an empty list), as its resume after a checkpoint does:
+ * the driver merges every node's list before any node gets DIR/in, and
+ * opens only once every node has resumed, so a node that skipped them
+ * would leave its peers' rollback waiting with their launches held. Such
+ * a node's workload runs whatever the exchange does: its failure is the
+ * peers' (they wait for the list, bounded), not a rollback failure here.
+ * what names the failure ("suspend refused", "suspend failed"). Returns 0
+ * if the workload runs as before. A failure prints the line the agent
+ * reads as a source left suspended (gpushare.go, suspendRollbackFailed). */
+static int memory_rollback(const int *pids, int n, int shared, const char *what)
 {
-    int bad = 0;
     sync_gate = 1;
     sync_open_ms = memory_vote_ms;
-    if (shared && remap_all(pids, n) < 0) bad++;
-    else if (shared && open_synced(pids, n) < 0) bad++;
-    if (bad) fprintf(stderr, "suspend refused by the memory vote; suspend failed and so did the rollback: the "
-                     "workload may be stuck (errors above)\n");
-    else fprintf(stderr, "suspend refused; rolled back, the workload runs as before\n");
+    int r = remap_all(pids, n);
+    if (r >= 0) r = open_synced(pids, n);
+    int bad = shared && r < 0;
+    if (r < 0 && !shared)
+        fprintf(stderr, "no process here released GPU memory, so the workload runs; the handle exchange or "
+                "sync-open with the other nodes failed (above)\n");
+    if (bad) fprintf(stderr, "%s; suspend failed and so did the rollback: the "
+                     "workload may be stuck (errors above)\n", what);
+    else fprintf(stderr, "%s; rolled back, the workload runs as before\n", what);
     return bad ? -1 : 0;
+}
+
+/* A node that cannot take part in the memory vote (its "release" failed)
+ * votes "refuse" for attempt, with unknown figures, so that the driver
+ * aborts the others at once instead of leaving them to their deadline.
+ * Returns -1 if the vote cannot be written: the others then give up at
+ * their own deadline. */
+static int mvote_refuse(int attempt)
+{
+    char line[64];
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    snprintf(line, sizeof(line), "%d refuse -1 -2\n", attempt);
+    int r = dfd < 0 ? -1 : write_mvote(dfd, line);
+    if (dfd < 0) fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno));
+    if (dfd >= 0) close(dfd);
+    if (r < 0) fprintf(stderr, "cannot vote \"refuse\" (above); the other nodes give up at their own deadline\n");
+    return r;
 }
 
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
@@ -2001,7 +2029,14 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     if (store_dir) snprintf(release, sizeof(release), "release %s %s%s%s", store_dir, ckpt_dir,
                             cache_dir ? " " : "", cache_dir ? cache_dir : "");
     if (shared && ctl_all_par(pids, n, release) < 0) {
-        undo(pids, n, 0, shared);
+        if (memory_vote_ms) {
+            /* The other nodes have released and wait for this node's
+             * vote: refuse, so that they are aborted, and roll back with
+             * them (handle list and resumed marker), as on an abort. */
+            printf("release failed (above): voting refuse, so that every node of the session rolls back\n");
+            mvote_refuse(vote_attempt);
+            memory_rollback(pids, n, shared, "suspend failed");
+        } else undo(pids, n, 0, shared);
         goto out;
     }
     if (memory_vote_ms) {
@@ -2023,7 +2058,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             else if (v == 0) printf("refused: the memory vote was aborted: another node refused (its checkpoint would not "
                                     "fit in its host memory, or it had no verdict in time)\n");
             else printf("refused: no memory vote verdict by the deadline (%s)\n", mvote_why);
-            memory_rollback(pids, n, shared);
+            memory_rollback(pids, n, shared, "suspend refused");
             goto out;
         }
     } else if (memory_guard(pids, n) < 0) {

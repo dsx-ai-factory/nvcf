@@ -31,6 +31,11 @@ The test checks that
     be removed;
   * a failed rollback prints the line the agent reads as a source left
     suspended;
+  * every node takes part in a rollback, so that no peer waits for it: a
+    node whose processes have no control socket (nothing to release) still
+    writes its handle list (empty) and its resumed marker, and a node whose
+    "release" fails votes "refuse" (the others abort at once) and rolls back
+    with them;
   * a vote or verdict left in DIR by a previous suspend is removed first,
     also under a long directory path, and one that cannot be removed stops
     the suspend before anything is held;
@@ -57,6 +62,15 @@ from test_memory_guard import NVML  # noqa: E402
 from test_sync_open import CUDA_INC, RANK, SRC, STUB, write_atomic  # noqa: E402
 
 GIB = 1 << 30
+
+# A GPU process without libnvsnap_gpushare: no control socket.
+NOSOCK = r"""
+import ctypes, time
+ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
+print("ready", flush=True)
+while True:
+    time.sleep(0.05)
+"""
 
 
 class Driver(threading.Thread):
@@ -184,12 +198,15 @@ class MemoryVote(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def node(self, current=1 * GIB):
-        """A fake rank and its session directory: (pid, rank log, dir)."""
+    def node(self, current=1 * GIB, mode=None):
+        """A fake rank and its session directory: (pid, rank log, dir).
+        mode: the rank's (test_sync_open.RANK), or "nosock" for a process
+        with no control socket."""
         d = tempfile.mkdtemp(dir=self.tmp)
         log, fabric = os.path.join(d, "rank.log"), os.path.join(d, "fabric")
         os.mkdir(fabric)
-        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, log], stdout=subprocess.PIPE, text=True)
+        argv = ["-c", NOSOCK] if mode == "nosock" else ["-c", RANK, log] + ([mode] if mode else [])
+        p = subprocess.Popen([sys.executable, "-I", *argv], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
@@ -214,6 +231,7 @@ class MemoryVote(unittest.TestCase):
     def finish(self, procs, timeout=90):
         outs = []
         for p in procs:
+            self.addCleanup(p.kill)
             out, err = p.communicate(timeout=timeout)
             outs.append((p.returncode, out, err))
         return outs
@@ -301,6 +319,58 @@ class MemoryVote(unittest.TestCase):
         self.assertLess(max(held), min(opened))
         self.assertLess(took, 60, "a refusal must not wait out a timeout")
 
+    def read(self, node, name):
+        try:
+            with open(os.path.join(node[2], name)) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def test_a_node_without_a_control_socket_takes_part_in_the_rollback(self):
+        """Nothing released there, but its peers' rollback waits for its
+        handle list (DIR/out) and its resumed marker: it must write both."""
+        a, b = self.node(mode="nosock"), self.node()
+        driver = self.drive([a, b])
+        t0 = time.monotonic()
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024), self.suspend(b, 10240)], timeout=60)
+        took = time.monotonic() - t0
+        self.assertNotEqual(ra, 0, oa)
+        self.assertNotEqual(rb, 0, ob)
+        self.assertIn("refused: the memory vote was aborted: another node refused", oa)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", ob)
+        self.assertEqual(self.read(a, "out"), "")  # its handle list: empty
+        self.assertIsNotNone(self.read(a, "resumed"))
+        for out in (oa, ob):
+            self.assertNotIn("lock=", out)
+            self.assertIn("sync-open: every node resumed: launches let through", out)
+            self.assertNotIn("suspend failed and so did the rollback", out)
+        self.assertIsNotNone(driver.opened_at)
+        self.assertIn("remap", self.after_release(b))
+        self.assertLess(took, 30, "the peer must not wait out a timeout for this node")
+
+    def test_a_failed_release_votes_refuse_and_every_node_rolls_back(self):
+        """A node whose release fails never measures: it votes "refuse" at
+        once so that the driver aborts the others, and rolls back with them
+        (handle list and resumed marker), instead of leaving them to wait
+        out the vote."""
+        a, b = self.node(), self.node(mode="releasefails")
+        driver = self.drive([a, b])
+        t0 = time.monotonic()
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024), self.suspend(b, 1024)], timeout=90)
+        took = time.monotonic() - t0
+        self.assertNotEqual(ra, 0, oa)
+        self.assertNotEqual(rb, 0, ob)
+        self.assertEqual(self.vote_of(b), ["refuse", "-1", "-2"])
+        self.assertIn("refused: the memory vote was aborted", oa)
+        self.assertNotIn("neither checkpointed nor rolled back", oa)
+        for node, out in ((a, oa), (b, ob)):
+            self.assertNotIn("lock=", out)
+            self.assertIn("sync-open: every node resumed: launches let through", out)
+            self.assertNotIn("suspend failed and so did the rollback", out)
+            self.assertIn("remap", self.after_release(node))
+        self.assertIsNotNone(driver.opened_at)
+        self.assertLess(took, 30, "the peer must follow the failed node's \"refuse\", not its own deadline")
+
     def test_a_claimed_vote_goes_on_on_a_late_go(self):
         a = self.node()
         self.drive([a], delay=3.5)  # claims at once, decides after the node's 2 s deadline
@@ -378,6 +448,19 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
+
+    def test_a_failed_exchange_is_no_failed_rollback_where_nothing_was_released(self):
+        """A node with no control socket released nothing: its workload
+        runs whatever its exchange does, so the agent must not be told to
+        replace it."""
+        a = self.node(mode="nosock")
+        self.drive([a], break_exchange=True)
+        (r, out, err), = self.finish([self.suspend(a, 10240)])
+        self.assertNotEqual(r, 0, out)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
+        self.assertIn("no process here released GPU memory, so the workload runs", out)
+        self.assertIn("suspend refused; rolled back, the workload runs as before", out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
 
     def test_a_verdict_left_from_a_previous_suspend_is_removed(self):
         """A fabric directory with a long path (253 characters: DIR/md is
