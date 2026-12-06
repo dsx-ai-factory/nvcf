@@ -251,9 +251,9 @@ func configuration(key string, d, c map[string]string) Configuration {
 		}
 	}
 	reason := firstOf(d["reason"], d["lastRestoreFailure"], d["gpushareFailure"])
-	if reason == "" && cfg.State == StateStalled {
+	if cfg.State == StateStalled && d["lastStall"] != "" {
 		// A capture whose restores stalled MaxStalls times: the last
-		// stall is why it starts cold.
+		// stall is why it starts cold, not an earlier restore failure.
 		reason = d["lastStall"]
 	}
 	cfg.Reason = withEvidence(reasonSummary(reason), key, d)

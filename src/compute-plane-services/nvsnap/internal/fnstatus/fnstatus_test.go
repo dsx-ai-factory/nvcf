@@ -227,6 +227,13 @@ func TestConfiguration_StalledReasonIsTheLastStall(t *testing.T) {
 	if cfg.State != StateStalled || cfg.Reason != want {
 		t.Errorf("state %q reason %q, want %q and %q", cfg.State, cfg.Reason, StateStalled, want)
 	}
+	// An earlier restore failure on the record does not hide the stall.
+	d["lastRestoreFailure"], d["reason"] = "criu restore: exit status 1", "criu restore: exit status 1"
+	if cfg := configuration("k1", d, nil); cfg.Reason != want {
+		t.Errorf("with an earlier restore failure: reason %q, want %q", cfg.Reason, want)
+	}
+	delete(d, "lastRestoreFailure")
+	delete(d, "reason")
 	d["stalls"] = strconv.Itoa(MaxStalls - 1)
 	if cfg := configuration("k1", d, nil); cfg.State != StateComplete || cfg.Reason != "" {
 		t.Errorf("below the stall bound: state %q reason %q, want %q and none", cfg.State, cfg.Reason, StateComplete)

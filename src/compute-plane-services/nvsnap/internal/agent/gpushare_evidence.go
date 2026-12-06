@@ -306,7 +306,7 @@ func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *lo
 		return ""
 	}
 	lead := pods[0]
-	name, t, _ := lastFailure(lead)
+	name, t := failedTermination(lead)
 	if name == "" {
 		name = evidenceContainer(lead)
 	}
@@ -329,6 +329,29 @@ func withRestoreEvidence(evidence string, change func(map[string]string) bool) f
 		}
 		return recorded
 	}
+}
+
+// failedTermination is pod's GPU container and its last failed run's
+// termination (lastFailure's), whether or not pod is Ready now: a pod read
+// again for its evidence (currentPods) may have come back since it failed,
+// and its LastTerminationState still says how it failed. Nil when no run
+// of it failed.
+func failedTermination(pod *corev1.Pod) (string, *corev1.ContainerStateTerminated) {
+	name := gpuContainer(pod)
+	if name == "" {
+		return "", nil
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == name {
+			if cur := cs.State.Terminated; failedRun(cur) {
+				return name, cur
+			}
+			if last := cs.LastTerminationState.Terminated; failedRun(last) {
+				return name, last
+			}
+		}
+	}
+	return name, nil
 }
 
 // podEvidence reads the evidence of pod ns/name (podsFailureEvidence),

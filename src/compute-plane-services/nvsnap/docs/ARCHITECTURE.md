@@ -527,12 +527,16 @@ kept (`internal/agent/gpushare_evidence.go` `redactSecrets`).
 | The captured pod's model volume is missing at restore | The instance starts cold | `internal/webhook/model_volume.go` `placeholderModelPatches` |
 | An agent rollout during a capture | Captures do not start until every agent runs one revision; an agent that restarts mid-capture fails it (section 8) | `criu_group_guard.go` `agentsSettled`; `criu_group_recover.go` `recoverInterruptedCaptures` |
 
-Failure evidence: every failure a group record records also keeps, under its
-own key (`captureEvidence`, `gpushareEvidence`, `fallbackEvidence`,
+Failure evidence: a failed capture (`criu_group.go` `captureFailed`), a
+`gpushare-failed` mark and its clearing (`criu_fallback.go`), and a failed,
+not-run or faulty-GPU restore of a pod with a group record
+(`criu_auto_restore.go` `restore`, `restored_watch.go` `failRestored`) keep, under
+their own key (`captureEvidence`, `gpushareEvidence`, `fallbackEvidence`,
 `restoreEvidence`), JSON of at most 48 KiB that outlives the namespace and the
 agent: the lead pod's last failed termination (its status read again at the
-failure), probes, last 20 events, and the last 50 lines of up to 3 failed
-containers' logs, redacted (section 9). The reads run in parallel within one
+failure), probes, last 20 events, and the last 50 lines of up to 3 containers'
+logs, redacted (section 9). A preflight refusal (`recordRefusal`) and a
+capture whose agent restarted (`recoverInterruptedCaptures`) keep none. The reads run in parallel within one
 5 s budget before the failed pods are replaced. A restore of a pod without a
 group record keeps none. The NvsnapFunction's reason names the keys
 (`internal/fnstatus` `withEvidence`). Code: `internal/agent/gpushare_evidence.go`

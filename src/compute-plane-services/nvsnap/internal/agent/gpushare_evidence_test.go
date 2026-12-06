@@ -677,6 +677,36 @@ func TestCaptureFailed_ReadsTheLeadersCurrentStatus(t *testing.T) {
 	}
 }
 
+// A failed pod that is Ready again when its evidence is read (the
+// kubelet restarted it and it came up) keeps the failed run's
+// termination: the Ready guard of lastFailure is for startup failures, not
+// for evidence.
+func TestCaptureFailed_RefreshedReadyPodKeepsTheFailure(t *testing.T) {
+	c, _, leader := groupFixture(t)
+	var reads []string
+	c.a.podLogs = logsWithSecret(fakeSecret("hf_", "capturesecretcapturesecret04"), &reads)
+	ctx := context.Background()
+	gpu := gpuContainer(leader)
+	cur := leader.DeepCopy()
+	cur.Status.Phase = corev1.PodRunning
+	cur.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	cur.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: gpu, RestartCount: 1, Ready: true,
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "Error"}},
+		State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	if _, err := c.a.kubeClient.CoreV1().Pods("fn").UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]string{"state": criuGroupStateCapturing}
+	c.captureFailed(ctx, data, []*corev1.Pod{leader}, errors.New("checkpoint kimi-0: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
+	}
+	if e.RestartCount != 1 || !strings.Contains(e.LastState, "exit code 137") {
+		t.Errorf("restarts %d, last state %q: want the failed run's termination", e.RestartCount, e.LastState)
+	}
+}
+
 // Many failed members keep at most gpushareLogTailContainers tails: the
 // lead's GPU container, then members whose GPU container failed, before
 // members that did not.

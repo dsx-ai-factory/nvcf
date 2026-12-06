@@ -131,8 +131,10 @@ until its record is retired, 7 days after its last use. Failures of the workload
 
 ### Failure evidence on the record
 
-Every failure the group record (`nvsnap-system/nvsnap-criu-group-<key>`) records also keeps its evidence, which outlives
-the function's namespace and the agent's pod. The NvsnapFunction's `reason` ends with where it is, e.g.
+The failures in the table below keep their evidence on the group record (`nvsnap-system/nvsnap-criu-group-<key>`),
+which outlives the function's namespace and the agent's pod. Two failures keep none, as nothing failed in a pod: a
+capture the preflight refused (`criu_group.go` `recordRefusal`) and one whose capturing agent restarted
+(`criu_group_recover.go` `recoverInterruptedCaptures`). The NvsnapFunction's `reason` ends with where it is, e.g.
 `(evidence: nvsnap-criu-group-<key> restoreEvidence)`.
 
 | Key | Written when |
@@ -143,13 +145,18 @@ the function's namespace and the agent's pod. The NvsnapFunction's `reason` ends
 | `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU, of a pod with a group record (a group's, a single-rank group's included); a restore of a checkpoint without one (no `nvsnap.io/criu-group` annotation) has no record to keep it on, and leaves only the agent's log |
 
 `restoreEvidence` is the last such restore's only: a later one, a stall included, replaces it, and a restore that
-serves afterwards leaves it in place. Read it with the record's `lastRestoreFailure`, `lastStall` or `reason` and their
-times, not as the state of the capture now.
+serves afterwards leaves it in place. A restore whose pod is gone before its evidence is read records its failure with no
+evidence, and the earlier restore's `restoreEvidence` stays: compare the evidence's `pod` and its events' times with the
+record's `lastRestoreFailure`, `lastStall` or `reason` before taking it for the last failure, never as the state of the
+capture now.
 
 Each is JSON of at most 48 KiB: the lead pod's last failed termination, its probes and its last 20 events (Kyverno
 `PolicyViolation` events left out and counted in `policyEventsDropped`), and `logTails`: the last 50 lines (at most
-8 KiB) of up to 3 containers' failed runs, the lead's GPU container first, then other pods' that failed. A log that
-could not be read leaves its `error`. Secrets and tokens of known shapes in the log lines, the termination message and
+8 KiB) of up to 3 containers: the lead's GPU container always (failed or not), then containers that failed (other pods'
+GPU containers, then the lead's others), then other pods' GPU containers. Each tail's `run` says which run it is:
+`previous` (the failed run, when the container restarted) or `current` (the running or terminated run, read when the
+previous run's log is empty or unreadable). A `current` tail of a container that is running again is its new run, not
+the failure. A log that could not be read leaves its `error`. Secrets and tokens of known shapes in the log lines, the termination message and
 the events are `[REDACTED]` (`redactSecrets`, `internal/agent/gpushare_evidence.go`); a credential of another shape is
 kept as the workload printed it. Anyone who can read ConfigMaps in `nvsnap-system` can read this workload text: look
 through it before sharing it outside. All of one failure's reads run
