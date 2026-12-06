@@ -147,6 +147,9 @@ struct vctx {
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
+    /* The device's GIDs now, as the provider lists them (on_dev): read
+     * when first needed after each open (devg_gen == gen + 1). */
+    union ibv_gid *devg; int n_devg; unsigned devg_gen;
     /* Keys and queue pair numbers are unique on one device only. */
     struct u32map lkeys;    /* NCCL's lkey -> real lkey */
     struct u32map qpn_v;    /* real qpn -> NCCL's qpn */
@@ -339,20 +342,65 @@ static int rport_find(const union ibv_gid *gid, int lid)
 
 /* The numbers a peer translates when they come from this process's ports:
  * the old (visible) queue pair numbers and rkeys of every process on them,
- * from the last exchange (ibvq/ibvi/ibvk rows under one of this process's
- * GIDs), and from earlier ones while a peer may still translate them.
- * A queue pair or registration made after a restore keeps its real number
- * as its visible one, so it must not get one of these: a peer would map it
- * to another object (the wrong queue pair, the wrong buffer). Read and
+ * from the last exchange (ibvq/ibvi/ibvk rows), and from earlier ones while
+ * a peer may still translate them. A queue pair or registration made after
+ * a restore keeps its real number as its visible one, so it must not get
+ * one of these: a peer would map it to another object (the wrong queue
+ * pair, the wrong buffer). Kept per GID the rows came under (old, and the
+ * port row's new one), and checked against the GIDs of the device the new
+ * object is on when it is made: a process may read its GID only after the
+ * exchange (an in-place restore of one that had not used it yet). Read and
  * written under omu. */
-static struct u32map avoid_q, avoid_k;
+struct avoid_set { union ibv_gid old, cur; struct u32map q, k; };
+static struct avoid_set *avoid; static int n_avoid;
+
+static int map_get(const struct u32map *m, uint32_t k, uint32_t *v);
+static void map_free(struct u32map *m);
+
+static int gid_zero(const union ibv_gid *g) { return !memcmp(g->raw, (uint8_t[16]){ 0 }, 16); }
+
+/* omu held. Whether g is a GID of c's device: one NCCL read (old or now),
+ * or one the provider lists now. */
+static int on_dev(struct vctx *c, const union ibv_gid *g)
+{
+    for (int i = 0; i < c->n_gids; i++)
+        if (!memcmp(c->gids[i].old.raw, g->raw, 16) || !memcmp(c->gids[i].cur.raw, g->raw, 16)) return 1;
+    if (!c->real) return 0;
+    if (c->devg_gen != c->gen + 1) {
+        c->n_devg = 0;
+        int maxp = 1;
+        for (int i = 0; i < c->n_ports; i++) if (c->ports[i].port > maxp) maxp = c->ports[i].port;
+        for (int pt = 1; pt <= maxp; pt++)
+            for (int i = 0; i < 256; i++) {
+                union ibv_gid x;
+                if (R.query_gid(c->real, pt, i, &x)) break;
+                if (gid_zero(&x)) continue;
+                union ibv_gid *t = realloc(c->devg, (c->n_devg + 1) * sizeof(*t));
+                if (!t) break;
+                c->devg = t;
+                c->devg[c->n_devg++] = x;
+            }
+        c->devg_gen = c->gen + 1;
+    }
+    for (int i = 0; i < c->n_devg; i++) if (!memcmp(c->devg[i].raw, g->raw, 16)) return 1;
+    return 0;
+}
+
+/* omu held. Whether a number in set s's q or k (kind) is n, from c's device. */
+static int avoid_hit(struct vctx *c, int kind, uint32_t n)
+{
+    uint32_t v;
+    for (int i = 0; i < n_avoid; i++)
+        if (!map_get(kind ? &avoid[i].k : &avoid[i].q, n, &v) && (on_dev(c, &avoid[i].old) || on_dev(c, &avoid[i].cur)))
+            return 1;
+    return 0;
+}
 
 /* omu held. Whether n may not be the number of a new queue pair on c:
  * an old number peers translate, or the visible number of a live one. */
 static int qpn_taken(struct vctx *c, uint32_t n)
 {
-    uint32_t v;
-    if (!map_get(&avoid_q, n, &v)) return 1;
+    if (avoid_hit(c, 0, n)) return 1;
     for (int i = 0; i < n_qps; i++) if (qps[i]->pd->c == c && qps[i]->v.qp_num == n) return 1;
     return 0;
 }
@@ -360,8 +408,7 @@ static int qpn_taken(struct vctx *c, uint32_t n)
 /* omu held. The same for the rkey of a new registration on c. */
 static int rkey_taken(struct vctx *c, uint32_t k)
 {
-    uint32_t v;
-    if (!map_get(&avoid_k, k, &v)) return 1;
+    if (avoid_hit(c, 1, k)) return 1;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->pd->c == c && mrs[i]->v.rkey == k) return 1;
     return 0;
 }
@@ -439,7 +486,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     int r = c->real ? R.close_device(c->real) : 0;
     leave();
     if (c->wake >= 0) close(c->wake);
-    free(c->gids); free(c->ports); free(c);
+    free(c->gids); free(c->ports); free(c->devg); free(c);
     return r;
 }
 
@@ -2007,62 +2054,77 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
     return 0;
 }
 
-/* omu held. Whether g is the old (visible) GID of one of this process's
- * ports, as NCCL read it. */
-static int own_gid(const union ibv_gid *g)
+/* omu held. The set for old GID g in t (made if missing). */
+static struct avoid_set *avoid_get(struct avoid_set **t, int *nt, const union ibv_gid *g)
 {
-    for (int i = 0; i < n_ctxs; i++)
-        for (int j = 0; j < ctxs[i]->n_gids; j++)
-            if (!memcmp(ctxs[i]->gids[j].old.raw, g->raw, 16)) return 1;
-    return 0;
+    for (int i = 0; i < *nt; i++) if (!memcmp((*t)[i].old.raw, g->raw, 16)) return &(*t)[i];
+    struct avoid_set x = { .old = *g, .cur = *g };
+    PUSHP(*t, *nt, x);
+    return &(*t)[*nt - 1];
 }
 
-/* omu held. Into q and k, from the exchange at path: the old numbers of
- * the queue pair and key rows under this process's GIDs. Every connect
- * reads them, also one with nothing to reconnect (another process on the
- * same port may have had numbers the provider now hands this one). -1
- * (q and k freed) when the exchange cannot be read whole, or a verbs row
+static void avoid_free(struct avoid_set *t, int nt)
+{
+    for (int i = 0; i < nt; i++) map_free(&t[i].q), map_free(&t[i].k);
+    free(t);
+}
+
+/* omu held. Into *t, from the exchange at path: the old numbers of the
+ * queue pair and key rows, per GID, with the port row's new GID. Every
+ * connect reads them, also one with nothing to reconnect (another process
+ * on the same port may have had numbers the provider now hands this one).
+ * -1 (*t freed) when the exchange cannot be read whole, or a verbs row
  * does not parse: the connect keeps what it had (avoid_take). */
-static int avoid_read(const char *path, struct u32map *q, struct u32map *k)
+static int avoid_read(const char *path, struct avoid_set **t, int *nt)
 {
     FILE *fp = path ? fopen(path, "re") : NULL;
     char line[400], w1[160], w2[160];
     int bad = !fp, cont = 0;
+    *t = NULL, *nt = 0;
     while (fp && !bad && fgets(line, sizeof(line), fp)) {
         int whole = strchr(line, '\n') || feof(fp), skip = cont;
         cont = !whole;
         char *row = line + strspn(line, " \t");
-        if (skip || (strncmp(row, "ibvq:", 5) && strncmp(row, "ibvi:", 5) && strncmp(row, "ibvk:", 5))) continue;
+        if (skip || (strncmp(row, "ibvq:", 5) && strncmp(row, "ibvi:", 5) && strncmp(row, "ibvk:", 5) &&
+                     strncmp(row, "ibvp:", 5)))
+            continue;
         row[strcspn(row, "\n")] = 0;
         union ibv_gid g, ng;
         uint32_t x = 0, y = 0, tok = 0;
         if (!whole || row_parse(row, w1, w2, &g, &x, &tok, &ng, &y)) bad = 1;
-        else if (own_gid(&g)) map_put_staged(row[3] == 'k' ? k : q, x, 1);
+        else if (row[3] == 'p') avoid_get(t, nt, &g)->cur = ng;
+        else {
+            struct avoid_set *a = avoid_get(t, nt, &g);
+            map_put_staged(row[3] == 'k' ? &a->k : &a->q, x, 1);
+        }
     }
     if (fp && ferror(fp)) bad = 1;
     if (fp) fclose(fp);
-    if (bad) map_free(q), map_free(k);
+    if (bad) avoid_free(*t, *nt), *t = NULL, *nt = 0;
     return bad ? -1 : 0;
 }
 
-/* omu held. The numbers read (avoid_read; ok 0 when it could) become
- * avoid_q and avoid_k: in place of the last ones when this connect
- * published a new peer table (peers translate from this exchange), else
- * added to them, as a peer may still translate from an earlier one. An
- * unreadable exchange changes nothing. q and k are freed. */
-static void avoid_take(int ok, int published, struct u32map *q, struct u32map *k)
+/* omu held. The sets read (avoid_read; ok 0 when it could) become avoid:
+ * in place of the last ones when this connect published a new peer table
+ * (peers translate from this exchange), else added to them, as a peer may
+ * still translate from an earlier one. An unreadable exchange changes
+ * nothing. t is freed. */
+static void avoid_take(int ok, int published, struct avoid_set *t, int nt)
 {
     if (ok && published) {
-        map_free(&avoid_q), map_free(&avoid_k);
-        avoid_q = *q, avoid_k = *k;
-        q->t = k->t = NULL;
+        avoid_free(avoid, n_avoid);
+        avoid = t, n_avoid = nt;
         return;
     }
-    struct u32map *from[2] = { q, k }, *to[2] = { &avoid_q, &avoid_k };
-    for (int m = 0; ok && m < 2; m++)
-        for (int i = 0; from[m]->t && i < from[m]->t->cap; i++)
-            if (from[m]->t->k[i] != 0xffffffff) map_put_staged(to[m], from[m]->t->k[i], 1);
-    map_free(q), map_free(k);
+    for (int i = 0; ok && i < nt; i++) {
+        struct avoid_set *a = avoid_get(&avoid, &n_avoid, &t[i].old);
+        if (memcmp(t[i].cur.raw, t[i].old.raw, 16)) a->cur = t[i].cur;
+        struct u32map *from[2] = { &t[i].q, &t[i].k }, *to[2] = { &a->q, &a->k };
+        for (int m = 0; m < 2; m++)
+            for (int j = 0; from[m]->t && j < from[m]->t->cap; j++)
+                if (from[m]->t->k[j] != 0xffffffff) map_put_staged(to[m], from[m]->t->k[j], 1);
+    }
+    avoid_free(t, nt);
 }
 
 /* Read every process's lines, then bring each queue pair to RTR and RTS
@@ -2078,8 +2140,9 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
                               __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) && now_s() - t0 < 2;)
         usleep(1000);
     pthread_mutex_lock(&omu);
-    struct u32map nq_avoid = { 0 }, nk_avoid = { 0 };
-    int avoid_ok = !avoid_read(path, &nq_avoid, &nk_avoid);
+    struct avoid_set *n_av = NULL;
+    int nn_av = 0;
+    int avoid_ok = !avoid_read(path, &n_av, &nn_av);
     int want = 0;
     int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !__atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
     int reading = 0;  /* live queue pairs that translate through the current peer table */
@@ -2089,7 +2152,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * NCCL makes after the restore translate through it); otherwise the
      * mapping is left alone. */
     if (!want && (!held || reading)) {
-        avoid_take(avoid_ok, 0, &nq_avoid, &nk_avoid);
+        avoid_take(avoid_ok, 0, n_av, nn_av);
         pthread_mutex_unlock(&omu);
         snprintf(reply, n, "ok reconnected 0 queue pair(s)");
         return 0;
@@ -2098,7 +2161,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * held, with none in progress (nvsnap_ibv_open keeps them held while a
      * queue pair waits here). */
     if (!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
-        avoid_take(avoid_ok, 0, &nq_avoid, &nk_avoid);
+        avoid_take(avoid_ok, 0, n_av, nn_av);
         pthread_mutex_unlock(&omu);
         snprintf(reply, n, "err NCCL's verbs calls are not held (or one is in progress): cannot reconnect %d queue pair(s)",
                  want);
@@ -2179,7 +2242,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         hex16(&rports[i].old, who + 5);
         if (rports[i].port && port_keys_ok(i, who, reply, n)) bad = 1;
     }
-    avoid_take(avoid_ok, !bad, &nq_avoid, &nk_avoid);
+    avoid_take(avoid_ok, !bad, n_av, nn_av);
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
     int n_gone = bad ? n_rports : n_keep;
     if (bad) rports = keep, n_rports = n_keep;

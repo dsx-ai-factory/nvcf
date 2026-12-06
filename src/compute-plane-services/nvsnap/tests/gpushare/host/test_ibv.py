@@ -911,6 +911,37 @@ int main(int argc, char **argv)
                !memcmp(buf + 32, "ping", 4), qc->qp_num != old_qa && qc->qp_num != qb->qp_num && qc->qp_num != qd->qp_num);
         return 0;
     }
+    if (!strcmp(c, "firstgid")) {
+        /* In place: this process has the NIC open but had read no GID when
+         * the exchange came; another process on the port (token 77) had
+         * queue pair 4242 and rkey 424242, which peers translate to it.
+         * This process then reads its GID and makes its first objects, and
+         * the provider offers it those numbers. */
+        up(0);
+        union ibv_gid gid;
+        if (R.query_gid(((struct vctx *)ctx)->real, 1, 3, &gid)) return printf("no gid\n"), 1;  /* not through the library */
+        char hex[33], path[] = "/tmp/ibvmapXXXXXX";
+        hex16(&gid, hex);
+        FILE *f = fdopen(mkstemp(path), "w");
+        fprintf(f, "ibvp:%s:1 %s:1\nibvn:%s:77 1\nibvk:%s:424242 5\nibvq:%s:4242:77 6\n", hex, hex, hex, hex, hex);
+        fclose(f);
+        int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
+        unlink(path);
+        if (r) return printf("connect: %s\n", rep), 1;
+        union ibv_gid seen;
+        ibv_query_gid(ctx, 1, 3, &seen);  /* NCCL reads it now */
+        pd = ibv_alloc_pd(ctx);
+        cq = ibv_create_cq(ctx, 64, NULL, NULL, 0);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        fake_next_qpn(4242);
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        fake_next_rkey(424242);
+        static char b3[64];
+        struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        return 0;
+    }
     if (!strcmp(c, "othercollide")) {
         /* Another process on this port (token 77) had queue pair 4242 and
          * rkey 424242 before the restore; the exchange says so. After it,
@@ -2118,6 +2149,11 @@ class Ibv(unittest.TestCase):
         out = self.probe("othercollide")
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
                          "a queue pair or registration got a number another process on the port had before the restore")
+
+    def test_first_objects_after_an_in_place_restore_avoid_another_process_numbers(self):
+        out = self.probe("firstgid")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                         "a process that read its GID after the exchange got numbers peers translate to another process")
 
     def test_rollback_after_a_restore_keeps_avoiding_numbers_peers_translate(self):
         out = self.probe("othercollide", "rollback")

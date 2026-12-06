@@ -537,8 +537,12 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     get one of them: a peer would map it to another process's queue pair
     or buffer.
     - At every `remap`, the library records the old queue pair numbers
-      and rkeys of the exchange's rows under its own GIDs, from every
-      process on those ports. They replace the recorded ones only when
+      and rkeys of the exchange's rows, per GID (the old one and the port
+      row's new one), from every process. A new object avoids the numbers
+      recorded under a GID of its own device: one NCCL read, or one the
+      provider lists when the object is made, so a process that reads its
+      GID only after the `remap` (an in-place restore) avoids them too.
+      They replace the recorded ones only when
       the `remap` publishes a new peer table; otherwise they are added
       to them. An exchange that cannot be read whole, or has a row that
       does not parse, changes nothing (a rollback `remap` keeps them).
