@@ -1019,6 +1019,20 @@ func TestCaptureGroup_NamespaceGroupScaledUpBeforeTheNewPodExists(t *testing.T) 
 					return false, nil, nil
 				})
 			}
+			// Every pod the capture marks as being captured. A scaling
+			// seen during warmup stops the capture before the hold
+			// (the pre-hold check): no pod is marked, not even for a
+			// moment.
+			var markedMu sync.Mutex
+			var marked []string
+			b.kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if pa, ok := act.(k8stesting.PatchAction); ok && strings.Contains(string(pa.GetPatch()), capturehold.CapturingReason) {
+					markedMu.Lock()
+					marked = append(marked, pa.GetName())
+					markedMu.Unlock()
+				}
+				return false, nil, nil
+			})
 			retry := b.c.captureGroup(context.Background(), podNamed(pods, dsDecodeLdr+"-0"), "function-version/fv-"+ns, 4)
 			if !retry || len(b.records(t)) != 0 || !strings.Contains(b.logs.String(), "wants another number of pods") {
 				t.Errorf("retry %v, records %v; want tried again, no record, the change logged; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
@@ -1031,6 +1045,9 @@ func TestCaptureGroup_NamespaceGroupScaledUpBeforeTheNewPodExists(t *testing.T) 
 				if cond := capturehold.Get(&list.Items[i]); cond != nil && cond.Reason == capturehold.CapturingReason {
 					t.Errorf("pod %s is left marked as being captured for a namespace missing a rank", list.Items[i].Name)
 				}
+			}
+			if during == "warmup" && len(marked) > 0 {
+				t.Errorf("pods %v were marked as being captured; a scaling seen during warmup stops the capture before the hold", marked)
 			}
 		})
 	}
