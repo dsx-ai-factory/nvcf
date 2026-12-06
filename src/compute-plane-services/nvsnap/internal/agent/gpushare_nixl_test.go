@@ -320,7 +320,8 @@ func TestGPUShareInfo_NIXLRoundTrip(t *testing.T) {
 }
 
 // Any process of the container says the engine spans nodes: the fabric
-// marker, a group size above one, a multi-node engine flag, or a capture
+// marker for any reason but an IMEX claim (no reason counts), a group
+// size above one, a multi-node engine flag, or a capture
 // that joins a multi-node session. A single-pod group, or an engine
 // started without such a flag, does not.
 func TestNIXLSpansNodes(t *testing.T) {
@@ -333,7 +334,15 @@ func TestNIXLSpansNodes(t *testing.T) {
 		spans   bool
 	}{
 		{"single node", []string{"PATH=/bin"}, []string{"vllm", "serve", "m"}, "", 0, false},
-		{"fabric marker", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, nil, "", 0, true},
+		{"fabric marker, no reason (an older webhook's pod)", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, nil, "", 0, true},
+		{"fabric kept for an IMEX claim", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim"}, nil, "", 0, false},
+		{"fabric for an engine spanning pods", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=spans-pods"}, nil, "", 0, true},
+		{"fabric annotated", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=annotation"}, nil, "", 0, true},
+		{"fabric, an unknown reason", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=other"}, nil, "", 0, true},
+		{"fabric kept for an IMEX claim, in a group of two", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim", "LWS_GROUP_SIZE=2"}, nil, "", 0, true},
+		{"fabric kept for an IMEX claim, multi-node flag", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim"}, []string{"vllm", "serve", "m", "--nnodes", "2"}, "", 0, true},
+		{"fabric kept for an IMEX claim, session on two nodes", []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim"}, nil, "s1", 2, true},
+		{"reason without fabric", []string{"NVSNAP_GPUSHARE_FABRIC_REASON=spans-pods"}, nil, "", 0, false},
 		{"leader-worker group", []string{"LWS_GROUP_SIZE=2"}, nil, "", 0, true},
 		{"group of one", []string{"LWS_GROUP_SIZE=1", "GROVE_PCSG_TEMPLATE_NUM_PODS=1"}, nil, "", 0, false},
 		{"scaling group", []string{"GROVE_PCSG_TEMPLATE_NUM_PODS=3"}, nil, "", 0, true},
@@ -769,6 +778,9 @@ func TestReleaseFindings_OptInFromThePod(t *testing.T) {
 		{"admitted without the env", true, nixlPod(true, false), nil, preflightBlock, "admitted without"},
 		{"switch off", false, nixlPod(true, true), nil, preflightBlock, "does not enable"},
 		{"spans nodes", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1"}, preflightBlock, "spans nodes"},
+		{"fabric for an engine spanning pods", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=spans-pods"}, preflightBlock, "spans nodes"},
+		{"fabric kept for an IMEX claim", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim"}, preflightInfo, ""},
+		{"fabric kept for an IMEX claim, group of two", true, nixlPod(true, true), []string{"NVSNAP_GPUSHARE_FABRIC=1", "NVSNAP_GPUSHARE_FABRIC_REASON=imex-claim", "LWS_GROUP_SIZE=2"}, preflightBlock, "spans nodes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, rdma := retitledSession(t, tc.env)
