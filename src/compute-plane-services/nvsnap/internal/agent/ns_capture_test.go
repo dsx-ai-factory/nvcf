@@ -240,3 +240,47 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 		t.Fatal("a record without the v2 schema was read as one")
 	}
 }
+
+// The capture mark is NVCA's routing gate (nvca pkg/nvca/nvsnap
+// capture_in_progress.go EvaluateCaptureInProgress): its value must parse
+// as RFC3339, be at most 2 minutes ahead and no older than NVCA's bound,
+// or NVCA ignores it. It is removed when the capture ends.
+func TestCaptureMarkIsWhatNVCAReads(t *testing.T) {
+	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-mark"}})
+	a := newTestAgent(t, t.TempDir())
+	a.kubeClient = kc
+	e := &nsEngine{n: &nsCapture{a: a}, log: logrus.NewEntry(logrus.New())}
+	ctx := context.Background()
+	if err := e.MarkNamespace(ctx, "sr-mark", true); err != nil {
+		t.Fatal(err)
+	}
+	ns, _ := kc.CoreV1().Namespaces().Get(ctx, "sr-mark", metav1.GetOptions{})
+	v, ok := ns.Annotations[nscapture.CaptureInProgressAnnotation]
+	started, err := time.Parse(time.RFC3339, strings.TrimSpace(v))
+	if !ok || err != nil {
+		t.Fatalf("mark %q: not RFC3339 (%v); NVCA treats it as invalid and ignores the gate", v, err)
+	}
+	age := time.Since(started)
+	if age < -2*time.Minute || age > nvcaCaptureMarkMaxAge {
+		t.Fatalf("mark %s is %s old: outside NVCA's window", v, age)
+	}
+	if err := e.MarkNamespace(ctx, "sr-mark", false); err != nil {
+		t.Fatal(err)
+	}
+	ns, _ = kc.CoreV1().Namespaces().Get(ctx, "sr-mark", metav1.GetOptions{})
+	if _, ok := ns.Annotations[nscapture.CaptureInProgressAnnotation]; ok {
+		t.Fatalf("mark left after the capture: %v", ns.Annotations)
+	}
+}
+
+// NVCA keeps a marked instance out of Running for at most
+// criuGroupCaptureTimeout plus a 10 minute margin (70 minutes). A capture
+// that may run longer would be routed to while frozen.
+func TestCaptureTimeoutFitsNVCABound(t *testing.T) {
+	if nsCaptureTimeout+10*time.Minute > nvcaCaptureMarkMaxAge {
+		t.Fatalf("nsCaptureTimeout %s + 10m exceeds NVCA's marker bound %s: change both together", nsCaptureTimeout, nvcaCaptureMarkMaxAge)
+	}
+	if nvcaCaptureMarkMaxAge != 70*time.Minute {
+		t.Fatalf("NVCA's bound is 70m (criuGroupCaptureTimeout 60m + 10m); here %s", nvcaCaptureMarkMaxAge)
+	}
+}

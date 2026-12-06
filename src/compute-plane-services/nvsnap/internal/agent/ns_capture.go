@@ -378,10 +378,15 @@ func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture
 	return out, nil
 }
 
+// MarkNamespace sets the capture mark to the time the capture starts
+// (RFC3339, UTC), the value NVCA's routing gate reads, or removes it (a
+// merge-patch null) when the capture ends, whatever its outcome
+// (Capturer.Attempt defers the removal). NVCA honours a mark for
+// nvcaCaptureMarkMaxAge.
 func (e *nsEngine) MarkNamespace(ctx context.Context, ns string, on bool) error {
 	var v any
 	if on {
-		v = "true"
+		v = time.Now().UTC().Format(time.RFC3339)
 	}
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{nscapture.CaptureInProgressAnnotation: v}}})
 	if err != nil {
@@ -413,6 +418,15 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
 var nsCaptureTimeout = criuGroupCaptureTimeout
+
+// nvcaCaptureMarkMaxAge is how long NVCA honours the capture mark
+// (nscapture.CaptureInProgressAnnotation) before it treats it as stale:
+// criuGroupCaptureTimeout (60m) plus a 10m margin, configured on NVCA's
+// side (nvca pkg/nvca/nvsnap capture_in_progress.go,
+// EvaluateCaptureInProgress maxAge). A change to nsCaptureTimeout or
+// criuGroupCaptureTimeout must change NVCA's bound too
+// (TestCaptureTimeoutFitsNVCABound).
+const nvcaCaptureMarkMaxAge = 70 * time.Minute
 
 func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nscapture.MemberResult, bool, error) {
 	a := e.n.a

@@ -25,7 +25,9 @@ import (
 
 // CaptureInProgressAnnotation marks a namespace while nvsnap captures it:
 // the platform does not report its instance ready or route to it while it
-// is set (the routing-gate contract).
+// is set (the routing-gate contract). Its value is the RFC3339 UTC time the
+// capture started; NVCA ignores any other value, and a mark older than its
+// bound. It is removed when the capture ends.
 const CaptureInProgressAnnotation = "nvsnap.io/capture-in-progress"
 
 // MemberResult is one member's checkpoint.
@@ -202,11 +204,13 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
 		return c.refuse(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"))
 	}
+	// Removed on every exit from here, a failed write included: the patch
+	// may have applied before its error.
+	defer func() { _ = c.Engine.MarkNamespace(context.WithoutCancel(ctx), ns, false) }()
 	if err := c.Engine.MarkNamespace(ctx, ns, true); err != nil {
 		res.Outcome, res.Detail = CaptureWait, "cannot mark the namespace: "+err.Error()
 		return res
 	}
-	defer func() { _ = c.Engine.MarkNamespace(context.WithoutCancel(ctx), ns, false) }()
 	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
 	if err != nil {
 		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()

@@ -121,7 +121,7 @@ member:
 | Plan | members, slots, edge, member addresses, ordered start | `internal/nscapture` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
 | Edge check | sample each edge pod's inbound TCP twice; abort on data from a non-member | `/v1/pods/{ns}/{pod}/inbound` |
-| Mark | namespace annotation `nvsnap.io/capture-in-progress` | |
+| Mark | namespace annotation `nvsnap.io/capture-in-progress`, set to the RFC3339 UTC time the capture starts and removed on every exit; NVCA honours it for 70 min (the 60 min capture timeout plus 10 min), so the two bounds change together | `nsEngine.MarkNamespace` |
 | Record | claim the v2 record (`schemaVersion: 2`) | ConfigMap compare-and-swap |
 | Vote and holds | every GPU member votes (one voter for a one-pod namespace); GPU members held at the vote, the others at the freeze point | `groupCheckpoint`, `instanceHold` |
 | Close | after the hold, before the dump: every TCP connection whose peer is not a member address is destroyed (`SOCK_DESTROY`) | `destroyTCPInNS` |

@@ -36,6 +36,7 @@ type fakeEngine struct {
 	sampled map[string]int
 
 	marks       []bool
+	markErr     error
 	notClaimed  bool
 	ckErr       error
 	ckStopped   bool
@@ -97,6 +98,9 @@ func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, err
 
 func (e *fakeEngine) MarkNamespace(_ context.Context, _ string, on bool) error {
 	e.marks = append(e.marks, on)
+	if on {
+		return e.markErr
+	}
 	return nil
 }
 

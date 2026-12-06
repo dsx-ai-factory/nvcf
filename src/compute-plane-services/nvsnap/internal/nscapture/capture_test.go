@@ -304,3 +304,28 @@ func TestNamesNamespace(t *testing.T) {
 		t.Fatalf("no namespace: %q", got)
 	}
 }
+
+// A mark that may have been written is removed on every exit, including
+// a failed write (the patch may have applied before the error).
+func TestCaptureMarkRemovedOnEveryExit(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.markErr = errors.New("timeout")
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureWait || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.marks) != 2 || b.eng.marks[1] {
+		t.Fatalf("marks %v: the mark is not removed after a failed write", b.eng.marks)
+	}
+	for _, set := range []func(*captureBed){
+		func(b *captureBed) { b.eng.notClaimed = true },
+		func(b *captureBed) { b.eng.ckErr = errors.New("vote refused") },
+		func(b *captureBed) {},
+	} {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		set(b)
+		b.cap.Attempt(context.Background(), "sr-a")
+		if len(b.eng.marks) != 2 || !b.eng.marks[0] || b.eng.marks[1] {
+			t.Fatalf("marks %v", b.eng.marks)
+		}
+	}
+}
