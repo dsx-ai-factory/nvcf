@@ -127,7 +127,7 @@ func recordBareUtilsPod(ms *v1alpha1.MiniService) bool {
 // must not change form. A task always gets the bare pod and needs no record.
 func (r *Reconciler) recordBareUtilsPodAfterApply(ctx context.Context, ms *v1alpha1.MiniService, hautils utilsInfra,
 	applyErr error) {
-	if !utilsHAImplemented || hautils.Apply == nil || hautils.Deployment != nil || isTaskObject(ms) {
+	if hautils.Apply == nil || hautils.Deployment != nil || isTaskObject(ms) {
 		return
 	}
 	if applyErr == nil || !r.bareUtilsPodMissing(ctx, ms) {

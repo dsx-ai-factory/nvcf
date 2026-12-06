@@ -268,7 +268,7 @@ func TestInjectWorkerTokenIntoInit(t *testing.T) {
 		Containers:     []corev1.Container{{Name: "utils"}},
 	}}
 	injectWorkerTokenVolume(pod, "cl-abc123")
-	injectWorkerTokenIntoInit(pod)
+	injectWorkerTokenIntoInit(&pod.Spec)
 
 	hasTokenMount := func(c corev1.Container) bool {
 		for _, m := range c.VolumeMounts {

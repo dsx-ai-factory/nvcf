@@ -19,6 +19,7 @@ package mscontroller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -250,16 +251,29 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 	setUtilsReplicasDegraded(ms, summary, "")
 	r.recordUtilsReplicaHealth(ctx, ms, summary, servedBeforeNVCAStart(ms, dep))
 	view := &haUtilsView{pods: pods, summary: summary}
-	if err := r.ensureMeteringLeader(ctx, dep, pods, statuses, byWorkerReadiness); err != nil {
-		return view, err
+	// The share write does not depend on the leader write, so a failed leader write does not hold back a replacement's
+	// share, as on the install path.
+	leaderErr := r.ensureMeteringLeader(ctx, dep, pods, statuses, byWorkerReadiness)
+	shareErr := r.ensureUtilsConcurrencyShares(ctx, dep, pods)
+	logReaderErr := r.ensureLogReaders(ctx, dep, pods)
+	return view, utilsHAWriteError(leaderErr, utilsHAWriteError(shareErr, logReaderErr))
+}
+
+// utilsHAWriteError combines the errors of two utils annotation writes (leader, share, log reader) so that a
+// non-transient one surfaces even when the other write failed transiently.
+func utilsHAWriteError(leaderErr, shareErr error) error {
+	switch {
+	case leaderErr == nil:
+		return shareErr
+	case shareErr == nil:
+		return leaderErr
+	case nvcak8sutil.IsTransientK8sError(leaderErr):
+		return shareErr
+	case nvcak8sutil.IsTransientK8sError(shareErr):
+		return leaderErr
+	default:
+		return errors.Join(leaderErr, shareErr)
 	}
-	if err := r.ensureUtilsConcurrencyShares(ctx, dep, pods); err != nil {
-		return view, err
-	}
-	if err := r.ensureLogReaders(ctx, dep, pods); err != nil {
-		return view, err
-	}
-	return view, nil
 }
 
 // haUtilsViewErrorResult turns an error of haUtilsView (reading the Deployment or its replicas, writing a metering

@@ -497,9 +497,8 @@ func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, ms *v1alph
 // UID, or nil when the instance has none. It first checks the pod cache for a live NVCA pod that runs as the worker
 // ServiceAccount under a ReplicaSet controller. Without one (delegated worker tokens disabled, an instance without HA,
 // or replicas not created yet) it returns without an API call; only then does it read the utils Deployment and the
-// ReplicaSets, which are not cached, to confirm the ownership chain. It does not depend on the HA path being compiled in
-// or enabled: an HA instance created before a switch to a build or setting without HA keeps its replicas, and a
-// replacement must stay registered to authenticate.
+// ReplicaSets, which are not cached, to confirm the ownership chain. It does not depend on the HA mode: an HA instance
+// created before HA was switched off keeps its replicas, and a replacement must stay registered to authenticate.
 // Replicas that have finished (Succeeded or Failed) are left out: they no longer authenticate.
 func (c K8sComputeBackend) haUtilsReplicaPods(ctx context.Context, ms *v1alpha1.MiniService) ([]*corev1.Pod, error) {
 	namespace := ms.Spec.Namespace

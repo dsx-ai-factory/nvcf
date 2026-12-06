@@ -1238,6 +1238,71 @@ func TestHAStatusRunningInstanceThatLostEveryReplica(t *testing.T) {
 	})
 }
 
+// TestHAStatusLeaderWriteErrorStillWritesShares checks that a failed leader write on the Deployment does not hold back
+// the replicas' concurrency shares, and that the leader error still surfaces.
+func TestHAStatusLeaderWriteErrorStillWritesShares(t *testing.T) {
+	now := time.Now()
+	objs := ownedUtilsDeployment()
+	objs[0].SetAnnotations(map[string]string{utilsTotalConcurrencyAnnotation: "4"})
+	ms := statusMS(true, "2")
+	r, ctx, icmsReq := statusReconciler(t, ms, now, nil,
+		append(objs, servingReplica("utils-h1-a", now), servingReplica("utils-h1-b", now))...)
+	depWrites := 0
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
+			opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				depWrites++
+				return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, UtilsDeploymentName, nil)
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	_, err := r.doStatus(ctx, ms, icmsReq)
+	require.Positive(t, depWrites, "the leader write was attempted")
+	require.Error(t, err)
+	assert.True(t, apierrors.IsForbidden(err))
+	for _, name := range []string{"utils-h1-a", "utils-h1-b"} {
+		p := &corev1.Pod{}
+		require.NoError(t, r.Client.Get(ctx, client.ObjectKey{Namespace: statusHANS, Name: name}, p))
+		assert.Equal(t, "2", p.Annotations[UtilsConcurrencyShareAnnotation], "pod %s gets its share", name)
+	}
+}
+
+// TestUtilsHAWriteError checks which error utilsHAWriteError reports for the leader and share writes: none when both
+// succeed, the failed one when one fails, the non-transient one when the other is transient, and both otherwise.
+func TestUtilsHAWriteError(t *testing.T) {
+	transient := apierrors.NewServiceUnavailable("try again")
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "p", nil)
+	other := errors.New("bad share")
+	for name, tc := range map[string]struct {
+		leaderErr, shareErr error
+		want                []error
+	}{
+		"both writes succeed":                   {},
+		"leader write fails":                    {leaderErr: forbidden, want: []error{forbidden}},
+		"share write fails":                     {shareErr: forbidden, want: []error{forbidden}},
+		"transient leader, non-transient share": {leaderErr: transient, shareErr: forbidden, want: []error{forbidden}},
+		"non-transient leader, transient share": {leaderErr: forbidden, shareErr: transient, want: []error{forbidden}},
+		"both non-transient":                    {leaderErr: forbidden, shareErr: other, want: []error{forbidden, other}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := utilsHAWriteError(tc.leaderErr, tc.shareErr)
+			switch len(tc.want) {
+			case 0:
+				assert.NoError(t, err)
+			case 1:
+				assert.Same(t, tc.want[0], err)
+			default:
+				for _, w := range tc.want {
+					assert.ErrorIs(t, err, w)
+				}
+			}
+		})
+	}
+}
+
 // TestHAStatusMarkWriteErrors checks that a failed metering leader mark is classified like any other API error: a
 // transient failure requeues silently, a non-transient one surfaces.
 func TestHAStatusMarkWriteErrors(t *testing.T) {

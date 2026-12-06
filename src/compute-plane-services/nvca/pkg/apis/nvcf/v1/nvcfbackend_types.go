@@ -569,8 +569,7 @@ type NVCFWorkerConfig struct {
 	// UtilsHAMode is the utils HA mode for MiniService (Helm) functions: "none" (one utils pod), "preferred" (two
 	// replicas, separate nodes when possible) or "enforced" (two replicas on separate nodes). Only read on
 	// NGC-managed clusters: empty falls back to the operator Helm value, which defaults to none. Helm-managed
-	// clusters use the Helm value and ignore this field. Not active yet: NVCA keeps one utils pod per instance in
-	// this release.
+	// clusters use the Helm value and ignore this field.
 	UtilsHAMode string `json:"utilsHAMode,omitempty"`
 }
 
