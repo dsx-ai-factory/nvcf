@@ -25,9 +25,7 @@ sequenceDiagram
     participant NATS as NATS JetStream
     participant FP as Function Pod (worker sidecar)
 
-    FP->>API: ConnectOnce (WorkerService gRPC)
-    API-->>FP: connected region, worker token
-    Note over FP,API: at worker start, renewed before the token expires
+    Note over FP,API: a running worker has already called ConnectOnce at startup and renews it before the token expires
     C->>IS: POST /v2/nvcf/exec/functions/{id}
     opt authorization not in the cache (60 seconds by default)
         IS->>API: AuthClientInvocation (gRPC)
@@ -36,6 +34,11 @@ sequenceDiagram
         IS-)RL: check rate limit (background unless already limited or sync_check)
     end
     IS->>NATS: publish request (rq.{region}.{functionVersionId}.{requestId})
+    opt no worker running (cold start)
+        Note over NATS: the request waits in JetStream until a worker starts
+        FP->>API: ConnectOnce (WorkerService gRPC)
+        API-->>FP: connected region, worker token
+    end
     FP->>NATS: fetch work (JetStream pull)
     opt request body streamed, or full-request streaming requested
         FP->>IS: GET /v2/nvcf/worker/request-attach
