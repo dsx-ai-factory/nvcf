@@ -305,6 +305,10 @@ must exist. Unrecognized feature flag keys are ignored.
 
 ## Instance health
 
+With utils high availability, an instance runs several utils replicas. Losing a utils replica alone does not make the
+instance unhealthy while another replica serves; the other health checks on this page still apply.
+See [Utils high availability for Helm functions](../compute-plane/cluster-management/configuration.md#utils-high-availability-for-helm-functions).
+
 By default, Cloud Functions considers the health of every Kubernetes object rendered by a Helm chart
 (for example a Deployment, its active ReplicaSet, and its replica Pods), alongside infrastructure Pods.
 One unhealthy object can cause the entire instance to be recreated, even when the inference

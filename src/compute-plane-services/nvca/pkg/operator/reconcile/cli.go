@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
@@ -295,6 +296,13 @@ func NewOperatorCommand() *cli.Command {
 				Value:   0,
 			},
 			&cli.StringFlag{
+				Name: "nvca-utils-ha-mode",
+				Usage: "Utils HA mode for MiniService (Helm) functions: none (one utils pod, default), preferred (two replicas, " +
+					"separate nodes when possible) or enforced (two replicas on separate nodes)",
+				EnvVars: []string{"NVCA_UTILS_HA_MODE"},
+				Value:   "",
+			},
+			&cli.StringFlag{
 				Name:    "nvca-secret-mirror-source-namespace",
 				Usage:   "Namespace to source secrets from for mirroring",
 				EnvVars: []string{"NVCA_SECRET_MIRROR_SOURCE_NAMESPACE"},
@@ -503,6 +511,14 @@ func doAction(c *cli.Context) error {
 		restartScoreDecayPeriod = 0
 	}
 
+	utilsHAMode := strings.ToLower(strings.TrimSpace(c.String("nvca-utils-ha-mode")))
+	switch utilsHAMode {
+	case "", "none", "preferred", "enforced":
+	default:
+		log.Warnf("ignoring unknown nvca-utils-ha-mode %q, using the NVCA default (none)", utilsHAMode)
+		utilsHAMode = ""
+	}
+
 	opts := &AgentOptions{
 		NCAID:                         c.String("nca-id"),
 		KubeConfigPath:                c.String("kubeconfig"),
@@ -539,24 +555,25 @@ func doAction(c *cli.Context) error {
 		NVCAWorkerDegradationPeriod:   c.Duration("nvca-worker-degradation-period"),
 		NVCAWorkerContainerRestartCountToFailInstance: int32(restartCountToFailInstance),
 		NVCAWorkerContainerRestartScoreDecayPeriod:    restartScoreDecayPeriod,
-		NVCAWorkloadTolerations:                       workloadTolerations,
-		NVCAAgentTolerations:                          agentTolerations,
-		NVCASecretMirrorSourceNamespace:               c.String("nvca-secret-mirror-source-namespace"),
-		NVCASecretMirrorLabelSelector:                 c.String("nvca-secret-mirror-label-selector"),
-		GenerateImagePullSecret:                       c.Bool("generate-image-pull-secret"),
-		AdditionalImagePullSecrets:                    additionalSecrets,
-		TokenFetcher:                                  tokenFetcher,
-		OTelCollectorImageRepo:                        c.String("otel-collector-image-repo"),
-		OTelCollectorImageTag:                         c.String("otel-collector-image-tag"),
-		OTelCollectorEnabled:                          c.Bool("otel-collector-enabled"),
-		OTelCollectorResources:                        otelCollectorRR,
-		NVCAOTELConfig:                                nvcaOTELConfig,
-		CreateAgentConfig:                             c.Bool("create-agent-config"),
-		FunctionEnvOverridesB64:                       c.String("function-env-overrides-b64"),
-		TaskEnvOverridesB64:                           c.String("task-env-overrides-b64"),
-		AgentOverrideEnvVars:                          agentOverrideEnvVars,
-		VaultOAuthClientMountPathTemplate:             vaultOAuthClientMountPathTemplate,
-		IdentitySource:                                identitySource,
+		NVCAUtilsHAMode:                   utilsHAMode,
+		NVCAWorkloadTolerations:           workloadTolerations,
+		NVCAAgentTolerations:              agentTolerations,
+		NVCASecretMirrorSourceNamespace:   c.String("nvca-secret-mirror-source-namespace"),
+		NVCASecretMirrorLabelSelector:     c.String("nvca-secret-mirror-label-selector"),
+		GenerateImagePullSecret:           c.Bool("generate-image-pull-secret"),
+		AdditionalImagePullSecrets:        additionalSecrets,
+		TokenFetcher:                      tokenFetcher,
+		OTelCollectorImageRepo:            c.String("otel-collector-image-repo"),
+		OTelCollectorImageTag:             c.String("otel-collector-image-tag"),
+		OTelCollectorEnabled:              c.Bool("otel-collector-enabled"),
+		OTelCollectorResources:            otelCollectorRR,
+		NVCAOTELConfig:                    nvcaOTELConfig,
+		CreateAgentConfig:                 c.Bool("create-agent-config"),
+		FunctionEnvOverridesB64:           c.String("function-env-overrides-b64"),
+		TaskEnvOverridesB64:               c.String("task-env-overrides-b64"),
+		AgentOverrideEnvVars:              agentOverrideEnvVars,
+		VaultOAuthClientMountPathTemplate: vaultOAuthClientMountPathTemplate,
+		IdentitySource:                    identitySource,
 	}
 
 	a, err := NewAgent(ctx, opts)
