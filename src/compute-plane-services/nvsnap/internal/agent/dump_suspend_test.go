@@ -248,36 +248,61 @@ func TestDumpAroundSuspend_NotOptedInPausesNoConnector(t *testing.T) {
 }
 
 // The capture pauses an engine that spans nodes as it does one on a
-// single node, whatever says it spans them: its session's GPU ranks on two
-// nodes, a session whose driver does not say, the fabric marker or a group
-// size on its init. Before, each was refused before nixl-pause.
+// single node when it captures every pod of the engine: in a group
+// capture's session, every member's agent pauses and dumps its own pod.
+// Outside a session (one pod captured alone, through POST
+// /v1/checkpoints) the pause would release the connector of remote
+// workers that this capture neither dumps nor resumes, so an engine that
+// its init says spans nodes (the fabric marker, a group size above one) is
+// refused before anything is paused, whether the source is stopped or
+// left running.
 func TestDumpAroundSuspend_PausesNIXLAcrossNodes(t *testing.T) {
+	paused := []string{"nixl-pause", "suspend", "dump", "collect"}
 	for _, tc := range []struct {
 		name    string
 		session string
 		initEnv []string
+		want    []string
 	}{
-		{"ranks on two nodes", "s1", nil},
-		{"session, driver does not say", "s1", nil},
-		{"fabric marker on the init", "", []string{"NVSNAP_GPUSHARE_FABRIC=1"}},
-		{"group of two", "", []string{"LWS_GROUP_SIZE=2"}},
-		{"one rank with companions", "s1", nil},
+		{"ranks on two nodes", "s1", nil, paused},
+		{"session, driver does not say", "s1", nil, paused},
+		{"session, fabric marker on the init", "s1", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, paused},
+		{"session, group of two", "s1", []string{"LWS_GROUP_SIZE=2"}, paused},
+		{"one rank with companions", "s1", nil, paused},
+		{"no session, one node", "", nil, paused},
+		{"no session, fabric marker on the init", "", []string{"NVSNAP_GPUSHARE_FABRIC=1"}, nil},
+		{"no session, group of two", "", []string{"LWS_GROUP_SIZE=2"}, nil},
+		{"no session, headless engine", "", nil, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base, pids := fakeDumpSource(t)
-			fakeMXProc(t, base, 5000, tc.initEnv, []string{"/bin/sh"})
-			s := &dumpSteps{}
-			s.install(t)
-			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: true}}}
-			d := s.source(base, pids, false, true)
-			d.fabricSession = tc.session
-			if _, err := a.dumpAroundSuspend(context.Background(), d, testLog()); err != nil {
-				t.Errorf("err = %v, want the capture", err)
-			}
-			if want := []string{"nixl-pause", "suspend", "dump", "collect"}; !slices.Equal(s.calls, want) {
-				t.Errorf("steps = %v, want %v", s.calls, want)
-			}
-		})
+		for _, leaveRunning := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/leaveRunning=%v", tc.name, leaveRunning), func(t *testing.T) {
+				base, pids := fakeDumpSource(t)
+				fakeMXProc(t, base, 5000, tc.initEnv, []string{"/bin/sh"})
+				if strings.Contains(tc.name, "headless") {
+					fakeMXProc(t, base, 5100, []string{"NVSNAP_NIXL_PAUSE=1"}, []string{"vllm", "serve", "m", "--headless"})
+				}
+				s := &dumpSteps{}
+				s.install(t)
+				a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: true}}}
+				d := s.source(base, pids, leaveRunning, true)
+				d.fabricSession = tc.session
+				_, err := a.dumpAroundSuspend(context.Background(), d, testLog())
+				want := tc.want
+				if leaveRunning && want != nil {
+					want = []string{"nixl-pause", "suspend", "dump", "gpu-resume", "nixl-resume", "collect"}
+				}
+				if tc.want == nil {
+					if !errors.Is(err, errNIXLPauseUnsupported) || !strings.Contains(err.Error(), "spans nodes") || sourceMustBeReplaced(err) {
+						t.Errorf("err = %v, want a refusal naming the limit, source kept", err)
+					}
+				} else if err != nil {
+					t.Errorf("err = %v, want the capture", err)
+				}
+				if !slices.Equal(s.calls, want) {
+					t.Errorf("steps = %v, want %v", s.calls, want)
+				}
+			})
+		}
 	}
 }
 
@@ -296,8 +321,13 @@ func TestSourceDumpFor_CarriesTheNIXLChoices(t *testing.T) {
 		{"opted in, one node", nixlPod(true, true), []string{"nixl-pause", "suspend", "dump", "collect"}},
 		{"opted in, two nodes", nixlPod(true, true), []string{"nixl-pause", "suspend", "dump", "collect"}},
 		{"not opted in", nixlPod(false, false), []string{"suspend", "dump", "collect"}},
-		// The pod's spec says its engine spans nodes: paused all the same.
+		// The pod's spec says its engine spans nodes: paused in a
+		// session, which captures every pod of the engine.
 		{"opted in, spec spans nodes", spansBySpec(nixlPod(true, true)), []string{"nixl-pause", "suspend", "dump", "collect"}},
+		// Captured alone, its remote workers would be paused and not
+		// dumped: refused before anything is paused.
+		{"opted in, spec spans nodes, no session", spansBySpec(nixlPod(true, true)), nil},
+		{"opted in, one node, no session", nixlPod(true, true), []string{"nixl-pause", "suspend", "dump", "collect"}},
 		// Its opt-in cannot be read: refused, fail closed.
 		{"pod cannot be read", nil, nil},
 	} {
@@ -311,7 +341,11 @@ func TestSourceDumpFor_CarriesTheNIXLChoices(t *testing.T) {
 			}
 			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: true}}, kubeClient: kc}
 			steps := s.source(base, pids, false, true)
-			d := a.sourceDumpFor(context.Background(), info, base, dumpV2Opts{FabricSession: "s1"},
+			session := "s1"
+			if strings.HasSuffix(tc.name, "no session") {
+				session = ""
+			}
+			d := a.sourceDumpFor(context.Background(), info, base, dumpV2Opts{FabricSession: session},
 				sourceDump{on: true, procBase: base, hostPID: 5000, targetHostPID: 5000, pids: pids, toolText: nixlToolText,
 					closeFabric: func() {}, dump: steps.dump}, testLog())
 			if d.suspend == nil || d.resume == nil || d.watchFaults == nil || d.collect == nil {
