@@ -4015,8 +4015,13 @@ static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
     if (l->off) return 0;
+    /* Another live mapping of the same allocation (another lmap, or the
+     * cuMemAlloc mapping it aliases through a retained handle) would keep
+     * the backing, and see none of what "load" restores: never dropped. */
     for (int j = 0; j < n_lmaps; j++)
         if (j != k && lmaps[j].h == l->h) return 0;
+    for (int j = 0; j < n_vallocs; j++)
+        if (!vallocs[j].dropped && vallocs[j].h == l->h) return 0;
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
