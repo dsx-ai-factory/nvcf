@@ -1390,7 +1390,7 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	}
 	// A rox bound to a provisioned volume is a snapshot clone, never a
 	// shared primary (a shared rox binds to a view): hand it back now.
-	if !s.reclaimAndDeleteL2Claim(ctx, namespace, roxName, roxVolumes, result) {
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, roxName, roxVolumes, result) {
 		return
 	}
 
@@ -1432,7 +1432,7 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))
 		return
 	}
-	if !s.reclaimAndDeleteL2Claim(ctx, namespace, rwxName, rwxVolumes, result) {
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, rwxName, rwxVolumes, result) {
 		return
 	}
 
@@ -1441,7 +1441,7 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	// still names, once Released, the claim it was bound to: hand it back
 	// by that too. Safe only here, after the promoter found no view of the
 	// hash left.
-	if err := s.reclaimReleasedL2Volumes(ctx, namespace, rwxName, roxName); err != nil {
+	if err := s.reclaimReleasedL2Volumes(ctx, namespace, short, rwxName, roxName); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
 	}
 
@@ -1471,12 +1471,14 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 }
 
 // reclaimAndDeleteL2Claim hands the claim's provisioned volumes back to
-// their provisioner (reclaim Delete) and then deletes the claim. A failed
-// reclaim keeps the claim, the only pointer to its volume, and reports
-// false so the caller stops and the delete is retried.
-func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, claim string, volumes []string, result *cascadeDeleteResult) bool {
+// their provisioner (reclaim Delete, marked reclaim-pending with the
+// checkpoint's short hash: see checkpointstore.ReclaimVolume) and then
+// deletes the claim. A failed reclaim keeps the claim, the only pointer to
+// its volume, and reports false so the caller stops and the delete is
+// retried.
+func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, short, claim string, volumes []string, result *cascadeDeleteResult) bool {
 	for _, pv := range volumes {
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, s.log); err != nil {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, short, s.log); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv, err, claim))
 			return false
 		}

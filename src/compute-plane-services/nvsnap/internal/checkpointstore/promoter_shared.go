@@ -199,6 +199,12 @@ func (p *SharedVolumePromoter) Promote(ctx context.Context, in PromoteInput) (Pr
 	if primary.Spec.CSI == nil || primary.Spec.CSI.VolumeHandle == "" {
 		return PromoteResult{}, fmt.Errorf("primary PV %s has no CSI volumeHandle (shared-volume needs a CSI volume)", pvName)
 	}
+	// A checkpoint delete is handing this volume back (ReclaimVolume marks
+	// it first): no view is minted over it, and its reclaim policy is not
+	// set back to Retain.
+	if v := primary.Labels[labelReclaimPending]; v != "" {
+		return PromoteResult{}, fmt.Errorf("primary PV %s is being reclaimed (checkpoint %s deleted): %w", pvName, v, ErrNotFound)
+	}
 
 	// 2. Retain the primary PV so deleting the writer PVC keeps the data.
 	if primary.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
@@ -219,6 +225,13 @@ func (p *SharedVolumePromoter) Promote(ctx context.Context, in PromoteInput) (Pr
 	// 4. Create the shared ro-<hash> ROX PVC (binds statically to the
 	//    secondary PV via the pre-set claimRef + explicit volumeName).
 	if err := p.ensureSharedROXPVC(ctx, ns, in.Hash, roxName, secName, primary); err != nil {
+		return PromoteResult{}, err
+	}
+	// A delete that marked the primary after the check above may have
+	// listed the volume's users before this view existed: read it again,
+	// and remove the view and claim if a reclaim has started (as
+	// EnsureClaim does). The writer claim is kept then.
+	if err := p.recheckNotReclaiming(ctx, pvName, ns, roxName, secName); err != nil {
 		return PromoteResult{}, err
 	}
 
@@ -553,7 +566,7 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	owner := types.NamespacedName{Namespace: ns, Name: "rwx-" + short}
 	var reclaimErrs []error
 	for _, name := range primaries {
-		if err := ReclaimVolume(ctx, p.KubeClient, name, owner, log); err != nil {
+		if err := ReclaimVolume(ctx, p.KubeClient, name, owner, short, log); err != nil {
 			reclaimErrs = append(reclaimErrs, fmt.Errorf("primary PV %s: %w", name, err))
 		}
 	}
@@ -592,8 +605,8 @@ type deleteScope struct {
 }
 
 // legacyCandidates returns the PVs a view minted before labelSourcePV
-// may attach, by exact driver and handle (see attaches). all caches the
-// PV list.
+// may attach, by exact driver and handle (see legacyMatches). all caches
+// the PV list.
 func (p *SharedVolumePromoter) legacyCandidates(ctx context.Context, view *corev1.PersistentVolume, all *[]corev1.PersistentVolume) ([]*corev1.PersistentVolume, error) {
 	if view.Spec.CSI == nil || view.Spec.CSI.VolumeHandle == "" {
 		return nil, nil
@@ -605,13 +618,7 @@ func (p *SharedVolumePromoter) legacyCandidates(ctx context.Context, view *corev
 		}
 		*all = append([]corev1.PersistentVolume{}, pvs.Items...)
 	}
-	var out []*corev1.PersistentVolume
-	for i := range *all {
-		if pv := &(*all)[i]; p.attaches(view, pv) {
-			out = append(out, pv)
-		}
-	}
-	return out, nil
+	return p.legacyMatches(view, *all), nil
 }
 
 // annProvisionedBy is set by the external provisioner on every PV it
@@ -862,10 +869,8 @@ func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.P
 		*all = append([]corev1.PersistentVolume{}, pvs.Items...)
 	}
 	var match []string
-	for i := range *all {
-		if pv := &(*all)[i]; p.attaches(view, pv) {
-			match = append(match, pv.Name)
-		}
+	for _, pv := range p.legacyMatches(view, *all) {
+		match = append(match, pv.Name)
 	}
 	if len(match) != 1 {
 		if len(match) > 1 {
@@ -881,6 +886,20 @@ func (p *SharedVolumePromoter) primaryOfView(ctx context.Context, view *corev1.P
 // is the primary's under the driver's transform for the view's namespace
 // (equal for "none", the namespace segment rewritten for "nvmesh").
 func (p *SharedVolumePromoter) attaches(view, primary *corev1.PersistentVolume) bool {
+	tx := p.transformFor(view.Spec.CSI.Driver)
+	if name := view.Annotations[annVolumeHandleTransform]; name != "" {
+		// The view says which transform minted it: judge it by that one,
+		// not by this promoter's profile. An unknown name is not trusted.
+		var err error
+		if tx, err = LookupVolumeHandleTransform(name); err != nil {
+			return false
+		}
+	}
+	return attachesWith(view, primary, tx)
+}
+
+// attachesWith is attaches under transform tx.
+func attachesWith(view, primary *corev1.PersistentVolume, tx VolumeHandleTransform) bool {
 	if primary.Name == view.Name || isSharedView(primary) || primary.Spec.CSI == nil || view.Spec.CSI == nil {
 		return false
 	}
@@ -894,17 +913,36 @@ func (p *SharedVolumePromoter) attaches(view, primary *corev1.PersistentVolume) 
 	if ns == "" {
 		return false
 	}
-	tx := p.transformFor(view.Spec.CSI.Driver)
-	if name := view.Annotations[annVolumeHandleTransform]; name != "" {
-		// The view says which transform minted it: judge it by that one,
-		// not by this promoter's profile. An unknown name is not trusted.
-		var err error
-		if tx, err = LookupVolumeHandleTransform(name); err != nil {
-			return false
-		}
-	}
 	h, err := tx(primary.Spec.CSI.VolumeHandle, ns)
 	return err == nil && h == view.Spec.CSI.VolumeHandle
+}
+
+// legacyMatches returns the PVs of all that view, minted before
+// labelSourcePV, attaches. When none does under the transform it is judged
+// by and the view records no transform, those it attaches under any
+// registered transform: a view minted under a storage-profile overlay that
+// this process (nvsnap-server deletes with no profile) was not given.
+// Callers use the result only when it is exactly one PV.
+func (p *SharedVolumePromoter) legacyMatches(view *corev1.PersistentVolume, all []corev1.PersistentVolume) []*corev1.PersistentVolume {
+	var out []*corev1.PersistentVolume
+	for i := range all {
+		if pv := &all[i]; p.attaches(view, pv) {
+			out = append(out, pv)
+		}
+	}
+	if len(out) > 0 || view.Annotations[annVolumeHandleTransform] != "" {
+		return out
+	}
+	for i := range all {
+		pv := &all[i]
+		for _, tx := range volumeHandleTransforms {
+			if attachesWith(view, pv, tx) {
+				out = append(out, pv)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // transformFor judges a view that does not record its transform (minted

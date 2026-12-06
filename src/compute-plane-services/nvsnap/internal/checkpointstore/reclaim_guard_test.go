@@ -19,13 +19,12 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-// Third-pass review P1: a reader view minted in another namespace before
-// views recorded their primary or transform, on a driver given the nvmesh
-// transform by a storage-profile overlay. nvsnap-server deletes with no
-// profile, judges that view by "none", does not see it, and on head set
-// the primary to Delete while the reader claim was still bound to a view
-// of the same volume. The primary must stay Retain.
-func TestSharedVolumeDelete_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *testing.T) {
+// overlayPromoteWithLegacyReader promotes delHash in capture-ns on a
+// driver given the nvmesh transform by a storage-profile overlay, mints a
+// reader in fn-ns, and strips the reader of what views minted before
+// labelSourcePV and annVolumeHandleTransform do not carry.
+func overlayPromoteWithLegacyReader(t *testing.T) *fake.Clientset {
+	t.Helper()
 	const driver = "block.csi.example.com"
 	kc := nvmeshFixtureElsewhere(driver)
 	p, err := NewPromoterFromProfile(StorageProfile{Strategy: StrategySharedVolume, VolumeHandleTransform: "nvmesh"}, "sc", kc, nil, logrus.New())
@@ -40,18 +39,150 @@ func TestSharedVolumeDelete_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *
 	if err := sp.EnsureClaim(ctx, delHash, "fn-ns"); err != nil {
 		t.Fatalf("EnsureClaim: %v", err)
 	}
-	reader := namespacedSecondaryPVName(delHash, "fn-ns")
-	makeLegacy(t, kc, reader)
+	makeLegacy(t, kc, namespacedSecondaryPVName(delHash, "fn-ns"))
+	return kc
+}
 
-	err = (&SharedVolumePromoter{KubeClient: kc}).Delete(ctx, delHash, "capture-ns")
+// Third-pass review P1: a reader view minted in another namespace before
+// views recorded their primary or transform, on a driver whose nvmesh
+// transform came from an overlay. nvsnap-server deletes with no profile;
+// on a99df632b it did not attribute the view and set the primary to
+// Delete while the reader's claim was bound. The delete now resolves the
+// view through the transforms nvsnap knows: while a pod holds the reader's
+// claim (its deletion pending) the primary stays Retain and the delete
+// reports it in use; once the reader is gone a retry hands it back.
+func TestSharedVolumeDelete_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *testing.T) {
+	kc := overlayPromoteWithLegacyReader(t)
+	ctx := context.Background()
+	reader := namespacedSecondaryPVName(delHash, "fn-ns")
+	inUse := true
+	// The fake client runs no finalizers: model the pending deletions of
+	// the reader's claim and view by keeping the objects.
+	kc.PrependReactor("delete", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		d := a.(k8stesting.DeleteAction)
+		return inUse && d.GetNamespace() == "fn-ns" && d.GetName() == sharedROXName(delHash), nil, nil
+	})
+	kc.PrependReactor("delete", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return inUse && a.(k8stesting.DeleteAction).GetName() == reader, nil, nil
+	})
+
+	err := (&SharedVolumePromoter{KubeClient: kc}).Delete(ctx, delHash, "capture-ns")
 	if !errors.Is(err, ErrSharedVolumeInUse) {
 		t.Errorf("Delete err=%v, want ErrSharedVolumeInUse while a reader claim mounts the volume", err)
 	}
 	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimRetain {
 		t.Fatalf("primary reclaim=%s while reader claim fn-ns/%s is bound to a view of it, want Retain", got, sharedROXName(delHash))
 	}
-	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
-		t.Errorf("reader claim: %v", err)
+
+	// The reader's pod exits: the retry itself must remove its claim and
+	// view (nothing else will) and then hand the primary back.
+	inUse = false
+	if err := (&SharedVolumePromoter{KubeClient: kc}).Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("retry Delete after the reader went: %v", err)
+	}
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("primary reclaim=%s after the reader went, want Delete", got)
+	}
+	assertViewGone(t, kc, reader)
+}
+
+// With nothing holding it, the same legacy reader is the record's: one
+// delete removes its claim and view and hands the primary back.
+func TestSharedVolumeDelete_LegacyReaderUnderOverlayTransformIsCleanedUp(t *testing.T) {
+	kc := overlayPromoteWithLegacyReader(t)
+	ctx := context.Background()
+	if err := (&SharedVolumePromoter{KubeClient: kc}).Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	assertViewGone(t, kc, namespacedSecondaryPVName(delHash, "fn-ns"))
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("reader claim left (err=%v)", err)
+	}
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("primary reclaim=%s, want Delete", got)
+	}
+}
+
+// What no delete scope can attribute: a static PV made by hand over the
+// primary's volume (no nvsnap labels), bound to a claim. The guard finds
+// it and the primary stays Retain.
+func TestSharedVolumeDelete_UnattributedStaticPVKeepsThePrimary(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	primary, err := kc.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	static := guardView("hand-made", primary.Spec.CSI.VolumeHandle, "team-ns")
+	static.Spec.CSI.Driver = primary.Spec.CSI.Driver
+	if _, err := kc.CoreV1().PersistentVolumes().Create(ctx, static, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("team-ns").Create(ctx, guardClaim("team-ns", "rox", "hand-made"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Delete(ctx, delHash, "capture-ns"); !errors.Is(err, ErrSharedVolumeInUse) {
+		t.Errorf("Delete err=%v, want ErrSharedVolumeInUse", err)
+	}
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s with a hand-made PV of its volume bound, want Retain", got)
+	}
+}
+
+// A Promote that mints its view after a reclaim marked the primary backs
+// out: it removes its view and claim and keeps the writer claim, so the
+// reclaim never hands back storage a fresh view mounts.
+func TestSharedVolumePromote_BacksOutOfAPrimaryBeingReclaimed(t *testing.T) {
+	ctx := context.Background()
+	for _, when := range []string{"before Promote", "while Promote mints its view"} {
+		t.Run(when, func(t *testing.T) {
+			kc := sharedFixture(delHash, "capture-ns")
+			pvs := corev1.SchemeGroupVersion.WithResource("persistentvolumes")
+			mark := func() { // through the tracker: a reactor must not call the client
+				o, err := kc.Tracker().Get(pvs, "", "pv-primary")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				pv := o.(*corev1.PersistentVolume).DeepCopy()
+				pv.Labels[labelReclaimPending] = ShortHash(delHash)
+				if err := kc.Tracker().Update(pvs, pv, ""); err != nil {
+					t.Error(err)
+				}
+			}
+			if when == "before Promote" {
+				mark()
+			} else {
+				kc.PrependReactor("create", "persistentvolumeclaims", func(k8stesting.Action) (bool, runtime.Object, error) {
+					mark() // the reclaim marks it between the view and the check
+					return false, nil, nil
+				})
+			}
+			_, err := sharedPromoter(kc).Promote(ctx, PromoteInput{Hash: delHash, Namespace: "capture-ns", WriterPVCName: "rwx-" + ShortHash(delHash)})
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Promote err=%v, want ErrNotFound", err)
+			}
+			assertViewGone(t, kc, secondaryPVName(delHash))
+			if _, err := kc.CoreV1().PersistentVolumeClaims("capture-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("rox claim left (err=%v)", err)
+			}
+			if _, err := kc.CoreV1().PersistentVolumeClaims("capture-ns").Get(ctx, "rwx-"+ShortHash(delHash), metav1.GetOptions{}); err != nil {
+				t.Errorf("writer claim removed: %v", err)
+			}
+		})
+	}
+}
+
+// ReclaimVolume marks the PV reclaim-pending before it judges, also when
+// it then refuses, so a later Promote or EnsureClaim backs out.
+func TestReclaimVolume_MarksBeforeJudging(t *testing.T) {
+	kc := fake.NewSimpleClientset(guardPrimary(), guardClaim("other-ns", "data", "pv-p"))
+	if err := ReclaimVolume(context.Background(), kc, "pv-p", guardOwner, "abc", logrus.New()); !errors.Is(err, ErrSharedVolumeInUse) {
+		t.Fatalf("err=%v, want ErrSharedVolumeInUse", err)
+	}
+	pv, _ := kc.CoreV1().PersistentVolumes().Get(context.Background(), "pv-p", metav1.GetOptions{})
+	if pv.Labels[labelReclaimPending] != "abc" || pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("labels=%v reclaim=%s, want reclaim-pending=abc and Retain", pv.Labels, pv.Spec.PersistentVolumeReclaimPolicy)
 	}
 }
 
@@ -168,6 +299,18 @@ func TestReclaimVolume_AnyOtherUserLeavesThePVUntouched(t *testing.T) {
 			objs: []runtime.Object{guardView("view-nv", "vol-1:proj:fn-ns", "fn-ns")}},
 		{name: "view still being deleted", inUse: true,
 			objs: []runtime.Object{deleting(sourced)}},
+		{name: "static EFS PV of the same access point under another subpath", inUse: true,
+			mutate: func(pv *corev1.PersistentVolume) {
+				pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle = efsDriver, "fs-1234::fsap-0a1"
+			},
+			objs: []runtime.Object{func() runtime.Object {
+				v := guardView("efs-static", "fs-1234:/models:fsap-0a1", "team-ns")
+				v.Spec.CSI.Driver = efsDriver
+				return v
+			}()}},
+		{name: "EFS handle does not parse", mutate: func(pv *corev1.PersistentVolume) {
+			pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle = efsDriver, "not-an-efs-handle"
+		}},
 		{name: "PV is a view", mutate: func(pv *corev1.PersistentVolume) {
 			pv.Labels = map[string]string{"nvsnap.io/role": "reader-shared"}
 		}},
@@ -192,7 +335,7 @@ func TestReclaimVolume_AnyOtherUserLeavesThePVUntouched(t *testing.T) {
 			}
 			before, _ := kc.CoreV1().PersistentVolumes().Get(context.Background(), "pv-p", metav1.GetOptions{})
 			log, hook := logtest.NewNullLogger()
-			err := ReclaimVolume(context.Background(), kc, "pv-p", guardOwner, log)
+			err := ReclaimVolume(context.Background(), kc, "pv-p", guardOwner, "", log)
 			if err == nil {
 				t.Fatal("ReclaimVolume returned nil with another user of the volume")
 			}
@@ -215,19 +358,30 @@ func TestReclaimVolume_AnyOtherUserLeavesThePVUntouched(t *testing.T) {
 func TestReclaimVolume_ProvenUnusedIsHandedBack(t *testing.T) {
 	cases := []struct {
 		name string
+		efs  bool // the PV is the EFS access point fs-1234::fsap-0a1
 		objs []runtime.Object
 	}{
 		{name: "nothing else"},
 		{name: "owner claim still bound", objs: []runtime.Object{guardClaim(guardOwner.Namespace, guardOwner.Name, "pv-p")}},
 		{name: "another volume's view on the same driver",
 			objs: []runtime.Object{guardView("view-2", "vol-2:proj:fn-ns", "fn-ns"), guardClaim("fn-ns", "rox", "view-2")}},
+		{name: "another EFS access point on the same file system", efs: true,
+			objs: []runtime.Object{func() runtime.Object {
+				v := guardView("efs-other", "fs-1234:/models:fsap-0b2", "fn-ns")
+				v.Spec.CSI.Driver = efsDriver
+				return v
+			}(), guardClaim("fn-ns", "rox", "efs-other")}},
 		{name: "another access point on the same filesystem",
 			objs: []runtime.Object{guardView("view-efs", "vol-1:proj:capture-ns-b", "fn-ns"), guardClaim("fn-ns", "rox", "view-efs")}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			kc := fake.NewSimpleClientset(append([]runtime.Object{guardPrimary()}, tc.objs...)...)
-			if err := ReclaimVolume(context.Background(), kc, "pv-p", guardOwner, logrus.New()); err != nil {
+			pv := guardPrimary()
+			if tc.efs {
+				pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle = efsDriver, "fs-1234::fsap-0a1"
+			}
+			kc := fake.NewSimpleClientset(append([]runtime.Object{pv}, tc.objs...)...)
+			if err := ReclaimVolume(context.Background(), kc, "pv-p", guardOwner, "", logrus.New()); err != nil {
 				t.Fatalf("ReclaimVolume: %v", err)
 			}
 			if got := reclaimPolicy(t, kc, "pv-p"); got != corev1.PersistentVolumeReclaimDelete {
@@ -235,7 +389,7 @@ func TestReclaimVolume_ProvenUnusedIsHandedBack(t *testing.T) {
 			}
 		})
 	}
-	if err := ReclaimVolume(context.Background(), fake.NewSimpleClientset(), "gone", guardOwner, nil); err != nil {
+	if err := ReclaimVolume(context.Background(), fake.NewSimpleClientset(), "gone", guardOwner, "", nil); err != nil {
 		t.Errorf("ReclaimVolume of a PV already gone: %v", err)
 	}
 }

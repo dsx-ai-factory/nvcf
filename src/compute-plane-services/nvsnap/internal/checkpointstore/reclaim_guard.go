@@ -35,12 +35,19 @@ import (
 //   - no other PV attaches the same volume, bound or not (a view still
 //     being deleted, or pre-bound to a claim not yet created).
 //
-// When something else uses the volume the PV is left untouched and the
-// error wraps ErrSharedVolumeInUse; when the proof cannot be made (a read
-// fails, the PV is not CSI) the PV is left untouched and the error says
-// why. Either way the reason is logged and the caller keeps its record
-// for a retry. A PV that is already gone is not an error.
-func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, log logrus.FieldLogger) error {
+// Before it judges, the PV is labelled nvsnap.io/reclaim-pending=mark
+// (the short hash of the checkpoint being deleted; kept if already set), so
+// a Promote or EnsureClaim that mints a view of it afterwards sees the
+// label when it re-reads the PV and removes that view: either the view
+// exists when the users are listed, or its creator backs out.
+//
+// When something else uses the volume its reclaim policy is left
+// unchanged and the error wraps ErrSharedVolumeInUse; when the proof
+// cannot be made (a read fails, the PV is not CSI, an EFS handle does not
+// parse) the policy is left unchanged and the error says why. Either way
+// the reason is logged and the caller keeps its record for a retry. A PV
+// that is already gone is not an error.
+func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, mark string, log logrus.FieldLogger) error {
 	if log == nil {
 		log = logrus.StandardLogger()
 	}
@@ -51,6 +58,15 @@ func ReclaimVolume(ctx context.Context, kube kubernetes.Interface, name string, 
 	}
 	if err != nil {
 		return fmt.Errorf("PV %s kept: read: %w", name, err)
+	}
+	if mark != "" && pv.Labels[labelReclaimPending] == "" {
+		patch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:%q}}}`, labelReclaimPending, mark))
+		if pv, err = kube.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("PV %s kept: mark reclaim-pending: %w", name, err)
+		}
 	}
 	claimants, err := volumeClaimants(ctx, kube, pv, owner)
 	if err != nil {
@@ -78,6 +94,11 @@ func volumeClaimants(ctx context.Context, kube kubernetes.Interface, pv *corev1.
 	}
 	if pv.Spec.CSI == nil || pv.Spec.CSI.Driver == "" || pv.Spec.CSI.VolumeHandle == "" {
 		return nil, fmt.Errorf("PV is not a CSI volume with a handle; its other attachments cannot be judged")
+	}
+	if pv.Spec.CSI.Driver == efsDriver {
+		if _, _, ok := efsVolume(pv.Spec.CSI.VolumeHandle); !ok {
+			return nil, fmt.Errorf("EFS handle %q does not parse; its other attachments cannot be judged", pv.Spec.CSI.VolumeHandle)
+		}
 	}
 	var out []string
 	if ref := pv.Spec.ClaimRef; ref != nil && (ref.Namespace != owner.Namespace || ref.Name != owner.Name) {
@@ -161,13 +182,13 @@ func sharesVolume(pv, x *corev1.PersistentVolume, namespaces map[string]bool) bo
 	if x.Spec.CSI == nil || x.Spec.CSI.Driver != pv.Spec.CSI.Driver {
 		return false
 	}
-	h := x.Spec.CSI.VolumeHandle
-	if h == pv.Spec.CSI.VolumeHandle {
+	driver, h := pv.Spec.CSI.Driver, x.Spec.CSI.VolumeHandle
+	if sameVolume(driver, pv.Spec.CSI.VolumeHandle, h) {
 		return true
 	}
 	try := func(n string) bool {
 		for _, tx := range volumeHandleTransforms {
-			if got, err := tx(pv.Spec.CSI.VolumeHandle, n); err == nil && got == h {
+			if got, err := tx(pv.Spec.CSI.VolumeHandle, n); err == nil && sameVolume(driver, got, h) {
 				return true
 			}
 		}
@@ -197,4 +218,49 @@ func pvNamespaces(x *corev1.PersistentVolume) []string {
 		out = append(out, n)
 	}
 	return out
+}
+
+const efsDriver = "efs.csi.aws.com"
+
+// sameVolume reports whether other, the handle of another PV of driver,
+// names the backing volume of ours, a handle derived from the PV being
+// reclaimed. Most drivers name a volume by its whole handle. An EFS handle
+// is "fs-id[:subpath[:access-point]]", so two handles that differ in the
+// subpath can name the same access point: EFS compares the file system and
+// access point. Another PV's handle that does not parse is taken to share
+// the volume; a derived one that does not parse (a transform that does not
+// apply to EFS) names nothing.
+func sameVolume(driver, ours, other string) bool {
+	if ours == other {
+		return true
+	}
+	if driver != efsDriver {
+		return false
+	}
+	fa, apa, oka := efsVolume(ours)
+	if !oka {
+		return false
+	}
+	fb, apb, okb := efsVolume(other)
+	if !okb {
+		return true
+	}
+	// Without an access point, ours is the file system itself.
+	return fa == fb && (apa == "" || apa == apb)
+}
+
+// efsVolume parses an EFS CSI handle into its file system and access point
+// ("" when the handle names none).
+func efsVolume(h string) (fs, ap string, ok bool) {
+	parts := strings.SplitN(h, ":", 3)
+	if !strings.HasPrefix(parts[0], "fs-") || len(parts[0]) <= 3 {
+		return "", "", false
+	}
+	if len(parts) == 3 {
+		ap = parts[2]
+		if ap != "" && !strings.HasPrefix(ap, "fsap-") {
+			return "", "", false
+		}
+	}
+	return parts[0], ap, true
 }

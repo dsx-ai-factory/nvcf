@@ -111,10 +111,27 @@ func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) 
 			return err
 		}
 		if c.Spec.VolumeName != "" && len(vols) == 0 {
-			continue // bound to a static view or a PV already gone: not a clone's own volume
+			gone, err := s.claimVolumeGone(ctx, c)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				continue // bound to a static view: not a clone's own volume
+			}
+			// Its PV is gone, so it holds no storage; left, it would stay
+			// Pending or Lost after the record is removed. Removed only
+			// as read (UID, resourceVersion), so a claim re-created or
+			// re-bound since is kept.
+			uid, rv := c.UID, c.ResourceVersion
+			err = s.kubeClient.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name,
+				metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("delete clone claim %s/%s of a gone PV: %w", c.Namespace, c.Name, err)
+			}
+			continue
 		}
 		for _, pv := range vols {
-			if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, s.log); err != nil {
+			if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, short, s.log); err != nil {
 				return fmt.Errorf("PV %s of claim %s/%s reclaim: %w", pv, c.Namespace, c.Name, err)
 			}
 		}
@@ -129,12 +146,24 @@ func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) 
 	return nil
 }
 
+// claimVolumeGone reports whether the PV c names no longer exists.
+func (s *Server) claimVolumeGone(ctx context.Context, c *corev1.PersistentVolumeClaim) (bool, error) {
+	_, err := s.kubeClient.CoreV1().PersistentVolumes().Get(ctx, c.Spec.VolumeName, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("volume %s of claim %s/%s: %w", c.Spec.VolumeName, c.Namespace, c.Name, err)
+	}
+	return false, nil
+}
+
 // reclaimReleasedL2Volumes hands back the Released, provisioned PVs that
 // still name one of the claims (ns/name) they were bound to and still keep
 // their storage (Retain): a primary or writer volume an interrupted delete
 // left behind. A static view is never set to Delete: its volume is the
 // primary's.
-func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns string, claims ...string) error {
+func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns, short string, claims ...string) error {
 	pvs, err := s.kubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -154,7 +183,7 @@ func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns string, claims
 			// checkpoint's (by namespace and name) is handed back.
 			continue
 		}
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv.Name, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, s.log); err != nil {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv.Name, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, short, s.log); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", pv.Name, err))
 		}
 	}
@@ -176,6 +205,7 @@ func isNvsnapView(pv *corev1.PersistentVolume) bool {
 // nothing but owner uses its volume, else the PV is left untouched and
 // the error returned. Deleting the PV object instead would leave the
 // storage allocated for good.
-func reclaimL2Volume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, log logrus.FieldLogger) error {
-	return checkpointstore.ReclaimVolume(ctx, kube, name, owner, log)
+// short is the checkpoint's short hash, the reclaim-pending mark.
+func reclaimL2Volume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, short string, log logrus.FieldLogger) error {
+	return checkpointstore.ReclaimVolume(ctx, kube, name, owner, short, log)
 }

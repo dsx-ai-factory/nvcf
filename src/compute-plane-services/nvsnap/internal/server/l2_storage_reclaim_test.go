@@ -606,9 +606,11 @@ func TestDeleteL2Artifacts_ReleasedSweepSkipsAStaticPV(t *testing.T) {
 // Third-pass review P1, through nvsnap-server's delete: a reader view in
 // another namespace minted before views recorded their primary or
 // transform, on a driver whose nvmesh transform came from a storage-profile
-// overlay. The server deletes with no profile and cannot attribute that
-// view; the primary must stay Retain while its claim is bound, and the
-// error keeps the record for a retry.
+// overlay. On a99df632b the server could not attribute that view and set
+// the primary to Delete while the reader's claim was bound. While a pod
+// holds that claim (its deletion pending) the primary must stay Retain and
+// the error keep the record; once the reader is gone the retried delete
+// must hand the primary back.
 func TestDeleteL2Artifacts_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *testing.T) {
 	hash := "77aa12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef5677"
 	short := checkpointstore.ShortHash(hash)
@@ -622,25 +624,65 @@ func TestDeleteL2Artifacts_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *t
 	readerLabels := map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "reader-shared", "nvsnap.io/hash-short": short, "nvsnap.io/namespace": readerNS}
 	primary := onDriver(l2PV("pvc-primary", "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short))
 	primary.Status.Phase = corev1.VolumeReleased
+	readerView := "nvsnap-ro-pv-" + short + "-reader"
 	mustCreate(t, s,
 		primary,
 		onDriver(l2PV("nvsnap-ro-pv-"+short, "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, viewLabels, ns, "rox-"+short)),
-		onDriver(l2PV("nvsnap-ro-pv-"+short+"-reader", "zone:csi-primary:uuid1:"+readerNS, corev1.PersistentVolumeReclaimRetain, readerLabels, readerNS, "rox-"+short)),
+		onDriver(l2PV(readerView, "zone:csi-primary:uuid1:"+readerNS, corev1.PersistentVolumeReclaimRetain, readerLabels, readerNS, "rox-"+short)),
 		boundClaim(ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
-		boundClaim(readerNS, "rox-"+short, "nvsnap-ro-pv-"+short+"-reader", map[string]string{"nvsnap.io/hash-short": short}),
+		boundClaim(readerNS, "rox-"+short, readerView, map[string]string{"nvsnap.io/hash-short": short}),
 	)
 	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	inUse := true
+	kc := s.kubeClient.(*kubefake.Clientset)
+	// The fake client runs no finalizers: model the pending deletions.
+	kc.PrependReactor("delete", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		d := a.(k8stesting.DeleteAction)
+		return inUse && d.GetNamespace() == readerNS, nil, nil
+	})
+	kc.PrependReactor("delete", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return inUse && a.(k8stesting.DeleteAction).GetName() == readerView, nil, nil
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+	if _, policy := pvState(t, s, "pvc-primary"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s while reader claim %s/rox-%s is bound to a view of it, want Retain", policy, readerNS, short)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the record would be dropped with its primary still in use")
+	}
+
+	// The reader's pod exits: the retry itself must remove its claim and
+	// view (nothing else will) and then hand the primary back.
+	inUse = false
+	var retry cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &retry)
+	if _, policy := pvState(t, s, "pvc-primary"); policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("primary reclaim=%s after the reader went, want Delete (errors %v)", policy, retry.Errors)
+	}
+	if len(retry.Errors) > 0 {
+		t.Errorf("retry errors: %v", retry.Errors)
+	}
+}
+
+// A clone claim in another namespace whose PV is already gone holds no
+// storage: the delete removes it instead of leaving it Pending or Lost.
+func TestDeleteL2Artifacts_RemovesACloneClaimWhosePVIsGone(t *testing.T) {
+	hash := "5c6d7e8f9a0b5c6d7e8f9a0b5c6d7e8f9a0b5c6d7e8f9a0b5c6d7e8f9a0b5c6d"
+	short := checkpointstore.ShortHash(hash)
+	const ns, cloneNS = "fn-gone", "fn-restore"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	mustCreate(t, s, boundClaim(cloneNS, "rox-"+short, "pvc-gone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}))
 
 	var res cascadeDeleteResult
 	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
 
-	if _, policy := pvState(t, s, "pvc-primary"); policy != corev1.PersistentVolumeReclaimRetain {
-		t.Errorf("primary reclaim=%s while reader claim %s/rox-%s is bound to a view of it, want Retain", policy, readerNS, short)
+	if len(res.Errors) != 0 {
+		t.Errorf("unexpected errors: %v", res.Errors)
 	}
-	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(readerNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); err != nil {
-		t.Errorf("reader claim: %v", err)
-	}
-	if len(res.Errors) == 0 {
-		t.Error("no error reported: the record would be dropped with its primary still in use")
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(cloneNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("clone claim of a gone PV survived (err=%v)", err)
 	}
 }

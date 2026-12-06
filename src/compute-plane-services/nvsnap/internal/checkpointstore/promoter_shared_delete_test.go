@@ -739,7 +739,18 @@ func TestSharedVolumeDelete_ReclaimsOnlyTheWriterVolume(t *testing.T) {
 			if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			_ = p.Delete(ctx, delHash, "capture-ns")
+			// The views and claims are the record's (they name pv-primary
+			// as their source) and go; the volume they named is not its
+			// writer's, so it is left Retain (a leak is recoverable) and
+			// the delete completes.
+			if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+			assertViewGone(t, kc, secondaryPVName(delHash))
+			assertViewGone(t, kc, namespacedSecondaryPVName(delHash, "fn-ns"))
+			if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("reader claim left (err=%v)", err)
+			}
 			if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimRetain {
 				t.Errorf("reclaim=%s, want Retain", got)
 			}
