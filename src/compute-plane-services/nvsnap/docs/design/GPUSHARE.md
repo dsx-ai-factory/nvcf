@@ -641,7 +641,10 @@ rollback.
 - Held calls: while suspended, the shim holds launches, copies, memsets and
   stream memory operations made through the CUDA runtime or the driver's
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
-  copies, managed-memory prefetches and stream-ordered allocations. Not
+  copies, managed-memory prefetches and stream-ordered allocations, and
+  `cuMemMap` and multicast joins, binds and unbinds (these run without the
+  shim's state lock, which a multicast map would otherwise hold while it
+  waits for peers that need it; see "Locking" in `gpushare.c`). Not
   held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
   `cuLaunchGridAsync`, and calls a program links directly against
   `libcuda`.
