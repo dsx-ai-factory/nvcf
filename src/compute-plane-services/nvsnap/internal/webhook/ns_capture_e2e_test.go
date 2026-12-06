@@ -25,8 +25,23 @@ var e2eT0 = time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
 
 // e2eEngine is nscapture.CaptureEngine over an nsBed.
 type e2eEngine struct {
-	b       *nsBed
-	deleted int
+	b        *nsBed
+	deleted  int
+	released int
+}
+
+// WorkerState: every worker reports itself held since e2eT0.
+func (e *e2eEngine) WorkerState(context.Context, *corev1.Pod, string) (nscapture.WorkerState, bool, error) {
+	return nscapture.WorkerState{Held: true, Since: e2eT0}, true, nil
+}
+func (e *e2eEngine) ReleaseWorkers(_ context.Context, ns string) error {
+	e.b.mu.Lock()
+	defer e.b.mu.Unlock()
+	e.released++
+	for i := range e.b.live[ns] {
+		delete(e.b.live[ns][i].Annotations, nscapture.HoldAnnotation)
+	}
+	return nil
 }
 
 func (e *e2eEngine) Read(_ context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
@@ -39,7 +54,6 @@ func (e *e2eEngine) Preflight(context.Context, *nscapture.Plan) *nscapture.Refus
 func (e *e2eEngine) InboundConns(context.Context, *corev1.Pod) ([]nscapture.Conn, error) {
 	return nil, nil
 }
-func (e *e2eEngine) MarkNamespace(context.Context, string, bool) error { return nil }
 func (e *e2eEngine) ClaimRecord(context.Context, string, *nscapture.Plan) (bool, string, error) {
 	return true, "s1", nil
 }
@@ -67,8 +81,18 @@ func (e *e2eEngine) DeleteMembers(_ context.Context, pods []*corev1.Pod) {
 	e.b.mu.Lock()
 	defer e.b.mu.Unlock()
 	e.deleted += len(pods)
+	gone := map[string]bool{}
 	for _, p := range pods {
-		e.b.live[p.Namespace] = nil
+		gone[p.Namespace+"/"+p.Name] = true
+	}
+	for ns, live := range e.b.live {
+		var keep []corev1.Pod
+		for _, p := range live {
+			if !gone[ns+"/"+p.Name] {
+				keep = append(keep, p)
+			}
+		}
+		e.b.live[ns] = keep
 	}
 }
 func (e *e2eEngine) ReleaseEdge(context.Context, []*corev1.Pod, string, string) {}
@@ -89,7 +113,8 @@ func (r *e2eRestorer) Restore(_ context.Context, rec nscapture.Record, ph []*cor
 func (r *e2eRestorer) Delete(context.Context, *corev1.Pod) error { return nil }
 
 // runWarm makes ns's admitted pods run on node-a, ready since e2eT0 (the
-// edge still held: not Ready).
+// edge still held: not Ready), but for a held worker container: NotReady
+// while held, so its pod is not ContainersReady.
 func (b *nsBed) runWarm(ns string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -99,9 +124,19 @@ func (b *nsBed) runWarm(ns string) {
 		p.Spec.NodeName = "node-a"
 		p.Status.Phase = corev1.PodRunning
 		p.Status.PodIP = "10.0.0." + strconv.Itoa(i+1)
-		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", Started: &yes, Ready: true,
-			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(e2eT0)}}}}
-		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(e2eT0)}}
+		worker, _ := b.m.NamespaceCapture.Config.Exclude.WorkerContainer(p)
+		_, held := p.Annotations[nscapture.HoldAnnotation]
+		ready := corev1.ConditionTrue
+		p.Status.ContainerStatuses = nil
+		for _, c := range p.Spec.Containers {
+			r := !(held && c.Name == worker)
+			if !r {
+				ready = corev1.ConditionFalse
+			}
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{Name: c.Name, Started: &yes, Ready: r,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(e2eT0)}}})
+		}
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: ready, LastTransitionTime: metav1.NewTime(e2eT0)}}
 	}
 }
 
@@ -177,6 +212,81 @@ func TestNSCaptureEndToEndThroughAdmission(t *testing.T) {
 			}
 			if r := b.restore(t, "sr-b", rec); len(r) != 1 || len(r[0]) != len(plan.Members) {
 				t.Fatalf("new namespace restored %v", r)
+			}
+		})
+	}
+}
+
+// End to end with the worker hold: a container function's GPU pods carry
+// the worker sidecar and the namespace a Helm-style utils pod; every worker
+// is held from admission, reports itself held, and the capture runs in
+// worker mode. The decision clears the hold, and no replacement, restored
+// pod or later deploy's pod carries one: a restored worker pulls at once.
+func TestNSWorkerHoldEndToEnd(t *testing.T) {
+	for _, sh := range nsShapes {
+		t.Run(sh.name, func(t *testing.T) {
+			ctx := context.Background()
+			b := newNSBed(t)
+			b.m.NamespaceCapture.Now = func() time.Time { return e2eT0.Add(time.Hour) }
+			b.labels["sr-a"], b.labels["sr-b"] = nsFnLabels, nsFnLabels
+			workers := 0
+			for _, p := range append(sh.pods("sr-a", "1"), utilsPod("sr-a")) {
+				got := b.admit(t, gpuWorker(p))
+				if _, ok := nscapture.HoldDeadline(got); ok {
+					workers++
+				}
+			}
+			if workers == 0 {
+				t.Fatal("no worker held at admission")
+			}
+			b.runWarm("sr-a")
+			cfg := b.m.NamespaceCapture.Config
+			plan, err := cfg.Plan("sr-a", nsFnLabels, b.live["sr-a"], nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range plan.Members {
+				b.scale[metav1.GetControllerOf(m.Pod).Name] = int32(plan.Controllers[m.Slot.ControllerKey()])
+			}
+			eng := &e2eEngine{b: b}
+			capt := &nscapture.Capturer{Config: cfg, Engine: eng, Scale: b.scale, Node: "node-a",
+				Now: func() time.Time { return e2eT0.Add(time.Hour) }, Sleep: func(context.Context, time.Duration) error { return nil }}
+			res := capt.Attempt(ctx, "sr-a")
+			if res.Outcome != nscapture.CaptureCaptured || res.HoldMode != nscapture.HoldModeWorker || eng.released != 1 {
+				t.Fatalf("capture %+v released %d", res, eng.released)
+			}
+			rec := b.records[res.Key]
+			if rec.HoldMode != nscapture.HoldModeWorker {
+				t.Fatalf("record hold mode %q", rec.HoldMode)
+			}
+			for _, p := range b.live["sr-a"] {
+				if _, ok := p.Annotations[nscapture.HoldAnnotation]; ok {
+					t.Fatalf("%s still held after the decision", p.Name)
+				}
+			}
+			for _, p := range sh.pods("sr-a", "1") {
+				got := b.admit(t, gpuWorker(p))
+				if got.Annotations[nscapture.SessionAnnotation] != rec.Key {
+					t.Fatalf("replacement not a placeholder: %v", got.Annotations)
+				}
+				if _, ok := got.Annotations[nscapture.HoldAnnotation]; ok {
+					t.Fatalf("placeholder %s carries a hold", got.Name)
+				}
+			}
+			if r := b.restore(t, "sr-a", rec); len(r) != 1 || len(r[0]) != len(plan.Members) {
+				t.Fatalf("restored %v", r)
+			}
+			for _, p := range b.live["sr-a"] {
+				if _, ok := p.Annotations[nscapture.HoldAnnotation]; ok {
+					t.Fatalf("restored pod %s carries a hold", p.Name)
+				}
+			}
+			rec.State, rec.SourceNamespace = nscapture.StateComplete, ""
+			b.records[rec.Key] = rec
+			for _, p := range append(sh.pods("sr-b", "2"), utilsPod("sr-b")) {
+				if got := b.admit(t, gpuWorker(p)); got.Annotations[nscapture.HoldAnnotation] != "" {
+					t.Fatalf("later deploy: %s held", got.Name)
+				}
 			}
 		})
 	}

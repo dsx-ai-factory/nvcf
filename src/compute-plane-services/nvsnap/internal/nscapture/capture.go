@@ -24,13 +24,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// CaptureInProgressAnnotation marks a namespace while nvsnap captures it:
-// the platform does not report its instance ready or route to it while it
-// is set (the routing-gate contract). Its value is the RFC3339 UTC time the
-// capture started; NVCA ignores any other value, and a mark older than its
-// bound. It is removed when the capture ends.
-const CaptureInProgressAnnotation = "nvsnap.io/capture-in-progress"
-
 // MemberResult is one member's checkpoint.
 type MemberResult struct {
 	CheckpointID string
@@ -51,8 +44,13 @@ type CaptureEngine interface {
 	Preflight(ctx context.Context, plan *Plan) *Refusal
 	// InboundConns samples an edge pod's TCP connections.
 	InboundConns(ctx context.Context, p *corev1.Pod) ([]Conn, error)
-	// MarkNamespace sets or clears CaptureInProgressAnnotation.
-	MarkNamespace(ctx context.Context, ns string, on bool) error
+	// WorkerState reads the state file of worker container c of pod p
+	// (WorkerStateDir/WorkerStateFile), on its node; present is false
+	// when it has written none.
+	WorkerState(ctx context.Context, p *corev1.Pod, c string) (st WorkerState, present bool, err error)
+	// ReleaseWorkers clears HoldAnnotation on every pod of namespace ns
+	// that carries it: the namespace is decided.
+	ReleaseWorkers(ctx context.Context, ns string) error
 	// ClaimRecord claims record key for this capture; false when another
 	// capture holds it. started identifies the claim.
 	ClaimRecord(ctx context.Context, key string, plan *Plan) (claimed bool, started string, err error)
@@ -100,6 +98,14 @@ type CaptureResult struct {
 	RetryAt time.Time
 	Detail  string
 	Members int
+	// HoldMode is how the attempt kept invocations away (HoldModeWorker,
+	// HoldModeEdge), once it got that far; HoldDetail says why it fell
+	// back to the edge.
+	HoldMode   string
+	HoldDetail string
+	// ReleaseErr is set when the worker holds of a decided namespace
+	// could not all be cleared: the decision is to be made again.
+	ReleaseErr string
 }
 
 // Capturer captures namespaces.
@@ -115,6 +121,10 @@ type Capturer struct {
 	EdgeWindow time.Duration
 	Now        func() time.Time
 	Sleep      func(context.Context, time.Duration) error
+	// Seen returns when key was first asked about (and remembers now on
+	// the first call): when a worker was first seen unheld with its
+	// inference ready. nil: always now, so no worker ever times out.
+	Seen func(key string) time.Time
 }
 
 func (c *Capturer) now() time.Time {
@@ -136,8 +146,22 @@ func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// Attempt runs one capture attempt of namespace ns.
+// Attempt runs one capture attempt of namespace ns. Every decision (any
+// outcome but waiting, or another node's lead) clears the namespace's
+// worker holds: nothing will capture it now.
 func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
+	res := c.attempt(ctx, ns)
+	switch res.Outcome {
+	case CaptureWait, CaptureNotLeader:
+	default:
+		if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
+			res.ReleaseErr = err.Error()
+		}
+	}
+	return res
+}
+
+func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	nsLabels, pods, svcs, err := c.Engine.Read(ctx, ns)
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
@@ -175,7 +199,23 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		res.Outcome, res.Detail = CaptureSkipped, why
 		return res
 	}
-	if ok, at, why := Warm(plan.Pods(), c.now(), c.Config.WarmFor); !ok {
+	mode, held, why, wait := c.holdMode(ctx, plan, pods)
+	res.HoldMode = mode
+	if mode == HoldModeEdge && why != "" {
+		res.HoldDetail = why
+		if anyHeld(pods) {
+			// The fallback: no worker stays held behind an edge hold.
+			if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
+				res.Outcome, res.Detail = CaptureWait, "cannot release the worker holds: "+err.Error()
+				return res
+			}
+		}
+	}
+	if wait {
+		res.Outcome, res.Detail = CaptureWait, why
+		return res
+	}
+	if ok, at, why := WarmHeld(plan.Pods(), held, c.now(), c.Config.WarmFor); !ok {
 		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
 			return c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who))
 		}
@@ -189,8 +229,13 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	if r != nil {
 		return c.refuse(ctx, key, plan.Edge, r)
 	}
-	if r := c.edgeHeld(ctx, plan); r != nil {
-		return c.refuse(ctx, key, plan.Edge, r)
+	if mode == HoldModeEdge {
+		// Held workers pull nothing: the edge sample is the fallback's.
+		if r := c.edgeHeld(ctx, plan); r != nil {
+			r := c.refuse(ctx, key, plan.Edge, r)
+			r.HoldMode, r.HoldDetail = res.HoldMode, res.HoldDetail
+			return r
+		}
 	}
 	// The pod set the plan was made of, still: a member added, gone or
 	// restarted, or a controller rescaled, is another namespace.
@@ -206,13 +251,6 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		return c.refuse(ctx, key, plan.Edge, r)
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
 		return c.refuse(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"))
-	}
-	// Removed on every exit from here, a failed write included: the patch
-	// may have applied before its error.
-	defer func() { _ = c.Engine.MarkNamespace(context.WithoutCancel(ctx), ns, false) }()
-	if err := c.Engine.MarkNamespace(ctx, ns, true); err != nil {
-		res.Outcome, res.Detail = CaptureWait, "cannot mark the namespace: "+err.Error()
-		return res
 	}
 	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
 	if err != nil {
@@ -243,7 +281,7 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
-		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held"}
+		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}
@@ -379,4 +417,79 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 		}
 	}
 	return nil
+}
+
+// holdMode decides how this attempt keeps invocations away (design rev 11
+// §2a). The expected workers are the namespace's live pods with a worker
+// container. Worker mode needs every one held: its pod carries a future
+// HoldAnnotation, its worker is not Ready, and its state file says held.
+// held are the members whose worker reported (their warm runs from the
+// report). A worker not held yet while its inference is not ready, or for
+// less than WorkerAckWait after it is, is waited for. Anything else falls
+// back to the edge hold (mode HoldModeEdge, why the reason): no worker, a
+// worker without a hold or Ready while held, a state that cannot be read,
+// or no report within WorkerAckWait.
+func (c *Capturer) holdMode(ctx context.Context, plan *Plan, pods []corev1.Pod) (mode string, held map[string]HeldWorker, why string, wait bool) {
+	now := c.now()
+	members := plan.Pods()
+	inferenceReady := true
+	for _, p := range members {
+		w, _ := c.Config.Exclude.WorkerContainer(p)
+		inferenceReady = inferenceReady && ownContainersReady(p, w)
+	}
+	held = map[string]HeldWorker{}
+	workers := 0
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		w, ok := c.Config.Exclude.WorkerContainer(p)
+		if !ok {
+			continue
+		}
+		workers++
+		if dl, ok := HoldDeadline(p); !ok || !dl.After(now) {
+			return HoldModeEdge, nil, fmt.Sprintf("pod %s: its worker is not held", p.Name), false
+		}
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.Name == w && cs.Ready {
+				return HoldModeEdge, nil, fmt.Sprintf("pod %s: worker %s is Ready while held; it does not support the hold", p.Name, w), false
+			}
+		}
+		st, present, err := c.Engine.WorkerState(ctx, p, w)
+		if err != nil {
+			return HoldModeEdge, nil, fmt.Sprintf("pod %s: cannot read worker %s's state: %v", p.Name, w, err), false
+		}
+		if present && st.Held {
+			held[p.Name] = HeldWorker{Container: w, Since: st.Since}
+			continue
+		}
+		if !inferenceReady || !ownContainersReady(p, w) {
+			why, wait = fmt.Sprintf("pod %s: waiting for its inference to be ready", p.Name), true
+			continue
+		}
+		first := now
+		if c.Seen != nil {
+			first = c.Seen(plan.Namespace + "/" + p.Name + "/" + string(p.UID))
+		}
+		if now.Sub(first) >= WorkerAckWait {
+			return HoldModeEdge, nil, fmt.Sprintf("pod %s: worker %s reported no hold within %s of its inference being ready", p.Name, w, WorkerAckWait), false
+		}
+		why, wait = fmt.Sprintf("pod %s: waiting for worker %s to report itself held", p.Name, w), true
+	}
+	if workers == 0 {
+		return HoldModeEdge, nil, "no worker container in the namespace", false
+	}
+	return HoldModeWorker, held, why, wait
+}
+
+// anyHeld reports whether a pod carries a worker hold.
+func anyHeld(pods []corev1.Pod) bool {
+	for i := range pods {
+		if _, ok := pods[i].Annotations[HoldAnnotation]; ok {
+			return true
+		}
+	}
+	return false
 }

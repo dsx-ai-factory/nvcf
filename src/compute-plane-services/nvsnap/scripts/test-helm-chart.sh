@@ -272,10 +272,11 @@ def allows(group, res, verb):
     return any(group in r.get("apiGroups", []) and res in r.get("resources", []) and verb in r.get("verbs", []) for r in cr["rules"])
 for group, res in [("apps", "statefulsets/scale"), ("apps", "replicasets/scale"), ("apps", "deployments/scale"),
                    ("grove.io", "podcliques/scale"), ("grove.io", "podcliquescalinggroups/scale"),
-                   ("leaderworkerset.x-k8s.io", "leaderworkersets/scale"), ("", "namespaces")]:
-    verb = "patch" if res == "namespaces" else "get"
-    if not allows(group, res, verb):
-        sys.exit("the agent ClusterRole does not allow %s %s/%s" % (verb, group, res))
+                   ("leaderworkerset.x-k8s.io", "leaderworkersets/scale")]:
+    if not allows(group, res, "get"):
+        sys.exit("the agent ClusterRole does not allow get %s/%s" % (group, res))
+if allows("", "namespaces", "patch"):
+    sys.exit("the agent ClusterRole allows patch on namespaces; namespace capture writes no namespace mark")
 controllers = [("apps", "statefulsets"), ("apps", "replicasets"), ("apps", "deployments"), ("grove.io", "podcliques"),
                ("grove.io", "podcliquescalinggroups"), ("leaderworkerset.x-k8s.io", "leaderworkersets")]
 for group, res in controllers:
@@ -286,6 +287,6 @@ for r in cr["rules"]:
         if res.endswith("/scale") and set(r.get("verbs", [])) != {"get"}:
             sys.exit("the agent ClusterRole allows %s on %s; get only" % (r["verbs"], res))
 ' || fail "namespace capture flags or RBAC are wrong"
-pass "namespace capture is off by default; on, it gets its flags, get on /scale and list on its controller kinds, and patch on namespaces"
+pass "namespace capture is off by default; on, it gets its flags, get on /scale and list on its controller kinds, and no namespace patch"
 
 echo "OK — all helm chart checks passed"

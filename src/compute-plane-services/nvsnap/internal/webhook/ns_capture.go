@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +40,8 @@ type NamespaceCaptureAdmission struct {
 	// Pods and Services list a namespace's pods and Services.
 	Pods     func(ctx context.Context, ns string) ([]corev1.Pod, error)
 	Services func(ctx context.Context, ns string) ([]corev1.Service, error)
+	// Now is the clock of the worker hold's deadline; nil is time.Now.
+	Now func() time.Time
 }
 
 // nsAdmission is namespace capture's decision for one pod.
@@ -72,10 +75,19 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 	if _, ok := n.Config.Scope(labels); !ok {
 		return nsAdmission{}
 	}
+	mp := newMetaPatcher(pod)
 	if n.Config.Exclude.Excluded(pod) {
-		return nsAdmission{owned: true}
+		// Not captured; but a platform worker pod (a Helm function's
+		// utils) routes the namespace, and is held as any worker.
+		if _, worker := n.Config.Exclude.WorkerContainer(pod); !worker {
+			return nsAdmission{owned: true}
+		}
+		if _, found, err := m.nsRecord(ctx, pod, labels); err != nil || found {
+			return nsAdmission{owned: true}
+		}
+		return nsAdmission{owned: true, patches: m.nsWorkerHold(pod, mp)}
 	}
-	stamp := newMetaPatcher(pod).annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec))
+	stamp := mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec))
 	rec, found, err := m.nsRecord(ctx, pod, labels)
 	if err != nil {
 		log.WithError(err).Warn("namespace capture: cannot read the namespace's capture; the pod starts cold")
@@ -88,7 +100,42 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		// A capture exists: it is not captured again, so nothing is held.
 		return nsAdmission{owned: true, patches: stamp}
 	}
-	return nsAdmission{owned: true, patches: append(stamp, m.nsEdgeGate(ctx, pod, log)...)}
+	patches := append(stamp, m.nsEdgeGate(ctx, pod, log)...)
+	return nsAdmission{owned: true, patches: append(patches, m.nsWorkerHold(pod, mp)...)}
+}
+
+// nsWorkerHold holds pod's NVCF worker container, if it has one, from
+// admission until the namespace is decided (nscapture.HoldAnnotation): the
+// deadline, admission plus HoldInitial, and as volumes mounted into the
+// worker container only, without subPath so the kubelet updates them, the
+// deadline file and a directory for the worker's state. Placeholders and
+// pods of a namespace with a usable capture never get here.
+func (m *Mutator) nsWorkerHold(pod *corev1.Pod, mp *metaPatcher) []PatchOp {
+	n := m.NamespaceCapture
+	name, ok := n.Config.Exclude.WorkerContainer(pod)
+	if !ok {
+		return nil
+	}
+	now := time.Now
+	if n.Now != nil {
+		now = n.Now
+	}
+	patches := mp.annotation(nscapture.HoldAnnotation, nscapture.FormatHold(now().Add(nscapture.HoldInitial)))
+	patches = append(patches, addVolumes(pod, []corev1.Volume{
+		{Name: nscapture.HoldVolume, VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+			Items: []corev1.DownwardAPIVolumeFile{{Path: nscapture.HoldFile,
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['" + nscapture.HoldAnnotation + "']"}}}}}},
+		{Name: nscapture.WorkerStateVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+	})...)
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == name {
+			patches = append(patches, addContainerMounts(i, &pod.Spec.Containers[i], []corev1.VolumeMount{
+				{Name: nscapture.HoldVolume, MountPath: nscapture.HoldDir, ReadOnly: true},
+				{Name: nscapture.WorkerStateVolume, MountPath: nscapture.WorkerStateDir},
+			})...)
+		}
+	}
+	return patches
 }
 
 // nsRecord returns the capture of pod's function version, ok false when

@@ -37,9 +37,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -95,6 +95,25 @@ type nsCapture struct {
 	decided sync.Map
 	// driving: placeholder pod UID -> its namespace's restore runs here.
 	driving sync.Map
+	// seen: "<namespace>/<pod>/<uid>" -> when its worker was first seen
+	// unheld with its inference ready (nscapture.Capturer.Seen).
+	seen sync.Map
+}
+
+// seenAt is nscapture.Capturer.Seen over n.seen.
+func (n *nsCapture) seenAt(key string) time.Time {
+	t, _ := n.seen.LoadOrStore(key, time.Now())
+	return t.(time.Time)
+}
+
+// forget drops what n.seen holds of namespace ns: it is decided.
+func (n *nsCapture) forget(ns string) {
+	n.seen.Range(func(k, _ any) bool {
+		if strings.HasPrefix(k.(string), ns+"/") {
+			n.seen.Delete(k)
+		}
+		return true
+	})
 }
 
 // namespaceCapture returns the agent's namespace capture, nil when off.
@@ -145,7 +164,16 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 	if !owned {
 		return false
 	}
-	if n.cfg.Exclude.Excluded(pod) || pod.DeletionTimestamp != nil {
+	if pod.DeletionTimestamp != nil {
+		return true
+	}
+	n.renewWorkerHold(ctx, pod)
+	if n.cfg.Exclude.Excluded(pod) {
+		// A platform worker pod (a Helm function's utils) is not captured,
+		// but the attempt it triggers decides its hold too.
+		if _, worker := n.cfg.Exclude.WorkerContainer(pod); worker {
+			n.considerAttempt(ctx, pod)
+		}
 		return true
 	}
 	n.considerHold(ctx, pod)
@@ -205,9 +233,12 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
 		return nsDecidedRecheck
 	}
-	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName}
+	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt}
 	res := capt.Attempt(ctx, ns)
-	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members}
+	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members, "holdMode": res.HoldMode}
+	if res.HoldDetail != "" {
+		fields["holdFallback"] = res.HoldDetail
+	}
 	if res.Refusal != nil {
 		fields["reason"], fields["class"] = res.Refusal.Reason, res.Refusal.Class()
 	}
@@ -222,6 +253,17 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 			return d
 		}
 		return nsAttemptEvery
+	}
+	if res.ReleaseErr != "" {
+		// Decided, but a worker is still held: decide again.
+		log.WithFields(fields).WithField("error", res.ReleaseErr).Warn("namespace capture: cannot release the worker holds; trying again")
+		return nsAttemptEvery
+	}
+	n.forget(ns)
+	if res.HoldMode != "" && res.Outcome != nscapture.CaptureNotApplicable {
+		metrics.NamespaceCaptureHoldModes.WithLabelValues(res.HoldMode, res.Outcome).Inc()
+	}
+	switch res.Outcome {
 	case nscapture.CaptureCaptured:
 		log.WithFields(fields).WithField("detail", res.Detail).Info("namespace capture: captured; the namespace restores from it to verify it")
 	default:
@@ -378,24 +420,6 @@ func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture
 	return out, nil
 }
 
-// MarkNamespace sets the capture mark to the time the capture starts
-// (RFC3339, UTC), the value NVCA's routing gate reads, or removes it (a
-// merge-patch null) when the capture ends, whatever its outcome
-// (Capturer.Attempt defers the removal). NVCA honours a mark for
-// nvcaCaptureMarkMaxAge.
-func (e *nsEngine) MarkNamespace(ctx context.Context, ns string, on bool) error {
-	var v any
-	if on {
-		v = time.Now().UTC().Format(time.RFC3339)
-	}
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": map[string]any{nscapture.CaptureInProgressAnnotation: v}}})
-	if err != nil {
-		return err
-	}
-	_, err = e.n.a.kubeClient.CoreV1().Namespaces().Patch(ctx, ns, types.MergePatchType, patch, metav1.PatchOptions{})
-	return err
-}
-
 func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.Plan) (bool, string, error) {
 	c := e.n.c
 	rec, err := c.claimGroupRecord(ctx, key, e.n.a.keyDriver(ctx), plan.Leader(), len(plan.Members))
@@ -418,15 +442,6 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
 var nsCaptureTimeout = criuGroupCaptureTimeout
-
-// nvcaCaptureMarkMaxAge is how long NVCA honours the capture mark
-// (nscapture.CaptureInProgressAnnotation) before it treats it as stale:
-// criuGroupCaptureTimeout (60m) plus a 10m margin, configured on NVCA's
-// side (nvca pkg/nvca/nvsnap capture_in_progress.go,
-// EvaluateCaptureInProgress maxAge). A change to nsCaptureTimeout or
-// criuGroupCaptureTimeout must change NVCA's bound too
-// (TestCaptureTimeoutFitsNVCABound).
-const nvcaCaptureMarkMaxAge = 70 * time.Minute
 
 func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nscapture.MemberResult, bool, error) {
 	a := e.n.a

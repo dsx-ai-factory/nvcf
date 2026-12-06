@@ -41,8 +41,14 @@ func IsGPUPod(p *corev1.Pod) bool {
 	return false
 }
 
-// Excluded reports whether p is excluded from namespace capture.
+// Excluded reports whether p is excluded from namespace capture. A pod with
+// a GPU container never is (R8-H5): a container function's GPU pod carries
+// the platform's worker sidecar, and excluding is about freezing; the
+// sidecar is frozen with its pod.
 func (r ExcludeRules) Excluded(p *corev1.Pod) bool {
+	if IsGPUPod(p) {
+		return false
+	}
 	if r.Label != "" && p.Labels[r.Label] == "true" {
 		return true
 	}
@@ -66,17 +72,8 @@ func (r ExcludeRules) Excluded(p *corev1.Pod) bool {
 			}
 		}
 	}
-	if r.WorkerEnv != "" {
-		for _, c := range p.Spec.Containers {
-			if !contains(r.WorkerContainers, c.Name) {
-				continue
-			}
-			for _, e := range c.Env {
-				if e.Name == r.WorkerEnv {
-					return true
-				}
-			}
-		}
+	if _, ok := r.WorkerContainer(p); ok {
+		return true
 	}
 	if r.Selector != "" {
 		if sel, err := labels.Parse(r.Selector); err == nil && sel.Matches(labels.Set(p.Labels)) {
@@ -84,6 +81,26 @@ func (r ExcludeRules) Excluded(p *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// WorkerContainer returns the name of the pod's NVCF worker container: one
+// named as a worker container that carries the worker env (the platform
+// rule, nvca_platform_pods.go). ok is false when it has none.
+func (r ExcludeRules) WorkerContainer(p *corev1.Pod) (name string, ok bool) {
+	if r.WorkerEnv == "" {
+		return "", false
+	}
+	for _, c := range p.Spec.Containers {
+		if !contains(r.WorkerContainers, c.Name) {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == r.WorkerEnv {
+				return c.Name, true
+			}
+		}
+	}
+	return "", false
 }
 
 func contains(list []string, s string) bool {

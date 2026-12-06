@@ -42,9 +42,6 @@ func TestCaptureEveryShape(t *testing.T) {
 			if s, _ := b.sessions.Get(context.Background(), "sr-a"); s == nil || s.State != SessionPending || s.Record != res.Key {
 				t.Fatalf("session %+v", s)
 			}
-			if len(b.eng.marks) != 2 || !b.eng.marks[0] || b.eng.marks[1] {
-				t.Fatalf("namespace marks %v", b.eng.marks)
-			}
 			// The members' addresses are kept; everything else is closed.
 			keep := map[string]bool{}
 			for _, a := range b.eng.keepPeers[0] {
@@ -91,7 +88,7 @@ func TestCaptureNoControllerIsRefusedForGood(t *testing.T) {
 	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNoController {
 		t.Fatalf("%+v", res)
 	}
-	if len(b.eng.refusals) != 1 || len(b.eng.released) != 1 || len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 0 {
+	if len(b.eng.refusals) != 1 || len(b.eng.released) != 1 || len(b.eng.checkpoints) != 0 {
 		t.Fatalf("refusals %v released %v", b.eng.refusals, b.eng.released)
 	}
 }
@@ -109,8 +106,8 @@ func TestCaptureEdgeInboundAborts(t *testing.T) {
 	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonEdgeNotHeld || !strings.Contains(res.Detail, "10.9.9.9") {
 		t.Fatalf("%+v", res)
 	}
-	if len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 0 || len(b.eng.deleted) != 0 || len(b.eng.released) != 1 {
-		t.Fatalf("checkpoints %v marks %v deleted %v released %v", b.eng.checkpoints, b.eng.marks, b.eng.deleted, b.eng.released)
+	if len(b.eng.checkpoints) != 0 || len(b.eng.deleted) != 0 || len(b.eng.released) != 1 {
+		t.Fatalf("checkpoints %v deleted %v released %v", b.eng.checkpoints, b.eng.deleted, b.eng.released)
 	}
 	if len(b.eng.refusals) != 0 {
 		t.Fatal("edge-not-held is transient: not recorded for the configuration")
@@ -217,8 +214,8 @@ func TestCaptureSkippedWhenTheRecordBlocks(t *testing.T) {
 	b = newCaptureBed(t, shapes[0], "sr-a")
 	b.eng.notClaimed = true
 	res = b.cap.Attempt(context.Background(), "sr-a")
-	if res.Outcome != CaptureSkipped || len(b.eng.checkpoints) != 0 || len(b.eng.marks) != 2 {
-		t.Fatalf("%+v marks %v", res, b.eng.marks)
+	if res.Outcome != CaptureSkipped || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
 	}
 }
 
@@ -302,31 +299,6 @@ func TestNamesNamespace(t *testing.T) {
 	}
 	if got := NamesNamespace(p, ""); got != "" {
 		t.Fatalf("no namespace: %q", got)
-	}
-}
-
-// A mark that may have been written is removed on every exit, including
-// a failed write (the patch may have applied before the error).
-func TestCaptureMarkRemovedOnEveryExit(t *testing.T) {
-	b := newCaptureBed(t, shapes[0], "sr-a")
-	b.eng.markErr = errors.New("timeout")
-	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureWait || len(b.eng.checkpoints) != 0 {
-		t.Fatalf("%+v", res)
-	}
-	if len(b.eng.marks) != 2 || b.eng.marks[1] {
-		t.Fatalf("marks %v: the mark is not removed after a failed write", b.eng.marks)
-	}
-	for _, set := range []func(*captureBed){
-		func(b *captureBed) { b.eng.notClaimed = true },
-		func(b *captureBed) { b.eng.ckErr = errors.New("vote refused") },
-		func(b *captureBed) {},
-	} {
-		b := newCaptureBed(t, shapes[0], "sr-a")
-		set(b)
-		b.cap.Attempt(context.Background(), "sr-a")
-		if len(b.eng.marks) != 2 || !b.eng.marks[0] || b.eng.marks[1] {
-			t.Fatalf("marks %v", b.eng.marks)
-		}
 	}
 }
 

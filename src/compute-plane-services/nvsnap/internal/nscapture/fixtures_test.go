@@ -168,3 +168,12 @@ func platformPods(ns string) []corev1.Pod {
 }
 
 var fnLabels = map[string]string{"function-version-id": "fv-123"}
+
+// withWorker adds the NVCF worker sidecar (container llm-worker with
+// INSTANCE_ID) to the pod, after its own containers.
+func withWorker() podOpt {
+	return func(p *corev1.Pod) {
+		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "llm-worker", Image: "registry.example/worker:1",
+			Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}})
+	}
+}

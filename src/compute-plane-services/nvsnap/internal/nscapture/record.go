@@ -64,6 +64,9 @@ type Record struct {
 	// Edge is "held" when the edge Services were found, else
 	// "edge-unknown".
 	Edge string
+	// HoldMode is how the capture kept invocations away: HoldModeWorker
+	// (every worker held) or HoldModeEdge (the edge hold fallback).
+	HoldMode string
 	// SourceNamespace is set while the record is being verified: only the
 	// captured namespace restores from it then.
 	SourceNamespace string
@@ -103,6 +106,7 @@ func (r Record) Encode(d map[string]string) {
 		d["orderedStart"] = "true"
 	}
 	put(d, "edge", r.Edge)
+	put(d, "holdMode", r.HoldMode)
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
 	put(d, "boundNamespace", r.BoundNamespace)
@@ -136,8 +140,8 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 	}
 	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
-		BoundNamespace: d["boundNamespace"],
-		Controllers:    map[string]int{}}
+		BoundNamespace: d["boundNamespace"], HoldMode: d["holdMode"],
+		Controllers: map[string]int{}}
 	for i := 0; i < n; i++ {
 		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
 		if err != nil {

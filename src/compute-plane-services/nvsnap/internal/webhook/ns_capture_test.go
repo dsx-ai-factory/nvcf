@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -239,7 +240,7 @@ func TestNSCaptureUnknownEdgeHoldsEveryMember(t *testing.T) {
 func TestNSCaptureExcludedPods(t *testing.T) {
 	b := newNSBed(t)
 	b.labels["sr-a"] = nsFnLabels
-	ex := nsShapes[0].pods("sr-a", "1")[0]
+	ex := nsShapes[0].pods("sr-a", "1")[2] // etcd: no GPU
 	ex.Labels[nscapture.ExcludeLabel] = "true"
 	utils := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-a", Name: "utils"},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "utils", Image: "x"}}}}
@@ -273,11 +274,14 @@ func TestNSCaptureUnreadableNamespaceAdmitsPlainly(t *testing.T) {
 
 // recordOf is a capture of shape sh deployed in ns: the record the agent
 // writes, built from the stamped pods admission made.
-func recordOf(t *testing.T, sh nsShape, ns string, scale nsScale) nscapture.Record {
+func recordOf(t *testing.T, sh nsShape, ns string, scale nsScale, mod ...func(*corev1.Pod) *corev1.Pod) nscapture.Record {
 	t.Helper()
 	cfg := nscapture.DefaultConfig()
 	var pods []corev1.Pod
 	for i, p := range sh.pods(ns, "1") {
+		for _, f := range mod {
+			p = f(p)
+		}
 		q := p.DeepCopy()
 		if q.Name == "" {
 			q.Name = q.GenerateName + strconv.Itoa(i)
@@ -387,5 +391,128 @@ func TestNSCaptureScaleMismatchIsCold(t *testing.T) {
 	s, err := b.m.NamespaceCapture.Sessions.Get(context.Background(), "sr-b")
 	if err != nil || s == nil || s.State != nscapture.SessionCold {
 		t.Fatalf("session %+v %v", s, err)
+	}
+}
+
+// workerPod is a pod of shape p with the NVCF worker sidecar after its own
+// containers.
+func withNSWorker(p *corev1.Pod) *corev1.Pod {
+	p = p.DeepCopy()
+	p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "llm-worker", Image: "registry.example/worker:1",
+		Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}})
+	return p
+}
+
+// gpuWorker adds the worker sidecar to a GPU pod, as a container
+// function's pod has it.
+func gpuWorker(p *corev1.Pod) *corev1.Pod {
+	if !nscapture.IsGPUPod(p) {
+		return p
+	}
+	return withNSWorker(p)
+}
+
+// utilsPod is a Helm function's worker pod: the utils container with
+// INSTANCE_ID, no GPU.
+func utilsPod(ns string) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "utils"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{Name: "utils", Image: "registry.example/utils:1", Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}},
+			{Name: "log-shipper", Image: "registry.example/ship:1"}}}}
+}
+
+// assertWorkerHold checks the hold on pod: the deadline annotation at want
+// (zero: none), and the hold and state volumes mounted, without subPath,
+// into the worker container (index w) only.
+func assertWorkerHold(t *testing.T, pod *corev1.Pod, w int, want time.Time) {
+	t.Helper()
+	v, ok := pod.Annotations[nscapture.HoldAnnotation]
+	if want.IsZero() {
+		if ok {
+			t.Fatalf("%s: hold %q, want none", pod.Name, v)
+		}
+		for _, vol := range pod.Spec.Volumes {
+			if vol.Name == nscapture.HoldVolume || vol.Name == nscapture.WorkerStateVolume {
+				t.Fatalf("%s: volume %s without a hold", pod.Name, vol.Name)
+			}
+		}
+		return
+	}
+	if v != want.UTC().Format(time.RFC3339) {
+		t.Fatalf("%s: hold %q, want %s", pod.Name, v, want.UTC().Format(time.RFC3339))
+	}
+	vols := map[string]corev1.Volume{}
+	for _, vol := range pod.Spec.Volumes {
+		vols[vol.Name] = vol
+	}
+	hv, sv := vols[nscapture.HoldVolume], vols[nscapture.WorkerStateVolume]
+	if hv.DownwardAPI == nil || len(hv.DownwardAPI.Items) != 1 || hv.DownwardAPI.Items[0].Path != nscapture.HoldFile ||
+		hv.DownwardAPI.Items[0].FieldRef == nil || hv.DownwardAPI.Items[0].FieldRef.FieldPath != "metadata.annotations['"+nscapture.HoldAnnotation+"']" {
+		t.Fatalf("%s: hold volume %+v", pod.Name, hv)
+	}
+	if sv.EmptyDir == nil {
+		t.Fatalf("%s: state volume %+v", pod.Name, sv)
+	}
+	for i, c := range pod.Spec.Containers {
+		mounts := map[string]corev1.VolumeMount{}
+		for _, m := range c.VolumeMounts {
+			mounts[m.Name] = m
+		}
+		hm, hok := mounts[nscapture.HoldVolume]
+		sm, sok := mounts[nscapture.WorkerStateVolume]
+		if i != w {
+			if hok || sok {
+				t.Fatalf("%s: container %s mounts the hold", pod.Name, c.Name)
+			}
+			continue
+		}
+		if !hok || hm.MountPath != nscapture.HoldDir || hm.SubPath != "" || !hm.ReadOnly || !sok || sm.MountPath != nscapture.WorkerStateDir || sm.SubPath != "" {
+			t.Fatalf("%s: worker mounts %+v", pod.Name, c.VolumeMounts)
+		}
+	}
+}
+
+// Without a capture, every pod with a worker container is held from
+// admission for 10 minutes: a container function's GPU pod (a member, its
+// sidecar) and a Helm function's utils pod (excluded, but its worker
+// routes the namespace). Pods without a worker are not.
+func TestNSWorkerHoldOnAdmission(t *testing.T) {
+	b := newNSBed(t)
+	at := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	b.m.NamespaceCapture.Now = func() time.Time { return at }
+	b.labels["sr-a"] = nsFnLabels
+	pods := nsShapes[0].pods("sr-a", "1")
+	gpuPod := withNSWorker(pods[0])
+	got := b.admit(t, gpuPod)
+	if got.Annotations[nscapture.FingerprintAnnotation] == "" {
+		t.Fatal("the GPU pod with the worker sidecar is not a member")
+	}
+	assertWorkerHold(t, got, len(gpuPod.Spec.Containers)-1, at.Add(10*time.Minute))
+	assertWorkerHold(t, b.admit(t, utilsPod("sr-a")), 0, at.Add(10*time.Minute))
+	assertWorkerHold(t, b.admit(t, pods[1]), 0, time.Time{})
+	// Not a function namespace: nothing.
+	assertWorkerHold(t, b.admit(t, utilsPod("other")), 0, time.Time{})
+}
+
+// A namespace with a usable capture is not captured again: placeholders,
+// cold pods and the utils pod carry no hold, so a restored worker resumes
+// and pulls at once.
+func TestNSWorkerHoldNeverOnRestore(t *testing.T) {
+	for _, sh := range nsShapes {
+		t.Run(sh.name, func(t *testing.T) {
+			b := newNSBed(t)
+			b.m.NamespaceCapture.Now = func() time.Time { return time.Now() }
+			b.labels["sr-b"] = nsFnLabels
+			rec := recordOf(t, sh, "sr-src", b.scale, gpuWorker)
+			b.records[rec.Key] = rec
+			for _, p := range sh.pods("sr-b", "2") {
+				got := b.admit(t, gpuWorker(p))
+				if got.Annotations[nscapture.SessionAnnotation] == "" {
+					t.Fatalf("%s: not a placeholder", got.Name)
+				}
+				assertWorkerHold(t, got, 0, time.Time{})
+			}
+			assertWorkerHold(t, b.admit(t, utilsPod("sr-b")), 0, time.Time{})
+		})
 	}
 }

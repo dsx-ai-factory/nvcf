@@ -685,6 +685,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
 	// A namespace capture's edge check (ns_capture.go).
 	router.HandleFunc("/v1/pods/{namespace}/{pod}/inbound", a.inboundHandler).Methods("GET")
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/worker-state", a.workerStateHandler).Methods("GET")
 	// Capture preflight (capture_preflight.go): an instance's report, and
 	// the host checks of a pod on this node.
 	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")

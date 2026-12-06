@@ -461,3 +461,28 @@ func TestOrderedStartExcusesReplacements(t *testing.T) {
 		t.Fatal("one predecessor excused two late members")
 	}
 }
+
+// R8-H5: a container function's GPU pod carries the worker sidecar, which
+// the platform rule matches. A pod with a GPU container is never excluded:
+// excluding is about freezing, and the sidecar is frozen with its pod.
+func TestGPUPodIsNeverExcluded(t *testing.T) {
+	c := DefaultConfig()
+	fn := newPod("sr-a", "fn-0", ownedBy("apps/v1", "StatefulSet", "fn"), gpu(8), withWorker())
+	if c.Exclude.Excluded(fn) {
+		t.Fatal("a GPU pod with the worker sidecar is excluded")
+	}
+	m := c.Members([]corev1.Pod{*fn})
+	if len(m.Members) != 1 || m.GPU != 1 {
+		t.Fatalf("members %d gpu %d", len(m.Members), m.GPU)
+	}
+	for _, opt := range []podOpt{label(ExcludeLabel, "true"), func(p *corev1.Pod) { p.Annotations["nvca.nvcf.nvidia.io/nvca-infra-object"] = "true" }} {
+		p := newPod("sr-a", "fn-1", gpu(1))
+		opt(p)
+		if c.Exclude.Excluded(p) {
+			t.Errorf("GPU pod excluded: labels %v annotations %v", p.Labels, p.Annotations)
+		}
+	}
+	if !c.Exclude.Excluded(newPod("sr-a", "utils-x", withWorker())) {
+		t.Error("the CPU worker pod (a Helm function's utils) stays excluded")
+	}
+}

@@ -295,6 +295,16 @@ var (
 		Name:      "model_cache_bytes_total",
 		Help:      "Bytes the node model cache wrote, by operation (harvest, fetch).",
 	}, []string{"op"})
+
+	// NamespaceCaptureHoldModes counts decided namespace capture attempts
+	// by how they kept invocations away: "worker" (every NVCF worker held)
+	// or "edge" (the edge hold fallback), and by outcome. Both labels are
+	// bounded enums.
+	NamespaceCaptureHoldModes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_hold_mode_total",
+		Help:      "Decided namespace capture attempts by hold mode (worker, edge) and outcome.",
+	}, []string{"mode", "outcome"})
 )
 
 var lifecycleCollectors = []prometheus.Collector{
@@ -303,7 +313,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
-	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired,
+	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired, NamespaceCaptureHoldModes,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of

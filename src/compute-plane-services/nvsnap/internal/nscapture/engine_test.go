@@ -35,8 +35,6 @@ type fakeEngine struct {
 	inbound map[string][][]Conn
 	sampled map[string]int
 
-	marks       []bool
-	markErr     error
 	notClaimed  bool
 	ckErr       error
 	ckStopped   bool
@@ -51,11 +49,38 @@ type fakeEngine struct {
 	resets   []string
 	deleted  []string
 	released []string
+
+	// workers: pod name -> the worker state file, absent when not
+	// written; workerErr fails every read.
+	workers   map[string]WorkerState
+	workerErr error
+	// releasedWorkers: the namespaces whose worker holds were cleared.
+	releasedWorkers []string
+}
+
+func (e *fakeEngine) WorkerState(_ context.Context, p *corev1.Pod, _ string) (WorkerState, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.workerErr != nil {
+		return WorkerState{}, false, e.workerErr
+	}
+	st, ok := e.workers[p.Name]
+	return st, ok, nil
+}
+
+func (e *fakeEngine) ReleaseWorkers(_ context.Context, ns string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.releasedWorkers = append(e.releasedWorkers, ns)
+	for i := range e.pods {
+		delete(e.pods[i].Annotations, HoldAnnotation)
+	}
+	return nil
 }
 
 func newFakeEngine(pods []corev1.Pod, sessions *Sessions) *fakeEngine {
 	return &fakeEngine{nsLabels: fnLabels, pods: pods, records: map[string]Record{}, sessions: sessions,
-		inbound: map[string][][]Conn{}, sampled: map[string]int{}}
+		inbound: map[string][][]Conn{}, sampled: map[string]int{}, workers: map[string]WorkerState{}}
 }
 
 func (e *fakeEngine) Read(_ context.Context, _ string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
@@ -94,14 +119,6 @@ func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, err
 		return s[n], nil
 	}
 	return nil, nil
-}
-
-func (e *fakeEngine) MarkNamespace(_ context.Context, _ string, on bool) error {
-	e.marks = append(e.marks, on)
-	if on {
-		return e.markErr
-	}
-	return nil
 }
 
 func (e *fakeEngine) ClaimRecord(context.Context, string, *Plan) (bool, string, error) {
@@ -217,7 +234,15 @@ func newCaptureBed(t *testing.T, sh shape, ns string) *captureBed {
 	clock := func() time.Time { return b.now }
 	b.sessions = &Sessions{Client: b.kc, Namespace: "nvsnap-system", Config: DefaultConfig(), Scale: b.scale, Now: clock}
 	b.eng = newFakeEngine(pods, b.sessions)
+	seen := map[string]time.Time{}
 	b.cap = &Capturer{Config: DefaultConfig(), Engine: b.eng, Scale: b.scale, Node: "node-a", Now: clock,
+		Seen: func(key string) time.Time {
+			if t, ok := seen[key]; ok {
+				return t
+			}
+			seen[key] = b.now
+			return b.now
+		},
 		Sleep: func(context.Context, time.Duration) error { return nil }}
 	return b
 }

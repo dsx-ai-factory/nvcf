@@ -8,7 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 Status: built behind `agent.namespaceCapture` (default off), not yet run
 on a GPU cluster. The v1 group capture path is unchanged with the flag
 off. Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
-(the capture and restore drivers), `internal/webhook/ns_capture.go`
+(the capture and restore drivers), `internal/agent/ns_worker_hold.go` (the
+worker hold's lease and state file), `internal/webhook/ns_capture.go`
 (admission). End-to-end tests over a fake cluster:
 `internal/nscapture/e2e_test.go` and
 `internal/webhook/ns_capture_e2e_test.go` (through admission).
@@ -28,6 +29,7 @@ of each controller kind's `/scale`.
 
 - [The contract](#the-contract)
 - [Membership](#membership)
+- [Worker hold](#worker-hold)
 - [Edge hold](#edge-hold)
 - [Sequence](#sequence)
 - [Slots and the restore session](#slots-and-the-restore-session)
@@ -41,16 +43,20 @@ of each controller kind's `/scale`.
 
 1. **Unit.** Every pod of a function namespace except the excluded ones is
    captured and restored together.
-2. **Routing gate.** While nvsnap captures a namespace it sets the
-   namespace annotation `nvsnap.io/capture-in-progress`; the platform must
-   not report the instance ready or route to it while it is set (an
-   explicit platform contract, open question Q1). Until the platform
-   honours it, nvsnap holds the edge pods out of Ready and aborts the
-   capture with `edge-not-held` if an edge pod receives data from a
-   non-member right before the quiesce vote.
+2. **Routing gate.** Invocations reach an instance only through its NVCF
+   worker, which pulls from a queue shared by all instances once its
+   inference is healthy. The platform's instance phase does not gate that
+   pull, so nvsnap sets no namespace mark. A worker that supports it is
+   held from admission and never starts pulling until nvsnap has decided
+   the namespace ([Worker hold](#worker-hold)). Otherwise nvsnap falls back
+   to holding the edge pods out of Ready and aborts the capture with
+   `edge-not-held` if an edge pod receives data from a non-member right
+   before the quiesce vote ([Edge hold](#edge-hold)).
 3. **Warm.** A capture starts when every member's own containers are ready
    (`ContainersReady`) and have stayed so, with no restart, for `warmFor`
-   (60 s).
+   (60 s). A member whose NVCF worker is held is warm from the worker's
+   report instead: its other containers ready, the worker NotReady while
+   held.
 4. **One sequence.** Quiesce vote (GPU memory saved while the processes
    run), hold the GPU members, hold the other members, close every
    connection to a non-member, dump all, post-dump barrier, delete all,
@@ -72,9 +78,14 @@ of each controller kind's `/scale`.
 - Members are its pods that are Pending or Running and not being deleted,
   minus the excluded ones. Succeeded and Failed (evicted) pods are ignored.
 - Excluded: pods labelled `nvsnap.io/exclude=true`, the platform's own pods
-  (an infrastructure annotation, the utils pod, the SMB server; the same set
-  as v1), and any pod the configured exclude selector matches. Excluded
-  pods are never held, frozen, captured or deleted.
+  (an infrastructure annotation, the utils pod, the SMB server, a pod with
+  the NVCF worker container; the same set as v1), and any pod the
+  configured exclude selector matches. Excluded pods are never frozen,
+  captured or deleted.
+- A pod with a GPU container is never excluded, whatever matches it
+  (`ExcludeRules.Excluded`). A container function's GPU pod carries the
+  worker sidecar, which the platform rule matches; excluding is about
+  freezing, and the sidecar is frozen with its pod.
 - Membership is read at the start of an attempt. A member added, removed or
   restarted during the attempt aborts it (`member-changed`).
 - Controllers are read twice, after warm and again just before the record
@@ -89,6 +100,55 @@ of each controller kind's `/scale`.
 - A member no controller owns refuses the capture (`no-controller`,
   structural): its restore deletes it, and nothing would recreate it.
 
+## Worker hold
+
+- **Which containers.** The NVCF worker container is the platform rule
+  nvsnap already uses: a container named `utils` or `llm-worker` that
+  carries the env `INSTANCE_ID` (`ExcludeRules.WorkerContainer`). The
+  expected workers are every live pod of the namespace with one: the GPU
+  pods of a container function (the sidecar) and the utils pod of a Helm
+  function (excluded, but it routes the namespace).
+- **Signal.** Admission stamps `nvsnap.io/hold-invocations: <RFC3339
+  deadline>`, admission plus 10 min, on each pod with a worker container
+  in a function namespace with no usable capture. It adds a downward API
+  volume of that annotation at `/var/run/nvsnap/hold/hold-invocations` and
+  an emptyDir at `/var/run/nvsnap/worker`, both mounted without subPath
+  into the worker container only (`nsWorkerHold`). Placeholders, restored
+  pods and every pod of a namespace with a usable capture never carry it:
+  a restored worker resumes, sees no hold and pulls.
+- **Lease.** The agent of the pod's node renews the deadline to now plus
+  5 min once a minute (`renewWorkerHold`), for at most 2 h after the pod
+  was created (`nsWorkerHoldLimit`: a cold start plus the capture
+  timeout). The renewal applies only while the value it read is still on
+  the pod. Every decision clears the annotation on every pod of the
+  namespace (`Capturer.Attempt`, `nsEngine.ReleaseWorkers`): captured,
+  refused, failed, skipped (a capture exists) or not applicable; a release
+  that fails is decided again. If nvsnap stops, the hold ends at most
+  5 min after the last renewal.
+- **Worker side** (the NVCF worker, not in this repository): after its
+  inference-ready wait and before it pulls, it waits while the deadline is
+  in the future, reports NotReady meanwhile, and writes
+  `{"held":true,"since":...}` to `/var/run/nvsnap/worker/state`. A
+  missing, malformed or past deadline is no hold.
+- **Capability check** (`Capturer.holdMode`, before warm). The agent reads
+  each worker's state file through `/proc/<worker pid>/root` on its node,
+  and through `/v1/pods/{ns}/{pod}/worker-state` on the worker's node's
+  agent otherwise. Every expected worker must report `held` before the
+  warm window can complete. A held member is warm from its worker's
+  report, its worker's readiness not counted. A worker not held yet is
+  waited for while its inference is not ready, and for 60 s after.
+- **Fallback** to the edge hold, the worker holds cleared at once, when:
+  the namespace has no worker container; a worker has no hold or one past
+  its deadline; a worker is Ready while held (it does not support the
+  hold); its state cannot be read (no peer agent answers, a malformed
+  file); or no report within 60 s of its inference being ready (no state
+  file).
+- The mode of each attempt is on the record (`holdMode`: `worker` or
+  `edge`), in the attempt's log line (with the fallback reason) and in the
+  metric `nvsnap_namespace_capture_hold_mode_total{mode,outcome}`, counted
+  once per decided attempt. In worker mode the inbound edge sample is
+  skipped: no held worker pulls.
+
 ## Edge hold
 
 - The edge is the members selected by the namespace's Services that match
@@ -96,8 +156,8 @@ of each controller kind's `/scale`.
   matching, every member is the edge (`edge-unknown`, the v1 behaviour).
 - The webhook gives the readiness gate `nvsnap.io/capture-settled` to edge
   pods only, and only while the function version has no usable capture.
-  Workers, etcd and NATS become Ready as usual, so nothing waits on a held
-  worker.
+  Other members become Ready as usual (an NVCF worker under the worker
+  hold aside), so nothing waits on a held edge.
 - Admission (`internal/webhook/ns_capture.go`), for each pod of a
   function namespace that is not excluded:
   1. stamp `nvsnap.io/ns-fingerprint` from the spec as submitted;
@@ -110,7 +170,10 @@ of each controller kind's `/scale`.
      process configuration). A placeholder that cannot be prepared ends
      the session cold;
   3. with a capture that does not restore here, start cold, not held;
-  4. with no capture, hold the pod when it is at the edge.
+  4. with no capture, hold the pod when it is at the edge, and hold its
+     worker when it has one ([Worker hold](#worker-hold)).
+  An excluded pod with a worker container (the utils pod) gets only the
+  worker hold, and only with no usable capture.
   The v1 capture hold and group restore never act on these pods. When the
   namespace's labels cannot be read, the pod is admitted plainly: neither
   held nor restored.
@@ -129,8 +192,8 @@ member:
 |---|---|---|
 | Plan | members, slots, edge, member addresses, ordered start | `internal/nscapture` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
-| Edge check | sample each edge pod's inbound TCP twice; abort on data from a non-member | `/v1/pods/{ns}/{pod}/inbound` |
-| Mark | namespace annotation `nvsnap.io/capture-in-progress`, set to the RFC3339 UTC time the capture starts and removed on every exit; NVCA honours it for 70 min (the 60 min capture timeout plus 10 min), so the two bounds change together | `nsEngine.MarkNamespace` |
+| Hold mode | every worker reports itself held, or fall back to the edge hold | `Capturer.holdMode`, `/v1/pods/{ns}/{pod}/worker-state` |
+| Edge check | edge mode only: sample each edge pod's inbound TCP twice; abort on data from a non-member | `/v1/pods/{ns}/{pod}/inbound` |
 | Record | claim the v2 record (`schemaVersion: 2`) | ConfigMap compare-and-swap |
 | Vote and holds | every GPU member votes (one voter for a one-pod namespace); GPU members held at the vote, the others at the freeze point | `groupCheckpoint`, `instanceHold` |
 | Close | after the hold, before the dump: every TCP connection whose peer is not a member address is destroyed (`SOCK_DESTROY`) | `destroyTCPInNS` |
@@ -231,9 +294,8 @@ aliases (`serviceAddrs`) are kept for the restore.
 
 With the flag on, the agent's ClusterRole gains `get` on the `/scale`
 subresource and `list` on statefulsets, replicasets, deployments,
-podcliques, podcliquescalinggroups and leaderworkersets, and `patch` on
-namespaces
-(the capture mark).
+podcliques, podcliquescalinggroups and leaderworkersets. The worker hold
+uses the agent's existing `patch` on pods.
 
 Rollback: set `agent.namespaceCapture.enabled=false`. v2 records are then
 unused; v1 records are untouched by v2.
@@ -256,9 +318,15 @@ and the shim flags, so a change of any of them retries.
 
 ## Open questions
 
-- Q1 (platform): honour `nvsnap.io/capture-in-progress` as the routing
-  gate for every instance type; which Service is the ingress of a Dynamo
-  function.
+- Q1 (NVCF, SRE): the worker side of the hold (wait, NotReady, state
+  file) in worker-utils and its default image bump; whether a NotReady
+  instance during the first hold (warm plus capture, minutes) is
+  acceptable for minInstances=1 functions; which Service is the ingress
+  of a Dynamo function for the fallback. Placeholder: until the worker
+  ships it, every namespace runs the edge fallback.
+- Q6: a namespace whose first attempt sees no GPU pod yet (a Helm
+  function's utils pod created first) is not applicable and its worker
+  hold is cleared; its later capture runs the edge fallback.
 - Q2 (platform, SRE): the exclude list per platform.
 - Q3: the v1 refusal of unknown record schemas must reach every cluster
   before any v2 record exists there.
