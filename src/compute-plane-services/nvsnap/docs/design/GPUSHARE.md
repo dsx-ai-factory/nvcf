@@ -595,7 +595,14 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   new or send (`UCS_ERR_CANCELED`). `ucp_request_cancel` goes through the
   gate like every call on a worker; one that waited across a release does
   nothing, as its request went with the worker (UCX's cancel is best
-  effort).
+  effort). `ucp_request_check_status` and `ucp_request_free` do not
+  wait (the drain needs the app to free requests while UCX work is held);
+  while released they do not reach UCX: the status is `UCS_ERR_CANCELED`
+  and a free does nothing. No request UCX allocated can outlive a release
+  (the drain waits until the app has freed each one), so a request then
+  is the app's own storage or one it already freed. A host test walks the
+  library's exported `ucp_`/`uct_`/`ucs_` symbols and fails on any that
+  does not go through the gate and is not listed with a reason.
 - **`load`**, once GPU memory is back at its addresses: the context,
   workers and their active-message handlers, and memory registrations are
   made again, on the NICs the process now has. New UCX work keeps waiting

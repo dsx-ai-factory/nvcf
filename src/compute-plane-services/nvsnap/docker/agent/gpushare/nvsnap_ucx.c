@@ -50,6 +50,7 @@
 #include <link.h>
 #include <linux/kcmp.h>
 #include <poll.h>
+#include <sched.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -450,6 +451,35 @@ static int ux_enter(int wait)
 }
 
 static void ux_leave(void) { __atomic_sub_fetch(&ux_inflight, 1, __ATOMIC_SEQ_CST); }
+
+/* Enter UCX for a call on a request, which never waits: the drain needs
+ * the app's threads to free requests while UCX work is held. -1 (nothing
+ * to do in UCX) while released, when every UCX request is gone: a request
+ * UCX allocated cannot outlive a release (the quiesce drains until the app
+ * has freed each one), so a request then is the app's own storage, or one
+ * it freed already. Counted apart from ux_inflight: such calls destroy no
+ * worker, and an app polling a request's status while the drain runs must
+ * not keep the drain from progressing the worker that completes it. The
+ * release waits for those inside (ux_wait_requests); leave with
+ * ux_leave_req. */
+static int ux_inflight_req;
+
+static int ux_enter_nowait(void)
+{
+    __atomic_add_fetch(&ux_inflight_req, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) || ux_driving) return 0;
+    __atomic_sub_fetch(&ux_inflight_req, 1, __ATOMIC_SEQ_CST);
+    return -1;
+}
+
+static void ux_leave_req(void) { __atomic_sub_fetch(&ux_inflight_req, 1, __ATOMIC_SEQ_CST); }
+
+/* At the release, with ux_released set: wait for request calls that
+ * entered before they could see it (they do not wait, and finish at once). */
+static void ux_wait_requests(void)
+{
+    while (__atomic_load_n(&ux_inflight_req, __ATOMIC_SEQ_CST)) sched_yield();
+}
 
 static void ux_open_gate(void)
 {
@@ -1160,17 +1190,27 @@ API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *heade
     return r;
 }
 
+/* While released, a request's worker is gone: it can never complete, so
+ * its status is cancelled. UCX is not asked: the request may be one UCX
+ * freed with the worker. */
 API ucs_status_t ucp_request_check_status(void *request)
 {
+    if (ux_enter_nowait() < 0) return UCS_ERR_CANCELED;
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
-    return l ? l->request_check_status(request) : UCS_ERR_NO_ELEM;
+    ucs_status_t s = l ? l->request_check_status(request) : UCS_ERR_NO_ELEM;
+    ux_leave_req();
+    return s;
 }
 
+/* While released there is no UCX request to free (see ux_enter_nowait):
+ * nothing is done, and the count of requests the app holds stays. */
 API void ucp_request_free(void *request)
 {
+    if (ux_enter_nowait() < 0) return;
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (l) l->request_free(request);
     __atomic_sub_fetch(&ux_outstanding, 1, __ATOMIC_SEQ_CST);
+    ux_leave_req();
 }
 
 /* Through the gate, as every call that reaches a worker: with UCX work
@@ -1590,6 +1630,7 @@ int nvsnap_ucx_release(char *reply, size_t n)
     ux_quiesced = 0;
     ux_n_own = 0;  /* its RDMA files go with it */
     __atomic_store_n(&ux_released, 1, __ATOMIC_SEQ_CST);
+    ux_wait_requests();
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_RKEY && ux_objs[k]->real && !ux_objs[k]->dead) {
             ux_objs[k]->lib->rkey_destroy(ux_objs[k]->real);

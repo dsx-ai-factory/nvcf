@@ -49,6 +49,11 @@ worker's control socket. It checks that
     and cannot make new UCX objects then;
   * ucp_request_cancel waits for the gate as other calls do; across a
     release it does nothing (the request went with its worker);
+  * ucp_request_check_status and ucp_request_free, which must not wait
+    (the drain needs the app to free requests), do not reach UCX while
+    released: cancelled, and nothing;
+  * every ucp_/uct_/ucs_ call the library exports enters the gate, or is
+    listed with why no release can touch what it takes (a guard);
   * an app's epoll set on a worker's event fd wakes after a rebuild also
     when it was added by the raw epoll_ctl system call (as Go's runtime
     adds it), before the release or while released.
@@ -59,6 +64,7 @@ UCX's headers come from the compiler's path: CPATH, or /usr/include.)
 """
 
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -451,6 +457,8 @@ int plugin(char c, char *out, size_t n)
     }
     else if (c == 'y') { extern int stub_cancels; pthread_join(cancel_th, NULL); s = stub_cancels; }
     else if (c == 'z') { extern int stub_cancels; s = stub_cancels; }
+    else if (c == 'T') s = ucp_request_check_status(app_req);       /* a request in the app's storage: its status */
+    else if (c == 'G') ucp_request_free(app_req);                  /* (misused) freed */
     else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
     else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
@@ -936,6 +944,86 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("z"), "0 live=1,1,1,1,1,0 uaf=0", "a cancel reached UCX with UCX work held")
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("y"), "1 live=1,1,1,1,1,0 uaf=0")
+
+    def test_request_calls_while_released_do_not_reach_ucx(self):
+        # ucp_request_check_status and ucp_request_free do not wait for the
+        # gate (the drain needs the app to free requests while UCX work is
+        # held), but while released every UCX request is gone: a status
+        # check says cancelled, a free does nothing, neither reaches UCX.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("T"), "-16 live=0,0,0,0,0,0 uaf=0", "a status check reached UCX while released")
+        self.assertEqual(self.do("G"), "0 live=0,0,0,0,0,0 uaf=0", "a request free reached UCX while released")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # the count of requests the app holds is intact
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_every_intercepted_ucx_call_goes_through_the_gate(self):
+        # The library's interception table: every ucp_/uct_/ucs_ symbol it
+        # exports. Each must enter the gate (ux_enter, ux_enter_nowait, or
+        # the GPU-device API's ucx_dev_enter), or be listed below with why
+        # a release cannot touch what it takes. And each UCX call the
+        # library declares handled (UCP_FNS) must be exported, or be listed
+        # as passed through. A new wrapper without a gate fails here.
+        ungated = {
+            "ucp_config_read": "a config is not a UCX object the release destroys",
+            "ucp_config_modify": "a config is not a UCX object the release destroys",
+            "ucp_config_release": "a config is not a UCX object the release destroys",
+            "ucp_device_mem_list_release": "a live list refuses quiesce: no release while one exists",
+            "ucs_netlink_route_exists": "a kernel route query: no UCX object",
+            "ucs_netlink_is_best_route": "a kernel route query: no UCX object",
+            "ucs_netlink_get_local_route_ndev_index": "a kernel route query: no UCX object",
+        }
+        passed_through = {"ucp_rkey_buffer_release": "frees the app's packed-rkey bytes: no UCX object"}
+        gates = ("ux_enter(", "ux_enter_nowait(", "ucx_dev_enter(")
+        lib = os.path.join(self.tmp, "libnvsnap_gpushare.so")
+        out = subprocess.run(["nm", "-D", "--defined-only", lib], check=True, capture_output=True, text=True).stdout
+        exported = sorted({ln.split()[-1] for ln in out.splitlines()
+                           if ln.split() and ln.split()[-1].startswith(("ucp_", "uct_", "ucs_"))})
+        self.assertIn("ucp_put_nbx", exported)
+        src = ""
+        for f in ("nvsnap_ucx.c", "gpushare.c"):
+            with open(os.path.join(SRC, f)) as fh:
+                src += fh.read() + "\n"
+
+        def body(name):
+            m = re.search(r"^(?:API |int8_t |int |void |unsigned |ucs_status_t |ucs_status_ptr_t )[^;{]*\b%s\(" % name,
+                          src, re.M)
+            if not m:  # made by a macro (UCX_DEV_CREATE(name)): the macro's body
+                mm = re.search(r"^(\w+)\(%s\)$" % name, src, re.M)
+                self.assertIsNotNone(mm, "%s is exported but not defined in the library's source" % name)
+                m = re.search(r"^#define %s\(" % mm.group(1), src, re.M)
+                end = src.index("\n\n", m.start())
+                return src[m.start():end]
+            i = src.index("{", m.end())
+            depth = 0
+            for j in range(i, len(src)):
+                depth += {"{": 1, "}": -1}.get(src[j], 0)
+                if depth == 0:
+                    return src[i:j + 1]
+            self.fail("unbalanced braces after " + name)
+
+        bad = []
+        for name in exported:
+            gated = any(g in body(name) for g in gates)
+            if name in ungated:
+                if gated:
+                    bad.append("%s is listed as ungated but enters the gate: take it off the list" % name)
+            elif not gated:
+                bad.append("%s is intercepted but does not go through the gate" % name)
+        for name in ungated:
+            if name not in exported:
+                bad.append("%s is listed as ungated but not exported: take it off the list" % name)
+        fns = re.search(r"#define UCP_FNS\(X\)(.*?)\n\n", src, re.S).group(1)
+        for n in re.findall(r"X\([^,]+,\s*(\w+),", fns):
+            name = "ucp_" + n
+            if name not in exported and name not in passed_through:
+                bad.append("%s is handled (UCP_FNS) but not intercepted: it reaches UCX with no gate" % name)
+        self.assertEqual(bad, [])
 
     def test_allocated_memory_refuses(self):
         self.start()
