@@ -249,6 +249,11 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 	if g.leader.Name != dsDecodeLdr+"-0" {
 		t.Fatalf("prefill and decode scaling groups: leader %s, want decode rank 0", g.leader.Name)
 	}
+	// The leader holds slot 0, its record's rank 0, which drives the
+	// restore; the others keep their order.
+	if g.members[0] != g.leader || g.slots[0].String() != dsDecodeLdr+"/0" || g.slots[1].String() != "a-prefill-ldr/0" || g.slots[2].String() != dsDecodeWkr+"/0" {
+		t.Errorf("slots %v; want the leader first, then PodClique order", g.slots[:3])
+	}
 	// No decode scaling group: a prefill scaling group's rank 0 leads,
 	// though another pod sorts first.
 	pre = grovePod(ns, "z-prefill-ldr", 0, "cache://p", 0, 1, true)
@@ -266,8 +271,10 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prefill scaling group only: %v", err)
 	}
-	if g.members[0].Name == pre.Name || g.leader.Name != pre.Name {
-		t.Fatalf("prefill scaling group only: leader %s, first %s; want the prefill scaling group's rank 0, not the first pod", g.leader.Name, g.members[0].Name)
+	// The leader is moved to slot 0 (above); another pod sorts before it in
+	// PodClique order.
+	if g.leader.Name != pre.Name || g.members[0] != g.leader || g.slots[1].String() > g.slots[0].String() {
+		t.Fatalf("prefill scaling group only: leader %s, slots %v; want the prefill scaling group's rank 0, though another pod sorts first", g.leader.Name, g.slots[:2])
 	}
 	// Two pods in one slot (a replacement beside its predecessor): no
 	// group yet.
@@ -1166,56 +1173,6 @@ func keysOf(m map[string]map[string]string) []string {
 	return out
 }
 
-// A namespace group's published capture writes no alias (they come with
-// its restore); another instance's does, as before.
-func TestCapturePublished_NamespaceGroupWritesNoAlias(t *testing.T) {
-	for _, group := range []bool{true, false} {
-		t.Run(fmt.Sprintf("namespace group %v", group), func(t *testing.T) {
-			c, kc, members := capturedInstance(t)
-			ctx := context.Background()
-			if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
-				d["state"] = criuGroupStateCapturing
-				return true
-			}); err != nil {
-				t.Fatal(err)
-			}
-			uris := []string{"cache://decode", "cache://prefill"}
-			data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn", "size": "2", "startedAt": "t0",
-				"checkpoint.0": "c0", "checkpoint.1": "c1"}
-			log := logrus.NewEntry(c.a.log)
-			c.commitCapture(ctx, "k1", "t0", data, members, false,
-				c.capturePublished(ctx, "k1", "scope", 0, uris, 2, group, nil, members, log), log)
-			var aliases int
-			for _, u := range uris {
-				if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName(criuGroupKeyDriver(u, "scope", 0)), metav1.GetOptions{}); err == nil {
-					aliases++
-				}
-			}
-			if group && aliases != 0 {
-				t.Errorf("a namespace group wrote %d aliases", aliases)
-			}
-			if !group && aliases != 2 {
-				t.Errorf("another instance wrote %d aliases, want 2", aliases)
-			}
-		})
-	}
-}
-
-// A namespace group's refusal is recorded without aliases.
-func TestRecordRefusal_NamespaceGroupWritesNoAlias(t *testing.T) {
-	for _, aliases := range []bool{false, true} {
-		kc := fake.NewSimpleClientset()
-		a := &Agent{kubeClient: kc, log: logrus.New()}
-		c := a.criuRestorer()
-		leader := grovePod("sr-x", dsDecodeLdr, 0, "cache://decode", 0, 4, true)
-		c.recordRefusal(context.Background(), "grp", "scope", 0, []string{"cache://decode", "cache://prefill"}, 2, aliases, leader, "preflight: x", logrus.NewEntry(a.log))
-		cms, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(context.Background(), metav1.ListOptions{})
-		if want := map[bool]int{false: 1, true: 3}[aliases]; len(cms.Items) != want {
-			t.Errorf("aliases %v: %d records, want %d", aliases, len(cms.Items), want)
-		}
-	}
-}
-
 // A namespace whose configuration is already captured is not held for a
 // capture again: its leader decides at once and releases every GPU pod.
 func TestConsiderGroupCapture_NamespaceGroupAlreadyCaptured(t *testing.T) {
@@ -1560,9 +1517,9 @@ func TestNamespaceGroupCached_DropsExpired(t *testing.T) {
 }
 
 // Wiring through captureGroup's commit path: a namespace group's
-// successful capture publishes its record without aliases and says no
-// restore follows; a lone pod's publishes its alias and says it restores to
-// verify, as before.
+// successful capture publishes its record with aliases for its own
+// namespace only (verifyScope) and says it restores to verify; a lone
+// pod's publishes its alias and says it restores to verify, as before.
 func TestCaptureGroup_PublishedAliases(t *testing.T) {
 	stub := func(_ context.Context, ranks, companions []*corev1.Pod, _ map[string]string, _ *logrus.Entry) ([]*CheckpointResult, bool, error) {
 		out := make([]*CheckpointResult, 0, len(ranks)+len(companions))
@@ -1597,11 +1554,21 @@ func TestCaptureGroup_PublishedAliases(t *testing.T) {
 		if recs[key]["state"] != criuGroupStateVerifying || recs[key][namespaceGroupKey] != "true" {
 			t.Fatalf("record %v; want the namespace's, verifying; log:\n%s", recs[key], b.logs.String())
 		}
-		if n := aliasCount(recs); n != 0 || len(recs) != 1 {
-			t.Errorf("%d aliases among %d records; want the namespace's record only", n, len(recs))
+		// While it is verified, only its own namespace is led to it
+		// (verifyScope): no alias under the function version's scope.
+		if n := aliasCount(recs); n == 0 || n != len(recs)-1 {
+			t.Errorf("%d aliases among %d records; want the namespace's record and its verification aliases", n, len(recs))
 		}
-		if !strings.Contains(b.logs.String(), "no namespace group restore is built yet") || strings.Contains(b.logs.String(), "restores from it to verify it") {
-			t.Errorf("the log announces a restore of the namespace group; log:\n%s", b.logs.String())
+		for _, u := range []string{"cache://decode", "cache://" + dsPrefillA, "cache://" + dsPrefillB} {
+			if d, ok := recs[criuGroupKeyDriver(u, "function-version/fv-"+ns, 610)]; ok {
+				t.Errorf("%s has a record under the function version's scope before verification: %v", u, d)
+			}
+		}
+		if got := b.c.found(t, ns, "cache://decode"); got != key {
+			t.Errorf("the captured namespace's decode finds %q, want the group %q", got, key)
+		}
+		if strings.Contains(b.logs.String(), "no namespace group restore is built yet") || !strings.Contains(b.logs.String(), "restores from it to verify it") {
+			t.Errorf("the log does not announce the namespace group's verifying restore; log:\n%s", b.logs.String())
 		}
 	})
 	t.Run("lone pod", func(t *testing.T) {

@@ -252,7 +252,7 @@ func main() {
 		"Give a restored pod its captured pod address on its loopback, translated to its new address at its edge, when no other pod uses that address, so sockets opened after the restore can use it (docs/design/RESTORE-POD-ADDRESS.md).")
 
 	flag.BoolVar(&config.NamespaceGroupCapture, "namespace-group-capture", false,
-		"Capture an NVCF instance whose GPU pods of several roles reach each other over NIXL (prefill and decode workers) as one group of every GPU pod of its namespace, with their companions, rather than each scaling group replica and each prefill pod alone (docs/design/STOP-THE-WORLD-CAPTURE.md). Its restore is not built yet: keep it off outside test clusters.")
+		"Capture an NVCF instance whose GPU pods of several roles reach each other over NIXL (prefill and decode workers) as one group of every GPU pod of its namespace, with their companions, rather than each scaling group replica and each prefill pod alone, and restore a new instance of it as one group (docs/design/STOP-THE-WORLD-CAPTURE.md).")
 
 	flag.IntVar(&config.Webhook.DynamoLeaseTTL, "webhook-dynamo-lease-ttl", 0,
 		"etcd lease TTL in seconds (ETCD_LEASE_TTL) for the Dynamo components that get the fixed Dynamo namespace, unless they set one; it must outlast a capture's freeze. 0 keeps Dynamo's default.")

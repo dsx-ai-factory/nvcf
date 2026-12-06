@@ -281,9 +281,10 @@ group of every GPU pod of the namespace, every replica included, with the
 companions they use (`internal/agent/criu_namespace_group.go`). The
 shared-companions rule above does not apply to it, since nothing outside the
 group uses its companions. Its leader is decode rank 0, and the other GPU pods
-stay held until it decides. Group restore of such a capture is not built: the
-capture writes its own record only, no alias, so admission does not find it
-and the replacement pods are admitted as they are today
+stay held until it decides. A new instance restores it as one group, driven
+by the placeholder of slot 0: only the captured namespace finds the capture
+until it is verified, then every member's configuration in the function
+version does
 ([design/STOP-THE-WORLD-CAPTURE.md](design/STOP-THE-WORLD-CAPTURE.md)).
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
@@ -595,10 +596,9 @@ In the order they matter for multi-node instances:
    false`); deployments must turn it on.
 4. **Design notes that disagree with the code** are listed below until they
    are corrected.
-5. **A namespace group capture is not restored.** With
-   `agent.namespaceGroupCapture` on, a disaggregated instance is captured as
-   one group (section 5), but no group restore of it is built: its
-   replacements start as they do today, so the switch stays off outside test
+5. **Namespace group capture and restore are opt-in.** With
+   `agent.namespaceGroupCapture` on, a disaggregated instance is captured and
+   restored as one group (section 5); the switch stays off outside test
    clusters.
 
 ## 14. Where other documents disagree with the code

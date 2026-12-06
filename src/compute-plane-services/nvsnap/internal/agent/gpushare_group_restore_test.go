@@ -40,6 +40,8 @@ type groupRestoreHarness struct {
 	failOther map[string]string
 	// spans are the checkpoints' restore-span-ms on their nodes.
 	spans map[string]string
+	// outs are the GPU members' handle lists, by pod (default: one line).
+	outs map[string]string
 
 	mu       sync.Mutex
 	requests []RestoreRequest
@@ -128,7 +130,11 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 	if md := h.ckpts[req.CheckpointID]; md.GPUShareGroup == nil || !md.GPUShareGroup.Companion {
 		// A GPU rank: the tool's resume (its list, then the merged one)
 		// before it reports restored.
-		if werr := sess.dir.write("out", []byte(req.PlaceholderPodName+"-old "+req.PlaceholderPodName+"-new\n")); werr != nil {
+		out := req.PlaceholderPodName + "-old " + req.PlaceholderPodName + "-new\n"
+		if o, ok := h.outs[req.PlaceholderPodName]; ok {
+			out = o
+		}
+		if werr := sess.dir.write("out", []byte(out)); werr != nil {
 			http.Error(w, werr.Error(), http.StatusInternalServerError)
 			return
 		}

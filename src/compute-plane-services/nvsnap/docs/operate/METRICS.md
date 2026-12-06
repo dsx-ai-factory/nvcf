@@ -74,7 +74,7 @@ percentiles there.
 | `nvsnap_build_info` | `version` | 1 per agent, for its bundle version |
 | `nvsnap_model_cache_inits_total` | `result` | Model downloads: `seeded` (from the cache), `downloaded`, `failed` |
 | `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
-| `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
+| `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space), `namespace-group` (a record that would hide a verified namespace group capture) |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
 

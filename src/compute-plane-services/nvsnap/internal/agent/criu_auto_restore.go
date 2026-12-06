@@ -115,7 +115,10 @@ type criuAutoRestorer struct {
 	// companionFailures: leader pod UID -> int: its instance's companions
 	// could not be told this many times in a row (criu_group.go).
 	companionFailures sync.Map
-	watchStart        time.Time
+	// namespaceGroupSettled: namespace group record key -> when this agent
+	// last settled it (settleNamespaceGroup).
+	namespaceGroupSettled sync.Map
+	watchStart            time.Time
 
 	mu        sync.Mutex
 	blocked   map[string]bool
@@ -183,6 +186,7 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.considerReservePIDs(ctx, pod)
 	c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
 	c.considerCompanionPlaceholder(ctx, pod)
+	c.considerNamespaceGroupPlaceholder(ctx, pod)
 	c.considerRestored(ctx, pod)
 	c.considerRestoredCondition(ctx, pod)
 	c.considerColdStart(ctx, pod)

@@ -41,6 +41,16 @@ const (
 	// companion of the instance: a pod without GPUs that its GPU ranks
 	// were connected to (an etcd, a NATS), captured and restored with them.
 	CRIUGroupCompanionAnnotation = "nvsnap.io/criu-group-companion"
+	// CRIUNamespaceGroupAnnotation marks a placeholder of a namespace
+	// group's restore (CRIUGroup.NamespaceGroup): its restore's members are
+	// the namespace's placeholders of its group record, whatever their
+	// controllers.
+	CRIUNamespaceGroupAnnotation = "nvsnap.io/criu-namespace-group"
+	// GroveCliqueLabel names a Grove pod's PodClique, and
+	// GroveCliquePodIndexLabel its index there: a GPU rank's slot in a
+	// namespace group (PodCliqueSlot).
+	GroveCliqueLabel         = "grove.io/podclique"
+	GroveCliquePodIndexLabel = "grove.io/podclique-pod-index"
 	// CRIUGroupLabel carries the group record key as a label too, so
 	// nvsnap-server can watch a restore's pods by selector and keep its
 	// history (docs/design/FUNCTION-CACHE-STATUS.md, History).
@@ -92,6 +102,38 @@ type CRIUGroup struct {
 	// sibling is leaving, not running. Empty for none.
 	Leaving   []string
 	LeavingAt time.Time
+	// NamespaceGroup marks the capture of a whole namespace (every GPU pod
+	// of an NVCF instance, internal/agent/criu_namespace_group.go): a GPU
+	// pod restores the rank whose slot (RankSlots) is its own.
+	NamespaceGroup bool
+	// RankSlots holds, by GPU rank, a namespace group's slots:
+	// "<PodClique>/<index>" (PodCliqueSlot).
+	RankSlots []string
+}
+
+// PodCliqueSlot is a Grove pod's slot in its namespace,
+// "<PodClique>/<index>"; "" for a pod Grove did not create.
+func PodCliqueSlot(pod *corev1.Pod) string {
+	t, idx := pod.Labels[GroveCliqueLabel], pod.Labels[GroveCliquePodIndexLabel]
+	if n, err := strconv.Atoi(idx); t == "" || err != nil || n < 0 || strconv.Itoa(n) != idx {
+		return ""
+	}
+	return t + "/" + idx
+}
+
+// RankSlot returns the GPU rank of namespace group g whose slot is pod's,
+// or -1.
+func (g CRIUGroup) RankSlot(pod *corev1.Pod) int {
+	s := PodCliqueSlot(pod)
+	if s == "" {
+		return -1
+	}
+	for i, r := range g.RankSlots {
+		if r == s && i < len(g.Companion) && !g.Companion[i] {
+			return i
+		}
+	}
+	return -1
 }
 
 // Ranks is the number of GPU ranks of the group.
@@ -196,6 +238,16 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		}
 		ranks := m.groupSize(ctx, pod)
 		ordinal = podOrdinal(pod)
+		if g.NamespaceGroup {
+			// A rank of a whole namespace's capture: the rank of its own
+			// slot (PodClique and index), whatever its own group's size.
+			ranks, ordinal = g.Ranks(), g.RankSlot(pod)
+			if ordinal < 0 {
+				log.WithField("slot", PodCliqueSlot(pod)).Info("CRIU group restore: the namespace's capture has no rank of this pod's slot; cold start")
+				admit(metrics.AdmitCold, "size-mismatch")
+				return nil
+			}
+		}
 		if ranks != g.Ranks() || ordinal >= ranks {
 			log.WithFields(logrus.Fields{"ordinal": ordinal, "size": ranks, "captured": g.Ranks()}).
 				Info("CRIU group restore: the capture is of a different instance size; cold start")
@@ -275,6 +327,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupSizeAnnotation), Value: strconv.Itoa(size)},
 	)
 	cp = append(cp, newMetaPatcher(pod).label(CRIUGroupLabel, key)...)
+	if g.NamespaceGroup {
+		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUNamespaceGroupAnnotation), Value: "true"})
+	}
 	if companion {
 		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupCompanionAnnotation), Value: "true"})
 		log.WithFields(logrus.Fields{"checkpoint": id, "slot": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its instance's companion placeholder")
@@ -293,6 +348,24 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
 	cp = append(cp, m.processConfigPatches(pod)...)
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
+	if g.NamespaceGroup {
+		// The rank's slot, claimed as a companion's is, and last: a pod
+		// refused or failing above holds no claim. Two pods of one slot (a
+		// replacement admitted beside the pod it replaces) do not both
+		// restore it. A pod the API server refuses after this admission
+		// holds its claim for the claim's TTL only (companionClaimTTL in
+		// the agent); its replacement is admitted after that, or cold.
+		if m.CRIUGroupSlot == nil {
+			log.Info("CRIU group restore: no slot claims for a namespace group; cold start")
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
+		}
+		if _, err := m.CRIUGroupSlot(ctx, pod, g, []int{ordinal}); err != nil {
+			log.WithError(err).Info("CRIU group restore: the pod's rank of the namespace's capture is taken; cold start")
+			admit(metrics.AdmitCold, "not-restorable-as-group")
+			return nil
+		}
+	}
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")
 	return mergePatchPlan(withPIDReserve(pod, append(cp, vp...)))

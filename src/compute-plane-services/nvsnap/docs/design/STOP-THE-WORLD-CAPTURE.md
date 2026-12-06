@@ -67,8 +67,8 @@ An instance resumed after a failed capture was left half dead.
    and the webhook admits the replacements as the restore's placeholders: the
    instance comes back by restoring from its own capture. The restore's time
    namespace hides the gap, as for any restore. A namespace group's capture
-   (below) is the exception: no restore of it is built yet, so its
-   replacements are admitted as they are today and do not restore from it.
+   (below) does the same: only the captured namespace finds it until it is
+   verified.
 3. **A capture is published only once it has served.** The group record is
    `verifying` (with `sourceNamespace`) until a restore of it serves: only the
    replacement pods of the captured instance restore from it. Restored
@@ -80,9 +80,7 @@ An instance resumed after a failed capture was left half dead.
    engine exits, fails the verification: the checkpoints are blocked and the
    configuration starts cold (and may be captured again); a bad checkpoint
    never reaches scale-out. A restore whose pods are deleted before it serves
-   leaves the capture `verifying`, for the namespace's next restore. A
-   namespace group's record stays `verifying`: nothing restores from it yet
-   (below).
+   leaves the capture `verifying`, for the namespace's next restore.
 4. **A capture that fails after the instance stopped replaces it cold.** No
    instance is ever resumed from a stopped state.
 5. **Defense in depth.** The kubelet still probes during the freeze, so the
@@ -99,9 +97,7 @@ Large engine buffers in deleted shared-memory files (a vLLM CPU KV-cache tier,
 ## Cost
 
 The first instance of a configuration is out of service for the capture and
-one restore, once per configuration (a namespace group, below, for the
-capture only: it is not restored yet, and its replacements start as they do
-today). It should be captured before traffic is
+one restore, once per configuration. It should be captured before traffic is
 routed to it (or drained first); its in-flight requests fail otherwise.
 
 ## Scaling groups of several replicas
@@ -162,17 +158,74 @@ use NIXL, and they run more than one role (prefill and decode):
   says `namespaceGroup: "true"`, names each GPU rank's slot (`rankSlot.<i>`:
   `<PodClique>/<index>`) and keeps the companions' configurations. Other
   slots or companions are another configuration: the record is replaced
-  once the 30-minute cooldown has passed, even while it is `verifying`
-  (nothing verifies it yet), but never while it is being captured.
+  once the 30-minute cooldown has passed, even while it is `verifying`, but
+  never while it is being captured (`replaceableRecord`).
 
-Restoring such a group is not built yet, so the switch stays off outside test
-clusters. Until it is, the capture writes its own record only: no alias from a
-rank's configuration to it, and no retirement of a prefill pod's one-pod
-records. Aliases and retirement are per function version, so without a group
-restore they would send the version's other instances cold. Admission does not
-find the group record, and a replacement pod is admitted as it is today.
+A new instance of the configuration (a new `sr-*` namespace, or the captured
+namespace's replacements) restores as one group:
+
+- While the capture is verified, only the namespace it was captured in finds
+  it, through aliases of its own. Every other namespace keeps restoring from
+  the records it had.
+- Once verified, every member's configuration in the function version finds
+  it (an alias). The records that would hide those aliases are retired
+  first: a prefill pod's one-pod (identity-pool) records, or the decode
+  gang's own record. A record is retired only when it is finished, unused
+  (no capture, verification, restore or admission) for 30 minutes, and no
+  placeholder anywhere waits to restore from it; an identity pool goes
+  whole. The decode gang's record is also kept while a pod restored from it
+  runs: a group restore's engines are watched through its record. Admission
+  from a record idle for nearly 30 minutes notes the admission before it
+  returns, so a retirement either sees it or has already happened, and then
+  the pod starts cold. A record that is kept is tried again: when a new instance's leader
+  finds the capture, and on each node sweep (10 minutes). So is an alias
+  whose write failed. Pods already restored from a retired record run on,
+  watched through their agent's own restore record.
+- Admission places each GPU pod in the rank of its own slot (its PodClique
+  and index), whatever its own group's size, and claims it on the record as a
+  companion's slot is, last, so a pod that fails admission holds no claim.
+  Companions keep their slots. Every placeholder is marked
+  `nvsnap.io/criu-namespace-group`. A GPU pod of the namespace that already
+  runs outside the restore makes the others start cold; the rules for several
+  replicas do not apply.
+- The placeholder of slot 0, decode rank 0, drives the restore of every
+  placeholder of the record in the namespace, whatever its controller, and
+  waits for all of them as a gang restore does. A GPU pod admitted outside it
+  ends the restore at once, as not run, without counting against the
+  capture. The leader marks its placeholder when the restore itself starts.
+  Any other placeholder waits for a leader whose restore has started (up to
+  the restore's timeout), and for a leader that has not started for 15
+  minutes from the leader's admission. With no leader (admitted cold, or
+  from another record) it waits 15 minutes from its own admission. Past
+  that, or past the leader's wait and restore timeout plus a margin in any
+  case, it ends the restore the same way, and its group starts cold. A
+  placeholder the record names as restored, or a peer already marked
+  restored, is never taken for a stray.
+- The restore is one fabric session over every GPU rank (one vote, one
+  `out`→`in` merge) and one address map of every member, which each restored
+  pod also DNATs. Any member that fails fails the whole group.
+- The instance must have the capture's shape. With fewer prefill replicas
+  than the capture, the placeholders wait for the missing ones until the
+  15-minute limit, then start cold. With more, the extra pods have no slot,
+  start cold, and the instance then starts cold as a whole.
+
+`agent.namespaceGroupCapture` is also the kill switch. Turned off, no
+namespace group is captured, lookups ignore namespace group records (their
+pods start cold), and placeholders already admitted are released cold. The
+records and aliases stay in place and are unused; turning the switch on again
+uses them.
 
 ## Not covered
+
+- Two instance shapes of one function version that share a prefill
+  configuration (two PodCliqueSets naming the same prefill engine): each
+  namespace group's settle points that configuration's alias at its own
+  record, and they take turns. The single-instance DeepSeek function has one
+  shape.
+- The load of settling namespace groups on every node's sweep: each agent
+  reads each verified namespace group's records every 10 minutes, at most
+  every 5 minutes per record. Fine for a few functions; a leader for it is
+  not built.
 
 - Skipping all-zero blocks of large shared-memory buffers at dump time (the
   dump currently copies them whole).

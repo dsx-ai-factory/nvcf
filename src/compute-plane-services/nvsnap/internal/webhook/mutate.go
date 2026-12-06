@@ -411,6 +411,9 @@ type Mutator struct {
 	// holds; two pods admitted together never get the same one. Nil
 	// leaves identical companions to start cold.
 	CRIUCompanionSlot func(ctx context.Context, pod *corev1.Pod, g CRIUGroup, slots []int) (int, error)
+	// CRIUGroupSlot claims for pod, a GPU rank of a namespace group, its
+	// slot (one of slots); err when another placeholder holds or claimed it.
+	CRIUGroupSlot func(ctx context.Context, pod *corev1.Pod, g CRIUGroup, slots []int) (int, error)
 
 	// NvSnapServerURL is the in-cluster URL the nvsnap-l2-wait init
 	// container POSTs to. Typically
