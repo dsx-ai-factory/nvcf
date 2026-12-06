@@ -67,7 +67,7 @@ func poolSlotOf(base, key string) (int, bool) {
 func recordInstanceIDs(d map[string]string) []string {
 	seen := map[string]bool{}
 	for k, v := range d {
-		if !strings.HasPrefix(k, "kubeRegistrations.") {
+		if !isKubeRegistrationKey(k) {
 			continue
 		}
 		var r rankRegistrations

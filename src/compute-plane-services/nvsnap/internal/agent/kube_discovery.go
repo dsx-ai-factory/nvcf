@@ -25,6 +25,22 @@ package agent
 // IDs in the objects stay those it was captured with: the restored
 // process answers to them.
 //
+// When they are written depends on what holds the rank's readiness. In
+// pod mode (DYN_KUBE_DISCOVERY_MODE=pod, the default) a frontend takes the
+// pod's readiness, which nvsnap's readiness gate holds until the restore:
+// the objects are written before it. In container mode it takes the
+// container's own readiness, which the gate does not reach; a container
+// with a readiness probe is held by it, one without is ready while it is
+// still a placeholder (readyOnlyOnceRestored). Such a rank's objects are
+// kept under another record key (kubeRegistrationAfterRestoreKey) and
+// written only once the restore succeeded, so nothing routes to the
+// placeholder. A frontend joins an object that appears after its
+// container is ready, so a late write only delays the route. The
+// restored process does not need its object meanwhile: Dynamo writes
+// it when it registers, which a restored process has done already.
+// Agents that know only the first key find no registration for such a
+// rank and start it cold, as they would have refused its capture.
+//
 // Both ends fail closed. A rank whose registration cannot be read, or
 // whose transports or URLs name an address other than its pod's, is not
 // captured. A restore whose registrations cannot be written does not run:
@@ -41,6 +57,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -57,8 +74,24 @@ import (
 var dynamoWorkerMetadata = schema.GroupVersionResource{Group: "nvidia.com", Version: "v1alpha1", Resource: "dynamoworkermetadatas"}
 
 // kubeRegistrationKey in a group record holds rank i's registrations
-// (rankRegistrations, JSON).
+// (rankRegistrations, JSON), written before its restore.
 const kubeRegistrationKey = "kubeRegistrations.%d"
+
+// kubeRegistrationAfterRestoreKey holds instead the registrations of a
+// rank that a frontend could route to while it is a placeholder
+// (readyOnlyOnceRestored): written only after its restore succeeded.
+const kubeRegistrationAfterRestoreKey = "kubeRegistrationsAfterRestore.%d"
+
+// isKubeRegistrationKey reports whether k is a rank's registrations in a
+// group record, under either key.
+func isKubeRegistrationKey(k string) bool {
+	return strings.HasPrefix(k, "kubeRegistrations.") || strings.HasPrefix(k, "kubeRegistrationsAfterRestore.")
+}
+
+// registrationRetry bounds the write of a restored rank's registrations:
+// the restore ran, and giving up deletes its pods. A few API round trips;
+// unmeasured, chosen to ride out an API server's brief unavailability.
+var registrationRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, 30 * time.Second}
 
 // kubeRegistrationBudget bounds the registrations one capture keeps in
 // its group record, which shares a ConfigMap's 1 MiB with the rest of
@@ -97,9 +130,6 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	ip := pod.Status.PodIP
 	if net.ParseIP(ip).To4() == nil {
 		return out, fmt.Errorf("pod %s has no IPv4 address (%q)", pod.Name, ip)
-	}
-	if err := readyOnlyOnceRestored(pod); err != nil {
-		return out, err
 	}
 	list, err := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(pod.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -141,10 +171,11 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 }
 
 // readyOnlyOnceRestored fails for a rank a frontend could route to before
-// its restore runs. In container mode a frontend takes a container's own
-// readiness, which nvsnap's readiness gate does not reach: a container
-// without a readiness probe is ready while it is still a placeholder, and
-// its registration is written before the restore.
+// its restore runs, were its registration written then. In container mode
+// a frontend takes a container's own readiness, which nvsnap's readiness
+// gate does not reach: a container without a readiness probe is ready
+// while it is still a placeholder. Such a rank's registration is written
+// after its restore (kubeRegistrationAfterRestoreKey).
 func readyOnlyOnceRestored(pod *corev1.Pod) error {
 	container := false
 	for _, c := range pod.Spec.Containers {
@@ -193,48 +224,111 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		if total += len(b); total > kubeRegistrationBudget {
 			return nil, fmt.Errorf("the ranks' registrations take more than %d bytes", kubeRegistrationBudget)
 		}
-		data[fmt.Sprintf(kubeRegistrationKey, i)] = string(b)
+		key := kubeRegistrationKey
+		if readyOnlyOnceRestored(r) != nil {
+			key = kubeRegistrationAfterRestoreKey
+		}
+		data[fmt.Sprintf(key, i)] = string(b)
 	}
 	return data, nil
 }
 
+// pendingRegistration is one registration object a restore writes after
+// its restore succeeded.
+type pendingRegistration struct {
+	pod        *corev1.Pod
+	name       string
+	controller bool
+	spec       map[string]any
+}
+
 // writeRegistrations writes, for every rank of a group restore, the
 // registrations its capture kept (record, the group record's data), as
-// the placeholder pod's.
-func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) error {
+// the placeholder pod's. Those of a rank a frontend could route to while
+// it is a placeholder are not written: they are returned, checked and
+// their instance IDs claimed, for writeRestoredRegistrations once the
+// restore succeeded.
+func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+	var later []pendingRegistration
 	for i, p := range ranks {
-		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
+		v, after := record[fmt.Sprintf(kubeRegistrationKey, i)], false
+		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
+			if v != "" {
+				return nil, fmt.Errorf("rank %d: the capture kept its registration twice", i)
+			}
+			v, after = w, true
+		}
 		if v == "" {
 			if kubeDiscoveryRank(p) {
-				return fmt.Errorf("rank %d (%s) registers through Kubernetes, and its capture kept no registration", i, p.Name)
+				return nil, fmt.Errorf("rank %d (%s) registers through Kubernetes, and its capture kept no registration", i, p.Name)
 			}
 			continue
 		}
 		if a.dynClient == nil {
-			return fmt.Errorf("no client for custom resources")
+			return nil, fmt.Errorf("no client for custom resources")
 		}
 		var regs rankRegistrations
 		if err := json.Unmarshal([]byte(v), &regs); err != nil {
-			return fmt.Errorf("rank %d: registrations: %w", i, err)
+			return nil, fmt.Errorf("rank %d: registrations: %w", i, err)
 		}
 		if err := a.instanceIDsFree(ctx, p, regs); err != nil {
-			return fmt.Errorf("rank %d: %w", i, err)
+			return nil, fmt.Errorf("rank %d: %w", i, err)
 		}
 		ip := p.Status.PodIP
 		if net.ParseIP(ip).To4() == nil {
-			return fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
+			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
 		for _, o := range regs.Objects {
 			spec, err := replacePodIP(o.Spec, regs.PodIP, ip)
 			if err != nil {
-				return fmt.Errorf("rank %d: %w", i, err)
+				return nil, fmt.Errorf("rank %d: %w", i, err)
+			}
+			if after {
+				later = append(later, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
+				continue
 			}
 			if err := a.applyRegistration(ctx, p, p.Name+o.Suffix, o.Controller, spec); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
-	return nil
+	return later, nil
+}
+
+// writeRestoredRegistrations writes the registrations writeRegistrations
+// left for after the restore, which has succeeded. A write that keeps
+// failing is an error: the restored ranks run with no route to them, and
+// the caller ends them. What it wrote is removed first, so no frontend
+// routes to some of them meanwhile.
+func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
+	if len(regs) == 0 {
+		return nil
+	}
+	var last error
+	for _, r := range regs {
+		err := retryUntil(ctx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			err := a.applyRegistration(ctx, r.pod, r.name, r.controller, r.spec)
+			return err == nil, err
+		})
+		if err != nil {
+			last = err
+			break
+		}
+	}
+	if last == nil {
+		return nil
+	}
+	done := map[types.UID]bool{}
+	for _, r := range regs {
+		if done[r.pod.UID] {
+			continue
+		}
+		done[r.pod.UID] = true
+		if derr := a.deleteRegistrations(context.WithoutCancel(ctx), r.pod.Namespace, r.pod.UID); derr != nil {
+			a.log.WithError(derr).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("CRIU restore: cannot remove a restored rank's registration; it goes with its pod")
+		}
+	}
+	return fmt.Errorf("write the restored ranks' registrations: %w", last)
 }
 
 // applyRegistration creates DynamoWorkerMetadata name in pod's namespace,
@@ -403,7 +497,7 @@ func replaceIPv4(s, old, new string) string {
 func isDigitOrDot(c byte) bool { return c == '.' || (c >= '0' && c <= '9') }
 
 // writeGroupRegistrations is writeRegistrations for group record key.
-func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key string, ranks []*corev1.Pod) error {
+func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	needed := false
 	for _, p := range ranks {
 		needed = needed || kubeDiscoveryRank(p)
@@ -411,9 +505,9 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	if err != nil {
 		if !needed && apierrors.IsNotFound(err) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("group record: %w", err)
+		return nil, fmt.Errorf("group record: %w", err)
 	}
 	return c.a.writeRegistrations(ctx, cm.Data, ranks)
 }
@@ -583,6 +677,20 @@ func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UI
 		}
 	}
 	return nil
+}
+
+// unregisterRestored removes, best effort, the registration of a restored
+// pod whose engine died, ahead of the pod's deletion: a frontend takes a
+// container without a readiness probe as ready with no engine in it
+// (readyOnlyOnceRestored), and the objects outlive their pod until the
+// garbage collector removes them.
+func (a *Agent) unregisterRestored(ctx context.Context, pod *corev1.Pod) {
+	if !kubeDiscoveryRank(pod) {
+		return
+	}
+	if err := a.deleteRegistrations(ctx, pod.Namespace, pod.UID); err != nil {
+		a.log.WithError(err).WithField("pod", pod.Namespace+"/"+pod.Name).Warn("CRIU restore: cannot remove the registration of a restored pod whose engine died; it goes with the pod")
+	}
 }
 
 // instanceIDs returns the values of every "instance_id" key in spec.

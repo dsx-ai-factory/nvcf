@@ -360,6 +360,21 @@ is a group record: a ConfigMap naming every member's checkpoint
    `groupRestore`).
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
+   A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
+   gets its captured `DynamoWorkerMetadata` back, owned by its placeholder and
+   moved to its address. In pod mode the readiness gate holds the pod until
+   the restore, so it is written before. In container mode
+   (`DYN_KUBE_DISCOVERY_MODE=container`) a frontend takes the container's own
+   readiness, which the gate does not reach: for a GPU container without a
+   readiness probe, ready while still a placeholder, the capture keeps the
+   registration under `kubeRegistrationsAfterRestore.<i>` and the restore
+   writes it only once the restore succeeded (its instance IDs are claimed
+   before). A write that still fails after 30 s removes what it wrote and
+   deletes the pods, whose replacements restore again. An agent that knows
+   only `kubeRegistrations.<i>` finds no registration for such a rank and
+   starts it cold. A restored rank whose engine dies loses its registration
+   before its pod is deleted (`internal/agent/kube_discovery.go`
+   `writeRegistrations`, `writeRestoredRegistrations`, `unregisterRestored`).
 4. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a

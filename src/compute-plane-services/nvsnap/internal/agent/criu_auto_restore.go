@@ -269,6 +269,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	defer cancel()
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
+	// Registrations left for after the restore (kube_discovery.go).
+	var laterRegs []pendingRegistration
 	err := func() error {
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
@@ -289,9 +291,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			if gerr != nil {
 				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
 			}
-			if werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p}); werr != nil {
+			later, werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p})
+			if werr != nil {
 				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 			}
+			laterRegs = later
 		}
 		_, err := restoreForRequest(a, rctx, RestoreRequest{
 			CheckpointID:             id,
@@ -300,6 +304,23 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		})
+		// errNotPlaceholder: the pod runs its restored engine already, an
+		// agent that restarted after the restore resumed the worker and
+		// before it wrote the registration and marked the pod (a pod
+		// named for a restore and not cold-started runs the placeholder
+		// until restored: criuRestoreTarget). Its registration is written
+		// now, as for a restore that just ran (applyRegistration updates
+		// one written already), before the pod is marked restored, which
+		// ends every retry.
+		if err != nil && !errors.Is(err, errNotPlaceholder) {
+			return err
+		}
+		// Restored, with no route to it when this fails: the pod is
+		// deleted and its replacement restores again; the capture is not
+		// at fault.
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
+			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
+		}
 		return err
 	}()
 	record := func(change func(map[string]string) bool) {
@@ -328,6 +349,19 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// Restored already (by this agent before a restart, which kept its
 		// record), or a pod that runs its own workload: leave it be.
 		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
+		// Restored by an agent that stopped before it recorded the restore
+		// (its registration is written above): recorded now as the first
+		// try records it, so the restored-pod watch acts on the engine's
+		// death and removes its route (restored_watch.go). A record that
+		// exists is the earlier agent's, kept as it is. The restore's
+		// duration is not known: none is observed.
+		if _, recorded := c.restoredRecordOf(uid); !recorded {
+			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
+			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
+				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
+			}
+			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
+		}
 		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
 		return
 	}
