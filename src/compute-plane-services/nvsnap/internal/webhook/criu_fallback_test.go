@@ -304,6 +304,13 @@ func TestCRIUFallbackModelPathUnderAnotherMount(t *testing.T) {
 			[]corev1.VolumeMount{{Name: "scratch", MountPath: "/data"}, {Name: "models", MountPath: "/data/models"}}, "/data/models/hf", "/data/models/hf"},
 		{"a claim over the cachedir's mount point", []corev1.Volume{pvc("opt")},
 			[]corev1.VolumeMount{{Name: "opt", MountPath: "/opt"}}, "/opt/nvsnap/model/hf", "/opt/nvsnap/model"},
+		// A claim mounted inside the cachedir lies over the cachedir's
+		// emptyDir (a nested mount over its parent): the path is on the
+		// claim, and kept.
+		{"a claim mounted inside the cachedir", []corev1.Volume{pvc("persist")},
+			[]corev1.VolumeMount{{Name: "persist", MountPath: "/opt/nvsnap/persist"}}, "/opt/nvsnap/persist/hf", "/opt/nvsnap/persist/hf"},
+		{"a claim mounted inside the cachedir's model directory", []corev1.Volume{pvc("persist")},
+			[]corev1.VolumeMount{{Name: "persist", MountPath: "/opt/nvsnap/model/hf"}}, "/opt/nvsnap/model/hf", "/opt/nvsnap/model/hf"},
 	} {
 		m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 			CheckpointHostRoot: fbCheckpoints,

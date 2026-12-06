@@ -266,7 +266,11 @@ func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []Pa
 //   - a path in the image's own filesystem, or on an emptyDir;
 //   - a value from a reference, or with $(VAR) expansion, which admission
 //     cannot resolve;
-//   - a path the cachedir's own mount would hide.
+//   - a path the cachedir's own mounts would hide: one of them (its root,
+//     or its cache or model directory) holds the path and lies over the
+//     persistent mount. A claim mounted inside the cachedir lies over the
+//     cachedir's emptyDir, as a nested mount lies over its parent, and is
+//     kept.
 func (m *Mutator) ownModelEnv(pod *corev1.Pod, main *corev1.Container) map[string]bool {
 	var own map[string]bool
 	for _, e := range m.cacheEnvVars(m.CacheDir) {
@@ -280,8 +284,10 @@ func (m *Mutator) ownModelEnv(pod *corev1.Pod, main *corev1.Container) map[strin
 				last = &main.Env[i]
 			}
 		}
-		if last == nil || last.ValueFrom != nil || strings.Contains(last.Value, "$(") ||
-			pathUnder(path.Clean(last.Value), path.Clean(m.CacheDir)) || !onPersistentMount(pod, main, last.Value) {
+		if last == nil || last.ValueFrom != nil || strings.Contains(last.Value, "$(") {
+			continue
+		}
+		if at, ok := persistentMountOf(pod, main, last.Value); !ok || m.cacheDirHides(path.Clean(last.Value), at) {
 			continue
 		}
 		if own == nil {
@@ -297,12 +303,27 @@ func pathUnder(p, base string) bool {
 	return p == base || strings.HasPrefix(p, strings.TrimSuffix(base, "/")+"/")
 }
 
-// onPersistentMount reports whether absolute path p is on a persistent
-// volume claim or a host path of c: the deepest of c's mounts that holds p
-// decides, as a nested mount hides its parent's storage.
-func onPersistentMount(pod *corev1.Pod, c *corev1.Container, p string) bool {
+// cacheDirHides reports whether a mount the cachedir adds (its root, and
+// its cache and model directories) holds clean path p and lies over at, the
+// pod's own mount holding p: a mount lies over every mount above it, and
+// the cachedir adds none where the pod mounts its own.
+func (m *Mutator) cacheDirHides(p, at string) bool {
+	root := path.Clean(m.CacheDir)
+	for _, mp := range []string{root, path.Join(root, cacheSubdir), path.Join(root, "model")} {
+		if pathUnder(p, mp) && !pathUnder(at, mp) {
+			return true
+		}
+	}
+	return false
+}
+
+// persistentMountOf returns the clean mount path of the mount of c that
+// holds absolute path p, and whether it is a persistent volume claim or a
+// host path: the deepest of c's mounts that holds p decides, as a nested
+// mount hides its parent's storage.
+func persistentMountOf(pod *corev1.Pod, c *corev1.Container, p string) (string, bool) {
 	if !path.IsAbs(p) {
-		return false
+		return "", false
 	}
 	p = path.Clean(p)
 	var deepest *corev1.VolumeMount
@@ -313,14 +334,14 @@ func onPersistentMount(pod *corev1.Pod, c *corev1.Container, p string) bool {
 		}
 	}
 	if deepest == nil {
-		return false
+		return "", false
 	}
 	for _, v := range pod.Spec.Volumes {
 		if v.Name == deepest.Name {
-			return v.PersistentVolumeClaim != nil || v.HostPath != nil
+			return path.Clean(deepest.MountPath), v.PersistentVolumeClaim != nil || v.HostPath != nil
 		}
 	}
-	return false
+	return "", false
 }
 
 // cacheDirPatches injects the cache/model env vars and an emptyDir at
