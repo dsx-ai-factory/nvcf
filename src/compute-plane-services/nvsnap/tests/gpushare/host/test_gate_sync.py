@@ -89,6 +89,13 @@ CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
     return 1;
 }
 CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
+/* What alloc_sync needs to back a cuMemAlloc of 2 MiB or more with cuMem. */
+CUresult cuCtxGetDevice(int *d) { *d = 0; return 0; }
+CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
+static unsigned long long next_va = 0x40000000ULL;
+CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsigned long long a, unsigned long long f)
+{ (void)al; (void)a; (void)f; *va = __atomic_fetch_add(&next_va, n + (2 << 20), __ATOMIC_SEQ_CST); return 0; }
+CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c) { (void)va; (void)n; (void)d; (void)c; return 0; }
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
 CUresult cuMemGetAllocationPropertiesFromHandle(int *p, unsigned long long h)
@@ -529,6 +536,47 @@ int main(int argc, char **argv)
         printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "plan_shim")) {
+        /* Allocations the shim made or re-created: "release" drops only the
+         * shim's own reference, so one the app retained and still holds
+         * stays resident. cuMemAlloc of 2 MiB or more (a valloc), and an
+         * app allocation re-created by "load" (ours). */
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        CUdeviceptr d[3];
+        CUmemGenericAllocationHandle rh[3];
+        for (int i = 0; i < 3; i++)
+            if (w_alloc(&d[i], sz)) { printf("setup_failed=valloc%d\n", i); return 3; }
+        if (n_vallocs != 3) { printf("setup_failed=not_vallocs\n"); return 3; }
+        /* d[0]: no app reference; d[1]: retained, held; d[2]: retained, released */
+        if (w_retain(&rh[1], (void *)(uintptr_t)d[1]) || w_retain(&rh[2], (void *)(uintptr_t)d[2])) {
+            printf("setup_failed=retain\n"); return 3;
+        }
+        w_release(rh[2]);
+        /* re-created by "load": the shim's handle; then the app retains it */
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h[2];
+        CUdeviceptr va[2] = { 0x30000000ULL, 0x30400000ULL };
+        for (int i = 0; i < 2; i++) {
+            if (w_mem_create(&h[i], sz, &p, 0) || w_map(va[i], sz, 0, h[i], 0)) { printf("setup_failed=ours\n"); return 3; }
+            pthread_mutex_lock(&mu);
+            xreg_id(va[i], 0);  /* exported */
+            for (int k = 0; k < n_lmaps; k++)
+                if (lmaps[k].va == va[i]) lmaps[k].ours = 1;
+            /* the app's own reference now stands for the shim's handle */
+            struct href *hr = href_of(lmaps[n_lmaps - 1].h);
+            if (hr) DEL(hrefs, hr - hrefs);
+            pthread_mutex_unlock(&mu);
+        }
+        CUmemGenericAllocationHandle orh;
+        if (w_retain(&orh, (void *)(uintptr_t)va[0])) { printf("setup_failed=ours_retain\n"); return 3; }
+        char rep[64];
+        unsigned long long b = 0;
+        do_plan(rep, sizeof(rep));
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -710,6 +758,13 @@ class GateSync(unittest.TestCase):
         # holds a reference to beyond what "release" drops stay resident.
         self.assertEqual(out["plan"], str(4 * (2 << 20)),
                          "plan counted an allocation release leaves resident: the memory guard under-counts")
+
+    def test_plan_counts_only_what_release_frees_of_shim_allocations(self):
+        out = self.probe("plan_shim")
+        # Credited: the valloc with no app reference, the one whose retained
+        # reference the app released, and the re-created one not retained.
+        self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
+                         "plan counted a shim allocation the app still holds a reference to: " + repr(out))
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")
