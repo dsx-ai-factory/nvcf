@@ -608,6 +608,27 @@ func (p *SharedVolumePromoter) legacyCandidates(ctx context.Context, view *corev
 	return out, nil
 }
 
+// annProvisionedBy is set by the external provisioner on every PV it
+// creates for a claim.
+const annProvisionedBy = "pv.kubernetes.io/provisioned-by"
+
+// notWriterVolume reports why pv is not the volume provisioned for the
+// hash's writer claim (ns/rwx-<hash>), or "" when it is. Only that volume
+// is ever handed back: another claim's PV that a view or label happens to
+// name is left Retain.
+func notWriterVolume(pv *corev1.PersistentVolume, hash, ns string) string {
+	ref := pv.Spec.ClaimRef
+	switch {
+	case ref == nil:
+		return "primary has no claimRef"
+	case ref.Namespace != ns || ref.Name != "rwx-"+ShortHash(hash):
+		return fmt.Sprintf("primary was provisioned for %s/%s, not this record's writer claim", ref.Namespace, ref.Name)
+	case pv.Annotations[annProvisionedBy] == "":
+		return "primary was not dynamically provisioned"
+	}
+	return ""
+}
+
 // pvClaimNS is the namespace of the claim pv is (or was) bound to.
 func pvClaimNS(pv *corev1.PersistentVolume) string {
 	if pv.Spec.ClaimRef == nil {
@@ -769,8 +790,8 @@ func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string,
 			return
 		}
 		seen[pv.Name] = true
-		if o := pvClaimNS(pv); o != ns {
-			log.WithFields(logrus.Fields{"primary": pv.Name, "claim_namespace": o}).Warn("primary not provisioned for this record's namespace; leaving it Retain")
+		if why := notWriterVolume(pv, hash, ns); why != "" {
+			log.WithField("primary", pv.Name).Warnf("%s; leaving it Retain", why)
 			return
 		}
 		out = append(out, pv.Name)

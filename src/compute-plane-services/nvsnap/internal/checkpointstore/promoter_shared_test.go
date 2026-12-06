@@ -63,7 +63,8 @@ func sharedFixture(hash, ns string) *fake.Clientset {
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pv-primary", StorageClassName: &sc},
 	}
 	primary := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-primary", Labels: map[string]string{"nvsnap.io/role": "writer"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-primary", Labels: map[string]string{"nvsnap.io/role": "writer"},
+			Annotations: map[string]string{annProvisionedBy: "nvmesh-csi.excelero.com"}},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("96Gi")},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,

@@ -29,7 +29,7 @@ const delHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde
 // fn-efs (the namespace the EFS tests delete in).
 func csiPV(name, driver, handle string, labels map[string]string) *corev1.PersistentVolume {
 	return &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels, Annotations: map[string]string{annProvisionedBy: "efs.csi.aws.com"}},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
@@ -714,5 +714,35 @@ func TestSharedVolumeDelete_UnresolvedLegacyReaderWithoutPrimaryIsInUse(t *testi
 		csiPV("pv-b", driver, "fs-1::fsap-aaa", nil))
 	if err := efsPromoter(kc).Delete(context.Background(), delHash, ns); !errors.Is(err, ErrSharedVolumeInUse) {
 		t.Fatalf("Delete err=%v, want ErrSharedVolumeInUse", err)
+	}
+}
+
+// A view (or a reclaim-pending label) can name a PV that is not the
+// record's writer volume: another claim's in the same namespace, or a
+// statically created one. It is never handed back.
+func TestSharedVolumeDelete_ReclaimsOnlyTheWriterVolume(t *testing.T) {
+	cases := map[string]func(pv *corev1.PersistentVolume){
+		"another claim":   func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef.Name = "data" },
+		"not provisioned": func(pv *corev1.PersistentVolume) { pv.Annotations = nil },
+		"no claimRef":     func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef = nil },
+	}
+	for name, spoil := range cases {
+		t.Run(name, func(t *testing.T) {
+			kc, p := promotedWithReader(t)
+			ctx := context.Background()
+			pv, err := kc.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			spoil(pv)
+			pv.Labels[labelReclaimPending] = ShortHash(delHash)
+			if _, err := kc.CoreV1().PersistentVolumes().Update(ctx, pv, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			_ = p.Delete(ctx, delHash, "capture-ns")
+			if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimRetain {
+				t.Errorf("reclaim=%s, want Retain", got)
+			}
+		})
 	}
 }

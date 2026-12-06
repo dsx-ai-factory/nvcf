@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -37,15 +38,24 @@ func l2PV(name, handle string, policy corev1.PersistentVolumeReclaimPolicy, labe
 		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	}
 	if claim != "" {
-		pv.Spec.ClaimRef = &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: claimNS, Name: claim}
+		// Provisioned for that claim, as the external provisioner does.
+		pv.Spec.ClaimRef = &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: claimNS, Name: claim, UID: claimUID(claimNS, claim)}
+		pv.Annotations = map[string]string{annProvisionedBy: "csi.example.com"}
 		pv.Status.Phase = corev1.VolumeBound
 	}
 	return pv
 }
 
+func claimUID(ns, name string) types.UID { return types.UID("uid-" + ns + "-" + name) }
+
+// boundClaim is an nvsnap claim (managed-by label) naming volume.
 func boundClaim(ns, name, volume string, labels map[string]string) *corev1.PersistentVolumeClaim {
+	l := map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}
+	for k, v := range labels {
+		l[k] = v
+	}
 	return &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: l, UID: claimUID(ns, name)},
 		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: volume},
 	}
 }
@@ -479,5 +489,116 @@ func TestDeleteL2Artifacts_CloneMintedDuringDeleteKeepsItsClaim(t *testing.T) {
 	_, policy := pvState(t, s, "pvc-late")
 	if apierrors.IsNotFound(err) && policy != corev1.PersistentVolumeReclaimDelete {
 		t.Errorf("late clone's claim removed with its volume still %s: the storage has no pointer left", policy)
+	}
+}
+
+// A checkpoint claim that is still Pending names, in spec.volumeName, a PV
+// another service's claim is bound to. That PV is not the checkpoint's:
+// its reclaim policy must not change, or releasing the owner's claim
+// would destroy the owner's storage.
+func TestDeleteL2Artifacts_NeverReclaimsAPVBoundToAnotherClaim(t *testing.T) {
+	hash := "6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-n"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-service", "zone:csi-s:uuid19:svc", corev1.PersistentVolumeReclaimRetain, nil, "svc-ns", "data"),
+		boundClaim("svc-ns", "data", "pvc-service", nil),
+	)
+	for _, name := range []string{"rwx-" + short, "rox-" + short} {
+		c := boundClaim(ns, name, "pvc-service", map[string]string{"app.kubernetes.io/managed-by": "nvsnap"})
+		c.Status.Phase = corev1.ClaimPending
+		mustCreate(t, s, c)
+	}
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if _, policy := pvState(t, s, "pvc-service"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("another service's PV reclaim=%s, want Retain", policy)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the claim named a volume it does not hold")
+	}
+}
+
+// Each provenance check on its own keeps the volume and reports an error:
+// a stale UID (the claim was recreated), a claim nvsnap did not make, a PV
+// no provisioner created, a PV of another storage class.
+func TestDeleteL2Artifacts_ReclaimsOnlyAVolumeProvisionedForTheClaim(t *testing.T) {
+	sc, other := "l2-sc", "other-sc"
+	cases := map[string]func(c *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume){
+		"stale UID": func(c *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) { c.UID = "uid-recreated" },
+		"not nvsnap's": func(c *corev1.PersistentVolumeClaim, _ *corev1.PersistentVolume) {
+			delete(c.Labels, "app.kubernetes.io/managed-by")
+		},
+		"static PV": func(_ *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume) { pv.Annotations = nil },
+		"another class": func(c *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume) {
+			c.Spec.StorageClassName = &sc
+			pv.Spec.StorageClassName = other
+		},
+	}
+	for name, spoil := range cases {
+		t.Run(name, func(t *testing.T) {
+			hash := "7f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e"
+			short := checkpointstore.ShortHash(hash)
+			const ns = "fn-o"
+			s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+			pv := l2PV("pvc-w", "zone:csi-w:uuid20:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+			c := boundClaim(ns, "rwx-"+short, "pvc-w", nil)
+			spoil(c, pv)
+			mustCreate(t, s, pv, c)
+
+			var res cascadeDeleteResult
+			s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+			if _, policy := pvState(t, s, "pvc-w"); policy != corev1.PersistentVolumeReclaimRetain {
+				t.Errorf("reclaim=%s, want Retain", policy)
+			}
+			if len(res.Errors) == 0 {
+				t.Error("no error reported")
+			}
+			if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(context.Background(), "rwx-"+short, metav1.GetOptions{}); err != nil {
+				t.Errorf("claim deleted: %v", err)
+			}
+		})
+	}
+}
+
+// A clone claim elsewhere that names another service's PV: kept.
+func TestDeleteL2Artifacts_CloneNamingAnotherClaimsPVKeepsIt(t *testing.T) {
+	hash := "8e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d"
+	short := checkpointstore.ShortHash(hash)
+	const ns, cloneNS = "fn-p", "fn-restore"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-service", "zone:csi-s:uuid21:svc", corev1.PersistentVolumeReclaimRetain, nil, "svc-ns", "data"),
+		boundClaim(cloneNS, "rox-"+short, "pvc-service", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+	)
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+	if _, policy := pvState(t, s, "pvc-service"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("another service's PV reclaim=%s, want Retain", policy)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported")
+	}
+}
+
+// The Released-volume sweep hands back only a dynamically provisioned PV.
+func TestDeleteL2Artifacts_ReleasedSweepSkipsAStaticPV(t *testing.T) {
+	hash := "9d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c"
+	short := checkpointstore.ShortHash(hash)
+	const ns = "fn-q"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+	static := l2PV("pv-static", "zone:csi-x:uuid22:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short)
+	static.Annotations = nil
+	static.Status.Phase = corev1.VolumeReleased
+	mustCreate(t, s, static)
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+	if _, policy := pvState(t, s, "pv-static"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("static PV reclaim=%s, want Retain", policy)
 	}
 }

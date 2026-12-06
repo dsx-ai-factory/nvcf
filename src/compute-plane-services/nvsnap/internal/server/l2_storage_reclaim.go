@@ -47,9 +47,40 @@ func (s *Server) l2ProvisionedVolumes(ctx context.Context, ns string, claims ...
 		if isNvsnapView(pv) {
 			continue
 		}
+		if err := provisionedFor(c, pv); err != nil {
+			return nil, err
+		}
 		out = append(out, pv.Name)
 	}
 	return out, nil
+}
+
+// annProvisionedBy is set by the external provisioner on every PV it
+// creates for a claim.
+const annProvisionedBy = "pv.kubernetes.io/provisioned-by"
+
+// provisionedFor reports why pv is not the volume a provisioner created
+// for nvsnap's claim c, or nil when it is: c is nvsnap's, pv was
+// dynamically provisioned, its storage class is c's, and it is bound to c
+// (claimRef namespace, name and UID). A claim can name in spec.volumeName
+// a PV it does not hold (a Pending claim naming another service's
+// volume); handing that PV back would destroy the other claim's storage.
+func provisionedFor(c *corev1.PersistentVolumeClaim, pv *corev1.PersistentVolume) error {
+	where := fmt.Sprintf("PV %s named by claim %s/%s", pv.Name, c.Namespace, c.Name)
+	if c.Labels["app.kubernetes.io/managed-by"] != "nvsnap" {
+		return fmt.Errorf("%s: claim is not nvsnap's; volume kept", where)
+	}
+	ref := pv.Spec.ClaimRef
+	if ref == nil || ref.Namespace != c.Namespace || ref.Name != c.Name || ref.UID == "" || ref.UID != c.UID {
+		return fmt.Errorf("%s: PV is not bound to that claim; volume kept", where)
+	}
+	if pv.Annotations[annProvisionedBy] == "" {
+		return fmt.Errorf("%s: PV was not dynamically provisioned; volume kept", where)
+	}
+	if c.Spec.StorageClassName != nil && pv.Spec.StorageClassName != *c.Spec.StorageClassName {
+		return fmt.Errorf("%s: PV storage class %q is not the claim's %q; volume kept", where, pv.Spec.StorageClassName, *c.Spec.StorageClassName)
+	}
+	return nil
 }
 
 // reclaimL2ClonesElsewhere hands back the provisioned volumes of the hash's
@@ -116,7 +147,10 @@ func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns string, claims
 		pv := &pvs.Items[i]
 		ref := pv.Spec.ClaimRef
 		if ref == nil || ref.Namespace != ns || !want[ref.Name] || pv.Status.Phase != corev1.VolumeReleased ||
-			pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain || isNvsnapView(pv) {
+			pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain || isNvsnapView(pv) ||
+			pv.Annotations[annProvisionedBy] == "" {
+			// Only a dynamically provisioned volume whose claim was this
+			// checkpoint's (by namespace and name) is handed back.
 			continue
 		}
 		if err := reclaimL2Volume(ctx, s.kubeClient, pv.Name); err != nil {
