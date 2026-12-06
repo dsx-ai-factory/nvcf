@@ -220,8 +220,12 @@ Limits of the integration:
   recorded are undone and return `CUDA_ERROR_OUT_OF_MEMORY`, as the driver
   would; so are `cuIpcOpenMemHandle` and `cuIpcGetMemHandle` (on memory
   of the shim's) at any time. `cuMemAlloc` and `cuMemHostAlloc` fall back
-  to the driver's own. The first record lost starts the control socket,
-  so the tool always reaches the process and hears the refusal.
+  to the driver's own. The first record lost starts the control socket if
+  it is not running yet, so the tool reaches the process and hears the
+  refusal. Two gaps remain: a control socket that cannot start (as for any
+  process whose socket cannot start, the tool then counts it as one that
+  does not take part), and a record lost after `release` has answered,
+  before the checkpoint (`quiesce` and `release` are where it refuses).
   libnvsnap_ibv does the same for NCCL's verbs objects (below). Tests:
   `tests/gpushare/host/test_no_abort.py`.
 

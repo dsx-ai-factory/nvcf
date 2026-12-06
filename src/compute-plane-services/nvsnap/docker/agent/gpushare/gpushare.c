@@ -402,8 +402,9 @@ static void mark_untracked(const char *what)
     pthread_mutex_unlock(&untracked_mu);
     if (first) logf_("out of memory recording %s: the app goes on, but this process cannot be checkpointed", what);
     /* The refusal needs the control socket: without one the tool takes the
-     * process for one that does not take part, and checkpoints it. (It
-     * takes only its own lock, so callers may hold mu.) */
+     * process for one that does not take part, and checkpoints it. If it
+     * cannot start, that stays so, as for any process (logged in start_ctl).
+     * (It takes only its own lock, so callers may hold mu.) */
     start_ctl();
 }
 /* 1 (reply set) once mark_untracked ran. */
@@ -1595,11 +1596,15 @@ static int void_export_copies(void)
     return nv;
 }
 
+/* The last "release" refused without changing anything (see serve). */
+static int release_untouched;
+
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
  * host memory. */
 static void do_release(char *reply, size_t n, const char *args)
 {
+    release_untouched = 0;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
         /* After the fence, the other ranks release now: this one, which
@@ -1635,6 +1640,7 @@ static void do_release(char *reply, size_t n, const char *args)
      * tool's rollback ("load", "remap", "resume") brings them back, as
      * after any failed release; nothing else was dropped. */
     if (refuse_untracked(reply, n)) {
+        release_untouched = ibv_devices() <= 0;  /* no verbs suspended: nothing changed */
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -1910,13 +1916,15 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             if (xregs[x].id == fexps[i].id && !xregs[x].h)
                 for (int l = 0; k < 0 && l < n_lmaps; l++)
                     if (lmaps[l].va == xregs[x].va) k = l;
-        if (k >= 0 && !lmaps[k].fresh && (r = replace_alloc(k)) != CUDA_SUCCESS) {
-            snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
-            break;
-        }
-        if (RESERVE(pubs, 1)) {  /* an export it could not list would never reach the importers */
+        /* Before the memory is replaced: an export it could not list would
+         * never reach the importers. */
+        if (RESERVE(pubs, 1)) {
             r = CUDA_ERROR_OUT_OF_MEMORY;
             snprintf(reply, n, "err export fabric id %llu again: out of memory", fexps[i].id);
+            break;
+        }
+        if (k >= 0 && !lmaps[k].fresh && (r = replace_alloc(k)) != CUDA_SUCCESS) {
+            snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
             break;
         }
         CUresult e = export_id(fexps[i].id, 1, NULL, &nf);
@@ -2997,15 +3005,16 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced): reopening the gates over memory that
-     * may be partly released could corrupt it. "resume" ends it once it
+     * (busy state lock, not quiesced, shim_oom with no verbs to suspend):
+     * reopening the gates over memory that may be partly released could
+     * corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
      * (a busy state lock), the holder's exit still reopens them. "hold",
      * "lease" and "resume hold lease" took their lease above, before
      * answering. */
     if (((!strcmp(buf, "release") || !strncmp(buf, "release ", 8)) && strcmp(rep, "err busy (state lock)") &&
-         strcmp(rep, "err not quiesced")) ||
+         strcmp(rep, "err not quiesced") && !release_untouched) ||
              (!strncmp(buf, "resume", 6) && strcmp(buf, "resume hold lease") && !strncmp(rep, "ok", 2)) ||
              (!strcmp(buf, "open") && !strcmp(rep, "ok opened"))) {
         lease_end();
@@ -3371,7 +3380,9 @@ static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocati
         for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
         /* Not mapped yet: registered when it is (w_map). Until then importers
          * find no exporter, and checkpoint is refused. */
-        if (fd >= 0 && TRY_PUSH(exps, ((struct exp){ fd, va ? xreg_id(va, 0) : 0, 0, va ? 0 : h }))) close(fd);
+        /* No id (out of memory): it keeps its handle, so w_release still finds it. */
+        unsigned long long id = va ? xreg_id(va, 0) : 0;
+        if (fd >= 0 && TRY_PUSH(exps, ((struct exp){ fd, id, 0, id ? 0 : h }))) close(fd);
         pthread_mutex_unlock(&mu);
     } else if (r == CUDA_SUCCESS && type == CU_MEM_HANDLE_TYPE_FABRIC) {
         start_ctl();
@@ -3391,7 +3402,7 @@ static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocati
             for (int i = 0; !va && i < n_lmaps; i++) if (lmaps[i].h == h) va = lmaps[i].va;
             for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
             if (va) e.id = xreg_id(va, 0);
-            else e.h = h;  /* registered when mapped, as above */
+            if (!e.id) e.h = h;  /* registered when mapped, as above (or no id: out of memory) */
             PUSH(fexps, e);
         }
         pthread_mutex_unlock(&mu);
@@ -4080,8 +4091,11 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
 {
     CUresult r = CUDA_SUCCESS;
     int i = 0;
-    /* Each one loaded may need a swap (below): room for all, before any. */
-    if (RESERVE(swaps, n_xdrops)) {
+    /* Each one whose handle the app still holds needs a swap (below): room
+     * for all, before any. */
+    int need = 0;
+    for (int j = 0; j < n_xdrops; j++) need += !xdrops[j].app_rel;
+    if (RESERVE(swaps, need)) {
         snprintf(reply, n, "err load %d shared allocation(s): out of memory", n_xdrops);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }

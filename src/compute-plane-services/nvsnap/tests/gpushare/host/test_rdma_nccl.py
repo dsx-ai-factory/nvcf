@@ -85,7 +85,14 @@ static void up(void)
 }
 __attribute__((constructor)) static void init(void) { up(); }
 
-int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }
+/* FENCE_REFUSE: the fence refuses with that reply (a context it could not
+ * record, say: "err not capturable: shim_oom ..."). */
+int nvsnap_ibv_fence(char *r, size_t n)
+{
+    const char *e = getenv("FENCE_REFUSE");
+    snprintf(r, n, "%s", e ? e : "ok");
+    return e ? -1 : 0;
+}
 int nvsnap_ibv_suspend(char *r, size_t n)
 {
     if (getenv("REFUSE")) { snprintf(r, n, "err refused"); return -1; }
@@ -221,7 +228,7 @@ int main(int argc, char **argv)
     printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d\n", q);
+    printf("quiesce_ok=%d quiesce_shim_oom=%d\n", q, strstr(rep, "shim_oom") != NULL);
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -357,6 +364,12 @@ class RdmaNCCL(unittest.TestCase):
                          ("owned", {"FLIP": "1"})):
             out = self.probe(case, **kw)
             self.assertEqual(out["quiesce_ok"], "0", "%s %s: quiesce passed with RDMA left: %s" % (case, kw, out))
+
+    def test_quiesce_answers_the_verbs_fence_refusal(self):
+        # The verbs library refuses at the fence (shim_oom: an object it
+        # could not record): quiesce must ask it, and pass the refusal on.
+        out = self.probe("owned", FENCE_REFUSE="err not capturable: shim_oom (out of memory recording NCCL's verbs objects)")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_shim_oom"]), ("0", "1"), out)
 
     def test_unreadable_files_fail_the_pause_and_quiesce(self):
         out = self.probe("owned", prog="probe-noproc")

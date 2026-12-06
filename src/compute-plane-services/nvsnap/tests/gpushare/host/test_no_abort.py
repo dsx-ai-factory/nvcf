@@ -113,7 +113,12 @@ CUresult cuMemGetAllocationPropertiesFromHandle(int *p, H h) { (void)h; memset(p
 CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); return 0; }
 CUresult cuMemcpyHtoD_v2(H d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemAlloc_v2(H *p, size_t s) { (void)s; *p = 0xA0000000ULL; stub_allocs++; return 0; }
-CUresult cuMemFree_v2(H p) { (void)p; return 0; }
+H stub_freed; void *stub_freed_host;
+CUresult cuMemFree_v2(H p) { stub_freed = p; return 0; }
+CUresult cuMemFreeHost(void *p) { stub_freed_host = p; free(p); return 0; }
+int open(const char *, int, ...);
+CUresult cuMemExportToShareableHandle(void *sh, H h, int t, unsigned long long f)
+{ (void)h; (void)t; (void)f; *(int *)sh = open("/dev/null", 0); return 0; }
 H stub_unbound;
 CUresult cuMulticastUnbind(H mc, int d, size_t o, size_t s) { (void)d; (void)o; (void)s; stub_unbound = mc; return 0; }
 """
@@ -130,7 +135,8 @@ static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : rea
 #include <sys/wait.h>
 
 extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports;
-extern unsigned long long stub_unbound;
+extern unsigned long long stub_unbound, stub_freed;
+extern void *stub_freed_host;
 static char rep[GPUSHARE_REPLY_MAX];
 static const char *word(const char *r) { return !strncmp(r, "err not capturable: shim_oom", 28) ? "shim_oom" : r; }
 /* Through the control socket, as the tool asks: -1 if there is none. */
@@ -189,6 +195,8 @@ int main(int argc, char **argv)
         /* The first allocation: the refusal needs the control socket. */
         int a = ask("quiesce");
         printf("ctl=%d quiesce=%s\n", a, word(rep));
+        CUresult f = w_free(d);  /* the driver's own free gets it */
+        printf("free=%d driver_freed=%d\n", f, stub_freed == d);
         return 0;
     }
     if (!strcmp(c, "hostalloc")) {
@@ -199,6 +207,57 @@ int main(int argc, char **argv)
         printf("hostalloc=%d driver_host_allocs=%d unregs=%d hregs=%d\n", r, stub_host_allocs, stub_host_unregs, n_hregs);
         int a = ask("quiesce");
         printf("ctl=%d quiesce=%s\n", a, word(rep));
+        CUresult f = w_free_host(p);
+        printf("free=%d driver_freed=%d\n", f, p && stub_freed_host == p);
+        return 0;
+    }
+    if (!strcmp(c, "export")) {
+        /* One export already listed (room for more); the next one's id
+         * cannot be recorded. Its release must still close the copy. */
+        CUmemGenericAllocationHandle h1, h2;
+        CUdeviceptr va = 0x7c0000000000ULL;
+        int fd1 = -1, fd2 = -1;
+        if (w_mem_create(&h1, 2 << 20, &prop, 0) || w_mem_create(&h2, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h2, 0) ||
+            w_export(&fd1, h1, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) || n_exps != 1 || n_xregs)
+            return 3;
+        fail_realloc = 1;
+        CUresult r = w_export(&fd2, h2, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+        fail_realloc = 0;
+        int listed = n_exps;
+        w_unmap(va, 2 << 20);
+        w_release(h2);
+        printf("export=%d listed=%d after_release=%d\n", r, listed, n_exps);
+        return 0;
+    }
+    if (!strcmp(c, "lease")) {
+        /* A holder quiesces; a record is lost; its release refuses with
+         * nothing changed (no verbs); it exits without a rollback. */
+        start_ctl();
+        int up[2], down[2];
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            char b, r2[256] = "";
+            int ok = request(getppid(), "hold", -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok held");
+            ok = ok && request(getppid(), "quiesce", -1, r2, sizeof(r2), NULL) == 0 && !strncmp(r2, "ok", 2);
+            if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            ok = request(getppid(), "release", -1, r2, sizeof(r2), NULL) == 0 && !strncmp(word(r2), "shim_oom", 8);
+            if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        char a = 0, b = 0;
+        if (read(up[0], &a, 1) != 1) return 4;
+        CUmemGenericAllocationHandle h = 0;
+        CUmulticastObjectProp q = { .numDevices = 1, .size = 2 << 20 };
+        fail_realloc = 1;
+        w_mc_create(&h, &q);
+        fail_realloc = 0;
+        if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) return 5;
+        int closed_alive = lgate.closed;
+        if (write(down[1], "x", 1) != 1) return 6;
+        waitpid(k, NULL, 0);
+        for (int i = 0; i < 300 && lgate.closed; i++) usleep(10000);
+        printf("quiesced=%c refused=%c closed_while_alive=%d closed_after_exit=%d\n", a, b, closed_alive, lgate.closed);
         return 0;
     }
     if (!strcmp(c, "ipcget")) {
@@ -276,12 +335,14 @@ int main(int argc, char **argv)
         xdrops = malloc(sizeof(x));
         xdrops[0] = x;
         n_xdrops = cap_xdrops = 1;
+        /* loadrel: the app released its handle: no swap is needed. */
+        xdrops[0].app_rel = !strcmp(argv[2] ? argv[2] : "", "rel");
         rep[0] = 0;
         fail_realloc = 1;
         do_load(rep, sizeof(rep), NULL);
         fail_realloc = 0;
         printf("creates=%d xdrops=%d swaps=%d reply=%s\n", stub_creates, n_xdrops, n_swaps,
-               strstr(rep, "out of memory") ? "oom" : rep);
+               strstr(rep, "out of memory") ? "oom" : !strncmp(rep, "ok", 2) ? "ok" : rep);
         return 0;
     }
     if (!strcmp(c, "fabmap")) {
@@ -325,7 +386,16 @@ static void *probe_malloc(size_t n) { return fail_calloc ? NULL : malloc(n); }
 #undef malloc
 #ifndef SPARE_UNACKED
 #define SPARE_UNACKED 64  /* a library without spare records (negative control) */
+static int n_spare_unacked_of(void) { return -1; }
+#else
+static int n_spare_unacked_of(void) { return n_spare_unacked; }
 #endif
+static void *ack_later(void *e)
+{
+    usleep(300000);
+    ibv_ack_async_event(e);
+    return NULL;
+}
 /* map_put's result; 0 from a library whose map_put returns nothing (it
  * aborts instead: the negative control builds against one). */
 #define PUT(m, k, v) __builtin_choose_expr(__builtin_types_compatible_p(__typeof__(map_put(m, k, v)), int), \
@@ -420,7 +490,7 @@ int main(int argc, char **argv)
         /* The fake refuses (EBUSY) to destroy a queue pair with an event not
          * acknowledged. */
         int d = ibv_destroy_qp(qa);
-        printf("get=%d as_shadow=%d unacked=%d destroy=%d marked=%d\n", r, as_shadow, un, d, oom || unsupported);
+        printf("get=%d as_shadow=%d unacked=%d destroy=%d marked=%d\n", r, as_shadow, un, d, unsupported);
         return 0;
     }
     if (!strcmp(c, "events")) {
@@ -442,6 +512,26 @@ int main(int argc, char **argv)
         int d = ibv_destroy_qp(qa);
         printf("get=%d shadows=%d last_real=%d unacked=%d fence=%d reply=%s destroy=%d\n", r, shadows, last_real, un, f,
                word(rep), d);
+        return 0;
+    }
+    if (!strcmp(c, "spare_suspend")) {
+        /* An event on a spare record, not acknowledged: the suspend waits
+         * for it (2 s), then refuses; acknowledged during the wait
+         * (argv[2] "ack"), it goes on. */
+        if (up()) return 3;
+        fakes_raise(((struct vqp *)qa)->real);
+        static struct ibv_async_event ev;
+        fail_realloc = 1;
+        int r = ibv_get_async_event(ctx, &ev);
+        fail_realloc = 0;
+        int spare = n_spare_unacked_of();
+        pthread_t t;
+        if (argc > 2 && !strcmp(argv[2], "ack")) pthread_create(&t, NULL, ack_later, &ev);
+        int f = nvsnap_ibv_fence(rep, sizeof(rep));
+        int s = nvsnap_ibv_suspend(rep, sizeof(rep));
+        if (argc > 2 && !strcmp(argv[2], "ack")) pthread_join(t, NULL);
+        printf("get=%d spare=%d fence=%d suspend=%d reply=%s\n", r, spare, f, s,
+               strstr(rep, "acknowledge") ? "unacked" : !strncmp(rep, "ok", 2) ? "ok" : rep);
         return 0;
     }
     if (!strcmp(c, "ctx")) {
@@ -643,9 +733,10 @@ static char rep[256];""", 1)
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_probe(self, probe, case):
+    def run_probe(self, probe, case, *args):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=os.path.join(self.tmp, "libibverbs.so.1"))
-        p = subprocess.run([os.path.join(self.tmp, probe), case], capture_output=True, text=True, timeout=60, env=env)
+        p = subprocess.run([os.path.join(self.tmp, probe), case, *args], capture_output=True, text=True, timeout=60,
+                           env=env)
         # Never killed by the library: no abort, no fault.
         self.assertEqual(p.returncode, 0, "%s %s: exit %d\n%s%s" % (probe, case, p.returncode, p.stdout, p.stderr))
         kv = {}
@@ -683,12 +774,24 @@ static char rep[256];""", 1)
                          ("1", "1", "1", "0"), out)
         # The tool reaches the process, which refuses.
         self.assertEqual((kv.get("ctl"), kv.get("quiesce")), ("0", "shim_oom"), out)
+        self.assertEqual((kv.get("free"), kv.get("driver_freed")), ("0", "1"), out)
 
     def test_host_alloc_falls_back_to_the_drivers(self):
         kv, out = self.run_probe("gprobe", "hostalloc")
         self.assertEqual((kv.get("hostalloc"), kv.get("driver_host_allocs"), kv.get("unregs"), kv.get("hregs")),
                          ("0", "1", "1", "0"), out)
         self.assertEqual((kv.get("ctl"), kv.get("quiesce")), ("0", "shim_oom"), out)
+        self.assertEqual((kv.get("free"), kv.get("driver_freed")), ("0", "1"), out)
+
+    def test_export_without_an_id_is_still_closed_at_release(self):
+        kv, out = self.run_probe("gprobe", "export")
+        self.assertEqual((kv.get("export"), kv.get("listed"), kv.get("after_release")), ("0", "2", "1"), out)
+
+    def test_release_refused_untouched_keeps_the_hold_lease(self):
+        kv, out = self.run_probe("gprobe", "lease")
+        self.assertEqual((kv.get("quiesced"), kv.get("refused"), kv.get("closed_while_alive")), ("1", "1", "1"), out)
+        # The holder left without a rollback: its lease reopens the gates.
+        self.assertEqual(kv.get("closed_after_exit"), "0", out)
 
     def test_ipc_key_it_cannot_record_fails_out_of_memory(self):
         kv, out = self.run_probe("gprobe", "ipcget")
@@ -719,6 +822,10 @@ static char rep[256];""", 1)
     def test_load_creates_nothing_it_cannot_record(self):
         kv, out = self.run_probe("gprobe", "load")
         self.assertEqual((kv.get("creates"), kv.get("xdrops"), kv.get("reply")), ("0", "1", "oom"), out)
+
+    def test_load_of_an_allocation_the_app_released_needs_no_swap(self):
+        kv, out = self.run_probe("gprobe", "load", "rel")
+        self.assertEqual((kv.get("creates"), kv.get("xdrops"), kv.get("swaps"), kv.get("reply")), ("1", "0", "0", "ok"), out)
 
     def test_fabric_map_out_of_memory_fails(self):
         kv, out = self.run_probe("gprobe", "fabmap")
@@ -757,6 +864,14 @@ static char rep[256];""", 1)
         # Every ack reached the real object.
         self.assertEqual((kv.get("unacked"), kv.get("destroy")), ("0", "0"), out)
         self.assertEqual((kv.get("fence"), kv.get("reply")), ("-1", "shim_oom"), out)
+
+    def test_ibv_suspend_waits_for_an_event_on_a_spare_record(self):
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "spare_suspend")
+        self.assertEqual((kv.get("get"), kv.get("spare"), kv.get("fence")), ("0", "1", "0"), out)
+        self.assertEqual((kv.get("suspend"), kv.get("reply")), ("-1", "unacked"), out)
+        kv, out = self.run_probe("iprobe", "spare_suspend", "ack")
+        self.assertEqual((kv.get("spare"), kv.get("suspend"), kv.get("reply")), ("1", "0", "ok"), out)
 
     def test_ibv_unrecorded_context_still_counts(self):
         self.needs_ibv()
