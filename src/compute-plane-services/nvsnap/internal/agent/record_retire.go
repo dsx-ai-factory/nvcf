@@ -85,6 +85,9 @@ const (
 // recordFinal reports a group record no capture or verification is under
 // way for, that only a new capture changes.
 func recordFinal(d map[string]string) bool {
+	if recordForeign(d) {
+		return false // a newer agent's (record_schema.go): never retired here
+	}
 	switch d["state"] {
 	case criuGroupStateComplete, criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
 		return true

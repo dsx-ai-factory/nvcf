@@ -90,6 +90,9 @@ func (a *Agent) nameRecord(ctx context.Context, name, ns string, follow bool) {
 		retry(err)
 		return
 	}
+	if a.foreignRecord(cm.Name, cm.Data) {
+		return // a newer agent's (record_schema.go): never changed here
+	}
 	if follow && cm.Data["state"] == criuGroupStateAlias && cm.Data["alias"] != "" {
 		a.nameRecord(ctx, criuGroupConfigMapName(cm.Data["alias"]), ns, false)
 	}

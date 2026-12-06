@@ -192,6 +192,9 @@ func (a *Agent) markReconfigured(ctx context.Context, key string, ordinal int, p
 		if err != nil {
 			return err
 		}
+		if a.foreignRecord(cm.Name, cm.Data) {
+			return nil // a newer agent's (record_schema.go): never changed here
+		}
 		switch cm.Data["state"] {
 		case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
 		default:
@@ -239,18 +242,25 @@ func markFailedConfiguration(d map[string]string, pod *corev1.Pod, ordinal int) 
 
 // groupRecordData returns the group record of key, through its alias when
 // it is one: the instance's record a rank of several configurations
-// belongs to.
+// belongs to. A record of a schema this agent does not read, or an alias
+// to one, reads as not found (record_schema.go).
 func (a *Agent) groupRecordData(ctx context.Context, key string) (map[string]string, error) {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
+	if a.foreignRecord(cm.Name, cm.Data) {
+		return nil, apierrors.NewNotFound(corev1.Resource("configmaps"), cm.Name)
+	}
 	if cm.Data["state"] != criuGroupStateAlias {
 		return cm.Data, nil
 	}
 	if cm, err = cms.Get(ctx, criuGroupConfigMapName(cm.Data["alias"]), metav1.GetOptions{}); err != nil {
 		return nil, err
+	}
+	if a.foreignRecord(cm.Name, cm.Data) {
+		return nil, apierrors.NewNotFound(corev1.Resource("configmaps"), cm.Name)
 	}
 	return cm.Data, nil
 }

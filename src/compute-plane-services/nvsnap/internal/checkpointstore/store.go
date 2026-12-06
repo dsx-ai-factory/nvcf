@@ -226,6 +226,11 @@ type Manifest struct {
 	// versions invalidate the capture and force a cold start.
 	CaptureFormatVersion int `json:"capture_format_version"`
 
+	// SchemaVersion is the record's schema (record_schema.go): empty for
+	// version 1, which this build writes. A record of a version this
+	// build does not read is a newer agent's and is never restored from.
+	SchemaVersion SchemaVersion `json:"schemaVersion,omitempty"`
+
 	// CapturedOnNodes is the list of K8s node names that hold a copy
 	// of this capture's data. For Local backend with per-node hostPath
 	// (the Phase 1 default), this is exactly one node — the node where

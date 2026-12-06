@@ -72,7 +72,8 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 	for _, r := range records.Items {
 		// An alias outlives nothing: once its instance's record is gone it
 		// would only send a rank to a lookup that fails.
-		if strings.HasPrefix(r.Name, criuGroupConfigMapPrefix) && r.Data["state"] == criuGroupStateAlias && !present[criuGroupConfigMapName(r.Data["alias"])] {
+		if strings.HasPrefix(r.Name, criuGroupConfigMapPrefix) && r.Data["state"] == criuGroupStateAlias && !present[criuGroupConfigMapName(r.Data["alias"])] &&
+			!recordForeign(r.Data) {
 			if err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				a.log.WithError(err).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete an orphaned group alias")
 			}
@@ -82,12 +83,17 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 		if !strings.HasPrefix(r.Name, criuGroupConfigMapPrefix) {
 			continue
 		}
-		capturing := r.Data["state"] == criuGroupStateCapturing
-		if !capturing && (!recordUsable(r.Data) || r.Data[groupAbandonedKey] != "") {
+		// A newer agent's record (record_schema.go) keeps every checkpoint
+		// it names: this agent cannot tell what its state means.
+		keep := r.Data["state"] == criuGroupStateCapturing || recordForeign(r.Data)
+		if !keep && (!recordUsable(r.Data) || r.Data[groupAbandonedKey] != "") {
 			continue
 		}
+		foreign := recordForeign(r.Data)
 		for k, v := range r.Data {
-			if strings.HasPrefix(k, "checkpoint.") {
+			// A newer agent's record may name its checkpoints under other
+			// keys: every value of it is taken for a checkpoint it names.
+			if foreign || strings.HasPrefix(k, "checkpoint.") {
 				named[v] = true
 			}
 		}

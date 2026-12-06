@@ -444,6 +444,10 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	// too, or a restore on another node asks the catalog for an id it
 	// never registered.
 	if prev, err := a.captureBackend.Stat(ctx, hash); err == nil {
+		if !prev.SchemaVersion.Known() {
+			a.noteForeignRecord(checkpointstore.CMNameFor(hash), prev.SchemaVersion.Display())
+			return // a newer agent's record (record_schema.go): never replaced here
+		}
 		if id := prev.SourcePodMeta["checkpoint_id"]; id != "" && id != checkpointID && prev.CaptureMethod == "criu" {
 			log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "recorded": id, "new": checkpointID}).
 				Info("CRIU capture of an already recorded hash; restores keep using the recorded checkpoint")

@@ -38,6 +38,9 @@ func (c *criuAutoRestorer) recoverInterruptedCaptures(ctx context.Context, start
 		if !strings.HasPrefix(cm.Name, criuGroupConfigMapPrefix) || cm.Data["state"] != criuGroupStateCapturing {
 			continue
 		}
+		if a.foreignRecord(cm.Name, cm.Data) {
+			continue // a newer agent's capture (record_schema.go): not this agent's to fail
+		}
 		at, err := time.Parse(time.RFC3339, cm.Data["startedAt"])
 		if err != nil || !at.Before(started) {
 			continue // begun since this agent started: not interrupted by it

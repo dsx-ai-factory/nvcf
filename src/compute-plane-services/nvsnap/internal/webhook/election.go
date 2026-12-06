@@ -69,6 +69,9 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 	manifest, statErr := m.Backend.Stat(ctx, hash)
 	switch {
 	case statErr == nil:
+		if m.foreignCaptureRecord(hash, manifest) {
+			return nil, nil // a newer agent's capture: neither restored nor captured again here
+		}
 		if manifest.CaptureMethod != "cachedir" {
 			log.WithField("method", manifest.CaptureMethod).Info("election: existing capture is not cachedir; leaving pod to the explicit paths")
 			return nil, nil

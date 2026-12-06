@@ -154,6 +154,9 @@ func criuGroupConfigMapName(key string) string { return criuGroupConfigMapPrefix
 // recordUsable reports a group record whose checkpoints may be restored:
 // complete, or being verified by its own instance's restore.
 func recordUsable(d map[string]string) bool {
+	if recordForeign(d) {
+		return false // a newer agent's (record_schema.go)
+	}
 	return d["state"] == criuGroupStateComplete || (d["state"] == criuGroupStateVerifying && d["sourceNamespace"] != "")
 }
 
@@ -373,12 +376,18 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		}
 		return webhook.CRIUGroup{}, false
 	}
+	if a.foreignRecord(cm.Name, cm.Data) {
+		return webhook.CRIUGroup{}, false
+	}
 	if cm.Data["state"] == criuGroupStateAlias {
 		// A rank of an instance whose ranks differ in configuration finds
 		// the instance's record through the alias of its own.
 		// A companion's alias also names its slots.
 		target, slots := cm.Data["alias"], parseSlots(cm.Data)
 		if cm, err = a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(target), metav1.GetOptions{}); err != nil {
+			return webhook.CRIUGroup{}, false
+		}
+		if a.foreignRecord(cm.Name, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
 		g, ok := parseCRIUGroup(target, cm.Data)
@@ -1261,7 +1270,7 @@ func (c *criuAutoRestorer) writeGroupAliases(ctx context.Context, key, scope str
 		_, err := cms.Create(ctx, alias, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
 			prev, gerr := cms.Get(ctx, alias.Name, metav1.GetOptions{})
-			if gerr != nil || prev.Data["state"] != criuGroupStateAlias ||
+			if gerr != nil || prev.Data["state"] != criuGroupStateAlias || c.a.foreignRecord(prev.Name, prev.Data) ||
 				(prev.Data["alias"] == key && prev.Data["slot"] == data["slot"] && prev.Data["slots"] == data["slots"]) {
 				continue
 			}
@@ -1359,6 +1368,9 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	prev, err := cms.Get(ctx, record.Name, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
+	}
+	if c.a.foreignRecord(prev.Name, prev.Data) {
+		return nil, nil // a newer agent's (record_schema.go): never taken over
 	}
 	replace := false
 	if !c.groupRecaptures(ctx, prev.Data) {
@@ -1527,6 +1539,9 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 		}
 		if cm.Data == nil {
 			cm.Data = map[string]string{}
+		}
+		if c.a.foreignRecord(cm.Name, cm.Data) {
+			return nil // a newer agent's (record_schema.go): never changed here
 		}
 		if !change(cm.Data) {
 			return nil

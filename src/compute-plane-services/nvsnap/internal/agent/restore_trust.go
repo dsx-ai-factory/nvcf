@@ -54,6 +54,9 @@ type restoreRecord struct {
 	// could not be disposed of yet (failRestored). A later event, or the
 	// next agent, retries only the disposal.
 	Failed bool `json:"failed,omitempty"`
+	// SchemaVersion is the record's schema (record_schema.go): empty for
+	// version 1, which this agent writes.
+	SchemaVersion checkpointstore.SchemaVersion `json:"schemaVersion,omitempty"`
 }
 
 func (c *criuAutoRestorer) restoreRecordPath(uid types.UID) string {
@@ -91,6 +94,10 @@ func (c *criuAutoRestorer) restoredRecordOf(uid types.UID) (restoreRecord, bool)
 	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Checkpoint == "" || rec.Container == "" {
 		return restoreRecord{}, false
 	}
+	if !rec.SchemaVersion.Known() {
+		c.a.noteForeignRecord(c.restoreRecordPath(uid), rec.SchemaVersion.Display())
+		return restoreRecord{}, false // a newer agent's (record_schema.go)
+	}
 	return rec, true
 }
 
@@ -108,9 +115,14 @@ func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
 	}
 	for _, e := range ents {
 		uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
-		if !onNode[uid] {
-			_ = os.Remove(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, e.Name()))
+		if onNode[uid] {
+			continue
 		}
+		// Whatever its schema: a restore record is of one pod on this
+		// node, and only the agent on this node reads it. Once the pod is
+		// gone no agent needs it (dropRestoreRecord removes it on the
+		// pod's delete the same way).
+		_ = os.Remove(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, e.Name()))
 	}
 }
 
@@ -156,6 +168,10 @@ func (c *criuAutoRestorer) captureRecord(ctx context.Context, hash string) (chec
 		}
 		man, err := b.Stat(ctx, hash)
 		if err == nil {
+			if !man.SchemaVersion.Known() {
+				c.a.noteForeignRecord(checkpointstore.CMNameFor(hash), man.SchemaVersion.Display())
+				continue // a newer agent's (record_schema.go): vouches for nothing here
+			}
 			if webhook.CRIUCheckpointID(man) != "" {
 				return man, true, nil
 			}
@@ -233,6 +249,9 @@ func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod,
 	// way: it is in every key.
 	drivers := []int{c.a.keyDriver(ctx)}
 	if rec, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil {
+		if c.a.foreignRecord(rec.Name, rec.Data) {
+			return "the group record is of a schema this agent does not read", nil
+		}
 		if d := recordDriver(rec.Data); d != drivers[0] {
 			drivers = append(drivers, d)
 		}
@@ -285,6 +304,9 @@ func (c *criuAutoRestorer) memberRefusal(ctx context.Context, key, id string) (s
 			return "no group record of that key", nil
 		}
 		return "", fmt.Errorf("%w: the group record: %w", errRestoreUnverified, err)
+	}
+	if c.a.foreignRecord(cm.Name, cm.Data) {
+		return "the group record is of a schema this agent does not read", nil
 	}
 	for k, v := range cm.Data {
 		if strings.HasPrefix(k, "checkpoint.") && v == id {

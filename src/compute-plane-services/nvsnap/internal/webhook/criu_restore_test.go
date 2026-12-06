@@ -172,6 +172,17 @@ func TestCRIURestore_SkipsWhenItCannotRestore(t *testing.T) {
 		"pod namespace unknown": func(_ *Mutator, pod *corev1.Pod) {
 			pod.Namespace = ""
 		},
+		// A newer agent's capture record: this build cannot read it.
+		"capture record of a newer schema": func(m *Mutator, _ *corev1.Pod) {
+			man := criuCaptureRecord()
+			man.SchemaVersion = "2"
+			m.L2Backend = &criuL2Backend{man: man}
+		},
+		"capture record of an unreadable schema": func(m *Mutator, _ *corev1.Pod) {
+			man := criuCaptureRecord()
+			man.SchemaVersion = "two"
+			m.L2Backend = &criuL2Backend{man: man}
+		},
 		// A rank of an instance capture restores only with its instance.
 		"rank of an instance capture": func(m *Mutator, _ *corev1.Pod) {
 			man := criuCaptureRecord()

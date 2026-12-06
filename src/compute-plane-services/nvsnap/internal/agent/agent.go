@@ -349,6 +349,9 @@ type Agent struct {
 	// leavingIgnored holds the leaving listings admission ignored and
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
+	// foreignRecords holds the records of a schema this agent does not
+	// read that it logged (noteForeignRecord), so each is logged once.
+	foreignRecords sync.Map
 
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).

@@ -803,6 +803,9 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		return nil, fmt.Errorf("backend stat: %w", statErr)
 	}
 	haveManifest := statErr == nil
+	if haveManifest && m.foreignCaptureRecord(hash, manifest) {
+		return coldStart()
+	}
 	// A CRIU capture that criuRestoreFor did not restore (it failed to
 	// restore before, belongs to another scope, or the pod opted out)
 	// leaves a cold start. Its record holds no volumes to mount, only the

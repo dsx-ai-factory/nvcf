@@ -110,7 +110,7 @@ func (m *Mutator) criuRestoreFor(ctx context.Context, pod *corev1.Pod, hash stri
 			continue
 		}
 		got, err := b.Stat(ctx, hash)
-		if err != nil {
+		if err != nil || m.foreignCaptureRecord(hash, got) {
 			continue
 		}
 		if id = criuCheckpointID(got); id != "" {

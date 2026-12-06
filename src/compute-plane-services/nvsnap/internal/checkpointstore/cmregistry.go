@@ -240,6 +240,11 @@ func (c *ConfigMapBackend) Stat(ctx context.Context, hash string) (Manifest, err
 	}
 	// CM was missing but inner found data — back-fill the CM so other
 	// agents (admission webhooks) can resolve this hash.
+	if errors.Is(cmErr, ErrNotFound) && !innerM.SchemaVersion.Known() {
+		// A newer agent's record (record_schema.go): never rewritten in
+		// this build's schema, which would drop what it does not know.
+		return innerM, nil
+	}
 	if errors.Is(cmErr, ErrNotFound) {
 		// Ensure CapturedOnNodes is populated from local context if the
 		// inner manifest didn't already record it. inner.Stat returns
@@ -327,6 +332,9 @@ func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m M
 		// Update covers the case where CapturedOnNodes grows (a second
 		// node also cached the same hash).
 		existing, getErr := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, CMNameFor(hash), metav1.GetOptions{})
+		if getErr == nil && existingManifestForeign(existing) {
+			return fmt.Errorf("capture record %s: %w", existing.Name, ErrForeignRecord)
+		}
 		if getErr != nil {
 			return fmt.Errorf("get existing cm: %w", getErr)
 		}
@@ -400,6 +408,19 @@ func mergeNodeLists(a, b []string) []string {
 		out = append(out, n)
 	}
 	return out
+}
+
+// existingManifestForeign reports whether an existing capture record CM is
+// of a schema this build does not read (record_schema.go): a newer
+// agent's, which this build never replaces. A manifest that does not
+// decode is not taken for one.
+func existingManifestForeign(cm *corev1.ConfigMap) bool {
+	raw := cm.Data[CMDataKey]
+	if raw == "" {
+		return false
+	}
+	var m Manifest
+	return json.Unmarshal([]byte(raw), &m) == nil && !m.SchemaVersion.Known()
 }
 
 // existingManifestNodes parses an existing CM and returns its

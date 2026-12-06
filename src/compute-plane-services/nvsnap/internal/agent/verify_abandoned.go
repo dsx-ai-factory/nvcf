@@ -46,7 +46,7 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 		r := &records.Items[i]
 		key, ok := strings.CutPrefix(r.Name, criuGroupConfigMapPrefix)
 		ns := r.Data["sourceNamespace"]
-		if !ok || r.Data["state"] != criuGroupStateVerifying || ns == "" || r.Data[groupAbandonedKey] != "" {
+		if !ok || r.Data["state"] != criuGroupStateVerifying || ns == "" || r.Data[groupAbandonedKey] != "" || recordForeign(r.Data) {
 			continue
 		}
 		if !c.namespaceGone(ctx, ns) {

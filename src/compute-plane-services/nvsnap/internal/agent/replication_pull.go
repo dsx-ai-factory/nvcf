@@ -174,6 +174,13 @@ func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error
 		return fmt.Errorf("download capture: %w", err)
 	}
 
+	// A newer agent's capture (record_schema.go): this build would write
+	// it back in its own schema, dropping what it does not know.
+	if !manifest.SchemaVersion.Known() {
+		a.noteForeignRecord(checkpointstore.CMNameFor(hash), manifest.SchemaVersion.Display())
+		return fmt.Errorf("replay commit: %w", checkpointstore.ErrForeignRecord)
+	}
+
 	// Replay the commit. The downloaded tree lives at <staging>/tree;
 	// hand it to the backend as a single rootfs source rooted at the
 	// tree dir (DstSubpath "" → copy the whole tree). The backend chain
