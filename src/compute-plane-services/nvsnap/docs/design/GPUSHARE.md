@@ -617,6 +617,59 @@ rollback.
     `DIR/out` and waits for `DIR/in` (all nodes' `out` files concatenated) to
     re-import from at `remap`. The driver must remove `DIR/out` and `DIR/in`
     before `resume`, or a stale list from the previous cycle is merged.
+  - Memory vote (`suspend --memory-vote MS`): after `release`, each node
+    writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
+    (`<attempt>` is the quiesce attempt that got `go`; headroom `-1`: no
+    limit, `-2` with `unknown`: NVML or the limit cannot be read), and waits
+    for `DIR/md`, `<attempt> go` or `<attempt> abort`. The driver answers
+    once every node has voted: `abort` if any voted `refuse` (how it counts
+    `unknown` is its choice), else `go`, the same verdict to every node. On
+    `abort` every node prints a `refused:` line and rolls back: `load`, the
+    handle exchange, `remap`, then its launches stay held until every node
+    has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
+    no node runs multicast work before another has bound it. Every node
+    takes part, even one with no process that has a control socket (it
+    released nothing): it writes an empty `DIR/out` and `DIR/resumed`, so
+    the driver's merge and open never wait on it. The driver
+    must keep serving the exchange and sync-open after an `abort`.
+    - A node whose `release` fails votes `<attempt> refuse -1 -2` at once
+      (no figures), so the driver aborts the other nodes instead of leaving
+      them to their deadline, and rolls back with them as on `abort`. It sends
+    one verdict per attempt to every node and never changes it. (The agent
+    does not drive the memory vote yet: this is the contract it must meet.)
+    - Claiming a vote: the driver counts only a vote it has claimed, by
+      renaming `DIR/m` to `DIR/mc` (an atomic step on the node's
+      filesystem, so the node's agent does it) and reading `DIR/mc`. A
+      `refuse` that appears in `DIR/m` later is claimed the same way, and
+      means `abort`.
+    - No verdict by `--timeout-ms`: a node that voted `fit` or `unknown`
+      tries to take its vote back by removing `DIR/m`. Exactly one of the
+      removal and the driver's claim succeeds. If the removal succeeds, the
+      driver never read the vote and cannot send `go` to any node for this
+      attempt: the node writes `refuse` to `DIR/m`, which aborts the other
+      nodes, and rolls back (`refused: no memory vote verdict by the deadline
+      (this node took its vote back before the driver read it, ...)`). If
+      the removal fails (the driver claimed the vote, or `DIR/m` cannot be
+      removed), the vote may count toward a `go`. The node then waits
+      another `MS` for the verdict and follows it.
+    - Still no verdict: the node neither rolls back nor checkpoints, since
+      another node may have been told `go`. That node has released for
+      good, so this node's `remap` would wait on handles that never come.
+      It stays released with its launches held (`release` ended their
+      lease) and exits with `refused: no memory vote verdict, and this
+      node's vote may have counted toward a "go" another node took` and
+      `suspend failed and so did the rollback`. A failed rollback prints the
+      same line. The agent reads that line as a source left suspended
+      (`gpushare.go` `suspendRollbackFailed`) and replaces every pod of the
+      group, which ends the hold. This case needs a driver that stops
+      answering mid-vote.
+    - A node that voted `refuse` gives up at `--timeout-ms`: no driver sends
+      `go` over a `refuse`.
+
+    So a node rolls back only on `abort`, or when it has shown that no node
+    can be told `go`. A node told `go` checkpoints. No two nodes of an
+    attempt act on different verdicts. A usage over the limit (cgroup v2
+    allows it for a while) is headroom 0, not "no limit".
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.
 - The app's own cuMem allocations: the driver checkpoint copies any it is
@@ -663,14 +716,15 @@ rollback.
   MiB into host memory; ...`. Without NVML's per-process figures (also when
   NVML lists none of the pids: another pid namespace) or a readable limit it
   says `memory guard: ...; not checked` and goes on.
-  With `--fabric-map` it refuses only when the session has one GPU member,
+  With `--fabric-map` and `--memory-vote`, the nodes vote (see the memory
+  vote above) and one refusal rolls every node back. Without
+  `--memory-vote`, it refuses only when the session has one GPU member,
   which whoever drives the session writes to `DIR/members` (a group
   capture's only GPU pod): its rollback waits on no peer. With more members,
   or no `DIR/members`, it reports an overrun (`...; not refused in a
   --fabric-map session of ...`) and goes on: by then this node, and maybe its
   peers, have released, and a rollback would wait on handles that peers
-  which suspended never send. Refusing a multi-node suspend needs a decision
-  before any node releases.
+  which suspended never send.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
