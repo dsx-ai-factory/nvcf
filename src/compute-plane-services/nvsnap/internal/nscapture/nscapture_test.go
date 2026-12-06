@@ -415,3 +415,49 @@ func TestRecordRoundTripAndRestorable(t *testing.T) {
 		t.Fatal("key")
 	}
 }
+
+// A member created late to replace a pod of its slot that the namespace
+// still shows (failed or evicted, a ReplicaSet's or Grove's pod under a
+// new name) is no ordered start. Without that evidence (the predecessor
+// deleted, or a StatefulSet's replacement under the same name) it stays
+// one: captured, not restored.
+func TestOrderedStartExcusesReplacements(t *testing.T) {
+	c := DefaultConfig()
+	late := t0.Add(10 * time.Minute)
+	pods := shapes[2].pods("sr-a", "1") // Deployment: frontends Ready at +3m
+	eng := &pods[2]
+	old := *eng.DeepCopy()
+	old.Name, old.UID = "engine-77aa1-old", "old"
+	old.Status.Phase = corev1.PodFailed
+	old.Status.Reason = "Evicted"
+	eng.CreationTimestamp = metav1.NewTime(late)
+	warmSince(late.Add(time.Minute), true)(eng)
+
+	p, err := c.Plan("sr-a", fnLabels, pods, nil)
+	if err != nil || !p.OrderedStart {
+		t.Fatalf("no predecessor: ordered %v (%v)", p != nil && p.OrderedStart, err)
+	}
+	p, err = c.Plan("sr-a", fnLabels, append(pods, old), nil)
+	if err != nil || p.OrderedStart {
+		t.Fatalf("replacement of an evicted pod: ordered %v %s (%v)", p.OrderedStart, p.OrderedStartDetail, err)
+	}
+	// A predecessor of another slot explains nothing.
+	other := *pods[0].DeepCopy()
+	other.Name, other.UID, other.Status.Phase = "frontend-old", "fold", corev1.PodFailed
+	if p, _ = c.Plan("sr-a", fnLabels, append(pods, other), nil); !p.OrderedStart {
+		t.Fatal("a predecessor of another slot excused the late member")
+	}
+	// A live pod of the slot is a sibling, not a predecessor.
+	sib := *old.DeepCopy()
+	sib.Name, sib.UID = "engine-77aa1-sib", "sib"
+	warmSince(t0.Add(6*time.Minute), true)(&sib)
+	if p, _ = c.Plan("sr-a", fnLabels, append(pods, sib), nil); !p.OrderedStart {
+		t.Fatal("a live sibling excused the late member")
+	}
+	// One predecessor explains one replacement.
+	eng2 := *eng.DeepCopy()
+	eng2.Name, eng2.UID = "engine-77aa1-k2", "e2"
+	if p, _ = c.Plan("sr-a", fnLabels, append(pods, old, eng2), nil); !p.OrderedStart {
+		t.Fatal("one predecessor excused two late members")
+	}
+}

@@ -113,7 +113,7 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 	}
 	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), svcs)
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
-	p.OrderedStart, p.OrderedStartDetail = OrderedStart(p.Pods())
+	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods))
 	for _, m := range p.Members {
 		if w := NamesNamespace(m.Pod, ns); w != "" {
 			p.NamesNamespace = m.Pod.Name + "/" + w
@@ -176,4 +176,32 @@ func DescribeSlots(slots []Slot) string {
 		parts[i] = s.String()
 	}
 	return fmt.Sprintf("[%s]", strings.Join(parts, " "))
+}
+
+// replacements returns the members created to replace an earlier pod of
+// the same slot that the namespace still shows: one that failed or was
+// evicted, or is being deleted, created before the member. Each such pod
+// explains one member. A predecessor already gone (deleted; a StatefulSet
+// deletes it before it creates the replacement under the same name)
+// leaves no evidence, and its replacement still counts as an ordered
+// start.
+func (c Config) replacements(members []Member, pods []corev1.Pod) map[*corev1.Pod]bool {
+	out := map[*corev1.Pod]bool{}
+	for i := range pods {
+		q := &pods[i]
+		if !Terminal(q) && q.DeletionTimestamp == nil {
+			continue
+		}
+		s, err := c.SlotOf(q)
+		if err != nil {
+			continue
+		}
+		for _, m := range members {
+			if !out[m.Pod] && m.Slot.Matches(s) && q.CreationTimestamp.Before(&m.Pod.CreationTimestamp) {
+				out[m.Pod] = true
+				break
+			}
+		}
+	}
+	return out
 }

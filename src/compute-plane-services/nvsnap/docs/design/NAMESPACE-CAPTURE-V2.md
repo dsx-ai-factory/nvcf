@@ -5,13 +5,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # Namespace capture v2: the namespace is the unit
 
-Status: being built behind `agent.namespaceCapture` (default off). The v1
-group capture path is unchanged with the flag off. Code:
-`internal/nscapture` (every decision, and the fake-cluster end-to-end
-tests), `internal/agent/ns_capture.go` (the capture and restore drivers).
-Not built yet: admission (the fingerprint stamp, the edge-only readiness
-gate and placeholder admission through the restore session); until it
-is, the flag must stay off on any cluster.
+Status: built behind `agent.namespaceCapture` (default off), not yet run
+on a GPU cluster. The v1 group capture path is unchanged with the flag
+off. Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
+(the capture and restore drivers), `internal/webhook/ns_capture.go`
+(admission). End-to-end tests over a fake cluster:
+`internal/nscapture/e2e_test.go` and
+`internal/webhook/ns_capture_e2e_test.go` (through admission).
 
 All pods of a function namespace, except the platform's own, are captured
 together and restored together. Which pods are members, what slot each
@@ -89,6 +89,22 @@ of each controller kind's `/scale`.
   pods only, and only while the function version has no usable capture.
   Workers, etcd and NATS become Ready as usual, so nothing waits on a held
   worker.
+- Admission (`internal/webhook/ns_capture.go`), for each pod of a
+  function namespace that is not excluded:
+  1. stamp `nvsnap.io/ns-fingerprint` from the spec as submitted;
+  2. with a usable capture (complete, or being verified by this
+     namespace) that may restore here (`Record.Restorable`) and has no
+     blocked checkpoint, ask the restore session for a slot; given one,
+     admit the pod as that slot's placeholder (the v1 placeholder,
+     annotated `nvsnap.io/criu-group`, `nvsnap.io/ns-session` and
+     `nvsnap.io/ns-slot`; a GPU member also gets its model landing and
+     process configuration). A placeholder that cannot be prepared ends
+     the session cold;
+  3. with a capture that does not restore here, start cold, not held;
+  4. with no capture, hold the pod when it is at the edge.
+  The v1 capture hold and group restore never act on these pods. When the
+  namespace's labels cannot be read, the pod is admitted plainly: neither
+  held nor restored.
 - The hold is released when the capture is decided either way, when a
   non-edge member has not started `edgeDependencyWait` after the edge was
   ready (`edge-dependency`: it waits on the edge), and at the v1 hold
@@ -157,7 +173,12 @@ aliases (`serviceAddrs`) are kept for the restore.
   that starts after another) is captured, but its record says
   `orderedStart` and no restore is offered: its placeholders would never
   all exist. This is read from pod timestamps, the same for every
-  controller.
+  controller. A member created late to replace a pod of its slot that the
+  namespace still shows (failed, evicted or being deleted, created
+  earlier) is not counted. A predecessor already gone leaves no evidence:
+  a StatefulSet deletes it before creating the replacement under the same
+  name, so such a replacement still counts, and the capture is
+  capture-only.
 - **Names that carry the namespace.** A restored process keeps its
   captured environment and arguments. Addresses are rewritten at restore
   (member pod IPs, and single-backend Service cluster IPs through

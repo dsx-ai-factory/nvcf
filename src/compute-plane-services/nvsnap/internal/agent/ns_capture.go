@@ -801,3 +801,56 @@ func sessionPods(pods []corev1.Pod, key string) []*corev1.Pod {
 	}
 	return out
 }
+
+// namespaceCaptureAdmission is what the webhook needs for namespace
+// capture; nil when it is off.
+func (a *Agent) namespaceCaptureAdmission() *webhook.NamespaceCaptureAdmission {
+	n := a.namespaceCapture()
+	if n == nil {
+		return nil
+	}
+	return &webhook.NamespaceCaptureAdmission{
+		Config:          n.cfg,
+		NamespaceLabels: a.namespaceLabels,
+		Record:          n.record,
+		Sessions:        n.sessions,
+		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
+			l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return l.Items, nil
+		},
+		Services: func(ctx context.Context, ns string) ([]corev1.Service, error) {
+			l, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return l.Items, nil
+		},
+	}
+}
+
+// record returns the v2 record of the function version namespace ns runs
+// (its labels nsLabels), under the cluster's driver: the key the capture
+// wrote it under. ok is false when there is none, or no restore runs
+// under these drivers (driver_gate.go).
+func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]string) (nscapture.Record, bool, error) {
+	scope, ok := n.cfg.Scope(nsLabels)
+	if !ok || n.a.driverGate(ctx) != "" {
+		return nscapture.Record{}, false, nil
+	}
+	key := nscapture.RecordKey(scope, n.a.keyDriver(ctx))
+	cm, err := n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nscapture.Record{}, false, nil
+	}
+	if err != nil {
+		return nscapture.Record{}, false, err
+	}
+	rec, ok, err := nscapture.DecodeRecord(key, cm.Data)
+	if !ok || err != nil {
+		return nscapture.Record{}, false, err
+	}
+	return rec, true, nil
+}

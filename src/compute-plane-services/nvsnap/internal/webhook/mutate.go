@@ -506,6 +506,10 @@ type Mutator struct {
 	// arrive as a placeholder together (a pod g lists as leaving is not
 	// running). Not asked for a single pod. nil admits.
 	CRIUGroupAdmits func(ctx context.Context, pod *corev1.Pod, g CRIUGroup) (bool, string)
+	// NamespaceCapture, when set (agent.namespaceCapture), admits the pods
+	// of function namespaces for namespace capture v2 (ns_capture.go): the
+	// v1 capture hold and group restore do not act on them. Nil: v1 only.
+	NamespaceCapture *NamespaceCaptureAdmission
 	// DebugEnv sets debug variables on the GPU containers of matching
 	// pods (debug_env.go).
 	DebugEnv []DebugEnv
@@ -644,6 +648,16 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		span.SetAttributes(attribute.String("nvsnap.pod", pod.Namespace+"/"+pod.Name))
 	}
 
+	// Namespace capture v2: a member admitted as its slot's restore
+	// placeholder takes no other patch, as a v1 group placeholder.
+	var nsa nsAdmission
+	if raw := pod.Annotations[RestoreFromAnnotation]; raw == "" {
+		nsa = m.nsCaptureAdmission(ctx, pod)
+		if nsa.placeholder != nil {
+			return mergePatchPlan(append(nsa.placeholder, m.sharedNamespacePatches(ctx, pod)...)), nil
+		}
+	}
+
 	// Patches accumulated by the model-volume and cachedir branches below,
 	// merged ahead of the restore-from patches.
 	var injectPatches []PatchOp
@@ -670,8 +684,11 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		_, helperBundle := m.bundleHelperVolume(pod)
 		bundled = len(gp) > 0 || podHasVolume(pod, gpushareLibVolume) || helperBundle
 		injectPatches = append(injectPatches, gp...)
-		injectPatches = append(injectPatches, m.captureHoldPatches(ctx, pod, len(gp) > 0)...)
+		if !nsa.owned {
+			injectPatches = append(injectPatches, m.captureHoldPatches(ctx, pod, len(gp) > 0)...)
+		}
 	}
+	injectPatches = append(injectPatches, nsa.patches...)
 	injectPatches = append(injectPatches, m.debugEnvPatches(pod)...)
 	injectPatches = append(injectPatches, m.dynamoNamespacePatches(ctx, pod)...)
 	injectPatches = append(injectPatches, m.sharedNamespacePatches(ctx, pod)...)
@@ -688,7 +705,11 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		// an optimisation, never a gate.
 		// A rank of an instance whose group capture exists becomes its
 		// restore placeholder; that carries the model volume too.
-		if gp := m.criuGroupRestorePatches(ctx, pod); gp != nil {
+		var gp []PatchOp
+		if !nsa.owned {
+			gp = m.criuGroupRestorePatches(ctx, pod)
+		}
+		if gp != nil {
 			// A placeholder keeps its instance's shared Dynamo namespace in
 			// its spec: nvsnap's own checks read it, and a pod under the
 			// original name would keep later pods from sharing it.

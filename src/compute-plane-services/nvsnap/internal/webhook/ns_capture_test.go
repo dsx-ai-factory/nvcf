@@ -1,0 +1,386 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package webhook
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"sync"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+)
+
+var nsFnLabels = map[string]string{"function-version-id": "fv-1"}
+
+// nsShape is the pods one controller shape submits in a namespace, for a
+// deploy (salt: what differs between deploys, random suffixes and
+// template hashes). Pods made from a generateName have no name yet.
+type nsShape struct {
+	name string
+	pods func(ns, salt string) []*corev1.Pod
+}
+
+func nsPod(ns, name, generateName string, owner metav1.OwnerReference, gpus int64, labels map[string]string) *corev1.Pod {
+	yes := true
+	owner.Controller = &yes
+	owner.UID = types.UID(owner.Kind + "/" + owner.Name)
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, GenerateName: generateName, Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{owner}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "registry.example/engine:1.0", Command: []string{"serve"}}}},
+	}
+	if gpus > 0 {
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": *resource.NewQuantity(gpus, resource.DecimalSI)}
+	}
+	return p
+}
+
+var nsShapes = []nsShape{
+	{"StatefulSet", func(ns, salt string) []*corev1.Pod {
+		w := func(i int) *corev1.Pod {
+			return nsPod(ns, fmt.Sprintf("worker-%d", i), "", metav1.OwnerReference{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "worker"}, 8,
+				map[string]string{"app": "worker", "apps.kubernetes.io/pod-index": strconv.Itoa(i), "controller-revision-hash": "worker-" + salt})
+		}
+		etcd := nsPod(ns, "etcd-0", "", metav1.OwnerReference{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "etcd"}, 0,
+			map[string]string{"app": "etcd", "apps.kubernetes.io/pod-index": "0"})
+		return []*corev1.Pod{w(0), w(1), etcd}
+	}},
+	{"Grove", func(ns, salt string) []*corev1.Pod {
+		p := func(clique string, idx int, g int64) *corev1.Pod {
+			return nsPod(ns, "", "dsv-0-"+clique+"-", metav1.OwnerReference{APIVersion: "grove.io/v1alpha1", Kind: "PodClique", Name: "dsv-0-" + clique}, g,
+				map[string]string{"app": clique, "grove.io/podclique-pod-index": strconv.Itoa(idx)})
+		}
+		return []*corev1.Pod{p("frontend", 0, 0), p("prefill", 0, 4), p("decode", 0, 8), p("decode", 1, 8)}
+	}},
+	{"Deployment", func(ns, salt string) []*corev1.Pod {
+		rs := func(name string, g int64, app string) *corev1.Pod {
+			return nsPod(ns, "", name+"-5d8f"+salt+"-", metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: name + "-5d8f" + salt}, g,
+				map[string]string{"app": app, "pod-template-hash": "5d8f" + salt})
+		}
+		return []*corev1.Pod{rs("frontend", 0, "frontend"), rs("frontend", 0, "frontend"), rs("engine", 8, "engine")}
+	}},
+}
+
+type nsScale map[string]int32
+
+func (s nsScale) Replicas(_ context.Context, _, _, res, name string) (int32, error) {
+	n, ok := s[name]
+	if !ok {
+		return 0, apierrors.NewNotFound(schema.GroupResource{Resource: res}, name)
+	}
+	return n, nil
+}
+
+// nsBed is a Mutator with namespace capture over an in-memory cluster:
+// the namespace's live pods and Services, and v2 records by namespace.
+type nsBed struct {
+	mu      sync.Mutex
+	m       *Mutator
+	labels  map[string]map[string]string
+	labErr  error
+	records map[string]nscapture.Record
+	live    map[string][]corev1.Pod
+	svcs    map[string][]corev1.Service
+	scale   nsScale
+	blocked string
+}
+
+func newNSBed(t *testing.T) *nsBed {
+	t.Helper()
+	b := &nsBed{labels: map[string]map[string]string{}, records: map[string]nscapture.Record{}, live: map[string][]corev1.Pod{},
+		svcs: map[string][]corev1.Service{}, scale: nsScale{}}
+	cfg := nscapture.DefaultConfig()
+	cfg.EdgeServiceSelector = "nvsnap.io/edge=true"
+	b.m = &Mutator{Backend: newBackend(t), Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610},
+		CheckpointHostRoot: "/var/lib/containerd/nvsnap-checkpoints",
+		CRIURestoreBlocked: func(_ context.Context, id string) bool { return id != "" && id == b.blocked },
+		NamespaceCapture: &NamespaceCaptureAdmission{Config: cfg,
+			NamespaceLabels: func(_ context.Context, ns string) (map[string]string, error) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return b.labels[ns], b.labErr
+			},
+			Record: func(_ context.Context, ns string, l map[string]string) (nscapture.Record, bool, error) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				scope, _ := cfg.Scope(l)
+				for _, r := range b.records {
+					if r.Scope == scope {
+						return r, true, nil
+					}
+				}
+				return nscapture.Record{}, false, nil
+			},
+			Sessions: &nscapture.Sessions{Client: fake.NewSimpleClientset(), Namespace: "nvsnap-system", Config: cfg, Scale: b.scale},
+			Pods: func(_ context.Context, ns string) ([]corev1.Pod, error) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return append([]corev1.Pod(nil), b.live[ns]...), nil
+			},
+			Services: func(_ context.Context, ns string) ([]corev1.Service, error) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return b.svcs[ns], nil
+			},
+		}}
+	return b
+}
+
+// admit runs pod through Mutate and adds the admitted pod to its
+// namespace's live pods (named, as the API server names it).
+func (b *nsBed) admit(t *testing.T, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	patches, err := b.m.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := applyPatches(t, pod, patches)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if got.Name == "" {
+		got.Name = got.GenerateName + strconv.Itoa(len(b.live[got.Namespace]))
+	}
+	got.UID = types.UID(got.Namespace + "/" + got.Name)
+	got.Status.Phase = corev1.PodPending
+	b.live[got.Namespace] = append(b.live[got.Namespace], *got)
+	return got
+}
+
+func edgeService(ns string, selector map[string]string) corev1.Service {
+	return corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "edge", Labels: map[string]string{"nvsnap.io/edge": "true"}},
+		Spec: corev1.ServiceSpec{Selector: selector, ClusterIP: "172.20.0.9"}}
+}
+
+func held(p *corev1.Pod) bool {
+	n := 0
+	for _, g := range p.Spec.ReadinessGates {
+		if g.ConditionType == capturehold.Condition {
+			n++
+		}
+	}
+	return n > 0
+}
+
+func gates(p *corev1.Pod) int {
+	n := 0
+	for _, g := range p.Spec.ReadinessGates {
+		if g.ConditionType == capturehold.Condition {
+			n++
+		}
+	}
+	return n
+}
+
+// Off, admission is v1's: no stamp, and the v1 group restore still runs.
+func TestNSCaptureOffLeavesAdmissionAlone(t *testing.T) {
+	b := newNSBed(t)
+	b.m.NamespaceCapture = nil
+	b.labels["sr-a"] = nsFnLabels
+	for _, p := range nsShapes[0].pods("sr-a", "1") {
+		if got := b.admit(t, p); got.Annotations[nscapture.FingerprintAnnotation] != "" || held(got) {
+			t.Fatalf("%s: %v gates %v", p.Name, got.Annotations, got.Spec.ReadinessGates)
+		}
+	}
+}
+
+// Without a capture, every member is stamped, and only the edge pods are
+// held: the pods the edge Services select.
+func TestNSCaptureHoldsOnlyTheEdge(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-a"] = nsFnLabels
+	b.svcs["sr-a"] = []corev1.Service{edgeService("sr-a", map[string]string{"app": "frontend"})}
+	// The v1 hold is on, and does not add a gate of its own.
+	b.m.CaptureHold, b.m.CaptureCandidate, b.m.GPUShareByDefault = true, func(context.Context, *corev1.Pod) bool { return true }, true
+	for _, p := range nsShapes[1].pods("sr-a", "1") {
+		got := b.admit(t, p)
+		fp := got.Annotations[nscapture.FingerprintAnnotation]
+		if fp == "" || fp != nscapture.Fingerprint(&p.Spec) {
+			t.Fatalf("%s: fingerprint %q, want the submitted spec's", got.GenerateName, fp)
+		}
+		edge := p.Labels["app"] == "frontend"
+		if gates(got) != map[bool]int{true: 1, false: 0}[edge] {
+			t.Fatalf("%s (edge %v): readiness gates %v", got.GenerateName, edge, got.Spec.ReadinessGates)
+		}
+	}
+}
+
+// No edge Service known: every member is held (edge-unknown).
+func TestNSCaptureUnknownEdgeHoldsEveryMember(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-a"] = nsFnLabels
+	for _, p := range nsShapes[0].pods("sr-a", "1") {
+		if got := b.admit(t, p); gates(got) != 1 {
+			t.Fatalf("%s: gates %v", p.Name, got.Spec.ReadinessGates)
+		}
+	}
+}
+
+// Excluded pods and the platform's own are not members: no stamp, no
+// gate, and no v1 restore either.
+func TestNSCaptureExcludedPods(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-a"] = nsFnLabels
+	ex := nsShapes[0].pods("sr-a", "1")[0]
+	ex.Labels[nscapture.ExcludeLabel] = "true"
+	utils := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-a", Name: "utils"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "utils", Image: "x"}}}}
+	for _, p := range []*corev1.Pod{ex, utils} {
+		if got := b.admit(t, p); got.Annotations[nscapture.FingerprintAnnotation] != "" || held(got) {
+			t.Fatalf("%s: %v %v", p.Name, got.Annotations, got.Spec.ReadinessGates)
+		}
+	}
+}
+
+// A namespace of no function is v1's.
+func TestNSCaptureOtherNamespacesAreV1s(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["plain"] = map[string]string{}
+	if got := b.admit(t, nsShapes[0].pods("plain", "1")[0]); got.Annotations[nscapture.FingerprintAnnotation] != "" || held(got) {
+		t.Fatalf("%v", got.Annotations)
+	}
+}
+
+// The namespace's labels unreadable: nothing is decided, so the pod is
+// neither held (no agent would release it) nor restored.
+func TestNSCaptureUnreadableNamespaceAdmitsPlainly(t *testing.T) {
+	b := newNSBed(t)
+	b.labErr = errors.New("forbidden")
+	b.m.CaptureHold, b.m.CaptureCandidate, b.m.GPUShareByDefault = true, func(context.Context, *corev1.Pod) bool { return true }, true
+	got := b.admit(t, nsShapes[0].pods("sr-a", "1")[0])
+	if held(got) || got.Annotations[CRIURestoreAnnotation] != "" {
+		t.Fatalf("gates %v annotations %v", got.Spec.ReadinessGates, got.Annotations)
+	}
+}
+
+// recordOf is a capture of shape sh deployed in ns: the record the agent
+// writes, built from the stamped pods admission made.
+func recordOf(t *testing.T, sh nsShape, ns string, scale nsScale) nscapture.Record {
+	t.Helper()
+	cfg := nscapture.DefaultConfig()
+	var pods []corev1.Pod
+	for i, p := range sh.pods(ns, "1") {
+		q := p.DeepCopy()
+		if q.Name == "" {
+			q.Name = q.GenerateName + strconv.Itoa(i)
+		}
+		if q.Annotations == nil {
+			q.Annotations = map[string]string{}
+		}
+		q.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&p.Spec)
+		q.Status.Phase = corev1.PodRunning
+		pods = append(pods, *q)
+	}
+	plan, err := cfg.Plan(ns, nsFnLabels, pods, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := nscapture.Record{Key: nscapture.RecordKey(plan.Scope, 0), State: nscapture.StateComplete, Scope: plan.Scope,
+		Slots: plan.Slots(), Controllers: plan.Controllers, GPUShare: true}
+	for i, m := range plan.Members {
+		rec.Checkpoints = append(rec.Checkpoints, fmt.Sprintf("ck-%d", i))
+		rec.Nodes = append(rec.Nodes, "node-a")
+		rec.Containers = append(rec.Containers, "main")
+		rec.GPU = append(rec.GPU, m.GPU)
+		scale[metav1.GetControllerOf(m.Pod).Name] = int32(plan.Controllers[m.Slot.ControllerKey()])
+	}
+	return rec
+}
+
+// With a capture, each member is admitted as the placeholder of its own
+// slot, restoring that slot's checkpoint; none is held.
+func TestNSCaptureAdmitsEveryShapeAsPlaceholders(t *testing.T) {
+	for _, sh := range nsShapes {
+		t.Run(sh.name, func(t *testing.T) {
+			b := newNSBed(t)
+			b.labels["sr-b"] = nsFnLabels
+			rec := recordOf(t, sh, "sr-src", b.scale)
+			b.records[rec.Key] = rec
+			slots := map[string]bool{}
+			for _, p := range sh.pods("sr-b", "2") {
+				got := b.admit(t, p)
+				a := got.Annotations
+				slot, err := strconv.Atoi(a[nscapture.SlotAnnotation])
+				if err != nil || a[nscapture.SessionAnnotation] != rec.Key || a[CRIUGroupAnnotation] != rec.Key {
+					t.Fatalf("%s%s: annotations %v", got.Name, got.GenerateName, a)
+				}
+				if a[CRIURestoreAnnotation] != rec.Checkpoints[slot] || slots[a[nscapture.SlotAnnotation]] {
+					t.Fatalf("slot %d restores %q (slots so far %v)", slot, a[CRIURestoreAnnotation], slots)
+				}
+				slots[a[nscapture.SlotAnnotation]] = true
+				if a[nscapture.FingerprintAnnotation] != nscapture.Fingerprint(&p.Spec) {
+					t.Fatalf("placeholder not stamped: %v", a)
+				}
+				if got.Spec.Containers[0].Command[0] != IdleBin || held(got) {
+					t.Fatalf("not idled or held: %v %v", got.Spec.Containers[0].Command, got.Spec.ReadinessGates)
+				}
+			}
+			if len(slots) != len(rec.Slots) {
+				t.Fatalf("slots %v of %d", slots, len(rec.Slots))
+			}
+		})
+	}
+}
+
+func TestNSCaptureColdCases(t *testing.T) {
+	for name, set := range map[string]func(b *nsBed, rec *nscapture.Record){
+		"a blocked checkpoint": func(b *nsBed, rec *nscapture.Record) { b.blocked = rec.Checkpoints[1] },
+		"scale mismatch":       func(b *nsBed, rec *nscapture.Record) { b.scale["worker"] = 3 },
+		"ordered start":        func(b *nsBed, rec *nscapture.Record) { rec.OrderedStart = true },
+		"bound to its namespace": func(b *nsBed, rec *nscapture.Record) {
+			rec.BoundNamespace = "sr-src"
+		},
+		"being verified elsewhere": func(b *nsBed, rec *nscapture.Record) {
+			rec.State, rec.SourceNamespace = nscapture.StateVerifying, "sr-src"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newNSBed(t)
+			b.labels["sr-b"] = nsFnLabels
+			rec := recordOf(t, nsShapes[0], "sr-src", b.scale)
+			set(b, &rec)
+			b.records[rec.Key] = rec
+			for _, p := range nsShapes[0].pods("sr-b", "2") {
+				got := b.admit(t, p)
+				if got.Annotations[CRIURestoreAnnotation] != "" || got.Annotations[nscapture.SessionAnnotation] != "" {
+					t.Fatalf("%s restored: %v", p.Name, got.Annotations)
+				}
+				// A capture exists: nothing is captured again, so nothing
+				// is held either.
+				if held(got) || got.Annotations[nscapture.FingerprintAnnotation] == "" {
+					t.Fatalf("%s: gates %v annotations %v", p.Name, got.Spec.ReadinessGates, got.Annotations)
+				}
+			}
+		})
+	}
+}
+
+// The session decides once: after a scale mismatch flips it cold, later
+// members start cold without asking /scale again.
+func TestNSCaptureScaleMismatchIsCold(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	rec := recordOf(t, nsShapes[0], "sr-src", b.scale)
+	b.records[rec.Key] = rec
+	b.scale["worker"] = 3
+	for _, p := range nsShapes[0].pods("sr-b", "2") {
+		b.admit(t, p)
+	}
+	s, err := b.m.NamespaceCapture.Sessions.Get(context.Background(), "sr-b")
+	if err != nil || s == nil || s.State != nscapture.SessionCold {
+		t.Fatalf("session %+v %v", s, err)
+	}
+}

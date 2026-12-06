@@ -193,3 +193,50 @@ func TestNamespaceCaptureOwnsFunctionNamespacesOnly(t *testing.T) {
 		t.Fatal("an invalid configuration turned on")
 	}
 }
+
+// The webhook finds the record the capture wrote, under the same key; off,
+// admission gets no namespace capture.
+func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
+	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-rec", Labels: map[string]string{"function-version-id": "fv-rec"}}})
+	a := newTestAgent(t, t.TempDir())
+	a.kubeClient = kc
+	if a.namespaceCaptureAdmission() != nil {
+		t.Fatal("off: admission got namespace capture")
+	}
+	b := newTestAgent(t, t.TempDir())
+	b.kubeClient = kc
+	b.config.NamespaceCapture.Enabled = true
+	adm := b.namespaceCaptureAdmission()
+	if adm == nil || adm.Sessions == nil {
+		t.Fatal("on: no namespace capture admission")
+	}
+	ctx := context.Background()
+	labels := map[string]string{"function-version-id": "fv-rec"}
+	if _, ok, err := adm.Record(ctx, "sr-rec", labels); ok || err != nil {
+		t.Fatalf("no record yet: ok %v err %v", ok, err)
+	}
+	scope, _ := adm.Config.Scope(labels)
+	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Checkpoints: []string{"ck-0"}, GPU: []bool{true},
+		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
+	d := map[string]string{}
+	rec.Encode(d)
+	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: criuGroupConfigMapName(key), Namespace: b.criuFailedNamespace()}, Data: d}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := adm.Record(ctx, "sr-rec", labels)
+	if !ok || err != nil || got.Key != key || got.Checkpoints[0] != "ck-0" {
+		t.Fatalf("record %+v ok %v err %v", got, ok, err)
+	}
+	// A v1 record under the key is not a namespace capture.
+	delete(d, nscapture.SchemaVersionKey)
+	cm, _ := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data = d
+	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := adm.Record(ctx, "sr-rec", labels); ok {
+		t.Fatal("a record without the v2 schema was read as one")
+	}
+}

@@ -83,13 +83,20 @@ func Warm(members []*corev1.Pod, now time.Time, warmFor time.Duration) (ok bool,
 // workers start once the leader is Ready, a Grove clique that starts after
 // another all show it.
 func OrderedStart(members []*corev1.Pod) (ordered bool, detail string) {
+	return orderedStart(members, nil)
+}
+
+// orderedStart is OrderedStart, a member in replacement created late
+// because it replaced an earlier pod of its slot (Config.replacements),
+// not because its controller waited.
+func orderedStart(members []*corev1.Pod, replacement map[*corev1.Pod]bool) (ordered bool, detail string) {
 	for _, q := range members {
 		ready, ok := readyAt(q)
 		if !ok {
 			continue
 		}
 		for _, p := range members {
-			if p == q || p.CreationTimestamp.IsZero() {
+			if p == q || p.CreationTimestamp.IsZero() || replacement[p] {
 				continue
 			}
 			if !p.CreationTimestamp.Time.Before(ready) {
