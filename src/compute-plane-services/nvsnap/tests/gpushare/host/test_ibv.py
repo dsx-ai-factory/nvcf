@@ -584,6 +584,7 @@ static void up(int qps)
     pd = ibv_alloc_pd(ctx);
     mr = ibv_reg_mr(pd, buf, sizeof(buf), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     cq = ibv_create_cq(ctx, 64, NULL, NULL, 0);
+    if (qps == 2) return;  /* the domain, registration and queue, no connected pair */
     struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                    .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
     qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
@@ -957,11 +958,13 @@ int main(int argc, char **argv)
         printf("reg=%d distinct=%d real_ok=%d\n", m2 != NULL, m2 && m2->rkey != old, m2 && ((struct vmr *)m2)->real->rkey == m2->rkey);
         return 0;
     }
-    if (!strcmp(c, "initpair")) {
+    if (!strcmp(c, "initpair") || !strcmp(c, "initonly")) {
         /* qc and qd were both at INIT at the capture (NCCL had not connected
          * them): neither is in a peer's reconnect. After the restore NCCL
-         * connects them itself, each with the other's number from before. */
-        up(1);
+         * connects them itself, each with the other's number from before.
+         * initonly: no connected queue pair at all on the port, so nothing
+         * else puts its port and key rows in the exchange. */
+        up(strcmp(c, "initonly") ? 1 : 2);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
         struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
@@ -1466,9 +1469,11 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "mapnoav")) {
         /* qc is at INIT (no RTR address) at the capture, and NCCL read GID
-         * index 0, which no connected queue pair uses: the restore does not
-         * pick that entry again, so the exchange must not send it, nor rows
-         * for qc (no peer can be connected to it). qa and qb's rows stay. */
+         * index 0, which no connected queue pair uses. The exchange sends no
+         * queue pair row for qc (no peer can be connected to it), but index
+         * 0's port row, as qc may connect from it after the restore: with
+         * the GID found again here (fresh0), not the one from before the
+         * release. qa and qb's rows stay. */
         up(1);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
@@ -1486,16 +1491,25 @@ int main(int argc, char **argv)
         nvsnap_ibv_map(f);
         fclose(f);
         hex16(&g0, hex0);
-        int rows_qc = 0, port0 = 0, rows_qa = 0, ports = 0, off = 0, k;
+        struct vctx *vc = (struct vctx *)ctx;
+        union ibv_gid now0;
+        char hexnow0[33] = "";
+        for (int i = 0; i < vc->n_gids; i++)  /* looked up again (not stale): what the provider has there now */
+            if (vc->gids[i].port == 1 && vc->gids[i].index == 0 && !vc->gids[i].stale &&
+                !R.query_gid(vc->real, 1, vc->gids[i].cur_index, &now0))
+                hex16(&now0, hexnow0);
+        int rows_qc = 0, port0 = 0, fresh0 = 0, rows_qa = 0, ports = 0, off = 0, k;
         while (sscanf(buf + off, "%159s %159s%n", w1, w2, &k) == 2) {
             off += k;
             uint32_t q = !strncmp(w1, "ibvq:", 5) && strlen(w1) > 38 ? strtoul(w1 + 38, NULL, 10) : 0;
             rows_qc += q == qc->qp_num, rows_qa += q == qa->qp_num;
-            if (!strncmp(w1, "ibvp:", 5)) ports++, port0 += !strncmp(w1 + 5, hex0, 32);
+            if (!strncmp(w1, "ibvp:", 5) && !strncmp(w1 + 5, hex0, 32))
+                port0++, fresh0 = hexnow0[0] && !strncmp(w2, hexnow0, 32);
+            ports += !strncmp(w1, "ibvp:", 5);
         }
         free(buf);
         int k2 = reconnect();
-        printf("rows_qc=%d port0=%d rows_qa=%d ports=%d connect=%d\n", rows_qc, port0, rows_qa, ports, k2);
+        printf("rows_qc=%d port0=%d fresh0=%d rows_qa=%d ports=%d connect=%d\n", rows_qc, port0, fresh0, rows_qa, ports, k2);
         return 0;
     }
     if (!strcmp(c, "forktoken")) {
@@ -2078,6 +2092,14 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
                          "NCCL connected two queue pairs restored at INIT with their numbers from before, untranslated")
 
+    def test_queue_pairs_at_init_with_no_connected_queue_pair_reach_each_other(self):
+        # initpair with no connected pair beside it: the INIT queue pairs'
+        # own port and key rows must be in the exchange.
+        out = self.probe("initonly")
+        self.assertEqual(out["modify"], "0", self.probe_stdout)
+        self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
+                         "with only INIT queue pairs at the capture, the exchange left out their port or key rows")
+
     def test_swapped_gid_indexes_translate_once(self):
         out = self.probe("gidswap")
         self.assertEqual((out["restored_a"], out["restored_e"]), ("4", "3"), out)
@@ -2267,11 +2289,13 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["held_after_open"], "0", "NCCL's calls stayed held for a queue pair NCCL connected: %s" % out)
         self.assertEqual(out["remap"], "0", out)
 
-    def test_exchange_sends_only_connected_queue_pairs_and_their_ports(self):
+    def test_exchange_sends_connected_queue_pairs_and_ports_an_init_queue_pair_may_use(self):
         out = self.probe("mapnoav")
-        self.assertEqual((out["rows_qc"], out["port0"]), ("0", "0"),
-                         "rows for a queue pair without an RTR address, or a GID the restore did not pick: %s" % out)
-        self.assertEqual((out["rows_qa"], out["ports"], out["connect"]), ("1", "1", "0"), out)
+        self.assertEqual(out["rows_qc"], "0", "a queue pair row for a queue pair without an RTR address: %s" % out)
+        self.assertEqual((out["port0"], out["fresh0"]), ("1", "1"),
+                         "the GID an INIT queue pair may connect from went without a port row, or with its GID from before: %s"
+                         % out)
+        self.assertEqual((out["rows_qa"], out["ports"], out["connect"]), ("1", "2", "0"), out)
 
     def test_forked_process_sends_its_own_key_count_token(self):
         out = self.probe("forktoken")

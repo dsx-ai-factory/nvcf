@@ -501,9 +501,12 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     for it. If its peer was already connected to it (a capture
     mid-connect), it sends no row a reconnect reads, and the `remap`
     refuses. It sends `ibvi` rows instead (its old and new number, under
-    every GID of its port that has rows), which only `ibv_modify_qp`
-    reads: when both ends were at INIT at the capture, the connection
-    NCCL makes after the restore reaches the re-created queue pair.
+    every GID entry of its port that NCCL read and the library finds
+    again), which only `ibv_modify_qp` reads: when both ends were at INIT
+    at the capture, the connection NCCL makes after the restore reaches
+    the re-created queue pair. Those entries also get their port, count
+    and key rows, so this works when no connected queue pair uses the
+    entry (a process with only INIT queue pairs at the capture).
   - **Connections NCCL makes after a restore** (a lazy connect, a new
     communicator) are made with the numbers NCCL has: its peer's GID, LID
     and queue pair number from before the restore, or the real ones of a

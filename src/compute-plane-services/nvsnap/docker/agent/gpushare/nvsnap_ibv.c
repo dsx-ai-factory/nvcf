@@ -1692,10 +1692,8 @@ static struct vgid *qp_gid(struct vqp *q)
     return NULL;
 }
 
-static struct vport *qp_port(struct vqp *q)
+static struct vport *ctx_port(struct vctx *c, int port)
 {
-    struct vctx *c = q->pd->c;
-    int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
     for (int i = 0; i < c->n_ports; i++) if (c->ports[i].port == port) return &c->ports[i];
     return NULL;
 }
@@ -1719,10 +1717,32 @@ static struct vport *qp_port(struct vqp *q)
  * does not translate them), so a row would let the peer reconnect to a
  * connection that does not work. Without it the remap refuses: a cold
  * start (test_ibv.py test_remap_refuses_a_queue_pair_captured_mid_connect).
- * Such a queue pair sends ibvi rows instead, under every GID of its port
- * that has rows: only ibv_modify_qp reads them, for the connection NCCL
- * makes after the restore (both ends at INIT at the capture). */
+ * Such a queue pair sends ibvi rows instead, under every GID entry of its
+ * port that pending_gid takes, with that entry's port and key rows: only
+ * ibv_modify_qp reads them, for the connection NCCL makes after the
+ * restore (both ends at INIT at the capture). */
 static struct vgid *map_gid(struct vqp *q) { return q->real && q->mask[1] & IBV_QP_AV ? qp_gid(q) : NULL; }
+
+/* A queue pair NCCL had not connected at the capture (no RTR address):
+ * its ibvi rows go under every GID entry of its port (pending_gid). */
+static int pending_qp(const struct vqp *q) { return q->real && !(q->mask[1] & IBV_QP_AV); }
+static int qp_portnum(const struct vqp *q) { return q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1; }
+
+/* omu held. Whether GID entry e of c is one a queue pair captured at INIT
+ * may connect from after the restore: on its port, read by NCCL with an
+ * address (not an empty entry), and found again here (pick_gid, as
+ * ibv_modify_qp would when the connection names it; an entry with none of
+ * its address family and type left is not, and that connection fails
+ * there). NCCL showed its peer one of these, so each gets the port and key
+ * rows a peer translates that connection through, also when no connected
+ * queue pair uses it. */
+static int pending_gid(struct vctx *c, struct vgid *e)
+{
+    int on = 0;
+    for (int i = 0; i < n_qps && !on; i++) on = qps[i]->pd->c == c && pending_qp(qps[i]) && qp_portnum(qps[i]) == e->port;
+    if (!on || !memcmp(e->old.raw, (uint8_t[16]){ 0 }, 16)) return 0;
+    return !e->stale || (c->real && !pick_gid(c, e));
+}
 
 static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
 EXPORT int nvsnap_ibv_map(FILE *fp)
@@ -1737,41 +1757,34 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
         map_token = hash32((uint32_t)map_token_pid ^ hash32((uint32_t)t.tv_nsec) ^ (uint32_t)t.tv_sec) | 1;
         if (map_token == 0xffffffff) map_token = 1;  /* the tables' empty slot (row_parse refuses it) */
     }
-    for (int i = 0; i < n_qps; i++) {
-        struct vqp *q = qps[i];
-        struct vgid *g = map_gid(q);
-        struct vport *p = qp_port(q);
-        if (!g) continue;
-        hex16(&g->old, a);
-        hex16(&g->cur, b);
-        int seen = 0;
-        for (int k = 0; k < i && !seen; k++) seen = map_gid(qps[k]) == g;
-        if (!seen) {
+    /* Each entry the exchange carries (a connected queue pair uses it, or
+     * pending_gid): its port, count and key rows once, then its queue pairs. */
+    for (int ci = 0; ci < n_ctxs; ci++) {
+        struct vctx *c = ctxs[ci];
+        for (int g = 0; g < c->n_gids; g++) {
+            struct vgid *e = &c->gids[g];
+            int pend = pending_gid(c, e), used = 0;
+            for (int i = 0; i < n_qps && !used; i++) used = map_gid(qps[i]) == e;
+            if (!pend && !used) continue;
+            struct vport *p = ctx_port(c, e->port);
+            hex16(&e->old, a);
+            hex16(&e->cur, b);
             fprintf(fp, "ibvp:%s:%u %s:%u\n", a, p ? p->old_lid : 0, b, p ? p->cur_lid : 0);
             lines++;
             int nk = 0;
-            for (int k = 0; k < n_mrs; k++) nk += mrs[k]->pd->c == q->pd->c && mrs[k]->real;
+            for (int k = 0; k < n_mrs; k++) nk += mrs[k]->pd->c == c && mrs[k]->real;
             fprintf(fp, "ibvn:%s:%u %d\n", a, map_token, nk);
             lines++;
             for (int k = 0; k < n_mrs; k++)
-                if (mrs[k]->pd->c == q->pd->c && mrs[k]->real)
+                if (mrs[k]->pd->c == c && mrs[k]->real)
                     fprintf(fp, "ibvk:%s:%u %u\n", a, mrs[k]->v.rkey, mrs[k]->real->rkey), lines++;
-        }
-        fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num);
-        lines++;
-    }
-    for (int i = 0; i < n_qps; i++) {
-        struct vqp *q = qps[i];
-        if (!q->real || q->mask[1] & IBV_QP_AV) continue;  /* connected: an ibvq row above */
-        int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
-        for (int g = 0; g < q->pd->c->n_gids; g++) {
-            struct vgid *e = &q->pd->c->gids[g];
-            int rows = 0;
-            for (int k = 0; k < n_qps && !rows; k++) rows = map_gid(qps[k]) == e;
-            if (e->port != port || !rows) continue;
-            hex16(&e->old, a);
-            fprintf(fp, "ibvi:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num);
-            lines++;
+            for (int i = 0; i < n_qps; i++) {
+                struct vqp *q = qps[i];
+                if (map_gid(q) == e)
+                    fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
+                else if (pend && q->pd->c == c && pending_qp(q) && qp_portnum(q) == e->port)
+                    fprintf(fp, "ibvi:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
+            }
         }
     }
     pthread_mutex_unlock(&omu);
