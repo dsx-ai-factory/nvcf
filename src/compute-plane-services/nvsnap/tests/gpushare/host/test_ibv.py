@@ -1011,6 +1011,33 @@ int main(int argc, char **argv)
                !memcmp(buf + 32, "ping", 4));
         return 0;
     }
+    if (!strcmp(c, "twoctx")) {
+        /* The NIC opened twice: ctx with NCCL's connected pair and a
+         * registration, ctx2 with a registration of its own and a queue pair
+         * at INIT. Both carry the same GID: the exchange must count every
+         * key it sends under it, from either context. */
+        up(1);
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        struct ibv_context *ctx2 = ibv_open_device(l[0]);
+        union ibv_gid g2;
+        ibv_query_gid(ctx2, 1, 3, &g2);
+        if (getenv("PROBE_QPORT")) {  /* ctx2 reads the port too: both LIDs known */
+            struct ibv_port_attr pa2;
+            (ibv_query_port)(ctx2, 1, (struct _compat_ibv_port_attr *)&pa2);
+        }
+        struct ibv_pd *pd2 = ibv_alloc_pd(ctx2);
+        static char b2[64];
+        struct ibv_mr *m2 = ibv_reg_mr(pd2, b2, sizeof(b2), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        struct ibv_cq *cq2 = ibv_create_cq(ctx2, 64, NULL, NULL, 0);
+        struct ibv_qp_init_attr ia = { .send_cq = cq2, .recv_cq = cq2, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *q2 = ibv_create_qp(pd2, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        int setup = !m2 || !q2 || ibv_modify_qp(q2, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        printf("setup=%d cycle=%d\n", setup, cycle());
+        return 0;
+    }
     if (!strcmp(c, "gidswap")) {
         /* Two GID entries in use on the port, index 3 (RoCE v2) and 4 (RoCE
          * v1); on the new node their types are the other way round, so the
@@ -2121,6 +2148,12 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["modify"], "0", self.probe_stdout)
         self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
                          "the peer table was dropped by a remap that could not open its exchange")
+
+    def test_two_contexts_on_one_nic_count_every_key(self):
+        for env in ({}, {"PROBE_QPORT": "1"}):
+            out = self.probe("twoctx", **env)
+            self.assertEqual((out["setup"], out["cycle"]), ("0", "0"),
+                             "a restore with the NIC opened twice was refused (%s): %s" % (env, self.probe_stdout))
 
     def test_swapped_gid_indexes_translate_once(self):
         out = self.probe("gidswap")

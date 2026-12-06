@@ -1757,8 +1757,14 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
         map_token = hash32((uint32_t)map_token_pid ^ hash32((uint32_t)t.tv_nsec) ^ (uint32_t)t.tv_sec) | 1;
         if (map_token == 0xffffffff) map_token = 1;  /* the tables' empty slot (row_parse refuses it) */
     }
-    /* Each entry the exchange carries (a connected queue pair uses it, or
-     * pending_gid): its port, count and key rows once, then its queue pairs. */
+    /* The entries the exchange carries: a connected queue pair uses it, or
+     * pending_gid. The NIC may be open more than once (several contexts
+     * with entries for the same GID): a peer reads one port, one key
+     * count and the key rows per GID and sender, so those go once per old
+     * GID, with the keys of every context that has an entry for it, and
+     * the LID of whichever queried the port. Then each entry's queue pairs. */
+    struct sent { struct vctx *c; struct vgid *e; int pend; } *sent = NULL;
+    int n_sent = 0;
     for (int ci = 0; ci < n_ctxs; ci++) {
         struct vctx *c = ctxs[ci];
         for (int g = 0; g < c->n_gids; g++) {
@@ -1766,27 +1772,50 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
             int pend = pending_gid(c, e), used = 0;
             for (int i = 0; i < n_qps && !used; i++) used = map_gid(qps[i]) == e;
             if (!pend && !used) continue;
-            struct vport *p = ctx_port(c, e->port);
-            hex16(&e->old, a);
-            hex16(&e->cur, b);
-            fprintf(fp, "ibvp:%s:%u %s:%u\n", a, p ? p->old_lid : 0, b, p ? p->cur_lid : 0);
-            lines++;
-            int nk = 0;
-            for (int k = 0; k < n_mrs; k++) nk += mrs[k]->pd->c == c && mrs[k]->real;
-            fprintf(fp, "ibvn:%s:%u %d\n", a, map_token, nk);
-            lines++;
-            for (int k = 0; k < n_mrs; k++)
-                if (mrs[k]->pd->c == c && mrs[k]->real)
-                    fprintf(fp, "ibvk:%s:%u %u\n", a, mrs[k]->v.rkey, mrs[k]->real->rkey), lines++;
-            for (int i = 0; i < n_qps; i++) {
-                struct vqp *q = qps[i];
-                if (map_gid(q) == e)
-                    fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
-                else if (pend && q->pd->c == c && pending_qp(q) && qp_portnum(q) == e->port)
-                    fprintf(fp, "ibvi:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
-            }
+            struct sent x = { c, e, pend };
+            PUSHP(sent, n_sent, x);
         }
     }
+    for (int j = 0; j < n_sent; j++) {
+        struct vctx *c = sent[j].c;
+        struct vgid *e = sent[j].e;
+        int first = 1;
+        for (int k = 0; k < j && first; k++) first = memcmp(sent[k].e->old.raw, e->old.raw, 16) != 0;
+        hex16(&e->old, a);
+        if (first) {
+            struct vport *p = NULL;
+            int nk = 0;
+            for (int k = j; k < n_sent; k++) {
+                if (memcmp(sent[k].e->old.raw, e->old.raw, 16)) continue;
+                struct vport *pk = ctx_port(sent[k].c, sent[k].e->port);
+                if (!p && pk && pk->queried) p = pk;
+                int dup = 0;  /* a context counted once, however many of its entries share the GID */
+                for (int m = j; m < k && !dup; m++) dup = sent[m].c == sent[k].c && !memcmp(sent[m].e->old.raw, e->old.raw, 16);
+                for (int m = 0; m < n_mrs && !dup; m++) nk += mrs[m]->pd->c == sent[k].c && mrs[m]->real;
+            }
+            if (!p) p = ctx_port(c, e->port);
+            hex16(&e->cur, b);
+            fprintf(fp, "ibvp:%s:%u %s:%u\n", a, p ? p->old_lid : 0, b, p ? p->cur_lid : 0);
+            fprintf(fp, "ibvn:%s:%u %d\n", a, map_token, nk);
+            lines += 2;
+            for (int k = j; k < n_sent; k++) {
+                if (memcmp(sent[k].e->old.raw, e->old.raw, 16)) continue;
+                int dup = 0;
+                for (int m = j; m < k && !dup; m++) dup = sent[m].c == sent[k].c && !memcmp(sent[m].e->old.raw, e->old.raw, 16);
+                for (int m = 0; m < n_mrs && !dup; m++)
+                    if (mrs[m]->pd->c == sent[k].c && mrs[m]->real)
+                        fprintf(fp, "ibvk:%s:%u %u\n", a, mrs[m]->v.rkey, mrs[m]->real->rkey), lines++;
+            }
+        }
+        for (int i = 0; i < n_qps; i++) {
+            struct vqp *q = qps[i];
+            if (map_gid(q) == e)
+                fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
+            else if (sent[j].pend && q->pd->c == c && pending_qp(q) && qp_portnum(q) == e->port)
+                fprintf(fp, "ibvi:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num), lines++;
+        }
+    }
+    free(sent);
     pthread_mutex_unlock(&omu);
     return lines;
 }
