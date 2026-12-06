@@ -127,6 +127,13 @@ SPDX-License-Identifier: Apache-2.0
  * restore (see gpushare.h). Legacy CUDA IPC of memory not
  * allocated under libnvsnap_gpushare is not supported.
  *
+ * Result: every run but `probe` ends with one line on stderr, its last,
+ *   nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
+ * and exits 0 (ok), 10 (refused), 20 (failed, source resumed) or 30
+ * (failed, source in any other state). See "Result line" below and
+ * docs/design/GPUSHARE.md. The text above it stays, for callers that
+ * predate the line.
+ *
  * Multi-GPU (TP/PP workers): pass every rank's pid in ONE invocation.
  * Locks are taken concurrently with a timeout: a rank blocked in a
  * collective whose peer is already locked cannot drain its work, so a
@@ -168,6 +175,119 @@ static __typeof__(cuCheckpointProcessRestore) *fn_restore;
 static __typeof__(cuCheckpointProcessUnlock) *fn_unlock;
 static __typeof__(cuCheckpointProcessGetState) *fn_state;
 static __typeof__(cuCheckpointProcessGetRestoreThreadId) *fn_restore_tid;
+
+/* ── Result line ──────────────────────────────────────────────────────── */
+
+/* Every run but probe (whose first line and exit status 2 are its own
+ * answer) ends with one line on stderr, the last it prints:
+ *
+ *   nvsnap-result v1 {"verb":V,"outcome":O,"source":S,"class":C}
+ *
+ * and exits with the status O and S map to (exit_code). The caller reads
+ * the outcome from this line, not from the text above it: the agent that
+ * runs a restore is not always the version of the tool its checkpoint
+ * recorded, and a reworded message would hide "source left suspended".
+ *
+ *   outcome  ok; refused: the tool declined and left the workload as it
+ *            found it; failed.
+ *   source   the state this run left the workload in: resumed (it runs),
+ *            suspended (CUDA checkpointed, frozen or stopped for CRIU: it
+ *            serves nothing), locked (CUDA locked), exited (a pid is gone),
+ *            unknown.
+ *   class    the step that decided it (none on success; unsynced for a
+ *            resume whose launches went through before every node resumed).
+ *
+ * Every value is one of the fixed strings below, so the line needs no
+ * escaping. A new field or class is added within v1; a new outcome or
+ * source needs v2. */
+#define RESULT_LINE "nvsnap-result v1 "
+enum { EXIT_OK = 0, EXIT_REFUSED = 10, EXIT_FAILED_RESUMED = 20, EXIT_FAILED_OTHER = 30 };
+
+static const char *const res_outcomes[] = {"ok", "refused", "failed", NULL};
+static const char *const res_sources[] = {"resumed", "suspended", "locked", "exited", "unknown", NULL};
+static const char *const res_classes[] = {
+    "none", "unsynced", "usage", "state", "already-suspended", "internal", "cuda", "quiesce", "release",
+    "memory", "lock", "freeze", "checkpoint", "rollback", "holder", "restore", "remap", "open", "clock",
+    "ctl", "error", NULL};
+static const char *const res_verbs[] = {
+    "state", "lock", "checkpoint", "restore", "unlock", "full-save", "full-restore", "suspend", "stop",
+    "resume", "open", "mx-pause", "mx-resume", "nixl-pause", "nixl-resume", "gpus", "cache-prefetch",
+    "cache-gc", NULL};
+
+static const char *res_verb = "";
+static const char *res_outcome, *res_source, *res_class;
+static const int *res_pids;  /* checked for "exited" */
+static int res_n;
+static int res_started;   /* past the usage checks: a failure is no longer "usage" */
+static int res_none;      /* probe: no line */
+static int res_unsynced;  /* SYNC_OPEN_UNSYNCED printed */
+static const char *res_ok_source;  /* state: what it saw, not the verb's default */
+
+/* s if it is one of set's strings, else dflt; set's own copy either way. */
+static const char *res_pick(const char *s, const char *const *set, const char *dflt)
+{
+    for (int i = 0; s && set[i]; i++)
+        if (!strcmp(s, set[i])) return set[i];
+    return dflt;
+}
+
+static void set_result(const char *outcome, const char *source, const char *cls)
+{
+    res_outcome = res_pick(outcome, res_outcomes, "failed");
+    res_source = res_pick(source, res_sources, "unknown");
+    res_class = res_pick(cls, res_classes, "error");
+}
+
+static int verb_is(const char *const *list)
+{
+    for (int i = 0; list[i]; i++)
+        if (!strcmp(res_verb, list[i])) return 1;
+    return 0;
+}
+
+/* Where a verb leaves the workload when it succeeds. */
+static const char *ok_source(void)
+{
+    if (res_ok_source) return res_ok_source;
+    static const char *const susp[] = {"suspend", "stop", "full-save", "checkpoint", NULL};
+    static const char *const locked[] = {"lock", "restore", NULL};
+    return verb_is(susp) ? "suspended" : verb_is(locked) ? "locked" : "resumed";
+}
+
+/* Where a verb leaves the workload when it fails without saying more. */
+static const char *fail_source(void)
+{
+    static const char *const susp[] = {"resume", "open", "full-restore", "stop", "mx-resume", "nixl-resume", NULL};
+    static const char *const untouched[] = {"state", "gpus", "cache-prefetch", "cache-gc", "mx-pause", "nixl-pause",
+                                            "", NULL};
+    return verb_is(susp) ? "suspended" : verb_is(untouched) ? "resumed" : "unknown";
+}
+
+static int exit_code(void)
+{
+    if (!strcmp(res_outcome, "ok")) return EXIT_OK;
+    if (!strcmp(res_outcome, "refused")) return EXIT_REFUSED;
+    return !strcmp(res_source, "resumed") ? EXIT_FAILED_RESUMED : EXIT_FAILED_OTHER;
+}
+
+/* Print the result line for a run that returned rc, and return its exit
+ * status. rc decides success; the outcome a failure path recorded
+ * (set_result) says how it failed. */
+static int finish_result(int rc)
+{
+    if (rc == 0) set_result("ok", ok_source(), res_unsynced ? "unsynced" : "none");
+    else if (!res_outcome || !strcmp(res_outcome, "ok")) {
+        if (res_started) set_result("failed", fail_source(), "error");
+        else set_result("refused", "resumed", "usage");
+    }
+    /* A pid that is gone: whatever this run did, nothing is left to resume. */
+    for (int i = 0; rc != 0 && i < res_n; i++)
+        if (kill(res_pids[i], 0) < 0 && errno == ESRCH) { res_source = "exited"; break; }
+    fflush(stdout);
+    fprintf(stderr, RESULT_LINE "{\"verb\":\"%s\",\"outcome\":\"%s\",\"source\":\"%s\",\"class\":\"%s\"}\n",
+            res_verb, res_outcome, res_source, res_class);
+    return exit_code();
+}
 
 /* The libcuda pid has mapped, in path (empty: none). Every libcuda mapping
  * is checked: a pid that maps two different ones is refused, and so is a
@@ -669,12 +789,12 @@ static int each_par(const int *pids, int n, int (*fn)(int))
 static int full_save(const int *pids, int n, unsigned timeout_ms)
 {
     if (lock_all(pids, n, timeout_ms) < 0) {
-        rollback(pids, n);
+        set_result("failed", rollback(pids, n) ? "suspended" : "resumed", "lock");
         return -1;
     }
     for (int i = 0; i < n; i++) {
         if (do_checkpoint(pids[i]) < 0) {
-            rollback(pids, n);
+            set_result("failed", rollback(pids, n) ? "suspended" : "resumed", "checkpoint");
             return -1;
         }
     }
@@ -881,9 +1001,12 @@ static int ctl(int pid, const char *cmd) { return ctl_rep(pid, cmd, NULL, 0, 0);
 /* Reopen every pid's gates after a failed or abandoned quiesce: each pid,
  * even after one fails (ctl_all would stop there and leave the rest held).
  * Failures are printed by ctl. */
-static void resume_all(const int *pids, int n)
+/* Returns how many pids did not resume: their launches stay held. */
+static int resume_all(const int *pids, int n)
 {
-    for (int i = 0; i < n; i++) ctl(pids[i], "resume");
+    int bad = 0;
+    for (int i = 0; i < n; i++) bad += ctl(pids[i], "resume") < 0;
+    return bad;
 }
 
 /* Run cmd on every pid that shares GPU memory. Returns the first error
@@ -1306,19 +1429,22 @@ static int open_synced(const int *pids, int n);
 
 static int resume_unheld(const int *pids, int n)
 {
-    if (load_api(pids, n) < 0) return -1;
+    if (load_api(pids, n) < 0) { set_result("refused", "suspended", "cuda"); return -1; }
     sync_gate = fabric_dir && sync_open_ms;
     long long d;
-    if (clock_at >= 0 && clock_behind(pids[0], &d) < 0) return -1;
+    if (clock_at >= 0 && clock_behind(pids[0], &d) < 0) { set_result("refused", "suspended", "clock"); return -1; }
     struct frozen *fz = calloc(n, sizeof(*fz));
     int rc = -1;
+    set_result("failed", "suspended", "freeze");
     for (int i = 0; i < n; i++)
         if (freeze_pid(pids[i], &fz[i]) < 0) goto out;
     for (int i = 0; i < n; i++) kill(pids[i], SIGCONT);
     for (int i = 0; i < n; i++)  /* wait for SIGCONT to reach the restore thread */
         for (int t = 0; t < 500 && is_stopped(pids[i]); t++) usleep(10000);
+    set_result("failed", "suspended", "restore");
     if (full_restore(pids, n) < 0) goto out;
     if (remap_all(pids, n) < 0) {
+        set_result("failed", "suspended", "remap");
         /* Restored and unlocked, but shared mappings are missing: running
          * would fault on them. Stay frozen; re-run resume. */
         for (int i = 0; i < n; i++) kill(pids[i], SIGSTOP);
@@ -1337,6 +1463,7 @@ out:
          * has resumed. A pid that then fails to open is not CHECKPOINTED,
          * but may be held for good: the resume fails. */
         if (sync_gate && open_synced(pids, n) < 0) {
+            set_result("failed", "suspended", "open");
             fprintf(stderr, "resumed, but not every pid's GPU launches were let through (open failed above)\n");
             rc = -1;
         }
@@ -1352,13 +1479,19 @@ out:
 
 /* Holder: runs in the background, owns the ptrace freeze. */
 /* A suspend failed: undo the driver lock or checkpoint (locked), then
- * what "release" dropped (shared), and say whether the workload runs. */
-static void undo(const int *pids, int n, int locked, int shared)
+ * what "release" dropped (shared), and say whether the workload runs. The
+ * result is outcome (refused or failed) at step cls once rolled back; a
+ * rollback that fails leaves the workload suspended. The text stays for
+ * callers that predate the result line (the agent matches "and so did the
+ * rollback"). */
+static void undo(const int *pids, int n, int locked, int shared, const char *outcome, const char *cls)
 {
     int bad = locked ? rollback(pids, n) : 0;
     if (shared && remap_all(pids, n) < 0) bad++;
     if (bad) fprintf(stderr, "suspend failed and so did the rollback: the workload may be stuck (errors above)\n");
     else fprintf(stderr, "suspend failed; rolled back, the workload runs as before\n");
+    if (bad) set_result("failed", "suspended", "rollback");
+    else set_result(outcome, "resumed", cls);
 }
 
 /* Multi-node NVLink: a node that releases memory while another still runs
@@ -1616,7 +1749,7 @@ static int open_synced(const int *pids, int n)
     if (got > 0 && !held_fallback) {
         /* A failed open is reported by the caller. */
         if (r == 0) printf("sync-open: every node resumed: launches let through\n");
-    } else printf("sync-open: %s; " SYNC_OPEN_UNSYNCED "\n", why);
+    } else printf("sync-open: %s; " SYNC_OPEN_UNSYNCED "\n", why), res_unsynced = 1;
     return r;
 }
 
@@ -1791,7 +1924,10 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     char path[256], buf[32];
     int ok = 0;
 
-    if (load_api(pids, n) < 0) goto out;
+    if (load_api(pids, n) < 0) { set_result("refused", "resumed", "cuda"); goto out; }
+    /* A quiesce that fails resumes every pid (resume_all); a pid whose
+     * resume failed (unresumed, from the last resume_all) stays held. */
+    int unresumed = 0;
 
     /* Processes that share GPU memory drop their shared mappings first:
      * CUDA calls block once locked. "hold" holds the app's launches in
@@ -1830,16 +1966,16 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         }
         if (!catchup) r = ctl_all(pids, n, "quiesce");
         nudge = 0;
-        if (r < 0 && r != -2) { resume_all(pids, n); goto out; }
+        if (r < 0 && r != -2) { unresumed = resume_all(pids, n); goto quiesce_failed; }
         /* Busy with no other node to wait for (or an older library): start over. */
-        if (r == -2 && (!holding || !fabric_dir)) resume_all(pids, n), holding = 0;
+        if (r == -2 && (!holding || !fabric_dir)) unresumed = resume_all(pids, n), holding = 0;
         if (fabric_dir) {  /* every node must be quiesced before any releases */
             int v = node_vote(tries, r >= 0, deadline);
-            if (v < 0) { resume_all(pids, n); goto out; }
+            if (v < 0) { unresumed = resume_all(pids, n); goto quiesce_failed; }
             if (v == 1) { shared = r > 0; break; }
             if (holding && (tries + 1) % HOLD_ROUNDS) nudge = r >= 0;  /* keep holding: catch up */
             else {
-                if (r >= 0 || holding) resume_all(pids, n);
+                if (r >= 0 || holding) unresumed = resume_all(pids, n);
                 holding = 0;
             }
         } else if (r >= 0) {
@@ -1847,10 +1983,10 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             break;
         }
         if (now_ms() >= deadline) {
-            if (holding) resume_all(pids, n);
+            if (holding) unresumed = resume_all(pids, n);
             printf("quiesce: not quiesced after %d attempt(s) in %u ms: rolling back\n", tries + 1,
                    timeout_ms + (fabric_dir ? 60000 : 0));
-            goto out;
+            goto quiesce_failed;
         }
         if (!holding) usleep(250000);
     }
@@ -1858,30 +1994,35 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     if (store_dir) snprintf(release, sizeof(release), "release %s %s%s%s", store_dir, ckpt_dir,
                             cache_dir ? " " : "", cache_dir ? cache_dir : "");
     if (shared && ctl_all_par(pids, n, release) < 0) {
-        undo(pids, n, 0, shared);
+        undo(pids, n, 0, shared, "failed", "release");
         goto out;
     }
     if (memory_guard(pids, n) < 0) {
-        undo(pids, n, 0, shared);
+        undo(pids, n, 0, shared, "refused", "memory");
         goto out;
     }
     if (lock_all(pids, n, timeout_ms) < 0) {
-        undo(pids, n, 1, shared);
+        undo(pids, n, 1, shared, "failed", "lock");
         goto out;
     }
     for (int i = 0; i < n; i++) {
         if (freeze_pid(pids[i], &fz[i]) < 0) {
             thaw_all(fz, n);
-            undo(pids, n, 1, shared);
+            undo(pids, n, 1, shared, "failed", "freeze");
             goto out;
         }
     }
     if (each_par(pids, n, do_checkpoint)) {
-        undo(pids, n, 1, shared); /* restore runs on the (unfrozen) restore thread */
+        undo(pids, n, 1, shared, "failed", "checkpoint"); /* restore runs on the (unfrozen) restore thread */
         thaw_all(fz, n);
         goto out;
     }
     ok = 1;
+    goto out;
+
+quiesce_failed:
+    if (unresumed) fprintf(stderr, "quiesce failed and %d pid(s) did not resume: their GPU launches stay held\n", unresumed);
+    set_result("failed", unresumed ? "unknown" : "resumed", "quiesce");
 
 out:;
     /* Block the control signals before anyone can learn this holder exists:
@@ -1901,7 +2042,12 @@ out:;
         state_path(path, sizeof(path), pids[i], "holder");
         write_file(path, buf);
     }
-    if (write(report_fd, ok ? "1" : "0", 1) != 1) { /* parent gone */ }
+    /* "1", or "0 <outcome> <source> <class>" for the parent's result line. */
+    char report[96];
+    int rl = ok ? snprintf(report, sizeof(report), "1")
+                : snprintf(report, sizeof(report), "0 %s %s %s", res_outcome ? res_outcome : "failed",
+                           res_source ? res_source : "unknown", res_class ? res_class : "error");
+    if (write(report_fd, report, rl) != rl) { /* parent gone */ }
     close(report_fd);
     if (!ok) { free(fz); return 1; }
 
@@ -1959,18 +2105,20 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
     char log[256], path[256];
     int fds[2];
 
-    if (state_dir() < 0) return -1;
+    if (state_dir() < 0) { set_result("refused", "resumed", "state"); return -1; }
     state_path(path, sizeof(path), pids[0], "holder");
     if (state_exists(path)) {
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);
+        set_result("refused", "suspended", "already-suspended");
         return -1;
     }
     state_path(log, sizeof(log), pids[0], "log");
+    set_result("refused", "resumed", "internal");
     if (pipe(fds) != 0) return -1;
 
     /* Fork before any CUDA call: CUDA is not usable across fork(). */
     pid_t child = fork();
-    if (child < 0) return -1;
+    if (child < 0) { close(fds[0]); close(fds[1]); return -1; }
     if (child == 0) {
         close(fds[0]);
         setsid();
@@ -1982,11 +2130,22 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
         _exit(holder(pids, n, timeout_ms, fds[1]));
     }
     close(fds[1]);
-    char ok = '0';
-    if (read(fds[0], &ok, 1) != 1) ok = '0';
+    /* The holder's report: "1", or "0 <outcome> <source> <class>"; nothing
+     * if it died first, which leaves the workload in a state no one knows. */
+    char rep[96];
+    size_t got = 0;
+    for (ssize_t r; got < sizeof(rep) - 1 && (r = read(fds[0], rep + got, sizeof(rep) - 1 - got)) != 0;) {
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) break;
+        got += (size_t)r;
+    }
+    rep[got] = 0;
     close(fds[0]);
     cat_file(log, 0);
-    if (ok != '1') {
+    if (rep[0] != '1') {
+        char o[16] = "", s[16] = "", c[32] = "";
+        if (sscanf(rep, "0 %15s %15s %31s", o, s, c) == 3) set_result(o, s, c);
+        else set_result("failed", "unknown", "holder");
         waitpid(child, NULL, 0);
         return -1;
     }
@@ -2005,7 +2164,7 @@ static int resume(const int *pids, int n, unsigned timeout_s)
         if (clock_at >= 0) printf("--clock-at: not for an in-place resume; ignored\n");
         /* The stop failed after the suspend: the holder resumes and opens
          * at once, so the caller learns this node was not held. */
-        if (sync_open_ms) printf("sync-open: only after stop; " SYNC_OPEN_UNSYNCED "\n");
+        if (sync_open_ms) printf("sync-open: only after stop; " SYNC_OPEN_UNSYNCED "\n"), res_unsynced = 1;
         return signal_holder(pids, SIGUSR1, timeout_s);
     }
     return resume_unheld(pids, n);
@@ -2019,19 +2178,25 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     state_path(log, sizeof(log), pids[0], "log");
 
     FILE *fp = state_fopen(path);
-    if (!fp) { fprintf(stderr, "pid=%d is not suspended (no " STATE_DIR "/%s)\n", pids[0], path); return -1; }
+    if (!fp) {
+        fprintf(stderr, "pid=%d is not suspended (no " STATE_DIR "/%s)\n", pids[0], path);
+        set_result("refused", "unknown", "holder");
+        return -1;
+    }
     int holder_pid = 0;
     if (fscanf(fp, "%d", &holder_pid) != 1) holder_pid = 0;
     fclose(fp);
     if (holder_pid <= 0 || kill(holder_pid, 0) != 0) {
         fprintf(stderr, "holder for pid=%d is gone; pids are no longer frozen\n", pids[0]);
         state_unlink(path);
+        set_result("failed", "unknown", "holder");
         return -1;
     }
 
     struct stat st;
     long log_off = state_dir() >= 0 && fstatat(state_dir(), log, &st, AT_SYMLINK_NOFOLLOW) == 0 ? (long)st.st_size : 0;
     state_unlink(result);
+    set_result("failed", "unknown", "holder");
     if (kill(holder_pid, sig) != 0) { perror("kill holder"); return -1; }
     for (unsigned waited = 0; !state_exists(result); waited++) {
         if (waited >= timeout_s * 10) { fprintf(stderr, "holder timed out\n"); return -1; }
@@ -2044,6 +2209,7 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     state_unlink(result);
     if (strncmp(buf, "ok", 2) != 0) {
         fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
+        set_result("failed", "suspended", sig == SIGUSR2 ? "holder" : "restore");
         return -1;
     }
     return 0;
@@ -2293,12 +2459,11 @@ static void usage(const char *prog)
         "  %s full-save 503 504 505 508\n", prog, prog);
 }
 
-int main(int argc, char **argv)
+/* One run of the tool; main prints its result line (finish_result). */
+static int run(int argc, char **argv)
 {
     unsigned timeout_ms = 10000;
     int argi = 1;
-
-    setvbuf(stdout, NULL, _IOLBF, 0); /* keep stdout/stderr ordered in logs */
 
     while (argi + 1 < argc && strncmp(argv[argi], "--", 2) == 0) {
         if (strcmp(argv[argi], "--hold-gate") == 0) {
@@ -2338,6 +2503,7 @@ int main(int argc, char **argv)
             break;
         argi += 2;
     }
+    if (argi < argc) res_verb = res_pick(argv[argi], res_verbs, "");
     if (!store_dir != !ckpt_dir) {
         fprintf(stderr, "--store and --ckpt-dir go together\n");
         return 1;
@@ -2365,12 +2531,15 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    res_started = 1;
     if (argc - argi == 4 && strcmp(argv[argi], "cache-prefetch") == 0)
         return cache_prefetch(argv[argi + 1], argv[argi + 2], argv[argi + 3]) ? 1 : 0;
     if (argc - argi == 3 && strcmp(argv[argi], "cache-gc") == 0)
         return cache_gc(argv[argi + 1], strtoull(argv[argi + 2], NULL, 10) << 30) ? 1 : 0;
-    if (argc - argi == 1 && strcmp(argv[argi], "probe") == 0)
+    if (argc - argi == 1 && strcmp(argv[argi], "probe") == 0) {
+        res_none = 1;
         return probe();
+    }
     if (argi < argc && strcmp(argv[argi], "gpus") == 0) {
         /* gpus [FILE]: the caller can keep the map out of the workload's filesystem. */
         CUuuid u[MAX_GPUS];
@@ -2383,7 +2552,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; i++) { uuid_str(&u[i], str); fprintf(out, "%s\n", str); }
         return fclose(out) == 0 ? 0 : 1;
     }
-    if (argc - argi < 2) { usage(argv[0]); return 1; }
+    if (argc - argi < 2) { usage(argv[0]); set_result("refused", "resumed", "usage"); return 1; }
 
     const char *action = argv[argi++];
     int n = argc - argi;
@@ -2392,9 +2561,15 @@ int main(int argc, char **argv)
         if (parse_pid(argv[argi + i], &pids[i]) < 0) {
             fprintf(stderr, "Invalid pid: %s\n", argv[argi + i]);
             free(pids);
+            set_result("refused", "resumed", "usage");
             return 1;
         }
     }
+    /* A copy for finish_result's "exited" check, which runs after pids is freed. */
+    static int kept[4096];
+    res_n = n < 4096 ? n : 4096;
+    memcpy(kept, pids, res_n * sizeof(int));
+    res_pids = kept;
 
     int failures = 0;
 
@@ -2411,6 +2586,7 @@ int main(int argc, char **argv)
     }
     if (strcmp(action, "open") == 0) {
         failures = open_all(pids, n) < 0;
+        if (failures) set_result("failed", "suspended", "open");
         free(pids);
         return failures;
     }
@@ -2423,16 +2599,18 @@ int main(int argc, char **argv)
         if (mx_host && pause) {
             fprintf(stderr, "--host goes with %.*s-resume\n", kind, action);
             free(pids);
+            set_result("refused", "resumed", "usage");
             return 1;
         }
         snprintf(cmd, sizeof(cmd), "%.*s %s%s%s", kind, action, pause ? "pause" : "resume",
                  mx_host ? " " : "", mx_host ? mx_host : "");
         failures = ctl_all_par(pids, n, cmd) < 0;
+        if (failures) set_result("failed", "suspended", "ctl");
         /* A pid that paused would serve nothing until resumed. */
         if (failures && pause) {
             fprintf(stderr, "%s failed: resuming every pid\n", action);
             snprintf(cmd, sizeof(cmd), "%.*s resume", kind, action);
-            ctl_all_par(pids, n, cmd);
+            set_result("failed", ctl_all_par(pids, n, cmd) < 0 ? "suspended" : "resumed", "ctl");
         }
         free(pids);
         return failures;
@@ -2443,12 +2621,17 @@ int main(int argc, char **argv)
         return failures;
     }
 
-    if (load_api(pids, n) < 0) { free(pids); return 1; }
+    if (load_api(pids, n) < 0) {
+        free(pids);
+        set_result("refused", fail_source(), "cuda");
+        return 1;
+    }
 
     if (strcmp(action, "full-save") == 0) {
         failures = full_save(pids, n, timeout_ms) < 0;
     } else if (strcmp(action, "full-restore") == 0) {
         failures = full_restore(pids, n) < 0;
+        if (failures) set_result("failed", "suspended", "restore");
     } else if (strcmp(action, "lock") == 0) {
         failures = lock_all(pids, n, timeout_ms) < 0;
     } else if (strcmp(action, "state") == 0 || strcmp(action, "checkpoint") == 0 ||
@@ -2459,6 +2642,9 @@ int main(int argc, char **argv)
                 CUprocessState s;
                 r = get_state(pids[i], &s);
                 if (r == 0) printf("pid=%d state=%s\n", pids[i], state_name(s));
+                /* The least running pid's state: suspended, then locked. */
+                if (r == 0 && s == CU_PROCESS_STATE_CHECKPOINTED) res_ok_source = "suspended";
+                else if (r == 0 && s == CU_PROCESS_STATE_LOCKED && !res_ok_source) res_ok_source = "locked";
             } else if (action[0] == 'c') {
                 r = do_checkpoint(pids[i]);
             } else if (action[0] == 'r') {
@@ -2472,9 +2658,17 @@ int main(int argc, char **argv)
         fprintf(stderr, "Unknown action: %s\n", action);
         usage(argv[0]);
         free(pids);
+        set_result("refused", "resumed", "usage");
         return 1;
     }
 
     free(pids);
     return failures > 0 ? 1 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0); /* keep stdout/stderr ordered in logs */
+    int rc = run(argc, argv);
+    return res_none ? rc : finish_result(rc);
 }

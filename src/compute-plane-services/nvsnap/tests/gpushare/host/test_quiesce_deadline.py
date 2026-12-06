@@ -206,6 +206,10 @@ class QuiesceDeadline(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("err busy (GPU work did not drain)", p.stdout)
         self.assertIn("not quiesced after", p.stdout)
+        # Every rank was resumed: failed, source resumed (test_result_line).
+        self.assertEqual(p.returncode, 20, p.stdout + p.stderr)
+        self.assertEqual(p.stderr.splitlines()[-1],
+                         'nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"quiesce"}')
 
     def test_fabric_abort_ends_the_suspend(self):
         fabric = tempfile.mkdtemp(dir=self.tmp)
@@ -385,7 +389,7 @@ class Deadlines(QuiesceDeadline):
         fabric = tempfile.mkdtemp(dir=self.tmp)
         p, took = self.run_tool("--timeout-ms", "0", "--fabric-map", fabric, "suspend", str(self.pid),
                                 timeout=30)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 10, p.stdout + p.stderr)  # refused (test_result_line)
         self.assertIn("--fabric-map needs --timeout-ms above 0", p.stderr)
         self.assertEqual(os.listdir(fabric), [])
         self.assertLess(took, 2, p.stdout + p.stderr)

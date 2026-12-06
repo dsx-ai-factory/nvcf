@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/sirupsen/logrus"
+)
+
+// runFakeTool runs a stand-in for nvsnap-gpu-suspend suspend through
+// runTool: it prints stderr and exits with code.
+func runFakeTool(t *testing.T, stderr string, code int) (string, error) {
+	t.Helper()
+	args := []string{"suspend", "7"}
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf '%s' "$1" >&2; exit "$2"`, //nolint:gosec // a fixed script of this test
+		"tool", stderr, strconv.Itoa(code))
+	return runTool(cmd, args)
+}
+
+// resultLine is a v1 result line with the given fields.
+func resultLine(outcome, source, class string) string {
+	return `nvsnap-result v1 {"verb":"suspend","outcome":"` + outcome + `","source":"` + source + `","class":"` + class + `"}` + "\n"
+}
+
+// suspendLeftSource is what the agent concludes from a suspend's run: did
+// it succeed, and must the source be replaced.
+func suspendLeftSource(t *testing.T, stderr string, code int) (ok, replace bool, err error) {
+	t.Helper()
+	_, err = runFakeTool(t, stderr, code)
+	if err == nil {
+		return true, false, nil
+	}
+	err = suspendFailure(err)
+	return false, errors.Is(err, errSourceLeftSuspended), err
+}
+
+// Agent N with tool N: each outcome of the line decides what the agent
+// does with the source, whatever the text says.
+func TestToolResult_Outcomes(t *testing.T) {
+	cases := []struct {
+		name        string
+		line        string
+		code        int
+		ok, replace bool
+		text        string
+	}{
+		{"ok", resultLine("ok", "suspended", "none"), 0, true, false, "suspended; holder pid=9\n"},
+		{"refused", resultLine("refused", "resumed", "memory"), 10, false, false, "refused: the checkpoint would copy ...\n"},
+		{"failed, source resumed", resultLine("failed", "resumed", "lock"), 20, false, false, "suspend failed; rolled back, the workload runs as before\n"},
+		{"failed, source suspended", resultLine("failed", "suspended", "rollback"), 30, false, true, "the workload may be stuck\n"},
+		{"failed, source unknown", resultLine("failed", "unknown", "holder"), 30, false, true, "holder timed out\n"},
+		{"failed, source locked", resultLine("failed", "locked", "lock"), 30, false, true, "\n"},
+		{"refused, source exited", resultLine("refused", "exited", "cuda"), 10, false, true, "cannot read /proc/7/maps\n"},
+		{"refused, source already suspended", resultLine("refused", "suspended", "already-suspended"), 10, false, true, "pid=7 already suspended\n"},
+		// The line wins over the text an older agent reads.
+		{"line resumed, text says the rollback failed", resultLine("failed", "resumed", "lock"), 20, false, false, suspendRollbackFailed + "\n"},
+	}
+	for _, c := range cases {
+		ok, replace, err := suspendLeftSource(t, c.text+c.line, c.code)
+		if ok != c.ok || replace != c.replace {
+			t.Errorf("%s: ok=%v replace=%v (%v), want ok=%v replace=%v", c.name, ok, replace, err, c.ok, c.replace)
+		}
+	}
+}
+
+// Agent N with tool N−1 (no line): today's text decides, and exit 1 is
+// a failure.
+func TestToolResult_TextFallback(t *testing.T) {
+	cases := []struct {
+		name        string
+		stderr      string
+		code        int
+		ok, replace bool
+	}{
+		{"ok", "", 0, true, false},
+		{"rolled back", "suspend failed; rolled back, the workload runs as before\n", 1, false, false},
+		{"rollback failed", suspendRollbackFailed + ": the workload may be stuck\n", 1, false, true},
+	}
+	for _, c := range cases {
+		ok, replace, err := suspendLeftSource(t, c.stderr, c.code)
+		if ok != c.ok || replace != c.replace {
+			t.Errorf("%s: ok=%v replace=%v (%v), want ok=%v replace=%v", c.name, ok, replace, err, c.ok, c.replace)
+		}
+	}
+}
+
+// Agent N with tool N+1: fields added to v1, and a class it does not
+// know, are read as v1.
+func TestToolResult_NewerTool(t *testing.T) {
+	newer := func(outcome, source string) string {
+		return `nvsnap-result v1 {"verb":"suspend","outcome":"` + outcome + `","source":"` + source +
+			`","class":"a-class-added-later","detail":{"pids":[7]}}` + "\n"
+	}
+	if ok, _, err := suspendLeftSource(t, newer("ok", "suspended"), 0); !ok {
+		t.Errorf("ok from a newer tool: %v", err)
+	}
+	if ok, replace, err := suspendLeftSource(t, suspendRollbackFailed+"\n"+newer("failed", "resumed"), 20); ok || replace {
+		t.Errorf("failed, resumed from a newer tool: ok=%v replace=%v (%v)", ok, replace, err)
+	}
+	if ok, replace, err := suspendLeftSource(t, newer("failed", "suspended"), 30); ok || !replace {
+		t.Errorf("failed, suspended from a newer tool: ok=%v replace=%v (%v)", ok, replace, err)
+	}
+}
+
+// A line the agent cannot read, or one that disagrees with the exit
+// status, leaves the source's state unknown: never a success, and the
+// source is replaced rather than resumed.
+func TestToolResult_Malformed(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		code   int
+	}{
+		{"not JSON", "nvsnap-result v1 {outcome: ok}\n", 0},
+		{"truncated", `nvsnap-result v1 {"verb":"suspend","outcome":"ok"` + "\n", 0},
+		{"no version", `nvsnap-result {"verb":"suspend","outcome":"ok","source":"suspended","class":"none"}` + "\n", 0},
+		{"a version this agent does not know", `nvsnap-result v2 {"verb":"suspend","outcome":"ok","source":"suspended","class":"none"}` + "\n", 0},
+		{"unknown outcome", resultLine("maybe", "suspended", "none"), 0},
+		{"unknown source", resultLine("ok", "somewhere", "none"), 0},
+		{"no source", `nvsnap-result v1 {"verb":"suspend","outcome":"ok","class":"none"}` + "\n", 0},
+		{"ok with a failing exit status", resultLine("ok", "suspended", "none"), 1},
+		{"failed with exit status 0", resultLine("failed", "resumed", "lock"), 0},
+		{"source suspended with the resumed status", resultLine("failed", "suspended", "rollback"), 20},
+		{"malformed, with the rolled-back text", "suspend failed; rolled back, the workload runs as before\nnvsnap-result v1 garbage\n", 1},
+		{"empty", "nvsnap-result \n", 1},
+	}
+	for _, c := range cases {
+		ok, replace, err := suspendLeftSource(t, c.stderr, c.code)
+		if ok || !replace {
+			t.Errorf("%s: ok=%v replace=%v (%v), want a failure that replaces the source", c.name, ok, replace, err)
+		}
+	}
+}
+
+// The last result line is the tool's: an earlier one (e.g. a log the tool
+// copied) does not count.
+func TestToolResult_LastLineCounts(t *testing.T) {
+	stderr := resultLine("ok", "suspended", "none") + "more output\n" + resultLine("failed", "suspended", "rollback")
+	if ok, replace, err := suspendLeftSource(t, stderr, 30); ok || !replace {
+		t.Errorf("ok=%v replace=%v (%v), want the last line's failed/suspended", ok, replace, err)
+	}
+}
+
+// The result line is not a failure line of its own in the error's summary.
+func TestToolFailures_SkipsTheResultLine(t *testing.T) {
+	out := "suspend failed; rolled back, the workload runs as before\n" + resultLine("failed", "resumed", "lock")
+	if got := toolFailures(out); strings.Contains(got, "nvsnap-result") {
+		t.Errorf("toolFailures = %q, lists the result line", got)
+	}
+}
+
+// gpushareSuspend itself reads the result line: a suspend whose tool says
+// it left the source suspended is reported for replacement, one that says
+// the source runs is not, whatever the text says.
+func TestGPUShareSuspendReadsTheResultLine(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	for _, c := range []struct {
+		name    string
+		stderr  string
+		code    int
+		replace bool
+	}{
+		{"source suspended", "the workload may be stuck\n" + resultLine("failed", "suspended", "rollback"), 30, true},
+		{"source resumed, text says the rollback failed", suspendRollbackFailed + "\n" + resultLine("failed", "resumed", "lock"), 20, false},
+		{"malformed line", "nvsnap-result v1 {\n", 1, true},
+	} {
+		_, toolErr := runFakeTool(t, c.stderr, c.code)
+		stubTool(t, func(_ context.Context, args []string) (string, error) {
+			if args[0] == "gpus" {
+				return "GPU-1\n", nil
+			}
+			return "", toolErr
+		})
+		_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", log)
+		if suspended || err == nil || sourceMustBeReplaced(err) != c.replace {
+			t.Errorf("%s: suspended=%v replace=%v (%v), want replace=%v", c.name, suspended, sourceMustBeReplaced(err), err, c.replace)
+		}
+	}
+}
