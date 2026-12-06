@@ -610,22 +610,24 @@ rollback.
   (`imexClaims` in `internal/webhook/gpushare.go`); where the pod has no
   IMEX channel, fabric creates fail in the driver as they would without
   the library. `nvsnap.io/gpushare-fabric: "false"` still hides fabric
-  for such a pod. A capture of a pod with fabric kept on one node:
-  - A pod not opted in to `nixl-pause`: nothing in the agent refuses it
-    for fabric. The preflight's spec check (`webhook.EngineSpansPods`,
-    `internal/agent/capture_preflight.go:142`) does not read claims, and
-    only the `nixl-pause` checks below read `NVSNAP_GPUSHARE_FABRIC`.
-  - A pod opted in to `nixl-pause` is refused before anything is paused,
-    by the preflight (`releaseFindings`,
-    `internal/agent/capture_preflight.go:236`) and by the capture
-    (`pauseNIXLFor`, `internal/agent/gpushare_nixl.go:580`): both read
-    `NVSNAP_GPUSHARE_FABRIC=1` in its processes as an engine that spans
-    nodes (`nixlSpansNodes`, `internal/agent/gpushare_nixl.go:377`). The
-    workload runs on; the refusal says the pod shares its GPU memory
-    across nodes, which for a one-pod engine is not the reason. Such a
-    pod was capturable before this rule; annotating it
-    `nvsnap.io/gpushare-fabric: "false"` restores that, at the cost of
-    hiding fabric from its workload.
+  for such a pod. Beside its own `NVSNAP_GPUSHARE_FABRIC=1` the webhook
+  sets `NVSNAP_GPUSHARE_FABRIC_REASON`: `spans-pods` (a multi-node flag, a
+  group of more than one pod), `annotation` (`nvsnap.io/gpushare-fabric:
+  "true"`) or `imex-claim` (only a claim). A container that sets
+  `NVSNAP_GPUSHARE_FABRIC` itself gets no reason; one that sets the reason
+  keeps its own. A capture of a pod with fabric kept on one node:
+  - Fabric does not refuse it. The only agent check that reads
+    `NVSNAP_GPUSHARE_FABRIC` is nixl-pause's test for an engine that spans
+    nodes (`fabricSpansNodes` in `internal/agent/gpushare_nixl.go`, used by
+    `nixlSpansNodes`), which the preflight (`releaseFindings`,
+    `internal/agent/capture_preflight.go`) and the capture (`pauseNIXLFor`)
+    share. A process with fabric on counts as spanning nodes unless its
+    reason is `imex-claim`; no reason (a pod an older webhook admitted, or
+    one that set fabric itself) or any other reason still counts, so such
+    pods are refused nixl-pause as before. A group size above one, a
+    multi-node flag, a multi-node session, or the pod's spec
+    (`webhook.EngineSpansPods`) still refuse an engine that spans nodes
+    whatever the reason.
   - Otherwise the capture runs with fabric memory in the process: the
     shim's quiesce no longer refuses fabric imports it cannot trace to a
     process on the node (`remote_ok`,

@@ -403,53 +403,83 @@ func imexClaim(pod *corev1.Pod) {
 
 // Fabric stays on for a pod that may hold an IMEX channel (any DRA
 // resource claim) and for an engine that spans pods; the annotation wins
-// both ways; a single pod without claims keeps fabric hidden.
+// both ways; a single pod without claims keeps fabric hidden. Beside its
+// own fabric value the webhook says why (GPUShareFabricReasonEnv), and
+// adds neither over a value the container sets itself.
 func TestGPUShareMode_Fabric(t *testing.T) {
+	setEnv := func(name, value string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			imexClaim(p)
+			p.Spec.Containers[1].Env = append(p.Spec.Containers[1].Env, corev1.EnvVar{Name: name, Value: value})
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		edit   func(*corev1.Pod)
-		fabric bool
+		reason string // gpushareModeReason; "" fabric off
+		// The GPU container's fabric and reason values; "" unset.
+		fabricEnv, reasonEnv string
 	}{
-		{"single pod, no claims", func(*corev1.Pod) {}, false},
-		{"ComputeDomain channel claim", imexClaim, true},
+		{"single pod, no claims", func(*corev1.Pod) {}, "", "", ""},
+		{"ComputeDomain channel claim", imexClaim, GPUShareFabricReasonIMEXClaim, "1", "imex-claim"},
 		{"claim by ResourceClaimName", func(p *corev1.Pod) {
 			n := "shared-channel"
 			p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "imex", ResourceClaimName: &n}}
-		}, true},
+		}, GPUShareFabricReasonIMEXClaim, "1", "imex-claim"},
 		{"claim, fabric annotated false", func(p *corev1.Pod) {
 			imexClaim(p)
 			p.Annotations[GPUShareFabricAnnotation] = "false"
-		}, false},
-		{"no claims, fabric annotated true", func(p *corev1.Pod) { p.Annotations[GPUShareFabricAnnotation] = "true" }, true},
+		}, "", "", ""},
+		{"no claims, fabric annotated true", func(p *corev1.Pod) { p.Annotations[GPUShareFabricAnnotation] = "true" }, GPUShareFabricReasonAnnotation, "1", "annotation"},
+		{"claim, fabric annotated true", func(p *corev1.Pod) {
+			imexClaim(p)
+			p.Annotations[GPUShareFabricAnnotation] = "true"
+		}, GPUShareFabricReasonAnnotation, "1", "annotation"},
 		{"multi-node flags", func(p *corev1.Pod) {
 			p.Spec.Containers[1].Args = []string{"vllm serve m --nnodes 2 --node-rank 0"}
-		}, true},
-		{"two-pod group", func(p *corev1.Pod) { p.Annotations[lwsSizeAnnotation] = "2" }, true},
+		}, GPUShareFabricReasonSpansPods, "1", "spans-pods"},
+		{"multi-node flags and a claim", func(p *corev1.Pod) {
+			imexClaim(p)
+			p.Spec.Containers[1].Args = []string{"vllm serve m --nnodes 2 --node-rank 0"}
+		}, GPUShareFabricReasonSpansPods, "1", "spans-pods"},
+		{"two-pod group", func(p *corev1.Pod) { p.Annotations[lwsSizeAnnotation] = "2" }, GPUShareFabricReasonSpansPods, "1", "spans-pods"},
 		{"two-pod group, fabric annotated false", func(p *corev1.Pod) {
 			p.Annotations[lwsSizeAnnotation] = "2"
 			p.Annotations[GPUShareFabricAnnotation] = "false"
-		}, false},
+		}, "", "", ""},
 		{"single-node flags", func(p *corev1.Pod) {
 			p.Spec.Containers[1].Args = []string{"vllm serve m --nnodes 1 --node-rank 0"}
-		}, false},
+		}, "", "", ""},
+		{"claim, container sets fabric itself", setEnv(gpushareFabricEnv, "1"), GPUShareFabricReasonIMEXClaim, "1", ""},
+		{"claim, container switches fabric off", setEnv(gpushareFabricEnv, "0"), GPUShareFabricReasonIMEXClaim, "0", ""},
+		{"claim, container sets the reason itself", setEnv(GPUShareFabricReasonEnv, "spans-pods"), GPUShareFabricReasonIMEXClaim, "1", "spans-pods"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &Mutator{}
 			pod := gpushareTestPod(true, nil)
 			tc.edit(pod)
-			if wanted, fabric := m.gpushareMode(context.Background(), pod); !wanted || fabric != tc.fabric {
-				t.Errorf("gpushareMode = (%v, %v), want (true, %v)", wanted, fabric, tc.fabric)
+			if wanted, reason := m.gpushareModeReason(context.Background(), pod); !wanted || reason != tc.reason {
+				t.Errorf("gpushareModeReason = (%v, %q), want (true, %q)", wanted, reason, tc.reason)
+			}
+			if _, fabric := m.gpushareMode(context.Background(), pod); fabric != (tc.reason != "") {
+				t.Errorf("gpushareMode fabric = %v, want %v", fabric, tc.reason != "")
 			}
 			got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
-			e := envOf(got.Spec.Containers[1], gpushareFabricEnv)
-			if tc.fabric && (e == nil || e.Value != "1") {
-				t.Errorf("%s = %+v, want 1", gpushareFabricEnv, e)
-			}
-			if !tc.fabric && e != nil {
-				t.Errorf("%s = %q, want unset", gpushareFabricEnv, e.Value)
-			}
-			if e := envOf(got.Spec.Containers[0], gpushareFabricEnv); e != nil {
-				t.Errorf("sidecar got %s=%q", gpushareFabricEnv, e.Value)
+			for name, want := range map[string]string{gpushareFabricEnv: tc.fabricEnv, GPUShareFabricReasonEnv: tc.reasonEnv} {
+				var n int
+				var val string
+				for _, e := range got.Spec.Containers[1].Env {
+					if e.Name == name {
+						n++
+						val = e.Value
+					}
+				}
+				if want == "" && n != 0 || want != "" && (n != 1 || val != want) {
+					t.Errorf("%s: %d value(s), last %q; want %q once (\"\" unset)", name, n, val, want)
+				}
+				if e := envOf(got.Spec.Containers[0], name); e != nil {
+					t.Errorf("sidecar got %s=%q", name, e.Value)
+				}
 			}
 		})
 	}
@@ -472,6 +502,9 @@ func TestGPUShareMode_SinglePodIMEXClaimKeepsFabric(t *testing.T) {
 	}
 	if e := envOf(got.Spec.Containers[1], gpushareFabricEnv); e == nil || e.Value != "1" {
 		t.Errorf("%s = %+v, want 1: hiding fabric hangs the engine", gpushareFabricEnv, e)
+	}
+	if e := envOf(got.Spec.Containers[1], GPUShareFabricReasonEnv); e == nil || e.Value != GPUShareFabricReasonIMEXClaim {
+		t.Errorf("%s = %+v, want %s: the agent must not read the pod as spanning nodes", GPUShareFabricReasonEnv, e, GPUShareFabricReasonIMEXClaim)
 	}
 	if why := EngineSpansPods(got); why != "" {
 		t.Errorf("EngineSpansPods = %q for a one-pod engine with a claim", why)

@@ -39,6 +39,23 @@ const (
 	// that memory as fabric handles, which a multi-node suspend can
 	// re-establish (see the agent's group checkpoint).
 	GPUShareFabricAnnotation = "nvsnap.io/gpushare-fabric"
+	// GPUShareFabricReasonEnv says why the webhook set
+	// NVSNAP_GPUSHARE_FABRIC=1 in a container: one of the
+	// GPUShareFabricReason values. The agent reads it to tell fabric kept
+	// for a pod's IMEX channel from fabric for an engine that spans nodes
+	// (nixl-pause). It is set only beside the webhook's own fabric value: a
+	// container that sets NVSNAP_GPUSHARE_FABRIC itself gets no reason, one
+	// that sets this variable keeps its own, and a process with fabric on
+	// and no reason counts as spanning nodes.
+	GPUShareFabricReasonEnv = "NVSNAP_GPUSHARE_FABRIC_REASON"
+	// GPUShareFabricReasonSpansPods: the engine spans pods (a multi-node
+	// flag, a group of more than one pod).
+	GPUShareFabricReasonSpansPods = "spans-pods"
+	// GPUShareFabricReasonAnnotation: nvsnap.io/gpushare-fabric "true".
+	GPUShareFabricReasonAnnotation = "annotation"
+	// GPUShareFabricReasonIMEXClaim: only a DRA resource claim, which may
+	// grant an IMEX channel (imexClaims); the engine runs in one pod.
+	GPUShareFabricReasonIMEXClaim = "imex-claim"
 	// GPUShareIBVAnnotation ("true") sets NCCL_IBVERBS_LIB to
 	// libnvsnap_ibv.so in each GPU container that gets the gpushare library
 	// (nvsnap.io/gpushare, gpusharePatches) and does not set that variable
@@ -151,36 +168,43 @@ func (m *Mutator) nixlPauseWanted(pod *corev1.Pod) bool {
 //
 // nvsnap.io/gpushare-fabric set either way wins.
 func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fabric bool) {
+	wanted, reason := m.gpushareModeReason(ctx, pod)
+	return wanted, reason != ""
+}
+
+// gpushareModeReason is gpushareMode with why fabric is on (a
+// GPUShareFabricReason value), or "" when it is off.
+func (m *Mutator) gpushareModeReason(ctx context.Context, pod *corev1.Pod) (wanted bool, fabricReason string) {
 	switch pod.Annotations[GPUShareAnnotation] {
 	case "true":
 		wanted = true
 	case "false":
-		return false, false
+		return false, ""
 	default:
 		// A pod that runs to completion (a Job's, an NVCF task's) is never
 		// captured: the library would only add risk to it.
 		wanted = m.GPUShareByDefault && !runsToCompletion(pod)
 	}
 	if !wanted {
-		return false, false
+		return false, ""
 	}
 	switch pod.Annotations[GPUShareFabricAnnotation] {
 	case "true":
-		return true, true
+		return true, GPUShareFabricReasonAnnotation
 	case "false":
-		return true, false
+		return true, ""
 	}
 	if flag := multiNodeFlag(pod); flag != "" || m.groupSize(ctx, pod) > 1 {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("flag", flag).
 			Info("gpushare: the engine spans pods; sharing its GPU memory over multi-node NVLink (fabric)")
-		return true, true
+		return true, GPUShareFabricReasonSpansPods
 	}
 	if claims := imexClaims(pod); len(claims) > 0 {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("claims", strings.Join(claims, ",")).
 			Info("gpushare: the pod has DRA resource claims, which may grant an IMEX channel; keeping CUDA fabric handle support (fabric)")
-		return true, true
+		return true, GPUShareFabricReasonIMEXClaim
 	}
-	return true, false
+	return true, ""
 }
 
 // imexClaims names the pod's DRA resource claims (spec.resourceClaims),
@@ -398,7 +422,7 @@ func multiNodeEngineArg(args []string) string {
 // gpusharePatches places the library and the store into every container of
 // an opted-in pod that requests GPUs.
 func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
-	wanted, fabric := m.gpushareMode(ctx, pod)
+	wanted, fabricReason := m.gpushareModeReason(ctx, pod)
 	if !wanted {
 		return nil
 	}
@@ -509,8 +533,13 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 		uid := corev1.EnvVar{Name: gpusharePodUIDEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}
 		vars := []corev1.EnvVar{uid, preloads[i]}
 		// A value the pod sets itself wins: it may switch fabric sharing off.
-		if fabric && !hasEnv(c, gpushareFabricEnv) {
+		// The reason goes only beside the webhook's own value, and never
+		// over one the container sets.
+		if fabricReason != "" && !hasEnv(c, gpushareFabricEnv) {
 			vars = append(vars, corev1.EnvVar{Name: gpushareFabricEnv, Value: "1"})
+			if !hasEnv(c, GPUShareFabricReasonEnv) {
+				vars = append(vars, corev1.EnvVar{Name: GPUShareFabricReasonEnv, Value: fabricReason})
+			}
 		}
 		// NCCL's own choice of verbs library wins: then its RDMA state stays
 		// as before, and a capture of the pod is refused. A choice an envFrom

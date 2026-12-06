@@ -67,24 +67,6 @@ func gpushareNIXLSupported(toolText string) bool {
 	return strings.Contains(toolText, "nixl-pause") && strings.Contains(toolText, "nixl-resume")
 }
 
-// procEnvSet reports whether any of the processes pids (host numbering
-// under procBase) has key=value in its environment. A process that cannot
-// be read counts as not.
-func procEnvSet(procBase string, pids []int, key, value string) bool {
-	for _, pid := range pids {
-		env, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
-		if err != nil {
-			continue
-		}
-		for _, kv := range bytes.Split(env, []byte{0}) {
-			if k, v, ok := bytes.Cut(kv, []byte("=")); ok && string(k) == key && string(v) == value {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // gpushareNIXL runs nixl-pause or nixl-resume on pids (namespace pids)
 // through the tool in the container whose init is hostPID; nixl-resume
 // with host passes it as the address decode engines reach this one at. A
@@ -356,12 +338,53 @@ func nixlGPUProcesses(procBase string, sessionHostPID int) map[int]bool {
 // pods its engine spans (LeaderWorkerSet, Grove).
 var groupSizeEnvs = []string{"LWS_GROUP_SIZE", "GROVE_PCSG_TEMPLATE_NUM_PODS"}
 
+// fabricSpansNodes says why one of pids (host numbering) runs with gpushare
+// fabric on (fabricEnv=1) for an engine that may span nodes, or "". The
+// webhook says why it turned fabric on (webhook.GPUShareFabricReasonEnv):
+// fabric kept only for a pod's IMEX channel
+// (webhook.GPUShareFabricReasonIMEXClaim) is not an engine spanning nodes.
+// Any other reason, or none (a pod an older webhook admitted, or one that
+// set fabric itself), counts as spanning nodes. Each process is read on
+// its own: its fabric value and its reason come from its environ.
+func fabricSpansNodes(procBase string, pids []int) string {
+	for _, pid := range pids {
+		env, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
+		if err != nil {
+			continue
+		}
+		var fabric bool
+		var reason string
+		for _, kv := range bytes.Split(env, []byte{0}) {
+			k, v, ok := bytes.Cut(kv, []byte("="))
+			if !ok {
+				continue
+			}
+			switch string(k) {
+			case fabricEnv:
+				fabric = string(v) == "1"
+			case webhook.GPUShareFabricReasonEnv:
+				reason = string(v)
+			}
+		}
+		if !fabric || reason == webhook.GPUShareFabricReasonIMEXClaim {
+			continue
+		}
+		if reason == "" {
+			return "the pod shares its GPU memory across nodes (" + fabricEnv + "=1)"
+		}
+		return "the pod shares its GPU memory across nodes (" + fabricEnv + "=1, " + webhook.GPUShareFabricReasonEnv + "=" + reason + ")"
+	}
+	return ""
+}
+
 // nixlSpansNodes says why the engine of the container whose processes are
 // pids (host numbering) spans nodes, or "" when nothing says it does: in a
 // session (fabricSession, a group capture of the instance), its GPU ranks
 // run on more than one node (rankNodes, from the session's driver; 0, a
 // driver that does not say, counts as more than one); or any of the
-// container's processes carries the fabric marker, a group size above one,
+// container's processes carries the fabric marker for an engine that may
+// span nodes (fabricSpansNodes: not one kept only for an IMEX claim), a
+// group size above one,
 // or a multi-node engine flag on its command line. A session alone does
 // not: one GPU rank with its companions (etcd, NATS, a frontend) is
 // captured in one. Any process counts, since a
@@ -374,8 +397,8 @@ func nixlSpansNodes(procBase string, pids []int, fabricSession string, rankNodes
 		}
 		return fmt.Sprintf("its GPU ranks run on %d nodes", rankNodes)
 	}
-	if procEnvSet(procBase, pids, fabricEnv, "1") {
-		return "the pod shares its GPU memory across nodes (" + fabricEnv + "=1)"
+	if why := fabricSpansNodes(procBase, pids); why != "" {
+		return why
 	}
 	for _, pid := range pids {
 		env, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
