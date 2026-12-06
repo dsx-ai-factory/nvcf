@@ -1493,7 +1493,7 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 		if s == nil {
 			continue
 		}
-		if (webhook.NamesOwnInstance(s) != "" || webhook.ImplicitDynamoNamespace(s)) && s.Namespace != d[identityNamespaceKey] {
+		if (webhook.NamesOwnInstance(s) != "" || webhook.ImplicitDynamoNamespace(s) || webhook.DynamoNamespaceNamesPod(s) != "") && s.Namespace != d[identityNamespaceKey] {
 			return nil, refuseIdentity(identityRefusedError, errors.New("the identity was captured in another namespace, which the worker names in its configuration"))
 		}
 	}

@@ -4,7 +4,6 @@
 package webhook
 
 import (
-	"regexp"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,7 +25,7 @@ func NamesOwnInstance(pod *corev1.Pod) string {
 	// As a whole name or a part of one (<namespace>-<name>, <name>.<namespace>).
 	// A short namespace may match an unrelated word; the pod then only
 	// starts from the caches.
-	token := regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(pod.Namespace) + `([^a-z0-9]|$)`)
+	token := namespaceToken(pod.Namespace)
 	for _, c := range pod.Spec.Containers {
 		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
 			continue

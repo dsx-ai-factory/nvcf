@@ -55,7 +55,8 @@ func TestDynamoNamespace(t *testing.T) {
 		{"--namespace=", append(dynamo, "--namespace=cli"), nil, "cli", false, true},
 		{"--endpoint wins over --namespace", append(dynamo, "--namespace", "cli", "--endpoint", "dyn://ep.backend.generate"), nil, "ep", false, true},
 		{"DYN_ENDPOINT", dynamo, []corev1.EnvVar{{Name: "DYN_ENDPOINT", Value: "dyn://ep.backend.generate"}}, "ep", false, true},
-		{"DYN_NAMESPACE by reference: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_NAMESPACE", ValueFrom: ref}}, "", false, false},
+		{"DYN_NAMESPACE from the pod's namespace: implicit", dynamo, []corev1.EnvVar{{Name: "DYN_NAMESPACE", ValueFrom: ref}}, "fn", true, true},
+		{"DYN_NAMESPACE from a ConfigMap: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_NAMESPACE", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "ns"}}}}, "", false, false},
 		{"DYN_ENDPOINT by reference: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_ENDPOINT", ValueFrom: ref}}, "", false, false},
 		{"empty DYN_NAMESPACE: unknown", dynamo, []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: ""}}, "", false, false},
 		{"malformed endpoint: unknown", append(dynamo, "--endpoint", "backend.generate"), nil, "", false, false},
@@ -183,6 +184,53 @@ func TestCRIUGroupRestore_PodNamespaceReferenceIdentityOnlyThere(t *testing.T) {
 			c.Args = []string{"--namespace", "$(POD_NAMESPACE)", "--model", "/m"}
 			c.Env = []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref},
 				{Name: "NATS_SERVER", Value: "nats://mini-service-nats:4222"}, {Name: "ETCD_ENDPOINTS", Value: "mini-service-etcd:2379"}}
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, pod, patches)
+			if admitted := got.Annotations[CRIURestoreAnnotation] != ""; admitted != tc.admitted {
+				t.Fatalf("admitted %v; want %v", admitted, tc.admitted)
+			}
+		})
+	}
+}
+
+// With a fixed Dynamo namespace configured, admission lets an identity
+// capture restore into another namespace only when the profile rewrites
+// the worker's Dynamo namespace: a literal DYN_NAMESPACE, the worker not
+// keeping its own. A namespace from --namespace (literal or by reference),
+// from a DYN_NAMESPACE by reference, or kept, is not rewritten: the
+// restored worker would register under its source namespace, so it is
+// refused.
+func TestCRIUGroupRestore_FixedNamespaceShortcutOnlyWhenRewritten(t *testing.T) {
+	ref := &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}
+	plane := []corev1.EnvVar{{Name: "NATS_SERVER", Value: "nats://mini-service-nats:4222"}, {Name: "ETCD_ENDPOINTS", Value: "mini-service-etcd:2379"},
+		{Name: "DYN_DISCOVERY_BACKEND", Value: "etcd"}}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		env      []corev1.EnvVar
+		keeps    bool
+		admitted bool
+	}{
+		{"--namespace $(POD_NAMESPACE)", []string{"--namespace", "$(POD_NAMESPACE)"}, []corev1.EnvVar{{Name: "POD_NAMESPACE", ValueFrom: ref}}, false, false},
+		{"--namespace naming the pod's namespace", []string{"--namespace", "fn"}, nil, false, false},
+		{"--namespace over a literal DYN_NAMESPACE", []string{"--namespace", "fn"}, []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "fn"}}, false, false},
+		{"DYN_NAMESPACE from the pod's namespace", nil, []corev1.EnvVar{{Name: "DYN_NAMESPACE", ValueFrom: ref}}, false, false},
+		{"literal DYN_NAMESPACE the worker keeps", nil, []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "fn"}}, true, false},
+		{"literal DYN_NAMESPACE, rewritten", nil, []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "fn"}}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1"}, Nodes: []string{"n0", "n1"}, IdentityNamespace: "fn-other"}
+			m, _ := groupMutator(t, g, "")
+			m.DynamoNamespace, m.CaptureCandidate = "nvcf-nvsnap", criuCandidates
+			m.KeepsDynamoNamespace = func(*corev1.Pod) bool { return tc.keeps }
+			pod := lwsRank("0")
+			c := &pod.Spec.Containers[0]
+			c.Command = []string{"python3", "-m", "dynamo.trtllm"}
+			c.Args = append(append([]string{}, tc.args...), "--model", "/m")
+			c.Env = append(append([]corev1.EnvVar{}, tc.env...), plane...)
 			patches, err := m.Mutate(context.Background(), pod)
 			if err != nil {
 				t.Fatal(err)

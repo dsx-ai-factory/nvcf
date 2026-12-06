@@ -60,9 +60,30 @@ func DynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, ok bool) 
 	return ns, ok
 }
 
-// dynamoNamespace is DynamoNamespace; implicit reports the pod's
-// namespace taken because nothing names one.
+// Where a container's Dynamo namespace comes from (dynamoNamespaceFrom).
+// Only a literal DYN_NAMESPACE is one the fixed-namespace profile rewrites
+// (dynamoNamespacePatches).
+const (
+	fromEndpointFlag  = "--endpoint"
+	fromEndpointEnv   = dynEndpointEnv
+	fromNamespaceFlag = "--namespace"
+	fromNamespaceEnv  = dynNamespaceEnv
+	// fromNamespaceRef: DYN_NAMESPACE from the pod's namespace field.
+	fromNamespaceRef = dynNamespaceEnv + " (from metadata.namespace)"
+	fromModule       = "the Dynamo module"
+)
+
+// dynamoNamespace is DynamoNamespace; implicit reports a namespace that
+// holds the pod's own, taken because nothing names one or through a
+// reference to the pod's namespace.
 func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit, ok bool) {
+	ns, implicit, ok, _ = dynamoNamespaceFrom(pod, c)
+	return ns, implicit, ok
+}
+
+// dynamoNamespaceFrom is dynamoNamespace with the source of the namespace
+// (from*), "" when not ok.
+func dynamoNamespaceFrom(pod *corev1.Pod, c *corev1.Container) (ns string, implicit, ok bool, from string) {
 	var words []string
 	for _, a := range containerArgv(c) {
 		words = append(words, strings.Fields(a)...)
@@ -90,45 +111,104 @@ func dynamoNamespace(pod *corev1.Pod, c *corev1.Container) (ns string, implicit,
 	// expansion of its $(VAR) references: implicit when it holds the pod's
 	// namespace through one, unknown (not ok) when a reference cannot be
 	// read.
-	named := func(v string) (string, bool, bool) {
+	named := func(v, from string) (string, bool, bool, string) {
 		x, dynamic, known := expandKubeRefs(pod, c, v)
 		if !known || x == "" {
-			return "", false, false
+			return "", false, false, ""
 		}
-		return x, dynamic && strings.Contains(x, pod.Namespace), true
+		return x, dynamic && strings.Contains(x, pod.Namespace), true, from
 	}
 	ep, set := flag("--endpoint")
+	epFrom := fromEndpointFlag
 	if !set {
 		v, present, literal := env(dynEndpointEnv)
 		if present && !literal {
-			return "", false, false
+			return "", false, false, ""
 		}
-		ep, set = v, present && v != ""
+		ep, set, epFrom = v, present && v != "", fromEndpointEnv
 	}
 	if set {
 		x, dynamic, known := expandKubeRefs(pod, c, ep)
 		rest, found := strings.CutPrefix(x, "dyn://")
 		parts := strings.Split(rest, ".")
 		if !known || !found || len(parts) != 3 || parts[0] == "" {
-			return "", false, false
+			return "", false, false, ""
 		}
-		return parts[0], dynamic && strings.Contains(parts[0], pod.Namespace), true
+		return parts[0], dynamic && strings.Contains(parts[0], pod.Namespace), true, epFrom
 	}
 	if v, set := flag("--namespace"); set {
-		return named(v)
+		return named(v, fromNamespaceFlag)
 	}
 	if v, present, literal := env(dynNamespaceEnv); present {
 		if !literal {
-			return "", false, false
+			// From the pod's namespace field: the pod's namespace, as a
+			// $(VAR) reference to it is. Any other reference is unknown.
+			if podNamespaceRef(c, dynNamespaceEnv) && pod.Namespace != "" {
+				return pod.Namespace, true, true, fromNamespaceRef
+			}
+			return "", false, false, ""
 		}
-		return named(v)
+		return named(v, fromNamespaceEnv)
 	}
 	for i := 0; i+1 < len(words); i++ {
 		if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) {
-			return pod.Namespace, true, pod.Namespace != ""
+			if pod.Namespace == "" {
+				return "", false, false, ""
+			}
+			return pod.Namespace, true, true, fromModule
 		}
 	}
-	return "", false, false
+	return "", false, false, ""
+}
+
+// podNamespaceRef reports whether c's env variable name (its last
+// definition, as kubelet takes it) is the pod's namespace field.
+func podNamespaceRef(c *corev1.Container, name string) bool {
+	var e *corev1.EnvVar
+	for i := range c.Env {
+		if c.Env[i].Name == name {
+			e = &c.Env[i]
+		}
+	}
+	return e != nil && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.namespace"
+}
+
+// DynamoNamespaceNamesPod returns where a GPU container of pod names a
+// Dynamo namespace that holds its pod's namespace as a word, other than a
+// literal DYN_NAMESPACE (NamesOwnInstance's) or none at all
+// (ImplicitDynamoNamespace): --namespace, --endpoint, DYN_ENDPOINT, or a
+// DYN_NAMESPACE from the pod's namespace field. "" for none. The restored
+// process keeps that name, and no admission rewrite reaches it.
+func DynamoNamespaceNamesPod(pod *corev1.Pod) string {
+	if pod.Namespace == "" {
+		return ""
+	}
+	token := namespaceToken(pod.Namespace)
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if _, gpu := c.Resources.Limits["nvidia.com/gpu"]; !gpu {
+			continue
+		}
+		ns, _, ok, from := dynamoNamespaceFrom(pod, c)
+		if ok && from != fromNamespaceEnv && from != fromModule && token.MatchString(ns) {
+			return from
+		}
+	}
+	return ""
+}
+
+// dynamoNamespaceRewritten reports whether every container of pod that
+// registers under a Dynamo namespace takes it from a literal DYN_NAMESPACE,
+// the one source the fixed-namespace profile rewrites: --endpoint,
+// DYN_ENDPOINT and --namespace win over it and are not rewritten, nor is a
+// DYN_NAMESPACE by reference or a namespace taken from the pod's.
+func dynamoNamespaceRewritten(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		if _, _, ok, from := dynamoNamespaceFrom(pod, &pod.Spec.Containers[i]); ok && from != fromNamespaceEnv {
+			return false
+		}
+	}
+	return true
 }
 
 // expandKubeRefs expands the $(VAR) references of v from container c's
@@ -345,14 +425,22 @@ func (m *Mutator) dynamoNamespacePatches(ctx context.Context, pod *corev1.Pod) [
 // the fixed Dynamo namespace, and that etcd is captured and restored with
 // it as a companion. A component that registers as Kubernetes objects in
 // its namespace cannot follow a restore into another namespace.
+//
+// Only when the profile rewrites the component's Dynamo namespace: a
+// component that keeps its own (KeepsDynamoNamespace) is not rewritten.
 func (m *Mutator) dynamoRestorable(pod *corev1.Pod) bool {
+	if m.KeepsDynamoNamespace != nil && m.KeepsDynamoNamespace(pod) {
+		return false
+	}
 	return DynamoRestorable(pod, m.DynamoNamespace)
 }
 
 // DynamoRestorable is dynamoRestorable for the fixed Dynamo namespace
-// fixed.
+// fixed. Its every Dynamo namespace must be one the profile rewrites to
+// fixed (a literal DYN_NAMESPACE): one from --namespace, an endpoint, a
+// reference or the pod's own namespace stays what it was captured with.
 func DynamoRestorable(pod *corev1.Pod, fixed string) bool {
-	return fixed != "" && dynamoComponent(pod) && DynamoDiscovery(pod) == "etcd" && instanceLocalEndpoints(pod)
+	return fixed != "" && dynamoComponent(pod) && dynamoNamespaceRewritten(pod) && DynamoDiscovery(pod) == "etcd" && instanceLocalEndpoints(pod)
 }
 
 // DynamoComponent reports a pod with a container that registers under a
