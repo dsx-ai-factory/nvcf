@@ -649,13 +649,14 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			data["state"], data["size"] = "complete", "1"
+			data["state"], data["size"], data["checkpoint.0"] = "complete", "1", "abc__20261008-101010"
 			pod := containerModeRank("sr-1", "fn-0", "u1", "10.0.1.5")
 			pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
 			pod.Status.Phase = corev1.PodRunning
 			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
 			dyn := fakeDyn()
 			a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
+			a.config.CheckpointDir = t.TempDir()
 			registeredDuring := true
 			prev := restoreForRequest
 			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
@@ -680,7 +681,45 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 			if marked := p.Annotations[webhook.CRIURestoredAnnotation] != ""; marked && gerr != nil {
 				t.Error("the pod was marked restored with no registration written")
 			}
+			// Restored, on the first try or the retry: the restore is
+			// recorded, so the restored-pod watch sees its engine die and
+			// removes its route.
+			if tc.want {
+				if rec, ok := a.criuRestorer().restoredRecordOf("u1"); !ok || rec.Checkpoint != "abc__20261008-101010" || rec.Container != "main" {
+					t.Errorf("restore record = %+v, %v; want this restore recorded", rec, ok)
+				}
+				cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+				if got := cm.Data[groupRestoredPodsKey]; got != "u1/main" {
+					t.Errorf("group record names restored pods %q, want u1/main", got)
+				}
+			}
 		})
+	}
+}
+
+// A retry that finds the pod restored by an agent that recorded the
+// restore before it restarted keeps that record as it is (a failure
+// recorded there stays recorded).
+func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
+	ctx := context.Background()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	a := &Agent{kubeClient: k8sfake.NewSimpleClientset(pod), log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	c := a.criuRestorer()
+	want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", Failed: true}
+	if err := c.recordRestore("u1", want); err != nil {
+		t.Fatal(err)
+	}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
+	if got, ok := c.restoredRecordOf("u1"); !ok || !got.Failed {
+		t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
 	}
 }
 

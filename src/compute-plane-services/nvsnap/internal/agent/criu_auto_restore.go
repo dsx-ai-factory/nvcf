@@ -349,6 +349,19 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// Restored already (by this agent before a restart, which kept its
 		// record), or a pod that runs its own workload: leave it be.
 		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
+		// Restored by an agent that stopped before it recorded the restore
+		// (its registration is written above): recorded now as the first
+		// try records it, so the restored-pod watch acts on the engine's
+		// death and removes its route (restored_watch.go). A record that
+		// exists is the earlier agent's, kept as it is. The restore's
+		// duration is not known: none is observed.
+		if _, recorded := c.restoredRecordOf(uid); !recorded {
+			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
+			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
+				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
+			}
+			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
+		}
 		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
 		return
 	}
