@@ -368,15 +368,21 @@ func TestConsiderGPUShareFailure_RedactsTheLogTail(t *testing.T) {
 
 func TestRedactSecrets(t *testing.T) {
 	for in, want := range map[string]string{
-		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):                "HF_TOKEN=[REDACTED]",
-		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"):        "NGC_API_KEY=[REDACTED]",
-		`{"password": "hunter2", "user": "me"}`:                                          `{"password": "[REDACTED]", "user": "me"}`,
-		"api-key: s3cr3tvalue":                                                           "api-key: [REDACTED]",
-		"Authorization: Bearer abcdef0123456789":                                         "Authorization: [REDACTED] [REDACTED]",
-		"calling with bearer abcdef0123456789xyz":                                        "calling with bearer [REDACTED]",
-		"fetch https://user:" + fakeSecret("pa55", "word") + "@registry.example.com/v2/": "fetch https://user:[REDACTED]@registry.example.com/v2/",
-		"leaked " + fakeSecret("ghp_", "abcdefghijklmnopqrstuvwxyz0123") + " here":       "leaked [REDACTED] here",
-		"aws " + fakeSecret("AKIA", "ABCDEFGHIJKLMNOP") + " key":                         "aws [REDACTED] key",
+		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):                  "HF_TOKEN=[REDACTED]",
+		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"):          "NGC_API_KEY=[REDACTED]",
+		`{"password": "hunter2", "user": "me"}`:                                            `{"password": "[REDACTED]", "user": "me"}`,
+		"api-key: s3cr3tvalue":                                                             "api-key: [REDACTED]",
+		"Authorization: Bearer abcdef0123456789":                                           "Authorization: [REDACTED] [REDACTED]",
+		"calling with bearer abcdef0123456789xyz":                                          "calling with bearer [REDACTED]",
+		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://user:", redacted, "@registry.example.com/v2/"),
+		// A Cookie header, every cookie in it.
+		"Cookie: route=node1; sessionid=opaque-session-value": "Cookie: [REDACTED]",
+		"set-cookie: sid=abc, Path=/; HttpOnly":               "set-cookie: [REDACTED]",
+		// A quoted value whole, spaces and commas in it.
+		`{"api_key": "alpha beta, gamma", "user": "me"}`:                           `{"api_key": "[REDACTED]", "user": "me"}`,
+		`password='one two,three' next`:                                            `password='[REDACTED]' next`,
+		"leaked " + fakeSecret("ghp_", "abcdefghijklmnopqrstuvwxyz0123") + " here": "leaked [REDACTED] here",
+		"aws " + fakeSecret("AKIA", "ABCDEFGHIJKLMNOP") + " key":                   "aws [REDACTED] key",
 		"jwt " + fakeSecret("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"): "jwt [REDACTED]",
 		fakeSecret("-----BEGIN RSA PRIVATE", " KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----\nnext"):                                 "[REDACTED]\nnext",
 		fakeSecret("-----BEGIN PRIVATE", " KEY-----\nMIIEow cut off"):                                                                       "[REDACTED]",
@@ -678,4 +684,176 @@ func TestFailRestored_LoneKeepsRestoreEvidence(t *testing.T) {
 		t.Fatalf("record %v: the failure was not recorded", cm.Data)
 	}
 	checkEvidence(t, "restored pod", cm.Data[groupRestoreEvidenceKey], secret, pod.Name+"/inference")
+}
+
+// serverLogs answers a log read as the API server does: the last
+// TailLines lines of log, then at most LimitBytes bytes of their start.
+func serverLogs(log string) func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+	return func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		lines := strings.SplitAfter(log, "\n")
+		if o.TailLines != nil && int64(len(lines)) > *o.TailLines {
+			lines = lines[int64(len(lines))-*o.TailLines:]
+		}
+		out := strings.Join(lines, "")
+		if o.LimitBytes != nil && int64(len(out)) > *o.LimitBytes {
+			out = out[:*o.LimitBytes]
+		}
+		return []byte(out), nil
+	}
+}
+
+// A 50-line window larger than the read bound keeps its end, where the
+// fatal error is, in the record and in the agent's log.
+func TestRecordLogTail_KeepsTheEndOfALongWindow(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", 200<<10))
+	}
+	b.WriteString("FATAL: CUDA error: an illegal memory access\n")
+	a.podLogs = serverLogs(b.String())
+	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if !strings.HasSuffix(tail.Lines, "FATAL: CUDA error: an illegal memory access") || len(tail.Lines) > gpushareRecordLogMax {
+		t.Errorf("tail of %d bytes ends %q", len(tail.Lines), tail.Lines[max(0, len(tail.Lines)-60):])
+	}
+}
+
+func TestReadTail(t *testing.T) {
+	src := strings.Repeat("a", 100<<10) + "THE END"
+	got, err := readTail(strings.NewReader(src), 1<<10)
+	if err != nil || len(got) != 1<<10 || !strings.HasSuffix(string(got), "THE END") {
+		t.Errorf("readTail = %d bytes ending %q, %v", len(got), got[max(0, len(got)-10):], err)
+	}
+	if got, _ := readTail(strings.NewReader("short"), 1<<10); string(got) != "short" {
+		t.Errorf("readTail = %q", got)
+	}
+}
+
+// A previous run with an empty log and a current run whose read fails
+// leave the current run's error.
+func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		if o.Previous {
+			return nil, nil
+		}
+		return nil, errors.New("container not found")
+	}
+	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if tail.Run != "current" || !strings.Contains(tail.Error, "current run: container not found") {
+		t.Errorf("tail %+v", tail)
+	}
+	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		if o.Previous {
+			return nil, errors.New("previous terminated container not found")
+		}
+		return nil, errors.New("container not found")
+	}
+	tail = a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if !strings.Contains(tail.Error, "previous run: previous terminated container not found") || !strings.Contains(tail.Error, "current run: container not found") {
+		t.Errorf("tail %+v", tail)
+	}
+}
+
+// withBudget sets failureEvidenceBudget for a test.
+func withBudget(t *testing.T, d time.Duration) {
+	t.Helper()
+	saved := failureEvidenceBudget
+	failureEvidenceBudget = d
+	t.Cleanup(func() { failureEvidenceBudget = saved })
+}
+
+// failedMembers marks the GPU container of every pod of the group fixture
+// failed, so each has a log to read.
+func failedMembers(t *testing.T, kc *fake.Clientset) *corev1.Pod {
+	t.Helper()
+	ctx := context.Background()
+	var leader *corev1.Pod
+	for _, name := range []string{"kimi-0", "kimi-1"} {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "engine", RestartCount: 1, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}},
+			{Name: "utils", RestartCount: 1, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2}}},
+		}
+		if p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if name == "kimi-0" {
+			leader = p
+		}
+	}
+	return leader
+}
+
+// Log reads that hang do not hold a failed restore past
+// failureEvidenceBudget: it is recorded with the reads' errors and its
+// pods replaced, so their cold start is not delayed.
+func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
+	withBudget(t, 300*time.Millisecond)
+	c, kc, _ := groupFixture(t)
+	leader := failedMembers(t, kc)
+	c.a.podLogs = func(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t0 := time.Now()
+	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
+	if took := time.Since(t0); took > failureEvidenceBudget+time.Second {
+		t.Errorf("the failed restore took %s, budget %s", took, failureEvidenceBudget)
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
+	}
+	if len(e.LogTails) != gpushareLogTailContainers {
+		t.Fatalf("log tails %+v", e.LogTails)
+	}
+	for _, tail := range e.LogTails {
+		if !strings.Contains(tail.Error, "deadline exceeded") {
+			t.Errorf("tail %+v, want the budget's deadline", tail)
+		}
+	}
+	if left := remainingPods(t, kc); len(left) != 1 {
+		t.Errorf("pods left %v, want the instance's replaced", left)
+	}
+}
+
+// The containers' logs are read in parallel: three slow reads that each
+// fit the budget all fit it together.
+func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
+	withBudget(t, 600*time.Millisecond)
+	c, kc, _ := groupFixture(t)
+	leader := failedMembers(t, kc)
+	c.a.podLogs = func(ctx context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+			return []byte(pod + "/" + o.Container + " ran\n"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
+	}
+	if len(e.LogTails) != gpushareLogTailContainers {
+		t.Fatalf("log tails %+v", e.LogTails)
+	}
+	for _, tail := range e.LogTails {
+		if tail.Error != "" || tail.Lines == "" {
+			t.Errorf("tail %+v, want every log read within the budget", tail)
+		}
+	}
+}
+
+func TestFailureEvidenceBudget(t *testing.T) {
+	if failureEvidenceBudget != 5*time.Second {
+		t.Errorf("budget %s, want 5s", failureEvidenceBudget)
+	}
 }

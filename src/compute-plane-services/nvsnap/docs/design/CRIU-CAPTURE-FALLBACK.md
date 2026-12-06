@@ -129,7 +129,8 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    left out first and only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the
    scheduler's), and `logTails`: the last 50 lines (at most 8 KiB) of each failed container's failed run, the GPU
    container first, at most 3 containers. The previous run is read, or the current one when that is empty; a read
-   that fails leaves its `error` and the record is written anyway. Anything that looks like a secret or a token
+   that fails leaves its `error` and the record is written anyway. All the reads (events and logs, in parallel, and
+   the agent's own log tail in step 2) share one 5 s budget, so a hung read delays the pod's replacement by 5 s at most. Anything that looks like a secret or a token
    (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
    private keys) is replaced by `[REDACTED]` before the lines are cut. When the evidence is still too large, the
    oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go. Captures and
