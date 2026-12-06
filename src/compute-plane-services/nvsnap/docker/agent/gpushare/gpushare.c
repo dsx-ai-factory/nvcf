@@ -4573,7 +4573,7 @@ static void bindop_begin(int m)
 {
     if (m < 0) return;
     while (mcs[m].bindop) {
-        bindop_waits++;
+        __atomic_add_fetch(&bindop_waits, 1, __ATOMIC_SEQ_CST);  /* read without mu by the host test */
         pthread_cond_wait(&bind_cv, &mu);
     }
     mcs[m].bindop = 1;
