@@ -21,6 +21,13 @@ package agent
 // engine events (Kyverno's PolicyViolation) are left out before the event
 // cap: dozens of them per pod pushed out the kubelet's and the
 // scheduler's.
+//
+// Every other failure the group record records keeps the same evidence
+// of its pods (podsFailureEvidence), under its own key: a capture's
+// (captureEvidence), a failed or not-run restore's, a group's or a lone
+// pod's (restoreEvidence), and that of a pod admitted without the library
+// that failed as well (fallbackEvidence). The NvsnapFunction's reason
+// names them (fnstatus).
 
 import (
 	"context"
@@ -37,13 +44,24 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 const (
 	// groupGPUShareEvidenceKey holds the evidence on the group record.
 	groupGPUShareEvidenceKey = "gpushareEvidence"
+	// groupFallbackEvidenceKey holds the evidence of a pod admitted without
+	// the library that failed as one with it did (clearGPUShare).
+	groupFallbackEvidenceKey = "fallbackEvidence"
+	// groupRestoreEvidenceKey holds the evidence of the instance of the
+	// last group restore that failed or did not run (endGroup).
+	groupRestoreEvidenceKey = "restoreEvidence"
+	// groupCaptureEvidenceKey holds the evidence of the instance of a
+	// failed capture (captureFailed).
+	groupCaptureEvidenceKey = "captureEvidence"
 	// gpushareEvidenceMax bounds it (the record is a ConfigMap, at most
 	// 1 MiB in all); the oldest events go first, then log lines.
 	gpushareEvidenceMax = 48 << 10
@@ -225,32 +243,81 @@ func (e gpushareEvidence) encode() string {
 // would have read.
 func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) string {
 	name, t, _ := lastFailure(pod)
-	if name == "" || t == nil || a.kubeClient == nil {
+	if name == "" || t == nil {
 		return ""
 	}
-	var evs []corev1.Event
+	return a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log)
+}
+
+// podsFailureEvidence reads the evidence of a failure of pods, pods[0]
+// leading (a capture's or a restore's instance, or one pod): the lead's
+// GPU container's last failed termination when it has one, its probes and
+// its events, and the log tails of logTargets(pods). "" without a kube
+// client or pods. A read that fails leaves out what it would have read.
+func (a *Agent) podsFailureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) string {
+	if a.kubeClient == nil || len(pods) == 0 || pods[0] == nil {
+		return ""
+	}
+	lead := pods[0]
+	name, t, _ := lastFailure(lead)
+	if name == "" {
+		name = evidenceContainer(lead)
+	}
+	e := newGPUShareEvidence(lead, name, t, a.podEvents(ctx, lead, log))
+	e.LogTails = a.failedLogTails(ctx, lead, logTargets(pods), log)
+	return e.encode()
+}
+
+// withRestoreEvidence is change, keeping a failed restore's evidence on
+// the record when change records the failure ("": none read; an earlier
+// one stays).
+func withRestoreEvidence(evidence string, change func(map[string]string) bool) func(map[string]string) bool {
+	return func(d map[string]string) bool {
+		recorded := change(d)
+		if recorded && evidence != "" {
+			d[groupRestoreEvidenceKey] = evidence
+		}
+		return recorded
+	}
+}
+
+// podEvidence reads the evidence of pod ns/name (podsFailureEvidence),
+// when it is still the pod uid; "" otherwise.
+func (a *Agent) podEvidence(ctx context.Context, ns, name string, uid types.UID, log *logrus.Entry) string {
+	if a.kubeClient == nil {
+		return ""
+	}
+	gctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	p, err := a.kubeClient.CoreV1().Pods(ns).Get(gctx, name, metav1.GetOptions{})
+	cancel()
+	if err != nil || p.UID != uid {
+		log.WithError(err).Info("cannot read the failed pod; its evidence is not kept")
+		return ""
+	}
+	return a.podsFailureEvidence(ctx, []*corev1.Pod{p}, log)
+}
+
+// podEvents lists pod's events; none when they cannot be read.
+func (a *Agent) podEvents(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) []corev1.Event {
 	ectx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	defer cancel()
 	ectx, span := tracing.Tracer().Start(ectx, "gpushare.evidence.events", trace.WithSpanKind(trace.SpanKindClient))
+	defer span.End()
 	list, err := a.kubeClient.CoreV1().Events(pod.Namespace).List(ectx, metav1.ListOptions{FieldSelector: "involvedObject.uid=" + string(pod.UID)})
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "list the pod's events")
+		log.WithError(err).Info("cannot read the failed pod's events; its evidence goes without them")
+		return nil
 	}
-	span.End()
-	cancel()
-	if err != nil {
-		log.WithError(err).Info("gpushare: cannot read the failed pod's events; its evidence goes without them")
-	} else {
-		evs = list.Items
-	}
-	e := newGPUShareEvidence(pod, name, t, evs)
-	e.LogTails = a.failedLogTails(ctx, pod, failedContainers(pod, name), log)
-	return e.encode()
+	return list.Items
 }
 
 // containerLogTail is the end of one container's failed run's log, its
 // secrets redacted; or why it could not be read.
 type containerLogTail struct {
+	// Pod names the container's pod when it is not the evidence's.
+	Pod       string `json:"pod,omitempty"`
 	Container string `json:"container"`
 	// Run is the run read: "previous" or "current".
 	Run   string `json:"run,omitempty"`
@@ -258,37 +325,90 @@ type containerLogTail struct {
 	Error string `json:"error,omitempty"`
 }
 
-// failedContainers is gpu, then the pod's other containers whose last or
-// current run failed, at most gpushareLogTailContainers in all.
-func failedContainers(pod *corev1.Pod, gpu string) []string {
-	failed := func(t *corev1.ContainerStateTerminated) bool { return t != nil && (t.ExitCode != 0 || t.Signal != 0) }
-	names := []string{gpu}
-	for i := range pod.Status.ContainerStatuses {
-		cs := &pod.Status.ContainerStatuses[i]
-		if len(names) >= gpushareLogTailContainers {
-			break
-		}
-		if cs.Name != gpu && (failed(cs.State.Terminated) || failed(cs.LastTerminationState.Terminated)) {
-			names = append(names, cs.Name)
-		}
-	}
-	return names
+// logTarget is a container whose log the evidence keeps.
+type logTarget struct {
+	pod       *corev1.Pod
+	container string
 }
 
-// failedLogTails reads the end of each of containers' failed runs' logs,
-// all reads within gpushareRecordLogsTimeout. A read that fails leaves its
+// failedRun is whether t is a failed termination.
+func failedRun(t *corev1.ContainerStateTerminated) bool {
+	return t != nil && (t.ExitCode != 0 || t.Signal != 0)
+}
+
+// containerFailed is whether pod's container name has failed, in its last
+// run or its current one.
+func containerFailed(pod *corev1.Pod, name string) bool {
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == name {
+			return failedRun(cs.State.Terminated) || failedRun(cs.LastTerminationState.Terminated)
+		}
+	}
+	return false
+}
+
+// evidenceContainer is the container of pod whose log tells why it
+// failed: its GPU container, else the one a restore restores into.
+func evidenceContainer(pod *corev1.Pod) string {
+	if c := gpuContainer(pod); c != "" {
+		return c
+	}
+	return pod.Annotations[webhook.CRIURestoreContainerAnnotation]
+}
+
+// logTargets are the containers of pods (pods[0] leading) whose logs the
+// evidence keeps, at most gpushareLogTailContainers, in this order: the
+// lead's evidenceContainer; the other pods' that failed; the lead's other
+// failed containers; the other pods' evidenceContainer.
+func logTargets(pods []*corev1.Pod) []logTarget {
+	var out []logTarget
+	seen := map[string]bool{}
+	add := func(p *corev1.Pod, c string) {
+		k := p.Namespace + "/" + p.Name + "/" + c
+		if c == "" || seen[k] || len(out) >= gpushareLogTailContainers {
+			return
+		}
+		seen[k] = true
+		out = append(out, logTarget{p, c})
+	}
+	lead := pods[0]
+	add(lead, evidenceContainer(lead))
+	for _, p := range pods[1:] {
+		if p != nil && containerFailed(p, evidenceContainer(p)) {
+			add(p, evidenceContainer(p))
+		}
+	}
+	for i := range lead.Status.ContainerStatuses {
+		if n := lead.Status.ContainerStatuses[i].Name; containerFailed(lead, n) {
+			add(lead, n)
+		}
+	}
+	for _, p := range pods[1:] {
+		if p != nil {
+			add(p, evidenceContainer(p))
+		}
+	}
+	return out
+}
+
+// failedLogTails reads the end of each target's failed run's log, all
+// reads within gpushareRecordLogsTimeout. A read that fails leaves its
 // error in place of the lines; the evidence is kept without them.
-func (a *Agent) failedLogTails(ctx context.Context, pod *corev1.Pod, containers []string, log *logrus.Entry) []containerLogTail {
+func (a *Agent) failedLogTails(ctx context.Context, lead *corev1.Pod, targets []logTarget, log *logrus.Entry) []containerLogTail {
 	lctx, cancel := context.WithTimeout(ctx, gpushareRecordLogsTimeout)
 	defer cancel()
 	lctx, span := tracing.Tracer().Start(lctx, "gpushare.evidence.record_log_tails", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	var tails []containerLogTail
-	for _, c := range containers {
-		tail := a.recordLogTail(lctx, pod, c)
+	for _, tg := range targets {
+		tail := a.recordLogTail(lctx, tg.pod, tg.container)
+		if tg.pod.Namespace != lead.Namespace || tg.pod.Name != lead.Name {
+			tail.Pod = tg.pod.Name
+		}
 		if tail.Error != "" {
 			span.SetStatus(codes.Error, "read a failed run's log")
-			log.WithField("container", c).WithField("error", tail.Error).Info("gpushare: cannot read a failed run's log; the record keeps its evidence without it")
+			log.WithFields(logrus.Fields{"pod": tg.pod.Namespace + "/" + tg.pod.Name, "container": tg.container, "error": tail.Error}).
+				Info("cannot read a failed run's log; the record keeps its evidence without it")
 		}
 		tails = append(tails, tail)
 	}

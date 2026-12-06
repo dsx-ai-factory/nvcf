@@ -132,7 +132,9 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    that fails leaves its `error` and the record is written anyway. Anything that looks like a secret or a token
    (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
    private keys) is replaced by `[REDACTED]` before the lines are cut. When the evidence is still too large, the
-   oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go;
+   oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go. Captures and
+   restores that fail keep the same evidence of their instance (`captureEvidence`, `restoreEvidence`; see the
+   runbook's "Failure evidence on the record");
 2. before it deletes the pod, logs the end of the failed run's log (200 lines, 16 KiB, redacted the same way) in its
    own log;
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
@@ -141,6 +143,8 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 - A workload that fails for its own reason is also marked. When a pod of a marked configuration, admitted without the
   library, fails twice the same way, the mark is cleared and the next pod gets the library again. This also undoes a
   wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
+  The record then also keeps that pod's evidence as `fallbackEvidence` (same shape and bounds as `gpushareEvidence`),
+  beside the mark's.
 - The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 
