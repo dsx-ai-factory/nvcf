@@ -24,8 +24,8 @@ events associated with each instance, see [Event Ledger](./event-ledger.md).
 
 ## What Happens During Creation and Deployment
 
-Creating a function records it and checks that its image exists. It does not
-start any instances.
+Creating a function records it and checks that its container image or Helm
+chart exists. It does not start any instances.
 
 ```mermaid
 sequenceDiagram
@@ -105,9 +105,9 @@ sequenceDiagram
         SIS-->>API: instance states
         alt every specification meets its minimum instance count
             API->>DB: DEPLOYING to ACTIVE
-        else instances reported but the minimum is not met
+        else at least the minimum number of instances reported, but a specification is below its minimum
             API->>DB: DEPLOYING to ERROR
-        else instances still starting
+        else fewer instances than the minimum have reported so far
             Note over API: stays DEPLOYING, may request more instances
         end
     end
