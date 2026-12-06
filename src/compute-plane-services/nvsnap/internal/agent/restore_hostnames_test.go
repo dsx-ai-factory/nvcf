@@ -46,14 +46,29 @@ func TestCapturedHostNames_ReadsTheContainersHostsFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte(kubeletHosts), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := capturedHostNames(base, 42, "10.245.21.34"); len(got) != 2 {
-		t.Errorf("names = %v, want 2", got)
+	if got, err := capturedHostNames(base, 42, "10.245.21.34"); err != nil || len(got) != 2 {
+		t.Errorf("names = %v (%v), want 2", got, err)
 	}
-	if got := capturedHostNames(base, 42, ""); got != nil {
-		t.Errorf("no pod address: %v, want none", got)
+	if got, err := capturedHostNames(base, 42, ""); err != nil || got != nil {
+		t.Errorf("no pod address: %v (%v), want none", got, err)
 	}
-	if got := capturedHostNames(base, 43, "10.245.21.34"); got != nil {
-		t.Errorf("no hosts file: %v, want none", got)
+	// An unreadable file is not a pod without names.
+	if got, err := capturedHostNames(base, 43, "10.245.21.34"); err == nil {
+		t.Errorf("no hosts file: %v, want an error", got)
+	}
+	// kubelet writes a line for the pod's address into every pod-network
+	// pod's file: none for the captured address is a capture that cannot
+	// say what the pod's names are, not a pod without names.
+	if got, err := capturedHostNames(base, 42, "10.245.99.9"); err == nil {
+		t.Errorf("kubelet's file without the pod's line: %v, want an error", got)
+	}
+	// A host-network pod's file is the node's: no line of its own.
+	hostNet := "# Kubernetes-managed hosts file (host network).\n127.0.0.1 localhost\n"
+	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte(hostNet), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := capturedHostNames(base, 42, "10.245.21.34"); err != nil || got != nil {
+		t.Errorf("host network: %v (%v), want none", got, err)
 	}
 }
 
@@ -61,7 +76,7 @@ func TestGroupHostAliases(t *testing.T) {
 	names := [][]string{
 		{"ldr-0.dsv-0.a.svc.cluster.local", "ldr-0"},
 		{"wkr-0.dsv-0.a.svc.cluster.local", "wkr-0"},
-		nil, // a companion without a subdomain has no names
+		{"cmp-0"}, // a companion without a subdomain: its hostname alone
 	}
 	got, err := groupHostAliases(names, []string{"10.0.0.2", "10.0.0.1", "10.0.0.3"})
 	if err != nil {
@@ -70,6 +85,7 @@ func TestGroupHostAliases(t *testing.T) {
 	want := []hostAlias{
 		{IP: "10.0.0.1", Names: []string{"wkr-0.dsv-0.a.svc.cluster.local", "wkr-0"}},
 		{IP: "10.0.0.2", Names: []string{"ldr-0.dsv-0.a.svc.cluster.local", "ldr-0"}},
+		{IP: "10.0.0.3", Names: []string{"cmp-0"}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("aliases = %v, want %v", got, want)
@@ -86,6 +102,12 @@ func TestGroupHostAliases(t *testing.T) {
 	}
 	if got, err := groupHostAliases([][]string{nil, nil}, []string{"10.0.0.1", "10.0.0.2"}); err != nil || got != nil {
 		t.Errorf("no names: %v, %v; want none", got, err)
+	}
+	// A member without names beside members with them (its line missing at
+	// capture): its name would still resolve to the captured pod. Refused,
+	// never restored without its alias.
+	if got, err := groupHostAliases([][]string{nil, {"wkr-0"}}, []string{"10.0.0.1", "10.0.0.2"}); err == nil {
+		t.Errorf("leader without names: aliases %v, want an error", got)
 	}
 }
 

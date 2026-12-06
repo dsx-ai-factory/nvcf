@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -61,16 +62,30 @@ func podHostNames(hosts []byte, ip string) []string {
 	return names
 }
 
+// kubeletPodHostsHeader opens the /etc/hosts kubelet writes for a
+// pod-network pod, which always has a line for the pod's address. A
+// host-network pod's file opens with "(host network)" instead: the node's
+// file, with no line of the pod's own.
+const kubeletPodHostsHeader = "# Kubernetes-managed hosts file.\n"
+
 // capturedHostNames reads the container's /etc/hosts for the pod's names.
-func capturedHostNames(procBase string, pid int, podIP string) []string {
+// An unreadable file, or kubelet's pod-network file without a line for
+// podIP, is an error: the capture cannot say what the pod's names are, and
+// a restore without them would leave them resolving to the captured pod.
+func capturedHostNames(procBase string, pid int, podIP string) ([]string, error) {
 	if podIP == "" {
-		return nil
+		return nil, nil
 	}
-	b, err := os.ReadFile(fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid))
+	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
+	b, err := os.ReadFile(p)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read %s: %w", p, err)
 	}
-	return podHostNames(b, podIP)
+	names := podHostNames(b, podIP)
+	if len(names) == 0 && strings.HasPrefix(string(b), kubeletPodHostsHeader) {
+		return nil, fmt.Errorf("%s: kubelet's file has no line for the pod address %s", p, podIP)
+	}
+	return names, nil
 }
 
 // hostAlias is one /etc/hosts line a restore writes.
@@ -82,17 +97,24 @@ type hostAlias struct {
 // groupHostAliases returns, for a group restore, each member's captured
 // names with its new address. A name two members claim for different new
 // addresses is ambiguous and fails the plan: the restore must not guess
-// which pod a remembered name meant.
+// which pod a remembered name meant. A member without names beside members
+// with them fails the plan too: its name (a gang's leader's, say) would
+// still resolve to the captured pod. With no member's names (a capture
+// from before names were recorded, or host-network pods), there are none.
 func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
 	if len(names) != len(newIPs) {
 		return nil, fmt.Errorf("host names for %d members, addresses for %d", len(names), len(newIPs))
 	}
+	named := slices.IndexFunc(names, func(ns []string) bool { return len(ns) > 0 })
+	if named < 0 {
+		return nil, nil
+	}
+	if i := slices.IndexFunc(names, func(ns []string) bool { return len(ns) == 0 }); i >= 0 {
+		return nil, fmt.Errorf("member %d was captured without its host names, member %d with them: its names would still resolve to the captured pod", i, named)
+	}
 	owner := map[string]string{}
 	var out []hostAlias
 	for i, ns := range names {
-		if len(ns) == 0 {
-			continue
-		}
 		if net.ParseIP(newIPs[i]) == nil {
 			return nil, fmt.Errorf("member %d: new address %q", i, newIPs[i])
 		}
