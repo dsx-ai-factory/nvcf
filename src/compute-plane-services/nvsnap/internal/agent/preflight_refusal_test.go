@@ -11,6 +11,9 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 )
 
 // Two deployments of one function version: namespaces pfr-old and pfr-new
@@ -160,6 +163,51 @@ func TestCRIUFallbackReasonPreflightRefusal(t *testing.T) {
 	} {
 		if got := criuFallbackReason(c.d, now, fbBundle, c.ns); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// Through the capture entrypoint: a one-pod instance of the refused
+// namespace is decided at once (not captured), while one of a later
+// deployment goes on to its capture, which runs the preflight again.
+func TestConsiderGroupCaptureRetriesARefusalInANewNamespaceOnly(t *testing.T) {
+	a, _ := refusalAgent(t)
+	ctx := context.Background()
+	owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "engine", UID: "rs", Controller: ptrTrue()}
+	leader := func(ns string) *corev1.Pod {
+		p := leaderIn(ns)
+		p.UID = "uid-" + types.UID(ns)
+		p.OwnerReferences = []metav1.OwnerReference{owner}
+		p.Annotations[modelvolume.CacheGroupSizeAnnotation] = "1"
+		return p
+	}
+	scope, err := a.criuGroupScope(ctx, pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusal := legacyRefusal("1")
+	refusal.Name = criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader(pfrOld)), scope, a.keyDriver(ctx)))
+	refusal.Namespace = a.criuFailedNamespace()
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(refusal.Namespace).Create(ctx, &refusal, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	if c.considerGroupCapture(ctx, leader(pfrOld)) {
+		t.Error("the refused namespace's instance goes on to a capture again")
+	}
+	// The capture it starts stops at once on the cancelled context.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	next := leader(pfrNew)
+	if !c.considerGroupCapture(cctx, next) {
+		t.Fatal("a later deployment's instance is not captured again")
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, done := c.captureDecided.Load(next.UID); done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the capture did not end")
 		}
 	}
 }
