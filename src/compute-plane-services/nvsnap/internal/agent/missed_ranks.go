@@ -33,11 +33,17 @@ func missedRanks(pods []corev1.Pod, leader *corev1.Pod, size int) map[*corev1.Po
 	if size < 2 {
 		return nil
 	}
+	return missedRanksWhere(pods, leader, func(p *corev1.Pod) bool { return sameInstance(leader, p) })
+}
+
+// missedRanksWhere is missedRanks of the GPU pods member says belong to
+// leader's instance.
+func missedRanksWhere(pods []corev1.Pod, leader *corev1.Pod, member func(*corev1.Pod) bool) map[*corev1.Pod]string {
 	out := map[*corev1.Pod]string{}
 	for i := range pods {
 		p := &pods[i]
 		if p.UID == leader.UID || p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed ||
-			!hasGPU(p) || !sameInstance(leader, p) {
+			!hasGPU(p) || !member(p) {
 			continue
 		}
 		if p.Annotations[cacheURIAnnotation] != "" || p.Annotations[webhook.AdmittedConfigAnnotation] != "" || p.Annotations[webhook.CRIURestoreAnnotation] != "" {
@@ -76,7 +82,16 @@ func (c *criuAutoRestorer) reportMissed(missed map[*corev1.Pod]string, log *logr
 // carry no nvsnap identity, and whether there are any: then the instance
 // cannot be captured as it runs.
 func (c *criuAutoRestorer) considerMissed(pods []corev1.Pod, leader *corev1.Pod, size int, log *logrus.Entry) bool {
+	return c.considerMissedOf(pods, leader, size, nil, log)
+}
+
+// considerMissedOf is considerMissed of leader's namespace group nsg, every
+// GPU pod of its namespace, or of its instance when nsg is nil.
+func (c *criuAutoRestorer) considerMissedOf(pods []corev1.Pod, leader *corev1.Pod, size int, nsg *namespaceGroup, log *logrus.Entry) bool {
 	missed := missedRanks(pods, leader, size)
+	if nsg != nil {
+		missed = missedRanksWhere(pods, leader, nsg.has)
+	}
 	if len(missed) == 0 {
 		return false
 	}

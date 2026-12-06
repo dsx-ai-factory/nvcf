@@ -79,6 +79,11 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+	// NamespaceGroupCapture captures an NVCF instance whose GPU pods of
+	// several roles reach each other over NIXL (prefill and decode) as one
+	// group of the whole namespace (criu_namespace_group.go). Off: each
+	// scaling group replica and each plain GPU pod is its own instance.
+	NamespaceGroupCapture bool
 	// CheckpointHostDir is the host filesystem path that backs CheckpointDir
 	// inside the agent container. The capture-write writer Job consumes
 	// CaptureSource.SrcPath as a host path (joined with /host), so the
@@ -438,6 +443,10 @@ type Agent struct {
 	// groveReplicas, when set, reads a namespace's Grove scaling groups'
 	// replicas in place of the API (grove_replicas.go); for tests.
 	groveReplicas func(ctx context.Context, ns string) (map[string]int, error)
+
+	// groveCliques, when set, reads a namespace's Grove PodCliques in place
+	// of the API (criu_namespace_group.go); for tests.
+	groveCliques func(ctx context.Context, ns string) (map[string]groveClique, error)
 
 	// gpuProducts caches node name -> GPU product (lifecycle_metrics.go).
 	gpuProducts sync.Map
