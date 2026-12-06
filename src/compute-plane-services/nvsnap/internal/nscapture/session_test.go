@@ -72,6 +72,22 @@ type fakeScale struct {
 	replicas map[string]int32
 	err      error
 	reads    int
+	// ctrls are the namespace's controllers Controllers lists, by
+	// resource kind; replicas of a member's own controller come from
+	// replicas.
+	ctrls []Controller
+}
+
+func (f *fakeScale) Controllers(_ context.Context, _, groupKind, _ string) ([]Controller, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []Controller
+	for _, c := range f.ctrls {
+		if strings.HasSuffix(groupKind, "/"+c.Kind) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeScale) Replicas(_ context.Context, _, _, resource, name string) (int32, error) {

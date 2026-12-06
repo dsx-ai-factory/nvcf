@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/vishvananda/netlink"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -282,5 +284,71 @@ func TestCaptureTimeoutFitsNVCABound(t *testing.T) {
 	}
 	if nvcaCaptureMarkMaxAge != 70*time.Minute {
 		t.Fatalf("NVCA's bound is 70m (criuGroupCaptureTimeout 60m + 10m); here %s", nvcaCaptureMarkMaxAge)
+	}
+}
+
+// A placeholder already running a GPU process (a CUDA sidecar sharing its
+// pid namespace) refuses the restore. Namespace capture must not read that
+// refusal as "already restored": nothing proves the restored tree runs.
+func TestNamespaceRestoreRefusalIsAFailure(t *testing.T) {
+	ph := []*corev1.Pod{
+		{ObjectMeta: metav1.ObjectMeta{Name: "p0", Namespace: "ns", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck", webhook.CRIURestoreContainerAnnotation: "main"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ns", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck", webhook.CRIURestoreContainerAnnotation: "main"}}},
+	}
+	req := nsRestoreRequest(nscapture.Record{ServiceAddrs: "a=b"}, ph)
+	if len(req.Members) != 2 || req.minMembers != 1 || !req.KeepFailedPods || req.ServiceAddrs != "a=b" || !req.Members[1].ReservePIDs {
+		t.Fatalf("request = %+v", req)
+	}
+	refused := GroupRestoreMemberResult{Error: "restore: criu-v2: target pod is running a GPU workload (pid 7): " + errNotPlaceholder.Error()}
+	all := []GroupRestoreMemberResult{refused, refused}
+	if refusalCountsAsRestored(req, all) {
+		t.Error("a namespace restore must fail when every placeholder refuses: a sidecar's GPU process is not the restored engine")
+	}
+	// The v1 path keeps its agent-restart recovery.
+	if !refusalCountsAsRestored(GroupRestoreRequest{Members: req.Members}, all) {
+		t.Error("v1 group restore: every member already restored reads as done")
+	}
+}
+
+// Namespace restore keeps no /etc/hosts aliases (addresses are remapped at
+// the IP layer), so a container restart cannot silently strip one. A
+// restart of the restored container after the restore is read as the
+// engine gone, at once, and ends the whole session: every pod it admitted
+// is deleted so the controllers recreate them cold.
+func TestNamespaceRestoreEndsOnAContainerRestart(t *testing.T) {
+	key := nscapture.RecordKeyPrefix + "abc"
+	restored := time.Now().Add(-time.Minute)
+	pod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "fn", UID: "u-" + types.UID(name),
+			Annotations: map[string]string{nscapture.SessionAnnotation: key, webhook.CRIUGroupAnnotation: key,
+				webhook.CRIURestoreAnnotation: "ck", webhook.CRIURestoredAnnotation: restored.UTC().Format(time.RFC3339)}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	}
+	p0, p1 := pod("p0"), pod("p1")
+	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "fn"}}
+	p0.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1,
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now())}}}}
+	kc := fake.NewSimpleClientset(p0, p1, other)
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	c := a.criuRestorer()
+	ctx := context.Background()
+
+	reason, sure := c.restoredEngineGone(ctx, p0, "main")
+	if reason == "" || !sure {
+		t.Fatalf("restart after restore: reason %q sure %v; want an immediate failure", reason, sure)
+	}
+	// A restart before the restore is not this restore's failure.
+	early := p1.DeepCopy()
+	early.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1,
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(restored.Add(-time.Minute))}}}}
+	a.runtime = pidRuntime{}
+	if r, s := c.restoredEngineGone(ctx, early, "main"); s {
+		t.Errorf("a restart before the restore read as sure: %q", r)
+	}
+
+	c.failRestored(ctx, p0, restoredRef{group: key, checkpoint: "ck"}, errors.New("the restored engine is gone: "+reason))
+	left := remainingPods(t, kc)
+	if len(left) != 1 || !strings.HasSuffix(left[0], "x") {
+		t.Errorf("pods left = %v; the session's pods must all go, nothing else", left)
 	}
 }

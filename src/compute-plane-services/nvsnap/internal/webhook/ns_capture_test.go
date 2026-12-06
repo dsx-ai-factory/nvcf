@@ -85,6 +85,11 @@ func (s nsScale) Replicas(_ context.Context, _, _, res, name string) (int32, err
 	return n, nil
 }
 
+// Controllers: the shapes' controllers all own a pod.
+func (s nsScale) Controllers(context.Context, string, string, string) ([]nscapture.Controller, error) {
+	return nil, nil
+}
+
 // nsBed is a Mutator with namespace capture over an in-memory cluster:
 // the namespace's live pods and Services, and v2 records by namespace.
 type nsBed struct {

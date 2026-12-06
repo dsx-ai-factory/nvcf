@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -184,7 +185,7 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	if r := c.Engine.Preflight(ctx, plan); r != nil {
 		return c.refuse(ctx, key, plan.Edge, r)
 	}
-	scale, r := c.readScale(ctx, plan)
+	scale, r := c.readScale(ctx, plan, pods)
 	if r != nil {
 		return c.refuse(ctx, key, plan.Edge, r)
 	}
@@ -193,13 +194,15 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// The pod set the plan was made of, still: a member added, gone or
 	// restarted, or a controller rescaled, is another namespace.
-	if _, now, _, err := c.Engine.Read(ctx, ns); err != nil {
+	_, now, _, err := c.Engine.Read(ctx, ns)
+	if err != nil {
 		res.Outcome, res.Detail = CaptureWait, err.Error()
 		return res
-	} else if r := c.Config.SameMembers(plan, now); r != nil {
+	}
+	if r := c.Config.SameMembers(plan, now); r != nil {
 		return c.refuse(ctx, key, plan.Edge, asRefusal(r))
 	}
-	if again, r := c.readScale(ctx, plan); r != nil {
+	if again, r := c.readScale(ctx, plan, now); r != nil {
 		return c.refuse(ctx, key, plan.Edge, r)
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
 		return c.refuse(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"))
@@ -295,8 +298,12 @@ func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r
 	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}
 }
 
-// readScale reads each controller's /scale through a member it owns.
-func (c *Capturer) readScale(ctx context.Context, plan *Plan) (map[string]int32, *Refusal) {
+// readScale reads each member controller's /scale through a member it
+// owns, then every controller of the configured kinds in the namespace: one
+// that wants pods none of which is live (a role scaled up from zero, its
+// pods not created yet) means the plan is not the whole namespace. pods
+// are the namespace's pods as last read.
+func (c *Capturer) readScale(ctx context.Context, plan *Plan, pods []corev1.Pod) (map[string]int32, *Refusal) {
 	out := map[string]int32{}
 	for _, m := range plan.Members {
 		k := m.Slot.ControllerKey()
@@ -316,6 +323,29 @@ func (c *Capturer) readScale(ctx context.Context, plan *Plan) (map[string]int32,
 			return nil, refuse(ReasonMemberChanged, "%s %s wants %d pods, %d are members", m.Slot.Kind, ref.Name, n, plan.Controllers[k])
 		}
 		out[k] = n
+	}
+	lister, ok := c.Scale.(ControllerLister)
+	if !ok {
+		return nil, refuse(ReasonNoScale, "cannot list the namespace's controllers")
+	}
+	kinds := make([]string, 0, len(c.Config.ScaleResources))
+	for gk := range c.Config.ScaleResources {
+		kinds = append(kinds, gk)
+	}
+	sort.Strings(kinds)
+	var all []Controller
+	for _, gk := range kinds {
+		cs, err := lister.Controllers(ctx, plan.Namespace, gk, c.Config.ScaleResources[gk])
+		if err != nil {
+			return nil, refuse(ReasonMemberChanged, "list %s: %v", gk, err)
+		}
+		for _, ct := range cs {
+			out[gk+"/"+ct.Name] = ct.Replicas
+		}
+		all = append(all, cs...)
+	}
+	if ct, bad := unaccountedController(all, pods); bad {
+		return nil, refuse(ReasonMemberChanged, "%s %s wants %d pods and none runs yet", ct.Kind, ct.Name, ct.Replicas)
 	}
 	return out, nil
 }

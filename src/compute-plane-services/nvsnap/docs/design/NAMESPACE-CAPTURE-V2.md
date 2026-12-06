@@ -77,6 +77,15 @@ of each controller kind's `/scale`.
   pods are never held, frozen, captured or deleted.
 - Membership is read at the start of an attempt. A member added, removed or
   restarted during the attempt aborts it (`member-changed`).
+- Controllers are read twice, after warm and again just before the record
+  is claimed: each member controller's `/scale`, and every object of the
+  configured controller kinds in the namespace with its `/scale`. Any
+  replicas change between the two reads aborts the attempt
+  (`member-changed`). So does a controller that wants pods while none of
+  its own, nor of a controller it runs them through (a Deployment through
+  its ReplicaSet, followed by owner references), is live: a role scaled up
+  from zero whose pods do not exist yet (`nscapture.readScale`,
+  `unaccountedController`).
 - A member no controller owns refuses the capture (`no-controller`,
   structural): its restore deletes it, and nothing would recreate it.
 
@@ -166,7 +175,16 @@ aliases (`serviceAddrs`) are kept for the restore.
      restores all of them as one group. Timeout or a failed restore flips
      the session to `cold` once; claimed placeholders are deleted and
      their replacements start cold. The decision is stored on the session,
-     so it never loops.
+     so it never loops. A placeholder that already runs a GPU process (a
+     CUDA sidecar sharing its pid namespace) refuses the restore, and the
+     restore fails: unlike v1, an all-refused group is never read as
+     already restored (`nsRestoreRequest`, `refusedIsFailure`).
+  6. After the restore, a restart of a restored container is read at once
+     as the engine gone: the failure is recorded and every pod of the
+     session is deleted, so its controllers recreate them cold. v2 adds no
+     `/etc/hosts` aliases (addresses are rewritten at the IP layer), so a
+     sidecar restart that rewrites `/etc/hosts` changes nothing it relies
+     on.
 - **Ordered start.** A namespace where a member was created only after
   another member became Ready (an OrderedReady StatefulSet, a
   LeaderWorkerSet that starts workers once the leader is Ready, a clique
@@ -212,8 +230,9 @@ aliases (`serviceAddrs`) are kept for the restore.
 | `agent.namespaceCapture.restoreWait` | `10m` | Restore session wait. |
 
 With the flag on, the agent's ClusterRole gains `get` on the `/scale`
-subresource of statefulsets, replicasets, deployments, podcliques,
-podcliquescalinggroups and leaderworkersets, and `patch` on namespaces
+subresource and `list` on statefulsets, replicasets, deployments,
+podcliques, podcliquescalinggroups and leaderworkersets, and `patch` on
+namespaces
 (the capture mark).
 
 Rollback: set `agent.namespaceCapture.enabled=false`. v2 records are then

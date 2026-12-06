@@ -105,7 +105,7 @@ func (a *Agent) namespaceCapture() *nsCapture {
 	a.nsCaptureOnce.Do(func() {
 		n := &nsCapture{a: a, c: a.criuRestorer(), cfg: a.config.NamespaceCapture.nsConfig()}
 		if a.dynClient != nil {
-			n.scale = nscapture.DynamicScale{Client: a.dynClient}
+			n.scale = nscapture.DynamicScale{Client: a.dynClient, Discovery: a.kubeClient.Discovery()}
 		}
 		n.sessions = &nscapture.Sessions{Client: a.kubeClient, Namespace: a.criuFailedNamespace(), Config: n.cfg, Scale: n.scale}
 		if err := n.cfg.Validate(); err != nil {
@@ -628,6 +628,18 @@ func (e *nsRestoreEngine) Delete(ctx context.Context, p *corev1.Pod) error {
 	return e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID)
 }
 
+// nsRestoreRequest is the group restore of a namespace's placeholders. A
+// member that refuses because its pod already runs a GPU process fails the
+// restore (refusedIsFailure).
+func nsRestoreRequest(rec nscapture.Record, ph []*corev1.Pod) GroupRestoreRequest {
+	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1, refusedIsFailure: true}
+	for i, p := range ph {
+		req.Members[i] = GroupRestoreMember{CheckpointID: p.Annotations[webhook.CRIURestoreAnnotation], PlaceholderNamespace: p.Namespace,
+			PlaceholderPodName: p.Name, PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}
+	}
+	return req
+}
+
 func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
 	a, c := e.n.a, e.n.c
 	// Every placeholder's restore is its own to ask for (restore_trust.go).
@@ -643,11 +655,7 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
 		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
-	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1}
-	for i, p := range ph {
-		req.Members[i] = GroupRestoreMember{CheckpointID: p.Annotations[webhook.CRIURestoreAnnotation], PlaceholderNamespace: p.Namespace,
-			PlaceholderPodName: p.Name, PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}
-	}
+	req := nsRestoreRequest(rec, ph)
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
 	t0 := time.Now()

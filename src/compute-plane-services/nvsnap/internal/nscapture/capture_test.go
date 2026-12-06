@@ -329,3 +329,119 @@ func TestCaptureMarkRemovedOnEveryExit(t *testing.T) {
 		}
 	}
 }
+
+// A second role scaled up from zero whose pods do not exist yet is part of
+// the namespace the capture would claim: the attempt is refused, whether
+// the controller wanted pods before the attempt started or was scaled
+// during it (the warmup window).
+func TestCaptureControllerWithoutPodsAborts(t *testing.T) {
+	prefill := Controller{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "prefill", UID: "StatefulSet/prefill"}
+	t.Run("before the attempt", func(t *testing.T) {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		prefill := prefill
+		prefill.Replicas = 1
+		b.scale.ctrls = []Controller{prefill}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+			t.Fatalf("%+v", res)
+		}
+	})
+	t.Run("during the attempt", func(t *testing.T) {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		b.scale.ctrls = []Controller{prefill}
+		b.eng.onRead = func(n int, _ []corev1.Pod) {
+			if n >= 2 {
+				b.scale.mu.Lock()
+				b.scale.ctrls[0].Replicas = 1
+				b.scale.mu.Unlock()
+			}
+		}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+			t.Fatalf("%+v", res)
+		}
+	})
+	t.Run("a member's controller scaled during the attempt", func(t *testing.T) {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		b.eng.onRead = func(n int, _ []corev1.Pod) {
+			if n >= 2 {
+				b.scale.mu.Lock()
+				b.scale.replicas["worker"] = 3
+				b.scale.mu.Unlock()
+			}
+		}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+			t.Fatalf("%+v", res)
+		}
+	})
+}
+
+// A controller that runs its pods through another one (a Deployment
+// through its ReplicaSet) rescaled during the attempt aborts it before its
+// ReplicaSet follows.
+func TestCaptureOwningControllerRescaledAborts(t *testing.T) {
+	b := newCaptureBed(t, shapes[2], "sr-a")
+	rs := metav1.GetControllerOf(&b.eng.pods[0])
+	yes := true
+	b.scale.ctrls = []Controller{
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "frontend", UID: "Deployment/frontend", Replicas: 2},
+		{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Replicas: 2,
+			Owners: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "frontend", UID: "Deployment/frontend", Controller: &yes}}},
+	}
+	b.eng.onRead = func(n int, _ []corev1.Pod) {
+		if n >= 2 {
+			b.scale.mu.Lock()
+			b.scale.ctrls[0].Replicas = 3
+			b.scale.mu.Unlock()
+		}
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("%+v", res)
+	}
+}
+
+// Controllers with nothing to run, or that run pods through another
+// controller (a Deployment through its ReplicaSet), or that own only
+// excluded pods, do not stop a capture.
+func TestCaptureAccountedControllersDoNotAbort(t *testing.T) {
+	b := newCaptureBed(t, shapes[2], "sr-a")
+	rs := metav1.GetControllerOf(&b.eng.pods[0])
+	yes := true
+	b.scale.ctrls = []Controller{
+		{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "frontend-old", UID: "ReplicaSet/frontend-old"},
+		{APIVersion: "apps/v1", Kind: "Deployment", Name: "frontend", UID: "Deployment/frontend", Replicas: 2},
+		{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Replicas: 2,
+			Owners: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "frontend", UID: "Deployment/frontend", Controller: &yes}}},
+		{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "smb", UID: "StatefulSet/smb", Replicas: 1},
+	}
+	smb := newPod("sr-a", "nvcf-smb-server", ownedBy("apps/v1", "StatefulSet", "smb"), warmSince(t0, true))
+	b.eng.pods = append(b.eng.pods, *smb)
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestUnaccountedController(t *testing.T) {
+	yes := true
+	pods := []corev1.Pod{*newPod("ns", "a-0", ownedBy("apps/v1", "ReplicaSet", "a"))}
+	done := newPod("ns", "b-0", ownedBy("apps/v1", "StatefulSet", "b"))
+	done.Status.Phase = corev1.PodSucceeded
+	pods = append(pods, *done)
+	dep := Controller{Kind: "Deployment", Name: "d", UID: "Deployment/d", Replicas: 1}
+	rs := Controller{Kind: "ReplicaSet", Name: "a", UID: "ReplicaSet/a", Replicas: 1,
+		Owners: []metav1.OwnerReference{{Kind: "Deployment", Name: "d", UID: "Deployment/d", Controller: &yes}}}
+	if c, bad := unaccountedController([]Controller{dep, rs}, pods); bad {
+		t.Errorf("%s is accounted for through its ReplicaSet", c.Name)
+	}
+	b := Controller{Kind: "StatefulSet", Name: "b", UID: "StatefulSet/b", Replicas: 1}
+	if c, bad := unaccountedController([]Controller{dep, rs, b}, pods); !bad || c.Name != "b" {
+		t.Errorf("a controller whose only pod finished wants a pod nobody runs: got %v %v", c.Name, bad)
+	}
+	b.Replicas = 0
+	if _, bad := unaccountedController([]Controller{b}, pods); bad {
+		t.Error("a controller at zero needs no pod")
+	}
+}

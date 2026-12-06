@@ -254,6 +254,8 @@ echo "$RENDER" | grep -q -- '--namespace-capture' \
   && fail "namespace capture is on by default"
 echo "$RENDER" | grep -q '/scale' \
   && fail "the agent ClusterRole grants /scale with namespace capture off"
+echo "$RENDER" | grep -q 'podcliquescalinggroups' \
+  && fail "the agent ClusterRole lists controllers with namespace capture off"
 NSCAP=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set agent.namespaceCapture.enabled=true \
   --set agent.namespaceCapture.edgeServiceSelector='nvsnap.io/edge=true' --set agent.namespaceCapture.restoreWait=5m) \
   || fail "helm template with agent.namespaceCapture.enabled=true failed"
@@ -274,11 +276,16 @@ for group, res in [("apps", "statefulsets/scale"), ("apps", "replicasets/scale")
     verb = "patch" if res == "namespaces" else "get"
     if not allows(group, res, verb):
         sys.exit("the agent ClusterRole does not allow %s %s/%s" % (verb, group, res))
+controllers = [("apps", "statefulsets"), ("apps", "replicasets"), ("apps", "deployments"), ("grove.io", "podcliques"),
+               ("grove.io", "podcliquescalinggroups"), ("leaderworkerset.x-k8s.io", "leaderworkersets")]
+for group, res in controllers:
+    if not allows(group, res, "list"):
+        sys.exit("the agent ClusterRole does not allow list %s/%s" % (group, res))
 for r in cr["rules"]:
     for res in r.get("resources", []):
         if res.endswith("/scale") and set(r.get("verbs", [])) != {"get"}:
             sys.exit("the agent ClusterRole allows %s on %s; get only" % (r["verbs"], res))
 ' || fail "namespace capture flags or RBAC are wrong"
-pass "namespace capture is off by default; on, it gets its flags, get on /scale of its controller kinds, and patch on namespaces"
+pass "namespace capture is off by default; on, it gets its flags, get on /scale and list on its controller kinds, and patch on namespaces"
 
 echo "OK — all helm chart checks passed"

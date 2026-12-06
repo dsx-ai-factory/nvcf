@@ -62,6 +62,11 @@ type GroupRestoreRequest struct {
 	// Namespace capture sets 1 (a namespace of one pod). Not part of the
 	// HTTP request.
 	minMembers int
+	// refusedIsFailure fails the restore when every member refused it as
+	// already running a GPU process. Namespace capture sets it: a GPU
+	// process in the placeholder's pid namespace (a CUDA sidecar) is no
+	// proof that the restored engine runs. Not part of the HTTP request.
+	refusedIsFailure bool
 }
 
 // GroupRestoreMemberResult is one member's outcome.
@@ -380,7 +385,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if len(failed) == 0 {
 		return res, nil
 	}
-	if allRefusedAsRestored(res.Members) {
+	if refusalCountsAsRestored(req, res.Members) {
 		// Every member already runs its restored engine: an agent that
 		// restarted after the restore, before it marked the pods.
 		log.Warn("group restore: every member already runs a restored engine; nothing to do")
@@ -481,6 +486,13 @@ func abortedByAPeer(e string) bool {
 	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
 		strings.Contains(e, "the other pods did not finish restoring") ||
 		e == companionNotRestored
+}
+
+// refusalCountsAsRestored reports whether a restore whose members all
+// refused counts as done (allRefusedAsRestored), unless the request says a
+// refusal is a failure.
+func refusalCountsAsRestored(req GroupRestoreRequest, members []GroupRestoreMemberResult) bool {
+	return !req.refusedIsFailure && allRefusedAsRestored(members)
 }
 
 // allRefusedAsRestored reports whether every member refused the restore
