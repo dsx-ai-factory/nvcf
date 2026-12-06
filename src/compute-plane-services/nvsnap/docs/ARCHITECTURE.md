@@ -305,10 +305,11 @@ the capture before anything is frozen, each finding naming the process:
   Setting `GODEBUG=multipathtcp=0` on that service makes it capturable. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
 
-A refused instance keeps running, and later instances in its namespace fall back to the cachedir: they restore a
-cachedir capture once one is complete, and start cold until then. A refusal
-froze nothing, so a later deployment of the configuration (another namespace) is preflighted again
-(design/CRIU-CAPTURE-FALLBACK.md 2.5).
+A refused instance keeps running. While the refusal record names its namespace and the agent bundle that refused
+it, later instances in that namespace fall back to the cachedir (`criuFallbackReason`): they restore a cachedir
+capture once one is complete, and start cold until then. A refusal froze nothing, so a later deployment of the
+configuration (another namespace) is preflighted again, and a refusal there moves the record to that namespace; a new
+bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).
 
 Companions are captured with the ranks: the pods of the namespace without GPUs
 that the ranks hold TCP connections to (an etcd, a NATS), directly or through a
