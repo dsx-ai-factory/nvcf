@@ -208,6 +208,22 @@ Limits of the integration:
 - Only processes that load the shim and use the GPU are suspended; helper
   processes that inherit the preload but hold no CUDA state are dumped as
   they are.
+- The shim never ends the process it is in. When it runs out of memory for
+  its own records, the app's call goes through as it would without the shim,
+  and the process cannot be captured from then on: `quiesce` (and a
+  `release` after it) answers `err not capturable: shim_oom (...)`, the tool
+  rolls back, and the workload runs on. A step of a capture or restore that
+  cannot record what it changes fails with a reply instead, before it changes
+  anything. After a release, where the app holds handle values of the shim's
+  own, `cuMemCreate`, `cuMemRetainAllocationHandle`,
+  `cuMemImportFromShareableHandle` and `cuMulticastCreate` that cannot be
+  recorded are undone and return `CUDA_ERROR_OUT_OF_MEMORY`, as the driver
+  would; so are `cuIpcOpenMemHandle` and `cuIpcGetMemHandle` (on memory
+  of the shim's) at any time. `cuMemAlloc` and `cuMemHostAlloc` fall back
+  to the driver's own. The first record lost starts the control socket,
+  so the tool always reaches the process and hears the refusal.
+  libnvsnap_ibv does the same for NCCL's verbs objects (below). Tests:
+  `tests/gpushare/host/test_no_abort.py`.
 
 ### Workloads that span nodes
 
@@ -512,7 +528,13 @@ two points, and the two have different results:
   completion (which of its receives finished is unknown) make `quiesce`
   and `release` refuse. `release` also refuses on an async event of a
   queue pair or completion queue that NCCL does not acknowledge within
-  2 s (the provider cannot destroy the object before). A refusal at
+  2 s (the provider cannot destroy the object before). So does any object
+  the library could not record for lack of memory (`not capturable:
+  shim_oom`; NCCL's call went through; a device context it could not
+  record still counts, so gpushare fences). An async event whose record
+  cannot be stored uses one of 64 spare records, so NCCL still gets the
+  shadow object; past those it gets the real object, and the process is
+  marked. A refusal at
   `quiesce`, or at a `release` with no fence before it, lets NCCL's calls
   run again, and the workload runs on.
 - At queue creation, which fails the program at its start: a completion
