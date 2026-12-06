@@ -327,11 +327,6 @@ func ownedBy(refs []metav1.OwnerReference, kind string, uid types.UID) bool {
 	return false
 }
 
-// utilsHAImplemented is false until every path that looks at the utils pod by name is HA aware: status and
-// WorkersHealthy (status.go), the update path, the cleanup grace period, and webhook classification of Deployment pods.
-// While it is false the Deployment path never runs, whatever the options say. Tests set it to exercise the path.
-var utilsHAImplemented = false
-
 // utilsInfra is what an install reconciliation does about the utils object.
 type utilsInfra struct {
 	// Apply is the object to create or apply, or nil when nothing must be created this time.
@@ -402,8 +397,8 @@ func (r *Reconciler) utilsInfraObject(ctx context.Context, log logr.Logger, ms *
 	// started after the bootstrap credential window could not authenticate. The HA mode turns them on in the agent
 	// (workerIdentityEnabled), so this only stays false when the cluster cannot issue them (not self-hosted or no PSAT).
 	mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode)
-	allowed := utilsHAImplemented && mode != UtilsHAModeNone && r.WorkerIdentityEnabled && !isTaskObject(ms)
-	if utilsHAImplemented && mode != UtilsHAModeNone && !r.WorkerIdentityEnabled && !hadHA {
+	allowed := mode != UtilsHAModeNone && r.WorkerIdentityEnabled && !isTaskObject(ms)
+	if mode != UtilsHAModeNone && !r.WorkerIdentityEnabled && !hadHA {
 		log.V(1).Info("Utils HA needs delegated worker tokens, using one utils pod")
 	}
 	if !allowed {

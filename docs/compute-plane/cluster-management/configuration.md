@@ -738,10 +738,6 @@ Each Helm function instance has one utils pod that pulls requests, carries gRPC 
 utils high availability (HA), NVCA runs two utils replicas per instance as one Deployment, both active, so the loss
 of one utils pod does not take the instance out of service. It is off by default.
 
-Note: in this release the setting does not change the utils replica count or placement. Every instance keeps one
-utils pod until a later release turns the HA path on. Changing the mode still restarts the NVCA agent. The mode values,
-eligibility rules, and replica behavior below describe the HA path once it is on.
-
 | Helm value | Cluster config key | Default | Values |
 |---|---|---|---|
 | `agent.utilsHAMode` | `NVCAUtilsHAMode` | `none` | `none`: one utils pod per instance. `preferred`: two utils replicas, placed on separate nodes when possible. `enforced`: two utils replicas that never share a node, so a replica without another eligible node stays Pending |

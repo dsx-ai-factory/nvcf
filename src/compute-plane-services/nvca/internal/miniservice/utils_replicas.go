@@ -125,7 +125,7 @@ func recordBareUtilsPod(ms *v1alpha1.MiniService) bool {
 // the bare pod and needs no record.
 func (r *Reconciler) recordBareUtilsPodAfterApply(ctx context.Context, ms *v1alpha1.MiniService, hautils utilsInfra,
 	applyErr error) {
-	if !utilsHAImplemented || hautils.Apply == nil || hautils.Deployment != nil || isTaskObject(ms) {
+	if hautils.Apply == nil || hautils.Deployment != nil || isTaskObject(ms) {
 		return
 	}
 	if applyErr == nil || r.bareUtilsPodExists(ctx, ms) {

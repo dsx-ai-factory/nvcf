@@ -130,8 +130,7 @@ type ControllerOptions struct {
 
 	// UtilsHAMode is the utils HA mode: UtilsHAModeNone or empty (one bare utils pod, the default), UtilsHAModePreferred
 	// or UtilsHAModeEnforced (two utils replicas with soft or hard pod anti-affinity). Replicas are only created when
-	// utilsHAImplemented is true and the instance concurrency allows at least one request per replica. An unknown value
-	// means none.
+	// the instance concurrency allows at least one request per replica. An unknown value means none.
 	UtilsHAMode string
 	// WorkerIdentityEnabled gates projected ServiceAccount token provisioning for
 	// MiniService utils pods (self-hosted PSAT mode).

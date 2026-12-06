@@ -382,9 +382,6 @@ func TestListHAUtilsPodsFollowsTheOwnershipChain(t *testing.T) {
 func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 	ms, log := haMS(), logr.Discard()
 
-	prev := utilsHAImplemented
-	t.Cleanup(func() { utilsHAImplemented = prev })
-
 	build := func(opts ControllerOptions, concurrency string) (client.Object, utilsHAPlan) {
 		c, _ := newFakeClient(mgrScheme)
 		ui, err := (&Reconciler{ControllerOptions: opts, Client: c}).utilsInfraObject(context.Background(), log, ms, preparedUtilsPod(concurrency))
@@ -397,15 +394,6 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		assert.True(t, ok, "expected the bare utils pod, got %T", o)
 	}
 
-	t.Run("disabled by default: the path is not implemented", func(t *testing.T) {
-		require.False(t, prev, "the release gate is off by default")
-		utilsHAImplemented = false
-		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "6")
-		asPod(t, o)
-		assert.EqualValues(t, 1, plan.Replicas)
-	})
-
-	utilsHAImplemented = true
 	for _, mode := range []string{"", UtilsHAModeNone, "unknown"} {
 		t.Run("HA mode "+strconv.Quote(mode)+" keeps the bare pod", func(t *testing.T) {
 			o, _ := build(ControllerOptions{UtilsHAMode: mode}, "6")
@@ -744,9 +732,6 @@ func TestHAUtilsInitState(t *testing.T) {
 // the instance concurrency and duplicate metering.
 func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 	log := logr.Discard()
-	prev := utilsHAImplemented
-	utilsHAImplemented = true
-	t.Cleanup(func() { utilsHAImplemented = prev })
 
 	ownedDeployment := func(ms *v1alpha1.MiniService, replicas int32) *appsv1.Deployment {
 		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName, Namespace: haNS, UID: "dep-uid",
