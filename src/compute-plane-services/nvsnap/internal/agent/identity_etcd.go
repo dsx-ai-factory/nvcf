@@ -1474,18 +1474,27 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	if err != nil {
 		return nil, refuseIdentity(identityRefusedError, fmt.Errorf("read the group record: %w", err))
 	}
-	if c.a.identityEnabled() {
-		// The identity a record holds is its capture's: a record replaced
-		// since the placeholder was admitted (recaptured, or capturing
-		// now) says nothing of this checkpoint's identity.
-		if !recordUsable(d) {
-			return nil, refuseIdentity(identityRefusedError, fmt.Errorf("the group record is %q, not a capture to restore", d["state"]))
+	// The identity a record holds is its capture's: a record replaced
+	// since the placeholder was admitted (recaptured, or capturing now)
+	// says nothing of whether the checkpoint restored held an identity,
+	// whatever the flag (with it off, its missing identity fields would
+	// let a checkpoint captured with one restore without its lease). The
+	// decision is bound to the record of the checkpoint restored.
+	if !recordUsable(d) {
+		return nil, refuseIdentity(identityRefusedError, fmt.Errorf("the group record is %q, not a capture to restore", d["state"]))
+	}
+	named := false
+	for _, s := range slots {
+		if s == nil {
+			continue
 		}
-		for _, s := range slots {
-			if s != nil && !recordOf(d, s.Annotations[webhook.CRIURestoreAnnotation]) {
-				return nil, refuseIdentity(identityRefusedError, errors.New("the group record no longer names the placeholder's checkpoint"))
-			}
+		if !recordOf(d, s.Annotations[webhook.CRIURestoreAnnotation]) {
+			return nil, refuseIdentity(identityRefusedError, errors.New("the group record no longer names the placeholder's checkpoint"))
 		}
+		named = true
+	}
+	if !named {
+		return nil, refuseIdentity(identityRefusedError, errors.New("no placeholder names the checkpoint restored"))
 	}
 	if !hasIdentity(d) {
 		return nil, nil
@@ -2313,9 +2322,12 @@ func (c *criuAutoRestorer) loneIdentityBeforeRestore(ctx, keep context.Context, 
 		return nil, nil, nil
 	}
 	if !c.a.identityEnabled() {
-		// Only a record that holds an identity is refused; the slots are
-		// not read for it.
-		k, err := c.identityBeforeRestore(ctx, keep, key, nil, nil, log)
+		// Only a record that holds an identity, or no longer describes
+		// checkpoint id, is refused; the placeholder is not read for it,
+		// only named with the checkpoint restored.
+		slot := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: uid,
+			Annotations: map[string]string{webhook.CRIURestoreAnnotation: id}}}
+		k, err := c.identityBeforeRestore(ctx, keep, key, []*corev1.Pod{slot}, nil, log)
 		return k, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}, err
 	}
 	pod, err := c.samePlaceholder(ctx, ns, name, uid, id)

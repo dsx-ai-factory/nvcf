@@ -3501,3 +3501,43 @@ func TestLoneRestore_FlagOffUnreadableRecordFailsClosed(t *testing.T) {
 		t.Fatalf("a record without an identity: keeper %v err %v", k, err)
 	}
 }
+
+// With the flag off, the decision is bound to the checkpoint restored, not
+// to the record as it is now: a record a recapture replaced (another
+// checkpoint, or capturing, without identity fields) says nothing of
+// whether this checkpoint held an identity, and refuses it rather than
+// restore it without its lease.
+func TestLoneRestore_FlagOffRecordReplacedByRecaptureRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		data map[string]string
+	}{
+		{"recaptured as another checkpoint", map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck2", "node.0": "n0"}},
+		{"recapture in progress", map[string]string{"state": criuGroupStateCapturing, "size": "1", "checkpoint.0": "ck", "node.0": "n0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeEtcd(t)
+			opened, _ := useFakeEtcd(t, f)
+			rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(idKey), Namespace: "nvsnap-system"}, Data: tc.data}
+			kc := fake.NewSimpleClientset(rec)
+			c := idAgent(kc, false).criuRestorer()
+			// "ck" is the checkpoint admitted, captured with an identity.
+			k, _, err := c.loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
+			if k != nil || !errors.Is(err, errIdentityRefused) {
+				t.Fatalf("keeper %v err %v: checkpoint ck restored from a record that no longer describes it", k, err)
+			}
+			if opened.Load() != 0 {
+				t.Errorf("registry opened %d times with the flag off", opened.Load())
+			}
+		})
+	}
+	// The record still describing the checkpoint, without an identity:
+	// restored as it always was.
+	plain := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(idKey), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck", "node.0": "n0"}}
+	k, _, err := idAgent(fake.NewSimpleClientset(plain), false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
+	if k != nil || err != nil {
+		t.Fatalf("the record of this checkpoint, without an identity: keeper %v err %v", k, err)
+	}
+}
