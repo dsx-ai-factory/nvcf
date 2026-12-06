@@ -79,6 +79,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
 	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 )
 
 type Reconciler struct {
@@ -207,7 +209,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 		// Inject span data from the request.
 		ctx = nvcaotel.ContextWithParentSpanFromICMS(ctx, icmsReq.Spec.GetTraceContext())
 		// TODO: trace for reconciles like in storage request controller
-		// https://github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
+		// https://github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/-/blob/b272911d/pkg/storage/reconcile.go#L223-268
 	} else {
 		log.Info("ICMSRequest for MiniService was deleted, cleaning up",
 			"icmsRequest", ms.Spec.ICMSRequestName)
@@ -861,6 +863,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		return reconcile.Result{}, reconcile.TerminalError(err)
 	}
 
+	if r.WorkerIdentityEnabled {
+		if err := ensureWorkerIdentity(ctx, r.Client, ms.Spec.Namespace, ms.Name); err != nil {
+			return reconcile.Result{}, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
+		}
+		injectWorkerTokenVolume(utilsPod, r.ClusterID)
+	}
+
 	// One bare utils pod, or the HA Deployment when that path is enabled and allowed (see utilsInfraObject).
 	hautils, err := r.utilsInfraObject(ctx, log, ms, utilsPod)
 	if err != nil {
@@ -920,6 +929,12 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		return res, err
 	}
 	log.V(1).Info("Utils init containers have completed, proceeding with install")
+
+	// Workload charts must never assume or alter the worker identity. This check runs regardless
+	// of HelmRBACEnforcement; the admission webhook applies the same rule as defense in depth.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+	}
 
 	err = r.applyWorkload(ctx, ms, genericWorkloadMutator, workloadObjs...)
 	if err != nil {
@@ -1072,6 +1087,10 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		return res, err
 	}
 	log.V(1).Info("Utils init containers have completed, proceeding with workload update")
+
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+	}
 
 	if err := r.applySSAWorkload(ctx, ms, genericWorkloadMutator, workloadObjs...); err != nil {
 		if isTerminal(err) {

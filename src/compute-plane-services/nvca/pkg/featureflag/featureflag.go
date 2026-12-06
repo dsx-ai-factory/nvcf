@@ -103,6 +103,11 @@ var (
 	// CountAllWorkerRestarts counts every NVCA worker container restart toward the worker restart threshold. When
 	// off, the worker restart score drops by 1 every worker restart score decay period.
 	CountAllWorkerRestarts = newFeatureFlag("CountAllWorkerRestarts", newBool(false))
+
+	// DelegatedWorkerTokens provisions a per-pod projected ServiceAccount token and worker identity for MiniService
+	// utils pods on self-hosted PSAT clusters and registers it with ICMS. Off by default: it needs ICMS introspection
+	// and the NVCF API delegated-token setting enabled first, or the worker presents a token the API rejects.
+	DelegatedWorkerTokens = newFeatureFlag("DelegatedWorkerTokens", newBool(false))
 )
 
 // Feature flags for migrating resource limits.
