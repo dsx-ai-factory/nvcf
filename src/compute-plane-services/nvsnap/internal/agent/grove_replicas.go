@@ -228,8 +228,8 @@ func (a *Agent) kubeSharedCompanions(ctx context.Context, pod *corev1.Pod, pods 
 // pods use, or will use, the namespace's companions (an etcd, a NATS, a
 // frontend), and holding or restoring them for one instance would stop or
 // replace what the others use. It does not depend on recognizing the
-// workload (a Dynamo worker that names no DYN_NAMESPACE is not seen by the
-// Dynamo guards):
+// workload (a Dynamo worker whose namespace nvsnap cannot read, one set by
+// reference, is not seen by the Dynamo guards):
 //   - its controller (a StatefulSet, a ReplicaSet) wants more than one
 //     replica: siblings run, or will be created during the capture;
 //   - another GPU pod of the namespace that has not ended runs (another

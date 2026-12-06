@@ -237,23 +237,20 @@ func identityFromRecord(d map[string]string) (*capturedIdentity, error) {
 func (a *Agent) identityEnabled() bool { return a.config.IdentityRestore }
 
 // dynamoEtcdEndpoints returns the literal ETCD_ENDPOINTS of the pod's
-// container that names a Dynamo namespace, or "".
+// Dynamo container (webhook.DynamoNamespace, the detector the webhook
+// uses too), or "".
 func dynamoEtcdEndpoints(pod *corev1.Pod) string {
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
-		named := false
-		ep := ""
+		if _, ok := webhook.DynamoNamespace(pod, c); !ok {
+			continue
+		}
 		for _, e := range c.Env {
-			switch {
-			case e.Name == "DYN_NAMESPACE" && e.ValueFrom == nil && e.Value != "":
-				named = true
-			case e.Name == dynamoEtcdEndpointsEnv && e.ValueFrom == nil:
-				ep = e.Value
+			if e.Name == dynamoEtcdEndpointsEnv && e.ValueFrom == nil {
+				return e.Value
 			}
 		}
-		if named {
-			return ep
-		}
+		return ""
 	}
 	return ""
 }
@@ -1508,13 +1505,14 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	}
 	// An identity restores only into the namespace it was captured in
 	// when its worker names that namespace in its configuration
-	// (identityBlocksCapture): restored elsewhere, it would join the
-	// source namespace's registry.
+	// (identityBlocksCapture), or names no Dynamo namespace and so runs
+	// under its pod's (webhook.ImplicitDynamoNamespace): restored
+	// elsewhere, it would join the source namespace's registry.
 	for _, s := range slots {
 		if s == nil {
 			continue
 		}
-		if webhook.NamesOwnInstance(s) != "" && s.Namespace != d[identityNamespaceKey] {
+		if (webhook.NamesOwnInstance(s) != "" || webhook.ImplicitDynamoNamespace(s) || webhook.DynamoNamespaceNamesPod(s) != "") && s.Namespace != d[identityNamespaceKey] {
 			return nil, refuseIdentity(identityRefusedError, errors.New("the identity was captured in another namespace, which the worker names in its configuration"))
 		}
 	}

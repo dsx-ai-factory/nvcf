@@ -247,6 +247,7 @@ go_test(
         "gpushare_tool_error_test.go",
         "group_freeze_test.go",
         "grove_replicas_test.go",
+        "identity_dynamo_nons_test.go",
         "identity_etcd_bind_test.go",
         "identity_etcd_client_test.go",
         "identity_etcd_fake_test.go",
