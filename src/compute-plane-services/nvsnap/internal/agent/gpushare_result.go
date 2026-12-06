@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+)
+
+// The result line of nvsnap-gpu-suspend (docs/design/GPUSHARE.md, "Result
+// line"): the last line of stderr of every run that exits on its own,
+//
+//	nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
+//
+// with the exit status 0 (ok), 10 (refused), 20 (failed, source resumed)
+// or 30 (failed, source in any other state). The agent reads the outcome
+// from it rather than from the tool's text, which can change between the
+// agent's version and the tool's: a restore runs the tool of the bundle
+// its checkpoint recorded, not the agent's own. A tool that prints no line
+// (one that predates it, v0) is read from its text as before; that
+// fallback stays for as long as a v0 checkpoint exists.
+
+// toolResultPrefix starts the result line; the version follows.
+const toolResultPrefix = "nvsnap-result "
+
+// toolResultVersion is the one version of the line this agent reads.
+const toolResultVersion = "v1"
+
+// toolResult is the result line's object. A newer tool may add fields and
+// classes within v1; a new outcome or source needs v2.
+type toolResult struct {
+	Verb    string `json:"verb"`
+	Outcome string `json:"outcome"`
+	Source  string `json:"source"`
+	Class   string `json:"class"`
+}
+
+// The outcomes, and the source states the line can report.
+const (
+	resultOK      = "ok"
+	resultRefused = "refused"
+	resultFailed  = "failed"
+
+	sourceResumed = "resumed"
+)
+
+var (
+	toolOutcomes = map[string]bool{resultOK: true, resultRefused: true, resultFailed: true}
+	toolSources  = map[string]bool{sourceResumed: true, "suspended": true, "locked": true, "exited": true, "unknown": true}
+)
+
+// resultState is what a run's output says about its result line.
+type resultState int
+
+const (
+	resultAbsent    resultState = iota // no line: a tool that predates it
+	resultValid                        // a v1 line that agrees with the exit status
+	resultMalformed                    // a line this agent cannot trust: the outcome is unknown
+)
+
+// exitCode is the status a tool that printed r exits with.
+func (r toolResult) exitCode() int {
+	switch {
+	case r.Outcome == resultOK:
+		return 0
+	case r.Outcome == resultRefused:
+		return 10
+	case r.Source == sourceResumed:
+		return 20
+	default:
+		return 30
+	}
+}
+
+// parseToolResult reads the result line of out, the tool's stderr: its
+// last line that is not blank. A line anywhere else is not the tool's
+// result (the tool prints it last, after everything else). why says what
+// is wrong with a malformed line.
+func parseToolResult(out string) (r toolResult, st resultState, why string) {
+	lines := strings.Split(strings.TrimRight(out, " \t\r\n"), "\n")
+	line := strings.TrimSpace(lines[len(lines)-1])
+	if !isToolResultLine(line) {
+		return toolResult{}, resultAbsent, ""
+	}
+	version, body, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(line, strings.TrimSpace(toolResultPrefix))), " ")
+	if version != toolResultVersion {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line of version %q, this agent reads %s: %q", version, toolResultVersion, line)
+	}
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		return toolResult{}, resultMalformed, fmt.Sprintf("unreadable result line %q: %v", line, err)
+	}
+	if !toolOutcomes[r.Outcome] || !toolSources[r.Source] {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line with outcome %q and source %q: %q", r.Outcome, r.Source, line)
+	}
+	return r, resultValid, ""
+}
+
+// checkToolResult reads the result line of a run's stderr and checks it
+// against how the run ended (runErr): a line whose exit status is not the
+// run's is not trusted. A run that did not exit on its own (killed) keeps
+// its line as printed; suspendFailure decides on the kill first.
+func checkToolResult(stderr string, runErr error) (toolResult, resultState, string) {
+	r, st, why := parseToolResult(stderr)
+	if st != resultValid {
+		return r, st, why
+	}
+	code := 0
+	if runErr != nil {
+		var ee *exec.ExitError
+		if !errors.As(runErr, &ee) || !ee.Exited() {
+			return r, st, ""
+		}
+		code = ee.ExitCode()
+	}
+	if code != r.exitCode() {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line says %s with the source %s (exit status %d) but the tool exited with %d",
+			r.Outcome, r.Source, r.exitCode(), code)
+	}
+	return r, st, ""
+}
+
+// errToolResult is a run that exited 0 with a result line that is not a
+// readable "ok": its outcome is unknown, so it is not a success.
+var errToolResult = errors.New("the tool's result line does not report success")
+
+// isToolResultLine reports whether l (trimmed) is a result line, or what
+// is left of one.
+func isToolResultLine(l string) bool {
+	return strings.HasPrefix(l, toolResultPrefix) || l == strings.TrimSpace(toolResultPrefix)
+}
+
+// sourceFromResult is suspendFailure's answer from a result line: nil when
+// the line leaves the decision to the text (there is none).
+func sourceFromResult(err error) (error, bool) {
+	var te *toolError
+	if !errors.As(err, &te) {
+		return nil, false
+	}
+	switch te.resultState {
+	case resultValid:
+		if te.result.Source == sourceResumed {
+			return err, true
+		}
+		return fmt.Errorf("%w: the tool reports the source %s (%s %s): %w",
+			errSourceLeftSuspended, te.result.Source, te.result.Outcome, te.result.Class, err), true
+	case resultMalformed:
+		return fmt.Errorf("%w: the source's state is unknown (%s): %w", errSourceLeftSuspended, te.resultWhy, err), true
+	}
+	return nil, false
+}

@@ -155,6 +155,10 @@ class MemoryGuard(unittest.TestCase):
         self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
                       "container's 7168 MiB headroom (less a 2048 MiB margin)", s.stdout)
         self.assertNotIn("lock=", s.stdout)
+        # Refused, the source rolled back (test_result_line).
+        self.assertEqual(s.returncode, 10, s.stdout + s.stderr)
+        self.assertEqual(s.stderr.splitlines()[-1],
+                         'nvsnap-result v1 {"verb":"suspend","outcome":"refused","source":"resumed","class":"memory"}')
         # Rolled back: the rank runs as before.
         cmds = [c.split(" ")[0] for c in self.commands()]
         after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")]

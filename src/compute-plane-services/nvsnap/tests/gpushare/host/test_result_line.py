@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""nvsnap-gpu-suspend ends every run with one machine-readable result line
+on stderr, and its exit status follows that line's outcome.
+
+The line is `nvsnap-result v1 {"verb":…,"outcome":…,"source":…,"class":…}`
+(docs/design/GPUSHARE.md, "Result line"). The exit status is 0 for "ok",
+10 for "refused", 20 for "failed" with the source "resumed", and 30 for
+"failed" with the source in any other state. The agent reads the line
+instead of the tool's text (internal/agent/gpushare_result.go); the text
+lines stay, for agents that predate the line.
+
+No GPU: the tool is built against a stub libcuda.so.1 whose checkpoint
+calls fail on demand (STUB_FAIL lists the steps that fail), and the fake
+rank of test_sync_open answers its control socket. The test checks, for
+every outcome, the line and the exit status:
+
+  * ok: a suspend (source suspended), a stop (suspended), a resume through
+    the holder and a resume after stop (resumed);
+  * refused: a usage error, an unknown action, a second suspend of a
+    suspended pid, a stop with no holder, a pid that does not exist
+    (source exited);
+  * failed, source resumed: a lock that fails and is rolled back;
+  * failed, source suspended: a lock that fails and whose rollback fails
+    too, and a resume after stop whose CUDA restore fails;
+
+and that the line is the last line of stderr, printed once, valid JSON,
+and that the text an older agent matches is still printed.
+
+Run: python3 -I tests/gpushare/host/test_result_line.py
+(CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_sync_open import CUDA_INC, RANK, SRC  # noqa: E402
+
+PREFIX = "nvsnap-result "
+
+# One process's checkpoint state, kept by the process that drives it and
+# starting at STUB_STATE (default RUNNING; a resume after stop starts
+# CHECKPOINTED); a step named in STUB_FAIL fails (a failed lock still
+# leaves the process LOCKED, as a lock that timed out on one rank can).
+STUB = r"""
+#include <stdlib.h>
+#include <string.h>
+typedef int CUresult;
+enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2 };  /* CUprocessState */
+static int state = RUNNING;
+__attribute__((constructor)) static void init(void) { const char *s = getenv("STUB_STATE"); if (s) state = atoi(s); }
+static int fails(const char *step) { const char *f = getenv("STUB_FAIL"); return f && strstr(f, step); }
+CUresult cuInit(unsigned f) { (void)f; return 0; }
+CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
+CUresult cuCheckpointProcessLock(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return fails("lock") ? 1 : 0; }
+CUresult cuCheckpointProcessCheckpoint(int pid, void *a)
+{ (void)pid; (void)a; if (fails("checkpoint")) return 1; state = CHECKPOINTED; return 0; }
+CUresult cuCheckpointProcessRestore(int pid, void *a)
+{ (void)pid; (void)a; if (fails("restore")) return 1; state = LOCKED; return 0; }
+CUresult cuCheckpointProcessUnlock(int pid, void *a)
+{ (void)pid; (void)a; if (fails("unlock")) return 1; state = RUNNING; return 0; }
+CUresult cuCheckpointProcessGetState(int pid, int *s) { (void)pid; *s = state; return 0; }
+CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *tid = 0; return 0; }
+"""
+
+EXIT = {("ok", None): 0, ("refused", None): 10, ("failed", "resumed"): 20, ("failed", "other"): 30}
+
+
+def want_exit(outcome, source):
+    if outcome == "failed":
+        return EXIT[("failed", "resumed" if source == "resumed" else "other")]
+    return EXIT[(outcome, None)]
+
+
+class ResultLine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        try:
+            with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+                if int(f.read()) > 1:
+                    raise unittest.SkipTest("Yama ptrace_scope above 1: the holder cannot freeze the fake rank")
+        except OSError:
+            pass
+        cls.tmp = tempfile.mkdtemp()
+        with open(os.path.join(cls.tmp, "stub.c"), "w") as f:
+            f.write(STUB)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(cls.tmp, "libcuda.so.1"),
+                        os.path.join(cls.tmp, "stub.c")], check=True)
+        cls.tool = os.path.join(cls.tmp, "nvsnap-gpu-suspend")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, "-o", cls.tool,
+                        os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        d = tempfile.mkdtemp(dir=self.tmp)
+        self.log = os.path.join(d, "rank.log")
+        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log], stdout=subprocess.PIPE, text=True)
+        if p.stdout.readline().strip() != "ready":
+            p.kill()
+            raise RuntimeError("fake rank did not start")
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.pid = p.pid
+
+    def tool_run(self, *args, fail="", state=0):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL=fail, STUB_STATE=str(state))
+        return subprocess.run([self.tool, *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def result(self, p, verb, outcome, source, cls=None):
+        """Check p's result line and exit status; return the line's fields."""
+        out = p.stdout + p.stderr
+        err = [l for l in p.stderr.split("\n") if l]
+        self.assertTrue(err, "no stderr at all:\n" + out)
+        self.assertTrue(err[-1].startswith(PREFIX), "the last line of stderr is not the result line:\n" + out)
+        self.assertEqual(sum(l.startswith(PREFIX) for l in out.split("\n")), 1, "not exactly one result line:\n" + out)
+        version, _, body = err[-1][len(PREFIX):].partition(" ")
+        self.assertEqual(version, "v1", out)
+        fields = json.loads(body)
+        self.assertEqual(sorted(fields), ["class", "outcome", "source", "verb"], out)
+        self.assertEqual((fields["verb"], fields["outcome"], fields["source"]), (verb, outcome, source), out)
+        if cls is not None:
+            self.assertEqual(fields["class"], cls, out)
+        self.assertEqual(p.returncode, want_exit(outcome, source), out)
+        return fields
+
+    def suspend(self):
+        s = self.tool_run("suspend", str(self.pid))
+        self.addCleanup(self.tool_run, "resume", str(self.pid))
+        return s
+
+    # ok
+
+    def test_suspend_then_resume_through_the_holder(self):
+        s = self.suspend()
+        self.result(s, "suspend", "ok", "suspended", "none")
+        self.result(self.tool_run("resume", str(self.pid)), "resume", "ok", "resumed", "none")
+
+    def test_suspend_stop_then_resume(self):
+        self.result(self.suspend(), "suspend", "ok", "suspended")
+        self.result(self.tool_run("stop", str(self.pid)), "stop", "ok", "suspended", "none")
+        self.result(self.tool_run("resume", str(self.pid), state=2), "resume", "ok", "resumed", "none")
+
+    # refused
+
+    def test_usage_error_is_refused(self):
+        p = self.tool_run("--sync-open", "5", "suspend", str(self.pid))
+        self.result(p, "suspend", "refused", "resumed", "usage")
+        self.assertIn("--sync-open goes with --fabric-map", p.stderr)
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_unknown_action_is_refused(self):
+        self.result(self.tool_run("frobnicate", str(self.pid)), "", "refused", "resumed", "usage")
+
+    def test_second_suspend_is_refused(self):
+        self.result(self.suspend(), "suspend", "ok", "suspended")
+        p = self.tool_run("suspend", str(self.pid))
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertIn("already suspended", p.stderr)
+
+    def test_stop_without_a_holder_is_refused(self):
+        p = self.tool_run("stop", str(self.pid))
+        self.result(p, "stop", "refused", "unknown", "holder")
+        self.assertIn("is not suspended", p.stderr)
+
+    def test_a_pid_that_does_not_exist_has_exited(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        self.result(self.tool_run("suspend", str(gone.pid)), "suspend", "refused", "exited")
+
+    # failed, source resumed
+
+    def test_failed_lock_rolled_back(self):
+        p = self.tool_run("suspend", str(self.pid), fail="lock")
+        self.result(p, "suspend", "failed", "resumed", "lock")
+        # The text an agent without the line reads.
+        self.assertIn("suspend failed; rolled back, the workload runs as before", p.stdout + p.stderr)
+
+    # failed, source suspended
+
+    def test_failed_lock_whose_rollback_fails(self):
+        p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")
+        self.result(p, "suspend", "failed", "suspended", "rollback")
+        self.assertIn("suspend failed and so did the rollback", p.stdout + p.stderr)
+
+    def test_resume_after_stop_whose_restore_fails(self):
+        self.result(self.suspend(), "suspend", "ok", "suspended")
+        self.result(self.tool_run("stop", str(self.pid)), "stop", "ok", "suspended")
+        p = self.tool_run("resume", str(self.pid), fail="restore", state=2)  # CHECKPOINTED, as CRIU restored it
+        self.result(p, "resume", "failed", "suspended", "restore")
+        self.assertIn("pids left SIGSTOPped", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

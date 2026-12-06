@@ -59,7 +59,8 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 
 If any step of `suspend` fails, the tool undoes the driver lock or checkpoint,
 then runs `load`, `remap` and `resume`, so the workload runs on as before, and
-reports whether the rollback worked.
+reports whether the rollback worked, both as text and in its
+[result line](#result-line).
 
 ![nvsnap-gpu-suspend: quiesce, release, driver lock and checkpoint, CRIU; after the restore, driver restore, load, remap, resume](../figures/nvsnap-gpushare-suspend-resume.svg)
 
@@ -114,6 +115,56 @@ nvsnap-gpu-suspend --gpu-map /ckpt/<id>/gpus --cache /cache resume <pids...>
 nvsnap-gpu-suspend cache-prefetch /ckpt/store /ckpt/<id> /cache
 nvsnap-gpu-suspend cache-gc /cache <max-GiB>
 ```
+
+### Result line
+
+Every run of `nvsnap-gpu-suspend` except `probe` ends with one line on
+stderr, the last line it prints, and exits with the status that line's
+outcome maps to:
+
+```text
+nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
+```
+
+| Exit | `outcome` | `source` | Meaning |
+| --- | --- | --- | --- |
+| 0 | `ok` | the verb's end state | The step worked. |
+| 10 | `refused` | any | The tool declined and left the workload as it found it: a usage error, a pid already suspended, the memory guard. |
+| 20 | `failed` | `resumed` | The step failed and the workload runs, because the tool rolled back or never touched it. |
+| 30 | `failed` | `suspended`, `locked`, `exited` or `unknown` | The step failed and the workload does not run as before. |
+
+- `verb` is the action, or `""` when it is not one the tool knows.
+- `source` is the state the run left the workload in:
+  - `resumed`: it runs;
+  - `suspended`: CUDA-checkpointed, frozen or stopped for CRIU, so it serves nothing;
+  - `locked`: CUDA-locked;
+  - `exited`: a pid is gone;
+  - `unknown`.
+  After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
+  `suspended`, `lock` and `restore` report `locked`, and every other verb
+  reports `resumed`.
+- `class` names the step that decided the outcome, for example `memory`,
+  `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
+  success, or `unsynced` for a `--sync-open` resume that let launches through
+  before every node resumed.
+- Compatibility:
+  - Within v1, a newer tool may add fields and classes.
+  - A new `outcome` or `source` value needs v2.
+  - The agent reads a line of another version, a line it cannot parse, or a line whose exit status
+    does not match as "outcome unknown". It never takes such a line as a success. After a suspend, it
+    replaces the source instead of resuming it.
+- `probe` keeps its own contract: it prints the verdict on its first stdout
+  line, exits 2 for a GPU fault, and prints no result line.
+- A tool killed by a signal prints no line.
+
+The agent reads the outcome from this line (`internal/agent/gpushare_result.go`).
+It does not rely on the text, because the tool and the agent can differ in
+version: a restore mounts the bundle its checkpoint recorded
+([VERSIONED-NODE-BUNDLE.md](VERSIONED-NODE-BUNDLE.md)). With no line, from a
+tool that predates it, the agent falls back to the text as before; for example,
+"suspend failed and so did the rollback" still means the source is left
+suspended. The text lines and that fallback stay for as long as any
+checkpoint records a tool without the line.
 
 ### Chunk store
 
