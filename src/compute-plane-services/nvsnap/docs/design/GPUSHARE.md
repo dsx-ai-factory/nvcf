@@ -589,7 +589,10 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   workers and their active-message handlers, and memory registrations are
   made again, on the NICs the process now has. New UCX work keeps waiting
   until `remap` (with the exchange file) or `resume`. A worker's event fd
-  keeps its number; an app waiting on it is woken.
+  keeps its number; an app waiting on it is woken. An epoll entry belongs
+  to the file, not the number, so the library records the app's
+  `epoll_ctl` calls on a worker's event fd and adds each entry again on
+  the rebuilt worker's file (an epoll set the app closed is dropped).
 - **Clone semantics:** endpoints and rkeys from before are not made again
   unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or

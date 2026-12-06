@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -674,6 +675,8 @@ API unsigned ucp_worker_progress(ucp_worker_h worker)
     return n;
 }
 
+static void ux_efd_given(int fd);  /* the app's epoll sets on it are followed across rebuilds */
+
 API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
 {
     ux_enter(1);
@@ -685,6 +688,7 @@ API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
         if (o->u.w.efd < 0) o->u.w.efd = o->u.w.real_efd = *fd;
         *fd = o->u.w.efd;
         pthread_mutex_unlock(&ux_mu);
+        ux_efd_given(*fd);
     }
     ux_leave();
     return s;
@@ -1270,11 +1274,101 @@ static int ux_drain(double deadline)
  * destroy, so an eventfd takes the number at once (see close below). */
 static __thread int ux_keep_fd = -1, ux_keep_with = -1;
 
+/* The app's epoll registrations of a worker's event fd. The number stays
+ * across a rebuild (dup2), but an epoll entry belongs to the file the
+ * number had: the old file goes at the release, and its entries with it.
+ * The rebuild adds each one again on the new file (ux_epoll_rearm).
+ * ux_ep_mu is a leaf lock, not ux_mu: UCX calls epoll_ctl itself (its own
+ * event sets), also from calls this library makes holding ux_mu. */
+struct ux_epreg { int epfd, fd; struct epoll_event ev; };
+static pthread_mutex_t ux_ep_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct ux_epreg *ux_epr;
+static int ux_n_epr, ux_cap_epr;
+static int ux_efds[256], ux_n_efds;  /* event fd numbers handed to the app */
+static int (*ux_real_epoll_ctl)(int, int, int, struct epoll_event *);
+
+/* ux_ep_mu held. Counts change with atomic stores: close and epoll_ctl
+ * read them without the lock to skip it when there is nothing to do. */
+static void ux_ep_drop(int i)
+{
+    ux_epr[i] = ux_epr[ux_n_epr - 1];
+    __atomic_store_n(&ux_n_epr, ux_n_epr - 1, __ATOMIC_RELEASE);
+}
+
+static void ux_efd_given(int fd)
+{
+    pthread_mutex_lock(&ux_ep_mu);
+    int seen = 0;
+    for (int i = 0; i < ux_n_efds && !seen; i++) seen = ux_efds[i] == fd;
+    if (!seen && ux_n_efds < 256) ux_efds[ux_n_efds] = fd, __atomic_store_n(&ux_n_efds, ux_n_efds + 1, __ATOMIC_RELEASE);
+    else if (!seen) {
+        static int said;
+        if (!said++) ux_ulog("more than 256 worker event fds: epoll sets on the others are not watched again after a rebuild");
+    }
+    pthread_mutex_unlock(&ux_ep_mu);
+}
+
+API int epoll_ctl(int epfd, int op, int fd, struct epoll_event *ev)
+{
+    if (!ux_real_epoll_ctl) *(void **)&ux_real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
+    int r = ux_real_epoll_ctl(epfd, op, fd, ev);
+    if (r || !__atomic_load_n(&ux_n_efds, __ATOMIC_ACQUIRE)) return r;
+    int save = errno;
+    pthread_mutex_lock(&ux_ep_mu);
+    int known = 0;
+    for (int i = 0; i < ux_n_efds && !known; i++) known = ux_efds[i] == fd;
+    int at = -1;
+    for (int i = 0; known && i < ux_n_epr && at < 0; i++) if (ux_epr[i].epfd == epfd && ux_epr[i].fd == fd) at = i;
+    if (known && op == EPOLL_CTL_DEL && at >= 0) ux_ep_drop(at);
+    else if (known && (op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD) && ev) {
+        if (at < 0 && ux_n_epr == ux_cap_epr) {
+            int cap = ux_cap_epr ? 2 * ux_cap_epr : 8;
+            struct ux_epreg *t = realloc(ux_epr, cap * sizeof(*t));
+            if (t) ux_epr = t, ux_cap_epr = cap;
+        }
+        if (at < 0 && ux_n_epr < ux_cap_epr) at = ux_n_epr, __atomic_store_n(&ux_n_epr, ux_n_epr + 1, __ATOMIC_RELEASE);
+        if (at >= 0) ux_epr[at] = (struct ux_epreg){ epfd, fd, *ev };
+    }
+    pthread_mutex_unlock(&ux_ep_mu);
+    errno = save;
+    return r;
+}
+
+/* After a rebuild put the new worker's file at efd: add the app's epoll
+ * entries for efd again. An epoll set the app closed meanwhile (EBADF, or
+ * a number now not an epoll set: EINVAL) is forgotten. */
+static void ux_epoll_rearm(int efd)
+{
+    if (!ux_real_epoll_ctl) *(void **)&ux_real_epoll_ctl = dlsym(RTLD_NEXT, "epoll_ctl");
+    pthread_mutex_lock(&ux_ep_mu);
+    for (int i = 0; i < ux_n_epr;) {
+        struct ux_epreg *e = &ux_epr[i];
+        if (e->fd != efd) { i++; continue; }
+        struct epoll_event ev = e->ev;
+        int r = ux_real_epoll_ctl(e->epfd, EPOLL_CTL_ADD, efd, &ev);
+        if (r && errno == EEXIST) ev = e->ev, r = ux_real_epoll_ctl(e->epfd, EPOLL_CTL_MOD, efd, &ev);
+        if (r) {
+            ux_ulog("epoll set %d: could not watch the rebuilt worker's event fd %d again: %s", e->epfd, efd, strerror(errno));
+            ux_ep_drop(i);
+            continue;
+        }
+        i++;
+    }
+    pthread_mutex_unlock(&ux_ep_mu);
+}
+
 API int close(int fd)
 {
     static int (*real_close)(int);
     if (!real_close) *(void **)&real_close = dlsym(RTLD_NEXT, "close");
     if (fd >= 0 && fd == ux_keep_fd) return dup2(ux_keep_with, fd) < 0 ? -1 : 0;
+    /* An epoll set closed: its entries go. close may run in a signal
+     * handler: only if the lock is free (an entry left goes at the rearm,
+     * which drops a set it cannot add to). */
+    if (fd >= 0 && __atomic_load_n(&ux_n_epr, __ATOMIC_ACQUIRE) && !pthread_mutex_trylock(&ux_ep_mu)) {
+        for (int i = 0; i < ux_n_epr;) if (ux_epr[i].epfd == fd) ux_ep_drop(i); else i++;
+        pthread_mutex_unlock(&ux_ep_mu);
+    }
     return real_close(fd);
 }
 
@@ -1441,7 +1535,10 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             if (fd != o->u.w.efd && dup2(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
             if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
             o->u.w.placeholder = -1;
-            /* UCX keeps polling fd; the app polls efd: the same file now. */
+            /* UCX keeps polling fd; the app polls efd: the same file now.
+             * The app's epoll sets watch it again (the signal after the
+             * rebuild then wakes them). */
+            if (s == UCS_OK) ux_epoll_rearm(o->u.w.efd);
         }
     }
     return s;

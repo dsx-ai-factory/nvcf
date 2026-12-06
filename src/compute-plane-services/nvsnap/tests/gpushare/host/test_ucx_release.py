@@ -164,7 +164,13 @@ unsigned ucp_worker_progress(ucp_worker_h w)
 }
 ucs_status_t ucp_worker_get_efd(ucp_worker_h w, int *fd) { if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM; *fd = ((struct o *)w)->fd; return UCS_OK; }
 ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
-ucs_status_t ucp_worker_signal(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+/* As UCX's: the worker's event fd becomes readable. */
+ucs_status_t ucp_worker_signal(ucp_worker_h w)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    uint64_t one = 1;
+    return write(((struct o *)w)->fd, &one, sizeof(one)) == sizeof(one) ? UCS_OK : UCS_ERR_IO_ERROR;
+}
 void ucp_worker_release_address(ucp_worker_h w, ucp_address_t *a) { (void)w; free(a); }
 ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h w, const ucp_am_handler_param_t *p)
 {
@@ -242,10 +248,12 @@ PLUGIN = r"""
 #include <stdint.h>
 #include <string.h>
 #include <linux/kcmp.h>
+#include <sys/epoll.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <ucp/api/ucp.h>
 static ucp_context_h ctx;
+static int epfd = -1;  /* the app's own epoll set, with the worker's event fd in it */
 static ucp_worker_h w;
 static ucp_mem_h memh;
 static ucp_ep_h ep, ep2;
@@ -342,6 +350,19 @@ int plugin(char c, char *out, size_t n)
         if (!s) s = put(ep2, rkey2, 0);
     } else if (c == 'Q') s = put(ep2, rkey2, 0);                   /* on the endpoint 'O' made */
     else if (c == 'X') { extern int stub_fail_ep_create; stub_fail_ep_create = 1; }  /* the next endpoint create fails */
+    else if (c == 'E') {                                            /* an epoll set watching the event fd */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        s = epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev);
+    } else if (c == 'W') {                                          /* signal the worker: does the epoll set wake? */
+        struct epoll_event ev = { 0 };
+        uint64_t v;
+        s = ucp_worker_signal(w);
+        int n = s ? -1 : epoll_wait(epfd, &ev, 1, 2000);
+        if (n == 1 && ev.data.u64 == 7) s = read(efd, &v, sizeof(v)) == sizeof(v) ? 0 : 3;  /* drained */
+        else if (!s) s = 100 + n;
+    }
+    else if (c == 'Z') { s = close(epfd); epfd = -1; }              /* the app closes its epoll set */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
     snprintf(out, n, "%d", s);
     return s;
@@ -483,6 +504,22 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
         self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_epoll_set_watching_the_event_fd_wakes_after_a_rebuild(self):
+        # The app put the worker's event fd in its own epoll set before the
+        # release. The number is kept across the rebuild; the set must still
+        # watch it (an epoll entry belongs to the file the number had).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the app's epoll set missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("Z"), "0 live=1,1,0,1,0,0 uaf=0")  # a set the app closed is not added to again
+        self.cycle()
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
 
     def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
         self.start()
