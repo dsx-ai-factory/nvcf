@@ -426,6 +426,14 @@ static pthread_cond_t ux_gate_cv = PTHREAD_COND_INITIALIZER;
  * wait for the gate this same thread holds closed. */
 static __thread int ux_driving;
 
+/* Set (with ux_driving) on the thread that force-closes endpoints at the
+ * release: a callback UCX runs from that close's progress (a send it
+ * cancels) may close or destroy what it holds, but makes nothing new and
+ * sends nothing, as UCX is going (UCS_ERR_CANCELED). */
+static __thread int ux_releasing;
+#define UX_NOT_RELEASING(ret) \
+    do { if (ux_releasing) return (ret); } while (0)
+
 /* Enter UCX for work that may wait (wait = 1) or not (returns -1 while
  * released: progress and queries on a released worker do nothing). */
 static int ux_enter(int wait)
@@ -519,6 +527,7 @@ API void ucp_config_release(ucp_config_t *config)
 API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_version, const ucp_params_t *params,
                                   const ucp_config_t *config, ucp_context_h *context_p)
 {
+    UX_NOT_RELEASING(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
     start_ctl(); /* "quiesce" must reach a process that uses UCX */
@@ -609,6 +618,7 @@ static const uint64_t ux_worker_known = UCP_WORKER_PARAM_FIELD_THREAD_MODE | UCP
 
 API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_params_t *params, ucp_worker_h *worker_p)
 {
+    UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX);
     struct ux_ucpl *l = ULIB(c);
@@ -798,6 +808,7 @@ API ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h worker, const ucp_a
 
 API ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h worker, const ucp_request_param_t *param)
 {
+    UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -840,6 +851,7 @@ static const uint64_t ux_ep_known = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_P
 
 API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *params, ucp_ep_h *ep_p)
 {
+    UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *w = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(w);
@@ -924,6 +936,7 @@ API ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
 
 API ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
 {
+    UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_look(ep, K_EP);
     ucs_status_ptr_t r;
@@ -963,6 +976,7 @@ static const void *ux_rebound_rkey(const void *buf)
 
 API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rkey_h *rkey_p)
 {
+    UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP);
     struct ux_ucpl *l = ULIB(e);
@@ -1002,6 +1016,7 @@ static const uint64_t ux_mem_known = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_M
 
 API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *params, ucp_mem_h *memh_p)
 {
+    UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX);
     struct ux_ucpl *l = ULIB(c);
@@ -1088,6 +1103,7 @@ static const ucp_request_param_t *ux_map_param(const ucp_request_param_t *param,
 API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, uint64_t remote_addr,
                                  ucp_rkey_h rkey, const ucp_request_param_t *param)
 {
+    UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP), *k = ux_look(rkey, K_RKEY);
     ucs_status_ptr_t r;
@@ -1107,6 +1123,7 @@ API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, 
 API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64_t remote_addr, ucp_rkey_h rkey,
                                  const ucp_request_param_t *param)
 {
+    UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP), *k = ux_look(rkey, K_RKEY);
     ucs_status_ptr_t r;
@@ -1126,6 +1143,7 @@ API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64
 API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *header, size_t header_length,
                                      const void *buffer, size_t count, const ucp_request_param_t *param)
 {
+    UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP);
     ucs_status_ptr_t r;
@@ -1155,11 +1173,24 @@ API void ucp_request_free(void *request)
     __atomic_sub_fetch(&ux_outstanding, 1, __ATOMIC_SEQ_CST);
 }
 
+/* Through the gate, as every call that reaches a worker: with UCX work
+ * held it waits (a cancel the drain needs then lets the quiesce end as
+ * busy, and runs). One that waited across a release does nothing: the
+ * request went with the worker it was made on, and passing it to the
+ * rebuilt one would reach freed memory. UCX's cancel is best effort (a
+ * request may complete normally instead), so dropping it is within what
+ * the app must handle; holding it for after the rebuild is not possible. */
 API void ucp_request_cancel(ucp_worker_h worker, void *request)
 {
-    struct ux_obj *o = ux_look(worker, K_WORKER);
-    struct ux_ucpl *l = ULIB(o);
-    if (l) l->request_cancel(UREAL(o, worker), request);
+    unsigned gen = __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST);
+    int released = __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) && !ux_driving;
+    ux_enter(1);
+    if (!released && gen == __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST)) {
+        struct ux_obj *o = ux_look(worker, K_WORKER);
+        struct ux_ucpl *l = ULIB(o);
+        if (l && (!o || o->real)) l->request_cancel(UREAL(o, worker), request);
+    }
+    ux_leave();
 }
 
 /* ---- Release and rebuild. ---------------------------------------------- */
@@ -1478,6 +1509,46 @@ void nvsnap_ucx_open(void)
     }
 }
 
+/* Force-close every live endpoint. A close may leave a request that
+ * completes only as its worker progresses, and UCX runs the app's callbacks
+ * from that progress (a send it cancels). As in the drain, the progress
+ * runs without ux_mu and with ux_driving set, so such a callback may call
+ * UCX without waiting for the gate this thread holds closed or for ux_mu;
+ * with ux_releasing set it cannot make anything new. Each endpoint is
+ * marked dead before its close, so a callback closing it again finds a
+ * dead one and does not reach UCX twice; it may then free the record, so
+ * nothing of the record is read after the close. Only this thread changes
+ * the records meanwhile: the gate is closed and nothing is inside UCX. */
+static void ux_release_eps(void)
+{
+    for (;;) {
+        pthread_mutex_lock(&ux_mu);
+        struct ux_obj *e = NULL;
+        for (int k = 0; !e && k < ux_n_objs; k++)
+            if (ux_objs[k]->kind == K_EP && ux_objs[k]->real && !ux_objs[k]->dead) e = ux_objs[k];
+        if (!e) {
+            pthread_mutex_unlock(&ux_mu);
+            return;
+        }
+        void *real = e->real;
+        struct ux_ucpl *l = e->lib;
+        struct ux_obj *w = e->parent;
+        void *wreal = w ? w->real : NULL;
+        struct ux_ucpl *wl = w ? w->lib : NULL;
+        e->real = NULL;
+        e->dead = 1;
+        pthread_mutex_unlock(&ux_mu);
+        ux_driving = ux_releasing = 1;
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS, .flags = UCP_EP_CLOSE_FLAG_FORCE };
+        ucs_status_ptr_t r = l->ep_close_nbx(real, &p);
+        if (UCS_PTR_IS_PTR(r)) {
+            while (wreal && l->request_check_status(r) == UCS_INPROGRESS) wl->worker_progress(wreal);
+            l->request_free(r);
+        }
+        ux_driving = ux_releasing = 0;
+    }
+}
+
 int nvsnap_ucx_release(char *reply, size_t n)
 {
     if (ux_released) return 0;
@@ -1525,18 +1596,9 @@ int nvsnap_ucx_release(char *reply, size_t n)
             ux_objs[k]->real = NULL;
             ux_objs[k]->dead = 1;
         }
-    for (int k = 0; k < ux_n_objs; k++)
-        if (ux_objs[k]->kind == K_EP && ux_objs[k]->real && !ux_objs[k]->dead) {
-            ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_FLAGS, .flags = UCP_EP_CLOSE_FLAG_FORCE };
-            ucs_status_ptr_t r = ux_objs[k]->lib->ep_close_nbx(ux_objs[k]->real, &p);
-            if (UCS_PTR_IS_PTR(r)) {
-                struct ux_obj *w = ux_objs[k]->parent;
-                while (ux_objs[k]->lib->request_check_status(r) == UCS_INPROGRESS) w->lib->worker_progress(w->real);
-                ux_objs[k]->lib->request_free(r);
-            }
-            ux_objs[k]->real = NULL;
-            ux_objs[k]->dead = 1;
-        }
+    pthread_mutex_unlock(&ux_mu);
+    ux_release_eps();
+    pthread_mutex_lock(&ux_mu);
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_MEMH && ux_objs[k]->real) {
             ux_objs[k]->lib->mem_unmap(ux_objs[k]->parent->real, ux_objs[k]->real);

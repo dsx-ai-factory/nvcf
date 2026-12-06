@@ -44,6 +44,11 @@ worker's control socket. It checks that
     "release" then destroys nothing;
   * a worker another thread destroys while the drain looks workers up is
     not progressed after it is freed;
+  * a completion callback that the release's forced close of an endpoint
+    runs may call UCX (close that endpoint) without hanging the release,
+    and cannot make new UCX objects then;
+  * ucp_request_cancel waits for the gate as other calls do; across a
+    release it does nothing (the request went with its worker);
   * an app's epoll set on a worker's event fd wakes after a rebuild also
     when it was added by the raw epoll_ctl system call (as Go's runtime
     adds it), before the release or while released.
@@ -59,6 +64,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,6 +105,7 @@ int stub_uaf;       /* calls on a destroyed object */
 int stub_efd = -1;  /* the live worker's event fd */
 int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREACHABLE) */
 int stub_signals;  /* ucp_worker_signal calls that reached UCX */
+int stub_cancels;  /* ucp_request_cancel calls that reached UCX on a live worker */
 
 static struct o *mk(int kind)
 {
@@ -162,9 +169,20 @@ ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
  * calls the callback (as UCX does, from inside ucp_worker_progress). */
 static void *pend_req, *pend_data;
 static ucp_send_nbx_callback_t pend_cb;
+/* A forced close with a send still pending on the endpoint: the close is in
+ * progress until the next progress, which completes the send as cancelled
+ * (its callback runs from inside that progress, as UCX's does). */
+static void *close_req;
 unsigned ucp_worker_progress(ucp_worker_h w)
 {
     ok(w, 2);
+    if (close_req) {
+        void *r = pend_req;
+        close_req = NULL;
+        pend_req = NULL;
+        if (r) pend_cb(r, UCS_ERR_CANCELED, pend_data);
+        return 1;
+    }
     void *r = pend_req;
     if (!r) return 0;
     pend_req = NULL;
@@ -198,7 +216,14 @@ ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e
     *e = (ucp_ep_h)mk(3);
     return UCS_OK;
 }
-ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; if (ok(e, 3)) rm(e); return NULL; }
+ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p)
+{
+    (void)p;
+    if (!ok(e, 3)) return NULL;
+    rm(e);
+    if (pend_req) return close_req = mk(6);
+    return NULL;
+}
 ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h e, unsigned m) { (void)m; if (ok(e, 3)) rm(e); return NULL; }
 ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; ok(e, 3); return NULL; }
 ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h e, const ucp_ep_evaluate_perf_param_t *p, ucp_ep_evaluate_perf_attr_t *a) { (void)p; (void)a; return ok(e, 3) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
@@ -230,6 +255,10 @@ static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *
 {
     if (!ok(e, 3) || (k && !ok(k, 5))) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
     if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) && !ok(p->memh, 4)) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_REQUEST) && (p->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK)) {
+        pend_req = p->request, pend_cb = p->cb.send, pend_data = NULL;  /* in the app's own request storage */
+        return p->request;
+    }
     if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA)) {
         struct o *r = mk(6);
         if (p->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) pend_req = r, pend_cb = p->cb.send, pend_data = p->user_data;
@@ -240,9 +269,9 @@ static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *
 ucs_status_ptr_t ucp_put_nbx(ucp_ep_h e, const void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
 ucs_status_ptr_t ucp_get_nbx(ucp_ep_h e, void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
 ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h e, unsigned id, const void *h, size_t hl, const void *b, size_t n, const ucp_request_param_t *p) { (void)id; (void)h; (void)hl; (void)b; (void)n; return op(e, NULL, p); }
-ucs_status_t ucp_request_check_status(void *r) { return ok(r, 6) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_request_check_status(void *r) { return !ok(r, 6) ? UCS_ERR_INVALID_PARAM : r == close_req ? UCS_INPROGRESS : UCS_OK; }
 void ucp_request_free(void *r) { if (ok(r, 6)) rm(r); }
-void ucp_request_cancel(ucp_worker_h w, void *r) { (void)r; ok(w, 2); }
+void ucp_request_cancel(ucp_worker_h w, void *r) { (void)r; if (ok(w, 2)) stub_cancels++; }
 /* Not handled by the library: a plugin importing it refuses the release. */
 ucs_status_ptr_t ucp_tag_send_nbx(ucp_ep_h e, const void *b, size_t n, ucp_tag_t t, const ucp_request_param_t *p) { (void)b; (void)n; (void)t; return op(e, NULL, p); }
 """
@@ -254,6 +283,7 @@ int cuMemRetainAllocationHandle(unsigned long long *h, void *a) { (void)a; *h = 
 
 # The plugin: what NIXL's UCX plugin does with UCX, by command.
 PLUGIN = r"""
+#include <pthread.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -310,6 +340,35 @@ static void map_from_cb(void *req, ucs_status_t st, void *data)
                                 .length = 4096, .flags = UCP_MEM_MAP_ALLOCATE };
     cb_map_status = ucp_mem_map(ctx, &mp, &cb_memh);
     ucp_request_free(req);
+}
+
+/* A send in the app's own request storage whose callback, run when the
+ * release's forced close cancels it, takes the engine's error path: close
+ * the endpoint, and (as a careless one might) map new memory. */
+static char app_req[256];
+static int cbx_runs, cbx_status = 1, cbx_close = 1, cbx_map = 1;
+static void close_on_cancel(void *req, ucs_status_t st, void *data)
+{
+    (void)req; (void)data;
+    cbx_runs++;
+    cbx_status = st;
+    ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL);
+    cbx_close = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH | UCP_MEM_MAP_PARAM_FIELD_FLAGS,
+                                .length = 4096, .flags = UCP_MEM_MAP_ALLOCATE };
+    ucp_mem_h m;
+    cbx_map = ucp_mem_map(ctx, &mp, &m);
+}
+
+/* A request cancel on its own thread (it may wait for the gate). */
+static pthread_t cancel_th;
+static int cancel_started;
+static void *cancel_main(void *a)
+{
+    (void)a;
+    __atomic_store_n(&cancel_started, 1, __ATOMIC_SEQ_CST);
+    ucp_request_cancel(w, app_req);
+    return NULL;
 }
 
 /* For the race worker: destroy the worker (on its own thread), and does a
@@ -375,7 +434,24 @@ int plugin(char c, char *out, size_t n)
                                                   UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = map_from_cb };
         ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
         s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
-    } else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
+    } else if (c == 'P') {                                          /* a send in the app's request storage, left pending */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_REQUEST |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .request = app_req,
+                                  .cb.send = close_on_cancel };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'q') s = cbx_runs;                              /* its callback's runs, status, close, map */
+    else if (c == 'u') s = cbx_status;
+    else if (c == 'v') s = cbx_close;
+    else if (c == 'V') s = cbx_map;
+    else if (c == 'x') {                                            /* returns once the thread is about to cancel */
+        __atomic_store_n(&cancel_started, 0, __ATOMIC_SEQ_CST);
+        s = pthread_create(&cancel_th, NULL, cancel_main, NULL);
+        while (!s && !__atomic_load_n(&cancel_started, __ATOMIC_SEQ_CST)) sched_yield();
+    }
+    else if (c == 'y') { extern int stub_cancels; pthread_join(cancel_th, NULL); s = stub_cancels; }
+    else if (c == 'z') { extern int stub_cancels; s = stub_cancels; }
+    else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
     else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
     else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
     else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
@@ -574,7 +650,7 @@ class UcxRelease(unittest.TestCase):
         cc("-shared", "-fPIC", "-Wl,-soname,libucp-x.so", "-o", os.path.join(t, "libucp-x.so"), os.path.join(t, "ucp.c"))
         for p in ("plugin", "plugin-tag"):
             cc("-shared", "-fPIC", "-o", os.path.join(t, p + ".so"), os.path.join(t, p + ".c"), "-L" + t,
-               "-l:libucp-x.so", "-Wl,-rpath," + t)
+               "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
         cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
         cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
@@ -807,6 +883,59 @@ class UcxRelease(unittest.TestCase):
         self.do("F")
         self.assertEqual(self.do("s"), "0 live=1,0,0,1,0,0 uaf=0", "the drain progressed a destroyed worker")
         self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_callback_the_release_forced_close_runs_may_call_ucx(self):
+        # The release force-closes an endpoint with a send still pending in
+        # the app's own request storage (not counted as outstanding). UCX
+        # cancels the send from the progress that completes the close, and
+        # its callback takes the engine's error path: it closes the
+        # endpoint. That call must not wait for the gate the release thread
+        # holds closed (the release would hang), nor reach UCX for an
+        # endpoint already being closed; new memory it maps is refused.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        try:
+            rep = self.ctl("release", timeout=10)
+        except socket.timeout:
+            self.fail("release hung: the callback its forced close ran waited on the gate")
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")     # the callback ran once, nothing left
+        self.assertEqual(self.do("u"), "-16 live=0,0,0,0,0,0 uaf=0")   # cancelled
+        self.assertEqual(self.do("v"), "0 live=0,0,0,0,0,0 uaf=0")     # its close succeeded, not reaching UCX twice
+        self.assertEqual(self.do("V"), "-16 live=0,0,0,0,0,0 uaf=0")   # no new memory while released
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
+
+    def test_a_request_cancel_across_a_release_does_not_reach_ucx(self):
+        # A cancel while released names a request destroyed with its
+        # worker: it waits for the gate like other calls, and then does
+        # nothing (the request is gone; its worker is a new one).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("x"), "0 live=0,0,0,0,0,0 uaf=0")
+        time.sleep(0.2)  # the cancel is called, and waits for the gate, before the rebuild
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("y"), "0 live=1,1,0,1,0,0 uaf=0", "a cancel reached UCX on a released worker")
+
+    def test_a_request_cancel_while_quiesced_runs_after_resume(self):
+        # Held, not dropped: with no release in between, the request still
+        # exists, and the cancel reaches UCX once UCX work runs again.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("x"), "0 live=1,1,1,1,1,0 uaf=0")
+        time.sleep(0.3)
+        self.assertEqual(self.do("z"), "0 live=1,1,1,1,1,0 uaf=0", "a cancel reached UCX with UCX work held")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("y"), "1 live=1,1,1,1,1,0 uaf=0")
 
     def test_allocated_memory_refuses(self):
         self.start()
