@@ -312,8 +312,7 @@ service can still serve traffic. [`StatusByWorkerReadiness`](#use-worker-readine
 changes this tradeoff by using only the inference worker's readiness to determine instance health.
 
 With utils high availability, an instance runs two utils replicas. Losing a utils replica alone does not make the
-instance unhealthy while another replica serves; the other health checks on this page still apply. Utils high
-availability is not active in this release: every instance keeps one utils pod.
+instance unhealthy while another replica serves; the other health checks on this page still apply.
 See [Utils high availability for Helm functions](../compute-plane/cluster-management/configuration.md#utils-high-availability-for-helm-functions).
 
 An instance transitions through these phases:

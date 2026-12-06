@@ -489,9 +489,9 @@ func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, ms *v1alph
 }
 
 // haUtilsReplicaPods returns the live utils replicas of an HA instance through the ownership chain
-// by UID, or nil when the instance has no utils Deployment. It does not depend on the HA path being
-// compiled in or enabled: an HA instance created before a switch to a build or setting without HA
-// keeps its replicas, and a replacement must stay registered to authenticate.
+// by UID, or nil when the instance has no utils Deployment. It does not depend on the HA mode: an HA
+// instance created before HA was switched off keeps its replicas, and a replacement must stay
+// registered to authenticate.
 // Replicas that have finished (Succeeded or Failed) are left out: they no longer authenticate.
 func (c K8sComputeBackend) haUtilsReplicaPods(ctx context.Context, ms *v1alpha1.MiniService) ([]*corev1.Pod, error) {
 	namespace := ms.Spec.Namespace

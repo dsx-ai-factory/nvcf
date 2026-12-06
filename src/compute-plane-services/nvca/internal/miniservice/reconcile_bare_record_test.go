@@ -59,9 +59,6 @@ import (
 )
 
 func testReconcileBareUtilsRecord(t *testing.T, podExists bool, failCreate func(client.Object) bool) *v1alpha1.MiniService {
-	prev := utilsHAImplemented
-	utilsHAImplemented = true
-	t.Cleanup(func() { utilsHAImplemented = prev })
 	helmObjs := []client.Object{
 		&appsv1.Deployment{
 			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},

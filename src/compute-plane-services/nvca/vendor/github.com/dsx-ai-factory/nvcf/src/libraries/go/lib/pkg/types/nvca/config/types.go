@@ -967,7 +967,7 @@ type WorkloadConfig struct {
 
 	// UtilsHAMode is the utils HA mode for MiniService (Helm) functions: "none" or empty (one utils pod, the
 	// default), "preferred" (two utils replicas, placed on separate nodes when possible) or "enforced" (two utils
-	// replicas that never share a node). Not active yet: NVCA keeps one utils pod per instance in this release.
+	// replicas that never share a node).
 	UtilsHAMode string `yaml:",omitempty"`
 }
 

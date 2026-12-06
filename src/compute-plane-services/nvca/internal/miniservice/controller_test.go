@@ -501,6 +501,7 @@ rules:
 		assert.Equal(ct, v1alpha1.MiniServiceInstallFailed, ms.Status.Phase)
 	}, 5*time.Second, 100*time.Millisecond)
 	cmpConditions(t, []metav1.Condition{
+		bareUtilsPodCondition,
 		{
 			Type:    v1alpha1.MiniServiceConditionInstallSuccessful,
 			Status:  metav1.ConditionFalse,
