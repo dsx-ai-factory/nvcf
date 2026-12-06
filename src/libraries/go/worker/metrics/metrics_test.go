@@ -60,8 +60,10 @@ func TestInitNatsStats(t *testing.T) {
 
 	// Registers the five GaugeFunc collectors against the default registry.
 	// Guarded by sync.Once, so a second call is a no-op (no duplicate-register panic).
+	// A nil connection is a no-op and must not consume the sync.Once.
+	require.NotPanics(t, func() { RegisterNatsStats(nil) })
 	require.NotPanics(t, func() {
-		initNatsStats(nc)
+		RegisterNatsStats(nc)
 		initNatsStats(nc)
 	})
 

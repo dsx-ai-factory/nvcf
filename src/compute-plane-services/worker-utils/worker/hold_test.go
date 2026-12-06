@@ -32,9 +32,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	utilsMetrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-utils/worker/metrics"
 )
@@ -88,9 +92,25 @@ func (f *holdFixture) readyStatus() int {
 }
 
 // startWait runs wait in the background and returns a channel with its result.
-func (f *holdFixture) startWait(ctx context.Context) <-chan error {
+// Test cleanup cancels the wait and joins the goroutine, so a failed test
+// cannot leave a wait running that changes the shared hold metrics later.
+func (f *holdFixture) startWait(t *testing.T, ctx context.Context) <-chan error {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
-	go func() { done <- f.hold.wait(ctx) }()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		done <- f.hold.wait(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(5 * time.Second):
+			t.Error("hold wait goroutine did not exit after cancel")
+		}
+	})
 	return done
 }
 
@@ -118,8 +138,10 @@ func requireStillHeld(t *testing.T, done <-chan error, d time.Duration) {
 // worker's metrics are registered and served.
 func metricValue(t *testing.T, name string) float64 {
 	t.Helper()
-	families, err := prometheus.DefaultGatherer.Gather()
-	require.NoError(t, err)
+	// Gather can report duplicate OTEL host collectors once a test process
+	// has run metrics.Initialize more than once (TestMain plus each worker);
+	// production calls it once. The returned families are still complete.
+	families, _ := prometheus.DefaultGatherer.Gather()
 	for _, mf := range families {
 		if mf.GetName() != name {
 			continue
@@ -142,7 +164,7 @@ func TestInvocationHold_NoFileNoWait(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, f.readyStatus(), "no hold file: readiness passes through")
 	start := time.Now()
-	require.NoError(t, waitResult(t, f.startWait(context.Background()), time.Second))
+	require.NoError(t, waitResult(t, f.startWait(t, context.Background()), time.Second))
 	assert.Less(t, time.Since(start), 100*time.Millisecond)
 
 	_, written := f.state(t)
@@ -160,7 +182,7 @@ func TestInvocationHold_FutureDeadlineHoldsThenProceeds(t *testing.T) {
 	// readiness is already held.
 	assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
 
-	done := f.startWait(context.Background())
+	done := f.startWait(t, context.Background())
 	requireStillHeld(t, done, 300*time.Millisecond)
 
 	assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus(), "readiness must be false while held")
@@ -190,7 +212,7 @@ func TestInvocationHold_FileRemovedMidWait(t *testing.T) {
 	f := newHoldFixture(t, holdCheckInterval)
 	f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
 
-	done := f.startWait(context.Background())
+	done := f.startWait(t, context.Background())
 	requireStillHeld(t, done, 300*time.Millisecond)
 
 	require.NoError(t, os.Remove(f.holdFile))
@@ -217,7 +239,7 @@ func TestInvocationHold_MalformedOrPastMeansNoHold(t *testing.T) {
 
 			assert.Equal(t, http.StatusOK, f.readyStatus())
 			start := time.Now()
-			require.NoError(t, waitResult(t, f.startWait(context.Background()), time.Second))
+			require.NoError(t, waitResult(t, f.startWait(t, context.Background()), time.Second))
 			assert.Less(t, time.Since(start), 100*time.Millisecond)
 
 			s, ok := f.state(t)
@@ -231,6 +253,54 @@ func TestInvocationHold_TrailingNewlineAccepted(t *testing.T) {
 	f := newHoldFixture(t, 10*time.Millisecond)
 	f.setDeadline(t, rfc3339(time.Now().Add(time.Hour))+"\n")
 	assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+}
+
+func TestInvocationHold_OversizedFileMeansNoHold(t *testing.T) {
+	future := rfc3339(time.Now().Add(time.Hour))
+
+	t.Run("valid deadline padded past the limit then garbage", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes)+"garbage")
+		assert.Equal(t, http.StatusOK, f.readyStatus())
+		require.NoError(t, waitResult(t, f.startWait(t, context.Background()), time.Second))
+	})
+
+	t.Run("exactly at the limit is still read", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes-len(future)))
+		assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+	})
+
+	t.Run("one byte over the limit is rejected", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes-len(future)+1))
+		assert.Equal(t, http.StatusOK, f.readyStatus())
+	})
+}
+
+func TestInvocationHold_LogsCarryFunctionIdentity(t *testing.T) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+
+	dir := t.TempDir()
+	holdFile := filepath.Join(dir, "hold-invocations")
+	h := newInvocationHold(holdFile, filepath.Join(dir, "state"),
+		zap.String("function_id", validFunctionId),
+		zap.String("function_version_id", validFunctionVersionId))
+	h.interval = 10 * time.Millisecond
+	deadline := time.Now().Add(200 * time.Millisecond)
+	require.NoError(t, os.WriteFile(holdFile, []byte(rfc3339(deadline)), 0o644))
+	require.NoError(t, h.wait(context.Background()))
+
+	entries := logs.FilterMessageSnippet("invocation hold").All()
+	require.Len(t, entries, 2, "one line at hold start and one at release")
+	for _, e := range entries {
+		fields := e.ContextMap()
+		assert.Equal(t, validFunctionId, fields["function_id"], e.Message)
+		assert.Equal(t, validFunctionVersionId, fields["function_version_id"], e.Message)
+		assert.Contains(t, fields, "deadline", e.Message)
+	}
+	assert.Equal(t, "expired", entries[1].ContextMap()["reason"])
 }
 
 // kubeletDir lays out a downward API volume the way kubelet's atomic writer
@@ -261,7 +331,7 @@ func TestInvocationHold_KubeletSymlinkSwap(t *testing.T) {
 		k := &kubeletDir{dir: filepath.Dir(f.holdFile)}
 		k.publish(t, filepath.Base(f.holdFile), rfc3339(time.Now().Add(400*time.Millisecond)))
 
-		done := f.startWait(context.Background())
+		done := f.startWait(t, context.Background())
 		requireStillHeld(t, done, 100*time.Millisecond)
 		k.publish(t, filepath.Base(f.holdFile), rfc3339(time.Now().Add(time.Hour)))
 		// Well past the first deadline, the renewed one keeps it held.
@@ -282,7 +352,7 @@ func TestInvocationHold_ShutdownDuringHold(t *testing.T) {
 	f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := f.startWait(ctx)
+	done := f.startWait(t, ctx)
 	requireStillHeld(t, done, 200*time.Millisecond)
 
 	cancel()
@@ -299,7 +369,7 @@ func TestInvocationHold_ShutdownDuringHold(t *testing.T) {
 
 func TestInvocationHold_LaterHoldHasNoEffect(t *testing.T) {
 	f := newHoldFixture(t, 10*time.Millisecond)
-	require.NoError(t, waitResult(t, f.startWait(context.Background()), time.Second))
+	require.NoError(t, waitResult(t, f.startWait(t, context.Background()), time.Second))
 
 	// A hold that appears after the worker passed the hold point is ignored:
 	// there is no drain mode.
@@ -382,6 +452,19 @@ func TestIntegrationShutdownDuringInvocationHold(t *testing.T) {
 	})
 	require.NoError(t, os.WriteFile(holdFile, []byte(rfc3339(time.Now().Add(time.Hour))), 0o644))
 
+	// The metrics listener must start before the hold, so a scrape during
+	// the hold sees hold_active=1.
+	var metricsStarted atomic.Bool
+	var stateAtMetricsStart atomic.Value
+	realInitializeMetrics := initializeMetrics
+	initializeMetrics = func(root string, nc *nats.Conn) error {
+		b, _ := os.ReadFile(stateFile)
+		stateAtMetricsStart.Store(string(b))
+		metricsStarted.Store(true)
+		return realInitializeMetrics(root, nc)
+	}
+	t.Cleanup(func() { initializeMetrics = realInitializeMetrics })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w, err := NewNVCFWorker(ctx, env.zapLogger, env.cfg)
@@ -395,6 +478,9 @@ func TestIntegrationShutdownDuringInvocationHold(t *testing.T) {
 		b, err := os.ReadFile(stateFile)
 		return err == nil && string(b) != "" && json.Valid(b) && strings.Contains(string(b), `"held":true`)
 	}, 10*time.Second, 20*time.Millisecond, "worker never reported held")
+	require.True(t, metricsStarted.Load(), "metrics listener not started before the hold")
+	assert.Empty(t, stateAtMetricsStart.Load(), "metrics listener started after the hold began")
+	assert.Equal(t, 1.0, metricValue(t, utilsMetrics.HoldActiveName))
 
 	w.Shutdown()
 	stopped := time.Now()

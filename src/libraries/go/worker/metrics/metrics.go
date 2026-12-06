@@ -87,6 +87,16 @@ func Initialize(rootNamespace string, nc *nats.Conn) error {
 	return nil
 }
 
+// RegisterNatsStats registers the gauges for a NATS connection. Initialize
+// does the same when it is given a connection; use this when metrics were
+// initialized, and the listener started, before the connection was in use. A
+// nil connection is a no-op.
+func RegisterNatsStats(nc *nats.Conn) {
+	if nc != nil {
+		initNatsStats(nc)
+	}
+}
+
 // we can only register one nats connection to the global metrics registry.
 // this issue only comes up in tests since during normal operation there will only ever
 // be one nats connection, created at startup. reconnects are handled internally.

@@ -44,8 +44,8 @@ const (
 	defaultHoldStateFile = "/var/run/nvsnap/worker/state"
 	// holdCheckInterval is how often the hold file is re-read while held.
 	holdCheckInterval = time.Second
-	// maxHoldFileBytes bounds the read of the hold file. An RFC3339
-	// timestamp is well under this.
+	// maxHoldFileBytes bounds the hold file. An RFC3339 timestamp is well
+	// under this; a larger file is malformed and means no hold.
 	maxHoldFileBytes = 256
 )
 
@@ -65,6 +65,8 @@ type invocationHold struct {
 	stateFile string
 	interval  time.Duration
 	now       func() time.Time
+	// logFields identify the function in every hold log line.
+	logFields []zap.Field
 	// passed is set once the worker has passed the hold point.
 	passed atomic.Bool
 }
@@ -75,7 +77,7 @@ type holdState struct {
 	Since string `json:"since,omitempty"`
 }
 
-func newInvocationHold(holdFile, stateFile string) *invocationHold {
+func newInvocationHold(holdFile, stateFile string, logFields ...zap.Field) *invocationHold {
 	if holdFile == "" {
 		holdFile = defaultHoldFile
 	}
@@ -87,7 +89,14 @@ func newInvocationHold(holdFile, stateFile string) *invocationHold {
 		stateFile: stateFile,
 		interval:  holdCheckInterval,
 		now:       time.Now,
+		logFields: logFields,
 	}
+}
+
+// log returns the global logger with the function identity attached. The
+// global logger is read at call time so a logger installed later is used.
+func (h *invocationHold) log() *zap.Logger {
+	return zap.L().With(h.logFields...)
 }
 
 // deadline returns the hold deadline if the hold file holds one in the
@@ -99,8 +108,8 @@ func (h *invocationHold) deadline() (time.Time, bool) {
 		return time.Time{}, false
 	}
 	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(io.LimitReader(f, maxHoldFileBytes))
-	if err != nil {
+	b, err := io.ReadAll(io.LimitReader(f, maxHoldFileBytes+1))
+	if err != nil || len(b) > maxHoldFileBytes {
 		return time.Time{}, false
 	}
 	d, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b)))
@@ -153,7 +162,7 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	start := h.now()
 	h.writeState(holdState{Held: true, Since: start.UTC().Format(time.RFC3339)})
 	utilsMetrics.HoldActiveGauge.Set(1)
-	zap.L().Info("invocation hold: waiting before pulling work",
+	h.log().Info("invocation hold: waiting before pulling work",
 		zap.Time("deadline", deadline),
 		zap.String("hold_file", h.holdFile))
 
@@ -182,7 +191,7 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	utilsMetrics.HoldActiveGauge.Set(0)
 	utilsMetrics.HoldSecondsCounter.Add(heldFor.Seconds())
 	h.writeState(holdState{Held: false})
-	zap.L().Info("invocation hold: released",
+	h.log().Info("invocation hold: released",
 		zap.String("reason", reason),
 		zap.Time("deadline", deadline),
 		zap.Duration("held", heldFor))
@@ -196,12 +205,12 @@ func (h *invocationHold) writeState(s holdState) {
 	dir := filepath.Dir(h.stateFile)
 	if _, err := os.Stat(dir); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			zap.L().Warn("invocation hold: state directory unavailable", zap.String("dir", dir), zap.Error(err))
+			h.log().Warn("invocation hold: state directory unavailable", zap.String("dir", dir), zap.Error(err))
 		}
 		return
 	}
 	if err := writeFileAtomic(h.stateFile, s); err != nil {
-		zap.L().Warn("invocation hold: failed to write state", zap.String("file", h.stateFile), zap.Error(err))
+		h.log().Warn("invocation hold: failed to write state", zap.String("file", h.stateFile), zap.Error(err))
 	}
 }
 

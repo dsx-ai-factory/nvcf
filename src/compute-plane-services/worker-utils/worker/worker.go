@@ -72,6 +72,10 @@ const defaultSharedConfigDir = "/config/shared"
 // worker-init (which owns the ESS agent that produces this file).
 const EssTokenFileName = "jwt.token"
 
+// initializeMetrics starts the metrics listener. It is a variable so tests can
+// observe when Run calls it.
+var initializeMetrics = metrics.Initialize
+
 type Config struct {
 	NVCFWorkerToken                     string        `mapstructure:"NVCF_WORKER_TOKEN"`
 	NVCFFqdn                            string        `mapstructure:"NVCF_FQDN_GRPC"`
@@ -288,7 +292,10 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(ctx)
-	hold := newInvocationHold(config.NvsnapHoldFile, config.NvsnapWorkerStateFile)
+	hold := newInvocationHold(config.NvsnapHoldFile, config.NvsnapWorkerStateFile,
+		zap.String("function_id", config.FunctionId),
+		zap.String("function_version_id", config.FunctionVersionId),
+		zap.String("instance_id", config.InstanceId))
 
 	w := &NVCFWorker{
 		globalCtx:               ctx,
@@ -496,6 +503,14 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 	}
 	zap.L().Info("inference container is ready")
 
+	// Start the metrics listener (:8010) before a possible invocation hold,
+	// so a scrape during the hold sees it. The NATS connection gauges are
+	// registered below, with the rest of the NATS setup.
+	err = initializeMetrics(metrics.NvcfRootNamespace, nil)
+	if err != nil {
+		return types.NewInternalError(err)
+	}
+
 	// Wait out an invocation hold, if any, before the first pull. This is
 	// separate from, and not counted against, INFERENCE_READY_TIMEOUT.
 	if err := w.hold.wait(w.shutdownCtx); err != nil {
@@ -538,10 +553,7 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 		return types.NewInternalError(err)
 	}
 
-	err = metrics.Initialize(metrics.NvcfRootNamespace, w.nvcfClient.NatsConn)
-	if err != nil {
-		return types.NewInternalError(err)
-	}
+	metrics.RegisterNatsStats(w.nvcfClient.NatsConn)
 
 	nvcfMetrics.WorkerNatsServerGauge.WithLabelValues(w.config.NVCFFqdnNATS).Set(1)
 
