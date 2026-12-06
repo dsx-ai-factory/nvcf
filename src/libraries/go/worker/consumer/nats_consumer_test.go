@@ -21,8 +21,10 @@ import (
 	"errors"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/semaphore"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAdjustMaxBatchIfNeeded(t *testing.T) {
@@ -94,4 +96,85 @@ func TestReleaseWork(t *testing.T) {
 	// Now release one
 	consumer.releaseWork()
 	assert.Equal(t, int64(1), consumer.workLimiter.MaxAvailable())
+}
+
+func TestSetMaxRequestConcurrency(t *testing.T) {
+	c := &GlobalNatsConsumer{
+		workLimiter:         semaphore.NewWeighted(2),
+		notifyWorkCompleted: sync.NewCond(&sync.Mutex{}),
+	}
+	c.maxPullBatchSize.Store(2)
+	assert.True(t, c.workLimiter.TryAcquire(2))
+
+	c.SetMaxRequestConcurrency(3)
+	assert.Equal(t, 3, c.MaxRequestConcurrency())
+	assert.Equal(t, int64(1), c.workLimiter.MaxAvailable())
+	assert.Equal(t, int64(2), c.maxPullBatchSize.Load(), "a larger limit keeps the batch size")
+
+	c.SetMaxRequestConcurrency(1)
+	assert.Equal(t, int64(-1), c.workLimiter.MaxAvailable(), "in-flight work is not cut")
+	assert.Equal(t, int64(1), c.maxPullBatchSize.Load())
+
+	c.SetMaxRequestConcurrency(0)
+	assert.Equal(t, 1, c.MaxRequestConcurrency(), "never below 1")
+}
+
+func TestSetMaxRequestConcurrencyWakesAWaitingFetch(t *testing.T) {
+	c := &GlobalNatsConsumer{
+		workLimiter:         semaphore.NewWeighted(1),
+		notifyWorkCompleted: sync.NewCond(&sync.Mutex{}),
+	}
+	assert.True(t, c.workLimiter.TryAcquire(1))
+	waiting := make(chan struct{})
+	got := make(chan int64, 1)
+	go func() {
+		c.notifyWorkCompleted.L.Lock()
+		n := c.workLimiter.MaxAvailable()
+		close(waiting) // sent while holding the lock: the resize below can only broadcast once Wait released it
+		for n <= 0 {
+			c.notifyWorkCompleted.Wait()
+			n = c.workLimiter.MaxAvailable()
+		}
+		c.notifyWorkCompleted.L.Unlock()
+		got <- n
+	}()
+	<-waiting
+	c.SetMaxRequestConcurrency(2)
+	t.Cleanup(func() {
+		// On failure, release the waiter so the goroutine does not outlive the test.
+		c.workLimiter.Release(1)
+		c.notifyWorkCompleted.L.Lock()
+		c.notifyWorkCompleted.Broadcast()
+		c.notifyWorkCompleted.L.Unlock()
+	})
+	select {
+	case n := <-got:
+		assert.Equal(t, int64(1), n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetMaxRequestConcurrency did not wake the waiting fetch")
+	}
+}
+
+// TestShareWorkLimitWithKeepsInFlightWork is a consumer replacement (region change) while one request of the old
+// consumer still runs: with share 2 the new consumer may admit only one more request, and the old request's release
+// frees a slot for the new one.
+func TestShareWorkLimitWithKeepsInFlightWork(t *testing.T) {
+	prev := &GlobalNatsConsumer{workLimiter: semaphore.NewWeighted(2), notifyWorkCompleted: sync.NewCond(&sync.Mutex{})}
+	require.True(t, prev.workLimiter.TryAcquire(1), "a request of the old consumer runs")
+
+	next := &GlobalNatsConsumer{workLimiter: semaphore.NewWeighted(2), notifyWorkCompleted: sync.NewCond(&sync.Mutex{})}
+	next.maxPullBatchSize.Store(2)
+	next.ShareWorkLimitWith(prev)
+	next.SetMaxRequestConcurrency(2)
+
+	assert.True(t, next.workLimiter.TryAcquire(1))
+	assert.False(t, next.workLimiter.TryAcquire(1), "three requests on share 2")
+
+	prev.releaseWork()
+	assert.True(t, next.workLimiter.TryAcquire(1), "the old request's slot is free again")
+	assert.Equal(t, 2, next.MaxRequestConcurrency())
+
+	next.ShareWorkLimitWith(nil)
+	next.ShareWorkLimitWith(next)
+	assert.Same(t, prev.workLimiter, next.workLimiter)
 }

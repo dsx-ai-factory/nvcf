@@ -29,6 +29,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -37,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -733,4 +735,83 @@ func TestDoUpdateWorkload_FailedApply_RetainsPriorWorkloadConfig(t *testing.T) {
 	assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
 	// saveWorkloadConfig must not have been called: prior config is unchanged.
 	assert.Equal(t, prior, ms.Spec.WorkloadConfig, "prior workload config must be retained after failed apply")
+}
+
+// TestDoUpdateWorkload_RejectsChartUtilsDeploymentOnHAInstance checks that an update of an HA instance whose new render
+// has a Deployment named utils is rejected before any object is applied, without failing the running instance, while an
+// instance with a bare utils pod keeps the name available to the chart.
+func TestDoUpdateWorkload_RejectsChartUtilsDeploymentOnHAInstance(t *testing.T) {
+	const workloadObjectName = "updated-workload-cm"
+	renderWithUtilsDeployment := func(t *testing.T) []byte {
+		t.Helper()
+		var objs []json.RawMessage
+		require.NoError(t, json.Unmarshal(newUpdateRenderedData(t, workloadObjectName, "v2"), &objs))
+		dep, err := json.Marshal(&appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment"},
+			ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName},
+		})
+		require.NoError(t, err)
+		out, err := json.Marshal(append(objs, dep))
+		require.NoError(t, err)
+		return out
+	}
+	haDeployment := func(ms *v1alpha1.MiniService) *appsv1.Deployment {
+		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName, Namespace: updateTestNamespace,
+			UID: "utils-dep-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: v1alpha1.SchemeGroupVersion.String(),
+				Kind: "MiniService", Name: ms.Name, UID: ms.UID, Controller: ptr.To(true)}}},
+			Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))}}
+	}
+
+	t.Run("HA instance", func(t *testing.T) {
+		ctx := newTestContext()
+		ms := newUpdateMiniService(`{"key":"value-v2"}`)
+		patches := 0
+		c, _ := newFakeClientWithInterceptors(mgrScheme, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				patches++
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: updateTestNamespace}}, haDeployment(ms))
+		r := newUpdateTestReconciler(t, c, mgrScheme)
+		require.NoError(t, r.saveRenderedData(ctx, ms, renderWithUtilsDeployment(t)))
+
+		_, err := r.doUpdateWorkload(ctx, ms, newUpdateICMSRequest(true))
+		require.ErrorIs(t, err, errUtilsDeploymentKeyReserved)
+		assert.False(t, isTerminal(err), "the running instance is not failed")
+		assert.Zero(t, patches, "nothing is applied")
+		assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKey{Namespace: updateTestNamespace, Name: workloadObjectName},
+			&corev1.ConfigMap{})), "the rendered ConfigMap ahead of the Deployment is not created either")
+		degraded := meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsReplicasDegraded)
+		if assert.NotNil(t, degraded, "the replica health stays current while the update is rejected") {
+			assert.Equal(t, metav1.ConditionTrue, degraded.Status, "no replica of 2 serves")
+		}
+		assert.Equal(t, v1alpha1.MiniServiceInstalling, ms.Status.Phase)
+	})
+
+	t.Run("collision check", func(t *testing.T) {
+		ctx := newTestContext()
+		ms := newUpdateMiniService(`{}`)
+		objs := []client.Object{&appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: appsv1.SchemeGroupVersion.String(), Kind: "Deployment"},
+			ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName}}}
+
+		bare, _ := newFakeClient(mgrScheme, newReadyUtilsPod())
+		collides, requeue, err := newUpdateTestReconciler(t, bare, mgrScheme).updateCollidesWithUtilsDeployment(ctx, ms, objs)
+		require.NoError(t, err)
+		assert.False(t, collides || requeue, "a bare utils pod instance keeps the name available to the chart")
+
+		ha, _ := newFakeClient(mgrScheme, haDeployment(ms))
+		collides, _, err = newUpdateTestReconciler(t, ha, mgrScheme).updateCollidesWithUtilsDeployment(ctx, ms, objs)
+		require.NoError(t, err)
+		assert.True(t, collides)
+
+		flaky, _ := newFakeClientWithInterceptors(mgrScheme, interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return apierrors.NewServiceUnavailable("try again")
+			},
+		})
+		collides, requeue, err = newUpdateTestReconciler(t, flaky, mgrScheme).updateCollidesWithUtilsDeployment(ctx, ms, objs)
+		require.NoError(t, err)
+		assert.True(t, requeue && !collides, "a transient read requeues")
+	})
 }

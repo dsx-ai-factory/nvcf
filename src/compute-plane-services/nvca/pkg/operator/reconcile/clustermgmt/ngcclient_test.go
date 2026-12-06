@@ -994,6 +994,24 @@ func TestWithAgentConfigMapper(t *testing.T) {
 		}
 	})
 
+	t.Run("maps the utils HA mode", func(t *testing.T) {
+		for in, want := range map[string]string{
+			"": "", "none": "none", "preferred": "preferred", " Enforced ": "enforced", "true": "", "spread": "",
+		} {
+			t.Run(in, func(t *testing.T) {
+				cfg := CaseInsensitiveClusterConfigMap{NVCFWorkerDegradationPeriodMinutesConfig: "90"}
+				if in != "" {
+					cfg[NVCAUtilsHAModeConfig] = in
+				}
+				dest := &Cluster{NVCFBackend: &nvidiaiov1.NVCFBackend{}}
+				require.NoError(t, withAgentConfigMapper()(ctx, nvidiaiov1.EnvTypeProd, &clusterDTO{ClusterConfigurations: cfg}, dest))
+				wc := dest.NVCFBackend.Spec.AgentConfig.NVCFWorkerConfig
+				assert.Equal(t, want, wc.UtilsHAMode)
+				assert.Equal(t, 90*time.Minute, wc.WorkerDegradationPeriod, "other settings are still mapped")
+			})
+		}
+	})
+
 	t.Run("handles nil cluster configurations", func(t *testing.T) {
 		src := &clusterDTO{
 			ClusterConfigurations: nil,

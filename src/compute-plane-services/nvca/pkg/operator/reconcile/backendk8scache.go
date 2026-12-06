@@ -322,6 +322,14 @@ func (b *BackendK8sCacheBuilder) WithNVCFWorkerConfig(
 	return &next
 }
 
+// WithUtilsHAMode sets the utils HA mode on the NVCF worker config. Call it after WithNVCFWorkerConfig, which replaces
+// the whole worker config.
+func (b *BackendK8sCacheBuilder) WithUtilsHAMode(mode string) *BackendK8sCacheBuilder {
+	next := *b
+	next.nvcfWorkerConfig.UtilsHAMode = mode
+	return &next
+}
+
 func (b *BackendK8sCacheBuilder) WithWorkloadTolerations(tolerations []corev1.Toleration) *BackendK8sCacheBuilder {
 	next := *b
 	next.workloadTolerations = append([]corev1.Toleration(nil), tolerations...)
