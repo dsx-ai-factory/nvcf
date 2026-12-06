@@ -98,10 +98,13 @@ type criuAutoRestorer struct {
 	// fetchBundle fetches a bundle version from a peer; nil: the agent's
 	// own (tests stub it).
 	fetchBundle func(ctx context.Context, id string) error
-	attempted   sync.Map // pod UID -> struct{}
-	goneSince   sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts    sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
-	seenReady   sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	// checkpoint dumps an instance's members; nil: checkpointInstance
+	// (tests stub it).
+	checkpoint func(ctx context.Context, ranks, companions []*corev1.Pod, companionContainers map[string]string, log *logrus.Entry) ([]*CheckpointResult, bool, error)
+	attempted  sync.Map // pod UID -> struct{}
+	goneSince  sync.Map // restored pod UID -> when its engine was first seen gone
+	verdicts   sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
+	seenReady  sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// captureDecided: leader pod UID -> struct{}: whether its instance is
 	// captured is settled (captured, failed or refused), so it is not
 	// held out of service for it (capture_hold.go).

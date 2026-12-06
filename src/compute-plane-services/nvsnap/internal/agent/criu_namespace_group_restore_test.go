@@ -650,6 +650,10 @@ func TestNamespaceGroupCapturedGateSettles(t *testing.T) {
 	rec.Data["size"] = "2"
 	delete(rec.Data, "companion.3")
 	rec.Data["companion.1"] = "true"
+	// The record of this namespace's own slots (namespaceGroupSlotsChanged).
+	for i := 0; i < 3; i++ {
+		rec.Data[fmt.Sprintf(rankSlotKey, i)] = g.slots[i].String()
+	}
 	other := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-other", Labels: map[string]string{"function-version-id": "fv-" + ns}}}
 	c, _ := nsGroupAgent(t, true, nil, nil, functionNamespace(ns), other, rec)
 	if !c.namespaceGroupCaptured(context.Background(), g, scope) {

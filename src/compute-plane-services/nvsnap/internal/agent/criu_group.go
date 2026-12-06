@@ -749,9 +749,17 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithField("leader", nsg.leader.Name).Info("CRIU group capture: the namespace is one group, which another pod leads")
 		return true
 	}
+	// Captured as one instance: how many pods each GPU role of its
+	// namespace wants now, every role counted, to tell a role scaled up
+	// before its pods appear (namespaceStillNoGroup).
+	var workloadCounts map[string]int
 	if nsg == nil {
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, pods.Items, log); skip {
 			return again
+		}
+		if workloadCounts, err = a.gpuWorkloadCounts(ctx, leader); err != nil {
+			log.WithError(err).Info("CRIU group capture: waiting to read the namespace's GPU controllers")
+			return true
 		}
 	}
 	// A rank the webhook never mutated is never one of the instance's ranks
@@ -890,6 +898,9 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		if nsg != nil && namespaceGroupCompanionsChanged(data, uris[len(ranks):]) {
 			return []string{"the namespace's companions"}
 		}
+		if nsg != nil && namespaceGroupSlotsChanged(data, nsg) {
+			return []string{"the namespace's PodClique slots"}
+		}
 		return processConfigChanged(data, members0, len(ranks), companionContainers)
 	}
 	reconfigured := func(data map[string]string) bool {
@@ -983,30 +994,21 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Again just before the instance is held: the namespace's scaling
 	// groups may have grown while the instance warmed up. A namespace
-	// group must still be the same pods.
+	// group must still be the same pods, and still every pod its
+	// controllers want (namespaceGroupStillWhole).
 	if nsg != nil {
-		again, err := a.namespaceGroupOf(ctx, leader, nil)
-		if err != nil {
-			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
-			return true
-		}
-		if !nsg.sameAs(again) {
-			log.Info("CRIU group capture: the namespace's GPU pods changed while it warmed up; tried again")
-			return true
+		if again, err := a.namespaceGroupStillWhole(ctx, leader, nsg, log); err != nil {
+			return again
 		}
 		why = ""
 	} else {
 		// A namespace that became one group since (its other roles came
-		// up) is captured as one, by its leader, not as this instance.
-		if g, refused, rerr := a.namespaceGroupRead(ctx, leader, nil); rerr != nil {
-			log.WithError(rerr).Info("CRIU group capture: waiting to tell the namespace's group")
-			return true
-		} else if g != nil {
-			log.WithField("leader", g.leader.Name).Info("CRIU group capture: the namespace became one group; this instance is not captured alone")
-			return true
-		} else if refused != "" {
-			log.WithField("reason", refused).Warn("CRIU group capture: skipped; the namespace's disaggregated workers cannot be captured as one group, so none of it is captured; its pods serve, from the caches")
-			return false
+		// up), or that may still become one (a role scaled up whose pods
+		// do not run yet), is not captured as this instance; a namespace
+		// refused as a whole is not captured at all
+		// (namespaceStillNoGroup).
+		if again, err := a.namespaceStillNoGroup(ctx, leader, workloadCounts, log); err != nil {
+			return again
 		}
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
 			return again
@@ -1035,6 +1037,18 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// capture either.
 		c.unholdForCapture(ctx, members, log)
 		return true
+	}
+	// Once more with the instance held, before anything is claimed or
+	// stopped: a scaling that came during the hold is not captured with a
+	// rank or a role missing either.
+	if nsg != nil {
+		if again, err := a.namespaceGroupStillWhole(ctx, leader, nsg, log); err != nil {
+			c.unholdForCapture(ctx, members, log)
+			return again
+		}
+	} else if again, err := a.namespaceStillNoGroup(ctx, leader, workloadCounts, log); err != nil {
+		c.unholdForCapture(ctx, members, log)
+		return again
 	}
 	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris), reconfigured)
 	if err != nil {
@@ -1094,7 +1108,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			}
 		}
 	}
-	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
+	dump := c.checkpointInstance
+	if c.checkpoint != nil {
+		dump = c.checkpoint
+	}
+	results, stopped, err := dump(cctx, ranks, companions, companionContainers, log)
 	data := record.Data
 	if err != nil {
 		log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
@@ -1585,10 +1603,20 @@ func recordMemberConfigs(d map[string]string, members []*corev1.Pod, ranks int, 
 // per instance rather than per deploy, or two configurations alternating
 // during a rollout, then cost at most one capture per cooldown instead of
 // one per instance.
+//
+// A namespace group's record that is verifying is the exception: one its
+// restore never verifies (no instance of that shape comes back) would be
+// verifying for good, and a changed configuration of the namespace (a
+// PodClique renamed, other companions) never captured. It is replaceable
+// after the cooldown, as an unverified record is. One being captured is not.
 func replaceableRecord(data map[string]string, now time.Time) bool {
 	switch data["state"] {
-	case criuGroupStateCapturing, criuGroupStateVerifying:
+	case criuGroupStateCapturing:
 		return false
+	case criuGroupStateVerifying:
+		if data[namespaceGroupKey] != "true" {
+			return false
+		}
 	}
 	for _, k := range []string{"verifiedAt", "startedAt"} {
 		if at, err := time.Parse(time.RFC3339, data[k]); err == nil {

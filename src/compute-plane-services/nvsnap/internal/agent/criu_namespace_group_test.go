@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -231,8 +232,11 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 		}
 	}
 	g, err := namespaceInstanceGroup(gpuOf(plain))
-	if err != nil || g.leader.Name != dsPrefillA+"-0" {
-		t.Fatalf("no scaling group: leader %v (err %v), want %s-0", g, err, dsPrefillA)
+	if err != nil {
+		t.Fatalf("no scaling group: %v", err)
+	}
+	if g.leader.Name != dsPrefillA+"-0" {
+		t.Fatalf("no scaling group: leader %s, want %s-0", g.leader.Name, dsPrefillA)
 	}
 	pre := grovePod(ns, "a-prefill-ldr", 0, "cache://p", 0, 1, true)
 	pre.Spec.Containers[0].Args = append(pre.Spec.Containers[0].Args, "--is-prefill-worker")
@@ -240,13 +244,38 @@ func TestNamespaceInstanceGroup_Leader(t *testing.T) {
 	pre.Labels[webhook.GroveScalingGroupReplicaLabel] = "0"
 	pre.Labels[webhook.GroveScalingGroupPodLabel] = "0"
 	g, err = namespaceInstanceGroup(gpuOf(append([]*corev1.Pod{pre}, deepSeekPods(ns)...)))
-	if err != nil || g.leader.Name != dsDecodeLdr+"-0" {
-		t.Fatalf("prefill and decode scaling groups: leader %v (err %v), want decode rank 0", g.leader.Name, err)
+	if err != nil {
+		t.Fatalf("prefill and decode scaling groups: %v", err)
+	}
+	if g.leader.Name != dsDecodeLdr+"-0" {
+		t.Fatalf("prefill and decode scaling groups: leader %s, want decode rank 0", g.leader.Name)
 	}
 	// The leader holds slot 0, its record's rank 0, which drives the
 	// restore; the others keep their order.
 	if g.members[0] != g.leader || g.slots[0].String() != dsDecodeLdr+"/0" || g.slots[1].String() != "a-prefill-ldr/0" || g.slots[2].String() != dsDecodeWkr+"/0" {
 		t.Errorf("slots %v; want the leader first, then PodClique order", g.slots[:3])
+	}
+	// No decode scaling group: a prefill scaling group's rank 0 leads,
+	// though another pod sorts first.
+	pre = grovePod(ns, "z-prefill-ldr", 0, "cache://p", 0, 1, true)
+	pre.Spec.Containers[0].Args = append(pre.Spec.Containers[0].Args, "--is-prefill-worker")
+	pre.Labels[webhook.GroveScalingGroupLabel] = "z-prefill"
+	pre.Labels[webhook.GroveScalingGroupReplicaLabel] = "0"
+	pre.Labels[webhook.GroveScalingGroupPodLabel] = "0"
+	var noDecode []*corev1.Pod
+	for _, p := range append([]*corev1.Pod{pre}, deepSeekPods(ns)...) {
+		if p.Labels[webhook.GroveScalingGroupLabel] != dsDecodeGroup {
+			noDecode = append(noDecode, p)
+		}
+	}
+	g, err = namespaceInstanceGroup(gpuOf(noDecode))
+	if err != nil {
+		t.Fatalf("prefill scaling group only: %v", err)
+	}
+	// The leader is moved to slot 0 (above); another pod sorts before it in
+	// PodClique order.
+	if g.leader.Name != pre.Name || g.members[0] != g.leader || g.slots[1].String() > g.slots[0].String() {
+		t.Fatalf("prefill scaling group only: leader %s, slots %v; want the prefill scaling group's rank 0, though another pod sorts first", g.leader.Name, g.slots[:2])
 	}
 	// Two pods in one slot (a replacement beside its predecessor): no
 	// group yet.
@@ -967,6 +996,79 @@ func TestCaptureGroup_NamespaceGroupPastDiscovery(t *testing.T) {
 	})
 }
 
+// A scaling up while the namespace warms (a PodClique's desired replicas
+// raised after the group was told, before its new pod exists) leaves the
+// pods the leader knows unchanged: the capture must still see the rank
+// that is missing, and stop before anything is held or claimed rather
+// than capture the namespace without it.
+func TestCaptureGroup_NamespaceGroupScaledUpBeforeTheNewPodExists(t *testing.T) {
+	for _, during := range []string{"warmup", "hold"} {
+		t.Run(during, func(t *testing.T) {
+			ns := "sr-ds-scaled-" + during
+			pods := heldDeepSeek(ns)
+			var mu sync.Mutex
+			cliques := dsCliques()
+			scale := func() {
+				mu.Lock()
+				defer mu.Unlock()
+				grown := dsCliques()
+				cl := grown[dsPrefillB]
+				cl.replicas++
+				grown[dsPrefillB] = cl
+				cliques = grown
+			}
+			var onPreflight func(*fake.Clientset)
+			if during == "warmup" {
+				onPreflight = func(*fake.Clientset) { scale() }
+			}
+			b := newCaptureBed(t, ns, pods, map[string][]string{dsDecodeLdr + "-0": {dsFrontend + "-0"}}, onPreflight)
+			b.c.a.groveCliques = func(context.Context, string) (map[string]groveClique, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return cliques, nil
+			}
+			if during == "hold" {
+				// The first pod the hold marks scales the namespace up.
+				var once sync.Once
+				b.kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					once.Do(scale)
+					return false, nil, nil
+				})
+			}
+			// Every pod the capture marks as being captured. A scaling
+			// seen during warmup stops the capture before the hold
+			// (the pre-hold check): no pod is marked, not even for a
+			// moment.
+			var markedMu sync.Mutex
+			var marked []string
+			b.kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if pa, ok := act.(k8stesting.PatchAction); ok && strings.Contains(string(pa.GetPatch()), capturehold.CapturingReason) {
+					markedMu.Lock()
+					marked = append(marked, pa.GetName())
+					markedMu.Unlock()
+				}
+				return false, nil, nil
+			})
+			retry := b.c.captureGroup(context.Background(), podNamed(pods, dsDecodeLdr+"-0"), "function-version/fv-"+ns, 4)
+			if !retry || len(b.records(t)) != 0 || !strings.Contains(b.logs.String(), "wants another number of pods") {
+				t.Errorf("retry %v, records %v; want tried again, no record, the change logged; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+			}
+			list, err := b.kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range list.Items {
+				if cond := capturehold.Get(&list.Items[i]); cond != nil && cond.Reason == capturehold.CapturingReason {
+					t.Errorf("pod %s is left marked as being captured for a namespace missing a rank", list.Items[i].Name)
+				}
+			}
+			if during == "warmup" && len(marked) > 0 {
+				t.Errorf("pods %v were marked as being captured; a scaling seen during warmup stops the capture before the hold", marked)
+			}
+		})
+	}
+}
+
 // A capture of one instance that began before its namespace became one
 // group (its other roles came up meanwhile) stops before the hold, and is
 // tried again as the namespace's.
@@ -989,6 +1091,85 @@ func TestCaptureGroup_BecameNamespaceGroup(t *testing.T) {
 	retry := b.c.captureGroup(context.Background(), podNamed(pods, dsPrefillA+"-0"), "function-version/fv-"+ns, 1)
 	if !retry || !strings.Contains(b.logs.String(), "became one group") || len(b.records(t)) != 0 {
 		t.Errorf("retry %v, records %v; want tried again as the namespace's, no record; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+	}
+}
+
+// A capture that began with one role (no namespace group: the other
+// roles' PodCliques want no pods) and whose namespace then scales another
+// GPU role up from zero, before that role's pod exists, is not captured as
+// one instance: it would stop the frontend the new role shares. The
+// PodCliques' desired counts are read again, before the hold and once the
+// instance is held, for every role, including one that had none.
+func TestCaptureGroup_RoleScaledFromZeroBeforeItsPodExists(t *testing.T) {
+	for _, during := range []string{"warmup", "hold", "new PodClique"} {
+		t.Run(during, func(t *testing.T) {
+			ns := "sr-ds-zero-" + strings.ReplaceAll(strings.ToLower(during), " ", "-")
+			var pods []*corev1.Pod
+			for _, p := range heldDeepSeek(ns) {
+				if p.Name == dsPrefillA+"-0" || p.Labels[groveCliqueLabel] == dsFrontend {
+					pods = append(pods, p)
+				}
+			}
+			var mu sync.Mutex
+			cliques := map[string]groveClique{
+				dsDecodeLdr: {replicas: 0, gpu: true},
+				dsDecodeWkr: {replicas: 0, gpu: true},
+				dsPrefillA:  {replicas: 1, gpu: true},
+				dsPrefillB:  {replicas: 0, gpu: true},
+				dsFrontend:  {replicas: 8},
+			}
+			if during == "new PodClique" {
+				// The role's PodClique is created after the capture began.
+				delete(cliques, dsDecodeLdr)
+			}
+			scale := func() {
+				mu.Lock()
+				defer mu.Unlock()
+				grown := maps.Clone(cliques)
+				grown[dsDecodeLdr] = groveClique{replicas: 1, gpu: true}
+				cliques = grown
+			}
+			var onPreflight func(*fake.Clientset)
+			if during != "hold" {
+				onPreflight = func(*fake.Clientset) { scale() }
+			}
+			b := newCaptureBed(t, ns, pods, map[string][]string{dsPrefillA + "-0": {dsFrontend + "-0"}}, onPreflight)
+			b.c.a.groveCliques = func(context.Context, string) (map[string]groveClique, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return cliques, nil
+			}
+			var markedMu sync.Mutex
+			var marked []string
+			var once sync.Once
+			b.kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if pa, ok := act.(k8stesting.PatchAction); ok && strings.Contains(string(pa.GetPatch()), capturehold.CapturingReason) {
+					markedMu.Lock()
+					marked = append(marked, pa.GetName())
+					markedMu.Unlock()
+					if during == "hold" {
+						once.Do(scale)
+					}
+				}
+				return false, nil, nil
+			})
+			retry := b.c.captureGroup(context.Background(), podNamed(pods, dsPrefillA+"-0"), "function-version/fv-"+ns, 1)
+			if !retry || len(b.records(t)) != 0 {
+				t.Errorf("retry %v, records %v; want tried again, no record; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+			}
+			if during != "hold" && len(marked) > 0 {
+				t.Errorf("pods %v were marked as being captured; a role scaled up during warmup stops the capture before the hold", marked)
+			}
+			list, err := b.kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range list.Items {
+				if cond := capturehold.Get(&list.Items[i]); cond != nil && cond.Reason == capturehold.CapturingReason {
+					t.Errorf("pod %s is left marked as being captured", list.Items[i].Name)
+				}
+			}
+		})
 	}
 }
 
@@ -1715,5 +1896,296 @@ func TestCaptureHold_StatefulSetMemberLeaderNotWarm(t *testing.T) {
 				t.Errorf("member released %v, want %v", got, tc.release)
 			}
 		})
+	}
+}
+
+// A namespace group record whose GPU ranks name other slots (a PodClique
+// renamed, its configuration kept) is another configuration: the namespace
+// is not taken for captured, and the record is replaced.
+func TestNamespaceGroupSlotsChanged(t *testing.T) {
+	const ns = "sr-ds-slots"
+	pods := heldDeepSeek(ns)
+	g, err := namespaceInstanceGroup(gpuOf(pods))
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := map[string]string{}
+	recordNamespaceGroup(same, g)
+	renamed := map[string]string{}
+	recordNamespaceGroup(renamed, g)
+	renamed[fmt.Sprintf(rankSlotKey, 5)] = "dsv-0-prefill-old/1"
+	if namespaceGroupSlotsChanged(same, g) || namespaceGroupSlotsChanged(map[string]string{}, g) {
+		t.Error("a record of the same slots, or of none yet, reads as changed")
+	}
+	if !namespaceGroupSlotsChanged(renamed, g) {
+		t.Error("a record naming another slot reads as unchanged")
+	}
+	old := time.Now().Add(-recordReplaceCooldown - time.Minute).UTC().Format(time.RFC3339)
+	recent := time.Now().UTC().Format(time.RFC3339)
+	for _, tc := range []struct {
+		name, state, startedAt string
+		slots                  map[string]string
+		captured               bool
+	}{
+		{"same slots", criuGroupStateComplete, old, same, true},
+		{"renamed PodClique", criuGroupStateComplete, old, renamed, false},
+		// As production leaves it: verifying, with no restore to verify it.
+		{"renamed PodClique, verifying", criuGroupStateVerifying, old, renamed, false},
+		{"renamed PodClique, verifying within the cooldown", criuGroupStateVerifying, recent, renamed, true},
+		{"renamed PodClique, being captured", criuGroupStateCapturing, old, renamed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := namespaceGroupRecordKey(g, "function-version/fv-"+ns, 610)
+			data := map[string]string{"state": tc.state, "startedAt": tc.startedAt, "size": "15", "captures": "1",
+				namespaceGroupKey: "true", "sourceNamespace": ns}
+			for k, v := range tc.slots {
+				data[k] = v
+			}
+			rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"}, Data: data}
+			c, _ := nsGroupAgent(t, true, dsCliques(), nil, append(objects(functionNamespace(ns), pods), rec)...)
+			c.a.seedDrivers(610)
+			if got := c.namespaceGroupCaptured(context.Background(), g, "function-version/fv-"+ns); got != tc.captured {
+				t.Errorf("captured %v, want %v", got, tc.captured)
+			}
+		})
+	}
+}
+
+// A namespace whose other roles are not created yet (prefill pods only,
+// the decode PodCliques wanting pods) is not decided as lone pods: no
+// group verdict is cached, and a prefill pod stays held, until the
+// namespace is whole or namespaceGroupCompleteWait has passed since the
+// pod warmed.
+func TestNamespaceGroupCached_PartialNamespace(t *testing.T) {
+	var prefill []*corev1.Pod
+	for _, p := range heldDeepSeek("sr-ds-partial") {
+		if p.Labels[groveCliqueLabel] == dsPrefillA || p.Labels[groveCliqueLabel] == dsPrefillB || p.Labels[groveCliqueLabel] == dsFrontend {
+			prefill = append(prefill, p)
+		}
+	}
+	ctx := context.Background()
+	t.Run("pending", func(t *testing.T) {
+		const ns = "sr-ds-partial"
+		c, kc := nsGroupAgent(t, true, dsCliques(), nil, objects(functionNamespace(ns), prefill)...)
+		p := podNamed(prefill, dsPrefillA+"-2")
+		g, err := c.a.namespaceGroupCached(ctx, p)
+		if err == nil || g != nil || !strings.Contains(err.Error(), dsDecodeLdr) {
+			t.Fatalf("group %v, err %v; want not told yet, naming the decode PodClique", g, err)
+		}
+		if _, cached := namespaceGroupCache.Load(ns); cached {
+			t.Error("a verdict of a namespace still coming up was cached")
+		}
+		if c.considerGroupCapture(ctx, p) != true {
+			t.Error("a prefill pod's capture was decided while its namespace comes up")
+		}
+		c.considerCaptureHold(ctx, p, false)
+		if settled(t, kc, p) {
+			t.Error("a prefill pod was released while its namespace comes up")
+		}
+		// The decode gang comes: one group, the prefill pod a member.
+		createPods(t, kc, heldDeepSeek(ns)[:4]...)
+		g, err = c.a.namespaceGroupCached(ctx, p)
+		if err != nil || g == nil || len(g.members) != 14 {
+			t.Errorf("whole namespace: group %v, err %v; want 14 members", g, err)
+		}
+	})
+	t.Run("one pod past the wait", func(t *testing.T) {
+		// A pod warm past the wait is decided for itself; a pod warm
+		// since a minute still waits.
+		const ns = "sr-ds-partial-mixed"
+		pods := make([]*corev1.Pod, 0, len(prefill))
+		for _, p := range prefill {
+			q := p.DeepCopy()
+			q.Namespace, q.UID = ns, types.UID(ns+"/"+q.Name)
+			if q.Name == dsPrefillA+"-0" {
+				q = held(*q, time.Now().Add(-namespaceGroupCompleteWait-time.Minute))
+			}
+			pods = append(pods, q)
+		}
+		c, _ := nsGroupAgent(t, true, dsCliques(), nil, objects(functionNamespace(ns), pods)...)
+		if g, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-0")); err != nil || g != nil {
+			t.Errorf("the pod past the wait: group %v, err %v; want no group", g, err)
+		}
+		if _, cached := namespaceGroupCache.Load(ns); cached {
+			t.Error("one pod's final verdict was cached for the namespace")
+		}
+		if _, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-1")); err == nil {
+			t.Error("a pod within its wait took another pod's final verdict")
+		}
+	})
+	t.Run("past the wait", func(t *testing.T) {
+		const ns = "sr-ds-partial-late"
+		pods := make([]*corev1.Pod, 0, len(prefill))
+		for _, p := range prefill {
+			q := p.DeepCopy()
+			q.Namespace, q.UID = ns, types.UID(ns+"/"+q.Name)
+			if hasGPU(q) {
+				q = held(*q, time.Now().Add(-namespaceGroupCompleteWait-time.Minute))
+			}
+			pods = append(pods, q)
+		}
+		c, _ := nsGroupAgent(t, true, dsCliques(), nil, objects(functionNamespace(ns), pods)...)
+		g, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-2"))
+		if err != nil || g != nil {
+			t.Errorf("group %v, err %v; want no group, final", g, err)
+		}
+	})
+	t.Run("whole single-role namespace", func(t *testing.T) {
+		const ns = "sr-ds-partial-whole"
+		pods := make([]*corev1.Pod, 0, len(prefill))
+		for _, p := range prefill {
+			q := p.DeepCopy()
+			q.Namespace, q.UID = ns, types.UID(ns+"/"+q.Name)
+			pods = append(pods, q)
+		}
+		cliques := dsCliques()
+		delete(cliques, dsDecodeLdr)
+		delete(cliques, dsDecodeWkr)
+		c, _ := nsGroupAgent(t, true, cliques, nil, objects(functionNamespace(ns), pods)...)
+		g, err := c.a.namespaceGroupCached(ctx, podNamed(pods, dsPrefillA+"-2"))
+		if err != nil || g != nil {
+			t.Errorf("group %v, err %v; want no group", g, err)
+		}
+		if _, cached := namespaceGroupCache.Load(ns); !cached {
+			t.Error("a final verdict was not cached")
+		}
+	})
+}
+
+// Storing a namespace's group drops the entries of other namespaces past
+// their use, so namespaces that are gone are not kept.
+func TestNamespaceGroupCached_DropsExpired(t *testing.T) {
+	const ns, gone = "sr-ds-prune", "sr-ds-prune-gone"
+	namespaceGroupCache.Store(gone, namespaceGroupEntry{at: time.Now().Add(-namespaceGroupCacheTTL - time.Second)})
+	t.Cleanup(func() { namespaceGroupCache.Delete(gone) })
+	pods := heldDeepSeek(ns)
+	c, _ := nsGroupAgent(t, true, dsCliques(), nil, objects(functionNamespace(ns), pods)...)
+	if _, err := c.a.namespaceGroupCached(context.Background(), podNamed(pods, dsPrefillA+"-0")); err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := namespaceGroupCache.Load(gone); kept {
+		t.Error("an expired entry was kept")
+	}
+	if _, cached := namespaceGroupCache.Load(ns); !cached {
+		t.Error("the namespace read was not cached")
+	}
+}
+
+// Wiring through captureGroup's commit path: a namespace group's
+// successful capture publishes its record with aliases for its own
+// namespace only (verifyScope) and says it restores to verify; a lone
+// pod's publishes its alias and says it restores to verify, as before.
+func TestCaptureGroup_PublishedAliases(t *testing.T) {
+	stub := func(_ context.Context, ranks, companions []*corev1.Pod, _ map[string]string, _ *logrus.Entry) ([]*CheckpointResult, bool, error) {
+		out := make([]*CheckpointResult, 0, len(ranks)+len(companions))
+		for _, p := range append(append([]*corev1.Pod{}, ranks...), companions...) {
+			out = append(out, &CheckpointResult{CheckpointID: "ckpt-" + p.Name})
+		}
+		return out, true, nil
+	}
+	aliasCount := func(recs map[string]map[string]string) int {
+		n := 0
+		for _, d := range recs {
+			if d["state"] == criuGroupStateAlias {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("namespace group", func(t *testing.T) {
+		const ns = "sr-ds-publish"
+		pods := heldDeepSeek(ns)
+		b := newCaptureBed(t, ns, pods, map[string][]string{dsDecodeLdr + "-0": {dsFrontend + "-0"}}, nil)
+		b.c.checkpoint = stub
+		g, err := namespaceInstanceGroup(gpuOf(pods))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retry := b.c.captureGroup(context.Background(), podNamed(pods, dsDecodeLdr+"-0"), "function-version/fv-"+ns, 4); retry {
+			t.Fatalf("tried again; log:\n%s", b.logs.String())
+		}
+		recs := b.records(t)
+		key := namespaceGroupRecordKey(g, "function-version/fv-"+ns, 610)
+		if recs[key]["state"] != criuGroupStateVerifying || recs[key][namespaceGroupKey] != "true" {
+			t.Fatalf("record %v; want the namespace's, verifying; log:\n%s", recs[key], b.logs.String())
+		}
+		// While it is verified, only its own namespace is led to it
+		// (verifyScope): no alias under the function version's scope.
+		if n := aliasCount(recs); n == 0 || n != len(recs)-1 {
+			t.Errorf("%d aliases among %d records; want the namespace's record and its verification aliases", n, len(recs))
+		}
+		for _, u := range []string{"cache://decode", "cache://" + dsPrefillA, "cache://" + dsPrefillB} {
+			if d, ok := recs[criuGroupKeyDriver(u, "function-version/fv-"+ns, 610)]; ok {
+				t.Errorf("%s has a record under the function version's scope before verification: %v", u, d)
+			}
+		}
+		if got := b.c.found(t, ns, "cache://decode"); got != key {
+			t.Errorf("the captured namespace's decode finds %q, want the group %q", got, key)
+		}
+		if strings.Contains(b.logs.String(), "no namespace group restore is built yet") || !strings.Contains(b.logs.String(), "restores from it to verify it") {
+			t.Errorf("the log does not announce the namespace group's verifying restore; log:\n%s", b.logs.String())
+		}
+	})
+	t.Run("lone pod", func(t *testing.T) {
+		const ns = "sr-ds-publish-lone"
+		var pods []*corev1.Pod
+		for _, p := range heldDeepSeek(ns) {
+			if p.Name == dsPrefillA+"-0" || p.Labels[groveCliqueLabel] == dsFrontend {
+				pods = append(pods, p)
+			}
+		}
+		b := newCaptureBed(t, ns, pods, map[string][]string{dsPrefillA + "-0": {dsFrontend + "-0"}}, nil)
+		b.c.checkpoint = stub
+		if retry := b.c.captureGroup(context.Background(), podNamed(pods, dsPrefillA+"-0"), "function-version/fv-"+ns, 1); retry {
+			t.Fatalf("tried again; log:\n%s", b.logs.String())
+		}
+		recs := b.records(t)
+		if n := aliasCount(recs); n == 0 {
+			t.Errorf("records %v; want the instance's aliases written as before; log:\n%s", keysOf(recs), b.logs.String())
+		}
+		if !strings.Contains(b.logs.String(), "restores from it to verify it") {
+			t.Errorf("the verification message is gone for an ordinary group; log:\n%s", b.logs.String())
+		}
+	})
+}
+
+// A StatefulSet namespace whose decode StatefulSet has not run its pods
+// yet (the prefill pod alone) is pending, naming it, as a PodClique
+// namespace is; whole, it is not. A capture that began as one instance
+// sees a StatefulSet with GPUs scaled since (gpuWorkloadCounts).
+func TestNamespaceGroupPending_StatefulSet(t *testing.T) {
+	const ns = "sr-glm-pending"
+	ctx := context.Background()
+	all := glmPods(ns, "sglang")
+	prefill := podNamed(all, glmPrefill+"-0")
+	labels := functionNamespace(ns).Labels
+	agent := func(pods []*corev1.Pod) *Agent {
+		a := &Agent{kubeClient: fake.NewSimpleClientset(glmObjects(ns, pods)...), groveCliques: cliquesOf(nil, errors.New("no Grove here"))}
+		a.config.NamespaceGroupCapture = true
+		return a
+	}
+	err := agent([]*corev1.Pod{prefill}).namespaceGroupPending(ctx, prefill, labels, gpuOf([]*corev1.Pod{prefill}))
+	if err == nil || !strings.Contains(err.Error(), glmDecode) || !strings.Contains(err.Error(), "runs 0 of its 4") {
+		t.Errorf("prefill alone: %v; want pending on the decode StatefulSet", err)
+	}
+	if err := agent(all).namespaceGroupPending(ctx, prefill, labels, gpuOf(all)); err != nil {
+		t.Errorf("whole namespace: %v; want not pending", err)
+	}
+	a := agent(all)
+	counts, err := a.gpuWorkloadCounts(ctx, prefill)
+	if err != nil || counts[glmDecode] != 4 || counts[glmPrefill] != 1 || len(counts) != 2 {
+		t.Fatalf("counts %v, err %v; want the two GPU StatefulSets", counts, err)
+	}
+	five := int32(5)
+	sts, err := a.kubeClient.AppsV1().StatefulSets(ns).Get(ctx, glmDecode, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sts.Spec.Replicas = &five
+	if _, err := a.kubeClient.AppsV1().StatefulSets(ns).Update(ctx, sts, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if now, _ := a.gpuWorkloadCounts(ctx, prefill); now[glmDecode] != 5 {
+		t.Errorf("after the scale-up: %v; want decode at 5", now)
 	}
 }
