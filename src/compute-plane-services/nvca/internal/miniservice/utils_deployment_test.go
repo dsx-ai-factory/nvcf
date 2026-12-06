@@ -400,7 +400,7 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 	t.Run("disabled by default: the path is not implemented", func(t *testing.T) {
 		require.False(t, prev, "the release gate is off by default")
 		utilsHAImplemented = false
-		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, "6")
+		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "6")
 		asPod(t, o)
 		assert.EqualValues(t, 1, plan.Replicas)
 	})
@@ -413,7 +413,7 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		})
 	}
 	t.Run("HA mode preferred: a Deployment with two replicas and a soft anti-affinity", func(t *testing.T) {
-		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, "7")
+		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "7")
 		dep, ok := o.(*appsv1.Deployment)
 		require.True(t, ok, "got %T", o)
 		assert.EqualValues(t, 2, *dep.Spec.Replicas)
@@ -422,18 +422,23 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		assert.Empty(t, dep.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution)
 	})
 	t.Run("HA mode enforced gives a required anti-affinity", func(t *testing.T) {
-		o, _ := build(ControllerOptions{UtilsHAMode: UtilsHAModeEnforced}, "6")
+		o, _ := build(ControllerOptions{UtilsHAMode: UtilsHAModeEnforced, WorkerIdentityEnabled: true}, "6")
 		dep, ok := o.(*appsv1.Deployment)
 		require.True(t, ok, "got %T", o)
 		require.Len(t, dep.Spec.Template.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution, 1)
 	})
+	t.Run("D3: delegated worker tokens off, a new instance keeps the bare pod", func(t *testing.T) {
+		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, "6")
+		asPod(t, o)
+		assert.EqualValues(t, 1, plan.Replicas)
+	})
 	t.Run("a pod without a concurrency limit falls back", func(t *testing.T) {
-		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, "")
+		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "")
 		asPod(t, o)
 		assert.EqualValues(t, 1, plan.Replicas)
 	})
 	t.Run("a total of one falls back", func(t *testing.T) {
-		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, "1")
+		o, plan := build(ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "1")
 		asPod(t, o)
 		assert.EqualValues(t, 1, plan.Replicas)
 	})
@@ -441,7 +446,7 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		task := haMS()
 		task.Labels = map[string]string{nvcatypes.TaskIDKey: "t1"}
 		c, _ := newFakeClient(mgrScheme)
-		ui, err := (&Reconciler{ControllerOptions: ControllerOptions{UtilsHAMode: UtilsHAModePreferred}, Client: c}).
+		ui, err := (&Reconciler{ControllerOptions: ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, Client: c}).
 			utilsInfraObject(context.Background(), log, task, preparedUtilsPod("6"))
 		require.NoError(t, err)
 		asPod(t, ui.Apply)
@@ -756,7 +761,7 @@ func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 		return ui
 	}
 	enabled := func() ControllerOptions {
-		return ControllerOptions{UtilsHAMode: UtilsHAModePreferred}
+		return ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}
 	}
 	recorded := func() *v1alpha1.MiniService {
 		ms := haMS()
@@ -844,7 +849,7 @@ func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 		assert.Nil(t, ui.Deployment)
 		assert.EqualValues(t, 1, ui.Plan.Replicas)
 		// And with HA mode enforced, still the bare form.
-		ui = run(t, ms, ControllerOptions{UtilsHAMode: UtilsHAModeEnforced}, bare)
+		ui = run(t, ms, ControllerOptions{UtilsHAMode: UtilsHAModeEnforced, WorkerIdentityEnabled: true}, bare)
 		_, isPod = ui.Apply.(*corev1.Pod)
 		assert.True(t, isPod)
 	})
@@ -1106,5 +1111,41 @@ func TestReplacementWaitChecksTheDeploymentVersion(t *testing.T) {
 		assert.False(t, done)
 		assert.True(t, res.Requeue)
 		assert.Empty(t, stored(t, c), "the replacement must not get the old Deployment's deadline")
+	})
+}
+
+func TestOwnedHAUtilsPods(t *testing.T) {
+	ctrl := func(kind string, uid types.UID) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{Kind: kind, Name: "x", UID: uid, Controller: ptr.To(true)}}
+	}
+	ms := &v1alpha1.MiniService{ObjectMeta: metav1.ObjectMeta{Name: "ms", UID: "ms-uid"},
+		Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-1"}}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName, Namespace: "sr-1", UID: "dep-uid",
+		OwnerReferences: ctrl("MiniService", "ms-uid")}}
+	rss := []appsv1.ReplicaSet{
+		{ObjectMeta: metav1.ObjectMeta{Name: "utils-a", UID: "rs-uid", OwnerReferences: ctrl("Deployment", "dep-uid")}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "chart-rs", UID: "chart-rs-uid", OwnerReferences: ctrl("Deployment", "chart-dep")}},
+	}
+	replica := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils-a-1", UID: "p1", OwnerReferences: ctrl("ReplicaSet", "rs-uid")}}
+	chartPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "chart-1", UID: "p2", OwnerReferences: ctrl("ReplicaSet", "chart-rs-uid")}}
+	labelOnly := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fake", UID: "p3",
+		Labels: map[string]string{nvcatypes.PodRoleLabelKey: nvcatypes.PodRoleValueUtils}}}
+	pods := []*corev1.Pod{replica, chartPod, labelOnly}
+
+	t.Run("owned Deployment", func(t *testing.T) {
+		assert.Equal(t, []*corev1.Pod{replica}, OwnedHAUtilsPods(ms, dep, rss, pods))
+	})
+	t.Run("Deployment gone, recorded UID still identifies the replicas", func(t *testing.T) {
+		recorded := ms.DeepCopy()
+		require.True(t, recordUtilsHA(recorded, newUtilsHARecord(2, dep)))
+		assert.Equal(t, []*corev1.Pod{replica}, OwnedHAUtilsPods(recorded, nil, rss, pods))
+	})
+	t.Run("Deployment gone and nothing recorded", func(t *testing.T) {
+		assert.Nil(t, OwnedHAUtilsPods(ms, nil, rss, pods))
+	})
+	t.Run("utils Deployment not owned by the MiniService", func(t *testing.T) {
+		chartDep := dep.DeepCopy()
+		chartDep.OwnerReferences = ctrl("MiniService", "other-ms")
+		assert.Nil(t, OwnedHAUtilsPods(ms, chartDep, rss, pods))
 	})
 }

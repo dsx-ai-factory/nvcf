@@ -868,6 +868,10 @@ func (r *Reconciler) doInstall(ctx context.Context,
 			return reconcile.Result{}, fmt.Errorf("ensure worker identity for MiniService %s: %w", ms.Name, err)
 		}
 		injectWorkerTokenVolume(utilsPod, r.ClusterID)
+		if mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode); utilsHAImplemented && mode != UtilsHAModeNone {
+			// HA replicas: a replacement runs worker-init after the bootstrap token has expired.
+			injectWorkerTokenIntoInit(utilsPod)
+		}
 	}
 
 	// One bare utils pod, or the HA Deployment when that path is enabled and allowed (see utilsInfraObject).

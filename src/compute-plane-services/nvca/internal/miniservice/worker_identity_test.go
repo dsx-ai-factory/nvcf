@@ -19,6 +19,7 @@ package mscontroller
 
 import (
 	"context"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -149,4 +150,35 @@ func TestInjectWorkerTokenVolume(t *testing.T) {
 	}
 	assert.Empty(t, pod.Spec.InitContainers[0].VolumeMounts, "init containers must not receive the worker token")
 	assert.Empty(t, pod.Spec.InitContainers[0].Env)
+}
+
+func TestInjectWorkerTokenIntoInit(t *testing.T) {
+	pod := &corev1.Pod{Spec: corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: common.InitContainerName}, {Name: "ess-init"}},
+		Containers:     []corev1.Container{{Name: "utils"}},
+	}}
+	injectWorkerTokenVolume(pod, "cl-abc123")
+	injectWorkerTokenIntoInit(pod)
+
+	hasTokenMount := func(c corev1.Container) bool {
+		for _, m := range c.VolumeMounts {
+			if m.Name == miniserviceWorkerTokenVolumeName && m.MountPath == miniserviceWorkerTokenMountPath && m.ReadOnly {
+				return true
+			}
+		}
+		return false
+	}
+	hasTokenEnv := func(c corev1.Container) bool {
+		for _, e := range c.Env {
+			if e.Name == miniserviceWorkerTokenFilePathEnvKey && e.Value == miniserviceWorkerTokenFilePath {
+				return true
+			}
+		}
+		return false
+	}
+	assert.True(t, hasTokenMount(pod.Spec.InitContainers[0]), "worker-init mounts the projected token")
+	assert.True(t, hasTokenEnv(pod.Spec.InitContainers[0]), "worker-init gets the token file env")
+	assert.False(t, hasTokenMount(pod.Spec.InitContainers[1]), "other init containers are left alone")
+	assert.True(t, hasTokenMount(pod.Spec.Containers[0]), "utils keeps its mount from injectWorkerTokenVolume")
+	assert.Len(t, pod.Spec.Volumes, 1, "the volume is added once")
 }

@@ -868,7 +868,7 @@ func replicaEventReconciler() (*Reconciler, *v1alpha1.MiniService) {
 	ms := &v1alpha1.MiniService{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "ns", Labels: map[string]string{
 		nvcatypes.FunctionIDKey: "fn-1", nvcatypes.NCAIDKey: nvcatypes.MakeNCAIDLabelValue("nca-1"), nvcatypes.ICMSRequestIDKey: "req-1",
 	}}, Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-1"}}
-	return &Reconciler{ControllerOptions: ControllerOptions{Metrics: m}}, ms
+	return &Reconciler{ControllerOptions: ControllerOptions{Metrics: m, ClusterID: "cluster-1"}}, ms
 }
 
 type replicaEventStep struct {
@@ -899,6 +899,7 @@ func runReplicaEventSteps(t *testing.T, existing bool, steps []replicaEventStep)
 		assert.Equal(t, "nca-1", e.Data["nca_id"])
 		assert.Equal(t, "req-1", e.Data["request_id"])
 		assert.Equal(t, "sr-1", e.Data["instance_namespace"])
+		assert.Equal(t, "cluster-1", e.Data["cluster_id"])
 	}
 }
 
@@ -1069,10 +1070,10 @@ func TestUtilsReplicaLogFieldsUseTheRawNCAID(t *testing.T) {
 		Labels:      map[string]string{nvcatypes.NCAIDKey: nvcatypes.MakeNCAIDLabelValue("abc")},
 		Annotations: map[string]string{nvcatypes.NCAIDKey: "abc"},
 	}}
-	assert.Equal(t, "abc", utilsReplicaLogFields(ms, utilsReplicasSummary{})["nca_id"])
+	assert.Equal(t, "abc", utilsReplicaLogFields(ms, utilsReplicasSummary{}, "")["nca_id"])
 
 	ms.Annotations = nil
-	assert.Equal(t, "abc", utilsReplicaLogFields(ms, utilsReplicasSummary{})["nca_id"], "label fallback drops the label wrapper")
+	assert.Equal(t, "abc", utilsReplicaLogFields(ms, utilsReplicasSummary{}, "")["nca_id"], "label fallback drops the label wrapper")
 }
 
 func TestHAStatusRunningInstanceThatLostEveryReplica(t *testing.T) {

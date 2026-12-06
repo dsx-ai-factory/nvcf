@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -149,5 +150,29 @@ func injectWorkerTokenVolume(pod *corev1.Pod, clusterID string) {
 	for i := range pod.Spec.Containers {
 		pod.Spec.Containers[i].VolumeMounts = append(pod.Spec.Containers[i].VolumeMounts, mount)
 		pod.Spec.Containers[i].Env = append(pod.Spec.Containers[i].Env, envVars...)
+	}
+}
+
+// injectWorkerTokenIntoInit gives the worker-init container the same projected token mount and token env that
+// injectWorkerTokenVolume gives the containers. It is only for utils HA: a replacement replica runs worker-init late in
+// the life of an instance, after the bootstrap token has expired, so worker-init must authenticate with its own token.
+// A bare utils pod runs worker-init once, with a fresh bootstrap token, and keeps the behavior of
+// injectWorkerTokenVolume. Call it after injectWorkerTokenVolume, which adds the volume.
+func injectWorkerTokenIntoInit(pod *corev1.Pod) {
+	mount := corev1.VolumeMount{
+		Name:      miniserviceWorkerTokenVolumeName,
+		MountPath: miniserviceWorkerTokenMountPath,
+		ReadOnly:  true,
+	}
+	envVars := []corev1.EnvVar{
+		{Name: miniserviceWorkerTokenFilePathEnvKey, Value: miniserviceWorkerTokenFilePath},
+		{Name: miniserviceWorkerIdentitySourceEnvKey, Value: miniserviceWorkerIdentitySourcePSAT},
+	}
+	for i := range pod.Spec.InitContainers {
+		if pod.Spec.InitContainers[i].Name != common.InitContainerName {
+			continue
+		}
+		pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
+		pod.Spec.InitContainers[i].Env = append(pod.Spec.InitContainers[i].Env, envVars...)
 	}
 }

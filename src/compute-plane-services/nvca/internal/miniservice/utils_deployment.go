@@ -239,42 +239,59 @@ func listHAUtilsPods(ctx context.Context, c client.Client, ms *v1alpha1.MiniServ
 	if err != nil {
 		return nil, err
 	}
-	var depUID types.UID
-	switch rec, recorded := recordedUtilsHA(ms); {
-	case dep != nil:
-		depUID = dep.UID
-	case recorded && rec.DeploymentUID != "":
-		// The Deployment is gone, for example during cleanup, but its ReplicaSets and pods may still be terminating.
-		// The UID NVCA recorded still identifies them through the ownership chain.
-		depUID = rec.DeploymentUID
-	default:
-		return nil, nil
-	}
-	return listReplicaPodsOf(ctx, c, ms.Spec.Namespace, depUID)
-}
-
-// listReplicaPodsOf returns the pods controlled by a ReplicaSet that the Deployment with depUID controls. Callers that
-// already hold the Deployment use it directly, so the Deployment and its replicas come from one identity.
-func listReplicaPodsOf(ctx context.Context, c client.Reader, namespace string, depUID types.UID) ([]*corev1.Pod, error) {
-	rss := &appsv1.ReplicaSetList{}
-	if err := c.List(ctx, rss, client.InNamespace(namespace)); err != nil {
-		return nil, err
-	}
-	rsUIDs := map[string]bool{}
-	for i := range rss.Items {
-		if ownedBy(rss.Items[i].OwnerReferences, "Deployment", depUID) {
-			rsUIDs[string(rss.Items[i].UID)] = true
+	if dep == nil {
+		if rec, recorded := recordedUtilsHA(ms); !recorded || rec.DeploymentUID == "" {
+			return nil, nil
 		}
 	}
-	pods := &corev1.PodList{}
-	if err := c.List(ctx, pods, client.InNamespace(namespace)); err != nil {
+	return listReplicaPodsOf(ctx, c, ms, dep)
+}
+
+// listReplicaPodsOf returns the utils replicas of ms that belong to dep (OwnedHAUtilsPods). Callers that already hold
+// the Deployment pass it, so the Deployment and its replicas come from one identity.
+func listReplicaPodsOf(ctx context.Context, c client.Reader, ms *v1alpha1.MiniService, dep *appsv1.Deployment) ([]*corev1.Pod, error) {
+	rss := &appsv1.ReplicaSetList{}
+	if err := c.List(ctx, rss, client.InNamespace(ms.Spec.Namespace)); err != nil {
 		return nil, err
 	}
-	var out []*corev1.Pod
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(ms.Spec.Namespace)); err != nil {
+		return nil, err
+	}
+	ptrs := make([]*corev1.Pod, 0, len(pods.Items))
 	for i := range pods.Items {
-		for _, o := range pods.Items[i].OwnerReferences {
-			if o.Kind == "ReplicaSet" && o.Controller != nil && *o.Controller && rsUIDs[string(o.UID)] {
-				out = append(out, &pods.Items[i])
+		ptrs = append(ptrs, &pods.Items[i])
+	}
+	return OwnedHAUtilsPods(ms, dep, rss.Items, ptrs), nil
+}
+
+// OwnedHAUtilsPods returns the utils replicas of ms among pods, through the ownership chain by UID: the utils Deployment
+// must be controlled by ms, the ReplicaSets by that Deployment, the pods by those ReplicaSets. dep is the Deployment named
+// utils in the instance namespace, or nil when it does not exist. When it is gone, for example during cleanup, the
+// Deployment UID NVCA recorded in the MiniService status still identifies its ReplicaSets and pods. A pod that only
+// carries the label, or only names a ReplicaSet, is not returned, so a forged pod cannot be counted or registered.
+func OwnedHAUtilsPods(ms *v1alpha1.MiniService, dep *appsv1.Deployment, rss []appsv1.ReplicaSet,
+	pods []*corev1.Pod) []*corev1.Pod {
+	var depUID types.UID
+	switch rec, recorded := recordedUtilsHA(ms); {
+	case dep != nil && ownedBy(dep.OwnerReferences, "MiniService", ms.UID):
+		depUID = dep.UID
+	case recorded && rec.DeploymentUID != "":
+		depUID = rec.DeploymentUID
+	default:
+		return nil
+	}
+	rsUIDs := map[types.UID]bool{}
+	for i := range rss {
+		if ownedBy(rss[i].OwnerReferences, "Deployment", depUID) {
+			rsUIDs[rss[i].UID] = true
+		}
+	}
+	var out []*corev1.Pod
+	for _, p := range pods {
+		for _, o := range p.OwnerReferences {
+			if o.Kind == "ReplicaSet" && o.Controller != nil && *o.Controller && rsUIDs[o.UID] {
+				out = append(out, p)
 				break
 			}
 		}
@@ -282,7 +299,7 @@ func listReplicaPodsOf(ctx context.Context, c client.Reader, namespace string, d
 	// The cache lists pods in no fixed order. Sorted by name, the combined status and its message stay the same for the
 	// same pod states, so an unchanged instance does not write its status again.
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	return out
 }
 
 // getOwnedUtilsDeployment returns the utils Deployment of ms, or nil when it does not exist or is not controlled by ms.
@@ -381,9 +398,14 @@ func (r *Reconciler) utilsInfraObject(ctx context.Context, log logr.Logger, ms *
 		}
 	}
 	// A Helm task's completion is read from its single utils pod exiting, and a Deployment would recreate that pod, so
-	// tasks always get the bare utils pod.
+	// tasks always get the bare utils pod. Replicas also need delegated worker tokens (D3): without them a replacement
+	// started after the bootstrap credential window could not authenticate. The HA mode turns them on in the agent
+	// (workerIdentityEnabled), so this only stays false when the cluster cannot issue them (not self-hosted or no PSAT).
 	mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode)
-	allowed := utilsHAImplemented && mode != UtilsHAModeNone && !isTaskObject(ms)
+	allowed := utilsHAImplemented && mode != UtilsHAModeNone && r.WorkerIdentityEnabled && !isTaskObject(ms)
+	if utilsHAImplemented && mode != UtilsHAModeNone && !r.WorkerIdentityEnabled && !hadHA {
+		log.V(1).Info("Utils HA needs delegated worker tokens, using one utils pod")
+	}
 	if !allowed {
 		if hadHA {
 			log.Info("Utils HA is switched off for an HA instance whose Deployment is gone, not creating a bare utils pod", "replicas", recorded)
@@ -469,7 +491,7 @@ func (r *Reconciler) updateCollidesWithUtilsDeployment(ctx context.Context, ms *
 // instance's utils Deployment; its replicas are listed through it.
 func (r *Reconciler) haUtilsInitState(ctx context.Context, ms *v1alpha1.MiniService, icmsReq *nvcav2beta1.ICMSRequest,
 	dep *appsv1.Deployment) (proceed bool, result reconcile.Result, err error) {
-	pods, err := listReplicaPodsOf(ctx, r.Client, ms.Spec.Namespace, dep.UID)
+	pods, err := listReplicaPodsOf(ctx, r.Client, ms, dep)
 	switch {
 	case err != nil && k8sutil.IsTransientK8sError(err):
 		return false, reconcile.Result{Requeue: true}, nil
@@ -556,7 +578,7 @@ func (r *Reconciler) liveReplicaAppeared(ctx context.Context, ms *v1alpha1.MiniS
 	if r.apiReader != nil {
 		reader = r.apiReader
 	}
-	pods, err := listReplicaPodsOf(ctx, reader, ms.Spec.Namespace, dep.UID)
+	pods, err := listReplicaPodsOf(ctx, reader, ms, dep)
 	switch {
 	case err != nil && k8sutil.IsTransientK8sError(err):
 		return reconcile.Result{Requeue: true}, true, nil

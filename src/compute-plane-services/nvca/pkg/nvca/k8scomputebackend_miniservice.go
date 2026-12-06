@@ -39,6 +39,7 @@ import (
 
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
+	mscontroller "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
@@ -366,7 +367,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 	// as soon as it starts authenticating; the terminal update below drops it.
 	if updateInfo.Payload.InstanceState == nvcatypes.ICMSInstanceStarted ||
 		updateInfo.Payload.InstanceState == nvcatypes.ICMSInstanceRunning {
-		updateInfo.Payload.WorkerAuth = c.miniServiceWorkerAuth(ctx, ms.Spec.Namespace)
+		updateInfo.Payload.WorkerAuth = c.miniServiceWorkerAuth(ctx, ms)
 	}
 
 	if c.bk8s.shouldReportInstanceStatusHeartbeat(ctx, req, st.ID,
@@ -439,20 +440,32 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 }
 
 // miniServiceWorkerAuth returns the worker identity ICMS should authorize for a MiniService
-// instance, or nil when the utils pod does not run as the worker ServiceAccount (delegated worker
-// tokens disabled) or the identity objects are not yet observable. Only the NVCA-authored utils
-// pod is registered; see miniservice.BuildWorkerAuth.
-func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, namespace string) *nvcatypes.WorkerAuth {
+// instance, or nil when no utils pod runs as the worker ServiceAccount (delegated worker
+// tokens disabled) or the identity objects are not yet observable. Only NVCA-authored utils
+// pods are registered; see miniservice.BuildWorkerAuth. An instance has either the bare utils
+// pod or, with utils HA, the replicas of its utils Deployment. Every replica is registered,
+// including ones still initializing, so a replacement can authenticate before it is Ready; each
+// status update sends the complete set, so a deleted replica drops out.
+func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, ms *v1alpha1.MiniService) *nvcatypes.WorkerAuth {
+	namespace := ms.Spec.Namespace
 	log := core.GetLogger(ctx).WithField("namespace", namespace)
 
+	var pods []*corev1.Pod
 	pod, err := c.bk8s.podLister.Pods(namespace).Get(common.UtilsPodName)
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			log.WithError(err).Warn("Failed to get utils pod for worker identity registration")
-		}
+	switch {
+	case err == nil:
+		pods = []*corev1.Pod{pod}
+	case !apierrors.IsNotFound(err):
+		log.WithError(err).Warn("Failed to get utils pod for worker identity registration")
 		return nil
+	default:
+		pods, err = c.haUtilsReplicaPods(ctx, ms)
+		if err != nil {
+			log.WithError(err).Warn("Failed to list utils replicas for worker identity registration")
+			return nil
+		}
 	}
-	if pod.Spec.ServiceAccountName != miniservice.WorkerServiceAccountName {
+	if len(pods) == 0 {
 		return nil
 	}
 
@@ -462,7 +475,38 @@ func (c K8sComputeBackend) miniServiceWorkerAuth(ctx context.Context, namespace 
 		return nil
 	}
 
-	return miniservice.BuildWorkerAuth(namespace, sa, pod)
+	return miniservice.BuildWorkerAuth(namespace, sa, pods...)
+}
+
+// haUtilsReplicaPods returns the live utils replicas of an HA instance through the ownership chain
+// by UID, or nil when the instance has no utils Deployment. It does not depend on the HA path being
+// compiled in or enabled: an HA instance created before a switch to a build or setting without HA
+// keeps its replicas, and a replacement must stay registered to authenticate.
+// Replicas that have finished (Succeeded or Failed) are left out: they no longer authenticate.
+func (c K8sComputeBackend) haUtilsReplicaPods(ctx context.Context, ms *v1alpha1.MiniService) ([]*corev1.Pod, error) {
+	namespace := ms.Spec.Namespace
+	dep, err := c.clients.K8s.AppsV1().Deployments(namespace).Get(ctx, mscontroller.UtilsDeploymentName, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		dep, err = nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rss, err := c.clients.K8s.AppsV1().ReplicaSets(namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	all, err := c.bk8s.podLister.Pods(namespace).List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	var live []*corev1.Pod
+	for _, p := range mscontroller.OwnedHAUtilsPods(ms, dep, rss.Items, all) {
+		if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+			live = append(live, p)
+		}
+	}
+	return live, nil
 }
 
 func getStorageRequestsInstanceState(
