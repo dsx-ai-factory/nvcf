@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,8 +22,11 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -556,6 +560,94 @@ func TestGroupCheckpoint_SendsTheRankNodes(t *testing.T) {
 			defer mu.Unlock()
 			if len(got) != 2 || got[0] != tc.want || got[1] != tc.want {
 				t.Errorf("rank nodes sent = %v, want %d to each member", got, tc.want)
+			}
+		})
+	}
+}
+
+// spanningRank is pod name, rank ordinal of a LeaderWorkerSet group of
+// size on node, whose engine container opted in to nixl-pause.
+func spanningRank(name, node string, ordinal, size int) *corev1.Pod {
+	p := memberPod(name, true, 0)
+	p.Spec.NodeName = node
+	p.Labels = map[string]string{lwsGroupKeyLabel: "g1"}
+	p.Annotations = map[string]string{
+		webhook.NIXLPauseAnnotation:          "true",
+		"leaderworkerset.sigs.k8s.io/size":   strconv.Itoa(size),
+		modelvolume.CacheOrdinalAnnotation:   strconv.Itoa(ordinal),
+		modelvolume.CacheGroupSizeAnnotation: strconv.Itoa(size),
+	}
+	p.Spec.Containers = []corev1.Container{{Name: "engine",
+		Env:       []corev1.EnvVar{{Name: nixlPauseEnv, Value: "1"}},
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}}
+	return p
+}
+
+// A group checkpoint whose GPU members leave out a worker of an engine
+// that spans pods and opted in to nixl-pause is refused before any member
+// is asked to checkpoint: the pause in the engine-core process releases
+// the connector of every worker, the omitted one included, which no
+// member would dump or resume. With every rank a member, it runs; with
+// the switch off, nothing is paused and it runs.
+func TestGroupCheckpoint_NIXLSessionMustCoverTheEngine(t *testing.T) {
+	old := postResumeWatch
+	postResumeWatch = resumeWatchOpts{ReadyWait: 300 * time.Millisecond, Steady: 100 * time.Millisecond, Poll: 20 * time.Millisecond}
+	defer func() { postResumeWatch = old }()
+	for _, tc := range []struct {
+		name    string
+		members []string
+		on      bool
+		refused bool
+	}{
+		{"worker left out", []string{"leader", "etcd"}, true, true},
+		{"every rank", []string{"leader", "worker", "etcd"}, true, false},
+		{"switch off", []string{"leader", "etcd"}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			posted := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/checkpoint" {
+					mu.Lock()
+					posted++
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"checkpointId":"c"}`))
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objs := []runtime.Object{spanningRank("leader", "n1", 0, 2), spanningRank("worker", "n2", 1, 2)}
+			etcd := memberPod("etcd", true, 0)
+			etcd.Spec.NodeName = "n1"
+			objs = append(objs, etcd)
+			for _, n := range []string{"n1", "n2"} {
+				objs = append(objs, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: n},
+					Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}})
+			}
+			ag := &Agent{kubeClient: fake.NewClientset(objs...), config: Config{ListenAddr: ":" + u.Port(), Webhook: WebhookConfig{NIXLPause: tc.on}}}
+			var reqs []CheckpointRequest
+			for _, m := range tc.members {
+				reqs = append(reqs, CheckpointRequest{Namespace: "ns", PodName: m, Companion: m == "etcd"})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: true, Members: reqs}, guardLog())
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.refused {
+				if !errors.Is(err, errNIXLPauseUnsupported) || !strings.Contains(err.Error(), "rank 1 of its 2") || posted != 0 {
+					t.Errorf("err = %v, %d members asked; want refused before any member is asked", err, posted)
+				}
+				return
+			}
+			if errors.Is(err, errNIXLPauseUnsupported) || posted != len(reqs) {
+				t.Errorf("err = %v, %d of %d members asked; want every member asked", err, posted, len(reqs))
 			}
 		})
 	}

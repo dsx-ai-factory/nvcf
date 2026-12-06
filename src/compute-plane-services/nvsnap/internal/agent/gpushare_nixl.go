@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -532,6 +533,53 @@ func nixlCaptureRefusal(on, opted bool, pod *corev1.Pod, err error, fabricSessio
 func nixlAloneLimit(why string) string {
 	return "the pod opted in to nixl-pause and its engine spans nodes (" + why + "), but it is captured alone, " +
 		"outside a group capture of the instance: the pause would close the connector of remote workers this capture does not dump or resume"
+}
+
+// nixlSessionRefusal is why a group checkpoint whose GPU members are
+// ranks must not run, or "", by an agent whose nixl-pause switch is on
+// (on). In a session, a rank opted in to nixl-pause whose engine spans
+// pods (webhook.EngineSpansPods) is paused: the pause in its engine-core
+// process releases the connector of every worker of the engine through
+// the engine's collective RPC, and only the session's members are dumped
+// and resumed. So every rank of its instance (sameInstance; ordinals 0 to
+// size-1, as the webhook stamped them) must be a member. A rank whose
+// instance's size is not stamped fails closed. Checked by the session's
+// driver before any member is asked to checkpoint: a group checkpoint
+// requested through the API names its members itself.
+func nixlSessionRefusal(on bool, ranks []*corev1.Pod) string {
+	if !on {
+		return ""
+	}
+	for _, r := range ranks {
+		if opted, _ := nixlOptInFromPod(on, r, gpuContainer(r)); !opted {
+			continue
+		}
+		why := webhook.EngineSpansPods(r)
+		if why == "" {
+			continue
+		}
+		_, size, ok := podRank(r, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+		if !ok {
+			return fmt.Sprintf("member %s opted in to nixl-pause and its engine spans pods (%s), but how many pods it spans is not known (%s): "+
+				"the pause would close the connector of any worker left out of the group checkpoint", r.Name, why, modelvolume.CacheGroupSizeAnnotation)
+		}
+		have := make([]bool, size)
+		for _, p := range ranks {
+			if p.UID != r.UID && !sameInstance(r, p) {
+				continue
+			}
+			if o, s, ok := podRank(p, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); ok && s == size {
+				have[o] = true
+			}
+		}
+		for o, in := range have {
+			if !in {
+				return fmt.Sprintf("member %s opted in to nixl-pause and its engine spans pods (%s), but rank %d of its %d is not a member of the group checkpoint: "+
+					"the pause would close that worker's connector, and no member would dump or resume it", r.Name, why, o, size)
+			}
+		}
+	}
+	return ""
 }
 
 // groupSizeEnvs are variables a pod's controller sets to the number of
