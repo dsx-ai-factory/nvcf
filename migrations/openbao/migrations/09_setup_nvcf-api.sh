@@ -107,7 +107,7 @@ SIS_API_SERVICE_ACCOUNT_NAME="sis-api"
 SIS_API_SERVICE_NAME="api"
 SIS_API_SECRET_BASE_PATH="services/${SIS_API_SERVICE_ACCOUNT_NAME}"
 SIS_API_SECRET_POLICY_PATH="services-${SIS_API_SERVICE_ACCOUNT_NAME}"
-SCOPES="spot-request,cluster_listing,instance_types,cluster-management"
+SCOPES="spot-request,cluster_listing,instance_types,cluster-management,worker-token-introspect"
 
 #-------------------------------------------
 # Create JWT Secret Role for NVCF JWT Signer
