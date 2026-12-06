@@ -611,15 +611,21 @@ rollback.
   IMEX channel, fabric creates fail in the driver as they would without
   the library. `nvsnap.io/gpushare-fabric: "false"` still hides fabric
   for such a pod. A capture of a pod with fabric kept on one node:
-  - The agent's preflight does not refuse it: its check reads the pod's
-    spec (`webhook.EngineSpansPods`, `internal/agent/capture_preflight.go:142`),
-    which a resource claim does not change.
-  - A pod opted in to `nixl-pause` is refused before anything is paused:
-    the agent reads `NVSNAP_GPUSHARE_FABRIC=1` in its processes as an engine
-    that spans nodes (`nixlSpansNodes`,
-    `internal/agent/gpushare_nixl.go:377`). The workload runs on; the
-    refusal says the pod shares its GPU memory across nodes, which for a
-    one-pod engine is not the reason.
+  - A pod not opted in to `nixl-pause`: nothing in the agent refuses it
+    for fabric. The preflight's spec check (`webhook.EngineSpansPods`,
+    `internal/agent/capture_preflight.go:142`) does not read claims, and
+    only the `nixl-pause` checks below read `NVSNAP_GPUSHARE_FABRIC`.
+  - A pod opted in to `nixl-pause` is refused before anything is paused,
+    by the preflight (`releaseFindings`,
+    `internal/agent/capture_preflight.go:236`) and by the capture
+    (`pauseNIXLFor`, `internal/agent/gpushare_nixl.go:580`): both read
+    `NVSNAP_GPUSHARE_FABRIC=1` in its processes as an engine that spans
+    nodes (`nixlSpansNodes`, `internal/agent/gpushare_nixl.go:377`). The
+    workload runs on; the refusal says the pod shares its GPU memory
+    across nodes, which for a one-pod engine is not the reason. Such a
+    pod was capturable before this rule; annotating it
+    `nvsnap.io/gpushare-fabric: "false"` restores that, at the cost of
+    hiding fabric from its workload.
   - Otherwise the capture runs with fabric memory in the process: the
     shim's quiesce no longer refuses fabric imports it cannot trace to a
     process on the node (`remote_ok`,
