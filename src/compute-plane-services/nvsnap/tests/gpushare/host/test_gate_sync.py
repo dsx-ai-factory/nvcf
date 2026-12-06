@@ -241,6 +241,16 @@ static void cycle(void)
 _Static_assert(offsetof(CUmemAllocationProp, location.type) == 2 * sizeof(int) &&
                CU_MEM_LOCATION_TYPE_DEVICE == 1 && sizeof(CUmemAllocationProp) >= 4 * sizeof(int),
                "the stub cuMemGetAllocationPropertiesFromHandle writes the first 4 ints, location.type at int 2");
+/* A wrapped call on the control thread: it opens the gates, so it must
+ * never wait at one (*arg set once it returned). */
+static void *ctl_retainer(void *arg)
+{
+    ctl_thread = 1;  /* as ctl_main */
+    CUmemGenericAllocationHandle h = 0;
+    (void)w_retain(&h, (void *)0x200000);
+    __atomic_store_n((int *)arg, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
 static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return arg; }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
 static void *retainer(void *arg)
@@ -650,6 +660,29 @@ int main(int argc, char **argv)
         printf("over_released_handle=%llu\n", stub_over_h);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "ctl_pass")) {
+        /* The memory gate is held (after "quiesce"): an app thread's retain
+         * waits; the control thread's, as UCX's registration at "load"
+         * makes, goes through, and stays counted. */
+        mgate.closed = 1;
+        int ctl_done = 0;
+        pthread_t app, ctl;
+        pthread_create(&app, NULL, retainer, NULL);
+        wait_waiting(&mgate, 1);
+        pthread_create(&ctl, NULL, ctl_retainer, &ctl_done);
+        for (int i = 0; i < 2000 && !__atomic_load_n(&ctl_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        printf("ctl_passed=%d\n", __atomic_load_n(&ctl_done, __ATOMIC_SEQ_CST));
+        pthread_mutex_lock(&gate_mu);
+        int w = mgate.waiting;
+        pthread_mutex_unlock(&gate_mu);
+        printf("app_waiting=%d\n", w);
+        printf("inflight_held=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(app, NULL);
+        pthread_join(ctl, NULL);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -843,6 +876,14 @@ class GateSync(unittest.TestCase):
         out = self.probe("reload_release")
         self.assertEqual(out.get("over_released"), "0",
                          "a handle was released more times than it had references: " + repr(out))
+
+    def test_control_thread_passes_the_memory_gate_app_threads_wait(self):
+        out = self.probe("ctl_pass")
+        self.assertEqual(out["ctl_passed"], "1",
+                         "a call on the control thread waited at the memory gate it alone opens: " + repr(out))
+        self.assertEqual(out["app_waiting"], "1", "an app thread's call passed the held memory gate: " + repr(out))
+        self.assertEqual(out["inflight_held"], "0", out)  # the control thread's call returned and exited the gate
+        self.assertEqual(out["inflight_after"], "0", out)
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")

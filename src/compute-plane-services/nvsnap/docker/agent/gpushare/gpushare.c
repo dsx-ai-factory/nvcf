@@ -990,8 +990,19 @@ static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
 #define gated (lgate.closed)
 
+/* Set on the control thread (ctl_main), the thread that opens the gates: a
+ * CUDA call it makes through a wrapper never waits at one. The memory gate
+ * holds cuMemRetainAllocationHandle and allocations from "quiesce" until
+ * "resume", and a library the control thread drives at "load" (UCX's
+ * memory registration retains handles) would otherwise wait for good. */
+static __thread int ctl_thread;
+
 static void gate_enter(struct gate *g)
 {
+    if (ctl_thread) {  /* counted, so gate_exit stays paired */
+        __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
     for (;;) {
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&g->closed, __ATOMIC_SEQ_CST)) return;
@@ -3038,6 +3049,7 @@ static pid_t ctl_pid;  /* pid the control thread was started for */
 static void *ctl_main(void *arg)
 {
     wc_thread_init();
+    ctl_thread = 1;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
