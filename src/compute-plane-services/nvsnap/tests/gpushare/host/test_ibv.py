@@ -116,6 +116,12 @@ void fake_gid_ex_fail(int on) { gid_ex_fail = on; }  /* the GID type query fails
 void fake_ib(int on) { ib_link = on; sysfs_sync(); }
 static int gid_queries;
 int fake_gid_queries(void) { return gid_queries; }  /* GID table reads, either call */
+/* The ports every device has (1 unless set), and one GID table entry whose
+ * read fails (port 0: none). Port 2's addresses differ from port 1's in
+ * byte 13. */
+static int nports = 1, gfail_port, gfail_index;
+void fake_ports(int n) { nports = n; }
+void fake_gid_fail(int port, int index) { gfail_port = port, gfail_index = index; }
 /* After a move the two NICs number apart: a number looked up under the
  * wrong device is one the right device rejects. */
 void fake_move(void) { epoch++; counter[0] = 0; counter[1] = 50; }
@@ -258,27 +264,38 @@ void ibv_ack_async_event(struct ibv_async_event *e)
 {
     if (e->event_type == IBV_EVENT_QP_FATAL) __atomic_sub_fetch(&((struct fqp *)e->element.qp)->unacked, 1, __ATOMIC_SEQ_CST);
 }
-int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a) { (void)c; memset(a, 0, sizeof(*a)); return 0; }
+int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a)
+{
+    (void)c; memset(a, 0, sizeof(*a)); a->phys_port_cnt = nports; return 0;
+}
 int (ibv_query_port)(struct ibv_context *c, uint8_t p, struct _compat_ibv_port_attr *a)
 {
-    (void)c; (void)p;
+    (void)c;
+    if (p < 1 || p > nports) return EINVAL;
     __atomic_add_fetch(&port_in, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&port_block, __ATOMIC_SEQ_CST)) usleep(1000);
     __atomic_sub_fetch(&port_in, 1, __ATOMIC_SEQ_CST);
     struct ibv_port_attr *x = (struct ibv_port_attr *)a;
     memset(x, 0, sizeof(*x));
-    x->state = IBV_PORT_ACTIVE; x->lid = 1 + epoch; x->link_layer = ib_link ? IBV_LINK_LAYER_INFINIBAND : IBV_LINK_LAYER_ETHERNET;
+    x->state = IBV_PORT_ACTIVE; x->lid = 1 + epoch; x->gid_tbl_len = 32; x->link_layer = ib_link ? IBV_LINK_LAYER_INFINIBAND : IBV_LINK_LAYER_ETHERNET;
     return 0;
 }
 /* static: the probe exports its own ibv_query_gid (the library's). */
-static void gid_at(struct ibv_context *c, int i, union ibv_gid *g)
+static void gid_at(struct ibv_context *c, int p, int i, union ibv_gid *g)
 {
     memset(g, 0, sizeof(*g));
     if (i < 0 || i >= 16) return;
-    if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[14] = di(c); g->raw[15] = i; return; }
-    gid_of(epoch, di(c), g);
+    if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[14] = di(c); g->raw[15] = i; }
+    else gid_of(epoch, di(c), g);
+    if (p == 2) g->raw[13] = 2;
 }
-int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g) { (void)p; gid_queries++; gid_at(c, i, g); return 0; }
+int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g)
+{
+    gid_queries++;
+    if (p < 1 || p > nports || (p == gfail_port && i == gfail_index)) return -1;
+    gid_at(c, p, i, g);
+    return 0;
+}
 /* ibv_query_gid_ex (rdma-core's inline calls this): the entry and its type.
  * Built with NO_GID_EX: a libibverbs older than rdma-core 32, without it. */
 #ifndef NO_GID_EX
@@ -288,7 +305,8 @@ int _ibv_query_gid_ex(struct ibv_context *c, uint32_t p, uint32_t i, struct ibv_
     if (flags || size < sizeof(*e)) return EINVAL;
     if (gid_ex_fail) return EOPNOTSUPP;
     memset(e, 0, sizeof(*e));
-    gid_at(c, i, &e->gid);
+    if (p < 1 || (int)p > nports) return EINVAL;
+    gid_at(c, p, i, &e->gid);
     if (!memcmp(e->gid.raw, (uint8_t[16]){ 0 }, 16)) return ENODATA;
     e->gid_index = i; e->port_num = p;
     e->gid_type = ib_link ? IBV_GID_TYPE_IB : i < 16 && gkind[i] ? gkind[i] - 1 : IBV_GID_TYPE_ROCE_V1;
@@ -555,6 +573,7 @@ FK(void, fake_next_rkey, uint32_t); FK(void, fake_next_qpn, uint32_t);
 FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
+FK(void, fake_ports, int); FK(void, fake_gid_fail, int, int);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
 static void fakes(void)
 {
@@ -563,6 +582,7 @@ static void fakes(void)
     G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
+    G(fake_ports); G(fake_gid_fail);
 #undef G
 }
 
@@ -707,6 +727,9 @@ static int reconnect_edited(const char *how, uint32_t qpn, uint32_t alt)
         fprintf(o, "  ibvq:%s:99999\n", "00000000000000000000000000000000");
     if (!strcmp(how, "foreign")) fprintf(o, "fabric:0123456789abcdef 42\n");
     if (!strcmp(how, "addrow")) fprintf(o, "%s\n", add_row);
+    /* "portless": key rows for a GID that has no port row */
+    if (!strcmp(how, "portless"))
+        fprintf(o, "ibvn:%s:77 1\nibvk:%s:424242 5\n", "55555555555555555555555555555555", "55555555555555555555555555555555");
     fclose(f);
     fclose(o);
     unlink(full);
@@ -915,8 +938,10 @@ int main(int argc, char **argv)
         /* In place: this process has the NIC open but had read no GID when
          * the exchange came; another process on the port (token 77) had
          * queue pair 4242 and rkey 424242, which peers translate to it.
-         * This process then reads its GID and makes its first objects, and
-         * the provider offers it those numbers. */
+         * This process then makes its first objects without reading its
+         * GID through the library (only the provider's GID table can tell
+         * the number is this NIC's), and the provider offers it those
+         * numbers. */
         up(0);
         union ibv_gid gid;
         if (R.query_gid(((struct vctx *)ctx)->real, 1, 3, &gid)) return printf("no gid\n"), 1;  /* not through the library */
@@ -928,8 +953,6 @@ int main(int argc, char **argv)
         int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
         unlink(path);
         if (r) return printf("connect: %s\n", rep), 1;
-        union ibv_gid seen;
-        ibv_query_gid(ctx, 1, 3, &seen);  /* NCCL reads it now */
         pd = ibv_alloc_pd(ctx);
         cq = ibv_create_cq(ctx, 64, NULL, NULL, 0);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
@@ -940,6 +963,109 @@ int main(int argc, char **argv)
         static char b3[64];
         struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        return 0;
+    }
+    if (!strcmp(c, "dualport") || !strcmp(c, "aliases") || !strcmp(c, "scanfail")) {
+        /* As firstgid: nothing read through the library; another process
+         * (token 77) had queue pair 4242 and rkey 424242 under old GID A,
+         * and peers translate them to it. This process then makes its first
+         * objects, and the provider offers it those numbers.
+         * dualport: the NIC has two ports and A is port 2's address; this
+         * process reads nothing of port 2 (argv[2] "port1": it queries
+         * port 1 first).
+         * aliases: A is on no NIC here; a first exchange maps it to this
+         * NIC's port 1 address, a second one, kept beside it, to another
+         * GID on no NIC here.
+         * scanfail: A and its new GID are on no NIC here, but one entry of
+         * port 2's GID table cannot be read: whether A is this NIC's
+         * cannot be told. */
+        up(0);
+        fake_ports(2);
+        struct vctx *vc = (struct vctx *)ctx;
+        union ibv_gid g1, g2, far1, far2;
+        if (R.query_gid(vc->real, 1, 3, &g1) || R.query_gid(vc->real, 2, 3, &g2)) return printf("no gid\n"), 1;
+        if (!memcmp(g1.raw, g2.raw, 16)) return printf("ports share a GID\n"), 1;
+        memset(far1.raw, 0x55, 16), memset(far2.raw, 0x66, 16);
+        int dual = !strcmp(c, "dualport"), alias = !strcmp(c, "aliases");
+        if (!strcmp(c, "scanfail")) fake_gid_fail(2, 5);
+        char a[33], b[33], path[] = "/tmp/ibvmapXXXXXX";
+        hex16(dual ? &g2 : &far1, a);
+        hex16(dual ? &g2 : alias ? &g1 : &far1, b);
+        FILE *f = fdopen(mkstemp(path), "w");
+        fprintf(f, "ibvp:%s:1 %s:1\nibvn:%s:77 1\nibvk:%s:424242 5\nibvq:%s:4242:77 6\n", a, b, a, a, a);
+        fclose(f);
+        int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
+        unlink(path);
+        if (r) return printf("connect: %s\n", rep), 1;
+        if (alias) {
+            char path2[] = "/tmp/ibvmapXXXXXX";
+            hex16(&far2, b);
+            f = fdopen(mkstemp(path2), "w");
+            fprintf(f, "ibvp:%s:1 %s:1\nibvn:%s:78 0\n", a, b, a);
+            fclose(f);
+            r = nvsnap_ibv_connect(path2, rep, sizeof(rep));
+            unlink(path2);
+            if (r) return printf("connect: %s\n", rep), 1;
+        }
+        if (argc > 2 && !strcmp(argv[2], "port1")) {
+            struct ibv_port_attr pa;
+            (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        }
+        pd = ibv_alloc_pd(ctx);
+        cq = ibv_create_cq(ctx, 64, NULL, NULL, 0);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        fake_next_qpn(4242);
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        fake_next_rkey(424242);
+        static char b3[64];
+        struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        return 0;
+    }
+    if (!strcmp(c, "lidrow")) {
+        /* A pair NCCL connected by LID alone (no GRH), and a queue pair at
+         * INIT on the same port. NCCL read GID index 1 before index 0, so
+         * the exchange has index 1's rows (the INIT queue pair's, with no
+         * queue pair row) before index 0's, with the same LID. The pair's
+         * peers are under index 0's rows. */
+        up(2);
+        union ibv_gid g;
+        ibv_query_gid(ctx, 1, 1, &g);
+        ibv_query_gid(ctx, 1, 0, &g);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        qa = ibv_create_qp(pd, &ia), qb = ibv_create_qp(pd, &ia);
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        struct ibv_qp *pair[2][2] = { { qa, qb }, { qb, qa } };
+        int mod = 0;
+        for (int i = 0; i < 2; i++) {
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+            mod |= ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
+                                     .ah_attr = { .is_global = 0, .dlid = pa.lid, .port_num = 1 } };
+            mod |= ibv_modify_qp(pair[i][0], &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN);
+            struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS };
+            mod |= ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
+        }
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        mod |= ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        int r = cycle();
+        memcpy(buf, "ping", 4);
+        memset(buf + 32, 0, 4);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_send_wr w = { .wr_id = 9, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                                 .send_flags = IBV_SEND_SIGNALED, .wr = { .rdma = { (uintptr_t)buf + 32, mr->rkey } } }, *bw;
+        int n = 0;
+        struct ibv_wc wc[4];
+        if (!r) {
+            qa->context->ops.post_send(qa, &w, &bw);
+            n = cq->context->ops.poll_cq(cq, 4, wc);
+        }
+        printf("setup=%d cycle=%d polled=%d status=%d landed=%d\n", mod, r, n, n == 1 ? (int)wc[0].status : -1,
+               !memcmp(buf + 32, "ping", 4));
         return 0;
     }
     if (!strcmp(c, "othercollide")) {
@@ -1066,7 +1192,35 @@ int main(int argc, char **argv)
         struct ibv_qp *q2 = ibv_create_qp(pd2, &ia);
         struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
         int setup = !m2 || !q2 || ibv_modify_qp(q2, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
-        printf("setup=%d cycle=%d\n", setup, cycle());
+        if (setup) return printf("setup=%d\n", setup), 0;
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        if (nvsnap_ibv_restore(rep, sizeof(rep))) return printf("restore: %s\n", rep), 1;
+        /* The rows this process sends under the GID both contexts carry:
+         * its key count rows (their sum), and each key row, old -> new. */
+        char hex[33], w1[160], w2[160], path[] = "/tmp/ibvmapXXXXXX";
+        hex16(&g2, hex);
+        FILE *f = fdopen(mkstemp(path), "w+");
+        nvsnap_ibv_map(f);
+        fflush(f);
+        rewind(f);
+        long count = 0;
+        int counts = 0, keys = 0, key1 = 0, key2 = 0;
+        while (fscanf(f, "%159s %159s", w1, w2) == 2) {
+            if (strlen(w1) < 38 || strncmp(w1 + 5, hex, 32)) continue;
+            if (!strncmp(w1, "ibvn:", 5)) counts++, count += strtol(w2, NULL, 10);
+            if (strncmp(w1, "ibvk:", 5)) continue;
+            unsigned long o = strtoul(w1 + 38, NULL, 10), nw = strtoul(w2, NULL, 10);
+            keys++;
+            key1 += o == mr->rkey && nw == ((struct vmr *)mr)->real->rkey;
+            key2 += o == m2->rkey && nw == ((struct vmr *)m2)->real->rkey;
+        }
+        fclose(f);
+        int r = nvsnap_ibv_connect(path, rep, sizeof(rep));
+        unlink(path);
+        if (r) printf("connect: %s\n", rep);
+        else nvsnap_ibv_open();
+        printf("setup=0 cycle=%d count=%ld counts=%d keys=%d key1=%d key2=%d\n", r, count, counts, keys, key1, key2);
         return 0;
     }
     if (!strcmp(c, "gidswap")) {
@@ -2106,6 +2260,7 @@ class Ibv(unittest.TestCase):
         "nokey": r"err the verbs exchange has 0 of the 1 key rows for the peer of queue pair \d+",
         "nokeys": r"err the verbs exchange has 0 of the 1 key rows for the peer of queue pair \d+",
         "nocount": r"err the verbs exchange has no key count row for the peer of queue pair \d+",
+        "portless": r"err the verbs exchange has no port row for port 5{32}",
     }
 
     def assertRefused(self, how, out):
@@ -2155,6 +2310,38 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
                          "a process that read its GID after the exchange got numbers peers translate to another process")
 
+    def test_new_objects_avoid_numbers_reserved_on_a_port_never_queried(self):
+        # The P1: a dual-port NIC; numbers peers translate under port 2's
+        # GID, and this process queried no port, or only port 1.
+        for how in (None, "port1"):
+            with self.subTest(how=how):
+                out = self.probe("dualport", how)
+                self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                                 "a new object got a number reserved under a port this process never queried (%s)" % how)
+
+    def test_new_objects_avoid_numbers_reserved_under_every_new_gid_an_old_one_had(self):
+        # An old GID mapped to this NIC by one exchange and elsewhere by a
+        # later one kept beside it: both aliases still reserve its numbers.
+        out = self.probe("aliases")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                         "a retained reservation lost the alias that put it on this NIC")
+
+    def test_new_objects_treat_reservations_as_theirs_when_the_gid_table_cannot_be_read(self):
+        out = self.probe("scanfail")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                         "a GID table read that failed let a new object take a reserved number")
+
+    def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
+        out = self.probe("lidrow")
+        self.assertEqual((out["setup"], out["cycle"]), ("0", "0"), self.probe_stdout)
+        self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"), self.probe_stdout)
+
+    def test_exchange_entry_without_its_port_row_fails_the_connect(self):
+        out = self.probe("stalemap", how="portless")
+        self.assertNotEqual(out["connect"], "0", "an exchange entry with no port row was published: %s" % out)
+        self.assertEqual(out["untouched"], "1", out)
+        self.assertRefused("portless", out)
+
     def test_rollback_after_a_restore_keeps_avoiding_numbers_peers_translate(self):
         out = self.probe("othercollide", "rollback")
         self.assertEqual(out["rollback"], "0", self.probe_stdout)
@@ -2190,6 +2377,11 @@ class Ibv(unittest.TestCase):
             out = self.probe("twoctx", **env)
             self.assertEqual((out["setup"], out["cycle"]), ("0", "0"),
                              "a restore with the NIC opened twice was refused (%s): %s" % (env, self.probe_stdout))
+            # One key count row, counting both contexts' registrations, and
+            # both key rows, old -> new.
+            self.assertEqual((out["counts"], out["count"], out["keys"]), ("1", "2", "2"), self.probe_stdout)
+            self.assertEqual((out["key1"], out["key2"]), ("1", "1"),
+                             "a context's registration is missing from the exchange (%s): %s" % (env, self.probe_stdout))
 
     def test_swapped_gid_indexes_translate_once(self):
         out = self.probe("gidswap")

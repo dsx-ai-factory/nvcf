@@ -522,14 +522,17 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     address family and type left, `ibv_modify_qp` fails (`EINVAL`). When the peer is not in the table (one
     not restored with this process), its destination GID, LID and queue
     pair number go to the provider unchanged; the local GID index is
-    still translated.
+    still translated. A peer addressed by LID alone (no GRH) is looked up
+    among the port's rows with that LID, under the GID whose rows hold
+    its queue pair.
   - A `remap` with no queue pair to reconnect, while NCCL's calls are
     held and no queue pair reads the peer table, still takes the peer
     table from its exchange. Before it does, every port in it must pass
     the key checks a reconnect applies (a count row, one from every
     process that sent queue pair rows, as many key rows as the counts);
     otherwise the `remap` refuses. One whose exchange cannot be opened
-    refuses too, and keeps the last peer table.
+    refuses too, and keeps the last peer table. A `remap` that takes a peer
+    table refuses an exchange with rows for a GID that has no port row.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers
@@ -537,12 +540,17 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     get one of them: a peer would map it to another process's queue pair
     or buffer.
     - At every `remap`, the library records the old queue pair numbers
-      and rkeys of the exchange's rows, per GID (the old one and the port
-      row's new one), from every process. A new object avoids the numbers
-      recorded under a GID of its own device: one NCCL read, or one the
-      provider lists when the object is made, so a process that reads its
-      GID only after the `remap` (an in-place restore) avoids them too.
-      They replace the recorded ones only when
+      and rkeys of the exchange's rows, per old GID, with every new GID
+      a port row of a recorded exchange gave it (a later exchange that
+      maps the old GID elsewhere adds a GID; it does not replace one),
+      from every process. A new object avoids the numbers recorded under
+      a GID of its own device: one NCCL read, or one the provider lists
+      when the object is made, on every port the device reports and not
+      only the ones NCCL queried, so a process that reads its GID only
+      after the `remap` (an in-place restore), or never reads a port,
+      avoids them too. The device's GID table is read outside the
+      library's lock. When it cannot be read whole, every recorded number
+      counts as the device's. They replace the recorded ones only when
       the `remap` publishes a new peer table; otherwise they are added
       to them. An exchange that cannot be read whole, or has a row that
       does not parse, changes nothing (a rollback `remap` keeps them).

@@ -147,9 +147,10 @@ struct vctx {
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
-    /* The device's GIDs now, as the provider lists them (on_dev): read
-     * when first needed after each open (devg_gen == gen + 1). */
-    union ibv_gid *devg; int n_devg; unsigned devg_gen;
+    /* The device's GIDs now, every entry of every port the provider
+     * reports (dev_scan, for on_dev): read whole, valid while devg_gen ==
+     * gen + 1 and devg_epoch == avoid_epoch; else not read. */
+    union ibv_gid *devg; int n_devg; unsigned devg_gen, devg_epoch;
     /* Keys and queue pair numbers are unique on one device only. */
     struct u32map lkeys;    /* NCCL's lkey -> real lkey */
     struct u32map qpn_v;    /* real qpn -> NCCL's qpn */
@@ -340,59 +341,122 @@ static int rport_find(const union ibv_gid *gid, int lid)
     return -1;
 }
 
+/* The remote port a connection's address names: by GID, or, with no GRH,
+ * by LID. A port's rows share its LID, one set per GID its process showed,
+ * and not every set has every queue pair (one that only a queue pair NCCL
+ * had not connected used has its ibvi rows alone): by LID, the first set
+ * with a port row whose queue pair rows (qpns; with iq, iqpns too) hold
+ * qpn, else the first with the LID. */
+static int rport_of(const struct ibv_ah_attr *ah, uint32_t qpn, int iq)
+{
+    if (ah->is_global) return rport_find(&ah->grh.dgid, 0);
+    int first = -1;
+    uint32_t x;
+    for (int i = 0; i < n_rports; i++) {
+        if (rports[i].old_lid != ah->dlid) continue;
+        if (first < 0) first = i;
+        if (rports[i].port && (!map_get(&rports[i].qpns, qpn, &x) || (iq && !map_get(&rports[i].iqpns, qpn, &x))))
+            return i;
+    }
+    return first;
+}
+
 /* The numbers a peer translates when they come from this process's ports:
  * the old (visible) queue pair numbers and rkeys of every process on them,
  * from the last exchange (ibvq/ibvi/ibvk rows), and from earlier ones while
  * a peer may still translate them. A queue pair or registration made after
  * a restore keeps its real number as its visible one, so it must not get
  * one of these: a peer would map it to another object (the wrong queue
- * pair, the wrong buffer). Kept per GID the rows came under (old, and the
- * port row's new one), and checked against the GIDs of the device the new
- * object is on when it is made: a process may read its GID only after the
- * exchange (an in-place restore of one that had not used it yet). Read and
- * written under omu. */
-struct avoid_set { union ibv_gid old, cur; struct u32map q, k; };
+ * pair, the wrong buffer). Kept per GID the rows came under (old), with
+ * every new GID a port row of a kept exchange gave it (cur: one per
+ * exchange that mapped it elsewhere), and checked against the GIDs of the
+ * device the new object is on when it is made (on_dev): a process may read
+ * its GID only after the exchange (an in-place restore of one that had not
+ * used it yet), or never read the port at all. avoid_epoch changes with
+ * the sets. Read and written under omu. */
+struct avoid_set { union ibv_gid old, *cur; int n_cur; struct u32map q, k; };
 static struct avoid_set *avoid; static int n_avoid;
+static unsigned avoid_epoch;
 
 static int map_get(const struct u32map *m, uint32_t k, uint32_t *v);
 static void map_free(struct u32map *m);
 
 static int gid_zero(const union ibv_gid *g) { return !memcmp(g->raw, (uint8_t[16]){ 0 }, 16); }
 
+/* Inside the gate (c->real stays), omu not held: the provider's calls
+ * may wait, and NCCL's other threads and gpushare's control thread take
+ * omu. Reads every GID of c's device into c->devg for on_dev, when there
+ * are reservations and it is not read for this device and these sets: every
+ * port the device reports (phys_port_cnt), every entry of each port's
+ * table (gid_tbl_len), not only the ports NCCL has queried. A read that
+ * fails part way is not kept (on_dev then cannot tell, see there). */
+static void dev_scan(struct vctx *c)
+{
+    pthread_mutex_lock(&omu);
+    unsigned gen = c->gen, ep = avoid_epoch;
+    int need = n_avoid && (c->devg_gen != gen + 1 || c->devg_epoch != ep);
+    pthread_mutex_unlock(&omu);
+    if (!need) return;
+    union ibv_gid *l = NULL;
+    int nl = 0, ok = 0;
+    struct ibv_device_attr da;
+    memset(&da, 0, sizeof(da));
+    if (c->real && !R.query_device(c->real, &da) && da.phys_port_cnt) {
+        ok = 1;
+        for (int pt = 1; ok && pt <= da.phys_port_cnt; pt++) {
+            struct ibv_port_attr pa;
+            memset(&pa, 0, sizeof(pa));
+            if (R.query_port(c->real, pt, (struct _compat_ibv_port_attr *)&pa) || pa.gid_tbl_len <= 0) ok = 0;
+            for (int i = 0; ok && i < pa.gid_tbl_len; i++) {
+                union ibv_gid x;
+                if (R.query_gid(c->real, pt, i, &x)) { ok = 0; break; }
+                if (gid_zero(&x)) continue;
+                union ibv_gid *t = realloc(l, (nl + 1) * sizeof(*t));
+                if (!t) { ok = 0; break; }
+                l = t, l[nl++] = x;
+            }
+        }
+    }
+    pthread_mutex_lock(&omu);
+    if (ok && c->gen == gen && avoid_epoch == ep) {
+        free(c->devg);
+        c->devg = l, c->n_devg = nl, c->devg_gen = gen + 1, c->devg_epoch = ep;
+        l = NULL;
+    }
+    pthread_mutex_unlock(&omu);
+    free(l);
+    if (!ok) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
+            logf_("%s: cannot read every GID of the device: numbers peers translate under any GID count as its own",
+                  c->dev.name);
+    }
+}
+
 /* omu held. Whether g is a GID of c's device: one NCCL read (old or now),
- * or one the provider lists now. */
+ * or one the provider lists now (dev_scan). When the device's GIDs are not
+ * read whole for these reservations, which device g is on cannot be told:
+ * it counts as c's, so a new object never takes a number a peer may
+ * translate (it may take another try, see FRESH_TRIES). */
 static int on_dev(struct vctx *c, const union ibv_gid *g)
 {
     for (int i = 0; i < c->n_gids; i++)
         if (!memcmp(c->gids[i].old.raw, g->raw, 16) || !memcmp(c->gids[i].cur.raw, g->raw, 16)) return 1;
-    if (!c->real) return 0;
-    if (c->devg_gen != c->gen + 1) {
-        c->n_devg = 0;
-        int maxp = 1;
-        for (int i = 0; i < c->n_ports; i++) if (c->ports[i].port > maxp) maxp = c->ports[i].port;
-        for (int pt = 1; pt <= maxp; pt++)
-            for (int i = 0; i < 256; i++) {
-                union ibv_gid x;
-                if (R.query_gid(c->real, pt, i, &x)) break;
-                if (gid_zero(&x)) continue;
-                union ibv_gid *t = realloc(c->devg, (c->n_devg + 1) * sizeof(*t));
-                if (!t) break;
-                c->devg = t;
-                c->devg[c->n_devg++] = x;
-            }
-        c->devg_gen = c->gen + 1;
-    }
+    if (c->devg_gen != c->gen + 1 || c->devg_epoch != avoid_epoch) return 1;
     for (int i = 0; i < c->n_devg; i++) if (!memcmp(c->devg[i].raw, g->raw, 16)) return 1;
     return 0;
 }
 
-/* omu held. Whether a number in set s's q or k (kind) is n, from c's device. */
+/* omu held. Whether a number in a set's q or k (kind) is n, under a GID of
+ * c's device: the set's old GID or any new GID it has had. */
 static int avoid_hit(struct vctx *c, int kind, uint32_t n)
 {
     uint32_t v;
-    for (int i = 0; i < n_avoid; i++)
-        if (!map_get(kind ? &avoid[i].k : &avoid[i].q, n, &v) && (on_dev(c, &avoid[i].old) || on_dev(c, &avoid[i].cur)))
-            return 1;
+    for (int i = 0; i < n_avoid; i++) {
+        if (map_get(kind ? &avoid[i].k : &avoid[i].q, n, &v)) continue;
+        if (on_dev(c, &avoid[i].old)) return 1;
+        for (int j = 0; j < avoid[i].n_cur; j++) if (on_dev(c, &avoid[i].cur[j])) return 1;
+    }
     return 0;
 }
 
@@ -636,6 +700,7 @@ static int key_used(struct u32map *m, uint32_t k)
         struct ibv_mr *h_[FRESH_TRIES], *x_ = (call);                                             \
         int nh_ = 0, t_ = 0;                                                                      \
         while (x_) {                                                                              \
+            dev_scan((p)->c);                                                                     \
             pthread_mutex_lock(&omu); t_ = rkey_taken((p)->c, x_->rkey); pthread_mutex_unlock(&omu); \
             if (!t_) break;                                                                       \
             if (nh_ == FRESH_TRIES) { R.dereg_mr(x_); x_ = NULL; break; }                         \
@@ -768,6 +833,7 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
      * the taken ones so the provider cannot hand them back. */
     int nh = 0, taken = 0;
     while (r) {
+        dev_scan(p->c);
         pthread_mutex_lock(&omu);
         taken = qpn_taken(p->c, r->qp_num);
         pthread_mutex_unlock(&omu);
@@ -828,7 +894,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
     int ri = -1;
     if (k == 1 && (mask & IBV_QP_AV)) {
         t = *a, pa = &t;
-        int i = t.ah_attr.is_global ? rport_find(&t.ah_attr.grh.dgid, 0) : rport_find(NULL, t.ah_attr.dlid);
+        int i = rport_of(&t.ah_attr, mask & IBV_QP_DEST_QPN ? t.dest_qp_num : 0xffffffff, 1);
         if (i >= 0 && rports[i].port) {
             uint32_t x;
             if (t.ah_attr.is_global) t.ah_attr.grh.dgid = rports[i].cur;
@@ -2014,7 +2080,7 @@ static int port_keys_ok(int i, const char *who, char *reply, size_t n)
 static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *path, int ferr, char *reply, size_t n)
 {
     *a = q->attr[1];
-    int i = a->ah_attr.is_global ? rport_find(&a->ah_attr.grh.dgid, 0) : rport_find(NULL, a->ah_attr.dlid);
+    int i = rport_of(&a->ah_attr, a->dest_qp_num, 0);
     uint32_t qpn;
     if (i < 0 || !rports[i].port || map_get(&rports[i].qpns, a->dest_qp_num, &qpn)) {
         if (ferr)
@@ -2058,14 +2124,22 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
 static struct avoid_set *avoid_get(struct avoid_set **t, int *nt, const union ibv_gid *g)
 {
     for (int i = 0; i < *nt; i++) if (!memcmp((*t)[i].old.raw, g->raw, 16)) return &(*t)[i];
-    struct avoid_set x = { .old = *g, .cur = *g };
+    struct avoid_set x = { .old = *g };
     PUSHP(*t, *nt, x);
     return &(*t)[*nt - 1];
 }
 
+/* omu held. g, a new GID of a's old one, kept beside those it had. */
+static void avoid_alias(struct avoid_set *a, const union ibv_gid *g)
+{
+    if (!memcmp(a->old.raw, g->raw, 16)) return;
+    for (int i = 0; i < a->n_cur; i++) if (!memcmp(a->cur[i].raw, g->raw, 16)) return;
+    PUSHP(a->cur, a->n_cur, *g);
+}
+
 static void avoid_free(struct avoid_set *t, int nt)
 {
-    for (int i = 0; i < nt; i++) map_free(&t[i].q), map_free(&t[i].k);
+    for (int i = 0; i < nt; i++) map_free(&t[i].q), map_free(&t[i].k), free(t[i].cur);
     free(t);
 }
 
@@ -2092,7 +2166,7 @@ static int avoid_read(const char *path, struct avoid_set **t, int *nt)
         union ibv_gid g, ng;
         uint32_t x = 0, y = 0, tok = 0;
         if (!whole || row_parse(row, w1, w2, &g, &x, &tok, &ng, &y)) bad = 1;
-        else if (row[3] == 'p') avoid_get(t, nt, &g)->cur = ng;
+        else if (row[3] == 'p') avoid_alias(avoid_get(t, nt, &g), &ng);
         else {
             struct avoid_set *a = avoid_get(t, nt, &g);
             map_put_staged(row[3] == 'k' ? &a->k : &a->q, x, 1);
@@ -2111,6 +2185,7 @@ static int avoid_read(const char *path, struct avoid_set **t, int *nt)
  * nothing. t is freed. */
 static void avoid_take(int ok, int published, struct avoid_set *t, int nt)
 {
+    if (ok) avoid_epoch++;  /* every device's GIDs are read again for these */
     if (ok && published) {
         avoid_free(avoid, n_avoid);
         avoid = t, n_avoid = nt;
@@ -2118,7 +2193,7 @@ static void avoid_take(int ok, int published, struct avoid_set *t, int nt)
     }
     for (int i = 0; ok && i < nt; i++) {
         struct avoid_set *a = avoid_get(&avoid, &n_avoid, &t[i].old);
-        if (memcmp(t[i].cur.raw, t[i].old.raw, 16)) a->cur = t[i].cur;
+        for (int j = 0; j < t[i].n_cur; j++) avoid_alias(a, &t[i].cur[j]);  /* the earlier ones stay */
         struct u32map *from[2] = { &t[i].q, &t[i].k }, *to[2] = { &a->q, &a->k };
         for (int m = 0; m < 2; m++)
             for (int j = 0; from[m]->t && j < from[m]->t->cap; j++)
@@ -2240,7 +2315,12 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         char who[48];
         snprintf(who, sizeof(who), "port ");
         hex16(&rports[i].old, who + 5);
-        if (rports[i].port && port_keys_ok(i, who, reply, n)) bad = 1;
+        if (!rports[i].port) {  /* rows of a GID with no new GID and LID to translate to: unusable */
+            snprintf(reply, n, "err the verbs exchange has no port row for %s", who);
+            bad = 1;
+        } else if (port_keys_ok(i, who, reply, n)) {
+            bad = 1;
+        }
     }
     avoid_take(avoid_ok, !bad, n_av, nn_av);
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
