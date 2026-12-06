@@ -285,9 +285,9 @@ func (a *Agent) slotRestoresPending(ctx context.Context, ns string) (map[string]
 
 // poolSlotForCapture returns the slot key of the configuration base that
 // a capture of a cold-started replica goes into: the first slot with no
-// record, or whose record may be captured again (or replaced, by replace).
-// false when the pool is full.
-func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base string, replace func(map[string]string) bool) (string, bool) {
+// record, or whose record may be captured again by an instance of
+// namespace ns (or replaced, by replace). false when the pool is full.
+func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base, ns string, replace func(map[string]string) bool) (string, bool) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	for k := 0; k < identityPoolSlots; k++ {
 		key := poolSlotKey(base, k)
@@ -298,7 +298,7 @@ func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base string, 
 		if err != nil {
 			return "", false
 		}
-		if c.groupRecaptures(ctx, cm.Data) || (replace != nil && replace(cm.Data)) {
+		if c.groupRecaptures(ctx, cm.Data, ns) || (replace != nil && replace(cm.Data)) {
 			return key, true
 		}
 	}
