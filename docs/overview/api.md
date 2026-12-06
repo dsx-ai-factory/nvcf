@@ -88,7 +88,10 @@ times and creates a function key, a task key, and an Event Ledger key.
 
 The `/v1/admin/keys` route is exposed on the gateway only when
 `adminIssuerProxy.gateway.enabled` is `true`, which is the default. When it is
-`false`, the endpoint is reachable only from inside the cluster. Admin Issuer
+`false`, the gateway does not expose the endpoint. It stays internal only if the
+Admin Issuer Proxy Service type is `ClusterIP` (the default) and no other
+ingress exposes it; a `LoadBalancer` or `NodePort` Service makes it reachable
+from outside the cluster. Admin Issuer
 Proxy does not authenticate callers, so anyone who can reach the route can
 obtain an admin-scoped token. Put authentication in front of the route before
 you expose it. See [Gateway Routing](../self-managed/gateway-routing.md) and

@@ -24,8 +24,9 @@ events associated with each instance, see [Event Ledger](./event-ledger.md).
 
 ## What Happens During Creation and Deployment
 
-Creating a function records it and checks that its container image or Helm
-chart exists. It does not start any instances.
+Creating a function records it and checks that the artifacts it references
+(container image, Helm chart, models, resources) exist, unless artifact
+validation is disabled for that registry. It does not start any instances.
 
 ```mermaid
 sequenceDiagram
@@ -48,12 +49,9 @@ sequenceDiagram
         ESS->>ESS: decrypt with cached encryption key
         ESS-->>API: registry credential
     end
-    alt container function
-        API->>REG: check image manifest (token exchange if required)
-        REG-->>API: manifest found
-    else Helm function
-        API->>REG: check Helm chart
-        REG-->>API: chart found
+    opt artifact validation enabled for the registry
+        API->>REG: check each referenced artifact (container image, Helm chart, models, resources)
+        REG-->>API: artifacts found
     end
     Note over API,REG: a failed check rejects creation, unless artifact validation is set to log only
     API->>DB: store function and version (INACTIVE)
@@ -80,7 +78,9 @@ sequenceDiagram
 
     C->>GW: POST /v2/nvcf/deployments/functions/{functionId}/versions/{versionId}
     GW->>API: HTTPRoute nvcf-api
-    API->>REG: check container image or Helm chart
+    opt artifact validation enabled for the registry
+        API->>REG: check each referenced artifact
+    end
     alt every deployment specification has minInstances 0
         API->>DB: store deployment (ACTIVE)
         Note over API: the autoscaler deploys instances when needed
@@ -103,12 +103,12 @@ sequenceDiagram
     loop scheduled reconciliation, default every minute
         API->>SIS: get instances for the deployment
         SIS-->>API: instance states
-        alt every specification meets its minimum instance count
+        alt every specification has at least its minimum number of running instances
             API->>DB: DEPLOYING to ACTIVE
-        else at least the minimum number of instances reported, but a specification is below its minimum
+        else instance count reaches the sum of minInstances, every instance has health info recorded, and a specification has fewer running instances than its minimum
             API->>DB: DEPLOYING to ERROR
-        else fewer instances than the minimum have reported so far
-            Note over API: stays DEPLOYING, may request more instances
+        else otherwise
+            Note over API: stays DEPLOYING (instances still starting or not yet reported), may request more instances
         end
     end
 ```
