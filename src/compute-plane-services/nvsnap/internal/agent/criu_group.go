@@ -1826,6 +1826,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				if pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{}); err == nil {
 					listed = pods.Items
 				}
+				if ctx.Err() != nil {
+					return // the agent stopped during it; the next one drives the restore
+				}
 			}
 			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, leader, key, waitErr), log)
 			return

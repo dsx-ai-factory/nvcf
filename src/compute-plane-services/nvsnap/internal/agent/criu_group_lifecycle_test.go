@@ -1025,23 +1025,23 @@ func TestRestoreGroup_PlaceholderWaitClassifiesUnschedulable(t *testing.T) {
 // out, never from an older listing: with the listing of the last poll
 // failed, a placeholder unschedulable earlier but scheduled since (pulling,
 // init) is a stall, and one still unschedulable a node refusal. With no
-// listing to be had at all, a stall.
+// listing to be had at all, a stall. An agent stopping while the fresh
+// listing is pending records nothing and deletes nothing: the next agent
+// drives the restore.
 func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.T) {
 	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
-	// One poll before the wait runs out, the next one past it: the pods
-	// of the namespace are listed once, then (failing) at the poll the
-	// wait runs out on.
-	groupPlaceholderWait, groupPlaceholderPoll = 30*time.Millisecond, 60*time.Millisecond
 	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
 	for _, tc := range []struct {
 		name          string
 		scheduled     bool // kimi-1 is scheduled once listed unschedulable
 		failedListing int  // listings from the second on that fail
+		stop          bool // the agent stops during the fresh listing
 		wantRefusal   bool
 	}{
-		{"scheduled since the older listing", true, 1, false},
-		{"still unschedulable", false, 1, true},
-		{"no listing to be had", false, 2, false},
+		{"scheduled since the older listing", true, 1, false, false},
+		{"still unschedulable", false, 1, false, true},
+		{"no listing to be had", false, 2, false, false},
+		{"the agent stops during the fresh listing", false, 2, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, kc, _ := groupFixture(t)
@@ -1072,6 +1072,13 @@ func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.
 					rank = p
 				}
 			}
+			// The wait runs out at the second listing, whatever the time
+			// the first poll took: the pods of the namespace are listed
+			// once, then (failing) at the poll the wait runs out on. The
+			// reactor runs on restoreGroup's goroutine.
+			groupPlaceholderWait, groupPlaceholderPoll = time.Hour, time.Millisecond
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
 			var lists int // the listings of the instance's namespace
 			kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				if action.GetNamespace() != "fn" {
@@ -1080,6 +1087,12 @@ func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.
 				lists++
 				if lists < 2 || lists > 1+tc.failedListing {
 					return false, nil, nil
+				}
+				if lists == 2 {
+					groupPlaceholderWait = 0
+				}
+				if lists == 3 && tc.stop {
+					cancel()
 				}
 				if lists == 2 && tc.scheduled {
 					p := rank.DeepCopy()
@@ -1091,16 +1104,29 @@ func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.
 				}
 				return true, nil, errors.New("the API server is unavailable")
 			})
-			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
 			c.restoreGroup(rctx, leader, "k1", 2)
-			if rctx.Err() != nil {
+			if !tc.stop && rctx.Err() != nil {
 				t.Fatal("restoreGroup did not end at the placeholder wait")
 			}
-			if lists < 2+tc.failedListing {
+			// The first listing, the failing ones, then the fresh one (or
+			// the cleanup's); a stopping agent lists no further.
+			want := 2 + tc.failedListing
+			if tc.stop {
+				want--
+			}
+			if lists < want || tc.stop && lists != want {
 				t.Fatalf("pods listed %d times: the wait ran out before the failing listing", lists)
 			}
 			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.stop {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "" {
+					t.Errorf("record = %v, want nothing recorded by a stopping agent", cm.Data)
+				}
+				if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+					t.Errorf("placeholder kimi-1 gone after the agent stopped: %v", err)
+				}
+				return
+			}
 			if tc.wantRefusal {
 				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
 					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
