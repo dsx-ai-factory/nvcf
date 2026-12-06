@@ -390,11 +390,6 @@ VEC(struct imp, imps);
 VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
-/* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
- * across unmap and remap: references are not counted, so one stays marked
- * until cuMemCreate hands out its value for a new allocation (see
- * xd_eligible). */
-VEC(CUmemGenericAllocationHandle, retained);
 /* The app's references to each allocation (by driver handle): one from its
  * cuMemCreate, one more per cuMemRetainAllocationHandle (which returns the
  * same handle, also of an allocation the shim made: cuMemAlloc, "load"),
@@ -3455,7 +3450,14 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
-            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
+            /* Whether the app holds a reference: as another mapping of h
+             * says, and yes while it holds a counted one. An unmap and a map
+             * again of an allocation keep it (the unmapped mapping's
+             * app_rel is gone). */
+            int rel = 0;
+            for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == h) rel |= lmaps[j].app_rel;
+            if (href_of(h)) rel = 0;
+            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel }));
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
         }
@@ -3515,8 +3517,6 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (swaps[j].app_h == h) { h = swaps[j].cur_h; DEL(swaps, j); }
     for (int j = 0; i < 0 && m < 0 && j < n_mcbinds; j++)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
-    for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
-        if (lmaps[j].h == h) lmaps[j].app_rel = 1;
     struct href *hr = i < 0 && m < 0 ? href_of(h) : NULL;
     /* Exported, never mapped: forget it before the handle value is reused. */
     for (int j = n_exps - 1; i < 0 && m < 0 && j >= 0; j--)
@@ -3524,7 +3524,13 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
+    /* References are alike, so app_rel says whether the app holds any:
+     * set when it releases its last counted one, or one not counted (its
+     * value stands for a handle "load" made, see swaps). */
+    int none = r == CUDA_SUCCESS && (!hr || hr->refs <= 1);
     if (r == CUDA_SUCCESS && hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);  /* none left */
+    for (int j = 0; none && i < 0 && m < 0 && j < n_lmaps; j++)
+        if (lmaps[j].h == h) lmaps[j].app_rel = 1;
     /* Not a reference the app took (retained) of one "load" re-created for
      * it to release (ours): its value stood for the shim's handle (a
      * retained one moved by "load", see swaps), and this release took the
@@ -3574,22 +3580,27 @@ static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 /* Remember which VA a retained handle came from (see do_export). */
 static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
-    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
-    if (r != CUDA_SUCCESS) return r;
-    CUdeviceptr a = (CUdeviceptr)addr, base = a;
+    /* The driver call runs under mu, as w_release's: a reference the
+     * driver has accepted is counted before a release of the same handle
+     * or the save check (xd_eligible) can run. */
     pthread_mutex_lock(&mu);
+    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;
     int i = 0;
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
-    int k = 0;
-    while (k < n_retained && retained[k] != *h) k++;
-    if (k == n_retained) PUSH(retained, *h);
     struct href *hr = href_of(*h);
     if (hr) hr->refs++;
     else PUSH(hrefs, ((struct href){ *h, 1 }));  /* the app had released all of its own */
+    for (int j = 0; j < n_lmaps; j++)  /* it holds one again */
+        if (lmaps[j].h == *h && !lmaps[j].ours) lmaps[j].app_rel = 0;
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
@@ -4007,10 +4018,12 @@ static CUresult valloc_load(struct valloc *v)
 /* lmaps[k] is an allocation the app created, shared or not, mapped once
  * from offset 0 (mu held); the driver maps an allocation only whole
  * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
- * nobody and has retained a handle of
- * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
- * still holds would keep the old memory past "release", and handle
- * references are not counted here. */
+ * nobody and holds a reference to besides the one "release" drops (a
+ * handle from cuMemRetainAllocationHandle not released yet) is left to the
+ * driver: that reference would keep the old memory past "release". One
+ * whose retained handles were released again is saved: UCX (cuda_copy's
+ * memory type check, cuda_ipc) and NCCL (buffer registration) retain and
+ * release at once, on the KV cache too. */
 static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
@@ -4021,9 +4034,7 @@ static int xd_eligible(int k)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
         if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
-    for (int j = 0; j < n_retained; j++)
-        if (retained[j] == l->h) return 0;
-    return 1;
+    return app_refs(l->h) - (!l->ours && !l->app_rel) <= 0;
 }
 
 /* Does "release" free lmaps[k], not only drop it (mu held)? It drops every
@@ -4214,6 +4225,9 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             break;
         }
         x->nh = nh;
+        /* The app held a reference, which "release" dropped for it: its
+         * value now stands for nh (see swaps), a reference it releases. */
+        if (!x->app_rel) PUSH(hrefs, ((struct href){ nh, 1 }));
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;
@@ -4440,7 +4454,6 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
-    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
     struct href *hr = href_of(*h);
     if (hr) hr->refs = 1;
     else PUSH(hrefs, ((struct href){ *h, 1 }));

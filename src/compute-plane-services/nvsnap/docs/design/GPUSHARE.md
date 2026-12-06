@@ -630,7 +630,14 @@ rollback.
   re-creates it at `load` at the same address with the same properties and
   access. An allocation mapped more than once is left to the driver and is not
   replaced: when a peer's re-import of it fails, the shim returns the error
-  and copies nothing.
+  and copies nothing. So is one the app still holds a handle of from
+  `cuMemRetainAllocationHandle`: that reference would keep the old memory.
+  The shim counts retains and their releases, so a handle retained and
+  released again does not count. Whether the app still holds a reference
+  carries across an unmap and a map of the same allocation again, so
+  `release` never releases a handle the app has already released. UCX (its memory type check, `cuda_ipc`) and
+  NCCL (buffer registration) do this on the memory they touch, the KV cache
+  included.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
   checkpoint is refused.
