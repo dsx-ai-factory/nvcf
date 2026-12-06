@@ -27,6 +27,10 @@ SYNC_MS and counts its calls. The test checks that
     gate, so the memory "plan" measured after "quiesce" still holds at
     "release"; so do cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle,
     which change which allocations "release" may drop;
+  * "plan" counts each physical allocation once, and only when "release"
+    drops every live mapping of it and every reference to it: an alias
+    mapped at a second address through a retained handle keeps the backing
+    resident (an import of its own export does not: "release" drops it);
   * a batched copy (CUDA 12 and 13 entry points) waits at the memory gate,
     and a lookup through cuGetProcAddress gets the wrapper of the version
     and stream it asked for, even at an address no exported name has.
@@ -634,6 +638,53 @@ int main(int argc, char **argv)
         printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
         return 0;
     }
+    if (argc > 2 && !strcmp(argv[1], "plan_alias")) {
+        /* One physical allocation mapped at a second address (an alias),
+         * through a handle the app retained. "release" unmaps and frees
+         * only the mapping it drops; the alias keeps the backing resident,
+         * so "plan" must not count it, whatever references are left. */
+        const char *k = argv[2];
+        stub_map_ok = 1;
+        size_t sz = !strcmp(k, "valloc_large_alias") ? (64UL << 20) : (2UL << 20);
+        const CUdeviceptr alias = 0x70000000ULL, other = 0x74000000ULL;
+        CUmemGenericAllocationHandle h = 0, rh = 0;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUdeviceptr d = 0;
+        if (!strncmp(k, "valloc", 6)) {
+            if (w_alloc(&d, sz) || n_vallocs != 1) { printf("setup_failed=valloc\n"); return 3; }
+        } else {
+            d = 0x60000000ULL;
+            if (w_mem_create(&h, sz, &p, 0) || w_map(d, sz, 0, h, 0)) { printf("setup_failed=create\n"); return 3; }
+        }
+        if (!strcmp(k, "valloc_plain") || !strcmp(k, "create_plain")) goto plan;
+        if (!strncmp(k, "valloc_self_import", 18)) {
+            /* The app imported its own export of the cuMemAlloc memory
+             * (peer = our pid) and maps it: "release" unmaps and releases
+             * every import first, so it does not keep the backing. */
+            pthread_mutex_lock(&mu);
+            unsigned long long id = xreg_id(d, vallocs[0].h);
+            PUSH(imps, ((struct imp){ .app_h = 400, .cur_h = 400, .peer = getpid(), .key = id }));
+            PUSH(maps, ((struct map){ .va = other, .size = sz, .imp = n_imps - 1 }));
+            pthread_mutex_unlock(&mu);
+            goto plan;
+        }
+        if (w_retain(&rh, (void *)(uintptr_t)d) || w_map(alias, sz, 0, rh, 0)) { printf("setup_failed=alias\n"); return 3; }
+        if (!strcmp(k, "valloc_alias_retain_held") || !strcmp(k, "create_alias_retain_held")) goto plan;
+        if (strstr(k, "_unmapped") && w_unmap(alias, sz)) { printf("setup_failed=unmap\n"); return 3; }
+        if (w_release(rh)) { printf("setup_failed=release\n"); return 3; }
+        if (!strncmp(k, "create", 6) && strstr(k, "all_released") && w_release(h)) { printf("setup_failed=release_h\n"); return 3; }
+        if (!strcmp(k, "valloc_alias_and_other")) {
+            CUdeviceptr o;  /* a second, unaliased cuMemAlloc: still freed */
+            if (w_alloc(&o, 2UL << 20)) { printf("setup_failed=other\n"); return 3; }
+        }
+    plan:;
+        char rep[64];
+        unsigned long long b = 0;
+        do_plan(rep, sizeof(rep));
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "reload_release")) {
         /* After a "load", the app retains its re-created allocation and
          * releases its first handle; a second checkpoint re-creates it as
@@ -738,8 +789,8 @@ class GateSync(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case, sync_ms=0, **env):
-        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
+    def probe(self, mode, sync_ms=0, case=None, **env):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), mode] + ([case] if case else []), capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, SYNC_MS=str(sync_ms), **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for line in p.stdout.split("\n") for kv in line.split() if "=" in kv)
@@ -871,6 +922,33 @@ class GateSync(unittest.TestCase):
         # reference the app released, and the re-created one not retained.
         self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
                          "plan counted a shim allocation the app still holds a reference to: " + repr(out))
+
+    def test_plan_counts_an_aliased_allocation_by_its_backing(self):
+        # Third-pass review P1: a retained allocation mapped at a second
+        # address, then the retain released. "release" frees only the
+        # mapping it drops; the alias keeps the backing, so "plan" must
+        # count by physical allocation, never by address.
+        mib2, mib64 = 2 << 20, 64 << 20
+        cases = {
+            "valloc_plain": mib2,                       # control: freed
+            "create_plain": mib2,                       # control: release drops the app's only reference
+            "valloc_alias_retain_released": 0,          # the reported case
+            "valloc_large_alias": 0,                    # same, 64 MiB
+            "valloc_alias_retain_held": 0,
+            "valloc_alias_unmapped": mib2,              # alias gone first: freed again
+            "valloc_alias_and_other": mib2,             # only the unaliased one
+            "create_alias_retain_held": 0,
+            "create_alias_retain_released": 0,
+            "create_alias_all_released": 0,             # no reference left, the alias still maps it
+            # Retained once, an unshared app allocation is left to the
+            # driver ("release" never drops it, see xd_eligible).
+            "create_alias_unmapped": 0,
+            "valloc_self_import": mib2,                 # release drops imports, its own ones too
+        }
+        self.maxDiff = None
+        got = {k: self.probe("plan_alias", case=k).get("plan") for k in cases}
+        want = {k: str(v) for k, v in cases.items()}
+        self.assertEqual(got, want, "plan credited memory an alias keeps resident (or missed memory release frees)")
 
     def test_handle_the_app_released_after_a_reload_is_not_released_again(self):
         out = self.probe("reload_release")
