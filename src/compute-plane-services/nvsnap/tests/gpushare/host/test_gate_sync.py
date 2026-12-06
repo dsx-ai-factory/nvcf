@@ -74,6 +74,9 @@ CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
     return 0;
 }
 CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
+CUresult cuMemMap(unsigned long long va, size_t s, size_t o, unsigned long long h, unsigned long long f)
+{ (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
+CUresult cuMemUnmap(unsigned long long va, size_t s) { (void)va; (void)s; return 0; }
 CUresult cuCtxSynchronize(void)
 {
     const char *e = getenv("SYNC_MS");
@@ -182,6 +185,36 @@ int main(int argc, char **argv)
         pthread_join(a, NULL), pthread_join(b, NULL), pthread_join(c, NULL);
         int left = n_retained ? retained[0].n : 0;
         printf("check_during_retain=%d eligible=%d retained_left=%d\n", during, c_eligible, left);
+        return 0;
+    }
+    if (argc > 1 && (!strcmp(argv[1], "retainremap") || !strcmp(argv[1], "retainremapkept"))) {
+        /* Allocation 0x77, mapped at 0x100000. "retainremap": the app
+         * releases the handle cuMemCreate gave (the mapping keeps the
+         * memory), retains one by VA, unmaps, maps the retained handle
+         * again and releases it: it holds no reference. "retainremapkept":
+         * the same without the first release: it still holds the one
+         * cuMemCreate gave. What "release" (xdrop_save_all) would hand to
+         * cuMemRelease is the app's reference only if it still holds one:
+         * otherwise the driver sees that handle released twice. */
+        int dropped_first = !strcmp(argv[1], "retainremap");
+        CUdeviceptr va = 0x100000;
+        size_t sz = 2 << 20;
+        __atomic_store_n(&stub_retain_go, 1, __ATOMIC_SEQ_CST);
+        w_map(va, sz, 0, 0x77, 0);
+        if (dropped_first) w_release(0x77);
+        CUmemGenericAllocationHandle rh;
+        w_retain(&rh, (void *)(uintptr_t)va);
+        w_unmap(va, sz);
+        w_map(va, sz, 0, rh, 0);
+        w_release(rh);
+        pthread_mutex_lock(&mu);
+        int k = 0;
+        while (k < n_lmaps && lmaps[k].va != va) k++;
+        if (k == n_lmaps) { printf("no_lmap=1\n"); return 9; }
+        printf("app_rel=%d would_release=%#llx retained=%d eligible=%d\n", lmaps[k].app_rel,
+               (unsigned long long)((lmaps[k].ours || !lmaps[k].app_rel) ? lmaps[k].h : 0), n_retained,
+               xd_eligible(k));
+        pthread_mutex_unlock(&mu);
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "permit")) {
@@ -517,6 +550,21 @@ class GateSync(unittest.TestCase):
                          "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
         self.assertEqual(out["check_during_retain"], "0", out)
         self.assertEqual(out["retained_left"], "1", out)
+
+    def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
+        # The app released its own handle, retained one, unmapped, mapped the
+        # retained one again and released it: it holds no reference, so
+        # "release" must not release the handle again (INVALID_VALUE).
+        out = self.probe("retainremap")
+        self.assertEqual(out["app_rel"], "1", out)
+        self.assertEqual(out["would_release"], "0", out)
+        self.assertEqual(out["retained"], "0", out)
+        # Still holding the handle cuMemCreate gave: "release" drops it.
+        out = self.probe("retainremapkept")
+        self.assertEqual(out["app_rel"], "0", out)
+        self.assertEqual(out["would_release"], "0x77", out)
+        self.assertEqual(out["retained"], "0", out)
+        self.assertEqual(out["eligible"], "1", out)
 
     def test_untaken_permit_is_busy_and_revoked(self):
         out = self.probe("permit")

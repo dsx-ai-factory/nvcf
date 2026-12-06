@@ -396,8 +396,12 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * with, so a cuMemRelease of that value drops one of these first. UCX
  * (cuda_copy's memory type check, cuda_ipc) and NCCL (buffer registration)
  * retain and release at once: counted, not marked for good. Kept across
- * unmap and remap; dropped when cuMemCreate hands out the value again. */
-struct ret_ref { CUmemGenericAllocationHandle h; int n; };
+ * unmap and remap; dropped when cuMemCreate hands out the value again.
+ * crel: the app had released the reference cuMemCreate gave when it first
+ * retained (its mapping then held the memory), so it holds n references
+ * in all, and none once they are released. A mapping made again after an
+ * unmap takes app_rel from it: the unmapped mapping's app_rel is gone. */
+struct ret_ref { CUmemGenericAllocationHandle h; int n, crel; };
 VEC(struct ret_ref, retained);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
@@ -3396,7 +3400,12 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
-            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
+            /* Whether the app still holds a reference cuMemCreate gave:
+             * as another mapping of h says, or a retained one (crel). */
+            int rel = 0;
+            for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == h) rel |= lmaps[j].app_rel;
+            for (int j = 0; j < n_retained; j++) if (retained[j].h == h) rel |= retained[j].crel;
+            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel }));
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
         }
@@ -3451,7 +3460,12 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
     int k = 0;
     while (i < 0 && m < 0 && k < n_retained && retained[k].h != h) k++;
     if (i < 0 && m < 0 && k < n_retained) {
-        if (--retained[k].n <= 0) DEL(retained, k);
+        if (--retained[k].n <= 0) {
+            /* The last one, after the app released its own: it holds none. */
+            for (int j = 0; retained[k].crel && j < n_lmaps; j++)
+                if (lmaps[j].h == h) lmaps[j].app_rel = 1;
+            DEL(retained, k);
+        }
     } else {
         for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
             if (lmaps[j].h == h) lmaps[j].app_rel = 1;
@@ -3522,8 +3536,11 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     else rets[i].va = base;
     int k = 0;
     while (k < n_retained && retained[k].h != *h) k++;
-    if (k == n_retained) PUSH(retained, ((struct ret_ref){ *h, 1 }));
-    else retained[k].n++;
+    if (k == n_retained) {
+        int crel = 0;  /* the app released its own handle: only the mapping held the memory */
+        for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == *h) crel |= lmaps[j].app_rel;
+        PUSH(retained, ((struct ret_ref){ *h, 1, crel }));
+    } else retained[k].n++;
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
