@@ -769,11 +769,24 @@ static CUresult refetch(int peer, unsigned long long key, int fab, CUmemGenericA
 
 /* ── CUDA helpers for the control thread ─────────────────────────────── */
 
+/* This process uses CUDA: libcuda is loaded, and initialized. One with a
+ * control socket that only used NVML (ctl_on_cuda_use) has no context,
+ * so no GPU work to wait for: the control thread neither loads libcuda
+ * there nor counts its CUDA_ERROR_NOT_INITIALIZED as a failure. */
+static int cuda_live(void)
+{
+    void *lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) return 0;
+    dlclose(lib);
+    int n = 0;
+    return CU(cuDeviceGetCount, &n) != CUDA_ERROR_NOT_INITIALIZED;
+}
+
 /* Push an active primary context (VMM calls need one); returns its device. */
 static int push_any_ctx(void)
 {
     int n = 0;
-    if (CU(cuDeviceGetCount, &n) != CUDA_SUCCESS) return -1;
+    if (!cuda_live() || CU(cuDeviceGetCount, &n) != CUDA_SUCCESS) return -1;
     for (int d = 0; d < n; d++) {
         unsigned flags; int active = 0; CUcontext c;
         if (CU(cuDevicePrimaryCtxGetState, d, &flags, &active) == CUDA_SUCCESS && active &&
@@ -849,10 +862,11 @@ static int dev_numa(int dev)
     return numa;
 }
 
-/* Wait for all work on every active primary context. */
+/* Wait for all work on every active primary context (none without CUDA). */
 static CUresult sync_all(void)
 {
     int n = 0;
+    if (!cuda_live()) return CUDA_SUCCESS;
     CUresult r = CU(cuDeviceGetCount, &n);
     for (int d = 0; r == CUDA_SUCCESS && d < n; d++) {
         unsigned flags; int active = 0; CUcontext c;
@@ -2584,13 +2598,13 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
 
 /* ── NIXL KV transfer (vLLM disaggregated prefill/decode) ────────────── */
 
-/* vLLM's NixlConnector (pull mode) moves KV between prefill and decode
- * engines over NIXL/UCX, and over RDMA holds what CRIU cannot dump. vLLM
- * creates its NIXL agent once and has no call to drop it, so "nixl pause"
- * does it from outside, through vLLM's own functions: in the engine-core
- * process it stops taking new requests, waits (up to 60 s) until no KV
- * transfer is in flight, stops the handshake listener and shuts down the
- * connector on every TP worker (which frees the NIXL agent and its memory
+/* vLLM's NixlConnector moves KV between prefill and decode engines over
+ * NIXL/UCX, and over RDMA holds what CRIU cannot dump. vLLM creates its
+ * NIXL agent once and has no call to drop it, so "nixl pause" does it from
+ * outside, through vLLM's own functions: in the engine-core process it
+ * stops taking new requests, waits (up to 60 s) until no KV transfer is in
+ * flight, stops the handshake listener and shuts down the connector on
+ * every TP worker (which frees the NIXL agent and its memory
  * registrations); in a TP worker process it waits until the engine has
  * done so. If that fails, or a worker still has RDMA device files open
  * afterwards (other than NCCL's through libnvsnap_ibv, which "release"
@@ -2601,57 +2615,138 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
  * when given) and takes requests again. Requests that reached a paused
  * decode engine are prefilled locally if the pause outlasted a third of
  * prefill's hold on their KV (kv_lease_duration): the prefill side may have
- * reused those blocks. Only the pull connector with KV in GPU memory is
- * handled. Not while launches are held, as for "mx". */
+ * reused those blocks. Pull (READ) and push (WRITE, whose writer thread is
+ * stopped before the agent goes and starts again with the new connector)
+ * are handled, as the connector itself or as the one NIXL child of a
+ * MultiConnector, with KV in GPU memory. Not while launches are held, as
+ * for "mx". See docs/design/NIXL-PAUSE.md. */
 static const char nixl_py[] =
     "def _nvsnap_nixl(op, fd, host, ucx):\n"
     "    import os, queue, sys, threading, time, uuid\n"
     "\n"
-    "    def conn():\n"
+    "    # The NIXL connector in c, a connector vLLM made (the engine's, or a TP\n"
+    "    # worker's transfer group): c itself, or the one NixlBaseConnector among\n"
+    "    # a MultiConnector's children (_connectors, nested ones too); None\n"
+    "    # without one. Other children (CPU offload, say) hold no RDMA and are\n"
+    "    # left alone. Two NIXL connectors, or one of a mode not handled, raise.\n"
+    "    def nixl_of(c):\n"
+    "        m = sys.modules.get('vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector')\n"
+    "        if c is None or m is None:\n"
+    "            return None\n"
+    "        found, todo = [], [c]\n"
+    "        while todo:\n"
+    "            x = todo.pop(0)\n"
+    "            if isinstance(x, m.NixlBaseConnector):\n"
+    "                found.append(x)\n"
+    "            else:\n"
+    "                todo.extend(getattr(x, '_connectors', None) or ())\n"
+    "        if not found:\n"
+    "            return None\n"
+    "        if len(found) > 1:\n"
+    "            raise RuntimeError('%s holds %d NIXL connectors: only one is handled' % (type(c).__name__, len(found)))\n"
+    "        k = found[0]\n"
+    "        if not isinstance(k, tuple(t for t in (getattr(m, 'NixlPullConnector', None),\n"
+    "                                               getattr(m, 'NixlPushConnector', None)) if t)):\n"
+    "            raise RuntimeError('%s is not handled, only NixlPullConnector and NixlPushConnector'\n"
+    "                               % type(k).__name__)\n"
+    "        return k\n"
+    "\n"
+    "    # Push mode (WRITE): a writer thread on every worker issues the transfers.\n"
+    "    def push(c):\n"
+    "        m = sys.modules.get('vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector')\n"
+    "        t = getattr(m, 'NixlPushConnector', None)\n"
+    "        return t is not None and isinstance(c, t)\n"
+    "\n"
+    "    def group():\n"
     "        st = sys.modules.get('vllm.distributed.kv_transfer.kv_transfer_state')\n"
     "        if st is None or not st.has_kv_transfer_group():\n"
     "            return None\n"
-    "        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import connector as m\n"
-    "        c = st.get_kv_transfer_group()\n"
-    "        if not isinstance(c, m.NixlBaseConnector):\n"
-    "            return None\n"
-    "        if not isinstance(c, m.NixlPullConnector):\n"
-    "            raise RuntimeError('%s is not handled, only NixlPullConnector' % type(c).__name__)\n"
+    "        return st.get_kv_transfer_group()\n"
+    "\n"
+    "    # This TP worker's NIXL connector, or None.\n"
+    "    def conn():\n"
+    "        return nixl_of(group())\n"
+    "\n"
+    "    def wconn():\n"
+    "        c = conn()\n"
+    "        if c is None:\n"
+    "            raise RuntimeError('worker pid %d has no NIXL KV connector' % os.getpid())\n"
     "        return c\n"
     "\n"
+    "    # KV work in flight on this worker. Pull: reads, sends whose blocks\n"
+    "    # peers hold (lease), handshakes. Push adds what its writer thread\n"
+    "    # owns: WRITEs, receives a decode engine waits on, a prefill's finished\n"
+    "    # blocks awaiting a decode engine's registration, and the queues that\n"
+    "    # feed it. Registrations from decode engines that match no finished\n"
+    "    # prefill are not waited for (vLLM never drops one whose request the\n"
+    "    # prefill engine aborted): the release drops them.\n"
     "    def w_busy(_w):\n"
-    "        from vllm.distributed.kv_transfer import get_kv_transfer_group\n"
-    "        w = get_kv_transfer_group().connector_worker\n"
-    "        return 0 if w is None else (len(w._recving_transfers) + len(w._reqs_to_send)\n"
-    "                                    + len(w._handshake_futures))\n"
-    "\n"
-    "    def w_release(_w):\n"
-    "        import gc\n"
-    "        from vllm.distributed.kv_transfer import get_kv_transfer_group\n"
-    "        c = get_kv_transfer_group()\n"
+    "        c = wconn()\n"
     "        w = c.connector_worker\n"
     "        if w is None:\n"
     "            return 0\n"
+    "        n = len(w._recving_transfers) + len(w._reqs_to_send) + len(w._handshake_futures)\n"
+    "        if push(c):\n"
+    "            n += (len(w._sending_transfers) + len(w._recving_metadata) + len(w._push_finished_blocks)\n"
+    "                  + w._reg_send_inbox.qsize() + w._finished_blocks_inbox.qsize()\n"
+    "                  + w._deferred_push_inbox.qsize())\n"
+    "        return n\n"
+    "\n"
+    "    # (workers released, decode registrations dropped)\n"
+    "    def w_release(_w):\n"
+    "        import gc\n"
+    "        c = wconn()\n"
+    "        w = c.connector_worker\n"
+    "        if w is None:\n"
+    "            return 0, 0\n"
     "        if w.use_host_buffer:\n"
     "            raise RuntimeError('KV in a host buffer is not handled')\n"
     "        c._nvsnap_kv, c._nvsnap_cls = w.device_kv_caches, type(w)\n"
+    "        dropped, keep = 0, False\n"
     "        try:\n"
     "            w._handshake_initiation_executor.shutdown(wait=True)\n"
-    "            if hasattr(w, '_finish_shutdown'):\n"
+    "            if push(c):\n"
+    "                # The writer thread calls into the NIXL agent, and holds the\n"
+    "                # worker (and so the agent) while it runs: stopped first.\n"
+    "                t = w._push_writer_thread\n"
+    "                w._push_writer_stop.set()\n"
+    "                w._push_writer_wake.set()\n"
+    "                if t is not None:\n"
+    "                    t.join(5)\n"
+    "                    if t.is_alive():\n"
+    "                        keep = True\n"
+    "                        raise RuntimeError('the NIXL push writer thread did not stop in 5 s (the connector '\n"
+    "                                           'is kept, never re-created beside it)')\n"
+    "                    w._push_writer_thread = None\n"
+    "                dropped = len(w._pending_d_registrations)\n"
+    "                # Releases its WRITE handles (none in flight: w_busy), then\n"
+    "                # as below.\n"
+    "                w.shutdown()\n"
+    "            elif hasattr(w, '_finish_shutdown'):\n"
     "                w._finish_shutdown()\n"
     "            else:\n"
     "                # vLLM before 0.31: one shutdown() releases the same handles\n"
     "                # (no host buffer: refused above; its executor is stopped).\n"
     "                w.shutdown()\n"
     "        finally:\n"
-    "            # Dropped even after a failed shutdown, so every worker comes back\n"
-    "            # under the same new engine id; \"released\" is set only once the\n"
-    "            # agent is freed, which is what a waiting TP worker checks.\n"
-    "            c.connector_worker = None\n"
-    "            del w\n"
-    "            gc.collect()\n"
-    "            c._nvsnap_state = 'released'\n"
-    "        return 1\n"
+    "            if keep:\n"
+    "                # A writer still running uses this worker's agent and KV\n"
+    "                # registrations: the worker stays, \"stopping\". A resume\n"
+    "                # (or the pause's rollback) releases it only once the writer\n"
+    "                # has stopped, and otherwise fails: a new worker beside it\n"
+    "                # would register the same KV memory and start a second writer.\n"
+    "                c._nvsnap_state = 'stopping'\n"
+    "            else:\n"
+    "                # Dropped even after a failed shutdown, so every worker comes\n"
+    "                # back under the same new engine id; \"released\" is set only\n"
+    "                # once the agent is freed, which is what a waiting TP worker\n"
+    "                # checks.\n"
+    "                c.connector_worker = None\n"
+    "                del w\n"
+    "                gc.collect()\n"
+    "                c._nvsnap_state = 'released'\n"
+    "        return 1, dropped\n"
+    "\n"
     "\n"
     "    def w_rdma(_w, skip=True):\n"
     "        # As rdma_files: NCCL's own, through libnvsnap_ibv, are left to\n"
@@ -2686,16 +2781,27 @@ static const char nixl_py[] =
     "            return w_rdma(_w, False)\n"
     "        return os.getpid(), n, m\n"
     "\n"
-    "    def w_released(_w):\n"
-    "        from vllm.distributed.kv_transfer import get_kv_transfer_group\n"
-    "        return getattr(get_kv_transfer_group(), '_nvsnap_state', None) == 'released'\n"
     "\n"
+    "    # Released, or kept with its push writer stopping: either way it is\n"
+    "    # re-created at the resume (w_resume).\n"
+    "    def w_released(_w):\n"
+    "        return getattr(wconn(), '_nvsnap_state', None) in ('released', 'stopping')\n"
+    "\n"
+    "    # A new worker on the same KV memory, under engine_id. Push: its\n"
+    "    # register_kv_caches starts a new writer thread, and peers handshake\n"
+    "    # with it afresh, under the new id, in both directions.\n"
     "    def w_resume(_w, engine_id):\n"
-    "        from vllm.distributed.kv_transfer import get_kv_transfer_group\n"
-    "        c = get_kv_transfer_group()\n"
-    "        if c.connector_worker is not None:  # never released: release it, so all match\n"
+    "        c = wconn()\n"
+    "        # Never released, or kept while its push writer stopped: release it\n"
+    "        # (so all match). A writer still running fails it here, before\n"
+    "        # anything is created: never two writers on the same KV memory.\n"
+    "        if c.connector_worker is not None:\n"
     "            w_release(_w)\n"
     "        c.kv_transfer_config.engine_id = c.engine_id = engine_id\n"
+    "        # A MultiConnector's own config (the worker's), as vLLM set it.\n"
+    "        g = getattr(getattr(group(), '_vllm_config', None), 'kv_transfer_config', None)\n"
+    "        if g is not None and g is not c.kv_transfer_config:\n"
+    "            g.engine_id = engine_id\n"
     "        w = c._nvsnap_cls(c._vllm_config, engine_id, c.kv_cache_config)\n"
     "        w.register_kv_caches(c._nvsnap_kv)\n"
     "        c.connector_worker = w\n"
@@ -2762,19 +2868,27 @@ static const char nixl_py[] =
     "            s._stop_event = threading.Event()\n"
     "            s._nixl_handshake_listener_t = None\n"
     "\n"
+    "    # The engine's NIXL connector (kc's, see nixl_of) and its scheduler.\n"
+    "    def e_nixl(e):\n"
+    "        kc = e.scheduler.get_kv_connector()\n"
+    "        k = nixl_of(kc)\n"
+    "        return kc, k, k.connector_scheduler\n"
+    "\n"
     "    def e_resume(e):\n"
     "        from vllm.v1.engine import EngineCoreRequestType\n"
     "        from vllm.v1.request import RequestStatus\n"
     "        st = e.__dict__.get('_nvsnap_nixl')  # dropped only once resumed: a failure can be retried\n"
     "        if st is None:\n"
     "            return True, 'not paused'\n"
-    "        kc = e.scheduler.get_kv_connector()\n"
-    "        s = kc.connector_scheduler\n"
+    "        kc, k, s = e_nixl(e)\n"
     "        new_id = None\n"
     "        if any(e.model_executor.collective_rpc(w_released)):\n"
     "            new_id = str(uuid.uuid4())\n"
     "            e.model_executor.collective_rpc(w_resume, args=(new_id,))\n"
-    "            e.vllm_config.kv_transfer_config.engine_id = kc.engine_id = s.engine_id = new_id\n"
+    "            e.vllm_config.kv_transfer_config.engine_id = k.engine_id = s.engine_id = new_id\n"
+    "            kt = getattr(k, 'kv_transfer_config', None)  # a MultiConnector child's own\n"
+    "            if kt is not None:\n"
+    "                kt.engine_id = new_id\n"
     "        if host:\n"
     "            s.side_channel_host = os.environ['VLLM_NIXL_SIDE_CHANNEL_HOST'] = host\n"
     "        if new_id or host or s._nixl_handshake_listener_t is None:\n"
@@ -2782,8 +2896,14 @@ static const char nixl_py[] =
     "            meta = {}\n"
     "            for d in e.model_executor.get_kv_connector_handshake_metadata():\n"
     "                meta.update(d or {})\n"
+    "            # As vLLM publishes it: a MultiConnector hands it to every child.\n"
     "            kc.set_xfer_handshake_metadata_pp_aware(meta)\n"
-    "        # Wall-clock time: the monotonic clock does not carry across a restore.\n"
+    "        # A decode engine's requests held past a third of the prefill\n"
+    "        # engine's hold on their KV (kv_lease_duration) are prefilled here:\n"
+    "        # the prefill side may have reused those blocks. The same in push\n"
+    "        # mode: a request that has not registered with the prefill engine\n"
+    "        # yet (do_remote_prefill still set) then never does. Wall-clock\n"
+    "        # time: the monotonic clock does not carry across a restore.\n"
     "        n = 0\n"
     "        if time.time() - st['at'] > s._kv_lease_duration / 3:\n"
     "            for r in list(e.scheduler.requests.values()):\n"
@@ -2795,7 +2915,7 @@ static const char nixl_py[] =
     "        del e._nvsnap_nixl\n"
     "        e.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))\n"
     "        return True, ('resumed as engine %s, side channel %s:%s, %d request(s) prefilled here'\n"
-    "                      % (new_id or kc.engine_id, s.side_channel_host, s.side_channel_port, n))\n"
+    "                      % (new_id or k.engine_id, s.side_channel_host, s.side_channel_port, n))\n"
     "\n"
     "    # Restored into another pod, only UCX 1.21 and 1.22 read their routes again (see\n"
     "    # ucs_netlink_route_exists in gpushare.c): refuse the pause for another.\n"
@@ -2814,18 +2934,18 @@ static const char nixl_py[] =
     "            v = ucx_ok()\n"
     "            pause = op == 'pause'\n"
     "            deadline = time.monotonic() + 90\n"
-    "            while (getattr(c, '_nvsnap_state', None) == 'released') != pause:\n"
+    "            # A resume waits out \"stopping\" too (kept while its writer stops).\n"
+    "            gone = ('released',) if pause else ('released', 'stopping')\n"
+    "            while (getattr(c, '_nvsnap_state', None) in gone) != pause:\n"
     "                if time.monotonic() > deadline:\n"
     "                    raise TimeoutError('the engine did not %s this worker\\'s NIXL connector'\n"
     "                                       % ('release' if pause else 're-create'))\n"
     "                time.sleep(0.2)\n"
     "            return 'ok TP worker: NIXL connector %s%s' % ('released' if pause else 'up', v)\n"
     "        kc = e.scheduler.get_kv_connector()\n"
-    "        m = sys.modules.get('vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector')\n"
-    "        if kc is None or m is None or not isinstance(kc, m.NixlBaseConnector):\n"
+    "        k = nixl_of(kc)\n"
+    "        if k is None:\n"
     "            return 'ok no NIXL KV connector'\n"
-    "        if not isinstance(kc, m.NixlPullConnector):\n"
-    "            raise RuntimeError('%s is not handled, only NixlPullConnector' % type(kc).__name__)\n"
     "        v = ucx_ok()\n"
     "        if op == 'resume':\n"
     "            return 'ok ' + on_main(e, e_resume, 60)\n"
@@ -2843,11 +2963,15 @@ static const char nixl_py[] =
     "\n"
     "        def step(e):\n"
     "            busy = e.model_executor.collective_rpc(w_busy)\n"
+    "            # Push: a prefill's finished blocks awaiting a decode engine,\n"
+    "            # or a decode engine's registrations not handed to its workers.\n"
+    "            if push(k) and k.has_pending_push_work():\n"
+    "                busy = busy + ['push work in the scheduler']\n"
     "            if any(busy):\n"
     "                return False, busy\n"
-    "            stop_listener(e.scheduler.get_kv_connector().connector_scheduler)\n"
+    "            stop_listener(e_nixl(e)[2])\n"
     "            e._nvsnap_nixl['released'] = True\n"
-    "            n = sum(e.model_executor.collective_rpc(w_release))\n"
+    "            n = [sum(x) for x in zip(*e.model_executor.collective_rpc(w_release))] or [0, 0]\n"
     "            # RDMA left in any worker (but NCCL's, see w_rdma) would fail\n"
     "            # the dump: fail here, so the engine resumes itself.\n"
     "            left = [r for r in e.model_executor.collective_rpc(w_rdma) if r[1] or r[2]]\n"
@@ -2857,7 +2981,7 @@ static const char nixl_py[] =
     "            e._nvsnap_nixl['paused'] = True  # every worker released and checked\n"
     "            return True, n\n"
     "        try:\n"
-    "            n = on_main(e, step, 60)\n"
+    "            n, dropped = on_main(e, step, 60)\n"
     "        except BaseException:\n"
     "            try:\n"
     "                on_main(e, e_resume, 30)\n"
@@ -2867,7 +2991,9 @@ static const char nixl_py[] =
     "                    del e._nvsnap_nixl\n"
     "                    e.scheduler.set_pause_state(st['prev'])\n"
     "            raise\n"
-    "        return 'ok engine paused, NIXL connector released on %d worker(s)%s' % (n, v)\n"
+    "        what = '%s%s' % ('push' if push(k) else 'pull', '' if k is kc else ' in ' + type(kc).__name__)\n"
+    "        return 'ok engine paused%s, NIXL connector (%s) released on %d worker(s)%s' % (\n"
+    "            ', %d unmatched decode registration(s) dropped' % dropped if dropped else '', what, n, v)\n"
     "\n"
     "    try:\n"
     "        rep = run()\n"
@@ -4591,12 +4717,17 @@ GATED_M(cuMemFreeAsync, (CUdeviceptr p, CUstream st), (p, st))
 static void *wrapper_for(const char *name, void *real, int ver, cuuint64_t flags);
 
 /* A process that uses the GPU but allocates nothing itself (vLLM's engine
- * core at TP > 1: its workers own the GPU memory) still needs a control
- * socket for "nixl", which runs in its Python. Every CUDA user looks up
- * driver entry points first. Only with NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1
- * (set for workloads opted in to nixl): with a socket, such a process takes
- * part in every suspend (hold, quiesce, release, load), where it is
- * otherwise skipped. */
+ * core: its workers own the GPU memory) still needs a control socket for
+ * "nixl", which runs in its Python. A CUDA user looks up driver entry
+ * points first (cuGetProcAddress); vLLM's engine core with its workers in
+ * other processes may never use CUDA at all and only read the GPUs through
+ * NVML (pynvml, through ctypes: dlsym of an "nvml" name, see dlsym below).
+ * Only with NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1 (set for workloads opted in
+ * to nixl): with a socket, such a process takes part in every suspend
+ * (hold, quiesce, release, load), where it is otherwise skipped. So do
+ * vLLM's API server and DP coordinator, which use NVML too. One that never
+ * initialized CUDA answers each with nothing to do (cuda_live), and "nixl"
+ * with "ok no NIXL KV connector" where vLLM has no KV connector. */
 static void ctl_on_cuda_use(void)
 {
     static pid_t tried;  /* once per process: a failure is logged once */
@@ -4778,6 +4909,8 @@ void *dlsym(void *handle, const char *name)
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, init_real_dlsym);
+    /* NVML, as pynvml looks it up: see ctl_on_cuda_use. */
+    if (handle != RTLD_NEXT && name[0] == 'n' && !strncmp(name, "nvml", 4)) ctl_on_cuda_use();
     if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') {
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;

@@ -714,8 +714,8 @@ rollback.
   library that use ModelExpress); any other process's RDMA still blocks.
   A source whose GPU resume failed gets no `mx-resume`: it is replaced.
   `internal/agent/gpushare_mx.go`.
-- vLLM's NIXL KV connector (`NixlConnector` in pull mode, KV in GPU
-  memory) can release its RDMA devices with `nixl-pause`. The agent calls it
+- vLLM's NIXL KV connector (`NixlConnector` in pull or push mode, alone
+  or as the NIXL child of a `MultiConnector`, KV in GPU memory) can release its RDMA devices with `nixl-pause`. The agent calls it
   for a pod annotated `nvsnap.io/nixl-pause` on a cluster that enables it
   (`webhook.nixlPause.enabled`), right before the suspend, and calls
   `nixl-resume` after the restore, as for ModelExpress, except that a paused

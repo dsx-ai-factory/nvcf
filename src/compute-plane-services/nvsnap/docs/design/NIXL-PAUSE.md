@@ -27,8 +27,14 @@ The GPU tool runs two operations inside the vLLM processes, through the gpushare
   3. It shuts its connector down on every TP worker.
   4. The tool checks that no RDMA device file is left open or mapped. If one is, or if any step fails, it resumes every process and exits non-zero.
 - `nixl-resume [--host IP]`:
-  1. The connectors are created again on the same KV memory under a **new engine id**. Peers cache a remote engine by its id, so the restored one must look new to them.
+  1. The connectors are created again on the same KV memory under a **new engine id**, which also gives each worker a new NIXL agent. Peers cache a remote engine by its id, and NIXL refuses a second agent under a name it already holds, so a restored engine, and each copy of one, must look new to them.
   2. The engine restarts its side-channel listener, at `IP` when given, and takes requests again.
+
+Connectors handled:
+
+- **Pull (`NixlPullConnector`, READ)** and **push (`NixlPushConnector`, WRITE)**. In push mode the pause also waits for the writer thread's work (WRITEs in flight, receives a decode engine waits on, a prefill's finished blocks awaiting a decode engine's registration, and the queues that feed the thread, plus the scheduler's `has_pending_push_work()`), then stops the writer thread (5 s limit) before the connector is shut down. Registrations from decode engines that match no finished prefill are dropped, and counted in the tool's reply: vLLM keeps one whose request the prefill engine aborted forever, so waiting on them would never end. The new connector at resume starts its own writer thread, and peers handshake with it afresh. A writer thread that does not stop in 5 s fails the pause and its connector is kept, not re-created: the pause's rollback, or a later `nixl-resume`, re-creates it only once the old writer has stopped (another 5 s each), and fails otherwise, leaving the engine paused. Two writers never run on the same KV memory.
+- **The connector itself, or the one NIXL child of a `MultiConnector`** (nested ones too). Other children, CPU offload for example, hold no RDMA and are left alone. Two NIXL children are refused.
+- KV in GPU memory only.
 
 The agent calls them at the same points as ModelExpress's `mx-pause` / `mx-resume` (GPUSHARE.md, "ModelExpress"). There is one difference: **a paused engine serves nothing**, so every resume is checked.
 
@@ -42,7 +48,7 @@ The agent calls them at the same points as ModelExpress's `mx-pause` / `mx-resum
 With both on, the webhook adds two variables to each GPU container of a pod under the gpushare library, including a pod that already carries the gpushare placement. A value the pod sets itself is kept.
 
 - `NVSNAP_NIXL_PAUSE=1`: the marker in the container's spec that records the opt-in at admission.
-- `NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1`: the library opens its control socket on a process's first CUDA entry-point lookup. vLLM's engine-core process at TP > 1 allocates no GPU memory, and `nixl-pause` reaches the engine through it.
+- `NVSNAP_GPUSHARE_CTL_ON_CUDA_USE=1`: the library opens its control socket on a process's first CUDA entry-point lookup, or its first NVML lookup. vLLM's engine-core process allocates no GPU memory when its workers are separate processes, and may never use CUDA at all, only NVML (pynvml); `nixl-pause` reaches the engine through it. vLLM's API server and data-parallel coordinator get a socket the same way; a process that never initialized CUDA has nothing to do at a suspend, and answers `nixl-pause` with `ok no NIXL KV connector`.
 
 The pod cannot opt itself in by setting `NVSNAP_NIXL_PAUSE=1`: with the switch off, the webhook replaces a value a GPU container of a pod under the library sets itself with `0`, and the agent pauses only when its own `--webhook-nixl-pause` is on, whatever the process's environment says (a value from `envFrom` is not visible at admission). Such a pod is refused by the preflight as before, and the agent logs the marker it ignored. With the switch on, a pod is opted in only when all three hold: the agent's switch, the annotation `nvsnap.io/nixl-pause: "true"`, and `NVSNAP_NIXL_PAUSE=1` as the webhook set it in the container's spec at admission (`nixlOptInFromPod`, `internal/agent/gpushare_nixl.go`). A variable the pod sets itself without the annotation is not an opt-in.
 
@@ -85,6 +91,6 @@ A restore into another pod also needs the library's UCX route refresh. UCX reads
 - NCCL over InfiniBand or RoCE, unless NCCL loads `libnvsnap_ibv.so` (above);
 - engines that span nodes;
 - ModelExpress and NIXL KV in one pod;
-- push-mode connectors and host-buffer KV.
+- host-buffer KV.
 
 All are refused as before.
