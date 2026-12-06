@@ -502,7 +502,7 @@ static int lock_ctl(void)
     return pthread_mutex_timedlock(&mu, &ts);
 }
 
-static int fabric_hidden(void);
+static int fabric_path(void);
 
 /* Entries are found by the value the app holds, never by cur_h: after a
  * remap, cur_h may equal a stale value the app holds for another entry. */
@@ -1476,15 +1476,20 @@ static void do_quiesce(char *reply, size_t n)
         snprintf(reply, n, "err %d CUDA IPC import(s) of memory not allocated through "
                  "libnvsnap_gpushare (cuMemAlloc >= 2 MiB) cannot be restored", n_legacy);
     /* Fabric imports with no exporter on this node: from another node (see
-     * struct fabmap), unless fabric support is hidden. */
-    int remote_ok = !fabric_hidden();
+     * struct fabmap), re-imported only on the fabric path, whose session
+     * exchanges the new handles. Off it, refused with that reason. */
+    int remote_ok = fabric_path();
     for (int i = 0; !reply[0] && i < n_imps; i++)
         if (!imps[i].peer && !(imps[i].fab && remote_ok) && !imps[i].released && imp_live(i))
-            snprintf(reply, n, "err import of handle %llu has no known exporter",
+            snprintf(reply, n, imps[i].fab ? "err fabric handle import of handle %llu has no exporter on this node "
+                     "(memory of another node), and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session "
+                     "re-imports it" : "err import of handle %llu has no known exporter",
                      (unsigned long long)imps[i].app_h);
     for (int i = 0; !reply[0] && i < n_mcs; i++)
         if (!mcs[i].dead && !mcs[i].creator && !mcs[i].peer && !(mcs[i].fab && remote_ok) && mc_live(i))
-            snprintf(reply, n, "err multicast import of handle %llu has no known creator",
+            snprintf(reply, n, mcs[i].fab ? "err fabric handle multicast import of handle %llu has no creator on this "
+                     "node, and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session re-imports it"
+                     : "err multicast import of handle %llu has no known creator",
                      (unsigned long long)mcs[i].app_h);
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
@@ -4230,43 +4235,40 @@ static CUresult w_ipc_close(CUdeviceptr va)
     return r == CUDA_SUCCESS ? CU(cuMemAddressFree, va, size) : r;
 }
 
-/* Fabric handles (IMEX). A restored process may not use them, and the
- * driver (610) will not export memory created fabric-capable once the
- * process is restored, so its peers cannot re-import it. With an IMEX
- * channel, NCCL, PyTorch and FlashInfer create such memory even on one
- * node, where POSIX fds would do. So unless NVSNAP_GPUSHARE_FABRIC=1, the
- * shim hides fabric support: the device attribute reads 0 and fabric
- * creates fail as without an IMEX channel (NOT_PERMITTED), and those
- * libraries fall back to POSIX fds. Multi-node NVLink needs fabric
- * handles: set NVSNAP_GPUSHARE_FABRIC=1 there (not checkpointable). */
-static int fabric_hidden(void)
+/* Fabric handles (IMEX). The shim never hides them: the workload sees
+ * fabric support exactly as the driver reports it, and its fabric creates
+ * reach the driver. Hiding it changed the workload's code path (an engine
+ * whose MNNVL handle export fails takes a fallback, or fails). What cannot
+ * be checkpointed is refused at "quiesce" instead, and the workload runs on.
+ *
+ * One pod's fabric use needs no more than the path every pod takes: at
+ * "load" the shim subscribes to the IMEX channel again (imex_resubscribe),
+ * copies memory it shared as fabric handles into a new allocation
+ * (replace_alloc) and exports it again, and its peers on the node re-import
+ * it from it (refetch), as a fabric handle or else an fd; the other shared
+ * allocations are re-created at "load" (xdrop). Memory from another node
+ * needs the fabric path, NVSNAP_GPUSHARE_FABRIC=1 (the webhook sets it for
+ * an engine that spans pods, or for nvsnap.io/gpushare-fabric: "true"): its
+ * session exchanges the new handles of every node (--fabric-map). Off that
+ * path, "quiesce" refuses a fabric import whose exporter is not on this
+ * node. */
+static int fabric_path(void)
 {
-    static int hidden = -1;
-    if (hidden < 0) {
+    static int on = -1;
+    if (on < 0) {
         const char *e = getenv("NVSNAP_GPUSHARE_FABRIC");
-        hidden = !(e && !strcmp(e, "1"));
-        if (hidden) logf_("hiding fabric handle support (NVSNAP_GPUSHARE_FABRIC=1 keeps it)");
+        on = e && !strcmp(e, "1");
     }
-    return hidden;
+    return on;
 }
 
-static __typeof__(&cuDeviceGetAttribute) r_dev_attr;
-
-static CUresult w_dev_attr(int *v, CUdevice_attribute a, CUdevice dev)
-{
-    CUresult r = REAL(r_dev_attr, "cuDeviceGetAttribute")(v, a, dev);
-    if (r == CUDA_SUCCESS && a == CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED && fabric_hidden()) *v = 0;
-    return r;
-}
-
-/* With NVSNAP_GPUSHARE_FABRIC=1, memory shared as fabric handles can also be
+/* Memory shared as fabric handles can also be
  * exported as a POSIX fd: a restored process may not use fabric handles,
  * and its peers re-import it as an fd instead (see refetch). */
 
 static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
                              unsigned long long flags)
 {
-    if ((p->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) && fabric_hidden()) return CUDA_ERROR_NOT_PERMITTED;
     CUmemAllocationProp q = *p;
     if (q.requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC)
         q.requestedHandleTypes |= CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
@@ -4291,7 +4293,6 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
 
 static CUresult w_mc_create(CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p)
 {
-    if ((p->handleTypes & CU_MEM_HANDLE_TYPE_FABRIC) && fabric_hidden()) return CUDA_ERROR_NOT_PERMITTED;
     CUmulticastObjectProp q = *p;
     if (q.handleTypes & CU_MEM_HANDLE_TYPE_FABRIC) q.handleTypes |= CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     CUresult r = REAL(r_mc_create, "cuMulticastCreate")(h, &q);
@@ -4645,7 +4646,6 @@ static const struct { const char *name; void *wrapper; void **real; } hooks[] = 
     { "cuMemHostRegister_v2", w_host_reg, (void **)&r_host_reg },
     { "cuMemHostUnregister", w_host_unreg, (void **)&r_host_unreg },
     { "cuMemCreate", w_mem_create, (void **)&r_mem_create },
-    { "cuDeviceGetAttribute", w_dev_attr, (void **)&r_dev_attr },
     { "cuMulticastCreate", w_mc_create, (void **)&r_mc_create },
     { "cuMulticastAddDevice", w_mc_add, (void **)&r_mc_add },
     { "cuMulticastBindMem", w_mc_bind_mem, (void **)&r_mc_bind_mem },
@@ -4758,7 +4758,6 @@ EXPORT(CUresult, cuMemFreeHost, w_free_host, (void *p), (p))
 EXPORT(CUresult, cuMemHostRegister_v2, w_host_reg, (void *p, size_t s, unsigned f), (p, s, f))
 EXPORT(CUresult, cuMemHostUnregister, w_host_unreg, (void *p), (p))
 EXPORT(CUresult, cuMemCreate, w_mem_create, (CUmemGenericAllocationHandle *h, size_t s, const CUmemAllocationProp *p, unsigned long long f), (h, s, p, f))
-EXPORT(CUresult, cuDeviceGetAttribute, w_dev_attr, (int *v, CUdevice_attribute a, CUdevice d), (v, a, d))
 EXPORT(CUresult, cuMulticastCreate, w_mc_create, (CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p), (h, p))
 EXPORT(CUresult, cuMulticastAddDevice, w_mc_add, (CUmemGenericAllocationHandle h, CUdevice d), (h, d))
 EXPORT(CUresult, cuMulticastBindMem, w_mc_bind_mem, (CUmemGenericAllocationHandle mh, size_t mo, CUmemGenericAllocationHandle h, size_t o, size_t s, unsigned long long f), (mh, mo, h, o, s, f))

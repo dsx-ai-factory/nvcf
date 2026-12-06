@@ -74,9 +74,11 @@ SPDX-License-Identifier: Apache-2.0
  * "quiesce". Exporters are found among the processes on this node.
  *
  * A driver restore drops the IMEX channel subscription of libcuda's
- * clients; "load" subscribes them again. Unless NVSNAP_GPUSHARE_FABRIC=1,
- * fabric support is hidden from the workload, which then shares memory as
- * POSIX fds. With it (multi-node NVLink), memory from other nodes is
+ * clients; "load" subscribes them again. Fabric support is never hidden
+ * from the workload; unless NVSNAP_GPUSHARE_FABRIC=1 (the fabric path),
+ * "quiesce" refuses a fabric import whose exporter is not on this node.
+ * With it
+ * (multi-node NVLink), memory from other nodes is
  * imported by fabric handle, and fabric handles change across a restore:
  *   fabmap <file>  (after "load")  write the fabric handles this process
  *            exported again at "load", old -> new.

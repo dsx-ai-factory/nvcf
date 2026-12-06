@@ -216,7 +216,7 @@ node, and their tools must vote on the quiesce and exchange fabric handles
 (`--fabric-map`, under Requirements and limits). nvsnap drives that as a
 fabric session:
 
-1. The webhook turns fabric on for a pod whose engine spans pods (a
+1. The webhook puts a pod on the fabric path when its engine spans pods (a
    multi-node flag, or a group of more than one pod; `--nnodes 1` and
    `--node-rank 0` alone are a single-node engine's, `multiNodeEngineArg`)
    and sets
@@ -592,12 +592,25 @@ rollback.
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and
-  FlashInfer create such memory even on one node. So by default the shim
-  hides fabric support (`CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED`
-  reads 0; fabric `cuMemCreate` and `cuMulticastCreate` fail with
-  `NOT_PERMITTED`), and those libraries fall back to POSIX fds.
-  `NVSNAP_GPUSHARE_FABRIC=1` keeps fabric support, which multi-node NVLink
-  needs; fabric-shared memory is then re-imported as fabric handles.
+  FlashInfer create such memory even on one node.
+  The shim never hides fabric support: the workload reads
+  `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
+  and its fabric `cuMemCreate` and `cuMulticastCreate` reach the driver.
+  (Until 2026-12 the shim hid it unless `NVSNAP_GPUSHARE_FABRIC=1`; TensorRT-LLM
+  then failed its MNNVL handle export with `NOT_PERMITTED` and took a fallback
+  that crashed in warmup, so hiding changed what the workload did.)
+  One pod's fabric use takes the path every pod takes: `load` subscribes
+  again, copies memory shared as fabric handles into a new allocation and
+  exports it again, and peers on the node re-import it (as a fabric handle,
+  else an fd). Memory imported from another node needs the fabric path,
+  `NVSNAP_GPUSHARE_FABRIC=1` (set by the webhook, see "Workloads that span
+  nodes"), whose session exchanges every node's new handles. Off that path,
+  `quiesce` refuses a fabric import whose exporter is not on this node
+  (`err fabric handle import of handle N has no exporter on this node ...`;
+  not `busy`, so the tool does not retry it), and the process runs on
+  untouched (`fabric_path` in `gpushare.c`). The annotation
+  `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload
+  healthy.
 - Multi-node NVLink: fabric handles change across a restore, and a node must
   not release memory while another node's kernels read it. So
   `nvsnap-gpu-suspend --fabric-map DIR` (on `suspend` and `resume`, on every
@@ -759,7 +772,8 @@ output before the checkpoint byte for byte.
 In-place suspend and resume, Qwen2.5-7B-Instruct, TP=4: 3 of 3 cycles passed,
 each suspend about 6.5 s and each resume about 5.9 s. The same passed in a pod
 with an IMEX channel (a ComputeDomain), with NCCL NVLS and FlashInfer's
-all-reduce fusion active, both by default and with `NVSNAP_GPUSHARE_FABRIC=1
+all-reduce fusion active, both by default (fabric support was then hidden)
+and with `NVSNAP_GPUSHARE_FABRIC=1
 NCCL_MNNVL_ENABLE=1` (memory and multicast shared as fabric handles, as across
 nodes).
 

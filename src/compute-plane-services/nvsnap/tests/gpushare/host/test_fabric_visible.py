@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""libnvsnap_gpushare never hides fabric handle support from the workload;
+what it cannot checkpoint is refused instead, with the reason.
+
+No GPU: a probe program includes gpushare.c and calls its wrappers and
+"quiesce" directly, against a stub driver that reports fabric handle
+support, hands out allocations backed by host memory and counts the calls
+that would change them. The test checks that
+
+  * the workload reads CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED as
+    the driver reports it, with or without NVSNAP_GPUSHARE_FABRIC, and a
+    fabric-capable cuMemCreate or cuMulticastCreate reaches the driver;
+  * a process that creates fabric-capable memory or a fabric multicast
+    object on its own node quiesces as before, with or without
+    NVSNAP_GPUSHARE_FABRIC (one pod's fabric use is restored by "load");
+  * without NVSNAP_GPUSHARE_FABRIC=1, "quiesce" refuses a fabric import whose
+    exporter is not on this node (another node's memory, which only the
+    fabric session re-imports), with a reply that names that cause and is
+    not "busy" (the tool does not retry it); the gates open again and the
+    process's memory is neither unmapped, released nor changed. On the
+    fabric path the same import quiesces;
+  * a process with no fabric use quiesces as before.
+
+Run: python3 -I tests/gpushare/host/test_fabric_visible.py
+(CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
+"""
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
+CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
+
+STUB = r"""
+#include <stdlib.h>
+#include <string.h>
+#include <cuda.h>
+/* Each allocation is host memory; the probe reads it back. */
+#define NH 16
+unsigned char *stub_mem[NH + 1];
+int stub_creates, stub_unmaps, stub_releases, stub_mc_creates;
+unsigned stub_last_types;
+CUresult cuInit(unsigned f) { (void)f; return 0; }
+CUresult cuGetErrorName(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
+CUresult cuDeviceGetCount(int *n) { *n = 1; return 0; }
+CUresult cuDevicePrimaryCtxGetState(CUdevice d, unsigned *f, int *a) { (void)d; *f = 0; *a = 1; return 0; }
+CUresult cuDevicePrimaryCtxRetain(CUcontext *c, CUdevice d) { (void)d; *c = (CUcontext)1; return 0; }
+CUresult cuDevicePrimaryCtxRelease(CUdevice d) { (void)d; return 0; }
+CUresult cuCtxPushCurrent(CUcontext c) { (void)c; return 0; }
+CUresult cuCtxPopCurrent(CUcontext *c) { *c = (CUcontext)1; return 0; }
+CUresult cuCtxSynchronize(void) { return 0; }
+CUresult cuDeviceGetAttribute(int *v, CUdevice_attribute a, CUdevice d)
+{
+    (void)d;
+    *v = a == CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED;
+    return 0;
+}
+CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                     unsigned long long f)
+{
+    (void)f;
+    if (stub_creates >= NH) return CUDA_ERROR_OUT_OF_MEMORY;
+    stub_last_types = p->requestedHandleTypes;
+    stub_mem[++stub_creates] = calloc(1, size);
+    *h = (CUmemGenericAllocationHandle)stub_creates;
+    return 0;
+}
+CUresult cuMulticastCreate(CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p)
+{
+    stub_last_types = p->handleTypes;
+    *h = (CUmemGenericAllocationHandle)(100 + ++stub_mc_creates);
+    return 0;
+}
+CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType t)
+{
+    (void)os; (void)t;
+    *h = 200;
+    return 0;
+}
+CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
+{ (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
+CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
+CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; stub_releases++; return 0; }
+"""
+
+PROBE = r"""
+#define _GNU_SOURCE
+#include "gpushare.c"
+
+extern unsigned char *stub_mem[];
+extern int stub_creates, stub_unmaps, stub_releases;
+extern unsigned stub_last_types;
+
+#define SZ (2u << 20)
+
+static void quiesce(void)
+{
+    char rep[512];
+    do_quiesce(rep, sizeof(rep));
+    printf("quiesce=%s\n", rep[0] ? rep : "ok");
+    printf("gates_closed=%d\n", lgate.closed | mgate.closed);
+}
+
+/* An allocation of the given handle types, mapped and filled. */
+static CUmemGenericAllocationHandle alloc(CUmemAllocationHandleType types, CUdeviceptr va)
+{
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .requestedHandleTypes = types,
+                              .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+    CUmemGenericAllocationHandle h = 0;
+    CUresult r = w_mem_create(&h, SZ, &p, 0);
+    printf("create=%d types=%#x\n", (int)r, stub_last_types);
+    if (r != CUDA_SUCCESS) exit(0);
+    if (w_map(va, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+    memset(stub_mem[stub_creates], 0x5a, SZ);
+    return h;
+}
+
+static void untouched(int k)
+{
+    size_t same = 0;
+    for (size_t i = 0; i < SZ; i++) same += stub_mem[k][i] == 0x5a;
+    printf("untouched=%d unmaps=%d releases=%d creates=%d\n", same == SZ, stub_unmaps, stub_releases,
+           stub_creates);
+}
+
+int main(int argc, char **argv)
+{
+    const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "attr")) {
+        int v = -1;
+        /* As the app calls it: through whatever the library exports. */
+        CUresult r = cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0);
+        printf("attr=%d r=%d\n", v, (int)r);
+        return 0;
+    }
+    if (!strcmp(c, "fabric") || !strcmp(c, "plain")) {
+        int fab = !strcmp(c, "fabric");
+        alloc(fab ? CU_MEM_HANDLE_TYPE_FABRIC : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        quiesce();
+        untouched(1);
+        return 0;
+    }
+    if (!strcmp(c, "mc")) {
+        CUmulticastObjectProp p = { .numDevices = 1, .size = SZ, .handleTypes = CU_MEM_HANDLE_TYPE_FABRIC };
+        CUmemGenericAllocationHandle h = 0;
+        CUresult r = w_mc_create(&h, &p);
+        printf("create=%d types=%#x\n", (int)r, stub_last_types);
+        if (r != CUDA_SUCCESS) return 0;
+        quiesce();
+        return 0;
+    }
+    if (!strcmp(c, "import")) {
+        CUmemFabricHandle fh;
+        memset(&fh, 0x7e, sizeof(fh));
+        CUmemGenericAllocationHandle h = 0;
+        alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        CUresult r = w_import(&h, &fh, CU_MEM_HANDLE_TYPE_FABRIC);
+        printf("import=%d\n", (int)r);
+        quiesce();
+        untouched(1);
+        return 0;
+    }
+    return 2;
+}
+"""
+
+
+class FabricVisible(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.tmp = tempfile.mkdtemp()
+        for name, text in (("stub.c", STUB), ("probe.c", PROBE)):
+            with open(os.path.join(cls.tmp, name), "w") as f:
+                f.write(text)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-I", CUDA_INC, "-o", os.path.join(cls.tmp, "libcuda.so.1"),
+                        os.path.join(cls.tmp, "stub.c")], check=True)
+        subprocess.run(["gcc", "-O2", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(cls.tmp, "probe"),
+                        os.path.join(cls.tmp, "probe.c"), os.path.join(cls.tmp, "libcuda.so.1"),
+                        "-Wl,-rpath," + cls.tmp, "-ldl", "-lpthread"], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def probe(self, case, fabric=None):
+        env = {k: v for k, v in os.environ.items() if k != "NVSNAP_GPUSHARE_FABRIC"}
+        if fabric is not None:
+            env["NVSNAP_GPUSHARE_FABRIC"] = fabric
+        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
+                           env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        out = {}
+        for line in p.stdout.splitlines():
+            if line.startswith("quiesce="):
+                out["quiesce"] = line[len("quiesce="):]
+                continue
+            out.update(kv.split("=", 1) for kv in line.split() if "=" in kv)
+        out["log"] = p.stderr
+        return out
+
+    def test_attribute_reads_as_the_driver_reports(self):
+        for fabric in (None, "0", "1"):
+            out = self.probe("attr", fabric)
+            self.assertEqual((out["attr"], out["r"]), ("1", "0"), "NVSNAP_GPUSHARE_FABRIC=%s: %s" % (fabric, out))
+        self.assertNotIn("hiding fabric", out["log"])
+
+    def test_fabric_allocation_reaches_the_driver_and_quiesces(self):
+        for fabric in (None, "1"):
+            out = self.probe("fabric", fabric)
+            self.assertEqual(out["create"], "0", "the fabric cuMemCreate must reach the driver: %s" % out)
+            self.assertTrue(int(out["types"], 16) & 0x8, out)  # CU_MEM_HANDLE_TYPE_FABRIC
+            self.assertEqual(out["quiesce"], "ok quiesced", out)
+            self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
+
+    def test_fabric_multicast_reaches_the_driver_and_quiesces(self):
+        for fabric in (None, "1"):
+            out = self.probe("mc", fabric)
+            self.assertEqual(out["create"], "0", out)
+            self.assertTrue(int(out["types"], 16) & 0x8, out)
+            self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_remote_fabric_import_refused_off_the_fabric_path(self):
+        out = self.probe("import")
+        q = out["quiesce"]
+        self.assertEqual(out["import"], "0", out)
+        self.assertTrue(q.startswith("err fabric handle import of handle "), out)
+        self.assertIn("no exporter on this node", q)
+        self.assertIn("NVSNAP_GPUSHARE_FABRIC=1", q)
+        self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
+        self.assertEqual((out["untouched"], out["unmaps"], out["releases"], out["creates"]), ("1", "0", "0", "1"), out)
+
+    def test_remote_fabric_import_quiesces_on_the_fabric_path(self):
+        self.assertEqual(self.probe("import", "1")["quiesce"], "ok quiesced")
+
+    def test_no_fabric_use_quiesces_as_before(self):
+        out = self.probe("plain")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
