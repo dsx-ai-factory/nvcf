@@ -303,9 +303,9 @@ func TestNamesNamespace(t *testing.T) {
 }
 
 // A second role scaled up from zero whose pods do not exist yet is part of
-// the namespace the capture would claim: the attempt is refused, whether
-// the controller wanted pods before the attempt started or was scaled
-// during it (the warmup window).
+// the namespace the capture would claim: before the attempt, the namespace
+// is still coming up and waited for; scaled during the attempt (the warmup
+// window), the attempt is refused.
 func TestCaptureControllerWithoutPodsAborts(t *testing.T) {
 	prefill := Controller{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "prefill", UID: "StatefulSet/prefill"}
 	t.Run("before the attempt", func(t *testing.T) {
@@ -313,8 +313,10 @@ func TestCaptureControllerWithoutPodsAborts(t *testing.T) {
 		prefill := prefill
 		prefill.Replicas = 1
 		b.scale.ctrls = []Controller{prefill}
+		// Its pods not created yet: the namespace is still coming up, and
+		// waited for rather than refused.
 		res := b.cap.Attempt(context.Background(), "sr-a")
-		if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+		if res.Outcome != CaptureWait || len(b.eng.checkpoints) != 0 || len(b.eng.releasedWorkers) != 0 {
 			t.Fatalf("%+v", res)
 		}
 	})

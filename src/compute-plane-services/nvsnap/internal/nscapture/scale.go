@@ -141,3 +141,42 @@ func unaccountedController(ctrls []Controller, pods []corev1.Pod) (Controller, b
 	}
 	return Controller{}, false
 }
+
+// missingPods returns a controller that wants more pods than it has live:
+// one that owns pods directly is short of its replicas; one that runs them
+// through another listed controller (a Deployment through its ReplicaSet)
+// is counted through it; one with neither wants pods none of which exists.
+func missingPods(ctrls []Controller, pods []corev1.Pod) (Controller, bool) {
+	live := map[types.UID]int32{}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		for _, o := range p.OwnerReferences {
+			live[o.UID]++
+		}
+	}
+	parent := map[types.UID]bool{}
+	for _, c := range ctrls {
+		for _, o := range c.Owners {
+			parent[o.UID] = true
+		}
+	}
+	for _, c := range ctrls {
+		if c.Replicas == 0 {
+			continue
+		}
+		if n, direct := live[c.UID]; direct {
+			if n < c.Replicas {
+				return c, true
+			}
+			continue
+		}
+		if parent[c.UID] {
+			continue // its pods are its children's
+		}
+		return c, true
+	}
+	return Controller{}, false
+}

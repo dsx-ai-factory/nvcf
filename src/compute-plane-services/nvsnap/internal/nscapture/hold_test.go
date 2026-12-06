@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // heldWorkers gives every GPU pod of the bed the worker sidecar, held
@@ -214,5 +215,83 @@ func TestCaptureDecisionsReleaseWorkers(t *testing.T) {
 	b.cap.Node = "node-a"
 	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotApplicable || len(b.eng.releasedWorkers) != 1 {
 		t.Fatalf("not applicable: %+v released %v", res, b.eng.releasedWorkers)
+	}
+}
+
+// helmComingUp is a Helm function's namespace while it comes up: its utils
+// pod (the worker, held, owned by a ReplicaSet) admitted before its GPU
+// pods, which the engine StatefulSet wants but has not created yet.
+func helmComingUp(t *testing.T) *captureBed {
+	t.Helper()
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	utils := newPod("sr-a", "utils-5d8f-x", ownedBy("apps/v1", "ReplicaSet", "utils-5d8f"), warmSince(t0, false), created(b.now.Add(-time.Minute)))
+	utils.Spec.Containers[0].Name = "utils"
+	utils.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}
+	warmSince(t0, false)(utils)
+	utils.Status.ContainerStatuses[0].Ready = false
+	utils.Annotations[HoldAnnotation] = FormatHold(b.now.Add(HoldLease))
+	b.eng.pods = []corev1.Pod{*utils}
+	b.scale.ctrls = []Controller{
+		{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "utils-5d8f", UID: "ReplicaSet/utils-5d8f", Replicas: 1},
+		{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "worker", UID: "StatefulSet/worker", Replicas: 2},
+	}
+	return b
+}
+
+// Q6: a function namespace with no GPU pod yet is not decided while its
+// controllers still want pods that do not exist: its worker stays held.
+// Once they exist, the capture goes on as usual.
+func TestCaptureWaitsWhileTheNamespaceComesUp(t *testing.T) {
+	b := helmComingUp(t)
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureWait || len(b.eng.releasedWorkers) != 0 {
+		t.Fatalf("utils only: %+v released %v", res, b.eng.releasedWorkers)
+	}
+	// One of two GPU pods created: still coming up.
+	gpuPods := shapes[0].pods("sr-a", "1")
+	b.eng.pods = append(b.eng.pods, gpuPods[0])
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureWait || len(b.eng.releasedWorkers) != 0 {
+		t.Fatalf("one GPU pod: %+v released %v", res, b.eng.releasedWorkers)
+	}
+}
+
+// Every desired pod exists and none has a GPU (a CPU function): not
+// applicable, and the worker is released.
+func TestCaptureNotApplicableOnceEveryPodExists(t *testing.T) {
+	b := helmComingUp(t)
+	cpu := newPod("sr-a", "cpu-0", ownedBy("apps/v1", "StatefulSet", "worker"), warmSince(t0, true))
+	cpu1 := newPod("sr-a", "cpu-1", ownedBy("apps/v1", "StatefulSet", "worker"), warmSince(t0, true))
+	b.eng.pods = append(b.eng.pods, *cpu, *cpu1)
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotApplicable || len(b.eng.releasedWorkers) != 1 {
+		t.Fatalf("%+v released %v", res, b.eng.releasedWorkers)
+	}
+}
+
+// At the hold limit a namespace still coming up is decided not
+// applicable, and its worker released.
+func TestCaptureComingUpDecidedAtTheLimit(t *testing.T) {
+	b := helmComingUp(t)
+	b.eng.pods[0].CreationTimestamp = metav1.NewTime(b.now.Add(-HoldLimit - time.Second))
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotApplicable || len(b.eng.releasedWorkers) != 1 {
+		t.Fatalf("%+v released %v", res, b.eng.releasedWorkers)
+	}
+}
+
+func TestMissingPods(t *testing.T) {
+	yes := true
+	pods := []corev1.Pod{*newPod("ns", "a-0", ownedBy("apps/v1", "ReplicaSet", "a"))}
+	dep := Controller{Kind: "Deployment", Name: "d", UID: "Deployment/d", Replicas: 2}
+	rs := Controller{Kind: "ReplicaSet", Name: "a", UID: "ReplicaSet/a", Replicas: 1,
+		Owners: []metav1.OwnerReference{{Kind: "Deployment", Name: "d", UID: "Deployment/d", Controller: &yes}}}
+	if c, missing := missingPods([]Controller{dep, rs}, pods); missing {
+		t.Errorf("%s: a Deployment is counted through its ReplicaSet", c.Name)
+	}
+	rs.Replicas = 2
+	if c, missing := missingPods([]Controller{dep, rs}, pods); !missing || c.Name != "a" {
+		t.Errorf("a ReplicaSet short of a pod: %v %v", c.Name, missing)
+	}
+	idle := Controller{Kind: "StatefulSet", Name: "z", UID: "StatefulSet/z"}
+	if _, missing := missingPods([]Controller{idle}, nil); missing {
+		t.Error("a controller at zero wants nothing")
 	}
 }

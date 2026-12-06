@@ -118,13 +118,21 @@ of each controller kind's `/scale`.
   a restored worker resumes, sees no hold and pulls.
 - **Lease.** The agent of the pod's node renews the deadline to now plus
   5 min once a minute (`renewWorkerHold`), for at most 2 h after the pod
-  was created (`nsWorkerHoldLimit`: a cold start plus the capture
+  was created (`nscapture.HoldLimit`: a cold start plus the capture
   timeout). The renewal applies only while the value it read is still on
   the pod. Every decision clears the annotation on every pod of the
   namespace (`Capturer.Attempt`, `nsEngine.ReleaseWorkers`): captured,
   refused, failed, skipped (a capture exists) or not applicable; a release
   that fails is decided again. If nvsnap stops, the hold ends at most
   5 min after the last renewal.
+- **Coming up.** Nothing is decided while a function namespace comes up:
+  while any controller of the configured kinds wants more pods than it
+  has live (`missingPods`: a controller that runs its pods through another,
+  a Deployment through its ReplicaSet, is counted through it), the
+  attempt waits and the holds are renewed (`Capturer.comingUp`). So a Helm
+  function whose utils pod is admitted before its GPU pods keeps its
+  worker held. A namespace with every desired pod and no GPU pod is not
+  applicable; so is one still coming up 2 h after its first pod.
 - **Worker side** (the NVCF worker, not in this repository): after its
   inference-ready wait and before it pulls, it waits while the deadline is
   in the future, reports NotReady meanwhile, and writes
@@ -242,9 +250,20 @@ aliases (`serviceAddrs`) are kept for the restore.
      CUDA sidecar sharing its pid namespace) refuses the restore, and the
      restore fails: unlike v1, an all-refused group is never read as
      already restored (`nsRestoreRequest`, `refusedIsFailure`).
-  6. After the restore, a restart of a restored container is read at once
-     as the engine gone: the failure is recorded and every pod of the
-     session is deleted, so its controllers recreate them cold. v2 adds no
+  6. After the restore, the engine is the restored process tree. The
+     restore records the tree's root (host pid and start time, from
+     `/proc/<pid>/stat`) for the container it restored into
+     (`restored_root.go`), and the restored-pod watch checks that exact
+     process: a root that ended is the engine gone at once, whatever else
+     of the pod holds a GPU (a CUDA sidecar). A restart of a restored
+     container is read the same way. Either way the failure is recorded
+     and every pod of the session is deleted, so its controllers recreate
+     them cold.
+  7. A restore whose pods are not Ready for 6 min within 20 min of the
+     restore ends the session the same way: while the capture is being
+     verified (the capture fails), and also for a later restore of a
+     verified capture (it keeps its failure budget), so a namespace never
+     sits NotReady behind a hung restore (`considerVerify`). v2 adds no
      `/etc/hosts` aliases (addresses are rewritten at the IP layer), so a
      sidecar restart that rewrites `/etc/hosts` changes nothing it relies
      on.
@@ -318,15 +337,11 @@ and the shim flags, so a change of any of them retries.
 
 ## Open questions
 
-- Q1 (NVCF, SRE): the worker side of the hold (wait, NotReady, state
-  file) in worker-utils and its default image bump; whether a NotReady
-  instance during the first hold (warm plus capture, minutes) is
-  acceptable for minInstances=1 functions; which Service is the ingress
-  of a Dynamo function for the fallback. Placeholder: until the worker
-  ships it, every namespace runs the edge fallback.
-- Q6: a namespace whose first attempt sees no GPU pod yet (a Helm
-  function's utils pod created first) is not applicable and its worker
-  hold is cleared; its later capture runs the edge fallback.
+- Q1, decided: capture is a one-time event per function version, and a
+  NotReady instance during the first hold is acceptable, minInstances=1
+  included. Left to NVCF: shipping the worker side of the hold (wait,
+  NotReady, state file) in worker-utils and its default image bump. Until
+  it ships, every namespace runs the edge fallback.
 - Q2 (platform, SRE): the exclude list per platform.
 - Q3: the v1 refusal of unknown record schemas must reach every cluster
   before any v2 record exists there.

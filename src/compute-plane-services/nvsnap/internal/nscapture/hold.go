@@ -42,6 +42,12 @@ const (
 	// has to report itself held before the namespace falls back to the
 	// edge hold.
 	WorkerAckWait = 60 * time.Second
+	// HoldLimit bounds how long after its first pod was created a
+	// namespace is held while it comes up or is captured: a cold start
+	// (model download and load, up to ~45 min observed) plus the 60 min
+	// capture timeout, with a margin. Past it the hold is no longer
+	// renewed, and a namespace still coming up is decided.
+	HoldLimit = 2 * time.Hour
 )
 
 // HoldDeadline returns pod's hold deadline; ok is false when it has none

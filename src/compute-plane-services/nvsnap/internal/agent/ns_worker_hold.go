@@ -31,11 +31,9 @@ import (
 )
 
 // nsWorkerHoldLimit bounds how long after its pod was created a worker's
-// hold is renewed: a cold start (model download and load, up to ~45 min
-// observed) plus the capture timeout, with a margin. Past it, the hold
-// lapses within HoldLease even if no decision cleared it (its leader's
-// agent gone).
-const nsWorkerHoldLimit = 2 * time.Hour
+// hold is renewed (nscapture.HoldLimit). Past it, the hold lapses within
+// HoldLease even if no decision cleared it (its leader's agent gone).
+const nsWorkerHoldLimit = nscapture.HoldLimit
 
 // renewWorkerHold renews pod's hold to HoldLease ahead when HoldRenewEvery
 // has passed since it was last set, while the pod is younger than

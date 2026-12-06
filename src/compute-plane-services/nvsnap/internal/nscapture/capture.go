@@ -167,6 +167,14 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
 	}
 	plan, err := c.Config.Plan(ns, nsLabels, pods, svcs)
+	_, function := c.Config.Scope(nsLabels)
+	if function && (err == nil || errors.Is(err, ErrNotQualified)) {
+		// Nothing is decided while the namespace comes up: a GPU pod not
+		// created yet may still make it a capture.
+		if why := c.comingUp(ctx, ns, pods); why != "" {
+			return CaptureResult{Outcome: CaptureWait, Detail: why}
+		}
+	}
 	if errors.Is(err, ErrNotQualified) {
 		return CaptureResult{Outcome: CaptureNotApplicable}
 	}
@@ -492,4 +500,41 @@ func anyHeld(pods []corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// comingUp says why namespace ns is still coming up, "" when it is not:
+// a controller of the configured kinds wants more pods than it has live
+// (missingPods), and the namespace's first pod is younger than HoldLimit.
+// It cannot tell without a controller lister: "".
+func (c *Capturer) comingUp(ctx context.Context, ns string, pods []corev1.Pod) string {
+	var first time.Time
+	for i := range pods {
+		if t := pods[i].CreationTimestamp.Time; !t.IsZero() && (first.IsZero() || t.Before(first)) {
+			first = t
+		}
+	}
+	if !first.IsZero() && c.now().Sub(first) >= HoldLimit {
+		return ""
+	}
+	lister, ok := c.Scale.(ControllerLister)
+	if !ok {
+		return ""
+	}
+	kinds := make([]string, 0, len(c.Config.ScaleResources))
+	for gk := range c.Config.ScaleResources {
+		kinds = append(kinds, gk)
+	}
+	sort.Strings(kinds)
+	var all []Controller
+	for _, gk := range kinds {
+		cs, err := lister.Controllers(ctx, ns, gk, c.Config.ScaleResources[gk])
+		if err != nil {
+			return fmt.Sprintf("cannot list %s: %v", gk, err)
+		}
+		all = append(all, cs...)
+	}
+	if ct, missing := missingPods(all, pods); missing {
+		return fmt.Sprintf("coming up: %s %s wants %d pods", ct.Kind, ct.Name, ct.Replicas)
+	}
+	return ""
 }
