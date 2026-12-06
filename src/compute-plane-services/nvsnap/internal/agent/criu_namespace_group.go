@@ -56,6 +56,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -63,6 +64,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -372,6 +374,32 @@ func (a *Agent) namespaceGroupRanks(ctx context.Context, g *namespaceGroup, keep
 		}
 	}
 	return g.members, nil
+}
+
+// namespaceGroupStillWhole re-reads the namespace group of leader, told
+// earlier as nsg, from the cluster as it is now: nil only when it is still
+// nsg (the same leader and GPU pods, sameAs) and whole, every PodClique
+// with GPUs running as many pods as it wants now (namespaceGroupRanks).
+// The pods nsg knows being unchanged does not say a rank was not added: a
+// scaling raises a PodClique's replicas before its new pod exists. An
+// error says why not, logged; again says whether to try the capture again
+// (true for each). Readiness is not read again: the hold for the capture
+// takes it away.
+func (a *Agent) namespaceGroupStillWhole(ctx context.Context, leader *corev1.Pod, nsg *namespaceGroup, log *logrus.Entry) (again bool, err error) {
+	now, err := a.namespaceGroupOf(ctx, leader, nil)
+	if err != nil {
+		log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+		return true, err
+	}
+	if !nsg.sameAs(now) {
+		log.Info("CRIU group capture: the namespace's GPU pods changed while it warmed up; tried again")
+		return true, errors.New("the namespace's GPU pods changed")
+	}
+	if _, err := a.namespaceGroupRanks(ctx, now, func(*corev1.Pod) bool { return true }); err != nil {
+		log.WithError(err).Info("CRIU group capture: the namespace's GPU pods changed while it warmed up (a PodClique wants another number of pods); tried again")
+		return true, err
+	}
+	return false, nil
 }
 
 // recordNamespaceGroup marks data, a namespace group's capture outcome,

@@ -967,16 +967,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Again just before the instance is held: the namespace's scaling
 	// groups may have grown while the instance warmed up. A namespace
-	// group must still be the same pods.
+	// group must still be the same pods, and still every pod its
+	// PodCliques want (namespaceGroupStillWhole).
 	if nsg != nil {
-		again, err := a.namespaceGroupOf(ctx, leader, nil)
-		if err != nil {
-			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
-			return true
-		}
-		if !nsg.sameAs(again) {
-			log.Info("CRIU group capture: the namespace's GPU pods changed while it warmed up; tried again")
-			return true
+		if again, err := a.namespaceGroupStillWhole(ctx, leader, nsg, log); err != nil {
+			return again
 		}
 		why = ""
 	} else {
@@ -1016,6 +1011,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// capture either.
 		c.unholdForCapture(ctx, members, log)
 		return true
+	}
+	// Once more with the instance held, before anything is claimed or
+	// stopped: a scaling that came during the hold is not captured with a
+	// rank missing either.
+	if nsg != nil {
+		if again, err := a.namespaceGroupStillWhole(ctx, leader, nsg, log); err != nil {
+			c.unholdForCapture(ctx, members, log)
+			return again
+		}
 	}
 	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris), reconfigured)
 	if err != nil {

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
@@ -977,6 +978,62 @@ func TestCaptureGroup_NamespaceGroupPastDiscovery(t *testing.T) {
 			t.Errorf("retry %v, records %v; want tried again, no record; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
 		}
 	})
+}
+
+// A scaling up while the namespace warms (a PodClique's desired replicas
+// raised after the group was told, before its new pod exists) leaves the
+// pods the leader knows unchanged: the capture must still see the rank
+// that is missing, and stop before anything is held or claimed rather
+// than capture the namespace without it.
+func TestCaptureGroup_NamespaceGroupScaledUpBeforeTheNewPodExists(t *testing.T) {
+	for _, during := range []string{"warmup", "hold"} {
+		t.Run(during, func(t *testing.T) {
+			ns := "sr-ds-scaled-" + during
+			pods := heldDeepSeek(ns)
+			var mu sync.Mutex
+			cliques := dsCliques()
+			scale := func() {
+				mu.Lock()
+				defer mu.Unlock()
+				grown := dsCliques()
+				cl := grown[dsPrefillB]
+				cl.replicas++
+				grown[dsPrefillB] = cl
+				cliques = grown
+			}
+			var onPreflight func(*fake.Clientset)
+			if during == "warmup" {
+				onPreflight = func(*fake.Clientset) { scale() }
+			}
+			b := newCaptureBed(t, ns, pods, map[string][]string{dsDecodeLdr + "-0": {dsFrontend + "-0"}}, onPreflight)
+			b.c.a.groveCliques = func(context.Context, string) (map[string]groveClique, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return cliques, nil
+			}
+			if during == "hold" {
+				// The first pod the hold marks scales the namespace up.
+				var once sync.Once
+				b.kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					once.Do(scale)
+					return false, nil, nil
+				})
+			}
+			retry := b.c.captureGroup(context.Background(), podNamed(pods, dsDecodeLdr+"-0"), "function-version/fv-"+ns, 4)
+			if !retry || len(b.records(t)) != 0 || !strings.Contains(b.logs.String(), "wants another number of pods") {
+				t.Errorf("retry %v, records %v; want tried again, no record, the change logged; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+			}
+			list, err := b.kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range list.Items {
+				if cond := capturehold.Get(&list.Items[i]); cond != nil && cond.Reason == capturehold.CapturingReason {
+					t.Errorf("pod %s is left marked as being captured for a namespace missing a rank", list.Items[i].Name)
+				}
+			}
+		})
+	}
 }
 
 // A capture of one instance that began before its namespace became one
