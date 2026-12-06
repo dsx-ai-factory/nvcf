@@ -229,9 +229,9 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 		}
 	}
 
+	writerVolumeSettled := true
 	if !retainWriterPVC {
 		// Delete the RW PVC once all Pods are deleted.
-		writerVolumeSettled := true
 		pvcList := &corev1.PersistentVolumeClaimList{}
 		if err := r.Client.List(ctx, pvcList, listOpts...); err != nil {
 			log.Error(err, "RW PVC list failed, manual cleanup needed")
@@ -289,6 +289,14 @@ func (r *Reconciler) cleanupInitModelCache(ctx context.Context, st *nvcav1new.St
 				errs = append(errs, err)
 			}
 		}
+	}
+
+	// The init lease serializes writers per cache handle. Keep it while the
+	// writer volume is still attached, or a new request could take the lease and
+	// start a second writer against a volume the first one still holds. The
+	// requeued cleanup releases it after detachment.
+	if !writerVolumeSettled {
+		return errs
 	}
 
 	// Finally delete the rest. Do not fail on these.
