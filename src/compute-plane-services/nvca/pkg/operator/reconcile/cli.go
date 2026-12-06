@@ -298,8 +298,7 @@ func NewOperatorCommand() *cli.Command {
 			&cli.StringFlag{
 				Name: "nvca-utils-ha-mode",
 				Usage: "Utils HA mode for MiniService (Helm) functions: none (one utils pod, default), preferred (two replicas, " +
-					"separate nodes when possible) or enforced (two replicas on separate nodes). Accepted but not active yet: " +
-					"instances keep one utils pod in this release",
+					"separate nodes when possible) or enforced (two replicas on separate nodes)",
 				EnvVars: []string{"NVCA_UTILS_HA_MODE"},
 				Value:   "",
 			},

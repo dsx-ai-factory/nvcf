@@ -231,8 +231,9 @@ func injectWorkerTokenVolume(pod *corev1.Pod, clusterID string) {
 // injectWorkerTokenVolume gives the containers. It is only for utils HA: a replacement replica runs worker-init late in
 // the life of an instance, after the bootstrap token has expired, so worker-init must authenticate with its own token.
 // A bare utils pod runs worker-init once, with a fresh bootstrap token, and keeps the behavior of
-// injectWorkerTokenVolume. Call it after injectWorkerTokenVolume, which adds the volume.
-func injectWorkerTokenIntoInit(pod *corev1.Pod) {
+// injectWorkerTokenVolume, so only the pod template of a new HA Deployment gets it (see utilsInfraForInstall). Call it
+// on a spec that injectWorkerTokenVolume already gave the volume.
+func injectWorkerTokenIntoInit(spec *corev1.PodSpec) {
 	mount := corev1.VolumeMount{
 		Name:      miniserviceWorkerTokenVolumeName,
 		MountPath: miniserviceWorkerTokenMountPath,
@@ -242,11 +243,11 @@ func injectWorkerTokenIntoInit(pod *corev1.Pod) {
 		{Name: miniserviceWorkerTokenFilePathEnvKey, Value: miniserviceWorkerTokenFilePath},
 		{Name: miniserviceWorkerIdentitySourceEnvKey, Value: miniserviceWorkerIdentitySourcePSAT},
 	}
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name != common.InitContainerName {
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name != common.InitContainerName {
 			continue
 		}
-		pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
-		pod.Spec.InitContainers[i].Env = append(pod.Spec.InitContainers[i].Env, envVars...)
+		spec.InitContainers[i].VolumeMounts = append(spec.InitContainers[i].VolumeMounts, mount)
+		spec.InitContainers[i].Env = append(spec.InitContainers[i].Env, envVars...)
 	}
 }

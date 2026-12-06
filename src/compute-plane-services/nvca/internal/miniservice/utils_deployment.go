@@ -433,11 +433,6 @@ func isControllerRefOfKind(o metav1.OwnerReference, gk schema.GroupKind) bool {
 	return err == nil && gv.Group == gk.Group
 }
 
-// utilsHAImplemented is the release gate of the HA utils path. It stays false until the path is validated on live
-// clusters and turned on by a later release. While it is false the Deployment path never runs, whatever the options
-// say. Tests set it to exercise the path.
-var utilsHAImplemented = false
-
 // utilsInfra is what an install reconciliation does about the utils object.
 type utilsInfra struct {
 	// Apply is the object to create or apply, or nil when nothing must be created this time.
@@ -468,13 +463,13 @@ func (r *Reconciler) utilsInfraObject(ctx context.Context, log logr.Logger, ms *
 	// tasks always get the bare utils pod. Replicas also need delegated worker tokens (D3): without them a replacement
 	// started after the bootstrap credential window could not authenticate. So HA needs worker identity on the cluster
 	// (not self-hosted or no PSAT: off) and the token mounted in this instance's prepared utils pod, which NVCA does only
-	// for a worker that can use it (workerTokenEligible).
+	// for a worker that can use it (workerTokenEligible). An instance's request decides that, so it does not change.
 	mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode)
 	workerToken := r.WorkerIdentityEnabled && podCarriesWorkerToken(pod)
-	allowed := utilsHAImplemented && mode != UtilsHAModeNone && workerToken && !isTaskObject(ms)
+	allowed := mode != UtilsHAModeNone && workerToken && !isTaskObject(ms)
 	recorded := recordedUtilsHAReplicas(ms)
 	hadHA := recorded > 1
-	if utilsHAImplemented && mode != UtilsHAModeNone && !workerToken && !hadHA {
+	if mode != UtilsHAModeNone && !workerToken && !hadHA {
 		log.V(1).Info("Utils HA needs delegated worker tokens, using one utils pod")
 	}
 
@@ -559,6 +554,22 @@ func (r *Reconciler) utilsInfraObject(ctx context.Context, log logr.Logger, ms *
 		return utilsInfra{Apply: pod, Plan: utilsHAPlan{Replicas: 1}}, nil
 	}
 	return utilsInfra{Apply: dep, Deployment: dep, Plan: haPlan}, nil
+}
+
+// utilsInfraForInstall is utilsInfraObject for the install pass: with delegated worker tokens on, the pod template of a
+// new or rebuilt HA Deployment also gives worker-init the projected token (injectWorkerTokenIntoInit). The decision
+// comes first, so an instance that falls back to the bare pod keeps worker-init on the bootstrap token, and an existing
+// Deployment is left as it is.
+func (r *Reconciler) utilsInfraForInstall(ctx context.Context, log logr.Logger, ms *v1alpha1.MiniService,
+	pod *corev1.Pod) (utilsInfra, error) {
+	hautils, err := r.utilsInfraObject(ctx, log, ms, pod)
+	if err != nil {
+		return hautils, err
+	}
+	if dep, ok := hautils.Apply.(*appsv1.Deployment); ok && podCarriesWorkerToken(pod) {
+		injectWorkerTokenIntoInit(&dep.Spec.Template.Spec)
+	}
+	return hautils, nil
 }
 
 // chartObjectHoldsUtilsDeploymentKey returns the rendered chart object that has the utils Deployment's key, or nil. The

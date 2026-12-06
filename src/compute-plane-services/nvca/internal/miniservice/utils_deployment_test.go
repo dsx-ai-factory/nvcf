@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
@@ -522,9 +524,6 @@ func TestListHAUtilsPodsFollowsTheOwnershipChain(t *testing.T) {
 func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 	ms, log := haMS(), logr.Discard()
 
-	prev := utilsHAImplemented
-	t.Cleanup(func() { utilsHAImplemented = prev })
-
 	build := func(t *testing.T, opts ControllerOptions, concurrency string) (client.Object, utilsHAPlan) {
 		t.Helper()
 		c, _ := newFakeClient(mgrScheme)
@@ -538,15 +537,6 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		assert.True(t, ok, "expected the bare utils pod, got %T", o)
 	}
 
-	t.Run("disabled by default: the path is not implemented", func(t *testing.T) {
-		require.False(t, prev, "the release gate is off by default")
-		utilsHAImplemented = false
-		o, plan := build(t, ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, "6")
-		asPod(t, o)
-		assert.EqualValues(t, 1, plan.Replicas)
-	})
-
-	utilsHAImplemented = true
 	for _, mode := range []string{"", UtilsHAModeNone, "unknown"} {
 		t.Run("HA mode "+strconv.Quote(mode)+" keeps the bare pod", func(t *testing.T) {
 			o, _ := build(t, ControllerOptions{UtilsHAMode: mode}, "6")
@@ -591,6 +581,16 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		asPod(t, o)
 		assert.EqualValues(t, 1, plan.Replicas)
 	})
+	t.Run("an LLM function keeps the bare pod: its worker is llm-worker, not utils", func(t *testing.T) {
+		pod := preparedUtilsPod("6")
+		pod.Spec.Containers[utilsContainerIndex(&pod.Spec)].Name = function.LLMWorkerContainerName
+		c, _ := newFakeClient(mgrScheme)
+		ui, err := (&Reconciler{ControllerOptions: ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true}, Client: c}).
+			utilsInfraObject(context.Background(), log, ms, pod)
+		require.NoError(t, err)
+		asPod(t, ui.Apply)
+		assert.EqualValues(t, 1, ui.Plan.Replicas)
+	})
 	t.Run("a Helm task always gets the bare utils pod", func(t *testing.T) {
 		task := haMS()
 		task.Labels = map[string]string{nvcatypes.TaskIDKey: "t1"}
@@ -600,6 +600,69 @@ func TestUtilsInfraObjectIsTheBarePodUnlessEverythingAllowsHA(t *testing.T) {
 		require.NoError(t, err)
 		asPod(t, ui.Apply)
 		assert.EqualValues(t, 1, ui.Plan.Replicas)
+	})
+}
+
+func TestUtilsInfraForInstallGivesWorkerInitTheTokenOnlyInTheHADeployment(t *testing.T) {
+	ms, log := haMS(), logr.Discard()
+	opts := ControllerOptions{UtilsHAMode: UtilsHAModePreferred, WorkerIdentityEnabled: true, ClusterID: "cl-1"}
+
+	install := func(t *testing.T, opts ControllerOptions, concurrency string) utilsInfra {
+		t.Helper()
+		c, _ := newFakeClient(mgrScheme)
+		pod := preparedUtilsPodWithoutToken(concurrency)
+		if opts.WorkerIdentityEnabled {
+			injectWorkerTokenVolume(pod, opts.ClusterID)
+		}
+		ui, err := (&Reconciler{ControllerOptions: opts, Client: c}).utilsInfraForInstall(context.Background(), log, ms, pod)
+		require.NoError(t, err)
+		return ui
+	}
+	initToken := func(t *testing.T, spec *corev1.PodSpec) (mount, env bool) {
+		t.Helper()
+		for _, c := range spec.InitContainers {
+			if c.Name != common.InitContainerName {
+				continue
+			}
+			for _, m := range c.VolumeMounts {
+				mount = mount || m.Name == miniserviceWorkerTokenVolumeName
+			}
+			for _, e := range c.Env {
+				env = env || e.Name == miniserviceWorkerTokenFilePathEnvKey || e.Name == miniserviceWorkerIdentitySourceEnvKey
+			}
+			return mount, env
+		}
+		t.Fatal("no worker-init container")
+		return false, false
+	}
+
+	t.Run("a bare-pod fallback in mode preferred keeps worker-init on the bootstrap token", func(t *testing.T) {
+		for _, concurrency := range []string{"", "1"} {
+			ui := install(t, opts, concurrency)
+			pod, ok := ui.Apply.(*corev1.Pod)
+			require.True(t, ok, "concurrency %q: got %T", concurrency, ui.Apply)
+			mount, env := initToken(t, &pod.Spec)
+			assert.False(t, mount, "concurrency %q: no token mount on worker-init", concurrency)
+			assert.False(t, env, "concurrency %q: no token env on worker-init", concurrency)
+		}
+	})
+	t.Run("the HA Deployment template gives worker-init the token", func(t *testing.T) {
+		ui := install(t, opts, "6")
+		dep, ok := ui.Apply.(*appsv1.Deployment)
+		require.True(t, ok, "got %T", ui.Apply)
+		mount, env := initToken(t, &dep.Spec.Template.Spec)
+		assert.True(t, mount, "token mount on worker-init")
+		assert.True(t, env, "token env on worker-init")
+	})
+	t.Run("without delegated worker tokens worker-init gets nothing", func(t *testing.T) {
+		noIdentity := opts
+		noIdentity.WorkerIdentityEnabled = false
+		ui := install(t, noIdentity, "6")
+		pod, ok := ui.Apply.(*corev1.Pod)
+		require.True(t, ok, "got %T", ui.Apply)
+		mount, env := initToken(t, &pod.Spec)
+		assert.False(t, mount)
+		assert.False(t, env)
 	})
 }
 
@@ -1073,9 +1136,6 @@ func TestHAUtilsInitState(t *testing.T) {
 // the instance concurrency and duplicate metering.
 func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 	log := logr.Discard()
-	prev := utilsHAImplemented
-	utilsHAImplemented = true
-	t.Cleanup(func() { utilsHAImplemented = prev })
 
 	ownedDeployment := func(ms *v1alpha1.MiniService, replicas int32) *appsv1.Deployment {
 		return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: UtilsDeploymentName, Namespace: haNS, UID: "dep-uid",
@@ -1145,16 +1205,6 @@ func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 		noBarePod(t, ui)
 		assert.NotNil(t, ui.Deployment)
 	})
-	t.Run("a rollback to a release without HA keeps the existing Deployment and adds no bare pod", func(t *testing.T) {
-		utilsHAImplemented = false
-		t.Cleanup(func() { utilsHAImplemented = true })
-		for _, ms := range []*v1alpha1.MiniService{recorded(), haMS()} {
-			ui := run(t, ms, enabled(), ownedDeployment(ms, 2))
-			noBarePod(t, ui)
-			assert.NotNil(t, ui.Deployment)
-			assert.EqualValues(t, 2, ui.Plan.Replicas)
-		}
-	})
 	t.Run("a recorded Deployment that vanished: nothing is created while switched off", func(t *testing.T) {
 		ms := recorded()
 		ui := run(t, ms, ControllerOptions{UtilsHAMode: UtilsHAModeNone})
@@ -1168,6 +1218,38 @@ func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 		_, ok := ui.Apply.(*appsv1.Deployment)
 		assert.True(t, ok, "got %T", ui.Apply)
 		assert.Empty(t, ui.Unrecoverable)
+	})
+	t.Run("a rebuilt Deployment keeps the worker token for utils and worker-init", func(t *testing.T) {
+		ms := recorded()
+		c, _ := newFakeClient(mgrScheme)
+		ui, err := (&Reconciler{ControllerOptions: enabled(), Client: c}).utilsInfraForInstall(context.Background(), log, ms,
+			preparedUtilsPod("6"))
+		require.NoError(t, err)
+		dep, ok := ui.Apply.(*appsv1.Deployment)
+		require.True(t, ok, "got %T", ui.Apply)
+		spec := dep.Spec.Template.Spec
+		assert.Equal(t, miniservice.WorkerServiceAccountName, spec.ServiceAccountName)
+		mounted := map[string]bool{}
+		for _, ct := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
+			for _, m := range ct.VolumeMounts {
+				if m.Name == miniserviceWorkerTokenVolumeName {
+					mounted[ct.Name] = true
+				}
+			}
+		}
+		assert.True(t, mounted[common.UtilsContainerName], "utils mounts the token")
+		assert.True(t, mounted[common.InitContainerName], "worker-init mounts the token")
+	})
+	t.Run("an existing Deployment is kept for a pod without the token", func(t *testing.T) {
+		ms := recorded()
+		c, _ := newFakeClient(mgrScheme, ownedDeployment(ms, 2))
+		ui, err := (&Reconciler{ControllerOptions: enabled(), Client: c}).utilsInfraObject(context.Background(), log, ms,
+			preparedUtilsPodWithoutToken("6"))
+		require.NoError(t, err)
+		noBarePod(t, ui)
+		assert.Nil(t, ui.Apply)
+		require.NotNil(t, ui.Deployment)
+		assert.EqualValues(t, 2, ui.Plan.Replicas)
 	})
 	t.Run("a recorded HA instance whose concurrency now leaves room for one replica gets no bare pod", func(t *testing.T) {
 		ms := recorded()
@@ -1316,9 +1398,6 @@ func TestUtilsInfraObjectNeverAddsABarePodToAnHAInstance(t *testing.T) {
 }
 
 func TestUtilsInfraObjectRequeuesOnTransientReads(t *testing.T) {
-	prev := utilsHAImplemented
-	t.Cleanup(func() { utilsHAImplemented = prev })
-	utilsHAImplemented = true // the bare pod is read only when replicas may be created
 	ms := haMS()
 	for name, kind := range map[string]client.Object{"Deployment": &appsv1.Deployment{}, "bare pod": &corev1.Pod{}} {
 		t.Run(name, func(t *testing.T) {
@@ -2077,9 +2156,6 @@ func TestCleanupFindsUtilsReplicasWhenTheDeploymentReadFails(t *testing.T) {
 // TestUtilsInfraObjectWithoutHAReadsOnlyTheCache checks that an install pass that cannot create replicas adds no API
 // server read, while one that may create them asks the API server past the cache.
 func TestUtilsInfraObjectWithoutHAReadsOnlyTheCache(t *testing.T) {
-	prev := utilsHAImplemented
-	t.Cleanup(func() { utilsHAImplemented = prev })
-
 	build := func(t *testing.T, ms *v1alpha1.MiniService, mode string, identity bool) (utilsInfra, int) {
 		t.Helper()
 		apiReads := 0
@@ -2103,19 +2179,16 @@ func TestUtilsInfraObjectWithoutHAReadsOnlyTheCache(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		implemented bool
-		mode        string
-		noIdentity  bool
-		task        bool
+		mode       string
+		noIdentity bool
+		task       bool
 	}{
-		"the release gate is off":    {mode: UtilsHAModePreferred},
-		"the HA mode is none":        {implemented: true, mode: UtilsHAModeNone},
-		"a task never gets HA":       {implemented: true, mode: UtilsHAModePreferred, task: true},
-		"the HA mode is not given":   {implemented: true},
-		"no delegated worker tokens": {implemented: true, mode: UtilsHAModePreferred, noIdentity: true},
+		"the HA mode is none":        {mode: UtilsHAModeNone},
+		"a task never gets HA":       {mode: UtilsHAModePreferred, task: true},
+		"the HA mode is not given":   {},
+		"no delegated worker tokens": {mode: UtilsHAModePreferred, noIdentity: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			utilsHAImplemented = tc.implemented
 			ms := haMS()
 			if tc.task {
 				ms.Labels = map[string]string{nvcatypes.TaskIDKey: "task-id"}
@@ -2126,7 +2199,6 @@ func TestUtilsInfraObjectWithoutHAReadsOnlyTheCache(t *testing.T) {
 		})
 	}
 	t.Run("HA allowed asks the API server", func(t *testing.T) {
-		utilsHAImplemented = true
 		ui, apiReads := build(t, haMS(), UtilsHAModePreferred, true)
 		_, isDep := ui.Apply.(*appsv1.Deployment)
 		assert.True(t, isDep, "got %T", ui.Apply)
