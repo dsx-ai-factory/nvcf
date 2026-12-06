@@ -441,3 +441,43 @@ func TestDeleteL2Artifacts_KeepsClonesWhileAnotherNamespaceHasItsPromote(t *test
 		}
 	}
 }
+
+// A restore clones the snapshot into another namespace while the delete
+// runs (after it listed the clones): that clone is not removed with its
+// storage Retain; its claim stays, still pointing at the volume.
+func TestDeleteL2Artifacts_CloneMintedDuringDeleteKeepsItsClaim(t *testing.T) {
+	hash := "5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a1f2e3d4c5b6a"
+	short := checkpointstore.ShortHash(hash)
+	const ns, cloneNS, lateNS = "fn-m", "fn-restore", "fn-late"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	mustCreate(t, s,
+		l2PV("pvc-clone", "zone:csi-c:uuid17:"+cloneNS, corev1.PersistentVolumeReclaimRetain, nil, cloneNS, "rox-"+short),
+		boundClaim(cloneNS, "rox-"+short, "pvc-clone", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": cloneNS}),
+	)
+	kc := s.kubeClient.(*kubefake.Clientset)
+	late := false
+	kc.PrependReactor("patch", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if late || a.(k8stesting.PatchAction).GetName() != "pvc-clone" {
+			return false, nil, nil
+		}
+		late = true
+		pv := l2PV("pvc-late", "zone:csi-l:uuid18:"+lateNS, corev1.PersistentVolumeReclaimRetain, nil, lateNS, "rox-"+short)
+		c := boundClaim(lateNS, "rox-"+short, "pvc-late", map[string]string{"nvsnap.io/hash-short": short, "nvsnap.io/namespace": lateNS})
+		if err := kc.Tracker().Add(pv); err != nil {
+			return true, nil, err
+		}
+		return false, nil, kc.Tracker().Add(c)
+	})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if !late {
+		t.Fatal("fixture: the late clone was never minted")
+	}
+	_, err := s.kubeClient.CoreV1().PersistentVolumeClaims(lateNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{})
+	_, policy := pvState(t, s, "pvc-late")
+	if apierrors.IsNotFound(err) && policy != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("late clone's claim removed with its volume still %s: the storage has no pointer left", policy)
+	}
+}

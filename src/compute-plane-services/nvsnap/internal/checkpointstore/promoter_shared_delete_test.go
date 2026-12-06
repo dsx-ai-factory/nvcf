@@ -527,3 +527,192 @@ func TestSharedVolumeDelete_FreesOwnPromoteBesideAnotherNamespaces(t *testing.T)
 		t.Errorf("other namespace's own claim deleted: %v", err)
 	}
 }
+
+// A failed re-read of the primary is no proof of a reclaim: another
+// admission may already hold the claim just minted, so it stays.
+func TestSharedVolumeEnsureClaim_ReadErrorKeepsTheClaim(t *testing.T) {
+	kc := sharedFixture(delHash, "capture-ns")
+	p := sharedPromoter(kc)
+	ctx := context.Background()
+	if _, err := p.Promote(ctx, PromoteInput{Hash: delHash, Namespace: "capture-ns", WriterPVCName: "rwx-" + ShortHash(delHash)}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	minted := false
+	kc.PrependReactor("create", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		minted = minted || a.GetNamespace() == "fn-ns" // a second admission can take it from here
+		return false, nil, nil
+	})
+	kc.PrependReactor("get", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if minted && a.(k8stesting.GetAction).GetName() == "pv-primary" {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	err := p.EnsureClaim(ctx, delHash, "fn-ns")
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnsureClaim err=%v, want the read error", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
+		t.Errorf("claim another admission may hold was removed on a read error: %v", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumes().Get(ctx, namespacedSecondaryPVName(delHash, "fn-ns"), metav1.GetOptions{}); err != nil {
+		t.Errorf("view removed on a read error: %v", err)
+	}
+}
+
+// An existing claim is not handed out over a primary confirmed handed
+// back (a view left by a read error, then the delete finished): the claim
+// and view go and EnsureClaim reports ErrNotFound.
+func TestSharedVolumeEnsureClaim_ExistingClaimOverAReclaimedPrimary(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	if err := p.markReclaimPending(ctx, "pv-primary", ShortHash(delHash)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnsureClaim err=%v, want ErrNotFound", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("claim over a reclaimed primary survived (err=%v)", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumes().Get(ctx, namespacedSecondaryPVName(delHash, "fn-ns"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("view over a reclaimed primary survived (err=%v)", err)
+	}
+}
+
+// The same check on an existing claim, with the primary unreadable: the
+// error is returned and the claim kept.
+func TestSharedVolumeEnsureClaim_ExistingClaimReadErrorKeepsIt(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	kc.PrependReactor("get", "persistentvolumes", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		return a.(k8stesting.GetAction).GetName() == "pv-primary", nil, errors.New("apiserver unavailable")
+	})
+	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("EnsureClaim err=%v, want the read error", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
+		t.Errorf("claim removed on a read error: %v", err)
+	}
+}
+
+// A snapshot clone holds its own provisioned volume; the shared-volume
+// delete never removes one (nvsnap-server hands the volume back first).
+func TestSharedVolumeDelete_NeverRemovesAClone(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	clone := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: sharedROXName(delHash), Namespace: "fn-clone",
+			Labels: map[string]string{labelHashShort: ShortHash(delHash), labelNamespace: "fn-clone"}},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-clone"},
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-clone").Create(ctx, clone, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-clone").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
+		t.Errorf("clone claim removed by the shared-volume delete: %v", err)
+	}
+}
+
+// dropSourcePV makes a view look minted before labelSourcePV.
+func dropSourcePV(t *testing.T, kc *fake.Clientset, name string) {
+	t.Helper()
+	v, err := kc.CoreV1().PersistentVolumes().Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(v.Labels, labelSourcePV)
+	if _, err := kc.CoreV1().PersistentVolumes().Update(context.Background(), v, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A legacy reader view (no labelSourcePV) over another namespace's
+// primary is that promote's reader: it and its claim stay.
+func TestSharedVolumeDelete_LeavesLegacyReadersOfAnotherNamespace(t *testing.T) {
+	kc := sharedFixture(delHash, "other-ns")
+	p := sharedPromoter(kc)
+	ctx := context.Background()
+	if _, err := p.Promote(ctx, PromoteInput{Hash: delHash, Namespace: "other-ns", WriterPVCName: "rwx-" + ShortHash(delHash)}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); err != nil {
+		t.Fatalf("EnsureClaim: %v", err)
+	}
+	reader := namespacedSecondaryPVName(delHash, "fn-ns")
+	dropSourcePV(t, kc, reader)
+	if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumes().Get(ctx, reader, metav1.GetOptions{}); err != nil {
+		t.Errorf("legacy reader view of another namespace's primary deleted: %v", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
+		t.Errorf("legacy reader claim of another namespace's primary deleted: %v", err)
+	}
+}
+
+// A legacy reader view whose primary is the record's own is still cleaned
+// up, and the primary handed back.
+func TestSharedVolumeDelete_CleansLegacyReadersOfItsOwnPrimary(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	reader := namespacedSecondaryPVName(delHash, "fn-ns")
+	dropSourcePV(t, kc, reader)
+	dropSourcePV(t, kc, secondaryPVName(delHash))
+	if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	assertViewGone(t, kc, reader)
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("primary reclaim=%s, want Delete", got)
+	}
+}
+
+// A legacy reader view whose primary is not determined (two PVs match its
+// handle, one of them this record's) is left in place, and the record's
+// primary stays Retain: the view may still mount it.
+func TestSharedVolumeDelete_UnresolvedLegacyReaderKeepsThePrimary(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	reader := namespacedSecondaryPVName(delHash, "fn-ns")
+	dropSourcePV(t, kc, reader)
+	twin, err := kc.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin = twin.DeepCopy()
+	twin.ObjectMeta = metav1.ObjectMeta{Name: "pv-twin"}
+	twin.Spec.ClaimRef = &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: "elsewhere", Name: "rwx-x"}
+	if _, err := kc.CoreV1().PersistentVolumes().Create(ctx, twin, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Delete(ctx, delHash, "capture-ns"); !errors.Is(err, ErrSharedVolumeInUse) {
+		t.Fatalf("Delete err=%v, want ErrSharedVolumeInUse while an unresolved legacy reader is left", err)
+	}
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s with a legacy reader that may mount it, want Retain", got)
+	}
+	if _, err := kc.CoreV1().PersistentVolumes().Get(ctx, reader, metav1.GetOptions{}); err != nil {
+		t.Errorf("unresolved legacy reader view deleted: %v", err)
+	}
+}
+
+// The same with no primary found by this delete (the writer claim still
+// holds it): the delete reports it in use, so nvsnap-server keeps the
+// writer's volume.
+func TestSharedVolumeDelete_UnresolvedLegacyReaderWithoutPrimaryIsInUse(t *testing.T) {
+	const ns, driver = "fn-efs", "efs.csi.aws.com"
+	reader := legacyView(delHash, "fn-reader", driver, "fs-1::fsap-aaa")
+	reader.Name = namespacedSecondaryPVName(delHash, "fn-reader")
+	reader.Labels[labelHashShort] = ShortHash(delHash)
+	kc := fake.NewSimpleClientset(reader,
+		csiPV("pv-a", driver, "fs-1::fsap-aaa", nil),
+		csiPV("pv-b", driver, "fs-1::fsap-aaa", nil))
+	if err := efsPromoter(kc).Delete(context.Background(), delHash, ns); !errors.Is(err, ErrSharedVolumeInUse) {
+		t.Fatalf("Delete err=%v, want ErrSharedVolumeInUse", err)
+	}
+}

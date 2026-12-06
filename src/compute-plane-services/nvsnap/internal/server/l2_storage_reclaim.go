@@ -54,10 +54,11 @@ func (s *Server) l2ProvisionedVolumes(ctx context.Context, ns string, claims ...
 
 // reclaimL2ClonesElsewhere hands back the provisioned volumes of the hash's
 // rox claims outside ns (the catalog namespace, handled by the caller)
-// that SnapshotClonePromoter.EnsureClaim cloned for restores there. A rox bound to a
-// static view is skipped; its volume is a shared primary's, which the
-// shared-volume delete hands back once no view is left. Any lookup or
-// patch error is returned before a claim is deleted.
+// that SnapshotClonePromoter.EnsureClaim cloned for restores there, then
+// deletes those claims. A rox bound to a static view is skipped; its volume is a shared primary's, which the
+// shared-volume delete hands back once no view is left. Each clone's
+// volume is handed back before its claim is deleted; any lookup or patch
+// error is returned with that claim kept.
 func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) error {
 	short := checkpointstore.ShortHash(hash)
 	roxName := "rox-" + short
@@ -77,10 +78,20 @@ func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) 
 		if err != nil {
 			return err
 		}
+		if c.Spec.VolumeName != "" && len(vols) == 0 {
+			continue // bound to a static view or a PV already gone: not a clone's own volume
+		}
 		for _, pv := range vols {
 			if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
 				return fmt.Errorf("PV %s of claim %s/%s reclaim: %w", pv, c.Namespace, c.Name, err)
 			}
+		}
+		// The claim goes only after its volume was handed back, and only
+		// here: the shared-volume delete never removes a clone, so one
+		// cloned after this list keeps its claim (and its volume a
+		// pointer) instead of being removed with its storage Retain.
+		if err := s.kubeClient.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete clone claim %s/%s: %w", c.Namespace, c.Name, err)
 		}
 	}
 	return nil
