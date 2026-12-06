@@ -192,3 +192,24 @@ func TestReasonSummary_SaysWhatFailed(t *testing.T) {
 		t.Errorf("summary is %d bytes (valid UTF-8 %v), want at most %d and valid", len(got), utf8.ValidString(got), reasonMax)
 	}
 }
+
+// A failed configuration's reason says where its record keeps the
+// failure's evidence (the failed containers' log tails), within
+// reasonMax however long the reason.
+func TestConfiguration_ReasonPointsAtTheEvidence(t *testing.T) {
+	d := map[string]string{"state": StateRestoreFailed, "reason": strings.Repeat("criu restore: exit status 1 ", 40),
+		"restoreEvidence": "{}", "gpushareEvidence": "{}"}
+	r := configuration("k1", d, nil).Reason
+	want := "(evidence: nvsnap-criu-group-k1 gpushareEvidence, restoreEvidence)"
+	if !strings.HasSuffix(r, want) || len(r) > reasonMax || !strings.HasPrefix(r, "criu restore") {
+		t.Errorf("reason %q (%d bytes), want it to end %q within %d", r, len(r), want, reasonMax)
+	}
+	delete(d, "restoreEvidence")
+	delete(d, "gpushareEvidence")
+	if r := configuration("k1", d, nil).Reason; strings.Contains(r, "evidence") {
+		t.Errorf("reason %q points at evidence the record does not have", r)
+	}
+	if r := configuration("k1", map[string]string{"state": StateComplete, "captureEvidence": "{}"}, nil).Reason; r != "" {
+		t.Errorf("a configuration that has not failed has reason %q", r)
+	}
+}

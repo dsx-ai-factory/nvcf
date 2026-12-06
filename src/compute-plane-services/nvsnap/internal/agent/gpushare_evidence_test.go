@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,13 +17,17 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // A pod replaced after failing under the library leaves on its record
 // what tells a probe's kill from another: the last termination, its probes
-// and grace period, and the pod's events. Its workload's log goes to the
-// agent's log only, never to the record.
+// and grace period, the pod's events, and the end of the failed run's log
+// (which the agent's log keeps too).
 func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	var agentLog bytes.Buffer
@@ -74,8 +80,8 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 		t.Errorf("events %q", e.Events)
 	}
 	// The fake clientset answers every log read with "fake logs".
-	if strings.Contains(raw, "fake logs") {
-		t.Error("the record keeps the workload's log")
+	if len(e.LogTails) != 1 || e.LogTails[0].Container != "engine" || e.LogTails[0].Run != "previous" || e.LogTails[0].Lines != "fake logs" {
+		t.Errorf("log tails %+v", e.LogTails)
 	}
 	if !strings.Contains(agentLog.String(), "the end of the failed run's log") || !strings.Contains(agentLog.String(), "fake logs") {
 		t.Errorf("the agent's log lacks the failed run's log tail:\n%s", agentLog.String())
@@ -130,7 +136,8 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 
 	// Past the byte bound, the oldest events go first.
 	big := gpushareEvidence{Pod: "fn/p", Container: "c"}
-	for i := 0; i < 200; i++ {
+	n := 2 * gpushareEvidenceMax / 200
+	for i := 0; i < n; i++ {
 		big.Events = append(big.Events, fmt.Sprintf("E%03d %s", i, strings.Repeat("x", 200)))
 	}
 	s := big.encode()
@@ -141,7 +148,7 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(s), &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1], "E199") {
+	if last := fmt.Sprintf("E%03d", n-1); back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1], last) {
 		t.Errorf("dropped %d, last %q", back.EventsDropped, back.Events[len(back.Events)-1][:4])
 	}
 }
@@ -208,5 +215,645 @@ func TestFailedRunLogOptions(t *testing.T) {
 		if o.Container != "inference" || *o.TailLines != gpushareLogTailLines {
 			t.Errorf("%s: options %+v", name, o)
 		}
+	}
+}
+
+// failedPod is a pod of configuration cache://cfg whose GPU container
+// failed under the library twice, with more failed containers: sidecars
+// named in failedSidecars.
+func failedPod(t *testing.T, a *Agent, failedSidecars ...string) *corev1.Pod {
+	t.Helper()
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	for _, n := range failedSidecars {
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: n})
+		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: n, RestartCount: 1,
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}})
+	}
+	// A container that has not failed is not read.
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "healthy"})
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: "healthy",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})
+	if _, err := a.kubeClient.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
+// recordEvidence is the evidence on configuration cache://cfg's record.
+func recordEvidence(t *testing.T, a *Agent) (gpushareEvidence, string) {
+	t.Helper()
+	d := getRecord(t, a, criuGroupConfigMapName(fnKey(t, a)))
+	if d["state"] != criuGroupStateGPUShareFailed {
+		t.Errorf("record state %q, want %q", d["state"], criuGroupStateGPUShareFailed)
+	}
+	raw := d[groupGPUShareEvidenceKey]
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		t.Fatalf("evidence %q: %v", raw, err)
+	}
+	return e, raw
+}
+
+// The record keeps the end of each failed container's failed run's log,
+// the GPU container's first: at most gpushareLogTailContainers
+// containers, each its last gpushareRecordLogLines lines within
+// gpushareRecordLogMax bytes.
+func TestConsiderGPUShareFailure_KeepsBoundedLogTails(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	var reads []string
+	a.podLogs = func(_ context.Context, ns, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		reads = append(reads, o.Container)
+		if o.TailLines == nil || *o.TailLines > 200 || !o.Previous {
+			t.Errorf("read %s: options %+v", o.Container, o)
+		}
+		var b strings.Builder
+		for i := 0; i < 500; i++ {
+			fmt.Fprintf(&b, "%s line %03d %s\n", o.Container, i, strings.Repeat("x", 300))
+		}
+		return []byte(b.String()), nil
+	}
+	pod := failedPod(t, a, "sidecar-a", "sidecar-b", "sidecar-c")
+	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
+
+	e, raw := recordEvidence(t, a)
+	if len(raw) > gpushareEvidenceMax {
+		t.Errorf("evidence of %d bytes, max %d", len(raw), gpushareEvidenceMax)
+	}
+	var names []string
+	for _, tail := range e.LogTails {
+		names = append(names, tail.Container)
+		if len(tail.Lines) > gpushareRecordLogMax {
+			t.Errorf("%s: %d bytes of log, max %d", tail.Container, len(tail.Lines), gpushareRecordLogMax)
+		}
+		if n := strings.Count(tail.Lines, "\n") + 1; n > gpushareRecordLogLines {
+			t.Errorf("%s: %d lines of log, max %d", tail.Container, n, gpushareRecordLogLines)
+		}
+		if !strings.HasSuffix(tail.Lines, tail.Container+" line 499 "+strings.Repeat("x", 300)) {
+			t.Errorf("%s: the log's end is not kept: …%q", tail.Container, tail.Lines[max(0, len(tail.Lines)-40):])
+		}
+		if tail.Run != "previous" || tail.Error != "" {
+			t.Errorf("%s: run %q error %q", tail.Container, tail.Run, tail.Error)
+		}
+	}
+	if strings.Join(names, ",") != "engine,sidecar-a,sidecar-b" {
+		t.Errorf("log tails of %v, want engine,sidecar-a,sidecar-b", names)
+	}
+	for _, c := range reads {
+		if c == "healthy" || c == "sidecar-c" {
+			t.Errorf("read the log of %s", c)
+		}
+	}
+}
+
+// A previous run with an empty log falls back to the current run's.
+func TestRecordLogTail_EmptyPreviousReadsCurrent(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		if o.Previous {
+			return nil, nil
+		}
+		return []byte("current run: CUDA error\n"), nil
+	}
+	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if tail.Run != "current" || tail.Lines != "current run: CUDA error" || tail.Error != "" {
+		t.Errorf("tail %+v", tail)
+	}
+}
+
+// A log that cannot be read leaves its error, and the record is written
+// with the rest of the evidence.
+func TestConsiderGPUShareFailure_LogReadFailureStillWritesRecord(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	a.podLogs = func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		return nil, errors.New("namespaces \"fn\" not found")
+	}
+	pod := failedPod(t, a)
+	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
+
+	e, _ := recordEvidence(t, a)
+	if e.Container != "engine" || !strings.Contains(e.LastState, "exit code 137") {
+		t.Errorf("evidence %+v", e)
+	}
+	if len(e.LogTails) != 1 || e.LogTails[0].Lines != "" || !strings.Contains(e.LogTails[0].Error, "not found") {
+		t.Errorf("log tails %+v", e.LogTails)
+	}
+}
+
+// A secret in the log reaches neither the record nor the agent's log.
+func TestConsiderGPUShareFailure_RedactsTheLogTail(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	token := fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123")
+	a.podLogs = func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		return []byte("env: HF_TOKEN=" + token + "\nRuntimeError: CUDA error\n"), nil
+	}
+	pod := failedPod(t, a)
+	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
+
+	e, raw := recordEvidence(t, a)
+	if strings.Contains(raw, token) {
+		t.Fatalf("the record keeps the token: %s", raw)
+	}
+	if strings.Contains(agentLog.String(), token) || !strings.Contains(agentLog.String(), "HF_TOKEN=[REDACTED]") {
+		t.Errorf("the agent's log tail is not redacted:\n%s", agentLog.String())
+	}
+	if len(e.LogTails) != 1 || e.LogTails[0].Lines != "env: HF_TOKEN=[REDACTED]\nRuntimeError: CUDA error" {
+		t.Errorf("log tails %+v", e.LogTails)
+	}
+}
+
+func TestRedactSecrets(t *testing.T) {
+	for in, want := range map[string]string{
+		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):                  "HF_TOKEN=[REDACTED]",
+		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"):          "NGC_API_KEY=[REDACTED]",
+		`{"password": "hunter2", "user": "me"}`:                                            `{"password": "[REDACTED]", "user": "me"}`,
+		"api-key: s3cr3tvalue":                                                             "api-key: [REDACTED]",
+		"Authorization: Bearer abcdef0123456789":                                           "Authorization: [REDACTED] [REDACTED]",
+		"calling with bearer abcdef0123456789xyz":                                          "calling with bearer [REDACTED]",
+		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://user:", redacted, "@registry.example.com/v2/"),
+		// A Cookie header, every cookie in it.
+		"Cookie: route=node1; sessionid=opaque-session-value": "Cookie: [REDACTED]",
+		"set-cookie: sid=abc, Path=/; HttpOnly":               "set-cookie: [REDACTED]",
+		// A quoted value whole, spaces and commas in it.
+		`{"api_key": "alpha beta, gamma", "user": "me"}`:                           `{"api_key": "[REDACTED]", "user": "me"}`,
+		`password='one two,three' next`:                                            `password='[REDACTED]' next`,
+		"leaked " + fakeSecret("ghp_", "abcdefghijklmnopqrstuvwxyz0123") + " here": "leaked [REDACTED] here",
+		"aws " + fakeSecret("AKIA", "ABCDEFGHIJKLMNOP") + " key":                   "aws [REDACTED] key",
+		"jwt " + fakeSecret("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"): "jwt [REDACTED]",
+		fakeSecret("-----BEGIN RSA PRIVATE", " KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----\nnext"):                                 "[REDACTED]\nnext",
+		fakeSecret("-----BEGIN PRIVATE", " KEY-----\nMIIEow cut off"):                                                                       "[REDACTED]",
+		fakeSecret("MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/", "ygWyF8PbnGy0AHB7MvBhN3x2nEYqkEaJ\n-----END RSA PRIVATE KEY-----"):                   "[REDACTED]\n-----END RSA PRIVATE KEY-----",
+		// What an inference engine logs is left as it is.
+		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
+		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
+		"INFO 12-03 10:00:00 Loading weights took 41.2 s": "INFO 12-03 10:00:00 Loading weights took 41.2 s",
+	} {
+		if got := redactSecrets(in); got != want {
+			t.Errorf("redactSecrets(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Policy engine events do not count against the event cap: the kubelet's
+// and the scheduler's are kept however many there are.
+func TestGPUShareEvidence_DropsPolicyEvents(t *testing.T) {
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	base := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	evs := []corev1.Event{
+		{Reason: "Scheduled", Message: "Successfully assigned fn/engine-0", LastTimestamp: metav1.NewTime(base)},
+		{Reason: "Unhealthy", Message: "Startup probe failed", LastTimestamp: metav1.NewTime(base.Add(time.Minute))},
+		{Reason: "BackOff", Message: "Back-off restarting failed container", LastTimestamp: metav1.NewTime(base.Add(2 * time.Minute))},
+	}
+	for i := 0; i < 100; i++ {
+		evs = append(evs, corev1.Event{Reason: gpusharePolicyEventReason, Message: "policy require-labels fail",
+			LastTimestamp: metav1.NewTime(base.Add(time.Hour + time.Duration(i)*time.Second))})
+	}
+	e := newGPUShareEvidence(pod, "engine", pod.Status.ContainerStatuses[0].LastTerminationState.Terminated, evs)
+	if e.PolicyEventsDropped != 100 || e.EventsDropped != 0 {
+		t.Errorf("dropped %d policy events and %d others, want 100 and 0", e.PolicyEventsDropped, e.EventsDropped)
+	}
+	if len(e.Events) != 3 || !strings.Contains(e.Events[0], " Scheduled") || !strings.Contains(e.Events[2], " BackOff") {
+		t.Errorf("events %q", e.Events)
+	}
+}
+
+// Log tails that JSON escapes many times over still encode within the
+// bound: the longest is cut first, and the GPU container's tail is the
+// last kept.
+func TestGPUShareEvidence_EscapedLogTailsStayBounded(t *testing.T) {
+	ctl := strings.Repeat("\x01", gpushareRecordLogMax) // 6 bytes each in JSON
+	e := gpushareEvidence{Pod: "fn/p", Container: "engine", LogTails: []containerLogTail{
+		{Container: "engine", Lines: "start " + ctl + " engine end"},
+		{Container: "a", Lines: ctl + " a end"},
+		{Container: "b", Lines: ctl + " b end"},
+	}}
+	enc := e.encode()
+	if enc == "" || len(enc) > gpushareEvidenceMax {
+		t.Fatalf("encoded %d bytes, want 1..%d", len(enc), gpushareEvidenceMax)
+	}
+	var back gpushareEvidence
+	if err := json.Unmarshal([]byte(enc), &back); err != nil {
+		t.Fatalf("not valid JSON: %v", err)
+	}
+	if len(back.LogTails) == 0 || back.LogTails[0].Container != "engine" || !strings.HasSuffix(back.LogTails[0].Lines, " engine end") {
+		t.Errorf("the GPU container's log end is not kept: %d tails", len(back.LogTails))
+	}
+	if len(e.LogTails[0].Lines) != len("start "+ctl+" engine end") {
+		t.Error("encode cut the caller's log tails")
+	}
+}
+
+// fakeSecret joins parts into a fake secret at run time, so that no
+// secret scanner takes the test's source for a leaked one.
+func fakeSecret(parts ...string) string { return strings.Join(parts, "") }
+
+// logsWithSecret answers every log read with the pod's and container's
+// name and a secret, and records what it read.
+func logsWithSecret(secret string, reads *[]string) func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+	return func(_ context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		*reads = append(*reads, pod+"/"+o.Container)
+		return []byte(pod + "/" + o.Container + " ran\nHF_TOKEN=" + secret + "\nRuntimeError: CUDA error\n"), nil
+	}
+}
+
+// policyNoise creates n PolicyViolation events and one kubelet event on
+// pod ns/name.
+func policyNoise(t *testing.T, a *Agent, ns, name string, uid types.UID, n int) {
+	t.Helper()
+	base := time.Now()
+	for i := 0; i <= n; i++ {
+		ev := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: ns},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: ns, Name: name, UID: uid},
+			Reason:         gpusharePolicyEventReason, Message: "policy require-labels fail", LastTimestamp: metav1.NewTime(base.Add(time.Duration(i) * time.Second))}
+		if i == 0 {
+			ev.Reason, ev.Message, ev.LastTimestamp = "BackOff", "Back-off restarting failed container", metav1.NewTime(base.Add(-time.Minute))
+		}
+		if _, err := a.kubeClient.CoreV1().Events(ns).Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkEvidence decodes evidence raw and checks what every failure path
+// keeps: the lead pod's kubelet event, none of the policy noise, and the
+// log tails of wantTails ("pod/container"), redacted.
+func checkEvidence(t *testing.T, what, raw, secret string, wantTails ...string) {
+	t.Helper()
+	if raw == "" {
+		t.Fatalf("%s: no evidence on the record", what)
+	}
+	if len(raw) > gpushareEvidenceMax {
+		t.Errorf("%s: evidence of %d bytes, max %d", what, len(raw), gpushareEvidenceMax)
+	}
+	if strings.Contains(raw, secret) {
+		t.Errorf("%s: the evidence keeps the secret", what)
+	}
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+		t.Fatalf("%s: evidence %q: %v", what, raw, err)
+	}
+	if e.PolicyEventsDropped != 30 || len(e.Events) == 0 || !strings.Contains(e.Events[0], " BackOff") || strings.Contains(strings.Join(e.Events, "\n"), gpusharePolicyEventReason) {
+		t.Errorf("%s: events %q, %d policy events dropped; want the BackOff first, no policy event, 30 dropped", what, e.Events, e.PolicyEventsDropped)
+	}
+	var got []string
+	for _, tail := range e.LogTails {
+		pod := tail.Pod
+		if pod == "" {
+			_, pod, _ = strings.Cut(e.Pod, "/")
+		}
+		got = append(got, pod+"/"+tail.Container)
+		if !strings.HasPrefix(tail.Lines, pod+"/"+tail.Container+" ran\nHF_TOKEN=[REDACTED]") {
+			t.Errorf("%s: tail of %s/%s: %q", what, pod, tail.Container, tail.Lines)
+		}
+	}
+	if strings.Join(got, ",") != strings.Join(wantTails, ",") {
+		t.Errorf("%s: log tails of %v, want %v", what, got, wantTails)
+	}
+}
+
+// Every way a group restore ends on the record keeps the instance's
+// evidence: a failure counted against a verified capture
+// (lastRestoreFailure), one that fails it (restore-failed), a restore that
+// did not run (a stall), and one on a faulty GPU.
+func TestFailGroup_KeepsRestoreEvidence(t *testing.T) {
+	secret := fakeSecret("hf_", "restoresecretrestoresecret01")
+	for _, tc := range []struct {
+		name          string
+		fields        map[string]string
+		restoreFailed bool
+		cause         error
+		wantField     string
+	}{
+		{"failure counted", nil, true, errors.New("criu restore: exit status 1"), groupLastRestoreFailureKey},
+		{"capture failed", map[string]string{groupRestoreFailuresKey: strconv.Itoa(criuGroupMaxRestoreFailures - 1)}, true, errors.New("criu restore: exit status 1"), "reason"},
+		{"did not run", nil, false, errors.New("placeholders not running"), "lastStall"},
+		{"faulty GPU", nil, true, &gpuFaultError{Faults: []gpuFault{{UUID: "GPU-a", Step: "context", Error: "Xid 79"}}, cause: errors.New("criu restore")}, "gpuFaults"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			ctx := context.Background()
+			if tc.fields != nil {
+				setRecord(t, kc, tc.fields)
+			}
+			var reads []string
+			c.a.podLogs = logsWithSecret(secret, &reads)
+			policyNoise(t, c.a, "fn", leader.Name, leader.UID, 30)
+			c.failGroup(ctx, leader, "k1", tc.restoreFailed, tc.cause, logrus.NewEntry(logrus.New()))
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if cm.Data[tc.wantField] == "" {
+				t.Fatalf("record %v: no %s; the failure was not recorded", cm.Data, tc.wantField)
+			}
+			checkEvidence(t, tc.name, cm.Data[groupRestoreEvidenceKey], secret, "kimi-0/engine", "kimi-1/engine")
+		})
+	}
+}
+
+// A pod admitted without the library that fails as it did with it clears
+// the mark, and the record keeps that pod's evidence too.
+func TestConsiderGPUShareFailure_WithoutLibraryKeepsFallbackEvidence(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 2, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+
+	secret := fakeSecret("hf_", "fallbacksecretfallbacksecret")
+	var reads []string
+	a.podLogs = logsWithSecret(secret, &reads)
+	next := crashing(enginePod(0), 2, 1)
+	next.Name, next.UID = "engine-next", "uid-next"
+	next.Annotations[webhook.FallbackReasonAnnotation] = webhook.FallbackGPUShareFailed
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, next, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	policyNoise(t, a, "fn", next.Name, next.UID, 30)
+	c.considerFallback(ctx, next)
+	d := getRecord(t, a, criuGroupConfigMapName(fnKey(t, a)))
+	if d["state"] != criuGroupStateFailed || !strings.Contains(d[groupGPUShareFailureKey], "without the library too") {
+		t.Fatalf("not cleared: %v", d)
+	}
+	checkEvidence(t, "without the library", d[groupFallbackEvidenceKey], secret, "engine-next/engine")
+	if d[groupGPUShareEvidenceKey] == "" || strings.Contains(d[groupGPUShareEvidenceKey], "engine-next") {
+		t.Error("the evidence of the pod under the library is gone or overwritten")
+	}
+}
+
+// A capture that fails keeps its instance's evidence: the ranks' log
+// tails, the leader's first.
+func TestCaptureFailed_KeepsEvidence(t *testing.T) {
+	c, _, leader := groupFixture(t)
+	secret := fakeSecret("hf_", "capturesecretcapturesecret01")
+	var reads []string
+	c.a.podLogs = logsWithSecret(secret, &reads)
+	policyNoise(t, c.a, "fn", leader.Name, leader.UID, 30)
+	other, err := c.a.kubeClient.CoreV1().Pods("fn").Get(context.Background(), "kimi-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]string{"state": criuGroupStateCapturing}
+	c.captureFailed(context.Background(), data, []*corev1.Pod{leader, other}, errors.New("checkpoint kimi-1: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
+	if data["state"] != criuGroupStateFailed || !strings.Contains(data["reason"], "criu dump") {
+		t.Errorf("record %v", data)
+	}
+	checkEvidence(t, "capture", data[groupCaptureEvidenceKey], secret, "kimi-0/engine", "kimi-1/engine")
+}
+
+// Many failed members keep at most gpushareLogTailContainers tails: the
+// lead's GPU container, then members whose GPU container failed, before
+// members that did not.
+func TestLogTargets_FailedMembersFirst(t *testing.T) {
+	lead := withLibrary(enginePod(0))
+	var pods []*corev1.Pod
+	pods = append(pods, lead)
+	for i := 1; i <= 4; i++ {
+		p := enginePod(i)
+		if i == 3 || i == 4 {
+			p = crashing(p, 1, 1)
+		}
+		pods = append(pods, p)
+	}
+	var got []string
+	for _, tg := range logTargets(pods) {
+		got = append(got, tg.pod.Name+"/"+tg.container)
+	}
+	if want := "engine-0/engine,engine-3/engine,engine-4/engine"; strings.Join(got, ",") != want {
+		t.Errorf("targets %v, want %s", got, want)
+	}
+}
+
+// loneRestoreFixture is a placeholder of a lone restore of checkpoint id
+// under group record k1, with an agent whose log reads carry secret.
+func loneRestoreFixture(t *testing.T, secret string) (*criuAutoRestorer, *fake.Clientset, *corev1.Pod, string) {
+	t.Helper()
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	pod.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	id := pod.Annotations[webhook.CRIURestoreAnnotation]
+	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": "complete", "size": "1", "captures": "1", "checkpoint.0": id}}
+	kc := fake.NewSimpleClientset(pod, rec)
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{CheckpointDir: t.TempDir()}}
+	var reads []string
+	a.podLogs = logsWithSecret(secret, &reads)
+	policyNoise(t, a, pod.Namespace, pod.Name, pod.UID, 30)
+	return a.criuRestorer(), kc, pod, id
+}
+
+// A lone restore that fails keeps its pod's evidence on its group record.
+func TestCRIUAutoRestore_LoneFailureKeepsRestoreEvidence(t *testing.T) {
+	secret := fakeSecret("hf_", "lonerestoresecretlonerestore")
+	c, kc, pod, id := loneRestoreFixture(t, secret)
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		return nil, errors.New("criu restore: exit status 1")
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+	ctx := context.Background()
+	c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, "inference", "k1", false)
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data[groupLastRestoreFailureKey] == "" {
+		t.Fatalf("record %v: the failure was not recorded", cm.Data)
+	}
+	checkEvidence(t, "lone restore", cm.Data[groupRestoreEvidenceKey], secret, pod.Name+"/inference")
+}
+
+// A lone restored pod whose engine died keeps its evidence on its group
+// record.
+func TestFailRestored_LoneKeepsRestoreEvidence(t *testing.T) {
+	secret := fakeSecret("hf_", "restoredsecretrestoredsecret")
+	c, kc, pod, id := loneRestoreFixture(t, secret)
+	ctx := context.Background()
+	if err := c.recordRestore(pod.UID, restoreRecord{Checkpoint: id, Container: "inference", Namespace: pod.Namespace, Pod: pod.Name}); err != nil {
+		t.Fatal(err)
+	}
+	pod.Annotations[webhook.CRIURestoredAnnotation] = time.Now().UTC().Format(time.RFC3339)
+	ref, ok, err := c.restoredBy(ctx, pod)
+	if err != nil || !ok {
+		t.Fatalf("restoredBy = %v, %v", ok, err)
+	}
+	c.failRestored(ctx, pod, ref, errors.New("the restored engine is gone"))
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data[groupLastRestoreFailureKey] == "" {
+		t.Fatalf("record %v: the failure was not recorded", cm.Data)
+	}
+	checkEvidence(t, "restored pod", cm.Data[groupRestoreEvidenceKey], secret, pod.Name+"/inference")
+}
+
+// serverLogs answers a log read as the API server does: the last
+// TailLines lines of log, then at most LimitBytes bytes of their start.
+func serverLogs(log string) func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+	return func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		lines := strings.SplitAfter(log, "\n")
+		if o.TailLines != nil && int64(len(lines)) > *o.TailLines {
+			lines = lines[int64(len(lines))-*o.TailLines:]
+		}
+		out := strings.Join(lines, "")
+		if o.LimitBytes != nil && int64(len(out)) > *o.LimitBytes {
+			out = out[:*o.LimitBytes]
+		}
+		return []byte(out), nil
+	}
+}
+
+// A 50-line window larger than the read bound keeps its end, where the
+// fatal error is, in the record and in the agent's log.
+func TestRecordLogTail_KeepsTheEndOfALongWindow(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", 200<<10))
+	}
+	b.WriteString("FATAL: CUDA error: an illegal memory access\n")
+	a.podLogs = serverLogs(b.String())
+	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if !strings.HasSuffix(tail.Lines, "FATAL: CUDA error: an illegal memory access") || len(tail.Lines) > gpushareRecordLogMax {
+		t.Errorf("tail of %d bytes ends %q", len(tail.Lines), tail.Lines[max(0, len(tail.Lines)-60):])
+	}
+}
+
+func TestReadTail(t *testing.T) {
+	src := strings.Repeat("a", 100<<10) + "THE END"
+	got, err := readTail(strings.NewReader(src), 1<<10)
+	if err != nil || len(got) != 1<<10 || !strings.HasSuffix(string(got), "THE END") {
+		t.Errorf("readTail = %d bytes ending %q, %v", len(got), got[max(0, len(got)-10):], err)
+	}
+	if got, _ := readTail(strings.NewReader("short"), 1<<10); string(got) != "short" {
+		t.Errorf("readTail = %q", got)
+	}
+}
+
+// A previous run with an empty log and a current run whose read fails
+// leave the current run's error.
+func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		if o.Previous {
+			return nil, nil
+		}
+		return nil, errors.New("container not found")
+	}
+	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if tail.Run != "current" || !strings.Contains(tail.Error, "current run: container not found") {
+		t.Errorf("tail %+v", tail)
+	}
+	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		if o.Previous {
+			return nil, errors.New("previous terminated container not found")
+		}
+		return nil, errors.New("container not found")
+	}
+	tail = a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	if !strings.Contains(tail.Error, "previous run: previous terminated container not found") || !strings.Contains(tail.Error, "current run: container not found") {
+		t.Errorf("tail %+v", tail)
+	}
+}
+
+// withBudget sets failureEvidenceBudget for a test.
+func withBudget(t *testing.T, d time.Duration) {
+	t.Helper()
+	saved := failureEvidenceBudget
+	failureEvidenceBudget = d
+	t.Cleanup(func() { failureEvidenceBudget = saved })
+}
+
+// failedMembers marks the GPU container of every pod of the group fixture
+// failed, so each has a log to read.
+func failedMembers(t *testing.T, kc *fake.Clientset) *corev1.Pod {
+	t.Helper()
+	ctx := context.Background()
+	var leader *corev1.Pod
+	for _, name := range []string{"kimi-0", "kimi-1"} {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{Name: "engine", RestartCount: 1, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}},
+			{Name: "utils", RestartCount: 1, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 2}}},
+		}
+		if p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if name == "kimi-0" {
+			leader = p
+		}
+	}
+	return leader
+}
+
+// Log reads that hang do not hold a failed restore past
+// failureEvidenceBudget: it is recorded with the reads' errors and its
+// pods replaced, so their cold start is not delayed.
+func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
+	withBudget(t, 300*time.Millisecond)
+	c, kc, _ := groupFixture(t)
+	leader := failedMembers(t, kc)
+	c.a.podLogs = func(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t0 := time.Now()
+	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
+	if took := time.Since(t0); took > failureEvidenceBudget+time.Second {
+		t.Errorf("the failed restore took %s, budget %s", took, failureEvidenceBudget)
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
+	}
+	if len(e.LogTails) != gpushareLogTailContainers {
+		t.Fatalf("log tails %+v", e.LogTails)
+	}
+	for _, tail := range e.LogTails {
+		if !strings.Contains(tail.Error, "deadline exceeded") {
+			t.Errorf("tail %+v, want the budget's deadline", tail)
+		}
+	}
+	if left := remainingPods(t, kc); len(left) != 1 {
+		t.Errorf("pods left %v, want the instance's replaced", left)
+	}
+}
+
+// The containers' logs are read in parallel: three slow reads that each
+// fit the budget all fit it together.
+func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
+	withBudget(t, 600*time.Millisecond)
+	c, kc, _ := groupFixture(t)
+	leader := failedMembers(t, kc)
+	c.a.podLogs = func(ctx context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+			return []byte(pod + "/" + o.Container + " ran\n"), nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
+	}
+	if len(e.LogTails) != gpushareLogTailContainers {
+		t.Fatalf("log tails %+v", e.LogTails)
+	}
+	for _, tail := range e.LogTails {
+		if tail.Error != "" || tail.Lines == "" {
+			t.Errorf("tail %+v, want every log read within the budget", tail)
+		}
+	}
+}
+
+func TestFailureEvidenceBudget(t *testing.T) {
+	if failureEvidenceBudget != 5*time.Second {
+		t.Errorf("budget %s, want 5s", failureEvidenceBudget)
 	}
 }
