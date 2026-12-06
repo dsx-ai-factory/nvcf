@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -1075,6 +1076,85 @@ func TestCaptureGroup_BecameNamespaceGroup(t *testing.T) {
 	retry := b.c.captureGroup(context.Background(), podNamed(pods, dsPrefillA+"-0"), "function-version/fv-"+ns, 1)
 	if !retry || !strings.Contains(b.logs.String(), "became one group") || len(b.records(t)) != 0 {
 		t.Errorf("retry %v, records %v; want tried again as the namespace's, no record; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+	}
+}
+
+// A capture that began with one role (no namespace group: the other
+// roles' PodCliques want no pods) and whose namespace then scales another
+// GPU role up from zero, before that role's pod exists, is not captured as
+// one instance: it would stop the frontend the new role shares. The
+// PodCliques' desired counts are read again, before the hold and once the
+// instance is held, for every role, including one that had none.
+func TestCaptureGroup_RoleScaledFromZeroBeforeItsPodExists(t *testing.T) {
+	for _, during := range []string{"warmup", "hold", "new PodClique"} {
+		t.Run(during, func(t *testing.T) {
+			ns := "sr-ds-zero-" + strings.ReplaceAll(strings.ToLower(during), " ", "-")
+			var pods []*corev1.Pod
+			for _, p := range heldDeepSeek(ns) {
+				if p.Name == dsPrefillA+"-0" || p.Labels[groveCliqueLabel] == dsFrontend {
+					pods = append(pods, p)
+				}
+			}
+			var mu sync.Mutex
+			cliques := map[string]groveClique{
+				dsDecodeLdr: {replicas: 0, gpu: true},
+				dsDecodeWkr: {replicas: 0, gpu: true},
+				dsPrefillA:  {replicas: 1, gpu: true},
+				dsPrefillB:  {replicas: 0, gpu: true},
+				dsFrontend:  {replicas: 8},
+			}
+			if during == "new PodClique" {
+				// The role's PodClique is created after the capture began.
+				delete(cliques, dsDecodeLdr)
+			}
+			scale := func() {
+				mu.Lock()
+				defer mu.Unlock()
+				grown := maps.Clone(cliques)
+				grown[dsDecodeLdr] = groveClique{replicas: 1, gpu: true}
+				cliques = grown
+			}
+			var onPreflight func(*fake.Clientset)
+			if during != "hold" {
+				onPreflight = func(*fake.Clientset) { scale() }
+			}
+			b := newCaptureBed(t, ns, pods, map[string][]string{dsPrefillA + "-0": {dsFrontend + "-0"}}, onPreflight)
+			b.c.a.groveCliques = func(context.Context, string) (map[string]groveClique, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return cliques, nil
+			}
+			var markedMu sync.Mutex
+			var marked []string
+			var once sync.Once
+			b.kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if pa, ok := act.(k8stesting.PatchAction); ok && strings.Contains(string(pa.GetPatch()), capturehold.CapturingReason) {
+					markedMu.Lock()
+					marked = append(marked, pa.GetName())
+					markedMu.Unlock()
+					if during == "hold" {
+						once.Do(scale)
+					}
+				}
+				return false, nil, nil
+			})
+			retry := b.c.captureGroup(context.Background(), podNamed(pods, dsPrefillA+"-0"), "function-version/fv-"+ns, 1)
+			if !retry || len(b.records(t)) != 0 {
+				t.Errorf("retry %v, records %v; want tried again, no record; log:\n%s", retry, keysOf(b.records(t)), b.logs.String())
+			}
+			if during != "hold" && len(marked) > 0 {
+				t.Errorf("pods %v were marked as being captured; a role scaled up during warmup stops the capture before the hold", marked)
+			}
+			list, err := b.kc.CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range list.Items {
+				if cond := capturehold.Get(&list.Items[i]); cond != nil && cond.Reason == capturehold.CapturingReason {
+					t.Errorf("pod %s is left marked as being captured", list.Items[i].Name)
+				}
+			}
+		})
 	}
 }
 

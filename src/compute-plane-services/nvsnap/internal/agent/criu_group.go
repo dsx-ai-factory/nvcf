@@ -736,9 +736,17 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithField("leader", nsg.leader.Name).Info("CRIU group capture: the namespace is one group, which another pod leads")
 		return true
 	}
+	// Captured as one instance: how many pods each GPU role of its
+	// namespace wants now, every role counted, to tell a role scaled up
+	// before its pods appear (namespaceStillNoGroup).
+	var cliqueCounts map[string]int
 	if nsg == nil {
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, pods.Items, log); skip {
 			return again
+		}
+		if cliqueCounts, err = a.gpuCliqueCounts(ctx, leader); err != nil {
+			log.WithError(err).Info("CRIU group capture: waiting to read the namespace's PodCliques")
+			return true
 		}
 	}
 	// A rank the webhook never mutated is never one of the instance's ranks
@@ -976,13 +984,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		why = ""
 	} else {
 		// A namespace that became one group since (its other roles came
-		// up) is captured as one, by its leader, not as this instance.
-		if g, err := a.namespaceGroupOf(ctx, leader, nil); err != nil {
-			log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
-			return true
-		} else if g != nil {
-			log.WithField("leader", g.leader.Name).Info("CRIU group capture: the namespace became one group; this instance is not captured alone")
-			return true
+		// up), or that may still become one (a role scaled up whose pods
+		// do not run yet), is not captured as this instance
+		// (namespaceStillNoGroup).
+		if again, err := a.namespaceStillNoGroup(ctx, leader, cliqueCounts, log); err != nil {
+			return again
 		}
 		if again, skip := c.sharedCompanionsBlockCapture(ctx, leader, nil, log); skip {
 			return again
@@ -1014,12 +1020,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Once more with the instance held, before anything is claimed or
 	// stopped: a scaling that came during the hold is not captured with a
-	// rank missing either.
+	// rank or a role missing either.
 	if nsg != nil {
 		if again, err := a.namespaceGroupStillWhole(ctx, leader, nsg, log); err != nil {
 			c.unholdForCapture(ctx, members, log)
 			return again
 		}
+	} else if again, err := a.namespaceStillNoGroup(ctx, leader, cliqueCounts, log); err != nil {
+		c.unholdForCapture(ctx, members, log)
+		return again
 	}
 	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris), reconfigured)
 	if err != nil {

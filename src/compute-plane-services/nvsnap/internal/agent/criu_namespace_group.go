@@ -402,6 +402,81 @@ func (a *Agent) namespaceGroupStillWhole(ctx context.Context, leader *corev1.Pod
 	return false, nil
 }
 
+// gpuCliqueCounts returns, for leader's namespace, how many pods each
+// PodClique with GPUs wants (its spec, not the pods that exist), when
+// leader is a Grove PodClique pod a namespace group could hold
+// (namespaceGroupCandidate); nil otherwise. A capture that begins as one
+// instance keeps it, to tell a role scaled since (namespaceStillNoGroup).
+func (a *Agent) gpuCliqueCounts(ctx context.Context, leader *corev1.Pod) (map[string]int, error) {
+	if !a.namespaceGroupCandidate(leader) {
+		return nil, nil
+	}
+	if _, ok := podCliqueSlot(leader); !ok {
+		return nil, nil
+	}
+	cliques, err := a.groveCliqueReplicas(ctx, leader.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	for name, cl := range cliques {
+		if cl.gpu {
+			out[name] = cl.replicas
+		}
+	}
+	return out, nil
+}
+
+// namespaceStillNoGroup re-reads, for leader, whose capture began as its
+// own instance (no namespace group), whether its namespace is still not
+// one: nil only when it is not one now (namespaceGroupOf), and every
+// PodClique with GPUs wants as many pods as when the capture began
+// (atStart, gpuCliqueCounts; nil when none was read), every role counted,
+// one that wanted none then or did not exist included. A role scaled up
+// has no pod yet; captured alone, the instance would stop the companions
+// that role is coming to share. A role that wanted pods it never got when
+// the capture began is not counted against it: that namespace was decided
+// as no group (namespaceGroupCached, namespaceGroupCompleteWait). An error
+// says why not, logged; again says whether to try the capture again (true
+// for each).
+func (a *Agent) namespaceStillNoGroup(ctx context.Context, leader *corev1.Pod, atStart map[string]int, log *logrus.Entry) (again bool, err error) {
+	g, err := a.namespaceGroupOf(ctx, leader, nil)
+	if err != nil {
+		log.WithError(err).Info("CRIU group capture: waiting to tell the namespace's group")
+		return true, err
+	}
+	if g != nil {
+		log.WithField("leader", g.leader.Name).Info("CRIU group capture: the namespace became one group; this instance is not captured alone")
+		return true, errors.New("the namespace became one group")
+	}
+	if atStart == nil {
+		return false, nil
+	}
+	now, err := a.gpuCliqueCounts(ctx, leader)
+	if err != nil {
+		log.WithError(err).Info("CRIU group capture: waiting to read the namespace's PodCliques")
+		return true, err
+	}
+	names := make([]string, 0, len(now)+len(atStart))
+	for name := range now {
+		names = append(names, name)
+	}
+	for name := range atStart {
+		if _, ok := now[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if now[name] != atStart[name] {
+			err := fmt.Errorf("PodClique %s wants %d GPU pods, %d when the capture began", name, now[name], atStart[name])
+			log.WithError(err).Info("CRIU group capture: the namespace's GPU roles were scaled while it warmed up; tried again")
+			return true, err
+		}
+	}
+	return false, nil
+}
+
 // recordNamespaceGroup marks data, a namespace group's capture outcome,
 // and names each GPU rank's slot.
 func recordNamespaceGroup(data map[string]string, g *namespaceGroup) {
