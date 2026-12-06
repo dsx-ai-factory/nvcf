@@ -91,11 +91,17 @@ var (
 func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
 
 // criuFallbackReason is the reason a configuration falls back, from its
-// group record, for an agent of node bundle version bundle; "" when it
-// does not. A capture or restore that failed, or a workload that does not
-// start under the library, falls back once CRIU will not try it again
-// under this bundle: a new bundle gets one more try.
-func criuFallbackReason(d map[string]string, now time.Time, bundle string) string {
+// group record, for an agent of node bundle version bundle and a pod of
+// namespace ns; "" when it does not. A capture or restore that failed, or
+// a workload that does not start under the library, falls back once CRIU
+// will not try it again under this bundle: a new bundle gets one more try.
+//
+// A preflight refusal froze nothing, and what it found may be of one
+// deployment only (a companion admitted before a webhook fix): it falls
+// back only in the namespace it refused (refusedNamespace). A pod of any
+// other namespace, a later deployment of the configuration, is admitted
+// for CRIU, and its instance's capture runs the preflight again.
+func criuFallbackReason(d map[string]string, now time.Time, bundle, ns string) string {
 	switch d["state"] {
 	case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
 	default:
@@ -104,7 +110,33 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle string) strin
 	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
+	if refusedElsewhere(d, ns) {
+		return ""
+	}
 	return d["state"]
+}
+
+// refusedNamespace is the namespace whose instance the preflight refused,
+// for a record of a refusal (recordRefusal: state failed, a reason with
+// preflightRefusalPrefix, source the refused leader); "" for any other
+// record, or one that does not name its source. Records written before
+// refusals were scoped read the same.
+func refusedNamespace(d map[string]string) string {
+	if d["state"] != criuGroupStateFailed || !strings.HasPrefix(d["reason"], preflightRefusalPrefix) {
+		return ""
+	}
+	ns, _, ok := strings.Cut(d["source"], "/")
+	if !ok {
+		return ""
+	}
+	return ns
+}
+
+// refusedElsewhere reports a record of a preflight refusal in another
+// namespace than ns. An unknown ns ("") is not another namespace.
+func refusedElsewhere(d map[string]string, ns string) bool {
+	refused := refusedNamespace(d)
+	return refused != "" && ns != "" && ns != refused
 }
 
 // criuFallbackFor is the webhook's view: why the configuration uri falls
@@ -139,7 +171,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			return webhook.CRIUFallback{}, false
 		}
 		a.nameRecordLater(key, ns)
-		reason = criuFallbackReason(data, time.Now(), a.currentBundle())
+		reason = criuFallbackReason(data, time.Now(), a.currentBundle(), ns)
 		if reason != "" && otherConfiguration(data, ordinal, processConfig, time.Now()) {
 			a.log.WithFields(logrus.Fields{"criuGroup": key, "state": data["state"]}).
 				Info("CRIU fallback: the record is of another process configuration; the pod's instance captures again")

@@ -127,7 +127,7 @@ func TestCRIUFallbackReason(t *testing.T) {
 		"verifying":                             {map[string]string{"state": "verifying", "sourceNamespace": "fn"}, fbBundle, ""},
 		"library failed, no captures left, new": {map[string]string{"state": "gpushare-failed", "captures": "3", groupAgentBundleKey: "old"}, fbBundle, "gpushare-failed"},
 	} {
-		if got := criuFallbackReason(c.d, now, c.bundle); got != c.want {
+		if got := criuFallbackReason(c.d, now, c.bundle, ""); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
@@ -220,7 +220,7 @@ func TestClearGPUShare(t *testing.T) {
 	// Created by the mark: what is left is a configuration CRIU does not
 	// capture under this bundle, with the library.
 	d = map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle}
-	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle) != "failed" {
+	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle, "") != "failed" {
 		t.Fatalf("clear a record the mark made: %v", d)
 	}
 	if markGPUShare(d, fbBundle, "exit 1", time.Now()) {
@@ -640,8 +640,10 @@ func TestConfigurationRefusal(t *testing.T) {
 }
 
 // A refusal of every capture is recorded as a failed capture of the
-// current bundle: the configuration falls back, is not claimed again
-// under this bundle, and a new bundle tries CRIU again.
+// current bundle that spent no attempt: the configuration falls back in
+// the refused namespace, is not claimed again there under this bundle,
+// and a new bundle tries CRIU again (preflight_refusal_test.go: a later
+// deployment does too).
 func TestRecordRefusal(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
@@ -653,15 +655,15 @@ func TestRecordRefusal(t *testing.T) {
 	}
 	refuse("preflight: engine-0: MPTCP")
 	d := getRecord(t, a, criuGroupConfigMapName(key))
-	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "1" || d[groupAgentBundleKey] != fbBundle {
+	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "0" || d[groupAgentBundleKey] != fbBundle {
 		t.Fatalf("record %v", d)
 	}
-	if got := criuFallbackReason(d, time.Now(), fbBundle); got != criuGroupStateFailed {
+	if got := criuFallbackReason(d, time.Now(), fbBundle, "fn"); got != criuGroupStateFailed {
 		t.Errorf("fallback reason %q, want failed", got)
 	}
 	// Under this bundle the record is not claimed again.
 	refuse("preflight: again")
-	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "1" {
+	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "0" {
 		t.Errorf("refusal recorded twice under one bundle: %v", again)
 	}
 	// A new bundle may try CRIU again: the record is claimed for it.

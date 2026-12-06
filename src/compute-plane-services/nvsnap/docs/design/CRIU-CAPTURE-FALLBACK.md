@@ -44,7 +44,8 @@ at 1024 bytes.
 A configuration's CRIU capture is attempted once per agent bundle version (the record's `agentBundle`). A failure
 is recorded as `state=failed` with every member's first error (2.3). It is retried only when the agent bundle
 version or the configuration (a new configuration key) changes, and only while fewer than `criuGroupMaxCaptures` (3)
-captures have been made (`criuGroupRecaptures`). A stall the code classifies as transient (the
+captures have been made (`criuGroupRecaptures`). A preflight refusal, which froze nothing, is also retried by a
+later deployment of the configuration (2.5). A stall the code classifies as transient (the
 instance not ready, agents settling) does not count as a failure.
 
 ### 2.2 A configuration CRIU cannot serve falls back to the caches
@@ -109,9 +110,27 @@ preflight only warns (`socketScan.findings`), and an undetected MPTCP socket sti
 
 A block every pod of the configuration would hit (today only an MPTCP socket) is recorded as a failed capture of
 the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
-`criu_group.go`), so the configuration falls back (2.2) without being frozen, and a new bundle tries CRIU again.
-Blocks that can clear (a pod restarted after an agent upgrade, RDMA devices released, a companion opted in) only
-skip the capture.
+`criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
+frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod
+restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
+
+A refusal is scoped to the namespace it refused (`refusedNamespace`, `refusedElsewhere` in `criu_fallback.go`).
+What the preflight found may belong to one deployment only: a companion admitted by an older webhook, before it
+injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the fix does not.
+
+| Pod or instance of | Falls back (2.2) | Its capture claims the record |
+| --- | --- | --- |
+| the refused namespace | yes, under the refusing bundle | no, under the refusing bundle (no retry loop) |
+| another namespace (a later deployment of the same function version) | no | yes, whatever attempts are left; the preflight runs again |
+| any namespace, after a new bundle | no, while attempts remain (2.2) | yes, while attempts remain |
+
+So a refusal is retried at most once per namespace per bundle: by the first instance of a later deployment whose
+pods are admitted for CRIU. If that instance is refused too, the record moves to its namespace (`source`), which
+then falls back; the earlier namespace's new pods are admitted for CRIU again and are themselves preflighted at
+most once each (a pod's capture is decided once, `captureDecided`). Records written before this scoping
+(`state=failed`, reason `preflight: ...`) read the same way, so they stop forcing a later deployment to fall back
+without being deleted. A failure of a capture that froze the instance (any other `reason`) is unchanged: every
+namespace falls back under its bundle.
 
 ### 2.6 A workload that fails under the gpushare library
 
@@ -219,7 +238,9 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 
 ## 4. Tests
 
-- Unit: one attempt per bundle version; the webhook's fallback lookup and method choice for each record state and
+- Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
+  namespace, is retried by another namespace and not by its own, and spends no attempt
+  (`preflight_refusal_test.go`), while a frozen capture's failure still falls back everywhere; the webhook's fallback lookup and method choice for each record state and
   bundle; a fallback pod gets the cachedir mutations and, for `gpushare-failed`, no library; the record holds every
   member's error and is bounded; the agent marks a configuration after two failed starts of a never-Ready pod, not
   of a Ready one; the rails fetch of a prefix, its sources from the manifest and its completeness check. The driver
