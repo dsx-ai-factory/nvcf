@@ -1046,6 +1046,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, replaceStopped bool, published func(), log *logrus.Entry) {
 	if replaceStopped {
 		log.Error("CRIU group capture: the instance was stopped for it; replacing its pods, which start fresh")
+		metrics.CountHarm(metrics.HarmSourceReplaced)
 		// No key: the record is not being verified, so no replacement of
 		// theirs restores and nothing is listed; a read of it would only
 		// hold the stopped pods back.
@@ -1074,8 +1075,14 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	if data["state"] != criuGroupStateVerifying {
 		return
 	}
+	// Captured: the members' holds end as their pods go.
+	observeCapturedHolds(members)
 	if !written {
 		log.Warn("CRIU group capture: deleting the captured pods unlisted; their replacements start fresh")
+		if !replaceStopped {
+			// Stopped by a dump nothing restores from: replaced cold.
+			metrics.CountHarm(metrics.HarmSourceReplaced)
+		}
 		c.deleteInstance(ctx, "", "", members, log)
 		return
 	}

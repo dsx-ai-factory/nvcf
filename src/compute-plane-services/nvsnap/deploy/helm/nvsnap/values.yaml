@@ -564,6 +564,14 @@ agent:
       namespace: monitoring
       labels:
         release: prometheus-agent
+      # The health alerts (files/prometheus-rules-health.yaml: harm to
+      # workloads, no CRIU capture in 24 h, missing harm or record series,
+      # long capture holds) as a second PrometheusRule, nvsnap-health, with
+      # the same namespace and labels. Off by default: their severity and
+      # routing are placeholders (<SRE: severity>) for NVCF SRE to set
+      # after a week's back-test. Agents of a bundle without the health
+      # series fire NvsnapHarmMetricMissing.
+      healthAlerts: false
     # A Grafana dashboard of the history, as a ConfigMap labelled for the
     # Grafana dashboard sidecar (grafana_dashboard: "1").
     dashboard:
