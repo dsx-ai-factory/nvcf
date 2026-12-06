@@ -633,7 +633,15 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 		name    string
 		restore error
 		want    bool
-	}{{"restored", nil, true}, {"failed", errors.New("criu restore: boom"), false}} {
+	}{
+		{"restored", nil, true},
+		{"failed", errors.New("criu restore: boom"), false},
+		// An agent restarted after the restore resumed the worker and
+		// before it wrote the registration: the retry finds the pod
+		// running its restored engine. It writes the registration before
+		// it marks the pod restored, or no frontend ever routes to it.
+		{"restored by an agent before a restart", fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder), true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
@@ -666,6 +674,50 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 			if got := gerr == nil; got != tc.want {
 				t.Errorf("registered after the restore = %v (err %v), want %v", got, gerr, tc.want)
 			}
+			// Marked restored only with its route published: the mark
+			// ends every retry.
+			p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+			if marked := p.Annotations[webhook.CRIURestoredAnnotation] != ""; marked && gerr != nil {
+				t.Error("the pod was marked restored with no registration written")
+			}
 		})
+	}
+}
+
+// The retry of a restore that an agent restart interrupted after the
+// worker resumed cannot publish its route: the pod is not marked restored
+// (which would end every retry with the worker unreachable) but handled as
+// a restore that did not run, and its registrations are removed.
+func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+	data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data["state"], data["size"] = "complete", "1"
+	pod := containerModeRank("sr-1", "fn-0", "u1", "10.0.1.5")
+	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
+	pod.Status.Phase = corev1.PodRunning
+	kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+	dyn := fakeDyn()
+	dyn.PrependReactor("create", "dynamoworkermetadatas", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+	prevRetry := registrationRetry
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Millisecond, time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { registrationRetry = prevRetry })
+	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", true)
+
+	p, gerr := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+	if gerr == nil && p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		t.Error("the pod was marked restored though its registration could not be written")
 	}
 }

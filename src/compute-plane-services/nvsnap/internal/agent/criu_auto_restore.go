@@ -304,7 +304,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		})
-		if err != nil {
+		// errNotPlaceholder: the pod runs its restored engine already, an
+		// agent that restarted after the restore resumed the worker and
+		// before it wrote the registration and marked the pod (a pod
+		// named for a restore and not cold-started runs the placeholder
+		// until restored: criuRestoreTarget). Its registration is written
+		// now, as for a restore that just ran (applyRegistration updates
+		// one written already), before the pod is marked restored, which
+		// ends every retry.
+		if err != nil && !errors.Is(err, errNotPlaceholder) {
 			return err
 		}
 		// Restored, with no route to it when this fails: the pod is
@@ -313,7 +321,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
 			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 		}
-		return nil
+		return err
 	}()
 	record := func(change func(map[string]string) bool) {
 		if groupKey != "" {
