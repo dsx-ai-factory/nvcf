@@ -283,6 +283,10 @@ spec:
           - --nvca-worker-container-restart-score-decay-period
           - {{ .Values.agent.workerContainerRestartScoreDecayPeriod | quote }}
           {{- end }}
+          {{- if ((.Values.agent).utilsHAMode) }}
+          - --nvca-utils-ha-mode
+          - {{ .Values.agent.utilsHAMode | quote }}
+          {{- end }}
           {{- if and ((.Values.agent).secretMirrorLabelSelector) ((.Values.agent).secretMirrorNamespace) }}
           - --nvca-secret-mirror-source-namespace
           - "{{ .Values.agent.secretMirrorNamespace }}"

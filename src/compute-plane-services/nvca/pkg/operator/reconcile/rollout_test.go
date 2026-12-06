@@ -1356,6 +1356,43 @@ func TestHasAgentWorkerConfigChanged_DynamicConfigNoRepeatedRollout(t *testing.T
 			expectedRollout: true,
 			description:     "Worker restart score decay period changed, should trigger rollout",
 		},
+		{
+			name:           "rollout when NGC utils ha mode is set",
+			version:        "v2.44.0",
+			bcWorkerConfig: nvidiaiov1.NVCFWorkerConfig{},
+			nbSpecWorkerConfig: nvidiaiov1.NVCFWorkerConfig{
+				CacheMountOptionsEnabled: true,
+				CacheMountOptions:        "local",
+				WorkerDegradationPeriod:  300000000000,
+				UtilsHAMode:              "preferred",
+			},
+			nbStatusWorkerConfig: nvidiaiov1.NVCFWorkerConfig{
+				CacheMountOptionsEnabled: true,
+				CacheMountOptions:        "local",
+				WorkerDegradationPeriod:  300000000000,
+			},
+			expectedRollout: true,
+			description:     "Utils HA mode set, should trigger rollout",
+		},
+		{
+			name:           "rollout when NGC utils ha mode changes",
+			version:        "v2.44.0",
+			bcWorkerConfig: nvidiaiov1.NVCFWorkerConfig{},
+			nbSpecWorkerConfig: nvidiaiov1.NVCFWorkerConfig{
+				CacheMountOptionsEnabled: true,
+				CacheMountOptions:        "local",
+				WorkerDegradationPeriod:  300000000000,
+				UtilsHAMode:              "enforced",
+			},
+			nbStatusWorkerConfig: nvidiaiov1.NVCFWorkerConfig{
+				CacheMountOptionsEnabled: true,
+				CacheMountOptions:        "local",
+				WorkerDegradationPeriod:  300000000000,
+				UtilsHAMode:              "preferred",
+			},
+			expectedRollout: true,
+			description:     "Utils HA mode changed, should trigger rollout",
+		},
 	}
 
 	for _, tt := range tests {

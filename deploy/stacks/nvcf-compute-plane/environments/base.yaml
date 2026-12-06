@@ -149,6 +149,15 @@ global:
       # function pods created after the change receive it.
       # functionEnvOverrides:
       #   PYLON_READINESS_GATE: "false"
+      # Utils HA mode for Helm functions: none (one utils pod per instance),
+      # preferred (two utils replicas, on separate nodes when possible) or
+      # enforced (two utils replicas that never share a node). preferred and
+      # enforced also turn on delegated worker tokens on this compute plane
+      # (the DelegatedWorkerTokens gate), because each replica authenticates
+      # with its own token. The control plane must accept them: set
+      # security.delegatedWorkerTokens.enabled in the control-plane stack.
+      # Empty keeps the chart default, none. Applies to new instances only.
+      utilsHAMode: ""
 
   # =============================================================================
   # Node Selector / Toleration Overlays
@@ -167,6 +176,14 @@ global:
 # One profile controls all compute observability defaults.
 observability:
   profile: compute
+
+# Security toggles shared with the self-managed control-plane stack. Set the same value in both stacks.
+security:
+  # Delegated worker tokens: NVCA gives each MiniService utils pod its own projected ServiceAccount token and registers
+  # it with ICMS (NVCA feature flag DelegatedWorkerTokens). Enable only together with the control-plane value of the
+  # same name, which turns on token acceptance in the NVCF and NVCT APIs.
+  delegatedWorkerTokens:
+    enabled: false
 
 # =============================================================================
 # Optional Add-on Operators

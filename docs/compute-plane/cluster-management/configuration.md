@@ -732,6 +732,73 @@ spec:
 kubectl get pods -n nvca-system -o yaml | grep -i feature
 ```
 
+## Utils high availability for Helm functions
+
+Each Helm function instance has one utils pod that pulls requests, carries gRPC sessions, and reports health. With
+utils high availability (HA), NVCA runs two utils replicas per instance as one Deployment, both active, so the loss
+of one utils pod does not take the instance out of service. It is off by default.
+
+Note: in this release the setting does not change the utils replica count or placement. Every instance keeps one
+utils pod until a later release turns the HA path on. Changing the mode still restarts the NVCA agent. The mode values,
+eligibility rules, and replica behavior below describe the HA path once it is on.
+
+| Helm value | Cluster config key | Default | Values |
+|---|---|---|---|
+| `agent.utilsHAMode` | `NVCAUtilsHAMode` | `none` | `none`: one utils pod per instance. `preferred`: two utils replicas, placed on separate nodes when possible. `enforced`: two utils replicas that never share a node, so a replica without another eligible node stays Pending |
+
+Changing the mode restarts the NVCA agent. The new mode applies to new instances only. Existing instances keep the
+form they were created with. One exception applies when an upgrade turns the HA path on: an eligible instance that
+is still installing, and that loses its utils pod before the upgraded agent records its form, can be recreated with
+utils replicas. While its utils pod exists, it keeps the single pod.
+
+A new instance gets utils replicas only when all of these hold:
+
+- The utils HA mode is `preferred` or `enforced`.
+- The function's concurrency limit allows at least one request per replica. One replica takes ceil(concurrency / 2)
+  requests at a time and the other floor(concurrency / 2), so a limit of 5 gives 3 and 2. A replacement replica takes
+  the share of the replica it replaces.
+- Delegated worker tokens are available, because each replica authenticates with its own token. The `preferred` and
+  `enforced` modes turn them on in NVCA (self-hosted clusters with projected ServiceAccount tokens). The control plane
+  must accept them: set `security.delegatedWorkerTokens.enabled` in the control-plane stack. In the compute-plane
+  stack, set the mode with `global.nvcaOperator.agent.utilsHAMode`.
+- The instance is a function, not a Helm task.
+- The function is not an LLM function. LLM functions run a router client instead of the utils container, so they keep
+  one pod.
+
+Otherwise the instance gets the single utils pod, as before.
+
+Utils HA reserves the Deployment name `utils` in the instance namespace. An instance that would get utils replicas
+fails to install when its chart renders a Deployment named `utils`. Rename that Deployment in the chart, or keep the
+utils HA mode at `none`, before you redeploy.
+
+When a replica is lost, the other replicas keep serving and Kubernetes replaces the lost pod:
+
+- A non-streaming HTTP request that the lost replica was processing and did not acknowledge can be redelivered
+  once its acknowledgement timeout of about 30 seconds expires. Another replica takes it when it has a free request
+  slot, and the request may run twice.
+- A streamed response, and the gRPC calls of a session carried by the lost replica, fail. The client retries.
+- While a replaced replica finishes the requests it already accepted, its replacement can take its own share of new
+  requests. Until the old pod exits, the instance can run up to one share above its concurrency limit, for example 6
+  requests at a time for a limit of 4. This applies to rolling updates, evictions, and node drains.
+
+While a replica is missing, the MiniService condition `UtilsReplicasDegraded` shows how many replicas serve, for
+example "1 of 2 serving", and the metric `nvca_utils_replicas_degraded_instances` counts such instances. One replica,
+chosen by NVCA, sends infrastructure metering events for the instance.
+
+To roll NVCA back to a release without utils HA:
+
+1. Set the effective utils HA mode to `none`. On NGC-managed clusters, an explicit `NVCAUtilsHAMode` cluster setting
+   takes precedence over the Helm value, so change or clear that setting too.
+2. Wait for the NVCA agent rollout to finish.
+3. Redeploy the functions that have HA instances. The new instances get the single utils pod.
+4. Verify that no HA instance remains: no MiniService has the `UtilsHA` condition with status `True`, and no
+   instance namespace has a `utils` Deployment whose controller owner reference is a MiniService. That second check
+   also finds an instance whose `UtilsHA` condition is not saved yet. A chart Deployment named `utils` has no such
+   owner and does not count.
+5. Roll NVCA back.
+
+Keep delegated worker tokens enabled while HA instances exist.
+
 ## CPU-only pod scheduling (HelmAllowCPUNodes)
 
 <Note>

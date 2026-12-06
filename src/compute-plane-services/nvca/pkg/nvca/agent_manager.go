@@ -194,6 +194,7 @@ func startControllerManagerForAgent(
 		metrics,
 		mscontroller.WithReValHostHeaderOverride(a.HelmReValServiceHostHeaderOverride),
 	)
+	utilsHAMode := utilsHAModeFrom(log, a.Config.Workload)
 	if err := mscontroller.BuildController(ctx, a.Config, mgr, rvClient,
 		a.backendk8scache.nfClient,
 		a.backendk8scache.regITCache,
@@ -212,6 +213,7 @@ func startControllerManagerForAgent(
 			CustomAnnotations:          a.backendk8scache.customAnnotations,
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
+			UtilsHAMode:                utilsHAMode,
 		},
 	); err != nil {
 		log.WithError(err).Error("Failed to create miniservice controller")

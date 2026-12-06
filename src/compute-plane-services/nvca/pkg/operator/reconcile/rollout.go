@@ -153,7 +153,8 @@ func hasAgentWorkerConfigOptionsChanged(ctx context.Context, newNVCAConfig nvidi
 			newNVCAConfig.CacheMountOptions != srcConfig.CacheMountOptions ||
 			newNVCAConfig.WorkerDegradationPeriod != srcConfig.WorkerDegradationPeriod ||
 			newNVCAConfig.WorkerContainerRestartCountToFailInstance != srcConfig.WorkerContainerRestartCountToFailInstance ||
-			newNVCAConfig.WorkerContainerRestartScoreDecayPeriod != srcConfig.WorkerContainerRestartScoreDecayPeriod {
+			newNVCAConfig.WorkerContainerRestartScoreDecayPeriod != srcConfig.WorkerContainerRestartScoreDecayPeriod ||
+			newNVCAConfig.UtilsHAMode != srcConfig.UtilsHAMode {
 			log.Infof("Agent worker config changed from %+v to %+v", nbStatus.AgentConfig.NVCFWorkerConfig, newNVCAConfig) //nolint:staticcheck
 			return true
 		}

@@ -32,6 +32,7 @@ import (
 	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"github.com/sirupsen/logrus"
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -86,6 +87,10 @@ type miniserviceMutatingWebhook struct {
 	lastAccessedMu   sync.Mutex
 	metaLastAccessed map[string]time.Time
 
+	// utilsOwners reads the ReplicaSet and Deployment of a pod that carries the utils role label, to recognize the
+	// replicas of NVCA's utils Deployment through the owner chain. Nil means only the bare pod named utils is a utils pod.
+	utilsOwners utilsOwnerLookup
+
 	// For testing.
 	now func() time.Time
 }
@@ -115,6 +120,9 @@ func newMiniserviceMutatingWebhook(ctx context.Context, k8sClient kubernetes.Int
 		metaCache:            make(map[string]nvcatypes.MiniserviceMetadata),
 		metaLastAccessed:     make(map[string]time.Time),
 		now:                  time.Now,
+	}
+	if k8sClient != nil {
+		wh.utilsOwners = kubeUtilsOwnerLookup{k8sClient}
 	}
 
 	go wh.metaCacheCleanup(ctx)
@@ -240,7 +248,14 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 
 	isCreate := req.Operation == admissionv1.Create
 
-	if pod, ok := obj.(*corev1.Pod); ok && pod.Name == translatecommon.UtilsPodName {
+	isUtils := false
+	if pod, ok := obj.(*corev1.Pod); ok {
+		var retryResp *admission.Response
+		if isUtils, retryResp = w.isUtilsPod(ctx, req, pod); retryResp != nil {
+			return *retryResp
+		}
+	}
+	if isUtils {
 		if isCreate {
 			// Shared storage mutation does not need metadata.
 			if _, _, err := w.sharedStorageMutator.mutate(ctx, obj, nvcatypes.MiniserviceMetadata{}); err != nil {
@@ -286,6 +301,90 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			fmt.Errorf("marshal mutated %s: %w", gvk, err))
 	}
 	return admission.PatchResponseFromRaw(req.Object.Raw, mutated)
+}
+
+// classifyBudget bounds the owner lookups of one classification.
+const classifyBudget = 3 * time.Second
+
+// utilsOwnerLookup reads the owners a utils replica is recognized by.
+type utilsOwnerLookup interface {
+	GetReplicaSet(ctx context.Context, namespace, name string) (*appsv1.ReplicaSet, error)
+	GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error)
+}
+
+type kubeUtilsOwnerLookup struct{ client kubernetes.Interface }
+
+func (k kubeUtilsOwnerLookup) GetReplicaSet(ctx context.Context, namespace, name string) (*appsv1.ReplicaSet, error) {
+	return k.client.AppsV1().ReplicaSets(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+func (k kubeUtilsOwnerLookup) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
+	return k.client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+}
+
+func controllerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
+	for i := range refs {
+		if refs[i].Controller != nil && *refs[i].Controller {
+			return &refs[i]
+		}
+	}
+	return nil
+}
+
+// isUtilsPod reports whether pod is a utils pod. The bare pod is recognized by its name, as before. A replica of the
+// utils Deployment is recognized through the owner chain by UID: the pod carries the utils role label, its controller
+// is a ReplicaSet, whose controller is the Deployment named utils, whose controller is a MiniService. If a lookup fails
+// for a reason other than not found, the returned response refuses the request so it is retried: treating a replica
+// as a chart pod would inject the wrong metadata and cannot be repaired afterward.
+func (w *miniserviceMutatingWebhook) isUtilsPod(ctx context.Context, req admission.Request, pod *corev1.Pod) (bool, *admission.Response) {
+	if pod.Name == translatecommon.UtilsPodName {
+		return true, nil
+	}
+	if w.utilsOwners == nil || pod.Labels[nvcatypes.PodRoleLabelKey] != nvcatypes.PodRoleValueUtils {
+		return false, nil
+	}
+	rsRef := controllerRef(pod.OwnerReferences)
+	if rsRef == nil || rsRef.Kind != "ReplicaSet" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, classifyBudget)
+	defer cancel()
+	retry := func(err error) (bool, *admission.Response) {
+		core.GetLogger(ctx).WithError(err).WithFields(logrus.Fields{"namespace": req.Namespace, "name": req.Name}).
+			Warn("Could not read the owners of a pod that carries the utils role label, refusing so it can be retried")
+		resp := admission.Response{AdmissionResponse: admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Status: metav1.StatusFailure, Code: http.StatusServiceUnavailable, Reason: metav1.StatusReasonServiceUnavailable,
+				Message: "could not read the owners of the utils pod, retry: " + err.Error(),
+			},
+		}}
+		return false, &resp
+	}
+	rs, err := w.utilsOwners.GetReplicaSet(ctx, req.Namespace, rsRef.Name)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return retry(err)
+	case rs.UID != rsRef.UID:
+		return false, nil
+	}
+	depRef := controllerRef(rs.OwnerReferences)
+	if depRef == nil || depRef.Kind != "Deployment" || depRef.Name != translatecommon.UtilsPodName {
+		return false, nil
+	}
+	dep, err := w.utilsOwners.GetDeployment(ctx, req.Namespace, depRef.Name)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return retry(err)
+	case dep.UID != depRef.UID:
+		return false, nil
+	}
+	msRef := controllerRef(dep.OwnerReferences)
+	return msRef != nil && msRef.Kind == "MiniService", nil
 }
 
 // decodeObject decodes raw admission bytes into a typed client.Object for known GVKs,
