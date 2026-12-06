@@ -59,11 +59,25 @@ CUresult cuDevicePrimaryCtxRetain(void **c, int d) { (void)d; *c = (void *)1; re
 CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
 CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
 CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
+/* The names cuda.h maps these to (push_dev_ctx, pop_ctx). */
+CUresult cuCtxPushCurrent_v2(void *c) { (void)c; return 0; }
+CUresult cuCtxPopCurrent_v2(void **c) { *c = (void *)1; return 0; }
+CUresult cuDevicePrimaryCtxRelease_v2(int d) { (void)d; return 0; }
 int stub_allocs;
 CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
 { (void)n; *d = 0x1000; __atomic_add_fetch(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+/* Each handle's references, as the driver counts them: cuMemCreate makes
+ * one, cuMemRetainAllocationHandle adds one, cuMemRelease takes one.
+ * stub_over_released counts releases of a handle with none left. */
+int stub_refs[512], stub_over_released;
+unsigned long long stub_over_h;
 CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
-{ (void)n; (void)p; (void)f; *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST); return 0; }
+{
+    (void)n; (void)p; (void)f;
+    *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST);
+    if (*h < 512) stub_refs[*h] = 1;
+    return 0;
+}
 /* Mapping calls fail unless stub_map_ok, so the probe's bookkeeping and
  * control thread stay out of the gate test, which counts calls that reach
  * the driver. With stub_map_ok they succeed, and a retain returns the
@@ -80,15 +94,33 @@ CUresult cuMemMap(unsigned long long va, size_t n, size_t o, unsigned long long 
     return 0;
 }
 CUresult cuMemUnmap(unsigned long long va, size_t n)
-{ (void)va; (void)n; __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST); return 1; }
+{
+    (void)n;
+    __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
+    if (!stub_map_ok) return 1;
+    for (int i = 0; i < n_map; i++) if (map_va[i] == va) map_va[i] = 0;
+    return 0;
+}
 CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
 {
     __atomic_add_fetch(&stub_maps, 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; stub_map_ok && i < n_map; i++)
-        if (map_va[i] == (unsigned long long)a) { *h = map_h[i]; return 0; }
+    for (int i = n_map - 1; stub_map_ok && i >= 0; i--)
+        if (map_va[i] == (unsigned long long)a) {
+            *h = map_h[i];
+            if (*h < 512) stub_refs[*h]++;
+            return 0;
+        }
     return 1;
 }
-CUresult cuMemRelease(unsigned long long h) { (void)h; return 0; }
+CUresult cuMemRelease(unsigned long long h)
+{
+    if (h < 512 && --stub_refs[h] < 0) { stub_over_released++; stub_over_h = h; }
+    return 0;
+}
+CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
+{ (void)l; (void)va; *f = 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 /* What alloc_sync needs to back a cuMemAlloc of 2 MiB or more with cuMem. */
 CUresult cuCtxGetDevice(int *d) { *d = 0; return 0; }
 CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
@@ -190,7 +222,22 @@ static void *creator(void *arg)
     return arg;
 }
 
-extern int stub_maps, stub_map_ok;
+extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released;
+extern unsigned long long stub_over_h;
+/* "release" then "load" of the app's shared allocations, as do_release and
+ * do_load run them (mu held; "release" turns on handle virtualization). */
+static void cycle(void)
+{
+    int nx = 0;
+    size_t nb = 0;
+    char rep[256] = "";
+    pthread_mutex_lock(&mu);
+    virt = 1;
+    CUresult r = xdrop_save_all(&nx, &nb);
+    if (r == CUDA_SUCCESS) r = xdrop_load_all(&nx, &nb, rep, sizeof(rep));
+    pthread_mutex_unlock(&mu);
+    if (r != CUDA_SUCCESS) { printf("cycle_failed=%d %s\n", r, rep); exit(3); }
+}
 _Static_assert(offsetof(CUmemAllocationProp, location.type) == 2 * sizeof(int) &&
                CU_MEM_LOCATION_TYPE_DEVICE == 1 && sizeof(CUmemAllocationProp) >= 4 * sizeof(int),
                "the stub cuMemGetAllocationPropertiesFromHandle writes the first 4 ints, location.type at int 2");
@@ -577,6 +624,32 @@ int main(int argc, char **argv)
         printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "reload_release")) {
+        /* After a "load", the app retains its re-created allocation and
+         * releases its first handle; a second checkpoint re-creates it as
+         * one the shim releases (ours); the app then releases its retained
+         * handle, which now stands for that one. A third "release" must not
+         * release that handle again, nor must an unmap. */
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        const CUdeviceptr va = 0x50000000ULL;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle v0 = 0, v1 = 0;
+        if (w_mem_create(&v0, sz, &p, 0) || w_map(va, sz, 0, v0, 0)) { printf("setup_failed=1\n"); return 3; }
+        pthread_mutex_lock(&mu);
+        xreg_id(va, 0);  /* exported */
+        pthread_mutex_unlock(&mu);
+        cycle();
+        if (w_retain(&v1, (void *)(uintptr_t)va) || w_release(v0)) { printf("setup_failed=2\n"); return 3; }
+        cycle();
+        if (w_release(v1)) { printf("setup_failed=3\n"); return 3; }
+        cycle();
+        if (w_unmap(va, sz)) { printf("setup_failed=4\n"); return 3; }
+        printf("over_released=%d\n", stub_over_released);
+        printf("over_released_handle=%llu\n", stub_over_h);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -765,6 +838,11 @@ class GateSync(unittest.TestCase):
         # reference the app released, and the re-created one not retained.
         self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
                          "plan counted a shim allocation the app still holds a reference to: " + repr(out))
+
+    def test_handle_the_app_released_after_a_reload_is_not_released_again(self):
+        out = self.probe("reload_release")
+        self.assertEqual(out.get("over_released"), "0",
+                         "a handle was released more times than it had references: " + repr(out))
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")

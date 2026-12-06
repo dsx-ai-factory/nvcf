@@ -3513,6 +3513,13 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
     if (r == CUDA_SUCCESS && hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);  /* none left */
+    /* Not a reference the app took (retained) of one "load" re-created for
+     * it to release (ours): its value stood for the shim's handle (a
+     * retained one moved by "load", see swaps), and this release took the
+     * shim's reference. Neither the unmap nor the next "release" may
+     * release it again. */
+    for (int j = 0; r == CUDA_SUCCESS && !hr && i < 0 && m < 0 && j < n_lmaps; j++)
+        if (lmaps[j].h == h && lmaps[j].ours) lmaps[j].ours = 0;
     pthread_mutex_unlock(&mu);
     return r;
 }
