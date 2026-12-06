@@ -1476,7 +1476,7 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 // false so the caller stops and the delete is retried.
 func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, claim string, volumes []string, result *cascadeDeleteResult) bool {
 	for _, pv := range volumes {
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, s.log); err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv, err, claim))
 			return false
 		}

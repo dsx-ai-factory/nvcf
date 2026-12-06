@@ -602,3 +602,45 @@ func TestDeleteL2Artifacts_ReleasedSweepSkipsAStaticPV(t *testing.T) {
 		t.Errorf("static PV reclaim=%s, want Retain", policy)
 	}
 }
+
+// Third-pass review P1, through nvsnap-server's delete: a reader view in
+// another namespace minted before views recorded their primary or
+// transform, on a driver whose nvmesh transform came from a storage-profile
+// overlay. The server deletes with no profile and cannot attribute that
+// view; the primary must stay Retain while its claim is bound, and the
+// error keeps the record for a retry.
+func TestDeleteL2Artifacts_LegacyReaderUnderOverlayTransformKeepsThePrimary(t *testing.T) {
+	hash := "77aa12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef5677"
+	short := checkpointstore.ShortHash(hash)
+	const ns, readerNS, driver = "fn-legacy", "fn-reader", "block.csi.example.com"
+	s := newCascadeTestServer(t, hash, ns, []string{"row-1"})
+	onDriver := func(pv *corev1.PersistentVolume) *corev1.PersistentVolume {
+		pv.Spec.CSI.Driver = driver
+		return pv
+	}
+	viewLabels := map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "reader-shared"}
+	readerLabels := map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "reader-shared", "nvsnap.io/hash-short": short, "nvsnap.io/namespace": readerNS}
+	primary := onDriver(l2PV("pvc-primary", "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, nil, ns, "rwx-"+short))
+	primary.Status.Phase = corev1.VolumeReleased
+	mustCreate(t, s,
+		primary,
+		onDriver(l2PV("nvsnap-ro-pv-"+short, "zone:csi-primary:uuid1:"+ns, corev1.PersistentVolumeReclaimRetain, viewLabels, ns, "rox-"+short)),
+		onDriver(l2PV("nvsnap-ro-pv-"+short+"-reader", "zone:csi-primary:uuid1:"+readerNS, corev1.PersistentVolumeReclaimRetain, readerLabels, readerNS, "rox-"+short)),
+		boundClaim(ns, "rox-"+short, "nvsnap-ro-pv-"+short, nil),
+		boundClaim(readerNS, "rox-"+short, "nvsnap-ro-pv-"+short+"-reader", map[string]string{"nvsnap.io/hash-short": short}),
+	)
+	_ = s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Delete(context.Background(), "rwx-"+short, metav1.DeleteOptions{})
+
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(context.Background(), ns, hash, &res)
+
+	if _, policy := pvState(t, s, "pvc-primary"); policy != corev1.PersistentVolumeReclaimRetain {
+		t.Errorf("primary reclaim=%s while reader claim %s/rox-%s is bound to a view of it, want Retain", policy, readerNS, short)
+	}
+	if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(readerNS).Get(context.Background(), "rox-"+short, metav1.GetOptions{}); err != nil {
+		t.Errorf("reader claim: %v", err)
+	}
+	if len(res.Errors) == 0 {
+		t.Error("no error reported: the record would be dropped with its primary still in use")
+	}
+}

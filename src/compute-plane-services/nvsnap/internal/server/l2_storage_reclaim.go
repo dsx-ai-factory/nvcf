@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -113,7 +114,7 @@ func (s *Server) reclaimL2ClonesElsewhere(ctx context.Context, ns, hash string) 
 			continue // bound to a static view or a PV already gone: not a clone's own volume
 		}
 		for _, pv := range vols {
-			if err := reclaimL2Volume(ctx, s.kubeClient, pv); err != nil {
+			if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: c.Namespace, Name: c.Name}, s.log); err != nil {
 				return fmt.Errorf("PV %s of claim %s/%s reclaim: %w", pv, c.Namespace, c.Name, err)
 			}
 		}
@@ -153,7 +154,7 @@ func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns string, claims
 			// checkpoint's (by namespace and name) is handed back.
 			continue
 		}
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv.Name); err != nil {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv.Name, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, s.log); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", pv.Name, err))
 		}
 	}
@@ -169,14 +170,12 @@ func isNvsnapView(pv *corev1.PersistentVolume) bool {
 	return pv.Labels["app.kubernetes.io/managed-by"] == "nvsnap" && strings.HasSuffix(pv.Labels["nvsnap.io/role"], "-shared")
 }
 
-// reclaimL2Volume sets the PV's reclaim policy to Delete, so its
-// provisioner deletes the storage, and the PV, once no claim holds it.
-// Deleting the PV object instead would leave the storage allocated for good.
-func reclaimL2Volume(ctx context.Context, kube kubernetes.Interface, name string) error {
-	patch := []byte(`{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}`)
-	_, err := kube.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+// reclaimL2Volume hands the PV's storage back to its provisioner (reclaim
+// policy Delete) once no claim holds it, through
+// checkpointstore.ReclaimVolume: only after a cluster-wide read proves
+// nothing but owner uses its volume, else the PV is left untouched and
+// the error returned. Deleting the PV object instead would leave the
+// storage allocated for good.
+func reclaimL2Volume(ctx context.Context, kube kubernetes.Interface, name string, owner types.NamespacedName, log logrus.FieldLogger) error {
+	return checkpointstore.ReclaimVolume(ctx, kube, name, owner, log)
 }

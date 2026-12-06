@@ -543,16 +543,22 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 		return fmt.Errorf("%w: primary PV %s kept until %s are gone", ErrSharedVolumeInUse,
 			strings.Join(primaries, ","), strings.Join(left, ", "))
 	}
+	// Retain kept the volume past its claim; deleting a Retain PV object
+	// would leave the volume on the storage for good. The provisioner
+	// deletes both once the PV is released. ReclaimVolume hands a primary
+	// back only when a cluster-wide read proves nothing but the writer
+	// claim uses its volume: the checks above follow this record's own
+	// views, and miss a view they cannot attribute (minted by an older
+	// release, under another profile's transform).
+	owner := types.NamespacedName{Namespace: ns, Name: "rwx-" + short}
+	var reclaimErrs []error
 	for _, name := range primaries {
-		// Retain kept the volume past its claim; deleting a Retain PV
-		// object would leave the volume on the storage for good. The
-		// provisioner deletes both once the PV is released.
-		if err := p.reclaimPV(ctx, name); err != nil {
-			errs = append(errs, fmt.Sprintf("primary PV %s: %v", name, err))
+		if err := ReclaimVolume(ctx, p.KubeClient, name, owner, log); err != nil {
+			reclaimErrs = append(reclaimErrs, fmt.Errorf("primary PV %s: %w", name, err))
 		}
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("shared-volume delete: %s", strings.Join(errs, "; "))
+	if len(reclaimErrs) > 0 {
+		return fmt.Errorf("shared-volume delete: %w", errors.Join(reclaimErrs...))
 	}
 	log.WithField("primary", strings.Join(primaries, ",")).Info("L2 shared volume handed back to its provisioner")
 	return nil
@@ -975,17 +981,6 @@ func (p *SharedVolumePromoter) deletePVC(ctx context.Context, ns, name string) e
 
 func (p *SharedVolumePromoter) deletePV(ctx context.Context, name string) error {
 	err := p.KubeClient.CoreV1().PersistentVolumes().Delete(ctx, name, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
-}
-
-// reclaimPV sets the PV's reclaim policy to Delete, so its provisioner
-// deletes the volume (and the PV) once it is released.
-func (p *SharedVolumePromoter) reclaimPV(ctx context.Context, name string) error {
-	patch := []byte(`{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}`)
-	_, err := p.KubeClient.CoreV1().PersistentVolumes().Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
