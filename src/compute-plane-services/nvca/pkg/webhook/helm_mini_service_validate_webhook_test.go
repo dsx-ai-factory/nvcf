@@ -32,6 +32,7 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
+
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 func TestHelmMiniServiceValWebhookHandler_Handle(t *testing.T) {
@@ -659,6 +662,120 @@ func TestValidateResourceLimitsVariousObjects(t *testing.T) {
 	for _, obj := range goodObjs {
 		_, errs := handler.validateResourceLimits(context.Background(), obj)
 		assert.Empty(t, errs, "expected no errors for %T", obj)
+	}
+}
+
+func TestValidateWorkerSARestriction(t *testing.T) {
+	workerSA := "nvcf-worker"
+	legacyWorkerSA := "nvcf-worker-inst-001"
+	regularSA := "helm-instance-permissions"
+
+	tests := []struct {
+		name    string
+		obj     client.Object
+		wantErr bool
+	}{
+		{
+			name: "pod with worker SA is rejected",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with legacy prefixed worker SA is rejected",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: legacyWorkerSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "daemonset with worker SA is rejected",
+			obj: &appsv1.DaemonSet{
+				Spec: appsv1.DaemonSetSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "serviceaccount named nvcf-worker is rejected",
+			obj:     &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: workerSA}},
+			wantErr: true,
+		},
+		{
+			name:    "role named nvcf-worker is rejected",
+			obj:     &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: workerSA}},
+			wantErr: true,
+		},
+		{
+			name: "rolebinding granting the worker SA is rejected",
+			obj: &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "chart-binding"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: workerSA}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "workload object claiming the NVCA infra annotation is rejected",
+			obj: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Annotations: map[string]string{nvcatypes.InfraObjectAnnotationKey: "true"},
+				},
+				Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with regular SA is allowed",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{ServiceAccountName: regularSA},
+			},
+			wantErr: false,
+		},
+		{
+			name: "deployment with worker SA is rejected",
+			obj: &appsv1.Deployment{
+				Spec: appsv1.DeploymentSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "job with worker SA is rejected",
+			obj: &batchv1.Job{
+				Spec: batchv1.JobSpec{
+					Template: corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{ServiceAccountName: workerSA},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "pod with empty SA is allowed",
+			obj: &corev1.Pod{
+				Spec: corev1.PodSpec{},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			errs := validateWorkerSARestriction(tt.obj)
+			if tt.wantErr {
+				require.NotEmpty(t, errs, "expected validation error")
+				assert.Regexp(t, "nvcf-worker|nvca-infra-object", errs[0].Error())
+			} else {
+				assert.Empty(t, errs)
+			}
+		})
 	}
 }
 

@@ -1,0 +1,517 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package mscontroller
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/sirupsen/logrus"
+
+	nvcak8sutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+)
+
+// Instance health of an HA utils instance is derived from the live replicas only, found through the owner chain.
+
+// utilsReplicasSummary is the health of the utils replicas of one instance.
+type utilsReplicasSummary struct {
+	// Desired is the recorded replica count, Total the replicas found through the ownership chain.
+	Desired, Total int32
+	// Serving replicas have a ready worker container. Failed replicas are terminally bad. Starting is the rest.
+	Serving, Failed, Starting int32
+	// Terminating replicas have a deletion timestamp. They never count as serving, even with a ready worker container:
+	// they are on their way out and a client must not rely on them.
+	Terminating int32
+	// Status is the combined status the instance health logic consumes in place of a single utils pod status.
+	Status ObjectStatus
+	// WorkerStatusPresent is false while no replica has container statuses yet, so the caller waits for pod events.
+	WorkerStatusPresent bool
+}
+
+// workerReady reports whether the worker container of pod is ready, and whether its status is present at all.
+func workerReady(pod *corev1.Pod) (ready, present bool) {
+	cs, present, err := getFunctionWorkerContainerStatus(pod)
+	if err != nil || !present {
+		return false, false
+	}
+	return cs.Ready, true
+}
+
+// summarizeUtilsReplicas combines per-replica pod statuses into the status of the utils replica set.
+//
+//   - At least one serving replica: the instance is healthy, whatever the others do. A failing replacement next to a
+//     serving replica is reported in the message, not as an instance failure.
+//   - No serving replica and every replica terminally bad: terminal. This feeds the existing failing-objects backoff and
+//     failure path, so the grace period is the existing FailingObjectsBackoffTimeout.
+//   - Otherwise the instance is still starting, or has lost its serving replicas and a replacement is coming.
+//
+// statuses is aligned with pods.
+func summarizeUtilsReplicas(desired int32, pods []*corev1.Pod, statuses []ObjectStatus) utilsReplicasSummary {
+	return summarizeUtilsReplicasFor(desired, pods, statuses, false)
+}
+
+// summarizeUtilsReplicasFor is summarizeUtilsReplicas for a status mode. byWorkerReadiness is the worker-readiness
+// mode, where only the worker container decides health: a replica whose worker is ready serves even while a sidecar,
+// such as the BYOO collector, is not ready.
+func summarizeUtilsReplicasFor(desired int32, pods []*corev1.Pod, statuses []ObjectStatus,
+	byWorkerReadiness bool) utilsReplicasSummary {
+	s := utilsReplicasSummary{Desired: desired, Total: int32(len(pods))}
+	var failed []ObjectStatus
+	scheduling := false
+	for i, p := range pods {
+		st := statuses[i]
+		if p.DeletionTimestamp != nil {
+			s.Terminating++
+			continue
+		}
+		_, present := workerReady(p)
+		s.WorkerStatusPresent = s.WorkerStatusPresent || present
+		ready := replicaServes(p, byWorkerReadiness)
+		switch {
+		case ready && byWorkerReadiness:
+			// Only the worker decides in this mode: a degraded sidecar does not fail a replica whose worker serves.
+			s.Serving++
+		case st.TerminalBad:
+			s.Failed++
+			failed = append(failed, st)
+		case ready:
+			s.Serving++
+		default:
+			s.Starting++
+			scheduling = scheduling || st.Scheduling
+		}
+	}
+
+	combined := ObjectStatus{ChildObjects: statuses}
+	if len(pods) > 0 {
+		combined.Object = pods[0]
+	}
+	switch {
+	case s.Serving > 0:
+		combined.Status = statusRunning
+		combined.Reason = fmt.Sprintf("%d of %d utils replicas serving", s.Serving, s.Total-s.Terminating)
+		if s.Failed > 0 {
+			combined.Reason += fmt.Sprintf(", %d failing", s.Failed)
+		}
+		if s.Terminating > 0 {
+			combined.Reason += fmt.Sprintf(", %d terminating", s.Terminating)
+		}
+		// A replica that is not terminal but not serving yet is not pending the instance: it already serves.
+	case s.Total-s.Terminating > 0 && s.Failed == s.Total-s.Terminating:
+		combined.TerminalBad = true
+		combined.Status = statusFailed
+		combined.Reason = fmt.Sprintf("all %d utils replicas failed", s.Failed)
+		allDegraded := true
+		for _, f := range failed {
+			allDegraded = allDegraded && f.Status == statusDegradedWorker
+		}
+		if allDegraded {
+			combined.Status = statusDegradedWorker
+		}
+		combined.AdditionalPodStatus = mergeFailedReplicaDetails(failed)
+	default:
+		combined.Pending = true
+		combined.Scheduling = scheduling || s.Total-s.Terminating == 0
+		combined.Status = statusStarting
+		combined.Reason = fmt.Sprintf("waiting for a utils replica (%d starting, %d failed, %d terminating of %d)",
+			s.Starting, s.Failed, s.Terminating, s.Total)
+	}
+	s.Status = combined
+	return s
+}
+
+// mergeFailedReplicaDetails collects the worker issue details of all failed replicas, so the worker issue reasons do
+// not depend on the order the replicas are listed in. The container lists of all replicas are kept; the pod-level
+// reason comes from the first replica that has one.
+func mergeFailedReplicaDetails(failed []ObjectStatus) *AdditionalPodStatus {
+	var merged AdditionalPodStatus
+	found := false
+	for _, f := range failed {
+		aps := f.AdditionalPodStatus
+		if aps == nil {
+			continue
+		}
+		found = true
+		if d := aps.Degraded; d != nil {
+			if merged.Degraded == nil {
+				merged.Degraded = &nvcak8sutil.PodDegraded{Reason: d.Reason}
+			}
+			merged.Degraded.Containers = append(merged.Degraded.Containers, d.Containers...)
+		}
+		if si := aps.StuckInitializing; si != nil {
+			if merged.StuckInitializing == nil {
+				merged.StuckInitializing = &nvcak8sutil.PodStuckInitializing{Reason: si.Reason}
+			}
+			merged.StuckInitializing.Containers = append(merged.StuckInitializing.Containers, si.Containers...)
+		}
+		merged.ImagePullIssues = append(merged.ImagePullIssues, aps.ImagePullIssues...)
+	}
+	if !found {
+		return nil
+	}
+	return &merged
+}
+
+// haUtilsView is the live view of an HA instance's utils replicas.
+type haUtilsView struct {
+	pods    []*corev1.Pod
+	summary utilsReplicasSummary
+	// missing is set for a recorded HA instance whose utils Deployment is gone. The instance's utils infrastructure is
+	// missing: a chart pod named utils must not stand in for it.
+	missing bool
+}
+
+// haUtilsView returns the replica view when the instance is an HA instance, and nil when it is not. When only the
+// metering leader or concurrency share write fails, it returns the view with the error, so the caller can still publish
+// the observed health before it reports the error. A recorded HA instance
+// whose Deployment is gone gets a view marked missing, never nil, so a pod named utils is not taken as its utils pod. An
+// instance is HA
+// when NVCA recorded it, or when its utils Deployment exists (NVCA may have been restarted between creating the
+// Deployment and recording it). tryDeployment lets the caller ask the second question when the bare pod is missing.
+// Replicas are found through the ownership chain by UID, never by label alone.
+func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, icmsReq *nvcav2beta1.ICMSRequest,
+	tryDeployment bool) (*haUtilsView, error) {
+	desired := recordedUtilsHAReplicas(ms)
+	if desired == 0 && !tryDeployment {
+		return nil, nil
+	}
+	dep, err := getOwnedUtilsDeployment(ctx, r.Client, ms)
+	if err != nil {
+		return nil, err
+	}
+	if dep == nil {
+		if desired > 0 {
+			// Recorded as HA but the Deployment is gone: no replica can serve. The existing paths decide the instance's
+			// health; this keeps the degraded signal from showing a stale healthy state.
+			logf.FromContext(ctx).V(1).Info("Utils Deployment of an HA instance not found", "desired", desired)
+			summary := utilsReplicasSummary{Desired: desired}
+			setUtilsReplicasDegraded(ms, summary, "utils Deployment not found")
+			// A saved Running phase shows the instance served, also before an NVCA restart.
+			r.recordUtilsReplicaHealth(ctx, ms, summary, ms.Status.Phase == v1alpha1.MiniServiceRunning)
+			return &haUtilsView{summary: summary, missing: true}, nil
+		}
+		return nil, nil
+	}
+	pods, err := listReplicaPodsOf(ctx, r.Client, ms, dep)
+	if err != nil {
+		return nil, err
+	}
+	if desired == 0 && dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	statuses := make([]ObjectStatus, 0, len(pods))
+	for _, p := range pods {
+		st, err := r.checkPodStatus(ctx, p, icmsReq)
+		if err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, st)
+	}
+	byWorkerReadiness := ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.StatusByWorkerReadiness)
+	summary := summarizeUtilsReplicasFor(desired, pods, statuses, byWorkerReadiness)
+	if summary.Serving < desired {
+		// Capacity is reduced while a replica is lost or replaced. The serving count is the evidence that a replica on an
+		// unreachable node no longer counts.
+		logf.FromContext(ctx).V(1).Info("Utils replicas serving fewer than desired", "desired", desired, "serving", summary.Serving,
+			"starting", summary.Starting, "failed", summary.Failed, "terminating", summary.Terminating)
+	}
+	// The observed health is published before the leader and share writes, so a failing write cannot hide it: the status
+	// is saved even when this returns an error.
+	setUtilsReplicasDegraded(ms, summary, "")
+	r.recordUtilsReplicaHealth(ctx, ms, summary, servedBeforeNVCAStart(ms, dep))
+	view := &haUtilsView{pods: pods, summary: summary}
+	if err := r.ensureMeteringLeader(ctx, dep, pods, statuses, byWorkerReadiness); err != nil {
+		return view, err
+	}
+	if err := r.ensureUtilsConcurrencyShares(ctx, dep, pods); err != nil {
+		return view, err
+	}
+	return view, nil
+}
+
+// haUtilsViewErrorResult turns an error of haUtilsView (reading the Deployment or its replicas, writing a metering
+// leader mark or a concurrency share) into the reconcile result: a transient API error requeues silently, any other
+// error surfaces.
+func haUtilsViewErrorResult(ctx context.Context, err error) (reconcile.Result, error) {
+	if nvcak8sutil.IsTransientK8sError(err) {
+		logf.FromContext(ctx).V(1).Info("Transient error while checking the utils replicas, requeueing", "err", err.Error())
+		return reconcile.Result{Requeue: true}, nil
+	}
+	return reconcile.Result{}, err
+}
+
+// replicaServes is the serving test of a replica, shared by health and the metering leader. A pod on an unreachable node
+// keeps the last container status the kubelet reported, so its worker still looks ready. Serving needs positive
+// evidence: the pod Ready condition must be true. False (set by the node controller), unknown and a missing condition
+// all mean no. In worker-readiness mode a False condition that the kubelet set because another container is not ready
+// still serves.
+func replicaServes(p *corev1.Pod, byWorkerReadiness bool) bool {
+	ready, _ := workerReady(p)
+	return ready && (podReadyConditionTrue(p) || (byWorkerReadiness && podNotReadyByKubeletContainers(p)))
+}
+
+// podReadyConditionTrue reports whether the pod Ready condition is present and true.
+func podReadyConditionTrue(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// podNotReadyByKubeletContainers reports whether the pod Ready condition is False because the kubelet found a container
+// not ready (reason ContainersNotReady). The node controller marks the pods of an unreachable node not ready without
+// that reason, so such a pod is not taken as reachable. A pod whose sidecar was already not ready when its node became
+// unreachable keeps the reason until the pod is evicted.
+func podNotReadyByKubeletContainers(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionFalse && c.Reason == "ContainersNotReady"
+		}
+	}
+	return false
+}
+
+// ConditionUtilsReplicasDegraded is set on an HA utils instance while fewer replicas serve than desired. The instance
+// stays healthy (WorkersHealthy True) while one replica serves, so without this condition a lost replica that is never
+// replaced, for example one whose replacement cannot authenticate, is visible only in the NVCA log. The condition is
+// added only once an instance degrades; it is set False with reason ReplicasServing when all desired replicas serve again.
+const ConditionUtilsReplicasDegraded = "UtilsReplicasDegraded"
+
+// setUtilsReplicasDegraded updates ConditionUtilsReplicasDegraded from summary and reports whether it changed.
+// missingDeployment, when set, says why no replica was found (reason DeploymentMissing instead of ReplicasMissing).
+func setUtilsReplicasDegraded(ms *v1alpha1.MiniService, s utilsReplicasSummary, missingDeployment string) bool {
+	cond := metav1.Condition{Type: ConditionUtilsReplicasDegraded, ObservedGeneration: ms.Generation}
+	switch {
+	case missingDeployment != "":
+		cond.Status, cond.Reason = metav1.ConditionTrue, "DeploymentMissing"
+		cond.Message = fmt.Sprintf("%s: 0 of %d desired utils replicas serving", missingDeployment, s.Desired)
+	case s.Serving < s.Desired:
+		cond.Status, cond.Reason = metav1.ConditionTrue, "ReplicasMissing"
+		cond.Message = fmt.Sprintf("%d of %d desired utils replicas serving (starting %d, failed %d, terminating %d)",
+			s.Serving, s.Desired, s.Starting, s.Failed, s.Terminating)
+	default:
+		if meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsReplicasDegraded) == nil {
+			// Do not add a False condition to instances that never degraded.
+			return false
+		}
+		cond.Status, cond.Reason = metav1.ConditionFalse, "ReplicasServing"
+		cond.Message = fmt.Sprintf("%d of %d desired utils replicas serving", s.Serving, s.Desired)
+	}
+	return meta.SetStatusCondition(&ms.Status.Conditions, cond)
+}
+
+// utilsReplicaHealth is the serving state of an HA utils instance, for the replica event logs (REQ-HA-15).
+type utilsReplicaHealth int
+
+const (
+	// utilsReplicasNotYetServing: no replica has served yet since NVCA started watching a new instance.
+	utilsReplicasNotYetServing utilsReplicaHealth = iota
+	// utilsReplicasStarting: some replicas serve and the rest are still starting; none was lost yet.
+	utilsReplicasStarting
+	utilsReplicasAllServing
+	utilsReplicasSomeLost
+	utilsReplicasAllLost
+)
+
+// utilsReplicaServing is what one status pass sees: all, some or none of the desired replicas serving.
+type utilsReplicaServing int
+
+const (
+	utilsServingNone utilsReplicaServing = iota
+	utilsServingSome
+	utilsServingAll
+)
+
+func utilsReplicaServingOf(s utilsReplicasSummary) utilsReplicaServing {
+	switch {
+	case s.Serving >= s.Desired:
+		return utilsServingAll
+	case s.Serving == 0:
+		return utilsServingNone
+	default:
+		return utilsServingSome
+	}
+}
+
+// nextUtilsReplicaHealth moves an instance from state h on what one status pass sees. A new instance is not reported
+// as lost while it starts, but once any replica has served, a drop is a loss. An instance that already existed when
+// NVCA started (existing) has served before, so its first state is taken as it is.
+func nextUtilsReplicaHealth(h utilsReplicaHealth, seen utilsReplicaServing, existing bool) utilsReplicaHealth {
+	if h == utilsReplicasNotYetServing && existing {
+		h = utilsReplicasAllServing
+	}
+	switch seen {
+	case utilsServingAll:
+		return utilsReplicasAllServing
+	case utilsServingSome:
+		switch h {
+		case utilsReplicasNotYetServing, utilsReplicasStarting:
+			return utilsReplicasStarting
+		default:
+			return utilsReplicasSomeLost
+		}
+	default:
+		if h == utilsReplicasNotYetServing {
+			return utilsReplicasNotYetServing
+		}
+		return utilsReplicasAllLost
+	}
+}
+
+// recordUtilsReplicaHealth updates the degraded gauge and logs a change of the instance's serving state once:
+// one replica lost at warn, all replicas lost at error, one serving again after all were lost at warn (still degraded),
+// all serving again after a loss at info. existing is true when the instance served before this NVCA process started
+// (servedBeforeNVCAStart).
+func (r *Reconciler) recordUtilsReplicaHealth(ctx context.Context, ms *v1alpha1.MiniService, s utilsReplicasSummary, existing bool) {
+	prev, cur, _ := r.utilsDegraded.observe(client.ObjectKeyFromObject(ms), utilsReplicaServingOf(s), existing,
+		r.Metrics.SetUtilsReplicasDegradedInstances)
+	if prev == cur {
+		return
+	}
+	var level logrus.Level
+	var msg string
+	switch {
+	case cur == utilsReplicasSomeLost && prev == utilsReplicasAllLost:
+		// A recovery step, not a loss: the instance serves again, still on fewer replicas than desired.
+		level, msg = logrus.WarnLevel, "Utils replica serving again, the instance serves on fewer replicas than desired"
+	case cur == utilsReplicasSomeLost:
+		level, msg = logrus.WarnLevel, "Utils replica lost, the instance serves on the remaining replicas"
+	case cur == utilsReplicasAllLost:
+		level, msg = logrus.ErrorLevel, "All utils replicas lost, the instance cannot serve requests"
+	case cur == utilsReplicasAllServing && (prev == utilsReplicasSomeLost || prev == utilsReplicasAllLost):
+		level, msg = logrus.InfoLevel, "All utils replicas serving again"
+	default:
+		return
+	}
+	fields := utilsReplicaLogFields(ms, s, r.ClusterID)
+	if r.replicaEventLog != nil {
+		r.replicaEventLog.WithFields(fields).Log(level, msg)
+		return
+	}
+	kv := make([]any, 0, 2*len(fields)+2)
+	kv = append(kv, "severity", level.String())
+	for k, v := range fields {
+		kv = append(kv, k, v)
+	}
+	if level == logrus.ErrorLevel {
+		logf.FromContext(ctx).Error(nil, msg, kv...)
+	} else {
+		logf.FromContext(ctx).Info(msg, kv...)
+	}
+}
+
+// nvcaProcessStart separates instances that existed before this NVCA process from new ones. A variable for tests.
+var nvcaProcessStart = time.Now()
+
+// servedBeforeNVCAStart reports whether the instance served before this NVCA process started: its utils Deployment is
+// older than the process and its saved phase is Running. A Running instance keeps that phase while it waits for lost
+// replicas, and one that never served has another phase, so an NVCA restart before the first serving stays quiet.
+func servedBeforeNVCAStart(ms *v1alpha1.MiniService, dep *appsv1.Deployment) bool {
+	return dep != nil && dep.CreationTimestamp.Time.Before(nvcaProcessStart) && ms.Status.Phase == v1alpha1.MiniServiceRunning
+}
+
+// utilsReplicaLogFields are the identifiers REQ-HA-15 asks for, where the MiniService carries them.
+func utilsReplicaLogFields(ms *v1alpha1.MiniService, s utilsReplicasSummary, clusterID string) logrus.Fields {
+	f := logrus.Fields{
+		"namespace": ms.Namespace, "name": ms.Name, "instance_namespace": ms.Spec.Namespace,
+		"desired": s.Desired, "serving": s.Serving, "starting": s.Starting, "failed": s.Failed, "terminating": s.Terminating,
+	}
+	if clusterID != "" {
+		f["cluster_id"] = clusterID
+	}
+	for field, label := range map[string]string{
+		"request_id": nvcatypes.ICMSRequestIDKey, "function_id": nvcatypes.FunctionIDKey,
+	} {
+		if v := ms.Labels[label]; v != "" {
+			f[field] = v
+		}
+	}
+	// The annotation holds the raw NCA ID; the label holds its label form (nca-<id>-nca).
+	if v := ms.Annotations[nvcatypes.NCAIDKey]; v != "" {
+		f["nca_id"] = v
+	} else if v, ok := nvcatypes.GetNCAIDLabelVal(ms.Labels); ok {
+		f["nca_id"] = v
+	}
+	return f
+}
+
+// utilsDegradedTracker keeps the serving state of each HA instance. It feeds the cluster-level degraded gauge (no
+// per-instance label) and the replica event logs. The zero value is ready to use.
+type utilsDegradedTracker struct {
+	mu     sync.Mutex
+	health map[types.NamespacedName]utilsReplicaHealth
+}
+
+// observe moves key on what one status pass sees and returns the previous and new state and the number of degraded
+// instances. publish, when set, receives that number while the lock is held, so concurrent passes publish their counts
+// in the order they were computed.
+func (t *utilsDegradedTracker) observe(key types.NamespacedName, seen utilsReplicaServing, existing bool,
+	publish func(int)) (prev, cur utilsReplicaHealth, degraded int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.health == nil {
+		t.health = map[types.NamespacedName]utilsReplicaHealth{}
+	}
+	prev = t.health[key]
+	cur = nextUtilsReplicaHealth(prev, seen, existing)
+	t.health[key] = cur
+	degraded = t.degradedLocked()
+	if publish != nil {
+		publish(degraded)
+	}
+	return prev, cur, degraded
+}
+
+// forget drops key, for a deleted instance, and returns the number of degraded instances. publish is as for observe.
+func (t *utilsDegradedTracker) forget(key types.NamespacedName, publish func(int)) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.health, key)
+	degraded := t.degradedLocked()
+	if publish != nil {
+		publish(degraded)
+	}
+	return degraded
+}
+
+func (t *utilsDegradedTracker) degradedLocked() int {
+	n := 0
+	for _, h := range t.health {
+		if h != utilsReplicasAllServing {
+			n++
+		}
+	}
+	return n
+}

@@ -376,6 +376,35 @@ func endFetchSpan(fetchSpan trace.Span, err error, messagesFetched int) {
 	fetchSpan.End()
 }
 
+// SetMaxRequestConcurrency changes how many work requests this consumer holds at once. Requests already in flight
+// finish; a lower limit only stops new fetches until the in-flight count drops below it.
+func (c *GlobalNatsConsumer) SetMaxRequestConcurrency(n int) {
+	n = max(n, 1)
+	c.workLimiter.Resize(int64(n))
+	if c.maxPullBatchSize.Load() > int64(n) {
+		c.maxPullBatchSize.Store(int64(n))
+	}
+	c.notifyWorkCompleted.L.Lock()
+	c.notifyWorkCompleted.Broadcast()
+	c.notifyWorkCompleted.L.Unlock()
+}
+
+// ShareWorkLimitWith makes c count its work requests against prev's limit, so requests prev admitted and that are still
+// running keep their slots after c replaces prev: a replacement cannot admit a full new set next to them. Call it
+// before c fetches work. The limit keeps prev's size until SetMaxRequestConcurrency changes it.
+func (c *GlobalNatsConsumer) ShareWorkLimitWith(prev *GlobalNatsConsumer) {
+	if prev == nil || prev == c {
+		return
+	}
+	c.workLimiter = prev.workLimiter
+	c.notifyWorkCompleted = prev.notifyWorkCompleted
+}
+
+// MaxRequestConcurrency returns the current limit set by NewNatsConsumer or SetMaxRequestConcurrency.
+func (c *GlobalNatsConsumer) MaxRequestConcurrency() int {
+	return int(c.workLimiter.Size())
+}
+
 func (c *GlobalNatsConsumer) releaseWork() {
 	c.workLimiter.Release(1)
 	c.notifyWorkCompleted.L.Lock()
