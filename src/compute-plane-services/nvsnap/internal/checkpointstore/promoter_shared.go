@@ -47,6 +47,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -455,9 +456,11 @@ func isSharedView(pv *corev1.PersistentVolume) bool {
 	return strings.HasSuffix(pv.Labels["nvsnap.io/role"], "-shared")
 }
 
-// Delete removes the hash's rox claims (every namespace) and view PVs, and
-// hands the retained primary PV (the backing volume) back to its
-// provisioner by setting its reclaim policy to Delete.
+// Delete removes the record's rox claims and view PVs (see deleteScope:
+// another namespace's own promote of the hash, and what is minted over
+// it, is left), and hands the record's retained primary PV (the backing
+// volume, provisioned for a claim in ns) back to its provisioner by
+// setting its reclaim policy to Delete.
 //
 // The primary is the PV a view names in nvsnap.io/source-pv, checked
 // against the view's CSI driver and handle; a view minted before that
@@ -467,7 +470,7 @@ func isSharedView(pv *corev1.PersistentVolume) bool {
 //
 // Kubernetes does not know the views share the primary's volume, so the
 // primary is handed back only when the cleanup reported no error and no
-// view or rox claim of the hash is left in any namespace; otherwise the
+// view or rox claim of the record is left in any namespace; otherwise the
 // error (ErrSharedVolumeInUse when something is still there) makes the
 // caller keep its record and call Delete again. The primary is labelled
 // nvsnap.io/reclaim-pending before any view goes, so that later call
@@ -479,11 +482,18 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	p.applyDefaults()
 	short := ShortHash(hash)
 	roxName := sharedROXName(hash)
-	secName := secondaryPVName(hash)
 	log := p.Log.WithFields(logrus.Fields{"hash": short, "namespace": ns})
 
+	sc, err := p.scopeOf(ctx, hash, ns)
+	if err != nil {
+		return fmt.Errorf("shared-volume delete: %w", err)
+	}
+	if len(sc.foreign) > 0 {
+		log.WithField("promoted_in", strings.Join(sc.foreign, ",")).Info("hash also promoted in other namespaces; leaving their claims, views and volumes")
+	}
+
 	// The primaries before any view goes: the views name them.
-	primaries, err := p.primariesOf(ctx, hash, log)
+	primaries, err := p.primariesOf(ctx, hash, ns, sc, log)
 	if err != nil {
 		return fmt.Errorf("shared-volume delete: %w", err)
 	}
@@ -497,10 +507,7 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	if err := p.deletePVC(ctx, ns, roxName); err != nil {
 		errs = append(errs, fmt.Sprintf("rox %s: %v", roxName, err))
 	}
-	if err := p.deletePV(ctx, secName); err != nil {
-		errs = append(errs, fmt.Sprintf("secondary PV %s: %v", secName, err))
-	}
-	errs = append(errs, p.deleteNamespacedClaims(ctx, hash)...)
+	errs = append(errs, p.deleteScoped(ctx, sc)...)
 	if len(errs) > 0 {
 		// A view or claim it could not reach may still mount the primary.
 		return fmt.Errorf("shared-volume delete (primary kept): %s", strings.Join(errs, "; "))
@@ -510,17 +517,17 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 		// waits for a pod) may mount one this delete could not name:
 		// report it in use so the caller keeps the writer's volume, and
 		// the record, until a retry finds none.
-		views, err := p.viewsOf(ctx, hash)
+		after, err := p.scopeOf(ctx, hash, ns)
 		if err != nil {
 			return fmt.Errorf("shared-volume delete (primary kept): %w", err)
 		}
-		if len(views) > 0 {
-			return fmt.Errorf("%w: view PV %s of an undetermined primary kept until it is gone", ErrSharedVolumeInUse, views[0].Name)
+		if len(after.views) > 0 {
+			return fmt.Errorf("%w: view PV %s of an undetermined primary kept until it is gone", ErrSharedVolumeInUse, after.views[0].Name)
 		}
 		return nil
 	}
 
-	left, err := p.remnantsOf(ctx, hash, primaries)
+	left, err := p.remnantsOf(ctx, hash, ns, primaries)
 	if err != nil {
 		return fmt.Errorf("shared-volume delete (primary kept): %w", err)
 	}
@@ -541,6 +548,128 @@ func (p *SharedVolumePromoter) Delete(ctx context.Context, hash, ns string) erro
 	}
 	log.WithField("primary", strings.Join(primaries, ",")).Info("L2 shared volume handed back to its provisioner")
 	return nil
+}
+
+// deleteScope is what a delete of (hash, ns) may remove. The catalog
+// keeps one record per hash, but another namespace can hold its own
+// promote of the same hash (a capture of the same content there): its
+// rox claim, the promote's view when that namespace made it, the reader
+// views and claims minted over its primary, and the primary itself are
+// that promote's, never this record's.
+type deleteScope struct {
+	// views are the hash's view PVs this record owns: the promote's own
+	// when its claim is in ns, and minted views not over another
+	// namespace's primary.
+	views []corev1.PersistentVolume
+	// claims are rox claims in other namespaces minted over those views.
+	claims []types.NamespacedName
+	// clones are rox claims SnapshotClonePromoter.EnsureClaim cloned in
+	// other namespaces; removed only when no other namespace promoted the
+	// hash (a clone does not record which promote it was cloned from).
+	clones []types.NamespacedName
+	// foreign lists the other namespaces holding their own promote.
+	foreign []string
+}
+
+// pvClaimNS is the namespace of the claim pv is (or was) bound to.
+func pvClaimNS(pv *corev1.PersistentVolume) string {
+	if pv.Spec.ClaimRef == nil {
+		return ""
+	}
+	return pv.Spec.ClaimRef.Namespace
+}
+
+// scopeOf sorts the hash's views and rox claims into those of the record
+// in ns and those of another namespace's own promote.
+func (p *SharedVolumePromoter) scopeOf(ctx context.Context, hash, ns string) (deleteScope, error) {
+	var sc deleteScope
+	secName := secondaryPVName(hash)
+	foreign := map[string]bool{}
+	all, err := p.viewsOf(ctx, hash)
+	if err != nil {
+		return sc, err
+	}
+	own, exists := map[string]bool{}, map[string]bool{}
+	for i := range all {
+		v := &all[i]
+		exists[v.Name] = true
+		if v.Name == secName {
+			if o := pvClaimNS(v); o != "" && o != ns {
+				foreign[o] = true // that namespace's promote made it
+				continue
+			}
+		} else if src := v.Labels[labelSourcePV]; src != "" {
+			pv, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, src, metav1.GetOptions{})
+			switch {
+			case err == nil:
+				if o := pvClaimNS(pv); o != "" && o != ns {
+					continue // minted over another namespace's primary
+				}
+			case !apierrors.IsNotFound(err):
+				return sc, fmt.Errorf("get primary PV %s of view %s: %w", src, v.Name, err)
+			}
+		}
+		own[v.Name] = true
+		sc.views = append(sc.views, *v)
+	}
+	pvcs, err := p.KubeClient.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: labelHashShort + "=" + ShortHash(hash)})
+	if err != nil {
+		return sc, fmt.Errorf("list rox claims: %w", err)
+	}
+	for i := range pvcs.Items {
+		c := &pvcs.Items[i]
+		if c.Name != sharedROXName(hash) || c.Namespace == ns {
+			continue
+		}
+		id := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
+		switch {
+		case own[c.Spec.VolumeName]:
+			sc.claims = append(sc.claims, id)
+		case c.Labels[labelNamespace] == c.Namespace:
+			sc.clones = append(sc.clones, id)
+		case strings.HasPrefix(c.Spec.VolumeName, secName+"-"):
+			if !exists[c.Spec.VolumeName] {
+				// its view is already gone: nothing but the claim is left
+				sc.claims = append(sc.claims, id)
+			}
+			// else a reader view minted over another namespace's primary
+		default:
+			foreign[c.Namespace] = true // that namespace's own promote
+		}
+	}
+	for n := range foreign {
+		sc.foreign = append(sc.foreign, n)
+	}
+	sort.Strings(sc.foreign)
+	if len(sc.foreign) == 0 {
+		sc.claims = append(sc.claims, sc.clones...)
+	}
+	return sc, nil
+}
+
+// PromotedElsewhere returns the namespaces other than ns that hold their
+// own promote of hash. A delete of the record in ns leaves what they use;
+// nvsnap-server consults it before handing back clone volumes.
+func (p *SharedVolumePromoter) PromotedElsewhere(ctx context.Context, hash, ns string) ([]string, error) {
+	p.applyDefaults()
+	sc, err := p.scopeOf(ctx, hash, ns)
+	return sc.foreign, err
+}
+
+// deleteScoped removes the scope's claims, then its views.
+func (p *SharedVolumePromoter) deleteScoped(ctx context.Context, sc deleteScope) []string {
+	var errs []string
+	for _, c := range sc.claims {
+		if err := p.deletePVC(ctx, c.Namespace, c.Name); err != nil {
+			errs = append(errs, fmt.Sprintf("rox %s/%s: %v", c.Namespace, c.Name, err))
+		}
+	}
+	for i := range sc.views {
+		if err := p.deletePV(ctx, sc.views[i].Name); err != nil {
+			errs = append(errs, fmt.Sprintf("view PV %s: %v", sc.views[i].Name, err))
+		}
+	}
+	return errs
 }
 
 // viewsOf returns the hash's view PVs: the promote's own and every view
@@ -569,28 +698,41 @@ func (p *SharedVolumePromoter) viewsOf(ctx context.Context, hash string) ([]core
 	return out, nil
 }
 
-// primariesOf returns the primary PVs of the hash's views, plus any an
-// earlier, unfinished delete of the hash labelled reclaim-pending.
-func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash string, log logrus.FieldLogger) ([]string, error) {
-	views, err := p.viewsOf(ctx, hash)
-	if err != nil {
-		return nil, err
-	}
+// primariesOf returns the primary PVs of the record's views, plus any an
+// earlier, unfinished delete of the hash labelled reclaim-pending. Only a
+// primary provisioned for a claim in ns is the record's: another
+// namespace's (or one whose claim is unknown) is left Retain.
+func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash, ns string, sc deleteScope, log logrus.FieldLogger) ([]string, error) {
 	var out []string
 	seen := map[string]bool{}
-	add := func(name string) {
-		if name != "" && !seen[name] {
-			seen[name] = true
-			out = append(out, name)
+	add := func(pv *corev1.PersistentVolume) {
+		if pv == nil || seen[pv.Name] {
+			return
 		}
+		seen[pv.Name] = true
+		if o := pvClaimNS(pv); o != ns {
+			log.WithFields(logrus.Fields{"primary": pv.Name, "claim_namespace": o}).Warn("primary not provisioned for this record's namespace; leaving it Retain")
+			return
+		}
+		out = append(out, pv.Name)
 	}
 	var all []corev1.PersistentVolume // listed once, for views without labelSourcePV
-	for i := range views {
-		name, err := p.primaryOfView(ctx, &views[i], &all, log)
+	for i := range sc.views {
+		name, err := p.primaryOfView(ctx, &sc.views[i], &all, log)
 		if err != nil {
 			return nil, err
 		}
-		add(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		pv, err := p.KubeClient.CoreV1().PersistentVolumes().Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get primary PV %s: %w", name, err)
+		}
+		add(pv)
 	}
 	pending, err := p.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: labelReclaimPending + "=" + ShortHash(hash)})
 	if err != nil {
@@ -598,7 +740,7 @@ func (p *SharedVolumePromoter) primariesOf(ctx context.Context, hash string, log
 	}
 	for i := range pending.Items {
 		if !isSharedView(&pending.Items[i]) {
-			add(pending.Items[i].Name)
+			add(&pending.Items[i])
 		}
 	}
 	return out, nil
@@ -706,29 +848,27 @@ func (p *SharedVolumePromoter) markReclaimPending(ctx context.Context, name, sho
 }
 
 // remnantsOf lists what still shares the primaries' volume: the hash's
-// rox claims in any namespace, its view PVs, and any other view minted
-// from one of the primaries. Objects whose deletion is pending count:
-// a pod still mounts them.
-func (p *SharedVolumePromoter) remnantsOf(ctx context.Context, hash string, primaries []string) ([]string, error) {
+// rox claim in ns, the record's views and the claims minted over them,
+// and any other view minted from one of the primaries. Objects whose
+// deletion is pending count: a pod still mounts them.
+func (p *SharedVolumePromoter) remnantsOf(ctx context.Context, hash, ns string, primaries []string) ([]string, error) {
 	var left []string
-	sel := labelHashShort + "=" + ShortHash(hash)
-	pvcs, err := p.KubeClient.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: sel})
-	if err != nil {
-		return nil, fmt.Errorf("list rox claims: %w", err)
+	if _, err := p.KubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, sharedROXName(hash), metav1.GetOptions{}); err == nil {
+		left = append(left, "claim "+ns+"/"+sharedROXName(hash))
+	} else if !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("get rox claim: %w", err)
 	}
-	for i := range pvcs.Items {
-		if c := &pvcs.Items[i]; c.Name == sharedROXName(hash) {
-			left = append(left, "claim "+c.Namespace+"/"+c.Name)
-		}
-	}
-	views, err := p.viewsOf(ctx, hash)
+	sc, err := p.scopeOf(ctx, hash, ns)
 	if err != nil {
 		return nil, err
 	}
+	for _, c := range sc.claims {
+		left = append(left, "claim "+c.Namespace+"/"+c.Name)
+	}
 	seen := map[string]bool{}
-	for i := range views {
-		seen[views[i].Name] = true
-		left = append(left, "view PV "+views[i].Name)
+	for i := range sc.views {
+		seen[sc.views[i].Name] = true
+		left = append(left, "view PV "+sc.views[i].Name)
 	}
 	for _, primary := range primaries {
 		pvs, err := p.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: labelSourcePV + "=" + primary})
@@ -886,36 +1026,6 @@ func (p *SharedVolumePromoter) recheckNotReclaiming(ctx context.Context, primary
 		return fmt.Errorf("%w; removing the view minted over it failed: %s", why, strings.Join(undo, "; "))
 	}
 	return why
-}
-
-// deleteNamespacedClaims removes every rox claim and per-namespace
-// secondary PV minted by EnsureClaim for hash.
-func (p *SharedVolumePromoter) deleteNamespacedClaims(ctx context.Context, hash string) []string {
-	var errs []string
-	sel := labelHashShort + "=" + ShortHash(hash)
-	if pvcs, err := p.KubeClient.CoreV1().PersistentVolumeClaims("").List(ctx, metav1.ListOptions{LabelSelector: sel}); err == nil {
-		for i := range pvcs.Items {
-			c := &pvcs.Items[i]
-			if c.Name != sharedROXName(hash) {
-				continue
-			}
-			if derr := p.deletePVC(ctx, c.Namespace, c.Name); derr != nil {
-				errs = append(errs, fmt.Sprintf("rox %s/%s: %v", c.Namespace, c.Name, derr))
-			}
-		}
-	} else {
-		errs = append(errs, fmt.Sprintf("list rox claims: %v", err))
-	}
-	if pvs, err := p.KubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{LabelSelector: sel}); err == nil {
-		for i := range pvs.Items {
-			if derr := p.deletePV(ctx, pvs.Items[i].Name); derr != nil {
-				errs = append(errs, fmt.Sprintf("secondary PV %s: %v", pvs.Items[i].Name, derr))
-			}
-		}
-	} else {
-		errs = append(errs, fmt.Sprintf("list secondary PVs: %v", err))
-	}
-	return errs
 }
 
 // MintReadOnly exposes the write-once model volume (a writer claim that

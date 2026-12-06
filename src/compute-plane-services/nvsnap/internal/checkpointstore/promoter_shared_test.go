@@ -70,6 +70,7 @@ func sharedFixture(hash, ns string) *fake.Clientset {
 			PersistentVolumeSource: corev1.PersistentVolumeSource{
 				CSI: &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "nvmesh-vol:proj:" + ns},
 			},
+			ClaimRef: &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: ns, Name: writer.Name},
 		},
 	}
 	return fake.NewSimpleClientset(writer, primary)

@@ -25,6 +25,8 @@ import (
 
 const delHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
+// csiPV is a provisioned PV whose claim was the writer of delHash in
+// fn-efs (the namespace the EFS tests delete in).
 func csiPV(name, driver, handle string, labels map[string]string) *corev1.PersistentVolume {
 	return &corev1.PersistentVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
@@ -34,6 +36,7 @@ func csiPV(name, driver, handle string, labels map[string]string) *corev1.Persis
 			PersistentVolumeSource: corev1.PersistentVolumeSource{
 				CSI: &corev1.CSIPersistentVolumeSource{Driver: driver, VolumeHandle: handle},
 			},
+			ClaimRef: &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: "fn-efs", Name: "rwx-" + ShortHash(delHash)},
 		},
 		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased},
 	}
@@ -461,5 +464,66 @@ func TestSharedVolumeDelete_UnknownRecordedTransformReclaimsNothing(t *testing.T
 	}
 	if got := reclaimPolicy(t, kc, "pv-own"); got != corev1.PersistentVolumeReclaimRetain {
 		t.Errorf("primary reclaim=%s for a view with an unknown transform, want Retain", got)
+	}
+}
+
+// Another namespace promoted the same hash first, so the promote's view
+// and the reader views minted from it are over that namespace's primary.
+// Deleting the record here must leave all of it, and its primary Retain.
+func TestSharedVolumeDelete_LeavesAnotherNamespacesSharedPromote(t *testing.T) {
+	kc := sharedFixture(delHash, "other-ns")
+	p := sharedPromoter(kc)
+	ctx := context.Background()
+	if _, err := p.Promote(ctx, PromoteInput{Hash: delHash, Namespace: "other-ns", WriterPVCName: "rwx-" + ShortHash(delHash)}); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	if err := p.EnsureClaim(ctx, delHash, "fn-ns"); err != nil {
+		t.Fatalf("EnsureClaim: %v", err)
+	}
+	if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	for _, c := range []struct{ ns, name string }{{"other-ns", sharedROXName(delHash)}, {"fn-ns", sharedROXName(delHash)}} {
+		if _, err := kc.CoreV1().PersistentVolumeClaims(c.ns).Get(ctx, c.name, metav1.GetOptions{}); err != nil {
+			t.Errorf("claim %s/%s of the other namespace's promote deleted: %v", c.ns, c.name, err)
+		}
+	}
+	for _, v := range []string{secondaryPVName(delHash), namespacedSecondaryPVName(delHash, "fn-ns")} {
+		if _, err := kc.CoreV1().PersistentVolumes().Get(ctx, v, metav1.GetOptions{}); err != nil {
+			t.Errorf("view %s of the other namespace's promote deleted: %v", v, err)
+		}
+	}
+	pv, err := kc.CoreV1().PersistentVolumes().Get(ctx, "pv-primary", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain || pv.Labels[labelReclaimPending] != "" {
+		t.Errorf("other namespace's primary reclaim=%s pending=%q, want Retain and unmarked", pv.Spec.PersistentVolumeReclaimPolicy, pv.Labels[labelReclaimPending])
+	}
+}
+
+// The record's own promote is still freed in full while another
+// namespace holds its own promote of the hash: that one's claim stays.
+func TestSharedVolumeDelete_FreesOwnPromoteBesideAnotherNamespaces(t *testing.T) {
+	kc, p := promotedWithReader(t)
+	ctx := context.Background()
+	theirs := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: sharedROXName(delHash), Namespace: "other-ns", Labels: map[string]string{labelHashShort: ShortHash(delHash)}},
+		Spec:       corev1.PersistentVolumeClaimSpec{VolumeName: "pvc-their-clone"},
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("other-ns").Create(ctx, theirs, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Delete(ctx, delHash, "capture-ns"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got := reclaimPolicy(t, kc, "pv-primary"); got != corev1.PersistentVolumeReclaimDelete {
+		t.Errorf("own primary reclaim=%s, want Delete", got)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("fn-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("own reader claim in fn-ns survived (err=%v)", err)
+	}
+	if _, err := kc.CoreV1().PersistentVolumeClaims("other-ns").Get(ctx, sharedROXName(delHash), metav1.GetOptions{}); err != nil {
+		t.Errorf("other namespace's own claim deleted: %v", err)
 	}
 }

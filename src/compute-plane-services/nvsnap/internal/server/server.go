@@ -1411,11 +1411,23 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	// from the snapshot in other namespaces; each holds a provisioned
 	// volume under the same Retain class. Hand those back first, while
 	// the claims still name them; on a failure keep every claim.
-	if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
+	//
+	// Another namespace can hold its own promote of the hash (a capture of
+	// the same content there). Its claims, views and volumes are not this
+	// record's: the promoter leaves them, and the clones too, since a
+	// clone does not say which promote's snapshot it came from.
+	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
+	elsewhere, err := promoter.PromotedElsewhere(ctx, hash, namespace)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 promotes of %s: %v; claims kept for a retry", short, err))
 		return
 	}
-	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
+	if len(elsewhere) == 0 {
+		if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
+			return
+		}
+	}
 	if err := promoter.Delete(ctx, hash, namespace); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))
 		return

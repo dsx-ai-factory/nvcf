@@ -34,6 +34,8 @@ func promotedSharedFixture() *fake.Clientset {
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("96Gi")},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
 			PersistentVolumeSource:        corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "nvmesh-vol:proj:capture-ns"}},
+			// provisioned for the capture's writer claim
+			ClaimRef: &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: "capture-ns", Name: "rwx-" + ShortHash(xnsHash)},
 		},
 	}
 	sec := primary.DeepCopy()
