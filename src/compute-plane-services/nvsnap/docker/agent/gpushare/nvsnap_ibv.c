@@ -2085,6 +2085,16 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     rports = NULL, n_rports = 0;
     FILE *fp = path ? fopen(path, "re") : NULL;
     int ferr = fp ? 0 : path ? errno : ENOENT, bad = 0, nq = 0, ri;
+    /* With nothing to reconnect, this connect only publishes the table: an
+     * exchange it cannot open would publish an empty one, and connections
+     * NCCL makes after the restore would go out untranslated. It fails and
+     * keeps the last one. (A queue pair that wants a peer fails in
+     * peer_attr, which names it.) */
+    if (!fp && !want) {
+        snprintf(reply, n, "err cannot read the verbs exchange %s (%s): the peer table is kept", path ? path : "(none)",
+                 strerror(ferr));
+        bad = 1;
+    }
     /* One row a line. Other record types (fabric handles) share the file:
      * only the verbs rows are read (classified after leading blanks), and
      * one that does not parse exactly (row_parse) fails it. */

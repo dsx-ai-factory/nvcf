@@ -528,7 +528,8 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     table from its exchange. Before it does, every port in it must pass
     the key checks a reconnect applies (a count row, one from every
     process that sent queue pair rows, as many key rows as the counts);
-    otherwise the `remap` refuses.
+    otherwise the `remap` refuses. One whose exchange cannot be opened
+    refuses too, and keeps the last peer table.
   - **New numbers never collide with translated ones.** A queue pair or
     registration made after a restore keeps its real queue pair number or
     rkey as the one NCCL and its peers see. Peers translate the numbers

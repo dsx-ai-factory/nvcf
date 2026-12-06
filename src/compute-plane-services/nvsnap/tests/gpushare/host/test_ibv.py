@@ -958,13 +958,14 @@ int main(int argc, char **argv)
         printf("reg=%d distinct=%d real_ok=%d\n", m2 != NULL, m2 && m2->rkey != old, m2 && ((struct vmr *)m2)->real->rkey == m2->rkey);
         return 0;
     }
-    if (!strcmp(c, "initpair") || !strcmp(c, "initonly")) {
+    if (!strcmp(c, "initpair") || !strcmp(c, "initonly") || !strcmp(c, "initlost")) {
         /* qc and qd were both at INIT at the capture (NCCL had not connected
          * them): neither is in a peer's reconnect. After the restore NCCL
          * connects them itself, each with the other's number from before.
          * initonly: no connected queue pair at all on the port, so nothing
          * else puts its port and key rows in the exchange. */
-        up(strcmp(c, "initonly") ? 1 : 2);
+        int lost = !strcmp(c, "initlost");
+        up(strcmp(c, "initonly") && !lost ? 1 : 2);
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
         struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
@@ -977,7 +978,18 @@ int main(int argc, char **argv)
         ibv_query_gid(ctx, 1, 3, &gid);
         struct ibv_port_attr pa;
         (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
-        if (cycle()) return 1;
+        if (lost) {
+            /* initlost: initonly, and with NCCL's calls still held, a second
+             * remap whose exchange cannot be opened (nothing wants a peer):
+             * it must fail and keep the table the first one published. */
+            if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+            fake_move();
+            if (nvsnap_ibv_restore(rep, sizeof(rep))) return printf("restore: %s\n", rep), 1;
+            if (reconnect()) return 1;
+            int r = nvsnap_ibv_connect("/nonexistent/ibvmap", rep, sizeof(rep));
+            printf("lost_connect=%d\n", r);
+            nvsnap_ibv_open();
+        } else if (cycle()) return 1;
         int mod = 0;
         for (int i = 0; i < 2; i++) {
             struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
@@ -2099,6 +2111,16 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["modify"], "0", self.probe_stdout)
         self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
                          "with only INIT queue pairs at the capture, the exchange left out their port or key rows")
+
+    def test_unopenable_exchange_while_held_keeps_the_peer_table(self):
+        # Nothing wants a peer (only INIT queue pairs), NCCL's calls held:
+        # a remap that cannot open its exchange fails and keeps the table
+        # the last good one published, so NCCL's later connect translates.
+        out = self.probe("initlost")
+        self.assertNotEqual(out["lost_connect"], "0", "a remap with no exchange published an empty peer table as success")
+        self.assertEqual(out["modify"], "0", self.probe_stdout)
+        self.assertEqual((out["polled"], out["status"], out["landed"]), ("1", "0", "1"),
+                         "the peer table was dropped by a remap that could not open its exchange")
 
     def test_swapped_gid_indexes_translate_once(self):
         out = self.probe("gidswap")
