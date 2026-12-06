@@ -57,6 +57,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -110,6 +111,10 @@ var (
 	// the agent's own last keep-alive explains before it counts as
 	// another's keep-alive: etcd reports whole seconds.
 	identityTolerance = 2 * time.Second
+	// identityReadBackoff bounds the retries of a group record read the
+	// restore cannot decide without (identityBeforeRestore): about 3s in
+	// all, then the restore is refused.
+	identityReadBackoff = wait.Backoff{Steps: 5, Duration: 200 * time.Millisecond, Factor: 2, Jitter: 0.1}
 )
 
 // Identity decisions, the label values of
@@ -1455,13 +1460,18 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 	if key == "" {
 		return nil, nil
 	}
-	d, key, err := c.a.identityRecord(ctx, key)
+	// Whatever the flag, a checkpoint whose record cannot be read may hold
+	// an identity nothing would grant (with the flag off, a placeholder
+	// admitted while it was on): an error is retried, then refused (fail
+	// closed), never read as a record without an identity.
+	var d map[string]string
+	read := key
+	err := retry.OnError(identityReadBackoff, func(e error) bool { return !apierrors.IsNotFound(e) && ctx.Err() == nil }, func() error {
+		var rerr error
+		d, key, rerr = c.a.identityRecord(ctx, read)
+		return rerr
+	})
 	if err != nil {
-		if !c.a.identityEnabled() {
-			return nil, nil // the restore decides as it always has
-		}
-		// With the flag on, a checkpoint whose record cannot be read may
-		// hold an identity nothing would grant: refused (fail closed).
 		return nil, refuseIdentity(identityRefusedError, fmt.Errorf("read the group record: %w", err))
 	}
 	if c.a.identityEnabled() {

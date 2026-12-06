@@ -53,9 +53,12 @@ func idLog() *logrus.Entry {
 // fastIdentity shortens the restore side's timing for a test.
 func fastIdentity(t *testing.T) {
 	t.Helper()
-	p, s, h, tol := identityPoll, identityExpirySlack, identityHandoffFloor, identityTolerance
+	p, s, h, tol, rb := identityPoll, identityExpirySlack, identityHandoffFloor, identityTolerance, identityReadBackoff
 	identityPoll, identityExpirySlack, identityHandoffFloor, identityTolerance = 20*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, time.Second
-	t.Cleanup(func() { identityPoll, identityExpirySlack, identityHandoffFloor, identityTolerance = p, s, h, tol })
+	identityReadBackoff.Duration = time.Millisecond
+	t.Cleanup(func() {
+		identityPoll, identityExpirySlack, identityHandoffFloor, identityTolerance, identityReadBackoff = p, s, h, tol, rb
+	})
 }
 
 // useFakeEtcd makes every registry the identity restore opens f, and
@@ -3436,5 +3439,65 @@ func TestMarkRefusing_GonePodsMakeRoom(t *testing.T) {
 				t.Fatalf("refusals in progress %v; want only the new one", got)
 			}
 		})
+	}
+}
+
+// With the flag off, an unreadable record is not read as "no identity": a
+// transient read error is retried and the record it then shows decides (a
+// record with an identity is refused), and a read that keeps failing
+// refuses the restore (the pod starts cold), never restores without the
+// lease.
+func TestLoneRestore_FlagOffUnreadableRecordFailsClosed(t *testing.T) {
+	fastIdentity(t)
+	ctx := context.Background()
+	f := newFakeEtcd(t)
+	keys := f.dynamoWorkerKeys(idLease, idOldIP)
+	for _, tc := range []struct {
+		name     string
+		failures int32 // reads that fail before the record is served
+		decision string
+	}{
+		{"transient error, then the identity record", 2, identityRefusedDisabled},
+		{"error that persists", 1 << 30, identityRefusedError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opened, _ := useFakeEtcd(t, f)
+			rec := idRecord(t, keys, f)
+			kc := fake.NewSimpleClientset(rec)
+			var reads atomic.Int32
+			kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if reads.Add(1) <= tc.failures {
+					return true, nil, apierrors.NewServiceUnavailable("api down")
+				}
+				return false, nil, nil
+			})
+			c := idAgent(kc, false).criuRestorer()
+			k, _, err := c.loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
+			if k != nil || !errors.Is(err, errIdentityRefused) {
+				t.Fatalf("keeper %v err %v: the restore went ahead without reading the record", k, err)
+			}
+			if got := identityDecision(err); got != tc.decision {
+				t.Errorf("decision %q, want %q", got, tc.decision)
+			}
+			if opened.Load() != 0 {
+				t.Errorf("registry opened %d times with the flag off", opened.Load())
+			}
+		})
+	}
+	// A record without an identity, read after a transient error, restores
+	// as it always did.
+	plain := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k0"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "c0"}}
+	kc := fake.NewSimpleClientset(plain)
+	var reads atomic.Int32
+	kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if reads.Add(1) == 1 {
+			return true, nil, apierrors.NewServiceUnavailable("api down")
+		}
+		return false, nil, nil
+	})
+	k, _, err := idAgent(kc, false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, "k0", "shared", "w-new", "w-new-uid", "c0", idLog())
+	if k != nil || err != nil {
+		t.Fatalf("a record without an identity: keeper %v err %v", k, err)
 	}
 }
