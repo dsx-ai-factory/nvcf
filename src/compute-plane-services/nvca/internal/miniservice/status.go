@@ -375,6 +375,7 @@ func (r *Reconciler) doStatusAggressive(
 			log.Error(err, "Errors were encountered while checking object status")
 		}
 	case statuses.AnyPending():
+		r.restartPendingTimerAfterCaptureHold(ms, v1alpha1.MiniServiceConditionObjectsHealthy)
 		healthyCond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionObjectsHealthy)
 		if healthyCond != nil && healthyCond.Status != metav1.ConditionTrue &&
 			healthyCond.LastTransitionTime.Add(r.K8sTimeConfig.MaxRunningTimeout).Before(r.now()) {
@@ -567,6 +568,7 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		}
 	}
 
+	r.restartPendingTimerAfterCaptureHold(ms, v1alpha1.MiniServiceConditionWorkersHealthy)
 	workersHealthyCond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
 	workerStatusMsg := writeObjectStatuses(ctx, r.Client.Scheme(), []ObjectStatus{utilsStatus}, nil)
 

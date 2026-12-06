@@ -197,3 +197,96 @@ func TestDoStatus_NvSnapCaptureInProgressGate(t *testing.T) {
 		}
 	}
 }
+
+// TestDoStatus_PendingTimeoutAfterCaptureHold checks that time spent held by a capture does not count toward the
+// pending-readiness timeout: when readiness is lost right after a long hold, the instance keeps waiting instead of
+// failing at once. A condition already pending for longer than MaxRunningTimeout still times out.
+func TestDoStatus_PendingTimeoutAfterCaptureHold(t *testing.T) {
+	const ns = "test-nvsnap-hold-timeout-ns"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	timeCfg := (&nvcak8sutil.TimeConfig{}).Complete()
+	longAgo := now.Add(-2 * timeCfg.MaxRunningTimeout)
+
+	notReadyPod := readyUtilsPod(ns, now.Add(-time.Minute))
+	notReadyPod.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+		{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
+		{Type: corev1.ContainersReady, Status: corev1.ConditionFalse},
+		{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+	}
+	notReadyPod.Status.ContainerStatuses[0].Ready = false
+
+	for _, path := range []struct {
+		name           string
+		workloadConfig *v1alpha1.WorkloadConfig
+		condType       string
+	}{
+		{name: "aggressive", condType: v1alpha1.MiniServiceConditionObjectsHealthy},
+		{name: "byWorkerReadiness", condType: v1alpha1.MiniServiceConditionWorkersHealthy,
+			workloadConfig: &v1alpha1.WorkloadConfig{
+				FeatureFlags: map[string]bool{featureflag.StatusByWorkerReadiness: true},
+			}},
+	} {
+		for _, tt := range []struct {
+			name         string
+			priorReason  string
+			wantTerminal bool
+		}{
+			{name: "readiness lost after capture hold keeps waiting",
+				priorReason: v1alpha1.MiniServiceStatusReasonCaptureInProgress},
+			{name: "pending past MaxRunningTimeout still times out",
+				priorReason: v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, wantTerminal: true},
+		} {
+			t.Run(path.name+"/"+tt.name, func(t *testing.T) {
+				ctx := newTestContext()
+				ms := &v1alpha1.MiniService{
+					ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-hold-ms", UID: "nvsnap-hold-uid"},
+					Spec: v1alpha1.MiniServiceSpec{
+						Namespace:       ns,
+						ICMSRequestName: "nvsnap-hold-icms",
+						WorkloadConfig:  path.workloadConfig,
+					},
+					Status: v1alpha1.MiniServiceStatus{
+						Phase: v1alpha1.MiniServiceStarting,
+						Conditions: []metav1.Condition{{
+							Type:               path.condType,
+							Status:             metav1.ConditionFalse,
+							Reason:             tt.priorReason,
+							LastTransitionTime: metav1.NewTime(longAgo),
+						}},
+					},
+				}
+				icmsReq := &nvcav2beta1.ICMSRequest{
+					ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-hold-icms", Namespace: "nvcf-backend"},
+					Spec:       nvcav2beta1.ICMSRequestSpec{Action: common.RequestICMSInstances},
+				}
+				c, _ := newFakeClient(mgrScheme, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}, notReadyPod)
+
+				cache := chartcache.New(t.TempDir())
+				require.NoError(t, cache.Start(ctx))
+				r := &Reconciler{
+					ControllerOptions:     ControllerOptions{K8sTimeConfig: timeCfg},
+					Client:                c,
+					Decoder:               serializer.NewCodecFactory(mgrScheme).UniversalDeserializer(),
+					chartCache:            cache,
+					newPermissionsChecker: newFakePermissionsChecker,
+					now:                   func() time.Time { return now },
+				}
+				require.NoError(t, r.saveRenderedData(ctx, ms, []byte("[]")))
+
+				_, err := r.doStatus(ctx, ms, icmsReq)
+				cond := meta.FindStatusCondition(ms.Status.Conditions, path.condType)
+				require.NotNil(t, cond)
+				if tt.wantTerminal {
+					require.Error(t, err)
+					assert.Equal(t, v1alpha1.MiniServiceStatusReasonPendingTimeout, cond.Reason)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+				assert.Equal(t, now, cond.LastTransitionTime.Time.UTC())
+				assert.Equal(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+			})
+		}
+	}
+}

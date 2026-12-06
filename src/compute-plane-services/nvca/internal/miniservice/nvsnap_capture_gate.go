@@ -23,6 +23,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -74,4 +76,16 @@ func (r *Reconciler) nvsnapCaptureHold(ctx context.Context, ms *v1alpha1.MiniSer
 	case nvsnap.CaptureNotInProgress:
 	}
 	return "", false
+}
+
+// restartPendingTimerAfterCaptureHold restarts the pending-timeout interval of condType when readiness is lost right
+// after a capture hold. A hold keeps the condition False, and SetStatusCondition keeps LastTransitionTime while the
+// status stays False, so without this the time spent held would count toward MaxRunningTimeout and a brief readiness
+// loss after a long hold would fail the instance at once.
+func (r *Reconciler) restartPendingTimerAfterCaptureHold(ms *v1alpha1.MiniService, condType string) {
+	cond := meta.FindStatusCondition(ms.Status.Conditions, condType)
+	if cond != nil && cond.Status == metav1.ConditionFalse &&
+		cond.Reason == v1alpha1.MiniServiceStatusReasonCaptureInProgress {
+		cond.LastTransitionTime = metav1.NewTime(r.now())
+	}
 }

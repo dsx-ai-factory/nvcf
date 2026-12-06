@@ -31,7 +31,8 @@ func TestEvaluateCaptureInProgress(t *testing.T) {
 		{name: "fresh marker", annotations: map[string]string{CaptureInProgressAnnotation: ts(-5 * time.Minute)},
 			want: CaptureInProgress},
 		{name: "fresh marker with fractional seconds", annotations: map[string]string{
-			CaptureInProgressAnnotation: now.Add(-time.Minute).Format(time.RFC3339Nano)}, want: CaptureInProgress},
+			CaptureInProgressAnnotation: now.Add(-time.Minute + 123*time.Millisecond).Format(time.RFC3339Nano)},
+			want: CaptureInProgress},
 		{name: "marker exactly at the bound", annotations: map[string]string{CaptureInProgressAnnotation: ts(-maxAge)},
 			want: CaptureInProgress},
 		{name: "stale marker", annotations: map[string]string{CaptureInProgressAnnotation: ts(-maxAge - time.Second)},
