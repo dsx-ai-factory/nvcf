@@ -2272,6 +2272,10 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
+    /* The app's references to old are now to nh (its values stand for nh,
+     * below): counted for nh, so "plan" sees what the app still holds. */
+    struct href *hr = href_of(old);
+    if (hr) hr->h = nh;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
     /* The app's values for old now stand for nh; unless only retained
@@ -4255,6 +4259,9 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             break;
         }
         x->nh = nh;
+        /* The app held a reference, which "release" dropped for it: its
+         * value now stands for nh (see swaps), a reference it releases. */
+        if (!x->app_rel) PUSH(hrefs, ((struct href){ nh, 1 }));
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;

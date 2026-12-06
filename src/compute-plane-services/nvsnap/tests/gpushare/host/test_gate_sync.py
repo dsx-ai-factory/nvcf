@@ -125,6 +125,9 @@ CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long
 { (void)l; (void)va; *f = 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
 CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+/* What replace_alloc needs besides the mapping calls. */
+CUresult cuMemcpyDtoD_v2(unsigned long long d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+CUresult cuMemAddressFree(unsigned long long va, size_t n) { (void)va; (void)n; return 0; }
 /* What alloc_sync needs to back a cuMemAlloc of 2 MiB or more with cuMem. */
 CUresult cuCtxGetDevice(int *d) { *d = 0; return 0; }
 CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
@@ -245,6 +248,29 @@ static void cycle(void)
 _Static_assert(offsetof(CUmemAllocationProp, location.type) == 2 * sizeof(int) &&
                CU_MEM_LOCATION_TYPE_DEVICE == 1 && sizeof(CUmemAllocationProp) >= 4 * sizeof(int),
                "the stub cuMemGetAllocationPropertiesFromHandle writes the first 4 ints, location.type at int 2");
+/* This process's Python, as do_py finds it (dlsym RTLD_DEFAULT: the probe
+ * is linked -rdynamic), on only for "ctl_wired". The code it runs retains
+ * a handle through the wrapper, as UCX's memory registration does when
+ * NIXL resumes on the control thread. */
+static int py_on, py_retained;
+int Py_IsInitialized(void) { return py_on; }
+int PyGILState_Ensure(void) { return 0; }
+void PyGILState_Release(int g) { (void)g; }
+int PyRun_SimpleString(const char *code)
+{
+    (void)code;
+    CUmemGenericAllocationHandle h = 0;
+    (void)w_retain(&h, (void *)0x200000);
+    __atomic_store_n(&py_retained, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
+static void *nixl_resume(void *arg)
+{
+    char rep[256] = "";
+    (void)arg;
+    request(getpid(), "nixl resume", -1, rep, sizeof(rep), NULL);
+    return NULL;
+}
 /* A wrapped call on the control thread: it opens the gates, so it must
  * never wait at one (*arg set once it returned). */
 static void *ctl_retainer(void *arg)
@@ -734,6 +760,65 @@ int main(int argc, char **argv)
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "ctl_wired")) {
+        /* The same through the production call site: the control thread
+         * (ctl_main, started by start_ctl) serves "nixl resume" while the
+         * memory gate is held, and the Python it runs retains a handle.
+         * That retain must go through; an app thread's still waits. */
+        py_on = 1;
+        start_ctl();
+        mgate.closed = 1;
+        pthread_t app, req;
+        pthread_create(&app, NULL, retainer, NULL);
+        wait_waiting(&mgate, 1);
+        pthread_create(&req, NULL, nixl_resume, NULL);
+        for (int i = 0; i < 3000 && !__atomic_load_n(&py_retained, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        printf("ctl_passed=%d\n", __atomic_load_n(&py_retained, __ATOMIC_SEQ_CST));
+        pthread_mutex_lock(&gate_mu);
+        int w = mgate.waiting;
+        pthread_mutex_unlock(&gate_mu);
+        printf("app_waiting=%d\n", w);
+        gate_open();
+        pthread_join(app, NULL);
+        pthread_join(req, NULL);
+        return 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "plan_reload")) {
+        /* A shared allocation "release" saved and "load" re-created for
+         * the app (it had not released its handle): its value now stands
+         * for the new handle, one reference the app holds. A retain after
+         * that is a second: "release" drops one, so plan must not count it. */
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        const CUdeviceptr va = 0x58000000ULL;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0, rh = 0;
+        if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=1\n"); return 3; }
+        pthread_mutex_lock(&mu);
+        xreg_id(va, 0);  /* exported */
+        pthread_mutex_unlock(&mu);
+        if (!strncmp(argv[2], "replaced", 8)) {
+            /* Not reloaded: replaced after a restore (replace_alloc), its
+             * contents moved to a new allocation the app's values stand
+             * for. The app's references move with them. */
+            if (!strcmp(argv[2], "replaced_retained") && w_retain(&rh, (void *)(uintptr_t)va)) {
+                printf("setup_failed=2\n"); return 3;
+            }
+            pthread_mutex_lock(&mu);
+            CUresult r = replace_alloc(n_lmaps - 1);
+            pthread_mutex_unlock(&mu);
+            if (r) { printf("setup_failed=replace %d\n", r); return 3; }
+        } else {
+            cycle();
+        }
+        if (!strcmp(argv[2], "retained") && w_retain(&rh, (void *)(uintptr_t)va)) { printf("setup_failed=2\n"); return 3; }
+        char rep[64];
+        unsigned long long b = 0;
+        do_plan(rep, sizeof(rep));
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "lookup")) {
         /* cuGetProcAddress returns a function no exported name has: the
          * wrapper is the one of the version and stream asked for. CUDA 13
@@ -781,7 +866,7 @@ class GateSync(unittest.TestCase):
                 f.write(text)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(cls.tmp, "libcuda.so.1"),
                         os.path.join(cls.tmp, "stub.c")], check=True)
-        subprocess.run(["gcc", "-O2", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(cls.tmp, "probe"),
+        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(cls.tmp, "probe"),
                         os.path.join(cls.tmp, "probe.c"), os.path.join(cls.tmp, "libcuda.so.1"),
                         "-Wl,-rpath," + cls.tmp, "-ldl", "-lpthread"], check=True)
 
@@ -962,6 +1047,27 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["app_waiting"], "1", "an app thread's call passed the held memory gate: " + repr(out))
         self.assertEqual(out["inflight_held"], "0", out)  # the control thread's call returned and exited the gate
         self.assertEqual(out["inflight_after"], "0", out)
+
+    def test_control_thread_marker_is_set_by_ctl_main(self):
+        # Wiring: through start_ctl/ctl_main and a real command ("nixl
+        # resume"), not a thread that sets the marker itself.
+        out = self.probe("ctl_wired")
+        self.assertEqual(out.get("ctl_passed"), "1",
+                         "a wrapped call made while ctl_main serves a command waited at the memory gate: " + repr(out))
+        self.assertEqual(out.get("app_waiting"), "1", "an app thread's call passed the held memory gate: " + repr(out))
+
+    def test_plan_counts_a_retain_of_a_reloaded_shared_allocation(self):
+        # After a release/load cycle the app holds the re-created handle;
+        # retained once more, "release" leaves it resident.
+        self.assertEqual(self.probe("plan_reload", case="retained").get("plan"), "0",
+                         "plan credited a reloaded shared allocation the app retained again")
+        self.assertEqual(self.probe("plan_reload", case="held").get("plan"), str(2 << 20),
+                         "plan no longer credits a reloaded shared allocation release frees")
+        # The same after replace_alloc moved the allocation (restore path).
+        self.assertEqual(self.probe("plan_reload", case="replaced_retained").get("plan"), "0",
+                         "plan credited a replaced shared allocation the app still holds a retain of")
+        self.assertEqual(self.probe("plan_reload", case="replaced").get("plan"), str(2 << 20),
+                         "plan no longer credits a replaced shared allocation release frees")
 
     def test_lookup_gets_the_wrapper_of_the_version_asked_for(self):
         out = self.probe("lookup")
