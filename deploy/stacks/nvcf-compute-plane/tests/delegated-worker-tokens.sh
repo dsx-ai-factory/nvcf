@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# security.delegatedWorkerTokens.enabled adds the DelegatedWorkerTokens NVCA feature gate, and only then.
+# security.delegatedWorkerTokens.enabled or a utils HA mode (preferred or enforced) adds the DelegatedWorkerTokens NVCA
+# feature gate, and only then.
 
 set -euo pipefail
 
@@ -74,5 +75,26 @@ printf '%s\n' \
 render_values "${opt_out_values}" --state-values-file "${opt_out_file}"
 test "$(has_gate "${opt_out_values}" DelegatedWorkerTokens)" = "false" ||
   fail "-DelegatedWorkerTokens in featureGateValues did not opt out"
+
+test "$(yq -r '.agent.utilsHAMode // ""' "${default_values}")" = "" ||
+  fail "agent.utilsHAMode must be left to the chart default unless set"
+
+for mode in preferred enforced; do
+  ha_values="${work_dir}/ha-${mode}-values.yaml"
+  render_values "${ha_values}" --state-values-set "global.nvcaOperator.agent.utilsHAMode=${mode}"
+  test "$(has_gate "${ha_values}" DelegatedWorkerTokens)" = "true" ||
+    fail "utilsHAMode=${mode} did not add the DelegatedWorkerTokens gate"
+  test "$(yq -r '.agent.utilsHAMode' "${ha_values}")" = "${mode}" ||
+    fail "utilsHAMode=${mode} was not passed to the nvca-operator chart"
+done
+
+ha_none_values="${work_dir}/ha-none-values.yaml"
+render_values "${ha_none_values}" --state-values-set global.nvcaOperator.agent.utilsHAMode=none
+test "$(has_gate "${ha_none_values}" DelegatedWorkerTokens)" = "false" ||
+  fail "utilsHAMode=none must not add the DelegatedWorkerTokens gate"
+
+if render_values "${work_dir}/ha-bad-values.yaml" --state-values-set global.nvcaOperator.agent.utilsHAMode=always 2>/dev/null; then
+  fail "an unknown utilsHAMode must fail the render"
+fi
 
 echo "delegated-worker-tokens: all checks passed"

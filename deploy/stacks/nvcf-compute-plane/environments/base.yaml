@@ -149,6 +149,15 @@ global:
       # function pods created after the change receive it.
       # functionEnvOverrides:
       #   PYLON_READINESS_GATE: "false"
+      # Utils HA mode for Helm functions: none (one utils pod per instance),
+      # preferred (two utils replicas, on separate nodes when possible) or
+      # enforced (two utils replicas that never share a node). preferred and
+      # enforced also turn on delegated worker tokens on this compute plane
+      # (the DelegatedWorkerTokens gate), because each replica authenticates
+      # with its own token. The control plane must accept them: set
+      # security.delegatedWorkerTokens.enabled in the control-plane stack.
+      # Empty keeps the chart default, none. Applies to new instances only.
+      utilsHAMode: ""
 
   # =============================================================================
   # Node Selector / Toleration Overlays

@@ -160,6 +160,14 @@ helmDefaults:
 {{- $kaiSchedulerEnabled := dig "addons" "kaiScheduler" "enabled" false .Values }}
 {{- $dynamoOperatorEnabled := dig "addons" "dynamoOperator" "enabled" false .Values }}
 {{- $delegatedWorkerTokensEnabled := dig "security" "delegatedWorkerTokens" "enabled" false .Values }}
+{{- $utilsHAMode := dig "nvcaOperator" "agent" "utilsHAMode" "" .Values.global | toString | trim | lower }}
+{{- if not (has $utilsHAMode (list "" "none" "preferred" "enforced")) }}
+{{- fail (printf "global.nvcaOperator.agent.utilsHAMode must be none, preferred or enforced, got %q" $utilsHAMode) }}
+{{- end }}
+{{- /* Utils replicas authenticate with delegated worker tokens, so an HA mode turns them on for NVCA. */}}
+{{- if has $utilsHAMode (list "preferred" "enforced") }}
+{{- $delegatedWorkerTokensEnabled = true }}
+{{- end }}
 
 {{- /*
   Extra Kubernetes types owned by KAI Scheduler, Grove, and Dynamo. NVCA needs
@@ -424,6 +432,9 @@ releases:
           {{- fail (printf "global.nvcaOperator.agent.functionEnvOverrides.%v must be a string, number, or bool" $key) }}
           {{- end }}
           {{- $_ := set $functionEnvOverrides $key ($value | toString) }}
+          {{- end }}
+          {{- with $utilsHAMode }}
+          utilsHAMode: {{ . | quote }}
           {{- end }}
           {{- if $callbackCaPem }}
           {{- /* NVCA unquotes each launch env value, so a multi-line PEM must be
