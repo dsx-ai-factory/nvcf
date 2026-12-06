@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -142,16 +141,68 @@ func TestReleaseCaptureHoldOfAGonePodCountsNothing(t *testing.T) {
 	}
 }
 
-// A captured instance's held members end their holds as captured; a
-// member without the gate is not a hold.
-func TestObserveCapturedHolds(t *testing.T) {
-	before := holds(t, metrics.HoldCaptured)
-	a := held(stsRank("a", "0", "2", "rs-1", false), time.Now().Add(-2*time.Minute))
-	b := held(stsRank("b", "1", "2", "rs-1", false), time.Now().Add(-2*time.Minute))
-	plain := stsRank("plain", "0", "1", "rs-2", true)
-	observeCapturedHolds([]*corev1.Pod{a, b, &plain})
-	if got := holds(t, metrics.HoldCaptured); got != before+2 {
-		t.Errorf("capture_hold_seconds{outcome=captured} = %v observations, want %v", got, before+2)
+// A captured instance's held members end their holds as captured when
+// its outcome is committed; a member without the gate was not held.
+func TestCommitCapture_CapturedMembersEndTheirHolds(t *testing.T) {
+	c, _, members := capturedInstance(t)
+	ctx := context.Background()
+	if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+		d["state"], d["startedAt"] = criuGroupStateCapturing, "t0"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	members[0] = held(*members[0], time.Now().Add(-2*time.Minute))
+	before, harmBefore := holds(t, metrics.HoldCaptured), harm(t, metrics.HarmSourceReplaced)
+	data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn", "size": "2", "captures": "1",
+		"startedAt": "t0", "checkpoint.0": "c0", "checkpoint.1": "c1"}
+	published := false
+	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { published = true }, c.a.log.WithField("t", 1))
+	if !published {
+		t.Fatal("the capture was not published")
+	}
+	if got := holds(t, metrics.HoldCaptured); got != before+1 {
+		t.Errorf("capture_hold_seconds{outcome=captured} = %v observations, want %v (the one held member)", got, before+1)
+	}
+	if got := harm(t, metrics.HarmSourceReplaced); got != harmBefore {
+		t.Errorf("a published capture counted as harm: %v", got)
+	}
+}
+
+// A capture whose outcome another capture took over is not recorded, yet
+// its dump stopped the instance, whose pods are replaced cold: harm.
+func TestCommitCapture_UnrecordedCaptureIsHarm(t *testing.T) {
+	c, _, members := capturedInstance(t)
+	ctx := context.Background()
+	if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+		d["startedAt"] = "t1"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := harm(t, metrics.HarmSourceReplaced)
+	data := map[string]string{"state": criuGroupStateVerifying, "startedAt": "t0"}
+	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { t.Error("published") }, c.a.log.WithField("t", 1))
+	if got := harm(t, metrics.HarmSourceReplaced); got != before+1 {
+		t.Errorf("harm_events_total{kind=source_replaced} = %v, want %v", got, before+1)
+	}
+}
+
+// A held pod already being deleted (a captured member) ends its hold with
+// its deletion: its release is not counted as released.
+func TestReleaseCaptureHoldOfADeletingPodCountsNothing(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	p := held(stsRank("going", "0", "1", "rs-1", false), time.Now().Add(-time.Minute))
+	now := metav1.Now()
+	p.DeletionTimestamp, p.Finalizers = &now, []string{"test/keep"}
+	createPods(t, kc, p)
+	stale := p.DeepCopy()
+	stale.DeletionTimestamp = nil // read before the delete
+	before := holds(t, metrics.HoldReleased)
+	c.releaseCaptureHold(ctx, stale, "CaptureSettled", "test")
+	if got := holds(t, metrics.HoldReleased); got != before {
+		t.Errorf("the release of a pod being deleted was counted: %v, want %v", got, before)
 	}
 }
 

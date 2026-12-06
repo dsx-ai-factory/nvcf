@@ -169,8 +169,9 @@ An instance deleted and restored again within 6 min each time (a test loop) neve
   `gpushare-failed`), so it is no longer captured.
 - `source_replaced`: a failed capture left its running instance stopped, suspended or network-locked, and its pods were
   deleted to start again, cold. The instance served nothing until they did.
-- `hold_expired`: a pod held out of service for a capture was released at the hold limit (66 min after it became Ready,
-  or 65 min after its capture started), not by a capture or a decision.
+- `hold_expired`: a pod held out of service for a capture was released at the hold limit (66 min after its containers
+  became Ready, or 65 min after its capture started), not by a capture or a decision. A held pod is not Ready (the
+  hold is a readiness gate) while its containers are.
 
 **Check:** the agents' logs for the event: the `nvsnap capture summary` line with outcome `gpushare-failed`;
 `grep 'the instance was stopped for it; replacing its pods'`; `grep 'held longer than any capture takes'`. Each names
@@ -190,7 +191,8 @@ before the agents were upgraded. `NvsnapHarm` cannot fire meanwhile.
 
 **Means:** over 6 h, the p99 time a warm pod was held out of service for a capture (`nvsnap_capture_hold_seconds`) is
 past the 66-minute hold limit: more than 1 % of holds end at the limit rather than by a capture or a decision. Each
-such pod was Ready but served nothing for over an hour.
+such pod's containers were Ready, but it served nothing for over an hour. Pods replaced because their capture failed
+are not in this histogram; they count as `NvsnapHarm` `source_replaced`.
 
 **Check:** the holds by outcome: `sum by (outcome) (increase(nvsnap_capture_hold_seconds_count[6h]))`; `expired` is
 the limit. A hold is released by the agent of the pod's node, or with its instance's leader: an agent that is down or

@@ -220,15 +220,20 @@ func (c *criuAutoRestorer) releaseCaptureHold(ctx context.Context, pod *corev1.P
 		return
 	}
 	log := c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name)
-	found, err := c.a.patchCaptureHoldFound(ctx, pod, corev1.ConditionTrue, reason, message)
+	patched, err := c.a.patchCaptureHoldFound(ctx, pod, corev1.ConditionTrue, reason, message)
 	if err != nil {
 		log.WithError(err).Warn("capture hold: cannot release the pod into service; tried again on its next event")
 		return
 	}
-	if !found {
+	if patched == nil {
 		return // gone: no hold of it is left to end
 	}
 	log.WithField("reason", reason).Info("capture hold: pod released into service")
+	if pod.DeletionTimestamp != nil || patched.DeletionTimestamp != nil {
+		// Its hold ended with its deletion: a captured member's is
+		// counted as captured (observeCapturedHolds), not again here.
+		return
+	}
 	if reason == holdExpiredReason {
 		metrics.ObserveCaptureHold(metrics.HoldExpired, heldWarm(pod))
 		metrics.CountHarm(metrics.HarmHoldExpired)
@@ -247,9 +252,9 @@ func (a *Agent) patchCaptureHold(ctx context.Context, pod *corev1.Pod, status co
 	return err
 }
 
-// patchCaptureHoldFound is patchCaptureHold, and reports whether the pod
-// was there to patch.
-func (a *Agent) patchCaptureHoldFound(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (bool, error) {
+// patchCaptureHoldFound is patchCaptureHold, and returns the pod as
+// patched: nil when it was gone.
+func (a *Agent) patchCaptureHoldFound(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
 	meta := map[string]any{}
 	if pod.ResourceVersion != "" {
 		meta["resourceVersion"] = pod.ResourceVersion
@@ -262,13 +267,16 @@ func (a *Agent) patchCaptureHoldFound(ctx context.Context, pod *corev1.Pod, stat
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}}}})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	_, err = a.kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status")
+	patched, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status")
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return nil, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return nil, err
+	}
+	return patched, nil
 }
 
 // captureHoldAdmits reports whether pod may be held out of service for its

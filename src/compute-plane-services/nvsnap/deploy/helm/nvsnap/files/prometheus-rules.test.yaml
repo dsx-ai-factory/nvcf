@@ -533,6 +533,8 @@ tests:
     values: 0+9x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3600"}
     values: 0+9x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3960"}
+    values: 0+9x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="4200"}
     values: 0+9x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="7200"}
@@ -542,6 +544,8 @@ tests:
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="60"}
     values: 0x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="3600"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="3960"}
     values: 0x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="4200"}
     values: 0+1x400
@@ -557,7 +561,7 @@ tests:
         severity: '<SRE: severity>'
         service: nvsnap
       exp_annotations:
-        summary: 'The p99 NvSnap capture hold over 6 hours is 1h 9m 0s, past the 66-minute limit.'
+        summary: 'The p99 NvSnap capture hold over 6 hours is 1h 9m 36s, past the 66-minute limit.'
         description: 'Warm pods are being held out of service for captures until the hold limit releases them, rather than by a capture or a decision.'
         runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapholdlong
 - name: holds that end by a capture or a decision keep NvsnapHoldLong quiet
@@ -586,6 +590,34 @@ tests:
     values: 0x400
   - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="expired",le="+Inf"}
     values: 0x400
+  alert_rule_test:
+  - eval_time: 390m
+    alertname: NvsnapHoldLong
+    exp_alerts: []
+- name: a CRIU capture counted by an agent that then restarted keeps NvsnapNoCapture24h quiet
+  interval: 10m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-b",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x100
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-a",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: 0 1 1 1 1 1 _x94
+  alert_rule_test:
+  - eval_time: 8h
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+- name: holds that all end just under the limit keep NvsnapHoldLong quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3600"}
+    values: 0x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="3960"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="4200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="7200"}
+    values: 0+10x400
+  - series: nvsnap_capture_hold_seconds_bucket{job="nvsnap-agent",pod="nvsnap-agent-a",outcome="released",le="+Inf"}
+    values: 0+10x400
   alert_rule_test:
   - eval_time: 390m
     alertname: NvsnapHoldLong

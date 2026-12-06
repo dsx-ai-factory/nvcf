@@ -28,7 +28,9 @@ bounded.
 - `first_sight.go`: creates a labelled series at zero and holds its first
   observation until Prometheus has scraped the zero.
 - `health.go`: harm events, refusals by reason, capture hold times and
-  records by state, every label a fixed enum seeded at zero at start.
+  records by state, every label a fixed enum. The counters and the hold
+  histogram are seeded at zero at start; the record gauge is exported only
+  by the inventory leader after a successful scan.
 
 ## Configuration
 

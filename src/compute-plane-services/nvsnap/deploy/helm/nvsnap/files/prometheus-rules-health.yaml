@@ -54,7 +54,8 @@ groups:
           runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapharmmetricmissing
       # A latency SLO: quiet on missing data. The hold limit is 66 minutes
       # (3960 s, internal/agent/capture_hold.go captureHoldLimit); the
-      # histogram has buckets at 4200 and 7200 so the quantile can pass it.
+      # histogram has buckets at 3960, 4200 and 7200 so the quantile can
+      # pass it, and holds under it stay under it.
       - alert: NvsnapHoldLong
         expr: histogram_quantile(0.99, sum by (le) (rate(nvsnap_capture_hold_seconds_bucket[6h]))) > 3960
         labels:
@@ -71,8 +72,10 @@ groups:
   - name: nvsnap.coverage
     rules:
       # Cold GPU pods started, yet no CRIU capture was made or verified in
-      # 24 hours, including when the capture counter has no such series at
-      # all. Refusals, failures and cachedir captures are not captures.
+      # 24 hours, including when the capture counter had no such series at
+      # all in that time. absent_over_time, not absent: a capture counted
+      # by an agent that has since restarted (its series gone stale) still
+      # counts. Refusals, failures and cachedir captures are not captures.
       - alert: NvsnapNoCapture24h
         expr: |-
           (sum(increase(nvsnap_pod_ready_seconds_count{method="cold"}[24h])) > 0)
@@ -80,7 +83,7 @@ groups:
           (
             (sum(increase(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h])) == 0)
             or on()
-            absent(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"})
+            absent_over_time(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h])
           )
         for: 30m
         labels:

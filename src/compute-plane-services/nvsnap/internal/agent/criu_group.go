@@ -1014,9 +1014,6 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithField("duration", time.Since(t0).Round(time.Second).String()).Info("CRIU group capture: recorded; the instance restores from it to verify it")
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
-	if err == nil {
-		observeCapturedHolds(members)
-	}
 	// A failed capture that stopped the instance replaces its pods.
 	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
 	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
@@ -1078,8 +1075,14 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	if data["state"] != criuGroupStateVerifying {
 		return
 	}
+	// Captured: the members' holds end as their pods go.
+	observeCapturedHolds(members)
 	if !written {
 		log.Warn("CRIU group capture: deleting the captured pods unlisted; their replacements start fresh")
+		if !replaceStopped {
+			// Stopped by a dump nothing restores from: replaced cold.
+			metrics.CountHarm(metrics.HarmSourceReplaced)
+		}
 		c.deleteInstance(ctx, "", "", members, log)
 		return
 	}

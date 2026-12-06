@@ -77,7 +77,7 @@ percentiles there.
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
 | `nvsnap_harm_events_total` | `kind` | Workloads nvsnap hurt: `gpushare_failed` (a pod never started under the GPU library), `source_replaced` (a failed capture's instance was replaced, cold), `hold_expired` (a pod held for a capture until the hold limit) |
 | `nvsnap_not_capturable_total` | `reason` | Configurations refused a capture: `rdma_outside_shim`, `mptcp`, `other` |
-| `nvsnap_capture_hold_seconds` | `outcome` | A warm pod held out of service for a capture, by how the hold ended: `captured`, `released`, `expired`. Buckets reach 4200 and 7200, past the 66-minute limit |
+| `nvsnap_capture_hold_seconds` | `outcome` | A warm pod held out of service for a capture, by how the hold ended: `captured`, `released`, `expired`, timed from its containers becoming Ready. Buckets add 3960 (the 66-minute limit), 4200 and 7200. Pods replaced because their capture failed are not counted (`source_replaced` harm) |
 | `nvsnap_group_records` | `state` | Records by state, every state exported (0 where none): `capturing`, `verifying`, `complete`, `failed`, `restore-failed`, `gpushare-failed`, `alias`, `abandoned`, `unknown`. Inventory leader only, after its first successful scan |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
@@ -110,9 +110,11 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 
 **Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and
 `nvsnap_capture_hold_seconds` take a fixed set of label values, and the agent exports every one at zero from its start
-(`internal/metrics/health.go`): no first-sight hold, and `absent()` means no agent exports them. A value outside the
-set is not exported (a refusal's text outside it counts as `other`). Per agent: 3 harm, 3 refusal and 3 × 25 hold
-series (22 finite buckets, `+Inf`, `_sum`, `_count`), 81 in all; `nvsnap_group_records` is 9 series, on the leader only. Their
+(`internal/metrics/health.go`), so `absent()` means no agent exports them; an event before an agent's first scrape is
+still held until a scrape has read the zero, as below. A value outside the set is not exported (a refusal's text
+outside it counts as `other`). Per agent: 3 harm, 3 refusal and 3 × 26 hold series (23 finite buckets, `+Inf`,
+`_sum`, `_count`), 84 in all. `nvsnap_group_records` is not seeded: 9 series, on the leader only, after its first
+successful scan. Their
 alerts are in `files/prometheus-rules-health.yaml`, off by default (`agent.metrics.prometheusRule.healthAlerts`).
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet

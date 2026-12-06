@@ -77,21 +77,6 @@ func TestRegisterAgentSeedsHealthSeriesAtZero(t *testing.T) {
 			t.Errorf("%s: %s values %v, want %v", name, want.label, v, sorted(want.values))
 		}
 	}
-	for _, k := range HarmKinds {
-		if v := value(t, HarmEvents, k); v != 0 {
-			t.Errorf("harm_events_total{kind=%q} = %v at start, want 0", k, v)
-		}
-	}
-	for _, r := range NotCapturableReasons {
-		if v := value(t, NotCapturable, r); v != 0 {
-			t.Errorf("not_capturable_total{reason=%q} = %v at start, want 0", r, v)
-		}
-	}
-	for _, o := range HoldOutcomes {
-		if n := samples(t, CaptureHoldSeconds, o); n != 0 {
-			t.Errorf("capture_hold_seconds{outcome=%q} has %d observations at start, want 0", o, n)
-		}
-	}
 	// The record gauge is exported by the inventory leader once its scan
 	// succeeds, not at start: NvsnapRecordsMissing fires on a leader whose
 	// scans never do.
@@ -100,15 +85,51 @@ func TestRegisterAgentSeedsHealthSeriesAtZero(t *testing.T) {
 	}
 }
 
-// A seeded counter counts its first event at once: no first-sight hold.
-func TestCountHarm(t *testing.T) {
-	prev := SetFirstSightHold(time.Hour)
-	defer SetFirstSightHold(prev)
+// Seeding creates every series at zero (on collectors of its own, so the
+// test does not depend on what other tests counted).
+func TestSeedHealthStartsAtZero(t *testing.T) {
+	harm, refused, hold := newHarmEvents(), newNotCapturable(), newCaptureHoldSeconds()
+	seedHealthInto(harm, refused, hold)
+	for _, c := range []struct {
+		vec    prometheus.Collector
+		values []string
+	}{{harm, HarmKinds}, {refused, NotCapturableReasons}, {hold, HoldOutcomes}} {
+		got := series(t, c.vec)
+		if len(got) != len(c.values) {
+			t.Errorf("%d series after seeding, want %d", len(got), len(c.values))
+		}
+		for vals, v := range got {
+			if v != 0 {
+				t.Errorf("series %v = %v after seeding, want 0", *vals, v)
+			}
+		}
+	}
+}
+
+// An event before the first scrape after an agent start (a hold released
+// while the agent catches up) is held until a scrape read the seeded zero:
+// applied at once, Prometheus would first see 1 and increase() would miss
+// it.
+func TestHealthEventsAreHeldOnFirstSight(t *testing.T) {
+	fs := newFakeSight(2 * time.Minute)
+	prev := sight
+	sight = fs.firstSight
+	defer func() { sight = prev }()
 	seedHealth()
-	before := value(t, HarmEvents, HarmSourceReplaced)
+	h0 := value(t, HarmEvents, HarmSourceReplaced)
+	r0 := value(t, NotCapturable, NotCapturableMPTCP)
+	o0 := samples(t, CaptureHoldSeconds, HoldExpired)
 	CountHarm(HarmSourceReplaced)
-	if got := value(t, HarmEvents, HarmSourceReplaced); got != before+1 {
-		t.Errorf("harm_events_total{kind=source_replaced} = %v, want %v", got, before+1)
+	CountNotCapturable("preflight: p: process 1 (x) holds MPTCP sockets (fd 3)")
+	ObserveCaptureHold(HoldExpired, time.Hour)
+	if value(t, HarmEvents, HarmSourceReplaced) != h0 || value(t, NotCapturable, NotCapturableMPTCP) != r0 ||
+		samples(t, CaptureHoldSeconds, HoldExpired) != o0 {
+		t.Fatal("an event was applied before any scrape read the zero")
+	}
+	fs.advance(2 * time.Minute)
+	if value(t, HarmEvents, HarmSourceReplaced) != h0+1 || value(t, NotCapturable, NotCapturableMPTCP) != r0+1 ||
+		samples(t, CaptureHoldSeconds, HoldExpired) != o0+1 {
+		t.Error("a held event was not applied after the hold")
 	}
 }
 
@@ -158,14 +179,15 @@ func TestCountNotCapturableStaysInEnum(t *testing.T) {
 
 // The hold histogram reaches past the 66-minute hold limit (3960 s), so
 // NvsnapHoldLong's p99 > 3960 can be true: the shared buckets end at 3600.
+// A bucket at the limit keeps holds under it below it.
 func TestCaptureHoldBucketsReachPastTheHoldLimit(t *testing.T) {
-	for _, b := range []float64{4200, 7200} {
+	for _, b := range []float64{3960, 4200, 7200} {
 		if !slices.Contains(holdBuckets, b) {
 			t.Errorf("capture_hold_seconds buckets %v lack %v", holdBuckets, b)
 		}
 	}
-	if n := len(holdBuckets); n != len(secondsBuckets)+2 {
-		t.Errorf("capture_hold_seconds has %d buckets, want %d", n, len(secondsBuckets)+2)
+	if n := len(holdBuckets); n != len(secondsBuckets)+3 {
+		t.Errorf("capture_hold_seconds has %d buckets, want %d", n, len(secondsBuckets)+3)
 	}
 	if !slices.IsSorted(holdBuckets) {
 		t.Errorf("capture_hold_seconds buckets not sorted: %v", holdBuckets)
