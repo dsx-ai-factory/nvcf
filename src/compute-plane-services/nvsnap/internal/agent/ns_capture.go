@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -424,6 +425,9 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 		}
 		ctr, err := a.companionContainer(ctx, m.Pod, memberIPs(plan))
 		if err != nil {
+			if agentUnreachable(err) {
+				return agentsRefusal(fmt.Errorf("pod %s: %w", m.Pod.Name, err))
+			}
 			return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: "pod " + m.Pod.Name + ": " + err.Error()}
 		}
 		companions = append(companions, m.Pod)
@@ -436,7 +440,20 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 	if err := a.agentsSettled(ctx, plan.Pods()); err != nil {
 		return agentsRefusal(err)
 	}
-	b := blocking(a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, e.log))
+	fs := a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, e.log)
+	b := blocking(fs)
+	// A structural finding on any member stands whatever the others'
+	// agents do: recorded for the configuration, not waited out.
+	if r := preflightRefusal(b); len(b) > 0 && r.Class() == nscapture.Structural {
+		return r
+	}
+	// A member's host checks did not run because its agent did not
+	// answer: waited out, never a capture without them.
+	for _, f := range fs {
+		if f.agentUnreachable {
+			return agentsRefusal(fmt.Errorf("%s: %s", f.Pod, f.Detail))
+		}
+	}
 	if len(b) == 0 {
 		return nil
 	}
@@ -444,8 +461,9 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 }
 
 // agentsRefusal is the refusal for node agents not settled for a capture
-// (agentsSettled): it clears on its own, a rollout ending, and is waited
-// out with the namespace held (nscapture.Waits).
+// (agentsSettled), or one that does not answer (agentUnreachable): it
+// clears on its own, a rollout ending, and is waited out with the
+// namespace held (nscapture.Waits).
 func agentsRefusal(err error) *nscapture.Refusal {
 	return &nscapture.Refusal{Reason: nscapture.ReasonAgentsUnsettled, Detail: err.Error()}
 }
@@ -480,6 +498,9 @@ func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture
 	}
 	resp, err := fabricHTTPClient.Do(req)
 	if err != nil {
+		if agentUnreachable(err) {
+			return nil, fmt.Errorf("%w: %w", nscapture.ErrAgentUnreachable, err)
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -956,13 +977,27 @@ func (c *criuAutoRestorer) nsRestoreRefusal(ctx context.Context, pod *corev1.Pod
 }
 
 // inboundHandler serves the TCP connections of a pod's network namespace,
-// each marked inbound when its local port is one the namespace listens on
-// (nscapture.ActiveInbound).
+// each marked inbound when its local port is one the namespace listens on,
+// and FromNode when its peer is an address of this node
+// (nscapture.ActiveInbound). The node's addresses are read from the host
+// network namespace (PID 1's; the agent runs with the host PID namespace),
+// every interface, so no CNI's naming is assumed. They are read on every
+// call: an interface may come and go.
 func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	info, err := a.runtime.FindContainerByPod(r.Context(), v["namespace"], v["pod"], "")
 	if err != nil || info == nil || info.PID == 0 {
 		http.Error(w, fmt.Sprintf("container not found: %v", err), http.StatusNotFound)
+		return
+	}
+	var nodeAddrs map[string]bool
+	if err := inNetNS(1, func() error {
+		var err error
+		nodeAddrs, err = netnsAddrs()
+		return err
+	}); err != nil {
+		// Fail closed: without them a probe is traffic, not exempt.
+		http.Error(w, "the node's addresses: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	var conns []nscapture.Conn
@@ -972,7 +1007,7 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return err
 			}
-			conns = append(conns, inboundConns(resps)...)
+			conns = append(conns, inboundConns(resps, nodeAddrs)...)
 		}
 		return nil
 	})
@@ -984,9 +1019,26 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(conns)
 }
 
+// netnsAddrs are the addresses of every interface of the calling thread's
+// network namespace.
+func netnsAddrs() (map[string]bool, error) {
+	addrs, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(addrs))
+	for _, ad := range addrs {
+		if ad.IPNet != nil && ad.IP != nil {
+			out[ad.IP.String()] = true
+		}
+	}
+	return out, nil
+}
+
 // inboundConns turns socket diagnostics into connections: the established
-// ones, inbound when the namespace listens on their local port.
-func inboundConns(resps []*netlink.InetDiagTCPInfoResp) []nscapture.Conn {
+// ones, inbound when the namespace listens on their local port, FromNode
+// when their peer is one of nodeAddrs.
+func inboundConns(resps []*netlink.InetDiagTCPInfoResp, nodeAddrs map[string]bool) []nscapture.Conn {
 	listening := map[uint16]bool{}
 	for _, r := range resps {
 		if r.InetDiagMsg != nil && r.InetDiagMsg.State == tcpStateListen {
@@ -1000,10 +1052,11 @@ func inboundConns(resps []*netlink.InetDiagTCPInfoResp) []nscapture.Conn {
 			continue
 		}
 		c := nscapture.Conn{
-			Local:   net.JoinHostPort(s.ID.Source.String(), strconv.Itoa(int(s.ID.SourcePort))),
-			Remote:  net.JoinHostPort(s.ID.Destination.String(), strconv.Itoa(int(s.ID.DestinationPort))),
-			Inbound: listening[s.ID.SourcePort],
-			RecvQ:   s.RQueue,
+			Local:    net.JoinHostPort(s.ID.Source.String(), strconv.Itoa(int(s.ID.SourcePort))),
+			Remote:   net.JoinHostPort(s.ID.Destination.String(), strconv.Itoa(int(s.ID.DestinationPort))),
+			Inbound:  listening[s.ID.SourcePort],
+			RecvQ:    s.RQueue,
+			FromNode: nodeAddrs[s.ID.Destination.String()],
 		}
 		if r.TCPInfo != nil {
 			c.BytesReceived = r.TCPInfo.Bytes_received
@@ -1011,6 +1064,21 @@ func inboundConns(resps []*netlink.InetDiagTCPInfoResp) []nscapture.Conn {
 		out = append(out, c)
 	}
 	return out
+}
+
+// agentUnreachable reports a call to a node agent that could not connect:
+// the dial refused, unroutable or timed out. That is an agent restarting
+// (a rollout) or not up yet, and clears on its own. A call that connected
+// and then failed (reset, closed, timed out waiting for the answer: a
+// sick handler, not a restart) is not, nor is an answer, even an error
+// status.
+func agentUnreachable(err error) bool {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return false
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // endNamespaceRestore ends a namespace restore whose engine died in pod:

@@ -296,7 +296,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if mode == HoldModeEdge {
 		// Held workers pull nothing: the edge sample is the fallback's.
 		if r := c.edgeHeld(ctx, plan); r != nil {
-			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
+			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 		}
 	}
 	// The pod set the plan was made of, still: a member added, gone or
@@ -487,17 +487,26 @@ func (c *Capturer) readScale(ctx context.Context, plan *Plan, pods []corev1.Pod)
 
 // edgeHeld samples every edge pod's inbound connections twice, a window
 // apart: data from a non-member means traffic reaches the edge, and a
-// capture would freeze requests in flight (edge-not-held).
+// capture would freeze requests in flight (edge-not-held). A kubelet
+// probe is not traffic (ActiveInbound). An edge pod's node agent that
+// cannot be reached is agents-unsettled, waited out; any other failure to
+// read the connections fails closed (edge-not-held).
 func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 	window := c.EdgeWindow
 	if window == 0 {
 		window = 2 * time.Second
 	}
+	unreadable := func(p *corev1.Pod, err error) *Refusal {
+		if errors.Is(err, ErrAgentUnreachable) {
+			return refuse(ReasonAgentsUnsettled, "pod %s: its node agent cannot be reached for its connections: %v", p.Name, err)
+		}
+		return refuse(ReasonEdgeNotHeld, "pod %s: cannot read its connections: %v", p.Name, err)
+	}
 	before := make([][]Conn, len(plan.Edge))
 	for i, p := range plan.Edge {
 		cs, err := c.Engine.InboundConns(ctx, p)
 		if err != nil {
-			return refuse(ReasonEdgeNotHeld, "pod %s: cannot read its connections: %v", p.Name, err)
+			return unreadable(p, err)
 		}
 		before[i] = cs
 	}
@@ -507,9 +516,9 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 	for i, p := range plan.Edge {
 		after, err := c.Engine.InboundConns(ctx, p)
 		if err != nil {
-			return refuse(ReasonEdgeNotHeld, "pod %s: cannot read its connections: %v", p.Name, err)
+			return unreadable(p, err)
 		}
-		if active := ActiveInbound(before[i], after, plan.Addrs); len(active) > 0 {
+		if active := ActiveInbound(before[i], after, plan.Addrs, ProbePorts(p)); len(active) > 0 {
 			return refuse(ReasonEdgeNotHeld, "pod %s receives traffic from outside the namespace: %s", p.Name, DescribeConns(active))
 		}
 	}

@@ -4,13 +4,16 @@
 package nscapture
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sort"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // edgeSource is where a namespace's edge comes from, in order: the
@@ -293,14 +296,78 @@ type Conn struct {
 	// bytes queued and not yet read.
 	BytesReceived uint64 `json:"bytesReceived"`
 	RecvQ         uint32 `json:"recvQ"`
+	// FromNode: the remote address is one of the pod's own node's
+	// addresses, any interface of its host network namespace (the
+	// InternalIP, a CNI's host-side address such as cilium_host or cni0),
+	// as that node's agent listed them. The kubelet probes a pod from one.
+	FromNode bool `json:"fromNode,omitempty"`
+}
+
+// ErrAgentUnreachable marks a failure to reach a member's node agent at
+// all (connection refused or reset, timed out): an agent restarting in a
+// rollout, or not up yet. It clears on its own (ReasonAgentsUnsettled).
+var ErrAgentUnreachable = errors.New("node agent unreachable")
+
+// ProbePorts are the ports the kubelet probes pod p on: every container's
+// (sidecars' too) readiness, liveness and startup probe that is an HTTP
+// GET, TCP or gRPC check of the pod itself (no host of its own), a named
+// port resolved against that container's ports, as the kubelet resolves
+// it. A port that does not resolve is left out.
+func ProbePorts(p *corev1.Pod) map[int]bool {
+	out := map[int]bool{}
+	add := func(c *corev1.Container, host string, port intstr.IntOrString) {
+		if host != "" {
+			return
+		}
+		if port.Type == intstr.Int {
+			if port.IntVal > 0 {
+				out[int(port.IntVal)] = true
+			}
+			return
+		}
+		for _, cp := range c.Ports {
+			if cp.Name == port.StrVal && cp.ContainerPort > 0 {
+				out[int(cp.ContainerPort)] = true
+				return
+			}
+		}
+	}
+	cs := make([]*corev1.Container, 0, len(p.Spec.InitContainers)+len(p.Spec.Containers))
+	for i := range p.Spec.InitContainers {
+		cs = append(cs, &p.Spec.InitContainers[i])
+	}
+	for i := range p.Spec.Containers {
+		cs = append(cs, &p.Spec.Containers[i])
+	}
+	for _, c := range cs {
+		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.LivenessProbe, c.StartupProbe} {
+			switch {
+			case pr == nil:
+			case pr.HTTPGet != nil:
+				add(c, pr.HTTPGet.Host, pr.HTTPGet.Port)
+			case pr.TCPSocket != nil:
+				add(c, pr.TCPSocket.Host, pr.TCPSocket.Port)
+			case pr.GRPC != nil:
+				add(c, "", intstr.FromInt32(pr.GRPC.Port))
+			}
+		}
+	}
+	return out
 }
 
 // ActiveInbound returns the inbound connections from peers that are not
 // members that carried data between two samples, or hold unread data: the
 // edge is serving, so the routing gate did not keep traffic out (rev 9,
 // R7-1). The capture aborts (edge-not-held); it would freeze requests in
-// flight. Loopback peers are the pod's own.
-func ActiveInbound(before, after []Conn, memberAddrs []string) []Conn {
+// flight. Loopback peers are the pod's own. A connection that is new in
+// the second sample, from an address of the pod's own node, to one of its
+// probe ports (probePorts) is the kubelet probing it, not traffic: the
+// kubelet opens a fresh connection for every probe. A node address is not
+// the kubelet's alone (a hostNetwork process on the node, or a NodePort
+// client masqueraded to it, has one too, and a pod often probes the port
+// it serves on), so a node-address connection already open at the first
+// sample, or on any other port, is traffic.
+func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[int]bool) []Conn {
 	member := map[string]bool{}
 	for _, ip := range memberAddrs {
 		member[ip] = true
@@ -325,11 +392,27 @@ func ActiveInbound(before, after []Conn, memberAddrs []string) []Conn {
 			continue
 		}
 		was, seen := prev[c.Local+"|"+c.Remote]
+		if c.FromNode && !seen && probePorts[localPort(c)] {
+			continue
+		}
 		if c.RecvQ > 0 || (seen && c.BytesReceived > was) || (!seen && c.BytesReceived > 0) {
 			out = append(out, c)
 		}
 	}
 	return out
+}
+
+// localPort is c's local port; 0 when it cannot be read.
+func localPort(c Conn) int {
+	_, port, err := net.SplitHostPort(c.Local)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // DescribeConns lists connections for a log line.

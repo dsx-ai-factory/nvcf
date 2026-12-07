@@ -211,6 +211,30 @@ resource name of each controller kind's `/scale`.
   is never released into service mid-dump. An edge pod already serving at
   that point refuses the capture in the edge fallback (`edge-not-held`);
   with every worker held it does not matter.
+- What counts as traffic in the edge sample: an inbound connection that
+  carried data between the two samples, or holds unread data, from a peer
+  that is not loopback and not a member address. One exception: a
+  connection that is new in the second sample, from an address of the
+  pod's own node, to one of the pod's probe ports is the kubelet probing
+  it, not traffic (the kubelet opens a fresh connection for every probe).
+  The node's addresses are every address of its host network namespace
+  (the InternalIP, and a CNI's host-side address such as `cilium_host` or
+  `cni0`, which is where the kubelet's probes come from on Cilium); the
+  pod's node agent lists them on each sample and marks each connection
+  from one (`fromNode` in `/v1/pods/{ns}/{pod}/inbound`), so no CNI's
+  interface names are assumed. The probe ports are every container's
+  readiness, liveness and startup probe (HTTP GET, TCP or gRPC, without a
+  `host` of its own; a named port resolved against that container's
+  ports). The exemption is no wider because the kubelet is not the only
+  client with a node address: a hostNetwork process on that node, and a
+  NodePort or LoadBalancer client masqueraded to it, have one too, and a
+  pod often probes the port it serves on. A node-address connection
+  already open at the first sample, or on a port no probe uses, is
+  traffic (`edge-not-held`). What stays exempt is a short-lived
+  connection from such a client to a probe port that opens inside the
+  sample window; the held edge pods are not Ready, so a Service (NodePort
+  included) does not send them traffic unless it publishes not-ready
+  addresses.
 
 ## Sequence
 
@@ -223,7 +247,7 @@ member:
 | Plan | members, slots, edge, member addresses, ordered start | `internal/nscapture` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
 | Hold mode | every worker reports itself held, or fall back to the edge hold | `Capturer.holdMode`, `/v1/pods/{ns}/{pod}/worker-state` |
-| Edge check | edge mode only: sample each edge pod's inbound TCP twice; abort on data from a non-member | `/v1/pods/{ns}/{pod}/inbound` |
+| Edge check | edge mode only: sample each edge pod's inbound TCP twice; abort on data from a non-member, a kubelet probe aside ([Edge hold](#edge-hold)) | `/v1/pods/{ns}/{pod}/inbound` |
 | Record | claim the v2 record (`schemaVersion: 2`) | ConfigMap compare-and-swap |
 | Vote and holds | every GPU member votes (one voter for a one-pod namespace); GPU members held at the vote, the others at the freeze point | `groupCheckpoint`, `instanceHold` |
 | Close | after the hold, before the dump: every TCP connection whose peer is not a member address is destroyed (`SOCK_DESTROY`) | `destroyTCPInNS` |
@@ -370,9 +394,9 @@ unused; v1 records are untouched by v2.
 | `transport` | structural | a process holds RDMA device files nothing releases (the v1 preflight's `rdma` finding): not NCCL's through `libnvsnap_ibv.so`, and not UCX's in a GPU process whose shim releases UCX at the quiesce (the shim exports `ucp_*` and the bundle's tool has the `ucx` verb). Whether that release succeeds is decided at the quiesce, which refuses with the workload running on |
 | `no-fingerprint` | transient | a member was admitted before v2 was on |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
-| `edge-not-held` | transient | an edge pod received data from a non-member before the vote |
+| `edge-not-held` | transient | an edge pod received data from a non-member before the vote (a kubelet probe is not; [Edge hold](#edge-hold)), or its connections could not be read |
 | `edge-dependency` | transient | a member has not started while the edge is held |
-| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing |
+| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
@@ -394,8 +418,19 @@ it, the refusal is final: the edge and the worker holds are released and
 the namespace serves cold. A record that is no longer being written ends
 the wait at once (skipped, or captured if the other capture failed).
 
+A member's agent that cannot be connected to (the dial refused,
+unroutable or timed out) is `agents-unsettled`, whichever step made the call: the
+preflight's peers and host checks, or the edge sample. A call that
+connected and then failed (reset, closed, no answer in time: a sick
+handler, not a restart), or an answer with an error, is not: that
+refusal is the step's own. A member whose host checks did not run is
+never captured without them, and a structural finding on another member
+still stands.
+
 Every other refusal releases at once, as before: structural ones,
-`edge-not-held` (traffic already reaches the edge), `preflight` (what the
+`edge-not-held` (traffic already reaches the edge; a kubelet probe is
+exempt rather than waited out, since probes recur and a short-lived
+connection from anything else is an invocation), `preflight` (what the
 v1 preflight finds does not clear without a new pod set), `not-warm` and
 `capture-failed`.
 

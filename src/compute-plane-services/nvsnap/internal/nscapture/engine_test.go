@@ -39,6 +39,8 @@ type fakeEngine struct {
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
+	// inboundErr: InboundConns's error, for every pod.
+	inboundErr error
 
 	notClaimed bool
 	ckErr      error
@@ -127,6 +129,9 @@ func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.prefl
 func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.inboundErr != nil {
+		return nil, e.inboundErr
+	}
 	s := e.inbound[p.Name]
 	n := e.sampled[p.Name]
 	e.sampled[p.Name]++

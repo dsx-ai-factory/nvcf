@@ -272,6 +272,7 @@ go_test(
         "nim_backend_test.go",
         "node_model_cache_review_test.go",
         "node_model_cache_test.go",
+        "ns_capture_agents_test.go",
         "ns_capture_test.go",
         "ns_worker_hold_test.go",
         "nsenter_fd_test.go",

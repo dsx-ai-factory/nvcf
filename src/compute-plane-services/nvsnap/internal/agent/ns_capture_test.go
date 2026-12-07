@@ -54,7 +54,7 @@ func TestInboundConnsMarksListeningPorts(t *testing.T) {
 		diagConn(tcpStateEstablished, "10.0.0.2", 8000, "10.9.9.9", 5555, 12, 300),
 		diagConn(tcpStateEstablished, "10.0.0.2", 41000, "10.9.9.7", 443, 0, 900),
 		{InetDiagMsg: nil},
-	})
+	}, nil)
 	if len(got) != 2 {
 		t.Fatalf("conns %+v", got)
 	}

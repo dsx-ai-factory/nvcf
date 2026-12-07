@@ -75,6 +75,9 @@ type PreflightFinding struct {
 	Node      string `json:"node,omitempty"`
 	DiskBytes int64  `json:"diskBytes,omitempty"`
 	DiskRoom  int64  `json:"diskRoom,omitempty"`
+	// agentUnreachable: the member's agent did not answer, so its host
+	// checks did not run (agentUnreachable). Not sent.
+	agentUnreachable bool
 }
 
 // PreflightReport is the preflight of one instance.
@@ -736,7 +739,7 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 			if err != nil {
 				log.WithError(err).WithField("pod", m.pod.Name).Warn("capture preflight: cannot run the host checks of a member")
 				fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightWarn, Check: "host",
-					Detail: "host checks did not run: " + err.Error()})
+					Detail: "host checks did not run: " + err.Error(), agentUnreachable: agentUnreachable(err)})
 				// The disk check is one of them, and does not fail open
 				// (capture_disk.go).
 				if a.config.CaptureDiskKeepPercent > 0 {
