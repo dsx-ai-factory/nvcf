@@ -80,7 +80,8 @@ type Extension struct {
 // wraps, never by its text.
 type SpoolTask interface {
 	// Sweep tidies what an earlier process left. It is called once, after
-	// the spool lock is held and before the first Flush.
+	// the spool lock is held and before the first Flush. The extension's
+	// handler may already be taking requests while it runs.
 	Sweep(ctx context.Context) error
 	// Flush writes what is pending. Calls never overlap. A periodic call
 	// still running when the extension's listener stops has its context
