@@ -80,7 +80,8 @@ type CaptureEngine interface {
 	// ReplacementsSince is Session.ReplacementsSince of namespace ns's
 	// session; zero when it has none.
 	ReplacementsSince(ctx context.Context, ns string) (time.Time, error)
-	// ReleaseEdge lets the edge pods serve.
+	// ReleaseEdge lets the edge pods serve; never one marked as being
+	// captured (MarkCapturing), read fresh: its capture unmarks it first.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
 	// MarkCapturing marks the held edge pods as being captured, so that
 	// their hold lasts the capture's timeout from now rather than running
@@ -194,7 +195,10 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 
 // releaseHeld releases into service every live pod of namespace ns that
 // its capture readiness gate still holds, after res decided the namespace
-// with its members running. A namespace that cannot be read is left: the
+// with its members running. Nothing is released while any pod of the
+// namespace is marked as being captured: another node's attempt (a node
+// that read the namespace differently) is dumping it, and a pod released
+// now would serve frozen. A namespace that cannot be read is left: the
 // agent's hold limit releases its pods.
 func (c *Capturer) releaseHeld(ctx context.Context, ns string, res CaptureResult) {
 	_, pods, _, err := c.Engine.Read(ctx, ns)
@@ -204,7 +208,13 @@ func (c *Capturer) releaseHeld(ctx context.Context, ns string, res CaptureResult
 	var held []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp == nil && !Terminal(p) && capturehold.Held(p) {
+		if p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		if capturing(p) {
+			return
+		}
+		if capturehold.Held(p) {
 			held = append(held, p)
 		}
 	}
@@ -369,6 +379,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 			c.Engine.DeleteMembers(context.WithoutCancel(ctx), Deletion{Record: key, Why: "the capture failed after it stopped the members: " + f.Error()}, plan.Pods())
 			res.stopped = true
 		} else {
+			c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
 		}
 		res.Outcome, res.Refusal, res.Detail = CaptureFailed, f, f.Error()
@@ -431,6 +442,12 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		}
 	}
 	return res
+}
+
+// capturing reports a pod marked as being captured (MarkCapturing).
+func capturing(p *corev1.Pod) bool {
+	c := capturehold.Get(p)
+	return capturehold.HasGate(p) && c != nil && c.Status == corev1.ConditionFalse && c.Reason == capturehold.CapturingReason
 }
 
 func asRefusal(err error) *Refusal {

@@ -116,12 +116,41 @@ func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, boo
 	return "", false, nil
 }
 
-func (e *fakeEngine) MarkCapturing(context.Context, []*corev1.Pod) (string, error) {
+func (e *fakeEngine) MarkCapturing(_ context.Context, edge []*corev1.Pod) (string, error) {
 	e.marks++
+	if e.serving == "" {
+		e.setHold(edge, corev1.ConditionFalse, capturehold.CapturingReason, "")
+	}
 	return e.serving, nil
 }
 
-func (e *fakeEngine) UnmarkCapturing(context.Context, []*corev1.Pod) { e.unmarks++ }
+func (e *fakeEngine) UnmarkCapturing(_ context.Context, edge []*corev1.Pod) {
+	e.unmarks++
+	e.setHold(edge, corev1.ConditionFalse, capturehold.AwaitingReason, capturehold.CapturingReason)
+}
+
+// setHold sets the gate condition of the gated, unsettled pods of edge to
+// status and reason; only those whose reason is onlyFrom, when set.
+func (e *fakeEngine) setHold(edge []*corev1.Pod, status corev1.ConditionStatus, reason, onlyFrom string) {
+	for _, p := range edge {
+		for i := range e.pods {
+			q := &e.pods[i]
+			if q.Name != p.Name || !capturehold.Held(q) {
+				continue
+			}
+			if c := capturehold.Get(q); onlyFrom != "" && (c == nil || c.Reason != onlyFrom) {
+				continue
+			}
+			conds := q.Status.Conditions[:0]
+			for _, c := range q.Status.Conditions {
+				if c.Type != capturehold.Condition {
+					conds = append(conds, c)
+				}
+			}
+			q.Status.Conditions = append(conds, corev1.PodCondition{Type: capturehold.Condition, Status: status, Reason: reason})
+		}
+	}
+}
 
 func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.preflight }
 
@@ -222,14 +251,17 @@ func (e *fakeEngine) ReplacementsSince(ctx context.Context, ns string) (time.Tim
 
 func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, message string) {
 	e.released = append(e.released, message)
-	// Settle each released pod's gate, as the agent does.
+	// Settle each released pod's gate, as the agent does; never one
+	// marked as being captured.
+	var free []*corev1.Pod
 	for _, p := range edge {
 		for i := range e.pods {
-			if e.pods[i].Name == p.Name && capturehold.HasGate(&e.pods[i]) && !capturehold.Settled(&e.pods[i]) {
-				e.pods[i].Status.Conditions = append(e.pods[i].Status.Conditions, corev1.PodCondition{Type: capturehold.Condition, Status: corev1.ConditionTrue})
+			if e.pods[i].Name == p.Name && !capturing(&e.pods[i]) {
+				free = append(free, p)
 			}
 		}
 	}
+	e.setHold(free, corev1.ConditionTrue, "NotCaptured", "")
 }
 
 func (e *fakeEngine) Sticky(key string) string { return key + "|bundle-1" }

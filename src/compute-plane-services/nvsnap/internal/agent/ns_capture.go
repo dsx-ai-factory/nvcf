@@ -672,6 +672,13 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 			if err != nil || cur.UID != p.UID || !capturehold.Held(cur) {
 				break
 			}
+			if c := capturehold.Get(cur); c != nil && c.Status == corev1.ConditionFalse && c.Reason == capturehold.CapturingReason {
+				// Being captured (by this node's attempt or another's): it
+				// would serve frozen. Its capture unmarks it first.
+				e.log.WithField("pod", p.Name).Info("namespace capture: edge pod marked as being captured; not released")
+				break
+			}
+			// Bound to the read (resourceVersion): a mark set since fails it.
 			if err := e.n.a.patchCaptureHold(ctx, cur, corev1.ConditionTrue, reason, message); err == nil {
 				e.log.WithFields(logrus.Fields{"pod": p.Name, "reason": reason}).Info("namespace capture: edge pod released into service")
 				break

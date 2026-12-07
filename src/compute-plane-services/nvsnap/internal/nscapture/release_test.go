@@ -70,3 +70,51 @@ func TestCaptureEveryEndingOutcomeReleasesTheEdgeGate(t *testing.T) {
 		})
 	}
 }
+
+// markCapturing marks pod i of the bed as being captured, as another
+// node's attempt does (MarkCapturing).
+func markCapturing(b *captureBed, i int) {
+	b.eng.setHold([]*corev1.Pod{&b.eng.pods[i]}, corev1.ConditionFalse, capturehold.CapturingReason, "")
+}
+
+// Another node is capturing the namespace (it read it differently): an
+// attempt here that ends with the members running releases nothing a
+// capture is dumping. Not applicable releases none of the namespace;
+// a refusal releases no pod marked as being captured.
+func TestCaptureDecisionNeverReleasesAPodBeingCaptured(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		set     func(b *captureBed)
+		outcome string
+	}{
+		{"not applicable", func(b *captureBed) {
+			for i := range b.eng.pods {
+				for j := range b.eng.pods[i].Spec.Containers {
+					delete(b.eng.pods[i].Spec.Containers[j].Resources.Limits, GPUResource)
+					delete(b.eng.pods[i].Spec.Containers[j].Resources.Requests, GPUResource)
+				}
+			}
+		}, CaptureNotApplicable},
+		{"refused", func(b *captureBed) { b.eng.pods[2].OwnerReferences = nil }, CaptureRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[0], "sr-a")
+			gateAll(b)
+			markCapturing(b, 0)
+			tc.set(b)
+			if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != tc.outcome {
+				t.Fatalf("outcome %+v, want %s", res, tc.outcome)
+			}
+			if !capturing(&b.eng.pods[0]) {
+				t.Fatalf("pod %s, being captured, was released: %v", b.eng.pods[0].Name, b.eng.pods[0].Status.Conditions)
+			}
+			if tc.outcome == CaptureNotApplicable {
+				for i := range b.eng.pods {
+					if !capturehold.Held(&b.eng.pods[i]) {
+						t.Errorf("pod %s released while the namespace is being captured", b.eng.pods[i].Name)
+					}
+				}
+			}
+		})
+	}
+}

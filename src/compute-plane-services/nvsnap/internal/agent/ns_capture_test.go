@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -458,5 +459,31 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		})
+	}
+}
+
+// ReleaseEdge never sets a pod marked as being captured into service (it
+// would serve frozen); a pod merely awaiting its capture is released.
+func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
+	gated := func(name, reason string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sr-a", UID: types.UID("u-" + name)},
+			Spec: corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: reason}}}}
+	}
+	capt, await := gated("capt", capturehold.CapturingReason), gated("await", capturehold.AwaitingReason)
+	kc := fake.NewSimpleClientset(capt, await)
+	a := newTestAgent(t, t.TempDir())
+	a.kubeClient = kc
+	a.config.NamespaceCapture.Enabled = true
+	e := &nsEngine{n: a.namespaceCapture(), log: logrus.NewEntry(a.log)}
+	e.ReleaseEdge(context.Background(), []*corev1.Pod{capt, await}, "NotCaptured", "test")
+	for name, want := range map[string]bool{"capt": false, "await": true} {
+		p, err := kc.CoreV1().Pods("sr-a").Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if capturehold.Settled(p) != want {
+			t.Errorf("%s released=%v, want %v", name, capturehold.Settled(p), want)
+		}
 	}
 }
