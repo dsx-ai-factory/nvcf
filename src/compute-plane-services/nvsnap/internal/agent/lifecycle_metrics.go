@@ -205,15 +205,19 @@ func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leade
 	c.a.podEvent(leader, true, eventCaptureRefused, "the configuration cannot be captured: %s", truncate(why, groupReasonMax))
 }
 
-// observeVerify records whether a capture's restored pods served, and the
-// time from the capture's start to then.
-func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, served bool, why string, log *logrus.Entry) {
+// observeVerify records whether a capture's restored pods served, how
+// (by: verifiedByRequests, or verifiedByReadiness, counted as the
+// outcome's reason), and the time from the capture's start to then.
+func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, served bool, by, why string, log *logrus.Entry) {
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := recordRanks(d)
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "ranks": ranks, "gpu": gpu}
-	outcome := metrics.CaptureUnverified
+	outcome, reason := metrics.CaptureUnverified, ""
 	if served {
-		outcome = metrics.CaptureVerified
+		outcome, fields["verifiedBy"] = metrics.CaptureVerified, by
+		if by == verifiedByReadiness {
+			reason = by
+		}
 		if t, err := time.Parse(time.RFC3339, d["startedAt"]); err == nil {
 			took := time.Since(t)
 			metrics.ObserveCapturePhase(metrics.MethodCRIU, "verify", gpu, ranks, took)
@@ -222,7 +226,7 @@ func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *c
 	} else {
 		fields["error"] = why
 	}
-	metrics.ObserveCapture(metrics.MethodCRIU, outcome, "", gpu, ranks)
+	metrics.ObserveCapture(metrics.MethodCRIU, outcome, reason, gpu, ranks)
 	fields["outcome"] = outcome
 	log.WithFields(fields).Info(captureSummary)
 }

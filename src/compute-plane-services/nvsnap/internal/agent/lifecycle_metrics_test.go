@@ -275,23 +275,30 @@ func TestObserveRefusal(t *testing.T) {
 }
 
 // A verified capture records the time from its start to its restored pods
-// serving; one whose pods never served is counted unverified.
+// serving; one whose pods never served is counted unverified; one verified
+// by readiness alone is counted verified with reason readiness-only.
 func TestObserveVerify(t *testing.T) {
 	c, _ := lifecycleAgent(t, "GB300-verify")
 	d := map[string]string{"size": "4", "companion.1": "true", "companion.2": "true", "companion.3": "true",
 		"startedAt": time.Now().Add(-9 * time.Minute).UTC().Format(time.RFC3339)}
-	verified := map[string]string{"outcome": metrics.CaptureVerified, "gpu": "GB300-verify", "ranks": "1"}
+	verified := map[string]string{"outcome": metrics.CaptureVerified, "reason": "", "gpu": "GB300-verify", "ranks": "1"}
+	readinessOnly := map[string]string{"outcome": metrics.CaptureVerified, "reason": verifiedByReadiness, "gpu": "GB300-verify", "ranks": "1"}
 	unverified := map[string]string{"outcome": metrics.CaptureUnverified, "gpu": "GB300-verify", "ranks": "1"}
 	phase := map[string]string{"phase": "verify", "gpu": "GB300-verify", "ranks": "1"}
-	v0, u0, p0 := metricValue(t, metrics.CaptureOutcomes, verified), metricValue(t, metrics.CaptureOutcomes, unverified), metricValue(t, metrics.CapturePhaseSeconds, phase)
+	v0, r0, u0 := metricValue(t, metrics.CaptureOutcomes, verified), metricValue(t, metrics.CaptureOutcomes, readinessOnly), metricValue(t, metrics.CaptureOutcomes, unverified)
+	p0 := metricValue(t, metrics.CapturePhaseSeconds, phase)
 	pod := admittedPod(0, 1, time.Second)
-	c.observeVerify(context.Background(), "k", pod, d, true, "", quietEntry())
-	c.observeVerify(context.Background(), "k", pod, d, false, "the engine exited", quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, true, verifiedByRequests, "", quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, true, verifiedByReadiness, "", quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, false, "", "the engine exited", quietEntry())
 	if metricValue(t, metrics.CaptureOutcomes, verified)-v0 != 1 || metricValue(t, metrics.CaptureOutcomes, unverified)-u0 != 1 {
 		t.Fatal("verify outcomes not counted")
 	}
-	if metricValue(t, metrics.CapturePhaseSeconds, phase)-p0 != 1 {
-		t.Fatal("the verified capture's time not recorded")
+	if metricValue(t, metrics.CaptureOutcomes, readinessOnly)-r0 != 1 {
+		t.Fatal("a capture verified by readiness alone not counted as such")
+	}
+	if metricValue(t, metrics.CapturePhaseSeconds, phase)-p0 != 2 {
+		t.Fatal("the verified captures' time not recorded")
 	}
 }
 

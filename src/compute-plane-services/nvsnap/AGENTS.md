@@ -75,9 +75,10 @@ Every such change keeps these. Cite them by number in reviews.
    missing, a count is unknown), the pod starts cold. A cold start is slow; a
    wrong restore is an outage.
 6. Restored means serving. A restore returning does not prove it. The
-   agent's automatic check after a capture only watches the restored pods
-   stay ready; release validation (below) checks that the restored engine
-   answers requests and keeps its leases.
+   agent's automatic check after a restore sends real requests through the
+   namespace's edge (`internal/agent/restored_verify.go`); it does not prove
+   that every GPU member did work, nor that the engine keeps its leases over
+   time. Release validation (below) checks those.
 7. Every hold, freeze, lock and claim is released or expires on every path:
    success, abort, timeout, cancellation and agent restart.
 

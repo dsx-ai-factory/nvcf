@@ -91,7 +91,14 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 		reason, sure := c.restoredEngineGone(ctx, pod, ref.container)
 		if reason == "" {
 			c.goneSince.Delete(pod.UID)
-			c.considerVerify(ctx, pod, ref)
+			// Its own goroutine: verifying sends requests and may retry
+			// for minutes, while this watch keeps checking the engine.
+			if _, busy := c.attempted.LoadOrStore("verify/"+string(pod.UID), struct{}{}); !busy {
+				go func() {
+					defer c.attempted.Delete("verify/" + string(pod.UID))
+					c.considerVerify(ctx, pod, ref)
+				}()
+			}
 			return
 		}
 		if !sure {

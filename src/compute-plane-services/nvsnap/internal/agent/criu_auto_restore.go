@@ -112,7 +112,12 @@ type criuAutoRestorer struct {
 	// companionFailures: leader pod UID -> int: its instance's companions
 	// could not be told this many times in a row (criu_group.go).
 	companionFailures sync.Map
-	watchStart        time.Time
+	// servedRestores: "served|<record>|<restored pods>" -> how that
+	// restore was found serving, so it is not asked again; and
+	// "noapi|..." -> its readiness-only verification was logged
+	// (restored_verify.go).
+	servedRestores sync.Map
+	watchStart     time.Time
 
 	mu        sync.Mutex
 	blocked   map[string]bool

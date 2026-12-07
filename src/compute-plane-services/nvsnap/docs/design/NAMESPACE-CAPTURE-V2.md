@@ -29,10 +29,13 @@ resource name of each controller kind's `/scale`.
 
 - [The contract](#the-contract)
 - [Membership](#membership)
+  - [Left-out members](#left-out-members)
 - [Worker hold](#worker-hold)
 - [Edge hold](#edge-hold)
 - [Sequence](#sequence)
+  - [Verify](#verify)
 - [Slots and the restore session](#slots-and-the-restore-session)
+  - [Admission parity](#admission-parity)
 - [Records](#records)
 - [Configuration](#configuration)
 - [Refusals](#refusals)
@@ -358,12 +361,64 @@ member:
 | Dump | all members; post-dump barrier keeps every member stopped until all are dumped | `group_freeze.go` |
 | Session | the restore session of the captured namespace is written | `internal/nscapture/session.go` |
 | Delete | every member, bound to its UID | `deletePodRetrying` |
-| Verify | the namespace restores from its own capture; `verifying` becomes `complete` once the restored pods have served 6 minutes | `restored_verify.go` |
+| Verify | the namespace restores from its own capture; `verifying` becomes `complete` once the restored namespace serves real requests ([Verify](#verify)) | `restored_verify.go` |
 
 Member addresses are every member's pod IPs plus the cluster IPs of every
 Service whose selected pods are all members, so a worker's connection to
 its etcd through the etcd Service is kept. The v1 single-backend Service
 aliases (`serviceAddrs`) are kept for the restore.
+
+### Verify
+
+A restore serves when every restored pod is Ready and, through every edge
+pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
+
+| Check | Pass | Code |
+|---|---|---|
+| `GET /v1/models` on the pod IP | lists at least one model | `listModels` |
+| Completions, concurrent, distinct prompts, `max_tokens` 16 | each HTTP 200 with generated text (content, reasoning or text) | `completeBatch` |
+| Batch size | twice the GPU members (at most 256), per edge pod, spread over the listed models | `verifyBatch` |
+
+- **When:** at once when the checks hold; no fixed wait.
+- **Fail:** not served 3 min after the last restored pod became Ready
+  (`restoredRequestDeadline`; an agent that comes late tries for at least
+  1 min), or a pod not Ready 20 min after its restore
+  (`restoredServeDeadline`). The reason names the edge pod and what it
+  returned: "lists no model", or the HTTP status and up to 200 bytes of the
+  body. The 3 min: a restored engine is Ready within seconds of its restore,
+  warm and reconnected; 3 min leaves room for worker re-registration, a first
+  request's lazy setup and a few attempts, and keeps the fall-back to a cold
+  start inside its 5 min target.
+- **Port:** the edge pod's HTTP probe ports first, then TCP probe ports, then
+  declared ports; never a fixed number.
+- **From:** the network namespace of the restored pod the deciding agent
+  runs beside, so the requests take the namespace's own path to its edge and
+  its network policies; the agent's network when that cannot be entered.
+- **No OpenAI API** (`/v1/models` 404 or 405, not a model list, not HTTP):
+  the restore is verified by every restored pod staying Ready for 6 min
+  (`restoredReadyHeldFor`: longer than vLLM's 300 s step timeout, the only
+  sign of a hang readiness gives), logged at Warn and counted as
+  `capture_outcomes_total{outcome="verified",reason="readiness-only"}`. With
+  the edge unknown, every restored pod is asked, and pods without the API are
+  workers behind those that answered. Pods the restore did not make are never
+  asked.
+
+What it covers and does not:
+
+| Covered | Not covered |
+|---|---|
+| The int12 failure: workers registered where no frontend looks (the frontend lists no model) | That every GPU member did work. A router may skip a replica; a batch of twice the GPU members makes that unlikely, not impossible |
+| An engine restored but unable to produce a token: every request in its path fails | An engine that hangs later, after verify. The restored-pod watch catches one that exits |
+| Each request's whole path: frontend, router, prefill and decode | Edges that speak no OpenAI API: readiness only, counted apart |
+
+No per-member proof of work is implemented. None found is both generic and
+reliable: the gpushare shim counts no launches it could report (its
+`launch_gen` moves only on gate and sync events); NVML per-process
+utilization is sampled (a short batch can fall between samples), would need
+every member's node agent to read it, and the agent has no NVML binding;
+the connection samples nscapture already takes (`Conn.BytesReceived`) see a
+worker only when its requests arrive inbound over TCP, not over NATS or
+RDMA.
 
 ## Slots and the restore session
 
@@ -440,8 +495,9 @@ aliases (`serviceAddrs`) are kept for the restore.
      container is read the same way. Either way the failure is recorded
      and every pod of the session is deleted, so its controllers recreate
      them cold.
-  7. A restore whose pods are not Ready for 6 min within 20 min of the
-     restore ends the session the same way: while the capture is being
+  7. A restore that does not serve ([Verify](#verify): requests through the
+     edge within 3 min of every pod Ready, or every pod Ready within 20 min
+     of the restore) ends the session the same way: while the capture is being
      verified (the capture fails), and also for a later restore of a
      verified capture (it keeps its failure budget), so a namespace never
      sits NotReady behind a hung restore (`considerVerify`). v2 adds no

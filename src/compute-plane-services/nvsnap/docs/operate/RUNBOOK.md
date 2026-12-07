@@ -145,12 +145,14 @@ panels are affected.
 ## NvsnapCaptureStuckVerifying
 
 **Means:** a capture has been verifying for over 3 h while its namespace exists. A capture is verified when a restore
-of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`); until then
-only its own namespace restores from it.
+of it serves real requests through the namespace's edge, or, for an edge with no OpenAI-compatible API, has had every pod
+stay Ready for 6 min (`restored_verify.go`, [Verify](../design/NAMESPACE-CAPTURE-V2.md#verify)); until then only its own
+namespace restores from it.
 
 **Check:**
 `kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying" and (.data.abandonedAt|not)) | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
-An instance deleted and restored again within 6 min each time (a test loop) never verifies; otherwise
+An instance deleted and restored again before its restore serves (a test loop) never verifies. The agent logs each
+attempt: `grep 'do not serve requests yet'` gives the edge pod and what it returned. Otherwise
 [follow its last restore](#following-one-capture-or-restore).
 
 ## NCCL over RDMA (`webhook.gpushareIBV`)

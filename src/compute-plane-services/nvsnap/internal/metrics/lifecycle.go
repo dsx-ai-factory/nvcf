@@ -26,7 +26,7 @@ const (
 // Capture outcomes.
 const (
 	CaptureCaptured       = "captured"        // dumped; its restore verifies it
-	CaptureVerified       = "verified"        // its restored pods served
+	CaptureVerified       = "verified"        // its restored pods served requests (or, reason readiness-only, stayed Ready)
 	CaptureUnverified     = "unverified"      // its restored pods never served
 	CaptureFailed         = "failed"          // the capture itself failed
 	CaptureRefused        = "refused"         // the preflight refused the configuration
@@ -73,7 +73,9 @@ var (
 	bytesBuckets   = []float64{1e6, 1e7, 1e8, 1e9, 5e9, 1e10, 2.5e10, 5e10, 1e11, 2.5e11, 5e11, 1e12, 2e12}
 
 	// CaptureOutcomes counts captures by method and outcome; reason is the
-	// class of a failure or refusal ("" otherwise).
+	// class of a failure or refusal, "readiness-only" for a capture
+	// verified without requests (its edge speaks no OpenAI-compatible
+	// API), "" otherwise.
 	CaptureOutcomes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "capture_outcomes_total",

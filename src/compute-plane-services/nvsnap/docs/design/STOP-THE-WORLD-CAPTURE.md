@@ -71,11 +71,12 @@ An instance resumed after a failed capture was left half dead.
    `verifying` (with `sourceNamespace`) until a restore of it serves: only the
    replacement pods of the captured instance restore from it. Restored
    processes are not enough, since an engine can restore and never finish its
-   first step. The capture becomes `complete`, for every instance of the
-   configuration, once every pod of a restore has been Ready for 6 minutes,
-   longer than a hung engine takes to drop its readiness or to give up on its
-   step and exit. A restore that has not served within 20 minutes, or whose
-   engine exits, fails the verification: the checkpoints are blocked and the
+   first step, or register where no frontend finds it. The capture becomes
+   `complete`, for every instance of the configuration, once a restore of it
+   serves real requests through the namespace's edge
+   ([Verify](NAMESPACE-CAPTURE-V2.md#verify)). A restore that has not served
+   within 3 minutes of its pods being Ready, or whose engine exits, fails the
+   verification: the checkpoints are blocked and the
    configuration starts cold (and may be captured again); a bad checkpoint
    never reaches scale-out. A restore whose pods are deleted before it serves
    leaves the capture `verifying`, for the namespace's next restore.

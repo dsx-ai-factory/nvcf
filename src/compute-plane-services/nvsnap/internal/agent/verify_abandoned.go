@@ -4,9 +4,9 @@
 package agent
 
 // A capture being verified is verified only by a restore of it, in its
-// own namespace, whose pods serve (restored_verify.go). When the namespace
-// goes first (the function undeployed, before any restore of it or before
-// one had served for restoredServedFor), nothing can verify it any more,
+// own namespace, that serves (restored_verify.go). When the namespace goes
+// first (the function undeployed, before any restore of it or before one
+// served), nothing can verify it any more,
 // and nothing said so: the record stayed "verifying", with no outcome
 // counted and no summary line. The node reaper (reapNode) now marks such a
 // record abandoned: once, by whichever agent updates it first, which

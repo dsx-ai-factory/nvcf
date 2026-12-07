@@ -30,29 +30,27 @@ func restoredPod(uid string, restored, readyAt time.Time) corev1.Pod {
 	return p
 }
 
-func TestRestoreServed(t *testing.T) {
+func TestRestoreReady(t *testing.T) {
 	now := time.Now()
 	uids := []types.UID{"a", "b"}
-	long := now.Add(-restoredServedFor - time.Minute)
+	long := now.Add(-time.Hour)
 	for _, tc := range []struct {
 		name      string
 		pods      []corev1.Pod
-		served    bool
+		ready     bool
+		since     time.Time
 		failsWith string
 	}{
-		{"both Ready long enough", []corev1.Pod{restoredPod("a", long, long), restoredPod("b", long, long)}, true, ""},
-		{"one Ready too briefly", []corev1.Pod{restoredPod("a", long, long), restoredPod("b", long, now.Add(-time.Minute))}, false, ""},
-		{"one not Ready, before the deadline", []corev1.Pod{restoredPod("a", long, long), restoredPod("b", now.Add(-5*time.Minute), time.Time{})}, false, ""},
+		{"both Ready: since the later", []corev1.Pod{restoredPod("a", long, long), restoredPod("b", long, now.Add(-time.Minute))}, true, now.Add(-time.Minute), ""},
+		{"one not Ready, before the deadline", []corev1.Pod{restoredPod("a", long, long), restoredPod("b", now.Add(-5*time.Minute), time.Time{})}, false, time.Time{}, ""},
 		{"one not Ready past the deadline", []corev1.Pod{restoredPod("a", long, long),
-			restoredPod("b", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, "pod b was not Ready"},
-		{"one Ready again too late to serve in time", []corev1.Pod{restoredPod("a", long, long),
-			restoredPod("b", now.Add(-restoredServeDeadline), now.Add(-time.Minute))}, false, "pod b was not Ready"},
-		{"one gone, past the deadline: left to verify", []corev1.Pod{restoredPod("a", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, ""},
+			restoredPod("b", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, time.Time{}, "pod b was not Ready"},
+		{"one gone, past the deadline: left to verify", []corev1.Pod{restoredPod("a", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, time.Time{}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			served, why := restoreServed(tc.pods, uids, now)
-			if served != tc.served || (tc.failsWith == "") != (why == "") || !strings.Contains(why, tc.failsWith) {
-				t.Errorf("restoreServed = %v, %q; want %v, %q", served, why, tc.served, tc.failsWith)
+			ready, since, why := restoreReady(tc.pods, uids, now)
+			if ready != tc.ready || !since.Equal(tc.since) || (tc.failsWith == "") != (why == "") || !strings.Contains(why, tc.failsWith) {
+				t.Errorf("restoreReady = %v, %v, %q; want %v, %v, %q", ready, since, why, tc.ready, tc.since, tc.failsWith)
 			}
 		})
 	}
@@ -112,18 +110,23 @@ func groupRecord(t *testing.T, kc *fake.Clientset) map[string]string {
 	return cm.Data
 }
 
-// Every pod of the restore Ready long enough verifies the capture, for
-// every namespace.
-func TestConsiderVerify_ServedVerifies(t *testing.T) {
-	long := time.Now().Add(-restoredServedFor - time.Minute)
+// A restore whose pods speak no OpenAI-compatible API (the fixture's
+// declare no port) is verified by every pod staying Ready long enough, and
+// counted as not request-verified.
+func TestConsiderVerify_NoAPIVerifiedByReadiness(t *testing.T) {
+	long := time.Now().Add(-restoredReadyHeldFor - time.Minute)
 	c, kc, leader := verifyFixture(t, long, long)
 	c.considerVerify(context.Background(), leader, restoredRef{container: "engine", group: "k1"})
 	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d["verifiedAt"] == "" || d["sourceNamespace"] != "" {
 		t.Errorf("record = %v, want the capture verified", d)
 	}
+	if v, _ := c.servedRestores.Load("served|k1|kimi-0/engine,kimi-1/engine"); v != verifiedByReadiness {
+		t.Errorf("verified by %v, want %s", v, verifiedByReadiness)
+	}
 }
 
-// Pods restored but Ready only briefly leave the capture being verified.
+// Pods with no OpenAI-compatible API, Ready only briefly, leave the
+// capture being verified.
 func TestConsiderVerify_NotYetServed(t *testing.T) {
 	c, kc, leader := verifyFixture(t, time.Now().Add(-2*time.Minute), time.Now().Add(-time.Minute))
 	c.considerVerify(context.Background(), leader, restoredRef{container: "engine", group: "k1"})
@@ -152,7 +155,7 @@ func TestConsiderVerify_NeverServedFails(t *testing.T) {
 // Only the first pod the record names decides, so two nodes' agents do
 // not both act.
 func TestConsiderVerify_OnlyTheFirstPodActs(t *testing.T) {
-	long := time.Now().Add(-restoredServedFor - time.Minute)
+	long := time.Now().Add(-restoredReadyHeldFor - time.Minute)
 	c, kc, _ := verifyFixture(t, long, long)
 	second, err := kc.CoreV1().Pods("fn").Get(context.Background(), "kimi-1", metav1.GetOptions{})
 	if err != nil {
@@ -167,7 +170,7 @@ func TestConsiderVerify_OnlyTheFirstPodActs(t *testing.T) {
 // A verified capture with failed restores: a restore of it that served
 // clears their count.
 func TestConsiderVerify_ServedClearsFailuresOfAVerifiedCapture(t *testing.T) {
-	long := time.Now().Add(-restoredServedFor - time.Minute)
+	long := time.Now().Add(-restoredReadyHeldFor - time.Minute)
 	c, kc, leader := verifyFixture(t, long, long)
 	setRecord(t, kc, map[string]string{"state": criuGroupStateComplete, groupRestoreFailuresKey: "2", groupLastRestoreFailureKey: "x"})
 	c.considerVerify(context.Background(), leader, restoredRef{container: "engine", group: "k1"})
