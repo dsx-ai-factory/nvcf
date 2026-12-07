@@ -485,3 +485,81 @@ func TestCaptureDRAOrOtherGPUPodIsNeverLeftOut(t *testing.T) {
 var errTest = errors.New("test: cannot read the connections")
 
 func resourceOne() *resource.Quantity { return resource.NewQuantity(1, resource.DecimalSI) }
+
+// probelessRestart is the status of a crash-looping container with no
+// probes, read in the second it restarted: Kubernetes marks it Ready as
+// soon as it runs. Its last run started and exited at at (exit 1).
+func probelessRestart(at time.Time, restarts int32) podOpt {
+	return func(p *corev1.Pod) {
+		yes := true
+		p.Status.Phase = corev1.PodRunning
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: p.Spec.Containers[0].Name, Started: &yes, Ready: true, RestartCount: restarts,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error",
+				StartedAt: metav1.NewTime(at), FinishedAt: metav1.NewTime(at)}}}}
+		p.Status.Conditions = []corev1.PodCondition{
+			{Type: corev1.ContainersReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(at)},
+			{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(at)},
+		}
+	}
+}
+
+// The status a probeless crash-looper shows in the second it restarts:
+// Running and Ready, 8 restarts. Ready for less than WarmFor since its
+// restart, it settles (waited on); a later read in back-off leaves it out.
+func TestCaptureProbelessCrashLoopReadReadySettlesThenLeftOut(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
+	probelessRestart(b.now, 8)(podNamed(b, "grafana-alloy"))
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureDeferred || res.Refusal.Reason != ReasonMemberSettling || len(b.eng.checkpoints) != 0 || len(b.eng.released) != 0 {
+		t.Fatalf("read Ready at its restart: want deferred (settling), got %+v released %v", res, b.eng.released)
+	}
+	crashLooping(8)(podNamed(b, "grafana-alloy"))
+	b.now = t0.Add(11 * time.Minute)
+	if res = b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured || len(res.LeftOut) != 1 {
+		t.Fatalf("in back-off: want captured with it left out, got %+v", res)
+	}
+}
+
+// A restarted CPU member Ready for longer than WarmFor since its restart
+// has recovered: refused at once, as before, within the transient bound.
+func TestCaptureRestartedCPUMemberStablyReadyIsRefused(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
+	probelessRestart(b.now.Add(-2*time.Minute), 8)(podNamed(b, "grafana-alloy"))
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm {
+		t.Fatalf("want refused not-warm, got %+v", res)
+	}
+}
+
+// A GPU member restarted and Ready a moment ago is not settling: refused.
+func TestCaptureRestartedGPUMemberReadyBrieflyIsRefused(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
+	dec := podNamed(b, "dsv-0-decode-q2w8")
+	warmSince(b.now.Add(-5*time.Second), true)(dec)
+	dec.Status.ContainerStatuses[0].RestartCount = 2
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || !strings.Contains(res.Detail, dec.Name) {
+		t.Fatalf("want refused not-warm on %s, got %+v", dec.Name, res)
+	}
+}
+
+// The re-check before the claim reads a left-out probeless crash-looper in
+// the second it restarted (Running, Ready): still crash-looping, captured.
+func TestCaptureLeftOutProbelessRestartAtRecheckIsUnchanged(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
+	b.eng.onRead = func(n int, pods []corev1.Pod) {
+		for i := range pods {
+			if n >= 2 && strings.HasPrefix(pods[i].Name, "grafana-alloy") {
+				probelessRestart(b.now, 5)(&pods[i])
+			}
+		}
+	}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured || len(res.LeftOut) != 1 {
+		t.Fatalf("want captured with it left out, got %+v", res)
+	}
+}

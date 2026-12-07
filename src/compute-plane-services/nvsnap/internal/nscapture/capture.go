@@ -514,8 +514,8 @@ func (c *Capturer) settling(plan *Plan, notLeftOut, undecided map[string]string)
 		case undecided[p.Name] != "":
 			out[p.Name] = undecided[p.Name]
 		case notLeftOut[p.Name] != "" || MayHoldGPU(p) || edge[p]:
-		case mayCrashLoop(p):
-			out[p.Name] = "it is not Ready and may be crash-looping (read between two back-offs)"
+		case mayCrashLoop(p, c.now(), c.Config.WarmFor):
+			out[p.Name] = "it may be crash-looping (read between two back-offs: not Ready, or Ready for less than the warm time since its restart)"
 		}
 	}
 	return out
@@ -585,9 +585,10 @@ func (c *Capturer) leftOutUnchanged(ctx context.Context, plan *Plan, now []corev
 		switch {
 		case p == nil || p.DeletionTimestamp != nil || Terminal(p):
 			return refuse(ReasonMemberChanged, "left-out member %s is gone or being replaced", was.Name)
-		case func() bool { _, ok := crashLoop(p); return !ok && !mayCrashLoop(p) }():
-			// Up between two back-offs is still crash-looping; Ready, or a
-			// container that runs and never restarted, is not.
+		case func() bool { _, ok := crashLoop(p); return !ok && !mayCrashLoop(p, c.now(), c.Config.WarmFor) }():
+			// Up between two back-offs is still crash-looping; Ready for
+			// the warm time since its restart, or a container that runs
+			// and never restarted, is not.
 			return refuse(ReasonMemberChanged, "left-out member %s is no longer crash-looping", was.Name)
 		}
 		who, err := c.reachedBy(ctx, LeftOutAddrs(p, svcs), plan.Pods(), sampled)

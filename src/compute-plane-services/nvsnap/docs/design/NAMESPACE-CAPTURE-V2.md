@@ -140,7 +140,7 @@ member is not held, dumped or deleted. If it was admitted with the capture
 readiness gate (held as if at the edge), the gate is released. Its
 restarts do not count as `member-changed`. Just before the record is
 claimed, each left-out member is checked again (`leftOutUnchanged`). It
-must be the same pod (same UID, not being deleted), still crash-looping (in back-off, or up between two),
+must be the same pod (same UID, not being deleted), still crash-looping (in back-off, or up between two, Ready for less than `warmFor`),
 and still reached by no captured member, sampled again. Anything else is
 `member-changed`.
 
@@ -176,8 +176,14 @@ before or after the capture.
 A member that may yet be left out is waited on, not refused (`member-settling`,
 deferred). Either its connections could not be read, or it can hold no
 GPU, is not the edge, is reached by no member, and may be crash-looping
-read between two back-offs: Running, not Ready, a container restarted, and
-every running container one that restarted. A crash-looping container
+read between two back-offs. That means Running, a container restarted,
+every running container one that restarted, and either not Ready or Ready
+for less than `warmFor` since its latest restart. The restart time is the
+latest of a restarted container's running start, its last run's end, and
+the ContainersReady transition. A container with no probes is Ready as
+soon as it runs. So a probeless crash-looper read in the second it
+restarts looks Running and Ready. Only Ready for `warmFor` counts as
+recovered. A crash-looping container
 spends part of each cycle Running, and an attempt that reads it then must
 not refuse the instance for good. The wait runs from when the rest of the
 members are warm, up to `transientWait` (30 min). A later attempt that
@@ -188,8 +194,9 @@ These cases still refuse or wait, as before:
 
 - a GPU member that restarted (`not-warm`);
 - an edge pod that restarted (`not-warm`), or is not Ready (waited for);
-- a member that restarted and is Ready again: the instance restarted
-  under the capture (`not-warm`);
+- a member that restarted and has been Ready for `warmFor` since: the
+  instance restarted under the capture (`not-warm`). A GPU member or the
+  edge is refused however briefly it has been Ready;
 - a member that restarted and runs, not Ready, past the bound above
   (`not-warm`). One with a container that runs and never restarted is
   refused at once;

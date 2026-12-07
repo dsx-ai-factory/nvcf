@@ -12,6 +12,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // Member is one member of a capture: its pod, the slot it restores into,
@@ -302,12 +303,15 @@ func crashLoop(p *corev1.Pod) (why string, ok bool) {
 }
 
 // mayCrashLoop reports a pod that may be crash-looping, read between two
-// back-offs: Running, not Ready, a container restarted, and every
-// container that runs is one that restarted (a crash-looping container up
-// for a moment). A container that runs and never restarted makes it a
-// live pod.
-func mayCrashLoop(p *corev1.Pod) bool {
-	if p.Status.Phase != corev1.PodRunning || containersReady(p) {
+// back-offs: Running, a container restarted, every container that runs
+// is one that restarted (a crash-looping container up for a moment; a
+// container that runs and never restarted makes it a live pod), and it is
+// either not Ready, or Ready for less than warmFor at now since its
+// latest restart (restartedAt). A container with no probes is Ready the
+// moment it runs, so a crash-looper read in the second it restarts looks
+// Ready; only Ready for warmFor is recovered.
+func mayCrashLoop(p *corev1.Pod, now time.Time, warmFor time.Duration) bool {
+	if p.Status.Phase != corev1.PodRunning {
 		return false
 	}
 	restarted := false
@@ -320,7 +324,44 @@ func mayCrashLoop(p *corev1.Pod) bool {
 			}
 		}
 	}
-	return restarted
+	if !restarted {
+		return false
+	}
+	if !containersReady(p) {
+		return true
+	}
+	return now.Sub(restartedAt(p)) < warmFor
+}
+
+// restartedAt is when pod p's containers last came up after a restart:
+// the latest of a restarted container's running start, its last run's
+// end, and the ContainersReady transition. Zero when none is known.
+func restartedAt(p *corev1.Pod) time.Time {
+	var at time.Time
+	later := func(t metav1.Time) {
+		if t.Time.After(at) {
+			at = t.Time
+		}
+	}
+	for _, list := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, cs := range list {
+			if cs.RestartCount == 0 {
+				continue
+			}
+			if r := cs.State.Running; r != nil {
+				later(r.StartedAt)
+			}
+			if t := cs.LastTerminationState.Terminated; t != nil {
+				later(t.FinishedAt)
+			}
+		}
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue {
+			later(c.LastTransitionTime)
+		}
+	}
+	return at
 }
 
 func containersReady(p *corev1.Pod) bool {
