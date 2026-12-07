@@ -650,8 +650,17 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     (`err UCX cannot be released: <object> calls <call> ...`);
   - memory was mapped with `UCP_MEM_MAP_ALLOCATE` or from an exported
     handle, which cannot be mapped again at its address;
-  - a call passed a parameter field the library does not know, or a worker
-    reports to the app's own event fd;
+  - a context or worker was made with a `field_mask` bit the library
+    cannot give UCX again (the refusal names the bits and, for a context,
+    the file that called `ucp_init`), a context was given a config not read
+    through `ucp_config_read` as the library saw it, or a worker reports to
+    the app's own event fd. A config is replayed as read, then each
+    `ucp_config_modify` that succeeded, in order (NIXL's UCX backend).
+    `node_local_id` (bit 9, set by Open MPI 5's `pml/ucx` and `osc/ucx`) is
+    kept and given again where UCX 1.22 lays it out, after `name`, also
+    when the library is built against older UCX headers. Open MPI's
+    `pml/ucx` also imports tag-matching calls outside the handled set, so a
+    process that uses MPI over UCX still refuses, on the import check;
   - outstanding work did not drain in time (`err busy (UCX: ...)`): a
     request the app was given and has not freed counts. The tool retries.
 - **GPU-device API:** a device memory list made after a rebuild fails with

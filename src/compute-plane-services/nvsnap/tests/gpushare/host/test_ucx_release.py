@@ -56,7 +56,15 @@ worker's control socket. It checks that
     listed with why no release can touch what it takes (a guard);
   * an app's epoll set on a worker's event fd wakes after a rebuild also
     when it was added by the raw epoll_ctl system call (as Go's runtime
-    adds it), before the release or while released.
+    adds it), before the release or while released;
+  * a context made as NIXL 1.4.0's UCX backend makes it (a config read and
+    changed key by key) and one made as Open MPI 5's pml/ucx makes it (with
+    node_local_id, which UCX headers before 1.22 lack) are released and
+    made again with the same parameters and config, and a put and a get
+    work after;
+  * a context with a field_mask bit the library does not know, or given a
+    config it did not see read, refuses "quiesce" naming the bits or the
+    config and the file that made it, with nothing destroyed.
 
 Run: python3 -I tests/gpushare/host/test_ucx_release.py
 (CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
@@ -80,6 +88,8 @@ from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
 UCP = r"""
 #include <cuda.h>
 #include <fcntl.h>
+#include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
@@ -141,12 +151,49 @@ static void rm(void *p)
     freelist = o;
 }
 
-ucs_status_t ucp_config_read(const char *e, const char *f, ucp_config_t **c) { (void)e; (void)f; *c = malloc(1); return UCS_OK; }
-ucs_status_t ucp_config_modify(ucp_config_t *c, const char *n, const char *v) { (void)c; (void)n; (void)v; return UCS_OK; }
+/* A config is what it was read with and each change made to it, in order. */
+struct cfg { char log[512]; };
+ucs_status_t ucp_config_read(const char *e, const char *f, ucp_config_t **c)
+{
+    struct cfg *g = calloc(1, sizeof(*g));
+    snprintf(g->log, sizeof(g->log), "read(%s,%s)", e ? e : "-", f ? f : "-");
+    *c = (ucp_config_t *)g;
+    return UCS_OK;
+}
+ucs_status_t ucp_config_modify(ucp_config_t *c, const char *n, const char *v)
+{
+    struct cfg *g = (struct cfg *)c;
+    size_t l = strlen(g->log);
+    snprintf(g->log + l, sizeof(g->log) - l, " %s=%s", n, v);
+    return UCS_OK;
+}
 void ucp_config_release(ucp_config_t *c) { free(c); }
+/* What the latest ucp_init was given, as UCX reads it: each field its
+ * field_mask names (node_local_id where UCX 1.22's ucp_params_t has it,
+ * after name, whatever the headers here have), and the config's log. */
+char stub_init[1024];
+int stub_inits;
 ucs_status_t ucp_init_version(unsigned a, unsigned b, const ucp_params_t *p, const ucp_config_t *c, ucp_context_h *x)
 {
-    (void)a; (void)b; (void)p; (void)c;
+    uint64_t fm = p->field_mask;
+    size_t nlid = 0;
+    char *s = stub_init;
+    size_t m = sizeof(stub_init);
+    int k;
+    if (fm & (1ULL << 9)) memcpy(&nlid, (const char *)p + offsetof(ucp_params_t, name) + sizeof(const char *), sizeof(nlid));
+    k = snprintf(s, m, "api=%u.%u fm=%#llx", a, b, (unsigned long long)fm); s += k; m -= k;
+    if (fm & UCP_PARAM_FIELD_FEATURES) { k = snprintf(s, m, " features=%#llx", (unsigned long long)p->features); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_SIZE) { k = snprintf(s, m, " request_size=%zu", p->request_size); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_INIT) { k = snprintf(s, m, " request_init=%p", (void *)p->request_init); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_CLEANUP) { k = snprintf(s, m, " request_cleanup=%p", (void *)p->request_cleanup); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_TAG_SENDER_MASK) { k = snprintf(s, m, " tag_sender_mask=%#llx", (unsigned long long)p->tag_sender_mask); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_MT_WORKERS_SHARED) { k = snprintf(s, m, " mt_workers_shared=%d", p->mt_workers_shared); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_EPS) { k = snprintf(s, m, " estimated_num_eps=%zu", p->estimated_num_eps); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_PPN) { k = snprintf(s, m, " estimated_num_ppn=%zu", p->estimated_num_ppn); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_NAME) { k = snprintf(s, m, " name=%s", p->name ? p->name : "(null)"); s += k; m -= k; }
+    if (fm & (1ULL << 9)) { k = snprintf(s, m, " node_local_id=%zu", nlid); s += k; m -= k; }
+    snprintf(s, m, " config=[%s]", c ? ((const struct cfg *)c)->log : "none");
+    stub_inits++;
     struct o *o = mk(1);
     o->fd = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC);
     *x = (ucp_context_h)o;
@@ -289,7 +336,9 @@ int cuMemRetainAllocationHandle(unsigned long long *h, void *a) { (void)a; *h = 
 
 # The plugin: what NIXL's UCX plugin does with UCX, by command.
 PLUGIN = r"""
+#include <dlfcn.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -398,20 +447,90 @@ static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
     return s;
 }
 
+/* Make the context (and say how to make the worker) as each user does:
+ *   'i', 'A': this test's own;
+ *   '1': NIXL 1.4.0's UCX backend (nixlUcxContext, src/plugins/ucx/ucx_utils.cpp):
+ *        features and mt_workers_shared, the config read from the environment
+ *        and changed key by key (nixl::ucx::config), released after the init;
+ *   '2': Open MPI 5's pml/ucx (mca_pml_ucx_open, ompi/mca/pml/ucx/pml_ucx.c,
+ *        as HPC-X 2.51 builds it): every older field and node_local_id, a
+ *        config read with the "MPI" prefix; the worker with FLAGS;
+ *   '3': '2' with a field_mask bit no UCX here defines (1 << 10);
+ *   '4': '1' with a config read from UCX directly, not through ucp_config_read
+ *        as the library sees it. */
+static char first_init[1024];  /* the stub's record of the first init */
+static void req_init(void *r) { (void)r; }
+static void req_cleanup(void *r) { (void)r; }
+static int make_ctx(char c, ucp_worker_params_t *wp)
+{
+    extern char stub_init[];
+    ucp_config_t *cfg;
+    int s;
+    /* ucp_params_t with room for node_local_id after name, as UCX 1.22 lays it out
+     * (the headers here may not have the field). */
+    struct { ucp_params_t p; size_t tail; } pp;
+    memset(&pp, 0, sizeof(pp));
+    wp->field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
+    wp->thread_mode = UCS_THREAD_MODE_MULTI;
+    if (c == '1' || c == '4') {
+        if (c == '4') {
+            void *u = dlopen("libucp-x.so", RTLD_NOW | RTLD_NOLOAD);
+            ucs_status_t (*rd)(const char *, const char *, ucp_config_t **) =
+                (ucs_status_t (*)(const char *, const char *, ucp_config_t **))dlsym(u, "ucp_config_read");
+            s = rd(NULL, NULL, &cfg);
+        } else {
+            s = ucp_config_read(NULL, NULL, &cfg);
+        }
+        const char *mods[][2] = { { "RNDV_THRESH", "inf" }, { "MAX_RMA_RAILS", "2" }, { "IB_PCI_RELAXED_ORDERING", "try" },
+                                  { "RC_GDA_NUM_CHANNELS", "0" }, { "MAX_HCA_PER_GPU", "auto" },
+                                  { "RNDV_PIPELINE_ERROR_HANDLING", "y" } };
+        for (size_t i = 0; !s && i < sizeof(mods) / sizeof(mods[0]); i++) s = ucp_config_modify(cfg, mods[i][0], mods[i][1]);
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_MT_WORKERS_SHARED;
+        pp.p.features = UCP_FEATURE_RMA | UCP_FEATURE_AMO32 | UCP_FEATURE_AMO64 | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP;
+        pp.p.mt_workers_shared = 1;
+    } else if (c == '2' || c == '3') {
+        size_t nlid = 3;
+        s = ucp_config_read("MPI", NULL, &cfg);
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_REQUEST_SIZE | UCP_PARAM_FIELD_REQUEST_INIT |
+                          UCP_PARAM_FIELD_REQUEST_CLEANUP | UCP_PARAM_FIELD_TAG_SENDER_MASK |
+                          UCP_PARAM_FIELD_MT_WORKERS_SHARED | UCP_PARAM_FIELD_ESTIMATED_NUM_EPS |
+                          UCP_PARAM_FIELD_ESTIMATED_NUM_PPN | (1ULL << 9) /* UCP_PARAM_FIELD_NODE_LOCAL_ID */;
+        if (c == '3') pp.p.field_mask |= 1ULL << 10;
+        pp.p.features = UCP_FEATURE_TAG | UCP_FEATURE_RMA;  /* RMA: this test's puts */
+        pp.p.request_size = 128;
+        pp.p.request_init = req_init;
+        pp.p.request_cleanup = req_cleanup;
+        pp.p.tag_sender_mask = 0xffffff0000000000ULL;
+        pp.p.mt_workers_shared = 0;
+        pp.p.estimated_num_eps = 5;
+        pp.p.estimated_num_ppn = 5;
+        memcpy((char *)&pp + offsetof(ucp_params_t, name) + sizeof(const char *), &nlid, sizeof(nlid));
+        wp->field_mask |= UCP_WORKER_PARAM_FIELD_FLAGS;
+        wp->thread_mode = UCS_THREAD_MODE_SINGLE;
+        wp->flags = UCP_WORKER_FLAG_IGNORE_REQUEST_LEAK;
+    } else {
+        s = ucp_config_read(NULL, NULL, &cfg);
+        if (!s) s = ucp_config_modify(cfg, "TLS", "rc");
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES;
+        pp.p.features = UCP_FEATURE_RMA | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP;
+    }
+    if (!s) s = ucp_init(&pp.p, cfg, &ctx), ucp_config_release(cfg);
+    if (!s) snprintf(first_init, sizeof(first_init), "%s", stub_init);
+    return s;
+}
+
 int plugin(char c, char *out, size_t n)
 {
     int s = 0;
-    if (c == 'i' || c == 'A') {
-        ucp_config_t *cfg;
-        ucp_params_t p = { .field_mask = UCP_PARAM_FIELD_FEATURES, .features = UCP_FEATURE_RMA | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP };
-        ucp_worker_params_t wp = { .field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE, .thread_mode = UCS_THREAD_MODE_MULTI };
+    if (c == 'i' || c == 'A' || (c >= '1' && c <= '4')) {
+        ucp_worker_params_t wp;
         ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_MAP_PARAM_FIELD_LENGTH,
                                     .address = buf, .length = sizeof(buf) };
         if (c == 'A') mp.field_mask |= UCP_MEM_MAP_PARAM_FIELD_FLAGS, mp.flags = UCP_MEM_MAP_ALLOCATE;
+        if (c == '1') mp.field_mask |= UCP_MEM_MAP_PARAM_FIELD_FLAGS, mp.flags = 0;  /* as NIXL's memReg */
         ucp_am_handler_param_t ap = { .field_mask = UCP_AM_HANDLER_PARAM_FIELD_ID | UCP_AM_HANDLER_PARAM_FIELD_CB,
                                       .id = 7, .cb = am };
-        s = ucp_config_read(NULL, NULL, &cfg);
-        if (!s) s = ucp_config_modify(cfg, "TLS", "rc"), s = s ? s : ucp_init(&p, cfg, &ctx), ucp_config_release(cfg);
+        s = make_ctx(c, &wp);
         if (!s) s = ucp_worker_create(ctx, &wp, &w);
         if (!s) s = ucp_worker_get_efd(w, &efd);
         if (!s) s = ucp_worker_set_am_recv_handler(w, &ap);
@@ -491,6 +610,18 @@ int plugin(char c, char *out, size_t n)
     }
     else if (c == 'Z') { s = close(epfd); epfd = -1; }              /* the app closes its epoll set */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
+    else if (c == '=') {                                            /* the latest init was given what the first was */
+        extern char stub_init[];
+        s = strcmp(first_init, stub_init) != 0;
+        if (s) fprintf(stderr, "first init:  %s\nlatest init: %s\n", first_init, stub_init);
+    }
+    else if (c == '#') { extern int stub_inits; s = stub_inits; }  /* inits that reached UCX */
+    else if (c == 'g') {                                            /* a get on the endpoint 'O' made */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+        ucs_status_ptr_t r = ucp_get_nbx(ep2, buf, 8, 0, rkey2, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+        if (UCS_PTR_IS_PTR(r)) ucp_request_free(r);
+    }
     snprintf(out, n, "%d", s);
     return s;
 }
@@ -1037,6 +1168,53 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         rep = self.ctl("quiesce")
         self.assertIn("plugin-tag.so calls ucp_tag_send_nbx, which this library does not handle", rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def released_and_rebuilt_as_made(self, how):
+        """Context made as `how` makes it: released, made again from the same
+        parameters and config, and a put and a get work across the rebuild."""
+        self.start()
+        self.assertEqual(self.do(how), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")
+        self.cycle()
+        self.assertEqual(self.do("#"), "2 live=1,1,0,1,0,0 uaf=0")  # made again, once
+        self.assertEqual(self.do("="), "0 live=1,1,0,1,0,0 uaf=0", "the rebuild's ucp_init differs (stderr)")
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")  # reconnect from cached metadata, put
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")  # put
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")  # get
+        self.cycle()  # a second round, from the record the first rebuild kept
+        self.assertEqual(self.do("#"), "3 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("="), "0 live=1,1,1,1,1,0 uaf=0", "after a second rebuild")
+        # The endpoint made to the peer's address was made again under its value.
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_context_made_as_nixl_makes_it_is_released_and_rebuilt(self):
+        self.released_and_rebuilt_as_made("1")
+
+    def test_a_context_made_as_open_mpi_makes_it_is_released_and_rebuilt(self):
+        # Open MPI 5's pml/ucx sets node_local_id (UCX 1.22's field_mask bit
+        # 9), which UCX headers before it do not define: it is kept and given
+        # again at its place after name.
+        self.released_and_rebuilt_as_made("2")
+
+    def test_a_context_with_a_field_this_library_does_not_know_refuses(self):
+        self.start()
+        self.assertEqual(self.do("3"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertEqual(rep, "err UCX cannot be released: a UCX context made by plugin.so set ucp_params_t "
+                              "field_mask bits 0x400, which this library cannot give UCX again", rep)
+        self.assertEqual(self.rdma_open(), 1)  # nothing destroyed, and it runs on
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_context_from_a_config_this_library_did_not_see_read_refuses(self):
+        self.start()
+        self.assertEqual(self.do("4"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertEqual(rep, "err UCX cannot be released: a UCX context made by plugin.so was given a config "
+                              "this library did not see read, so it cannot read it again", rep)
+        self.assertEqual(self.rdma_open(), 1)
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
 
 

@@ -1526,7 +1526,7 @@ static void do_quiesce(char *reply, size_t n)
      * hold new UCX work and drain it. Its RDMA files stay until "release"
      * (the check below leaves them out), so a quiesce that goes no further
      * leaves UCX as it was. */
-    char uq[200] = "";
+    char uq[320] = "";
     if (!reply[0] && nvsnap_ucx_quiesce(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
@@ -1612,7 +1612,7 @@ static void do_release(char *reply, size_t n, const char *args)
     }
     /* Before any memory goes: UCX's and NCCL's registrations of it come
      * first. UCX drained at "quiesce": its release cannot be refused. */
-    char uq[200] = "";
+    char uq[320] = "";
     if (nvsnap_ucx_release(uq, sizeof(uq)) < 0) {
         snprintf(reply, n, "%s", uq);
         pthread_mutex_unlock(&mu);
@@ -1917,7 +1917,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         snprintf(reply, n, "%s", rq);  /* GPU memory is back: NCCL's registrations of it now */
         r = CUDA_ERROR_UNKNOWN;
     }
-    char uq[200];
+    char uq[320];
     /* And UCX's, holding UCX work until "remap" has its peers' new
      * addresses and keys (or "resume"). */
     if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 1) < 0) {
@@ -2187,7 +2187,7 @@ static void do_resume(char *reply, size_t n, int hold)
         else m->down = 0;
         nm++;
     }
-    char uq[200];
+    char uq[320];
     if (r == CUDA_SUCCESS && nvsnap_ucx_rebuild(uq, sizeof(uq), 0) < 0) {  /* no "load" since a release */
         snprintf(reply, n, "%s", uq);
         r = CUDA_ERROR_UNKNOWN;

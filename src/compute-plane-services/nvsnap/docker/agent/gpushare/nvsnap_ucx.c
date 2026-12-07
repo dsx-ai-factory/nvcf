@@ -53,6 +53,7 @@
 #include <sched.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -220,9 +221,13 @@ struct ux_obj {
         struct {  /* K_CTX, K_CONFIG */
             unsigned major, minor;
             ucp_params_t p;
+            size_t node_local_id;    /* with UX_PARAM_FIELD_NODE_LOCAL_ID in p.field_mask */
             char *name, *env_prefix, *filename;
+            char *maker;             /* the file that called ucp_init, for a refusal */
             struct ux_conf_mod *mods;
-            int n_mods, has_config, unknown;
+            int n_mods, has_config;
+            uint64_t unknown_bits;   /* field_mask bits this library cannot give UCX again */
+            int config_unseen;       /* given a config this library did not see read */
         } c;
         struct {  /* K_WORKER */
             ucp_worker_params_t p;
@@ -234,7 +239,8 @@ struct ux_obj {
             int n_epr;
             ucp_am_handler_param_t am[16];
             int n_am;
-            int unknown;
+            uint64_t unknown_bits;       /* field_mask bits this library cannot give UCX again */
+            int am_overflow;             /* more handlers than am[] keeps */
         } w;
         struct {  /* K_EP: what it takes to make it again to a rebound peer */
             ucp_ep_params_t p;
@@ -327,6 +333,7 @@ static void ux_free_obj(struct ux_obj *o)
         free(o->u.c.name);
         free(o->u.c.env_prefix);
         free(o->u.c.filename);
+        free(o->u.c.maker);
         for (int i = 0; i < o->u.c.n_mods; i++) free(o->u.c.mods[i].name), free(o->u.c.mods[i].value);
         free(o->u.c.mods);
     }
@@ -501,10 +508,33 @@ static void ux_track(ucs_status_ptr_t r, const ucp_request_param_t *p)
 
 static char *ux_dup_or_null(const char *s) { return s ? strdup(s) : NULL; }
 
+/* ucp_params_t's node_local_id (field_mask bit 9; in UCX 1.22's headers,
+ * not in 1.16's): Open MPI 5's pml/ucx and osc/ucx set it. It follows name
+ * in the structure. The headers this library is built against may predate
+ * it, so it is read and given again at that place, not by member: a caller
+ * that sets the bit was built with the field there, and a UCX that took
+ * the bit at the first init takes it again. */
+#define UX_PARAM_FIELD_NODE_LOCAL_ID (1ULL << 9)
+#define UX_NODE_LOCAL_ID_AT (offsetof(ucp_params_t, name) + sizeof(const char *))
+
+/* ucp_params_t with room for node_local_id, whichever headers this is built with. */
+struct ux_params { ucp_params_t p; size_t room; };
+_Static_assert(UX_NODE_LOCAL_ID_AT + sizeof(size_t) <= sizeof(struct ux_params), "node_local_id fits");
+
 static const uint64_t ux_ctx_known = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_REQUEST_SIZE |
     UCP_PARAM_FIELD_REQUEST_INIT | UCP_PARAM_FIELD_REQUEST_CLEANUP | UCP_PARAM_FIELD_TAG_SENDER_MASK |
     UCP_PARAM_FIELD_MT_WORKERS_SHARED | UCP_PARAM_FIELD_ESTIMATED_NUM_EPS | UCP_PARAM_FIELD_ESTIMATED_NUM_PPN |
-    UCP_PARAM_FIELD_NAME;
+    UCP_PARAM_FIELD_NAME | UX_PARAM_FIELD_NODE_LOCAL_ID;
+
+/* The file name of the object holding addr (the caller of ucp_init), for a
+ * refusal to name. */
+static char *ux_maker(const void *addr)
+{
+    Dl_info di;
+    const char *f = dladdr(addr, &di) && di.dli_fname && di.dli_fname[0] ? di.dli_fname : "the program";
+    const char *b = strrchr(f, '/');
+    return strndup(b ? b + 1 : f, 64);
+}
 
 API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, ucp_config_t **config_p)
 {
@@ -560,6 +590,7 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
+    char *maker = ux_maker(__builtin_return_address(0));
     start_ctl(); /* "quiesce" must reach a process that uses UCX */
     ux_enter(1);
     int before[64], nb = ux_rdma_list(before, 64);
@@ -568,14 +599,16 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     ux_own_after(before, nb);
     pthread_mutex_unlock(&ux_mu);
     if (s != UCS_OK) {
+        free(maker);
         ux_leave();
         return s;
     }
     struct ux_obj *o = ux_new_obj(K_CTX, *context_p, l, NULL);
     o->u.c.major = api_major_version;
     o->u.c.minor = api_minor_version;
+    o->u.c.maker = maker;
     uint64_t fm = params->field_mask;
-    o->u.c.unknown = !!(fm & ~ux_ctx_known);
+    o->u.c.unknown_bits = fm & ~ux_ctx_known;
     o->u.c.p.field_mask = fm & ux_ctx_known;
     if (fm & UCP_PARAM_FIELD_FEATURES) o->u.c.p.features = params->features;
     if (fm & UCP_PARAM_FIELD_REQUEST_SIZE) o->u.c.p.request_size = params->request_size;
@@ -586,9 +619,11 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_EPS) o->u.c.p.estimated_num_eps = params->estimated_num_eps;
     if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_PPN) o->u.c.p.estimated_num_ppn = params->estimated_num_ppn;
     if (fm & UCP_PARAM_FIELD_NAME) o->u.c.name = ux_dup_or_null(params->name);
+    if (fm & UX_PARAM_FIELD_NODE_LOCAL_ID)
+        memcpy(&o->u.c.node_local_id, (const char *)params + UX_NODE_LOCAL_ID_AT, sizeof(o->u.c.node_local_id));
     pthread_mutex_lock(&ux_mu);
     struct ux_obj *c = config ? ux_find((void *)config, K_CONFIG) : NULL;
-    if (config && !c) o->u.c.unknown = 1;  /* a config this library did not see read */
+    o->u.c.config_unseen = config && !c;
     if (c) {
         o->u.c.has_config = 1;
         o->u.c.env_prefix = ux_dup_or_null(c->u.c.env_prefix);
@@ -667,7 +702,7 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
     }
     struct ux_obj *o = ux_new_obj(K_WORKER, *worker_p, l, c);
     uint64_t fm = params->field_mask;
-    o->u.w.unknown = !!(fm & ~ux_worker_known);
+    o->u.w.unknown_bits = fm & ~ux_worker_known;
     o->u.w.p.field_mask = fm & ux_worker_known;
     if (fm & UCP_WORKER_PARAM_FIELD_THREAD_MODE) o->u.w.p.thread_mode = params->thread_mode;
     if (fm & UCP_WORKER_PARAM_FIELD_CPU_MASK) o->u.w.p.cpu_mask = params->cpu_mask;
@@ -828,7 +863,7 @@ API ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h worker, const ucp_a
             o->u.w.am[i] = *param;
             if (i == o->u.w.n_am) o->u.w.n_am++;
         } else {
-            o->u.w.unknown = 1;  /* more handlers than kept */
+            o->u.w.am_overflow = 1;
         }
         pthread_mutex_unlock(&ux_mu);
     }
@@ -1297,11 +1332,18 @@ static const char *ux_unreleasable(char *why, size_t n)
 {
     for (int k = 0; k < ux_n_objs; k++) {
         struct ux_obj *o = ux_objs[k];
-        if (o->kind == K_CTX && o->u.c.unknown)
-            return snprintf(why, n, "a UCX context was made with parameters or a config this library cannot "
-                            "make again"), why;
-        if (o->kind == K_WORKER && o->u.w.unknown)
-            return snprintf(why, n, "a UCX worker was made with parameters this library cannot make again"), why;
+        if (o->kind == K_CTX && o->u.c.unknown_bits)
+            return snprintf(why, n, "a UCX context made by %s set ucp_params_t field_mask bits %#llx, which this "
+                            "library cannot give UCX again", o->u.c.maker, (unsigned long long)o->u.c.unknown_bits), why;
+        if (o->kind == K_CTX && o->u.c.config_unseen)
+            return snprintf(why, n, "a UCX context made by %s was given a config this library did not see read, so "
+                            "it cannot read it again", o->u.c.maker), why;
+        if (o->kind == K_WORKER && o->u.w.unknown_bits)
+            return snprintf(why, n, "a UCX worker was made with ucp_worker_params_t field_mask bits %#llx, which "
+                            "this library cannot give UCX again", (unsigned long long)o->u.w.unknown_bits), why;
+        if (o->kind == K_WORKER && o->u.w.am_overflow)
+            return snprintf(why, n, "a UCX worker has more active-message handlers than this library keeps (%d)",
+                            (int)(sizeof(o->u.w.am) / sizeof(o->u.w.am[0]))), why;
         if (o->kind == K_WORKER && (o->u.w.p.field_mask & UCP_WORKER_PARAM_FIELD_EVENT_FD))
             return snprintf(why, n, "a UCX worker reports to the app's own event fd"), why;
         if (o->kind == K_MEMH && o->u.m.unremappable)
@@ -1485,7 +1527,7 @@ static int ux_held_for_rebind;  /* rebuilt with UCX work held until peers' maps 
  * be released ("err ..." in reply, -1), else 0. */
 static int ux_refuse_locked(char *reply, size_t n, int *contexts)
 {
-    char why[200];
+    char why[256];
     *contexts = 0;
     for (int k = 0; k < ux_n_objs; k++) *contexts += ux_objs[k]->kind == K_CTX;
     const char *bad = *contexts ? ux_unreleasable(why, sizeof(why)) : NULL;
@@ -1679,14 +1721,18 @@ static ucs_status_t ux_rebuild_ctx(struct ux_obj *o)
 {
     ucp_config_t *cfg = NULL;
     ucs_status_t s = UCS_OK;
-    ucp_params_t p = o->u.c.p;
-    p.name = o->u.c.name;
+    struct ux_params pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.p = o->u.c.p;
+    pp.p.name = o->u.c.name;
+    if (pp.p.field_mask & UX_PARAM_FIELD_NODE_LOCAL_ID)
+        memcpy((char *)&pp + UX_NODE_LOCAL_ID_AT, &o->u.c.node_local_id, sizeof(o->u.c.node_local_id));
     if (o->u.c.has_config) {
         s = o->lib->config_read(o->u.c.env_prefix, o->u.c.filename, &cfg);
         for (int i = 0; s == UCS_OK && i < o->u.c.n_mods; i++)
             s = o->lib->config_modify(cfg, o->u.c.mods[i].name, o->u.c.mods[i].value);
     }
-    if (s == UCS_OK) s = o->lib->init_version(o->u.c.major, o->u.c.minor, &p, cfg, (ucp_context_h *)&o->real);
+    if (s == UCS_OK) s = o->lib->init_version(o->u.c.major, o->u.c.minor, &pp.p, cfg, (ucp_context_h *)&o->real);
     if (cfg) o->lib->config_release(cfg);
     return s;
 }
