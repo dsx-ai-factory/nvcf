@@ -147,7 +147,7 @@ public class RegistryMapperService {
      */
     public static boolean isAzureRegistryHostname(String hostname) {
         var host = toCanonicalHost(hostname);
-        return host != null
+        return StringUtils.isNotBlank(host)
                 && (host.equals(AZURE_REGISTRY_GLOBAL_HOSTNAME)
                         || host.endsWith("." + AZURE_REGISTRY_GLOBAL_HOSTNAME));
     }
