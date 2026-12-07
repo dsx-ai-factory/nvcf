@@ -399,3 +399,64 @@ func TestColdVerifyFailsTheCapture(t *testing.T) {
 		})
 	}
 }
+
+// The agent of any placeholder's node drives its namespace's restore, not
+// only slot 0's: with slot 0 never admitted (or never scheduled), slot 1's
+// agent drives, and the session records what it waits on. A session left
+// `restoring` (an agent restart mid-restore) is driven again too, so it
+// ends within its bound instead of leaving placeholders idle.
+func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
+	for _, state := range []string{nscapture.SessionPending, nscapture.SessionRestoring} {
+		t.Run(state, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ns := "sr-any"
+			kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, Labels: map[string]string{"function-version-id": "fv-any"}}})
+			a := newTestAgent(t, t.TempDir())
+			a.kubeClient = kc
+			a.config.NodeName = "node-1"
+			a.config.NamespaceCapture.Enabled = true
+			n := a.namespaceCapture()
+			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-any"})
+			key := nscapture.RecordKey(scope, 0)
+			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
+				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"},
+					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "1"}},
+				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
+			d := map[string]string{}
+			rec.Encode(d)
+			if _, err := kc.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: criuGroupConfigMapName(key), Namespace: a.criuFailedNamespace()}, Data: d}, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := n.sessions.Begin(ctx, ns, key); err != nil {
+				t.Fatal(err)
+			}
+			if state == nscapture.SessionRestoring {
+				if moved, err := n.sessions.Mark(ctx, ns, nscapture.SessionPending, nscapture.SessionRestoring); !moved || err != nil {
+					t.Fatalf("mark %v %v", moved, err)
+				}
+			}
+			ph := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w-1", Namespace: ns, UID: "u-w-1",
+				Annotations: map[string]string{nscapture.SessionAnnotation: key, nscapture.SlotAnnotation: "1",
+					webhook.CRIURestoreAnnotation: "ck-1"}},
+				Spec: corev1.PodSpec{NodeName: "node-1"}}
+			if _, err := kc.CoreV1().Pods(ns).Create(ctx, ph, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			n.considerPlaceholder(ctx, ph)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				driven := false
+				n.driving.Range(func(any, any) bool { driven = true; return false })
+				if driven {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no driver for a session whose slot 0 placeholder is absent")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}

@@ -57,6 +57,10 @@ type Config struct {
 	// extend it. Past it, the namespace is released and serves cold. Zero
 	// waits for none: every refusal releases at once.
 	TransientWait time.Duration
+	// RestoreTimeout bounds one group restore of a namespace's
+	// placeholders. A session left restoring past it and RestoreWait (its
+	// driver stopped: an agent restart) ends cold.
+	RestoreTimeout time.Duration
 }
 
 // ExcludeRules are the pods a namespace runs that are not the function's
@@ -108,6 +112,7 @@ func DefaultConfig() Config {
 		RestoreWait:        10 * time.Minute,
 		EdgeDependencyWait: 5 * time.Minute,
 		TransientWait:      30 * time.Minute,
+		RestoreTimeout:     60 * time.Minute,
 	}
 }
 
@@ -144,6 +149,9 @@ func (c Config) Validate() error {
 	}
 	if c.TransientWait < 0 {
 		return fmt.Errorf("namespace capture: transient wait %s is negative", c.TransientWait)
+	}
+	if c.RestoreTimeout <= 0 {
+		return fmt.Errorf("namespace capture: restore timeout %s is not positive", c.RestoreTimeout)
 	}
 	for k, v := range c.ScaleResources {
 		if !strings.Contains(k, "/") || v == "" {

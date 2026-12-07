@@ -73,6 +73,9 @@ type Session struct {
 	State     string
 	Reason    string
 	CreatedAt time.Time
+	// DecidedAt is when the session last changed state (Mark, FlipCold);
+	// zero for never.
+	DecidedAt time.Time
 	// Claims are the slots claimed at admission, by index, with when.
 	Claims map[int]time.Time
 	// ProgressAt is when the restore driver last saw a placeholder
@@ -98,6 +101,9 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 		Waiting: d["waiting"]}
 	if t, err := time.Parse(time.RFC3339Nano, d["progressAt"]); err == nil {
 		s.ProgressAt = t
+	}
+	if t, err := time.Parse(time.RFC3339Nano, d["decidedAt"]); err == nil {
+		s.DecidedAt = t
 	}
 	if t, err := time.Parse(time.RFC3339Nano, d[membersDeletedKey]); err == nil {
 		s.MembersDeletedAt = t
@@ -521,20 +527,30 @@ func Placeholders(pods []corev1.Pod, rec Record, running func(*corev1.Pod) bool)
 	return bySlot, "", nil
 }
 
-// Expired reports a pending session past its wait (ExpiredWhy).
+// Expired reports a session past its wait (ExpiredWhy).
 func (s *Sessions) Expired(sess *Session) bool {
 	return s.ExpiredWhy(sess) != ""
 }
 
-// ExpiredWhy says why a pending session is past its wait, "" when it is
-// not: no placeholder has advanced for RestoreWait since the session was
-// created, a slot was last claimed, or the driver last saw progress; or
-// the session is older than RestoreLimit, however it advances.
+// ExpiredWhy says why a pending or restoring session is past its wait, ""
+// when it is not. Pending: no placeholder has advanced for RestoreWait
+// since the session was created, a slot was last claimed, or the driver
+// last saw progress; or the session is older than RestoreLimit, however
+// it advances. Restoring: the restore started more than RestoreTimeout
+// and RestoreWait ago, so its driver stopped (an agent restart): no
+// restore runs that long.
 func (s *Sessions) ExpiredWhy(sess *Session) string {
+	now := s.now()
+	if sess.State == SessionRestoring {
+		bound := s.Config.RestoreTimeout + s.Config.RestoreWait
+		if since := now.Sub(sess.DecidedAt); since > bound {
+			return fmt.Sprintf("the restore started %s ago, past its bound %s: its driver stopped", since.Round(time.Second), bound)
+		}
+		return ""
+	}
 	if sess.State != SessionPending {
 		return ""
 	}
-	now := s.now()
 	if limit := s.Config.RestoreLimit(); now.Sub(sess.CreatedAt) > limit {
 		return fmt.Sprintf("the restore session has waited %s for every member, its limit", limit)
 	}

@@ -103,7 +103,8 @@ type nsCapture struct {
 	// decided: namespace -> the member snapshot an attempt decided on;
 	// the same pod set is not attempted again.
 	decided sync.Map
-	// driving: placeholder pod UID -> its namespace's restore runs here.
+	// driving: "<namespace>/<record>/<session created>" -> that restore
+	// session is driven from here.
 	driving sync.Map
 	// seen: "<namespace>/<pod>/<uid>" -> when its worker was first seen
 	// unheld with its inference ready (nscapture.Capturer.Seen).
@@ -707,7 +708,11 @@ func (a *Agent) placeholderDeleted(ctx context.Context, pod *corev1.Pod, why str
 
 // considerPlaceholder acts on pod, a placeholder of a namespace's restore
 // session: deleted when the session went cold (its replacement starts
-// cold), and, for slot 0, the namespace's restore driven from here.
+// cold), and the namespace's restore driven from here while the session
+// is pending or restoring. Every placeholder's agent drives, whatever its
+// slot: a slot whose placeholder never comes (unschedulable) or an agent
+// that restarted mid-restore leaves the others to decide, within the
+// session's bounds (nscapture.Sessions.ExpiredWhy).
 func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	key := pod.Annotations[nscapture.SessionAnnotation]
 	if key == "" || pod.Annotations[webhook.CRIURestoredAnnotation] != "" {
@@ -728,19 +733,24 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 		}
 		return
 	}
-	if pod.Annotations[nscapture.SlotAnnotation] != "0" || sess.State != nscapture.SessionPending {
+	if sess.State != nscapture.SessionPending && sess.State != nscapture.SessionRestoring {
 		return
 	}
-	// Driven from as soon as slot 0's placeholder is on this node, not
-	// once it runs: the driver watches every placeholder advance, ends a
-	// wait that no longer advances, and says what it waits on.
+	// Driven from as soon as a placeholder is on this node, not once it
+	// runs: the driver watches every placeholder advance, ends a wait that
+	// no longer advances, and says what it waits on. One driver per
+	// session on this agent.
 	if pod.Spec.NodeName == "" || (n.a.config.NodeName != "" && pod.Spec.NodeName != n.a.config.NodeName) {
 		return
 	}
-	if _, busy := n.driving.LoadOrStore(pod.UID, struct{}{}); busy {
+	id := pod.Namespace + "/" + key + "/" + sess.CreatedAt.UTC().Format(time.RFC3339Nano)
+	if _, busy := n.driving.LoadOrStore(id, struct{}{}); busy {
 		return
 	}
-	go n.drive(ctx, pod, key)
+	go func() {
+		defer n.driving.Delete(id)
+		n.drive(ctx, pod, key)
+	}()
 }
 
 // drive runs the restore of leader's namespace from record key.
@@ -778,8 +788,7 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 	fields := logrus.Fields{"outcome": out, "detail": detail, "duration": time.Since(t0).Round(time.Millisecond).String()}
 	switch {
 	case err != nil:
-		log.WithError(err).Warn("namespace restore: stopped; the next agent drives it")
-		n.driving.Delete(leader.UID)
+		log.WithError(err).Warn("namespace restore: stopped; the next look at a placeholder drives it again")
 	case out == nscapture.OutcomeRestored:
 		log.WithFields(fields).Info("namespace restore: restored")
 	case out == nscapture.OutcomeCold:
@@ -883,7 +892,9 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
 	req := nsRestoreRequest(rec, ph)
-	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
+	// Bounded by the session's restore timeout: a session left restoring
+	// past it ends cold (nscapture.Sessions.ExpiredWhy).
+	rctx, cancel := context.WithTimeout(ctx, e.n.cfg.RestoreTimeout)
 	defer cancel()
 	t0 := time.Now()
 	if _, err := a.groupRestore(rctx, req, e.log); err != nil {

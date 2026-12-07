@@ -287,16 +287,20 @@ aliases (`serviceAddrs`) are kept for the restore.
      count for it. A mismatch flips the session to `cold`; a controller
      not created yet is pending, not a mismatch.
   4. A pod that matches no slot flips the session to `cold`.
-  5. The leader (the placeholder of slot 0) drives from when its
-     placeholder lands on its node: it waits for every slot to be held by a
-     running placeholder, then restores all of them as one group. The wait
+  5. The agent of every placeholder's node drives, whatever the slot,
+     from when a placeholder lands on its node: it waits for every slot to
+     be held by a running placeholder, then restores all of them as one
+     group. The first driver to move the session to `restoring` restores;
+     the others wait for the outcome. A session left `restoring` past
+     `restoreTimeout` (60 min) and `restoreWait` (its driver stopped: an
+     agent restart) is ended cold by any driver. The wait
      ends only when no placeholder has advanced (been scheduled, started or
      finished an init, got its restore container running) for
      `restoreWait` (10 min), or after `transientWait` (30 min) in all: a
      placeholder still in its own setup is not time lost. An init that
      runs without restarting keeps the wait open; one that fails and
      restarts does not advance. A driver's first look counts as a step (it
-     did not see what came before). The leader logs what it waits on
+     did not see what came before). A driver logs what it waits on
      (pod, init or container, phase) at each step and every minute, and
      the cold reason names it. Timeout or a failed restore flips the
      session to `cold` once; claimed placeholders are deleted and their

@@ -50,8 +50,11 @@ type RestoreDriver struct {
 }
 
 // Drive runs namespace ns's restore from rec. It is run by the agent of
-// the slot 0 placeholder's node; a second driver finds the session no
-// longer pending and returns.
+// every placeholder's node, whichever slots are there: the first to move
+// the session to restoring restores; the others wait for the outcome. A
+// session found restoring (by another driver, or by one that stopped: an
+// agent restart) is waited on until it is decided, or ended cold once it
+// is past its bound (ExpiredWhy), so its placeholders never sit idle.
 func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outcome, detail string, err error) {
 	poll := d.Poll
 	if poll == 0 {
@@ -77,6 +80,16 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			d.deletePlaceholders(ctx, ns, rec)
 			return OutcomeCold, sess.Reason, nil
 		case SessionPending:
+		case SessionRestoring:
+			if why := d.Sessions.ExpiredWhy(sess); why != "" {
+				return d.cold(ctx, ns, rec, why)
+			}
+			select {
+			case <-ctx.Done():
+				return "", "", ctx.Err()
+			case <-time.After(poll):
+			}
+			continue
 		default:
 			return OutcomeElsewhere, "session " + sess.State, nil
 		}
@@ -86,7 +99,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		}
 		// What the restore waits on, and whether any placeholder advanced
 		// since the last look. The first look counts as a step: a driver
-		// that starts late (slot 0 scheduled last) or again (an agent
+		// that starts late (its placeholder scheduled last) or again (an agent
 		// restart) did not see what came before; RestoreLimit bounds it.
 		on := strings.Join(Waiting(pods, rec, d.Engine.Running), "; ")
 		advanced := prog.advance(pods, rec, d.Engine.Running) || first

@@ -361,3 +361,30 @@ func TestDriveFreshDriverCountsItsFirstLook(t *testing.T) {
 		t.Fatalf("%v", r)
 	}
 }
+
+// A driver that stopped in `restoring` (its agent restarted mid-restore)
+// leaves the session there. A driver that finds it so waits while the
+// restore may still be running, at most RestoreTimeout and RestoreWait
+// from the start of the restore, then ends the session cold and deletes
+// the placeholders: they never sit idle on their GPUs.
+func TestDriveRestoringLeftByAStoppedDriverEndsCold(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionRestoring); !moved || err != nil {
+		t.Fatalf("mark %v %v", moved, err)
+	}
+	// Within the bound: the restore may still run; the driver waits.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if out, detail, err := d.Drive(ctx, "sr-new", b.rec); err == nil || out == OutcomeCold {
+		t.Fatalf("%s %s %v: a restore that may still run was ended", out, detail, err)
+	}
+	b.advance(24 * time.Hour)
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeCold || len(eng.deleted) != 3 || len(eng.restored) != 0 {
+		t.Fatalf("%s %s %v deleted %v restored %v", out, detail, err, eng.deleted, eng.restored)
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionCold {
+		t.Fatalf("session %s", s.State)
+	}
+}
