@@ -799,7 +799,16 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		// pending session is ended: a restore already started is its
 		// driver's to decide.
 		log.WithError(err).Warn("namespace restore: the record is gone or unreadable; a pending session starts cold")
-		_, _ = n.sessions.FlipColdFrom(context.WithoutCancel(ctx), leader.Namespace, nscapture.SessionPending, "the record is gone or unreadable")
+		bg := context.WithoutCancel(ctx)
+		_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionPending, "the record is gone or unreadable")
+		// A restore past its bound (its driver stopped) would otherwise
+		// wait for a driver that never comes: no driver runs without
+		// the record.
+		if sess, gerr := n.sessions.Get(bg, leader.Namespace); gerr == nil && sess != nil && sess.State == nscapture.SessionRestoring && sess.Record == key {
+			if why := n.sessions.ExpiredWhy(sess); why != "" {
+				_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionRestoring, "the record is gone or unreadable; "+why)
+			}
+		}
 		return
 	}
 	d := &nscapture.RestoreDriver{Sessions: n.sessions, Engine: &nsRestoreEngine{n: n, log: log},

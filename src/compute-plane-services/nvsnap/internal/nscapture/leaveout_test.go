@@ -318,14 +318,81 @@ func TestCaptureCrashLoopingPodAMemberReachesIsRefused(t *testing.T) {
 	}
 }
 
-// Whether a member reaches the pod cannot be read (not an agent
-// restarting): refused, never left out blind.
-func TestCaptureCrashLoopingPodUnreadableConnsIsRefused(t *testing.T) {
+// Whether a member reaches the pod cannot be read (a 404 or 500 from a
+// member's agent while it restarts, not only a refused dial): the pod is
+// not left out blind, and the attempt waits, within the transient bound.
+// Readable again, the pod is left out; still unreadable past the bound,
+// the capture is refused.
+func TestCaptureCrashLoopingPodUnreadableConnsWaits(t *testing.T) {
 	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
 	b.eng.inboundErr = errTest
 	res := b.cap.Attempt(context.Background(), "sr-a")
-	if res.Outcome != CaptureRefused || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 {
-		t.Fatalf("want refused, got %+v", res)
+	if res.Outcome != CaptureDeferred || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 || len(b.eng.released) != 0 {
+		t.Fatalf("want deferred, got %+v released %v", res, b.eng.released)
+	}
+	b.eng.inboundErr = nil
+	b.now = t0.Add(12 * time.Minute)
+	if res = b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured || len(res.LeftOut) != 1 {
+		t.Fatalf("readable again: want captured with it left out, got %+v", res)
+	}
+
+	b = alloyBed(t, groveWithAlloy)
+	b.eng.inboundErr = errTest // b.now is past the bound
+	res = b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("past the bound: want refused not-warm, got %+v", res)
+	}
+}
+
+// A crash-looping container spends part of each cycle Running. An attempt
+// that reads it then waits (it may be between two back-offs); one that
+// reads it in CrashLoopBackOff leaves it out. Still so past the transient
+// bound, the capture is refused as before.
+func TestCaptureCrashLoopCaughtRunningWaitsThenLeftOut(t *testing.T) {
+	running := func(p *corev1.Pod) {
+		yes := true
+		p.Status.ContainerStatuses[0].Started = &yes
+		p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(t0.Add(9 * time.Minute))}}
+	}
+	b := alloyBed(t, groveWithAlloy)
+	b.now = t0.Add(10 * time.Minute)
+	running(podNamed(b, "grafana-alloy"))
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureDeferred || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 || len(b.eng.released) != 0 {
+		t.Fatalf("caught Running: want deferred, got %+v released %v", res, b.eng.released)
+	}
+	crashLooping(4)(podNamed(b, "grafana-alloy"))
+	b.now = t0.Add(11 * time.Minute)
+	if res = b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured || len(res.LeftOut) != 1 {
+		t.Fatalf("in back-off: want captured with it left out, got %+v", res)
+	}
+
+	b = alloyBed(t, groveWithAlloy) // b.now is past the bound
+	running(podNamed(b, "grafana-alloy"))
+	if res = b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm {
+		t.Fatalf("past the bound: want refused not-warm, got %+v", res)
+	}
+}
+
+// A pod with a container that runs, never restarted, beside a
+// crash-looping one (an etcd with a crashing metrics sidecar) is live: it
+// is not left out, and not waited for. Refused at once.
+func TestCaptureCrashLoopingSidecarOfARunningPodIsNotLeftOut(t *testing.T) {
+	withEtcd := func(p *corev1.Pod) {
+		yes := true
+		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "etcd", Image: "registry.example/etcd:3.5"})
+		p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{Name: "etcd", Started: &yes, Ready: true,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(t0)}}})
+	}
+	sh := shape{name: "Grove+etcd with a crashing sidecar", pods: func(ns, salt string) []corev1.Pod {
+		return append(shapes[1].pods(ns, salt), *alloy(ns, "xk2p9"+salt, withEtcd, stamped()))
+	}}
+	b := alloyBed(t, sh)
+	b.now = t0.Add(10 * time.Minute)
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("want refused not-warm at once, got %+v", res)
 	}
 }
 

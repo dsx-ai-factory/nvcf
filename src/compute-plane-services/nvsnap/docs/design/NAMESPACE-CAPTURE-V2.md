@@ -119,16 +119,17 @@ whole namespace, the attempt leaves a member out when all of these hold
   `resourceClaims` or container `resources.claims`, whatever is claimed);
 - it is not an edge pod. With the edge unknown, every member is the edge
   and none is left out;
-- it is crash-looping: Running, not Ready, and a container (or init
-  container) that restarted is waiting in `CrashLoopBackOff` now, so no
-  process of it runs. A restart alone is not enough;
+- it is crash-looping: Running, not Ready, a container (or init container)
+  that restarted waiting in `CrashLoopBackOff` now, and no container of it
+  running, so no process of it runs. A restart alone is not enough, nor is
+  a crashing sidecar beside a container that runs (an etcd with a
+  crashing metrics sidecar is a live pod);
 - no member the capture keeps reaches it. Each kept member's network
   namespace is sampled (the same connection list the edge sample reads,
   every established TCP connection). None may have a connection to the
   pod's IP, or to the cluster IP of any Service that selects it. If a
-  sample cannot be read, the member is not left out and the capture is
-  refused (`not-warm`). An agent that cannot be reached makes the attempt
-  wait;
+  sample cannot be read (an agent restarting: a refused dial, a 404 or a
+  500), the member is not left out yet: the attempt waits on it (below);
 - every member of its controller is left out too. The record's count for
   each controller, and so the `/scale` check and the slots at restore,
   stay whole.
@@ -139,7 +140,7 @@ member is not held, dumped or deleted. If it was admitted with the capture
 readiness gate (held as if at the edge), the gate is released. Its
 restarts do not count as `member-changed`. Just before the record is
 claimed, each left-out member is checked again (`leftOutUnchanged`). It
-must be the same pod (same UID, not being deleted), still crash-looping,
+must be the same pod (same UID, not being deleted), still crash-looping (in back-off, or up between two),
 and still reached by no captured member, sampled again. Anything else is
 `member-changed`.
 
@@ -172,12 +173,26 @@ Limits: a member that connects to the pod only now and then, between the
 two samples, is not seen. Such connects fail while the pod is in back-off,
 before or after the capture.
 
+A member that may yet be left out is waited on, not refused (`member-settling`,
+deferred). Either its connections could not be read, or it can hold no
+GPU, is not the edge, is reached by no member, and may be crash-looping
+read between two back-offs: Running, not Ready, a container restarted, and
+every running container one that restarted. A crash-looping container
+spends part of each cycle Running, and an attempt that reads it then must
+not refuse the instance for good. The wait runs from when the rest of the
+members are warm, up to `transientWait` (30 min). A later attempt that
+finds the pod in back-off leaves it out. Past the bound it is refused
+`not-warm`, as before.
+
 These cases still refuse or wait, as before:
 
 - a GPU member that restarted (`not-warm`);
 - an edge pod that restarted (`not-warm`), or is not Ready (waited for);
-- a member that restarted and runs again, Ready or not: the instance
-  restarted under the capture, or a dependency is coming back (`not-warm`);
+- a member that restarted and is Ready again: the instance restarted
+  under the capture (`not-warm`);
+- a member that restarted and runs, not Ready, past the bound above
+  (`not-warm`). One with a container that runs and never restarted is
+  refused at once;
 - a crash-looping pod that a captured member reaches (`not-warm`);
 - one crash-looping pod of a controller whose other pods serve (`not-warm`);
 - a member that is not Ready but never restarted. It may still be coming
@@ -391,7 +406,8 @@ aliases (`serviceAddrs`) are kept for the restore.
      replacements start cold. The decision is stored on the session, so it
      never loops. A driver that finds its record gone (NotFound) or
      undecodable ends only a `pending` session cold. A restore that has
-     already started is left to its driver. A transient error reading the
+     already started is left to its driver, unless it is past its bound
+     (`ExpiredWhy`: its driver stopped), which is ended cold too. A transient error reading the
      record ends nothing. The read is retried with back-off (1, 2, 4,
      8 s), and after that the next look at a placeholder drives it again.
      A verify restore (the captured namespace restoring from its own
@@ -492,6 +508,7 @@ unused; v1 records are untouched by v2.
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote (a kubelet probe is not; [Edge hold](#edge-hold)), or its connections could not be read |
 | `edge-dependency` | transient | a member has not started while the edge is held |
 | `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
+| `member-settling` | transient | a member that restarted may be crash-looping (read between two back-offs), or whether a member reaches it could not be read: waited on, `not-warm` past the bound ([Left-out members](#left-out-members)) |
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |

@@ -30,12 +30,14 @@ func TestDriveRecordReadErrors(t *testing.T) {
 		getErr    error // returned for the record's Get
 		record    map[string]string
 		restoring bool
+		expired   bool // the restore started past its bound: its driver stopped
 		want      string
 	}{
 		{name: "transient error", getErr: errors.New("etcdserver: request timed out"), want: nscapture.SessionPending},
 		{name: "record gone", want: nscapture.SessionCold},
 		{name: "record undecodable", record: map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "size": "x"}, want: nscapture.SessionCold},
 		{name: "record gone while restoring", restoring: true, want: nscapture.SessionRestoring},
+		{name: "record gone, restoring past its bound", restoring: true, expired: true, want: nscapture.SessionCold},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -68,6 +70,10 @@ func TestDriveRecordReadErrors(t *testing.T) {
 				if _, err := n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.expired {
+				later := time.Now().Add(cfg.RestoreTimeout + cfg.RestoreWait + time.Minute)
+				n.sessions.Now = func() time.Time { return later }
 			}
 			leader := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-a", Name: "p"}}
 			n.drive(ctx, leader, key)

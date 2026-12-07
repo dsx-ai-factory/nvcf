@@ -278,16 +278,8 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// not the edge, crash-looping, reached by no kept member) is left out
 	// from here: the rest is decided, held, checked and captured without
 	// it (LeaveOut).
-	plan, notLeftOut, err := c.Config.LeaveOut(plan, pods, svcs, deleted, c.reaches(ctx))
-	if errors.Is(err, ErrAgentUnreachable) {
-		return CaptureResult{Outcome: CaptureWait, Key: key, Detail: "whether a member reaches a crash-looping pod: " + err.Error()}
-	}
+	plan, notLeftOut, undecided := c.Config.LeaveOut(plan, pods, svcs, deleted, c.reaches(ctx))
 	res := CaptureResult{Key: key, Members: len(plan.Members)}
-	if err != nil {
-		// Cannot tell whether a member depends on it: not left out.
-		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNotWarm,
-			"a member crash-loops, and whether a captured member reaches it cannot be read: %v", err)))
-	}
 	for _, l := range plan.LeftOut {
 		res.LeftOut = append(res.LeftOut, l.Why)
 	}
@@ -328,7 +320,16 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	ok, warmAt, why := WarmHeld(plan.Pods(), held, c.now(), c.Config.WarmFor)
 	if !ok {
-		if who, restarted := restartedMember(plan.Pods()); restarted {
+		// Members that may yet be left out: waited on, not refused, while
+		// the rest is warm, up to the transient bound (settling).
+		settling := c.settling(plan, notLeftOut, undecided)
+		var others []*corev1.Pod
+		for _, p := range plan.Pods() {
+			if settling[p.Name] == "" {
+				others = append(others, p)
+			}
+		}
+		if who, restarted := restartedMember(others); restarted {
 			// Never warm again: nothing would capture this pod set.
 			r := refuse(ReasonNotWarm, "member %s restarted before the capture", who)
 			if w := notLeftOut[who]; w != "" {
@@ -336,11 +337,29 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 			}
 			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
 		}
-		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
-			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who), edgeReadySince(plan.Edge)))
+		ok, warmAt, why = WarmHeld(others, held, c.now(), c.Config.WarmFor)
+		if len(settling) == 0 || !ok {
+			if who, waits := EdgeDependency(others, plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
+				return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who), edgeReadySince(plan.Edge)))
+			}
+			if len(others) == 0 {
+				ok, warmAt, why = false, time.Time{}, "no members"
+			}
+			res.Outcome, res.RetryAt, res.Detail = CaptureWait, warmAt, why
+			return res
 		}
-		res.Outcome, res.RetryAt, res.Detail = CaptureWait, warmAt, why
-		return res
+		// The rest is warm: only settling members keep it from the capture.
+		names := make([]string, 0, len(settling))
+		for n := range settling {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		detail := fmt.Sprintf("member %s restarted before the capture; %s", names[0], settling[names[0]])
+		if until := warmAt.Add(c.Config.TransientWait); c.Config.TransientWait > 0 && c.now().Before(until) {
+			r := refuse(ReasonMemberSettling, "%s", detail)
+			return c.with(res, CaptureResult{Outcome: CaptureDeferred, Key: key, Refusal: r, RetryAt: until, Detail: r.Error()})
+		}
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNotWarm, "%s (still so %s after it could first be captured)", detail, c.Config.TransientWait)))
 	}
 	// From here, a refusal that clears on its own is waited out from
 	// warmAt, when the namespace could first have been captured.
@@ -479,6 +498,29 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	return res
 }
 
+// settling are the members of plan that LeaveOut kept but may yet leave
+// out, by name, with why: whether a member reaches one could not be read
+// (undecided), or one that can hold no GPU, is not the edge and is not
+// reached by a member may be crash-looping, read between two back-offs
+// (mayCrashLoop).
+func (c *Capturer) settling(plan *Plan, notLeftOut, undecided map[string]string) map[string]string {
+	edge := map[*corev1.Pod]bool{}
+	for _, e := range plan.Edge {
+		edge[e] = true
+	}
+	out := map[string]string{}
+	for _, p := range plan.Pods() {
+		switch {
+		case undecided[p.Name] != "":
+			out[p.Name] = undecided[p.Name]
+		case notLeftOut[p.Name] != "" || MayHoldGPU(p) || edge[p]:
+		case mayCrashLoop(p):
+			out[p.Name] = "it is not Ready and may be crash-looping (read between two back-offs)"
+		}
+	}
+	return out
+}
+
 // reaches returns LeaveOut's question for this attempt: which of kept
 // holds an established connection (either way) to one of addrs, by
 // sampling each kept member's connections (CaptureEngine.InboundConns,
@@ -543,7 +585,9 @@ func (c *Capturer) leftOutUnchanged(ctx context.Context, plan *Plan, now []corev
 		switch {
 		case p == nil || p.DeletionTimestamp != nil || Terminal(p):
 			return refuse(ReasonMemberChanged, "left-out member %s is gone or being replaced", was.Name)
-		case func() bool { _, ok := crashLoop(p); return !ok }():
+		case func() bool { _, ok := crashLoop(p); return !ok && !mayCrashLoop(p) }():
+			// Up between two back-offs is still crash-looping; Ready, or a
+			// container that runs and never restarted, is not.
 			return refuse(ReasonMemberChanged, "left-out member %s is no longer crash-looping", was.Name)
 		}
 		who, err := c.reachedBy(ctx, LeftOutAddrs(p, svcs), plan.Pods(), sampled)

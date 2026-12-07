@@ -47,6 +47,11 @@ const (
 	// Ready (OrderedStart). Not a refusal of the attempt: the namespace is
 	// captured, and its record committed failed with it, never restored.
 	ReasonOrderedStart = "ordered-start"
+	// ReasonMemberSettling: a member that restarted, can hold no GPU and
+	// is not the edge may be crash-looping (read between two back-offs),
+	// or whether a member reaches it could not be read: waited on
+	// (Capturer, settling); past the bound, not-warm.
+	ReasonMemberSettling = "member-settling"
 )
 
 var reasonClass = map[string]Class{
@@ -64,6 +69,7 @@ var reasonClass = map[string]Class{
 	ReasonAgentsUnsettled: Transient,
 	ReasonRecordBusy:      Transient,
 	ReasonOrderedStart:    Structural,
+	ReasonMemberSettling:  Transient,
 }
 
 // waits are the transient reasons that clear on their own while the
@@ -78,6 +84,7 @@ var waits = map[string]bool{
 	ReasonMemberChanged:   true,
 	ReasonEdgeDepends:     true,
 	ReasonRecordBusy:      true,
+	ReasonMemberSettling:  true,
 }
 
 // Waits reports whether a refusal for reason is waited out (waits).

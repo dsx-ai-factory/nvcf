@@ -157,8 +157,9 @@ func (c Config) derive(p *Plan, pods []corev1.Pod, svcs []corev1.Service, delete
 //   - reaches says no member the capture keeps reaches it (an established
 //     connection to its pod IP, or to the cluster IP of a Service that
 //     selects it): nothing captured depends on it. reaches is asked once
-//     per such member, with the members that would be kept; its error
-//     ends LeaveOut with no member left out, and is returned;
+//     per such member, with the members that would be kept. When it
+//     cannot tell (its error), the member is kept and named in undecided:
+//     the capture waits on it (Capturer, settling);
 //   - every member of its controller is left out too, so the capture's
 //     count of each controller (Controllers, its /scale at restore) and
 //     its slots stay whole.
@@ -169,16 +170,16 @@ func (c Config) derive(p *Plan, pods []corev1.Pod, svcs []corev1.Service, delete
 // the capture does not have would otherwise end the session cold. The
 // members' connections to it would be closed before the dump, as to any
 // pod outside the capture (Addrs); reaches found none. notLeftOut says,
-// for a crash-looping member that is kept, why. pods, svcs and deleted
+// for a crash-looping member kept because a member reaches it, why. pods, svcs and deleted
 // are what the plan was made from (PlanAfter).
 func (c Config) LeaveOut(plan *Plan, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time,
-	reaches func(p *corev1.Pod, addrs []string, kept []*corev1.Pod) (who string, err error)) (out *Plan, notLeftOut map[string]string, err error) {
+	reaches func(p *corev1.Pod, addrs []string, kept []*corev1.Pod) (who string, err error)) (out *Plan, notLeftOut, undecided map[string]string) {
 	edge := map[*corev1.Pod]bool{}
 	for _, e := range plan.Edge {
 		edge[e] = true
 	}
 	why := map[*corev1.Pod]string{}
-	notLeftOut = map[string]string{}
+	notLeftOut, undecided = map[string]string{}, map[string]string{}
 	// broken: by controller, whether every member of it is a candidate.
 	broken := map[string]bool{}
 	candidate := func(m Member) bool {
@@ -210,7 +211,7 @@ func (c Config) LeaveOut(plan *Plan, pods []corev1.Pod, svcs []corev1.Service, d
 		}
 	}
 	if len(kept) == len(plan.Members) {
-		return plan, notLeftOut, nil
+		return plan, notLeftOut, undecided
 	}
 	reached := map[string]bool{}
 	for _, m := range plan.Members {
@@ -220,7 +221,9 @@ func (c Config) LeaveOut(plan *Plan, pods []corev1.Pod, svcs []corev1.Service, d
 		}
 		who, err := reaches(m.Pod, LeftOutAddrs(m.Pod, svcs), kept)
 		if err != nil {
-			return plan, notLeftOut, err
+			reached[k] = true
+			undecided[m.Pod.Name] = "whether a member reaches it cannot be read: " + err.Error()
+			continue
 		}
 		if who != "" {
 			reached[k] = true
@@ -240,10 +243,10 @@ func (c Config) LeaveOut(plan *Plan, pods []corev1.Pod, svcs []corev1.Service, d
 		res.Controllers[k]++
 	}
 	if len(res.LeftOut) == 0 || len(res.Members) == 0 {
-		return plan, notLeftOut, nil
+		return plan, notLeftOut, undecided
 	}
 	c.derive(&res, pods, svcs, deleted)
-	return &res, notLeftOut, nil
+	return &res, notLeftOut, undecided
 }
 
 // LeftOutAddrs are the addresses a member reaching pod p connects to:
@@ -267,8 +270,8 @@ func LeftOutAddrs(p *corev1.Pod, svcs []corev1.Service) []string {
 }
 
 // crashLoop says why pod p is crash-looping (LeaveOut), ok false when it
-// is not: Running, not Ready, and a container (or init container) that
-// restarted is waiting in CrashLoopBackOff now.
+// is not: Running, not Ready, a container (or init container) that
+// restarted waiting in CrashLoopBackOff now, and no container running.
 func crashLoop(p *corev1.Pod) (why string, ok bool) {
 	if p.Status.Phase != corev1.PodRunning {
 		return "", false
@@ -283,15 +286,50 @@ func crashLoop(p *corev1.Pod) (why string, ok bool) {
 			}
 		}
 	}
-	if !backOff {
+	if !backOff || containersReady(p) {
 		return "", false
 	}
-	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue {
-			return "", false
+	// No container of it runs: a running sibling (an etcd beside a
+	// crashing metrics sidecar) is a live pod.
+	for _, list := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, cs := range list {
+			if cs.State.Running != nil {
+				return "", false
+			}
 		}
 	}
 	return fmt.Sprintf("member %s is not Ready (CrashLoopBackOff, %d restarts): left out; it starts fresh", p.Name, restarts), true
+}
+
+// mayCrashLoop reports a pod that may be crash-looping, read between two
+// back-offs: Running, not Ready, a container restarted, and every
+// container that runs is one that restarted (a crash-looping container up
+// for a moment). A container that runs and never restarted makes it a
+// live pod.
+func mayCrashLoop(p *corev1.Pod) bool {
+	if p.Status.Phase != corev1.PodRunning || containersReady(p) {
+		return false
+	}
+	restarted := false
+	for _, list := range [][]corev1.ContainerStatus{p.Status.InitContainerStatuses, p.Status.ContainerStatuses} {
+		for _, cs := range list {
+			if cs.RestartCount > 0 {
+				restarted = true
+			} else if cs.State.Running != nil {
+				return false
+			}
+		}
+	}
+	return restarted
+}
+
+func containersReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.ContainersReady && c.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 // uniqueIndexed refuses two members with one indexed slot: a restore
