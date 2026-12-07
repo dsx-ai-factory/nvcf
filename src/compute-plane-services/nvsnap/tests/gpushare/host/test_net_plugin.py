@@ -1,35 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""NCCL net plugins that link libibverbs open their devices through
-libnvsnap_ibv; RDMA left outside it is refused by name.
+"""RDMA left outside libnvsnap_ibv is refused by name, and the library's
+recording of who opens devices changes nothing for the caller.
 
-An NCCL net plugin (an object exporting ncclNetPlugin_v*, ncclCollNetPlugin_v*
-or ncclGinPlugin_v*) that links libibverbs gets the system's verbs from
-ld.so, not libnvsnap_ibv: its devices stay open and "quiesce" refused the
-capture without saying whose they were.
+An NCCL net plugin (an object exporting ncclNetPlugin_v*) that links
+libibverbs gets the system's verbs from ld.so, not libnvsnap_ibv: its
+devices stay open, and "quiesce" refused the capture without saying whose
+they were.
 
 No NIC and no root: a fake libibverbs opens IBDIR/uverbsN (a plain file
 standing for /dev/infiniband's) as a context's command file and a timerfd
-as its event file; the real libnvsnap_ibv (nvsnap_ibv.c) loads it as the
-real verbs (NVSNAP_IBV_REAL_LIB). A fake NCCL dlopens a plugin and looks up
-its entry with dlsym, then the plugin's init opens N devices. A probe
-program built around gpushare.c (exported with -rdynamic, as the preloaded
-library is) then runs "quiesce". The test checks that
+as its event file. A fake NCCL dlopens a plugin and looks up its entry with
+dlsym, then the plugin's init opens N devices. A probe program built around
+gpushare.c (exported with -rdynamic, as the preloaded library is) then runs
+"quiesce". The test checks that
 
-  * a plugin linking libibverbs, lazily bound or with full RELRO (calls,
-    and a function address in read-only data), opens its devices through
-    libnvsnap_ibv: "quiesce" passes, and closing them closes them there;
-  * so does a plugin found as ncclGinPlugin_v* or ncclCollNetPlugin_v*;
-  * 40 devices (80 files, more than the 64 the check used to hold) are
-    still all left out as NCCL's;
-  * a plugin importing a verbs function libnvsnap_ibv does not provide, or
-    anything from another library linking libibverbs (a provider's direct
-    verbs), is left on the system's verbs, and the refusal names it and
-    the function;
-  * so is any plugin when NCCL_IBVERBS_LIB does not name libnvsnap_ibv;
-  * an object that links libibverbs but is no net plugin is left alone,
-    and the refusal names it as the files' opener.
+  * a plugin's devices refuse "quiesce", which names the plugin as their
+    opener, and the workload's devices still work and close afterwards;
+  * an object that is no plugin is named the same way;
+  * a context closed through a function pointer from dlsym (which the
+    library does not see) leaves a record that is not matched to a later
+    file with the same number;
+  * tens of NICs of NCCL's own (libnvsnap_ibv; more files than the 64 the
+    check used to hold) are all left out;
+  * a program that is not NCCL, preloaded with the library, gets the same
+    files and contexts as without it, at IBVERBS_1.1 and at 1.0.
 
 Run: python3 -I tests/gpushare/host/test_net_plugin.py
 (IBV_INC names the directory with infiniband/verbs.h; default /usr/include.
@@ -72,7 +68,7 @@ struct ibv_device **(ibv_get_device_list)(int *n)
 }
 void ibv_free_device_list(struct ibv_device **l) { (void)l; }
 const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
-struct ibv_context *ibv_open_device(struct ibv_device *d)
+static struct ibv_context *open_dev(struct ibv_device *d)
 {
     char p[512];
     struct ibv_context *c = calloc(1, sizeof(*c));
@@ -83,6 +79,16 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
     c->num_comp_vectors = 1;
     return c;
 }
+struct ibv_context *ibv_open_device(struct ibv_device *d) { return open_dev(d); }
+/* IBVERBS_1.0's function, as libibverbs keeps one for old callers: marked
+ * by its vector count. */
+struct ibv_context *open_device_1_0(struct ibv_device *d)
+{
+    struct ibv_context *c = open_dev(d);
+    c->num_comp_vectors = 10;
+    return c;
+}
+__asm__(".symver open_device_1_0, ibv_open_device@IBVERBS_1.0");
 int ibv_close_device(struct ibv_context *c)
 {
     close(c->cmd_fd);
@@ -91,29 +97,48 @@ int ibv_close_device(struct ibv_context *c)
     return 0;
 }
 struct ibv_comp_channel *ibv_create_comp_channel(struct ibv_context *c) { (void)c; return NULL; }
+struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *a) { (void)pd; (void)a; return NULL; }
+int ibv_destroy_ah(struct ibv_ah *h) { (void)h; return 0; }
 """ % {"n": NDEVS}
 
-# A provider's direct verbs (as libmlx5's mlx5dv_*): a library of its own
-# that links libibverbs.
-PROVIDER = r"""
-#include <infiniband/verbs.h>
-int fakedv_query_device(struct ibv_context *c) { return c ? ibv_close_device(c) : 0; }
-"""
-PROVIDER_MAP = "FAKEDV_1.0 { global: fakedv_query_device; local: *; };\n"
-
 FAKE_MAP = r"""
+IBVERBS_1.0 { };
 IBVERBS_1.1 {
   global:
     ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_open_device;
-    ibv_close_device; ibv_create_comp_channel;
+    ibv_close_device; ibv_create_comp_channel; ibv_create_ah; ibv_destroy_ah;
   local: *;
-};
+} IBVERBS_1.0;
+"""
+
+# Not NCCL: a program linking libibverbs that opens devices at both
+# versions and prints what it got, run with and without the library
+# preloaded (the output must not change).
+USER = r"""
+#include <infiniband/verbs.h>
+#include <stdio.h>
+struct ibv_context *open_old(struct ibv_device *d);
+__asm__(".symver open_old, ibv_open_device@IBVERBS_1.0");
+int main(void)
+{
+    int n;
+    struct ibv_device **l = ibv_get_device_list(&n);
+    struct ibv_context *a = ibv_open_device(l[0]), *b = ibv_open_device(l[1]), *o = open_old(l[2]);
+    printf("a=%d,%d,%d b=%d,%d,%d old=%d,%d,%d\n", a->cmd_fd, a->async_fd, a->num_comp_vectors, b->cmd_fd,
+           b->async_fd, b->num_comp_vectors, o->cmd_fd, o->async_fd, o->num_comp_vectors);
+    printf("close=%d,%d,%d\n", ibv_close_device(a), ibv_close_device(b), ibv_close_device(o));
+    return 0;
+}
 """
 
 # A net plugin (or, with another ENTRY, any object) linking libibverbs.
 # Its close goes through a function address kept in read-only data, as a
-# table of operations would.
+# table of operations would. STALE: it closes its first device through
+# libibverbs's own function (from dlvsym: not seen), then opens another
+# the same way, whose files may take the first one's numbers.
 PLUGIN = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <infiniband/verbs.h>
 #include <stdlib.h>
 
@@ -128,14 +153,15 @@ static int init(int ndev)
     if (!l) return -1;
     for (int i = 0; i < n && i < ndev; i++)
         if (!(ctx[nctx++] = ibv_open_device(l[i]))) return -2;
+#ifdef STALE
+    void *h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_NOLOAD);
+    int (*cl)(struct ibv_context *) = h ? dlvsym(h, "ibv_close_device", "IBVERBS_1.1") : NULL;
+    struct ibv_context *(*op)(struct ibv_device *) = h ? dlvsym(h, "ibv_open_device", "IBVERBS_1.1") : NULL;
+    if (!cl || !op) return -3;
+    cl(ctx[0]);
+    if (!(ctx[0] = op(l[n - 1]))) return -4;
+#endif
     ibv_free_device_list(l);
-#ifdef UNSUPPORTED
-    if (getenv("NEVER_SET_HERE")) ibv_create_comp_channel(ctx[0]);
-#endif
-#ifdef PROVIDER
-    int fakedv_query_device(struct ibv_context *);
-    if (getenv("NEVER_SET_HERE")) fakedv_query_device(ctx[0]);
-#endif
     return nctx;
 }
 static int fini(void)
@@ -164,18 +190,8 @@ PROBE = r"""
 
 struct plugin { const char *name; int (*init)(int); int (*fini)(void); };
 
-int main(int argc, char **argv)
+static void quiesce(void)
 {
-    if (argc != 5) return 2;
-    void *nccl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    void *(*load)(const char *, const char *) = nccl ? (void *(*)(const char *, const char *))dlsym(nccl, "nccl_load") : NULL;
-    if (!load) { printf("error=%s\n", dlerror()); return 3; }
-    const struct plugin *p = load(argv[2], argv[3]);
-    if (!p) { printf("error=%s\n", dlerror()); return 4; }
-    printf("opened=%d\n", p->init(atoi(argv[4])));
-    void *ib = dlopen("libnvsnap_ibv.so", RTLD_NOW | RTLD_NOLOAD);
-    int (*count)(void) = ib ? (int (*)(void))dlsym(ib, "nvsnap_ibv_count") : NULL;
-    printf("ibv_count=%d\n", count ? count() : -1);
     int o = -1, m = -1;
     int scanned = rdma_files(&o, &m, 1) == 0;
     printf("scanned=%d\nopen=%d\n", scanned, o);
@@ -184,9 +200,37 @@ int main(int argc, char **argv)
     printf("quiesce_ok=%d\nreply=%s\n", !strcmp(rep, "ok quiesced"), rep);
     gate_open();
     ibv_unfence();
-    p->fini();
-    printf("ibv_count_after=%d\n", count ? count() : -1);
-    scanned = rdma_files(&o, &m, 1) == 0;
+}
+
+int main(int argc, char **argv)
+{
+    void *ib = NULL;
+    int (*count)(void) = NULL;
+    if (argc == 3 && !strcmp(argv[1], "nccl")) {
+        /* NCCL's own devices, through libnvsnap_ibv. */
+        ib = dlopen(getenv("NCCL_IBVERBS_LIB"), RTLD_NOW | RTLD_LOCAL);
+        struct ibv_device **(*list)(int *) = ib ? dlvsym(ib, "ibv_get_device_list", "IBVERBS_1.1") : NULL;
+        struct ibv_context *(*op)(struct ibv_device *) = ib ? dlvsym(ib, "ibv_open_device", "IBVERBS_1.1") : NULL;
+        if (!list || !op) { printf("error=%s\n", dlerror()); return 3; }
+        int nd, k = 0;
+        struct ibv_device **l = list(&nd);
+        for (int i = 0; i < nd && i < atoi(argv[2]); i++) k += op(l[i]) != NULL;
+        count = (int (*)(void))dlsym(ib, "nvsnap_ibv_count");
+        printf("opened=%d\nibv_count=%d\n", k, count ? count() : -1);
+        quiesce();
+        return 0;
+    }
+    if (argc != 5) return 2;
+    void *nccl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    void *(*load)(const char *, const char *) = nccl ? (void *(*)(const char *, const char *))dlsym(nccl, "nccl_load") : NULL;
+    if (!load) { printf("error=%s\n", dlerror()); return 3; }
+    const struct plugin *p = load(argv[2], argv[3]);
+    if (!p) { printf("error=%s\n", dlerror()); return 4; }
+    printf("opened=%d\n", p->init(atoi(argv[4])));
+    quiesce();
+    printf("fini=%d\n", p->fini());
+    int o = -1, m = -1;
+    int scanned = rdma_files(&o, &m, 1) == 0;
     printf("scanned_after=%d\nopen_after=%d\n", scanned, o);
     return 0;
 }
@@ -206,7 +250,7 @@ class NetPlugin(unittest.TestCase):
             with open(os.path.join(cls.ib, "uverbs%d" % i), "wb") as f:
                 f.write(b"\0" * 4096)
         for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("plugin.c", PLUGIN), ("nccl.c", NCCL),
-                           ("probe.c", PROBE), ("stub.c", STUB), ("dv.c", PROVIDER), ("dv.map", PROVIDER_MAP)):
+                           ("probe.c", PROBE), ("stub.c", STUB), ("user.c", USER)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         fake_dir = os.path.join(t, "verbs")
@@ -224,87 +268,77 @@ class NetPlugin(unittest.TestCase):
         cls.nccl = os.path.join(t, "libnccl.so")
         cc("-shared", "-fPIC", "-o", cls.nccl, os.path.join(t, "nccl.c"), "-ldl")
         link = ["-L" + fake_dir, "-l:libibverbs.so.1", "-Wl,-rpath," + fake_dir]
-        cc("-shared", "-fPIC", "-Wl,-soname,libfakedv.so.1", "-Wl,--version-script=" + os.path.join(t, "dv.map"),
-           "-o", os.path.join(fake_dir, "libfakedv.so.1"), os.path.join(t, "dv.c"), *link)
         cls.plugins = {}
         for name, flags in (("now", ["-DENTRY=ncclNetPlugin_v12", "-Wl,-z,relro", "-Wl,-z,now"]),
-                            ("lazy", ["-DENTRY=ncclNetPlugin_v12", "-Wl,-z,lazy"]),
-                            ("gin", ["-DENTRY=ncclGinPlugin_v14", "-Wl,-z,relro", "-Wl,-z,now"]),
-                            ("collnet", ["-DENTRY=ncclCollNetPlugin_v10"]),
-                            ("unsupported", ["-DENTRY=ncclNetPlugin_v12", "-DUNSUPPORTED"]),
-                            ("provider", ["-DENTRY=ncclNetPlugin_v12", "-DPROVIDER", "-l:libfakedv.so.1"]),
+                            ("stale", ["-DENTRY=ncclNetPlugin_v12", "-DSTALE"]),
                             ("user", ["-DENTRY=verbsUserApi"])):
             out = os.path.join(t, "libnccl-net-%s.so" % name)
-            libs = [f for f in flags if f.startswith("-l")]
-            cc("-shared", "-fPIC", *[f for f in flags if f not in libs], "-o", out, os.path.join(t, "plugin.c"),
-               *libs, *link)
+            cc("-shared", "-fPIC", *flags, "-o", out, os.path.join(t, "plugin.c"), *link, "-ldl")
             cls.plugins[name] = out
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
         cc("-Wno-unused-function", "-rdynamic", *rdma_defines(cls.ib), "-o", os.path.join(t, "probe"),
            os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
         cls.env = dict(os.environ, LD_LIBRARY_PATH=t, IBDIR=cls.ib, NCCL_IBVERBS_LIB=cls.ibv,
                        NVSNAP_IBV_REAL_LIB=cls.fake)
+        cls.user = os.path.join(t, "user")
+        cc("-o", cls.user, os.path.join(t, "user.c"), *link)
+        # The library as the Makefile builds it (its version script).
+        cls.shim = os.path.join(t, "libnvsnap_gpushare.so")
+        cc("-fpatchable-function-entry=4", "-fPIC", "-shared", "-Wl,--version-script=" + os.path.join(SRC, "gpushare.map"),
+           "-o", cls.shim, os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, plugin, entry="ncclNetPlugin_v12", ndev=4, unset=()):
-        env = {k: v for k, v in self.env.items() if k not in unset}
-        p = subprocess.run([os.path.join(self.tmp, "probe"), self.nccl, self.plugins[plugin], entry, str(ndev)],
-                           capture_output=True, text=True, timeout=120, env=env)
+    def run_probe(self, *args):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), *args], capture_output=True, text=True, timeout=120,
+                           env=self.env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         out = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         out["stderr"] = p.stderr
         return out
 
-    def assert_adopted(self, out, ndev):
-        self.assertEqual(out["opened"], str(ndev), out)
-        self.assertEqual(out["ibv_count"], str(ndev), "the plugin's devices are not libnvsnap_ibv's: %s" % out)
-        self.assertEqual((out["scanned"], out["open"]), ("1", "0"), out)
-        self.assertEqual(out["quiesce_ok"], "1", out)
-        self.assertEqual((out["ibv_count_after"], out["scanned_after"], out["open_after"]), ("0", "1", "0"), out)
+    def probe(self, plugin, entry="ncclNetPlugin_v12", ndev=4):
+        return self.run_probe(self.nccl, self.plugins[plugin], entry, str(ndev))
 
-    def test_plugin_with_full_relro_opens_through_libnvsnap_ibv(self):
-        self.assert_adopted(self.probe("now"), 4)
-
-    def test_lazily_bound_plugin_opens_through_libnvsnap_ibv(self):
-        self.assert_adopted(self.probe("lazy"), 4)
-
-    def test_gin_and_collnet_entries_are_plugins(self):
-        self.assert_adopted(self.probe("gin", entry="ncclGinPlugin_v14", ndev=2), 2)
-        self.assert_adopted(self.probe("collnet", entry="ncclCollNetPlugin_v10", ndev=2), 2)
-
-    def test_tens_of_nics_are_all_left_out(self):
-        self.assert_adopted(self.probe("now", ndev=40), 40)
-
-    def test_plugin_importing_what_libnvsnap_ibv_lacks_is_refused_by_name(self):
-        out = self.probe("unsupported", ndev=4)
-        self.assertEqual(out["opened"], "4", out)
-        self.assertEqual(out["ibv_count"], "-1", "a plugin libnvsnap_ibv cannot serve was adopted: %s" % out)
-        self.assertEqual((out["open"], out["quiesce_ok"]), ("8", "0"), out)
-        self.assertIn("8 opened by %s" % self.plugins["unsupported"], out["reply"])
-        self.assertIn("ibv_create_comp_channel@IBVERBS_1.1, which libnvsnap_ibv does not provide", out["reply"])
-        self.assertEqual(out["open_after"], "0", "closing through the system's verbs failed: %s" % out)
-
-    def test_plugin_using_a_providers_direct_verbs_is_refused_by_name(self):
-        out = self.probe("provider", ndev=2)
-        self.assertEqual((out["opened"], out["ibv_count"], out["open"], out["quiesce_ok"]), ("2", "-1", "4", "0"), out)
-        self.assertIn("4 opened by %s, an NCCL net plugin left on the system's verbs: it imports fakedv_query_device "
-                      "from libfakedv.so.1" % self.plugins["provider"], out["reply"])
-
-    def test_plugin_without_nvsnap_ibv_is_refused_by_name(self):
-        out = self.probe("now", unset=("NCCL_IBVERBS_LIB",))
+    def test_plugin_devices_are_refused_naming_the_plugin(self):
+        out = self.probe("now")
         self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("4", "8", "0"), out)
-        self.assertIn("8 opened by %s, an NCCL net plugin left on the system's verbs: NCCL_IBVERBS_LIB does not "
-                      "name libnvsnap_ibv.so" % self.plugins["now"], out["reply"])
+        self.assertIn("8 RDMA device file(s) open, 0 mapped, outside NCCL's verbs library (8 opened by %s)"
+                      % self.plugins["now"], out["reply"])
+        # It runs on: its devices close through the system's verbs.
+        self.assertEqual((out["fini"], out["scanned_after"], out["open_after"]), ("0", "1", "0"), out)
 
-    def test_object_that_is_no_plugin_is_left_alone_and_named(self):
+    def test_object_that_is_no_plugin_is_named(self):
         out = self.probe("user", entry="verbsUserApi", ndev=3)
-        self.assertEqual((out["opened"], out["ibv_count"], out["open"]), ("3", "-1", "6"), out)
-        self.assertEqual(out["quiesce_ok"], "0", out)
+        self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("3", "6", "0"), out)
         self.assertIn("outside NCCL's verbs library (6 opened by %s)" % self.plugins["user"], out["reply"])
-        self.assertNotIn("net plugin", out["reply"])
+
+    def test_context_closed_unseen_leaves_no_wrong_name(self):
+        # 4 devices opened as seen, the first closed and another opened
+        # through libibverbs's own functions: its 2 files are no one's the
+        # library saw, even where they took the closed one's numbers.
+        out = self.probe("stale")
+        self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("4", "8", "0"), out)
+        self.assertIn("(6 opened by %s; 2 by an opener this library did not see)" % self.plugins["stale"], out["reply"])
+
+    def test_tens_of_nics_of_nccl_are_all_left_out(self):
+        out = self.run_probe("nccl", "40")
+        self.assertEqual((out["opened"], out["ibv_count"]), ("40", "40"), out)
+        self.assertEqual((out["scanned"], out["open"], out["quiesce_ok"]), ("1", "0", "1"), out)
+
+    def test_a_program_not_nccl_sees_the_same_verbs_with_the_library(self):
+        plain = subprocess.run([self.user], capture_output=True, text=True, timeout=60, env=self.env)
+        shim = subprocess.run([self.user], capture_output=True, text=True, timeout=60,
+                              env=dict(self.env, LD_PRELOAD=self.shim))
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertEqual(shim.returncode, 0, shim.stdout + shim.stderr)
+        self.assertRegex(plain.stdout, r"old=\d+,\d+,10\b", "the 1.0 caller did not reach the 1.0 function")
+        self.assertEqual(shim.stdout, plain.stdout, "the library changed what a caller of the verbs got")
+        syms = subprocess.run(["nm", "-D", "--defined-only", self.shim], capture_output=True, text=True).stdout
+        for name in ("ibv_open_device", "ibv_close_device"):
+            self.assertIn("%s@@IBVERBS_1.1" % name, syms)
 
 
 if __name__ == "__main__":

@@ -4790,10 +4790,6 @@ EXPORT(CUresult, cuCtxEnablePeerAccess, w_peer_on, (CUcontext c, unsigned f), (c
 EXPORT(CUresult, cuCtxDisablePeerAccess, w_peer_off, (CUcontext c), (c))
 EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, cuuint64_t f, CUdriverProcAddressQueryResult *q), (s, p, v, f, q))
 
-/* NCCL net plugins (nvsnap_ibv_users.c). */
-static int net_plugin_name(const char *s);
-static void net_plugin_seen(const void *sym);
-
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
  * caller's, not ours. A library after this one asking for the next
@@ -4808,19 +4804,12 @@ void *dlsym(void *handle, const char *name)
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
-    /* NCCL looking up a net plugin's entry, before it calls the plugin's
-     * init: the plugin's verbs go to libnvsnap_ibv (nvsnap_ibv_users.c). */
-    if (handle != RTLD_NEXT && name[0] == 'n' && name[1] == 'c' && net_plugin_name(name)) {
-        void *s = real_dlsym(handle, name);
-        if (s) net_plugin_seen(s);
-        return s;
-    }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
     return real_dlsym(handle, name);
 }
 
-/* RDMA openers, and NCCL net plugins on libnvsnap_ibv (one translation
- * unit with this file). */
+/* Who opens RDMA devices outside libnvsnap_ibv (one translation unit
+ * with this file). */
 #include "nvsnap_ibv_users.c"
