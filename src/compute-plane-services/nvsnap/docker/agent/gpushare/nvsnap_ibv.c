@@ -23,10 +23,8 @@
  *
  * Handled: reliable-connected queue pairs, completion queues without a
  * completion channel, memory registered with ibv_reg_mr, ibv_reg_mr_iova2
- * or ibv_reg_dmabuf_mr (GPU memory through a CUDA dma-buf), address
- * handles (re-created at "connect", their destination translated as a
- * queue pair's), RoCE and IB.
- * A shared receive queue or another queue pair type, a
+ * or ibv_reg_dmabuf_mr (GPU memory through a CUDA dma-buf), RoCE and IB.
+ * A shared receive queue, an address handle or another queue pair type, a
  * receive with more than RECV_SGE scatter entries, a queue pair with a
  * failed completion, or an async event NCCL does not acknowledge makes the
  * suspend refuse. A refusal at the fence ("quiesce"), or at a release with no
@@ -98,8 +96,6 @@ static struct {
     int (*query_ece)(struct ibv_qp *, struct ibv_ece *);
     int (*set_ece)(struct ibv_qp *, struct ibv_ece *);
     int (*query_port_speed)(struct ibv_context *, uint8_t, uint64_t *);
-    struct ibv_ah *(*create_ah)(struct ibv_pd *, struct ibv_ah_attr *);
-    int (*destroy_ah)(struct ibv_ah *);
 } R;
 
 static pthread_once_t load_once = PTHREAD_ONCE_INIT;
@@ -116,7 +112,7 @@ static void load_real(void)
     L(query_qp, V11); L(alloc_pd, V11); L(dealloc_pd, V11); L(reg_mr, V11);
     L(reg_mr_iova2, "IBVERBS_1.8"); L(reg_dmabuf_mr, "IBVERBS_1.12"); L(dereg_mr, V11);
     L(create_cq, V11); L(destroy_cq, V11); L(create_qp, V11); L(modify_qp, V11);
-    L(destroy_qp, V11); L(fork_init, V11); L(event_type_str, V11); L(create_ah, V11); L(destroy_ah, V11);
+    L(destroy_qp, V11); L(fork_init, V11); L(event_type_str, V11);
     L(query_ece, "IBVERBS_1.10"); L(set_ece, "IBVERBS_1.10"); L(query_port_speed, "IBVERBS_1.16");
 #undef L
     /* ibv_query_gid_ex is an inline over this one (rdma-core 32 and later). */
@@ -165,10 +161,6 @@ struct vcq {
 };
 #define RECV_SGE 4  /* a receive with more makes the process uncheckpointable */
 struct recv_rec { uint64_t wr_id; int n; struct ibv_sge sg[RECV_SGE]; };
-/* An address handle: attr as the app gave it (its peer's addresses from
- * before any restore, the identities the exchange keys on); real is NULL
- * from "release" until "connect" makes it again. */
-struct vah { struct ibv_ah v; struct vpd *pd; struct ibv_ah *real; struct ibv_ah_attr attr; };
 struct vqp {
     struct ibv_qp v; struct vpd *pd; struct ibv_qp *real;
     struct ibv_qp_init_attr init;
@@ -201,7 +193,6 @@ static struct vpd **pds; static int n_pds;
 static struct vmr **mrs; static int n_mrs;
 static struct vcq **cqs; static int n_cqs;
 static struct vqp **qps; static int n_qps;
-static struct vah **ahs; static int n_ahs;
 static int unsupported;  /* an object this library cannot re-create */
 
 static void drop(void **arr, int *n, void *x)
@@ -767,82 +758,6 @@ EXPORT int ibv_set_ece(struct ibv_qp *qp, struct ibv_ece *ece)
     return r;
 }
 
-static struct vgid *gid_at_index(struct vctx *c, int port, int index)
-{
-    for (int i = 0; i < c->n_gids; i++) if (c->gids[i].port == port && c->gids[i].index == index) return &c->gids[i];
-    return NULL;
-}
-
-/* The peer table entry for an address handle's recorded address (omu
- * held): the one whose old address it is. One that is also another entry's
- * new address cannot be told apart: none, and "connect" refuses. */
-static int ah_peer(const struct ibv_ah_attr *a)
-{
-    int i = a->is_global ? rport_find(&a->grh.dgid, 0) : rport_find(NULL, a->dlid);
-    if (i < 0 || !rports[i].port) return -1;
-    for (int k = 0; k < n_rports; k++)
-        if (k != i && rports[k].port &&
-            (a->is_global ? !memcmp(rports[k].cur.raw, a->grh.dgid.raw, 16) : rports[k].cur_lid == a->dlid))
-            return -1;
-    return i;
-}
-
-/* a with its peer's new address and this device's new GID index, from the
- * current exchange (omu held). -1 when the exchange has no port row for
- * the peer. */
-static int ah_attr_now(struct vctx *c, const struct ibv_ah_attr *old, struct ibv_ah_attr *a)
-{
-    *a = *old;
-    int i = ah_peer(old);
-    if (i < 0) return -1;
-    if (a->is_global) {
-        struct vgid *g = gid_at_index(c, a->port_num, a->grh.sgid_index);
-        a->grh.dgid = rports[i].cur;
-        if (g) a->grh.sgid_index = g->cur_index;
-    }
-    a->dlid = rports[i].cur_lid;
-    return 0;
-}
-
-EXPORT struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr)
-{
-    struct vpd *p = (struct vpd *)pd;
-    if (!real_ok() || !R.create_ah) { errno = EOPNOTSUPP; return NULL; }
-    struct vah *h = calloc(1, sizeof(*h));
-    if (!h) { errno = ENOMEM; return NULL; }
-    enter();
-    /* As given, as ibv_modify_qp takes a queue pair's address: only what
-     * existed at the capture is translated ("connect"). An address the app
-     * kept from before a restore is not (see map_gid). */
-    struct ibv_ah *r = R.create_ah(p->real, attr);
-    if (r) {
-        h->pd = p; h->real = r; h->attr = *attr;
-        h->v.context = pd->context; h->v.pd = pd; h->v.handle = r->handle;
-        pthread_mutex_lock(&omu);
-        PUSHP(ahs, n_ahs, h);
-        pthread_mutex_unlock(&omu);
-    }
-    leave();
-    if (!r) free(h);
-    return r ? &h->v : NULL;
-}
-
-/* A destroy the provider refuses keeps the handle tracked (and usable). */
-EXPORT int ibv_destroy_ah(struct ibv_ah *ah)
-{
-    struct vah *h = (struct vah *)ah;
-    enter();
-    int r = h->real ? R.destroy_ah(h->real) : 0;
-    if (!r) {
-        pthread_mutex_lock(&omu);
-        drop((void **)ahs, &n_ahs, h);
-        pthread_mutex_unlock(&omu);
-    }
-    leave();
-    if (!r) free(h);
-    return r;
-}
-
 /* Events NCCL got for a queue pair or completion queue and has not
  * acknowledged yet, with the real object the acknowledgement goes to. The
  * provider's destroy of that object waits for it, so a suspend destroys
@@ -978,8 +893,8 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
 {
     struct vqp *q = (struct vqp *)qp;
     enter();
-    int r, ud = q->init.qp_type == IBV_QPT_UD;
-    if (!ud && !__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
+    int r;
+    if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
         r = q->real->context->ops.post_send(q->real, wr, bad);
     } else {
         /* Copy the chain with real keys; NCCL's stays as it wrote it. */
@@ -997,7 +912,6 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
                 cs[s] = w->sg_list[j];
                 if (!(w->send_flags & IBV_SEND_INLINE)) cs[s].lkey = lkey_of(q->pd->c, cs[s].lkey);
             }
-            if (ud && w->wr.ud.ah) cw[i].wr.ud.ah = ((struct vah *)w->wr.ud.ah)->real;  /* the provider's */
             uint32_t k;
             if (rp && (w->opcode == IBV_WR_RDMA_WRITE || w->opcode == IBV_WR_RDMA_WRITE_WITH_IMM ||
                        w->opcode == IBV_WR_RDMA_READ) && !map_get(&rp->keys, w->wr.rdma.rkey, &k))
@@ -1206,11 +1120,10 @@ static void reopen(void)
     pthread_mutex_lock(&omu);
     int pending = 0;
     for (int i = 0; i < n_qps; i++) pending += needs_connect(qps[i]);
-    for (int i = 0; i < n_ahs; i++) pending += !ahs[i]->real;  /* "connect" makes them */
     for (int i = 0; i < n_qps && !pending; i++) qps[i]->rtr.set = 0;
     pthread_mutex_unlock(&omu);
     if (pending) {
-        logf_("%d queue pair(s) or address handle(s) not reconnected yet: NCCL's calls stay held", pending);
+        logf_("%d queue pair(s) not reconnected yet: NCCL's calls stay held", pending);
         return;
     }
     pthread_mutex_lock(&gmu);
@@ -1302,19 +1215,6 @@ static int untracked(char *reply, size_t n)
         snprintf(reply, n, "err NCCL uses a verbs object this library cannot re-create (see the log)");
         return -1;
     }
-    /* An address handle's own GID entry is matched after a restore by the
-     * type recorded when the app read it: one never read through this
-     * library, or whose type was not known, cannot be matched. */
-    for (int i = 0; i < n_ahs; i++) {
-        struct ibv_ah_attr *a = &ahs[i]->attr;
-        struct vgid *g = a->is_global ? gid_at_index(ahs[i]->pd->c, a->port_num, a->grh.sgid_index) : NULL;
-        if (a->is_global && (!g || g->type < 0)) {
-            snprintf(reply, n, "err an address handle on %s uses GID index %d of port %d, %s: its address cannot be "
-                     "matched after a restore", ahs[i]->pd->c->dev.name, a->grh.sgid_index, a->port_num,
-                     g ? "whose type (IB, RoCE v1 or v2) the provider did not report" : "which was never read through this library");
-            return -1;
-        }
-    }
     for (int i = 0; i < n_qps; i++)
         if (__atomic_load_n(&qps[i]->failed, __ATOMIC_SEQ_CST) || qps[i]->slot < 0) {
             snprintf(reply, n, "err queue pair %u %s: its outstanding receives are not known", qps[i]->v.qp_num,
@@ -1378,7 +1278,6 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
     int bad = 0;
-    for (int i = 0; i < n_ahs; i++) if (ahs[i]->real && R.destroy_ah(ahs[i]->real)) bad++; else ahs[i]->real = NULL;
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
@@ -1392,7 +1291,6 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
      * rest. Kept, a queue pair would be skipped by the restore and by
      * "connect", and go on targeting its peer's old number while the peer
      * is created again. The provider's memory for it is leaked. */
-    for (int i = 0; bad && i < n_ahs; i++) if (ahs[i]->real && !ahs[i]->pd->c->real) ahs[i]->real = NULL;
     for (int i = 0; bad && i < n_qps; i++) if (qps[i]->real && !qps[i]->pd->c->real) qps[i]->real = NULL;
     for (int i = 0; bad && i < n_cqs; i++) if (cqs[i]->real && !cqs[i]->c->real) cqs[i]->real = NULL;
     for (int i = 0; bad && i < n_mrs; i++) if (mrs[i]->real && !mrs[i]->pd->c->real) mrs[i]->real = NULL;
@@ -1459,10 +1357,6 @@ static int gid_used(struct vctx *c, const struct vgid *g)
         int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
         int idx = q->attr[1].ah_attr.is_global ? q->attr[1].ah_attr.grh.sgid_index : 0;
         if (port == g->port && idx == g->index) return 1;
-    }
-    for (int i = 0; i < n_ahs; i++) {
-        const struct ibv_ah_attr *a = &ahs[i]->attr;
-        if (ahs[i]->pd->c == c && a->port_num == g->port && (a->is_global ? a->grh.sgid_index : 0) == g->index) return 1;
     }
     return 0;
 }
@@ -1689,42 +1583,12 @@ static struct vport *qp_port(struct vqp *q)
  * does not translate them), so a row would let the peer reconnect to a
  * connection that does not work. Without it the remap refuses: a cold
  * start (test_ibv.py test_remap_refuses_a_queue_pair_captured_mid_connect). */
-static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
 static struct vgid *map_gid(struct vqp *q) { return q->real && q->mask[1] & IBV_QP_AV ? qp_gid(q) : NULL; }
 
-/* The GID entry an address handle's peers reach this process by (its
- * device is open again), and its port; NULL for none. */
-static struct vgid *ah_gid(struct vah *h, struct vport **p)
-{
-    struct vctx *c = h->pd->c;
-    *p = NULL;
-    if (!c->real) return NULL;
-    for (int i = 0; i < c->n_ports; i++) if (c->ports[i].port == h->attr.port_num) *p = &c->ports[i];
-    return gid_at_index(c, h->attr.port_num, h->attr.is_global ? h->attr.grh.sgid_index : 0);
-}
-
-/* The port, key count and key rows of GID entry g of device c (the
- * caller sends each entry once). */
-static int port_rows(FILE *fp, struct vctx *c, struct vgid *g, struct vport *p)
-{
-    char a[33], b[33];
-    int lines = 0;
-    hex16(&g->old, a);
-    hex16(&g->cur, b);
-    fprintf(fp, "ibvp:%s:%u %s:%u\n", a, p ? p->old_lid : 0, b, p ? p->cur_lid : 0);
-    lines++;
-    int nk = 0;
-    for (int k = 0; k < n_mrs; k++) nk += mrs[k]->pd->c == c && mrs[k]->real;
-    fprintf(fp, "ibvn:%s:%u %d\n", a, map_token, nk);
-    lines++;
-    for (int k = 0; k < n_mrs; k++)
-        if (mrs[k]->pd->c == c && mrs[k]->real) fprintf(fp, "ibvk:%s:%u %u\n", a, mrs[k]->v.rkey, mrs[k]->real->rkey), lines++;
-    return lines;
-}
-
+static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
 EXPORT int nvsnap_ibv_map(FILE *fp)
 {
-    char a[33];
+    char a[33], b[33];
     int lines = 0;
     pthread_mutex_lock(&omu);
     if (!map_token || map_token_pid != getpid()) {  /* a forked child gets its own */
@@ -1737,22 +1601,25 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
     for (int i = 0; i < n_qps; i++) {
         struct vqp *q = qps[i];
         struct vgid *g = map_gid(q);
+        struct vport *p = qp_port(q);
         if (!g) continue;
         hex16(&g->old, a);
+        hex16(&g->cur, b);
         int seen = 0;
         for (int k = 0; k < i && !seen; k++) seen = map_gid(qps[k]) == g;
-        if (!seen) lines += port_rows(fp, q->pd->c, g, qp_port(q));
+        if (!seen) {
+            fprintf(fp, "ibvp:%s:%u %s:%u\n", a, p ? p->old_lid : 0, b, p ? p->cur_lid : 0);
+            lines++;
+            int nk = 0;
+            for (int k = 0; k < n_mrs; k++) nk += mrs[k]->pd->c == q->pd->c && mrs[k]->real;
+            fprintf(fp, "ibvn:%s:%u %d\n", a, map_token, nk);
+            lines++;
+            for (int k = 0; k < n_mrs; k++)
+                if (mrs[k]->pd->c == q->pd->c && mrs[k]->real)
+                    fprintf(fp, "ibvk:%s:%u %u\n", a, mrs[k]->v.rkey, mrs[k]->real->rkey), lines++;
+        }
         fprintf(fp, "ibvq:%s:%u:%u %u\n", a, q->v.qp_num, map_token, q->real->qp_num);
         lines++;
-    }
-    /* An address handle's peers address this process by its entry too. */
-    for (int i = 0; i < n_ahs; i++) {
-        struct vport *p;
-        struct vgid *g = ah_gid(ahs[i], &p);
-        int seen = !g;
-        for (int k = 0; k < n_qps && !seen; k++) seen = map_gid(qps[k]) == g;
-        for (int k = 0; k < i && !seen; k++) seen = ah_gid(ahs[k], &(struct vport *){ NULL }) == g;
-        if (!seen) lines += port_rows(fp, ahs[i]->pd->c, g, p);
     }
     pthread_mutex_unlock(&omu);
     return lines;
@@ -1944,7 +1811,6 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     pthread_mutex_lock(&omu);
     int want = 0;
     for (int i = 0; i < n_qps; i++) want += wants_peer(qps[i]);
-    for (int i = 0; i < n_ahs; i++) want += !ahs[i]->real;
     if (!want) {  /* nothing re-created: NCCL's calls may be running, leave its mapping alone */
         pthread_mutex_unlock(&omu);
         snprintf(reply, n, "ok reconnected 0 queue pair(s)");
@@ -2014,18 +1880,8 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     }
     if (fp) fclose(fp);
     struct ibv_qp_attr a;
-    struct ibv_ah_attr aa;
     for (int i = 0; i < n_qps && !bad; i++)
         if (wants_peer(qps[i]) && peer_attr(qps[i], &a, &ri, path, ferr, reply, n)) bad = 1;
-    for (int i = 0; i < n_ahs && !bad; i++)
-        if (!ahs[i]->real && ah_attr_now(ahs[i]->pd->c, &ahs[i]->attr, &aa)) {
-            char g[33];
-            hex16(&ahs[i]->attr.grh.dgid, g);
-            snprintf(reply, n, "err the verbs exchange has no port row (one only) for the peer of an address handle on %s "
-                     "(%s %s)", ahs[i]->pd->c->dev.name, ahs[i]->attr.is_global ? "GID" : "LID",
-                     ahs[i]->attr.is_global ? g : (snprintf(g, sizeof(g), "%u", ahs[i]->attr.dlid), g));
-            bad = 1;
-        }
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
     int n_gone = bad ? n_rports : n_keep;
     if (bad) rports = keep, n_rports = n_keep;
@@ -2057,26 +1913,10 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         q->fresh = 0;
         nq++;
     }
-    /* Address handles, on their re-created protection domains; the app's
-     * pointers stay the same. */
-    int nah = 0;
-    for (int i = 0; i < n_ahs && !bad; i++) {
-        struct vah *h = ahs[i];
-        if (h->real) continue;
-        (void)ah_attr_now(h->pd->c, &h->attr, &aa);  /* checked above */
-        if (!(h->real = R.create_ah(h->pd->real, &aa))) {
-            snprintf(reply, n, "err re-create an address handle on %s: %s", h->pd->c->dev.name, strerror(errno));
-            bad = 1;
-            break;
-        }
-        h->v.handle = h->real->handle;
-        nah++;
-    }
     pthread_mutex_unlock(&omu);
     if (bad) return -1;
-    if (nq || nah) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
-    if (nah) snprintf(reply, n, "ok reconnected %d queue pair(s), re-created %d address handle(s)", nq, nah);
-    else snprintf(reply, n, "ok reconnected %d queue pair(s)", nq);
+    if (nq) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
+    snprintf(reply, n, "ok reconnected %d queue pair(s)", nq);
     return 0;
 }
 
@@ -2095,7 +1935,6 @@ EXPORT void nvsnap_ibv_open(void)
     pthread_mutex_lock(&omu);
     int gone = __atomic_load_n(&released, __ATOMIC_SEQ_CST), pending = 0;
     for (int i = 0; i < n_qps; i++) pending += needs_connect(qps[i]);  /* re-created, not reconnected yet */
-    for (int i = 0; i < n_ahs; i++) pending += !ahs[i]->real;
     if (!gone && !pending) {
         __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
         for (int i = 0; i < n_qps; i++) qps[i]->rtr.set = 0;  /* NCCL runs on them: this restore's connect is done */

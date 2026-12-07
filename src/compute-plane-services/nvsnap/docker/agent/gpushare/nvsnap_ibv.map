@@ -9,7 +9,6 @@ IBVERBS_1.1 {
     ibv_query_port; ibv_query_gid; ibv_query_pkey; ibv_query_qp; ibv_alloc_pd;
     ibv_dealloc_pd; ibv_reg_mr; ibv_dereg_mr; ibv_create_cq; ibv_destroy_cq;
     ibv_create_qp; ibv_modify_qp; ibv_destroy_qp; ibv_fork_init; ibv_event_type_str;
-    ibv_create_ah; ibv_destroy_ah;
   local: *;
 };
 IBVERBS_1.8 { global: ibv_reg_mr_iova2; } IBVERBS_1.1;

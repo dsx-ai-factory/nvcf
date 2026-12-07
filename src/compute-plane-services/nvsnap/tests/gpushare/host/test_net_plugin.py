@@ -20,7 +20,6 @@ library is) then runs "quiesce". The test checks that
   * a plugin linking libibverbs, lazily bound or with full RELRO (calls,
     and a function address in read-only data), opens its devices through
     libnvsnap_ibv: "quiesce" passes, and closing them closes them there;
-    so does one that also imports ibv_create_ah and ibv_destroy_ah;
   * so does a plugin found as ncclGinPlugin_v* or ncclCollNetPlugin_v*;
   * 40 devices (80 files, more than the 64 the check used to hold) are
     still all left out as NCCL's;
@@ -92,8 +91,6 @@ int ibv_close_device(struct ibv_context *c)
     return 0;
 }
 struct ibv_comp_channel *ibv_create_comp_channel(struct ibv_context *c) { (void)c; return NULL; }
-struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *a) { (void)pd; (void)a; return NULL; }
-int ibv_destroy_ah(struct ibv_ah *h) { (void)h; return 0; }
 """ % {"n": NDEVS}
 
 # A provider's direct verbs (as libmlx5's mlx5dv_*): a library of its own
@@ -108,7 +105,7 @@ FAKE_MAP = r"""
 IBVERBS_1.1 {
   global:
     ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_open_device;
-    ibv_close_device; ibv_create_comp_channel; ibv_create_ah; ibv_destroy_ah;
+    ibv_close_device; ibv_create_comp_channel;
   local: *;
 };
 """
@@ -134,9 +131,6 @@ static int init(int ndev)
     ibv_free_device_list(l);
 #ifdef UNSUPPORTED
     if (getenv("NEVER_SET_HERE")) ibv_create_comp_channel(ctx[0]);
-#endif
-#ifdef AH
-    if (getenv("NEVER_SET_HERE")) ibv_destroy_ah(ibv_create_ah(NULL, NULL));
 #endif
 #ifdef PROVIDER
     int fakedv_query_device(struct ibv_context *);
@@ -235,7 +229,6 @@ class NetPlugin(unittest.TestCase):
         cls.plugins = {}
         for name, flags in (("now", ["-DENTRY=ncclNetPlugin_v12", "-Wl,-z,relro", "-Wl,-z,now"]),
                             ("lazy", ["-DENTRY=ncclNetPlugin_v12", "-Wl,-z,lazy"]),
-                            ("ah", ["-DENTRY=ncclNetPlugin_v12", "-DAH", "-Wl,-z,relro", "-Wl,-z,now"]),
                             ("gin", ["-DENTRY=ncclGinPlugin_v14", "-Wl,-z,relro", "-Wl,-z,now"]),
                             ("collnet", ["-DENTRY=ncclCollNetPlugin_v10"]),
                             ("unsupported", ["-DENTRY=ncclNetPlugin_v12", "-DUNSUPPORTED"]),
@@ -277,13 +270,6 @@ class NetPlugin(unittest.TestCase):
 
     def test_lazily_bound_plugin_opens_through_libnvsnap_ibv(self):
         self.assert_adopted(self.probe("lazy"), 4)
-
-    def test_plugin_importing_address_handles_opens_through_libnvsnap_ibv(self):
-        # ibv_create_ah and ibv_destroy_ah, as the HPC-X Spectrum-X plugin
-        # imports them: libnvsnap_ibv provides both.
-        out = self.probe("ah")
-        self.assert_adopted(out, 4)
-        self.assertIn("6 verbs slot(s) through libnvsnap_ibv", out["stderr"])
 
     def test_gin_and_collnet_entries_are_plugins(self):
         self.assert_adopted(self.probe("gin", entry="ncclGinPlugin_v14", ndev=2), 2)
