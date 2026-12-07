@@ -243,8 +243,15 @@ func (s *Sessions) update(ctx context.Context, ns string, change func(d map[stri
 	}
 }
 
+// SessionReasonMax bounds a cold session's reason, which a failed verify
+// restore carries into its record's reason (and on into previousReason).
+// A group restore's failure names every member's error, each already
+// bounded (agent memberFailure); a bound of the whole string as small as
+// one member's kept only the first members' errors.
+const SessionReasonMax = 16 << 10
+
 // FlipCold ends namespace ns's pending (or restoring) session as cold,
-// with why. A session already decided is left as it is: the decision is
+// with why (bounded by SessionReasonMax). A session already decided is left as it is: the decision is
 // made once. It reports whether this call made it.
 func (s *Sessions) FlipCold(ctx context.Context, ns, why string) (bool, error) {
 	flipped := false
@@ -253,7 +260,7 @@ func (s *Sessions) FlipCold(ctx context.Context, ns, why string) (bool, error) {
 		if d["state"] != SessionPending && d["state"] != SessionRestoring {
 			return false, nil
 		}
-		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, 1024), s.now().UTC().Format(time.RFC3339Nano)
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
 		flipped = true
 		return true, nil
 	})

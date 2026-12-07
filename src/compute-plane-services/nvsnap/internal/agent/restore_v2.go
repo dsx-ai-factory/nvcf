@@ -221,6 +221,9 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// refused before CRIU runs, as a restore that did not run here. The
 	// tool's pid is the restored tree's, known after its GPU resume.
 	toolPID := 0
+	// toolStart is toolPID's start time, once the resume set it: the
+	// restored root's, to tell it from a later process at the open.
+	var toolStart uint64
 	resumeNIXL, nerr := a.nixlResumeFor(ctx, gs, tools.gpuToolText(), metadata.SourcePodIP, group, &toolPID, log)
 	if nerr != nil {
 		return nil, nerr
@@ -474,6 +477,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			}
 		}
 		toolPID = resumePID
+		toolStart, _ = procStartTime(procBase, resumePID)
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
 		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
@@ -499,7 +503,13 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			// sends: hold the lock until the driver says so, then release it
 			// in this pod's network namespace.
 			verdict, err := sess.awaitUnlock(ctx, log)
-			return openHeldGPUOnUnlock(group.Session, verdict, err, func() error {
+			exited := func() error {
+				if gs == nil || toolPID == 0 {
+					return nil
+				}
+				return restoredTreeExited(procBase, toolPID, toolStart)
+			}
+			return openRestoredOnUnlock(group.Session, verdict, err, exited, func() error {
 				if gs == nil {
 					return nil
 				}

@@ -30,6 +30,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -50,6 +51,10 @@ type procStat struct {
 	state   byte   // field 3: R, S, D, Z (zombie), X (dead), ...
 	threads uint64 // field 20
 	start   uint64 // field 22: clock ticks since boot
+	// exitCode is field 52, a zombie's wait status (Linux 3.5+);
+	// hasExit is false when the stat has no such field.
+	exitCode uint64
+	hasExit  bool
 }
 
 // readProcStat reads the stat of process pid under procBase.
@@ -79,7 +84,52 @@ func readProcStat(procBase string, pid int) (procStat, error) {
 	if st.start, err = strconv.ParseUint(f[startTimeField], 10, 64); err != nil {
 		return procStat{}, err
 	}
+	const exitCodeField = 52 - 3
+	if len(f) > exitCodeField {
+		if c, perr := strconv.ParseUint(f[exitCodeField], 10, 64); perr == nil {
+			st.exitCode, st.hasExit = c, true
+		}
+	}
 	return st, nil
+}
+
+// restoredTreeExited reports a restored tree whose root, host pid pid
+// (started at start; 0 when not read), has ended since its tasks resumed:
+// its pid is free, held by a later process, or a zombie, whose exit
+// status or signal it names. Otherwise, or when the stat cannot be read
+// for another reason, nil. The tree is not the agent's child, so a root
+// already reaped leaves no status to read.
+func restoredTreeExited(procBase string, pid int, start uint64) error {
+	const what = "criu-v2: the restored tree exited after resume"
+	st, err := readProcStat(procBase, pid)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%s: its root, host pid %d, is gone (no %s/%d); it was reaped, so its exit status is not known", what, pid, procBase, pid)
+	case err != nil:
+		return nil
+	case start != 0 && st.start != start:
+		return fmt.Errorf("%s: its root, host pid %d, is gone; the pid now belongs to a later process", what, pid)
+	case (st.state == 'Z' || st.state == 'X') && st.threads <= 1:
+		return fmt.Errorf("%s: its root, host pid %d, %s", what, pid, describeExit(st))
+	}
+	return nil
+}
+
+// describeExit says how a zombie ended, from its wait status.
+func describeExit(st procStat) string {
+	if !st.hasExit {
+		return "ended (its exit status is not in its stat)"
+	}
+	ws := syscall.WaitStatus(st.exitCode)
+	switch {
+	case ws.Exited():
+		return fmt.Sprintf("exited with status %d", ws.ExitStatus())
+	case ws.Signaled() && ws.CoreDump():
+		return fmt.Sprintf("was killed by signal %d (%s), core dumped", int(ws.Signal()), ws.Signal())
+	case ws.Signaled():
+		return fmt.Sprintf("was killed by signal %d (%s)", int(ws.Signal()), ws.Signal())
+	}
+	return fmt.Sprintf("ended with wait status %#x", st.exitCode)
 }
 
 // procStartTime returns the start time of process pid under procBase, in

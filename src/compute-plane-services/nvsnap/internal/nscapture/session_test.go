@@ -449,3 +449,36 @@ func TestSessionMembersDeleted(t *testing.T) {
 		t.Fatalf("reset kept the deletion: %+v", s)
 	}
 }
+
+// A failed verify restore's reason names every member's error, each
+// bounded on its own; the session keeps them all (it cut the whole
+// string at 1 KiB, keeping only the first members'), up to
+// SessionReasonMax.
+func TestFlipColdKeepsEveryMembersReason(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	var parts []string
+	for i := 0; i < 10; i++ {
+		parts = append(parts, "sr-a/member-"+strconv.Itoa(i)+": "+strings.Repeat("x", 700))
+	}
+	why := "the restore failed: group restore s1: 10 of 10 members failed: " + strings.Join(parts, "; ")
+	if _, err := b.s.Begin(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := b.s.FlipCold(ctx, "sr-a", why); !ok || err != nil {
+		t.Fatalf("flip %v %v", ok, err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); s.Reason != why || !strings.Contains(s.Reason, "member-9: ") {
+		t.Fatalf("reason kept %d of %d bytes", len(s.Reason), len(why))
+	}
+	// Negative: still bounded.
+	if _, err := b.s.Begin(ctx, "sr-b", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.s.FlipCold(ctx, "sr-b", strings.Repeat("y", 2*SessionReasonMax)); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-b"); len(s.Reason) != SessionReasonMax {
+		t.Fatalf("unbounded reason: %d bytes", len(s.Reason))
+	}
+}

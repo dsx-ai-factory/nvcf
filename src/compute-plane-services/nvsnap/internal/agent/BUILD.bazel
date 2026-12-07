@@ -313,6 +313,7 @@ go_test(
         "restored_condition_test.go",
         "restored_root_test.go",
         "restored_stacks_test.go",
+        "restored_tree_exited_test.go",
         "restored_verify_test.go",
         "restored_watch_test.go",
         "restoreoverlay_http_test.go",
