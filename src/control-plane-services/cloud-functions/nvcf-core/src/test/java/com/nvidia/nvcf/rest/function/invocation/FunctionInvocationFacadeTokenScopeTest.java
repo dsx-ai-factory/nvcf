@@ -179,6 +179,19 @@ class FunctionInvocationFacadeTokenScopeTest {
     }
 
     @Test
+    void assertionTokenCannotWidenVersionsOnSingleFunctionEndpoint() {
+        var auth = notaryToken(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
+                                                       isNull()))
+                .thenReturn(List.of(context(FUNCTION_A, VERSION_A1)));
+
+        assertThatThrownBy(() -> facade.issueFunctionInvocationToken(
+                new InvocationTokenRequest("client"), NCA_ID, FUNCTION_A, null, auth))
+                .isInstanceOf(ForbiddenException.class);
+        verify(notaryClient, never()).issueFunctionInvocationAssertionToken(any(), any());
+    }
+
+    @Test
     void singleFunctionTokenForVersionScopedKeyIsPinnedToAllowedVersions() {
         var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
         when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
