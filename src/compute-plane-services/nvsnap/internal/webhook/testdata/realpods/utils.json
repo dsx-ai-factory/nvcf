@@ -111,7 +111,7 @@
      },
      {
       "name": "INSTANCE_ID",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
      },
      {
       "name": "HELM_CHART_NAMESPACE",
@@ -221,15 +221,15 @@
      },
      {
       "name": "FUNCTION_ID",
-      "value": "00000000-0000-0000-0000-000000000002"
-     },
-     {
-      "name": "FUNCTION_NAME",
       "value": "redacted"
      },
      {
+      "name": "FUNCTION_NAME",
+      "value": "internal-cl-pd-deepseek-v4_1-flash-nvsnap"
+     },
+     {
       "name": "FUNCTION_SECRETS_PRESENT",
-      "value": "true"
+      "value": "redacted"
      },
      {
       "name": "FUNCTION_TAGS",
@@ -304,7 +304,7 @@
      },
      {
       "name": "INSTANCE_ID",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
      },
      {
       "name": "INSTANCE_TYPE",
@@ -336,7 +336,7 @@
      },
      {
       "name": "NCA_ID",
-      "value": "redacted"
+      "value": "nca-redacted"
      },
      {
       "name": "NICLLS_CONTAINER",
@@ -658,15 +658,15 @@
      },
      {
       "name": "FUNCTION_ID",
-      "value": "00000000-0000-0000-0000-000000000002"
-     },
-     {
-      "name": "FUNCTION_NAME",
       "value": "redacted"
      },
      {
+      "name": "FUNCTION_NAME",
+      "value": "internal-cl-pd-deepseek-v4_1-flash-nvsnap"
+     },
+     {
       "name": "FUNCTION_SECRETS_PRESENT",
-      "value": "true"
+      "value": "redacted"
      },
      {
       "name": "FUNCTION_TAGS",
@@ -741,7 +741,7 @@
      },
      {
       "name": "INSTANCE_ID",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
      },
      {
       "name": "INSTANCE_TYPE",
@@ -773,7 +773,7 @@
      },
      {
       "name": "NCA_ID",
-      "value": "redacted"
+      "value": "nca-redacted"
      },
      {
       "name": "NICLLS_CONTAINER",
@@ -943,7 +943,7 @@
      },
      {
       "name": "INSTANCE_ID",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-miniservice"
      },
      {
       "name": "HELM_CHART_NAMESPACE",

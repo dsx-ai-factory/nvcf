@@ -182,7 +182,7 @@
      },
      {
       "name": "GROVE_HEADLESS_SERVICE",
-      "value": "redacted"
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
      },
      {
       "name": "GROVE_PCLQ_POD_INDEX",
@@ -235,11 +235,11 @@
      },
      {
       "name": "DYN_NAMESPACE",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-dsv-pd"
      },
      {
       "name": "DYN_NAMESPACE_PREFIX",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-dsv-pd"
      },
      {
       "name": "DYN_NAMESPACE_PREFIX_STRICT",
@@ -275,7 +275,7 @@
      },
      {
       "name": "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT",
-      "value": "2.0"
+      "value": "redacted"
      },
      {
       "name": "DYN_ROUTER_MIN_INITIAL_WORKERS",
@@ -617,7 +617,7 @@
      },
      {
       "name": "GROVE_HEADLESS_SERVICE",
-      "value": "redacted"
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
      },
      {
       "name": "GROVE_PCLQ_POD_INDEX",
