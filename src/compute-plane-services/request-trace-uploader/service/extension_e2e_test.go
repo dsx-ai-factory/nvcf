@@ -238,14 +238,26 @@ func TestNewUploaderRejectsAnExtensionItCannotRun(t *testing.T) {
 }
 
 // blockedPost sends a POST to a handler that never answers on its own and
-// reports how it ended.
+// reports how it ended. The probe has its own deadline, ended with the
+// test, so a server that never closes the connection fails the test
+// instead of hanging it; reaching that deadline is reported apart from the
+// server closing the connection, which callers may expect.
 func blockedPost(t *testing.T, url string) <-chan error {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
 	result := make(chan error, 1)
 	go func() {
-		resp, err := http.Post(url, "application/json", strings.NewReader("{}"))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader("{}"))
 		if err == nil {
-			resp.Body.Close()
+			req.Header.Set("Content-Type", "application/json")
+			var resp *http.Response
+			if resp, err = http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+			}
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("POST %s reached the probe's own deadline: the server neither answered nor closed it", url)
 		}
 		result <- err
 	}()
