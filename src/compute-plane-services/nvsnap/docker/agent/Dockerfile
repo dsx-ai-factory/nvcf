@@ -38,7 +38,8 @@ RUN gcc -O2 -o /src/nvsnap-cuda-checkpoint /src/nvsnap-cuda-checkpoint.c \
 # nvsnap-gpu-suspend, which drives it. Both run inside workload containers,
 # so they are built against an old glibc (Rocky Linux 8): they then load in
 # any image with glibc 2.17 or later. They need only the CUDA 13 driver API
-# header (CUcheckpointGpuPair); libcuda is the workload's, at run time.
+# header (CUcheckpointGpuPair) and NVML's (the memory guard); libcuda and
+# libnvidia-ml are the workload's, at run time.
 # The header is the same on every architecture: it is taken from the build
 # machine's image, whose include path resolves (the arm64 image's links point
 # at the x86_64 target and cannot be read when building for arm64).
@@ -46,6 +47,7 @@ FROM --platform=$BUILDPLATFORM nvidia/cuda:13.0.3-devel-ubuntu22.04 AS cuda-head
 FROM rockylinux:8 AS gpushare-builder
 RUN dnf -y install gcc make rdma-core-devel && dnf clean all
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /cuda/include/cuda.h
+COPY --from=cuda-headers /usr/local/cuda/include/nvml.h /cuda/include/nvml.h
 # Sources only: binaries from a local build would look up to date to make
 # and end up in the image, possibly for the wrong architecture.
 COPY docker/agent/gpushare/Makefile docker/agent/gpushare/*.c docker/agent/gpushare/*.h docker/agent/gpushare/*.map /src/gpushare/
@@ -325,6 +327,9 @@ ARG APP_VERSION=dev
 RUN echo "${APP_VERSION}" > /criu-bundle/BUNDLE_VERSION
 # Keeps restore placeholders and staging pods alive, from the node bundle.
 COPY --from=idle-builder /bin/nvsnap-idle /criu-bundle/nvsnap-idle
+
+# Third-party notices for the binaries above.
+COPY NOTICE /usr/share/doc/nvsnap/NOTICE
 
 # Bundle staging script: the agent DaemonSet's nvsnap-bundle-stage init
 # container runs it to copy /criu-bundle/. onto a node hostPath that the

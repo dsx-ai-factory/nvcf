@@ -1,4 +1,4 @@
-// Copyright 2012-2025 The NATS Authors
+// Copyright 2012-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -27,6 +27,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -108,6 +109,34 @@ type CompressionOpts struct {
 	RTTThresholds []time.Duration
 }
 
+func (c1 *CompressionOpts) equals(c2 *CompressionOpts) bool {
+	if c1 == c2 {
+		return true
+	}
+	if (c1 == nil && c2 != nil) || (c1 != nil && c2 == nil) {
+		return false
+	}
+	if c1.Mode != c2.Mode {
+		return false
+	}
+	// For s2_auto, if one has an empty RTTThresholds, it is equivalent
+	// to the defaultCompressionS2AutoRTTThresholds array, so compare with that.
+	if c1.Mode == CompressionS2Auto {
+		rtts1 := c1.RTTThresholds
+		if len(rtts1) == 0 {
+			rtts1 = defaultCompressionS2AutoRTTThresholds
+		}
+		rtts2 := c2.RTTThresholds
+		if len(rtts2) == 0 {
+			rtts2 = defaultCompressionS2AutoRTTThresholds
+		}
+		if !reflect.DeepEqual(rtts1, rtts2) {
+			return false
+		}
+	}
+	return true
+}
+
 // GatewayOpts are options for gateways.
 // NOTE: This structure is no longer used for monitoring endpoints
 // and json tags are deprecated and may be removed in the future.
@@ -130,6 +159,8 @@ type GatewayOpts struct {
 	RejectUnknown     bool                 `json:"reject_unknown,omitempty"` // config got renamed to reject_unknown_cluster
 	WriteDeadline     time.Duration        `json:"-"`
 	WriteTimeout      WriteTimeoutPolicy   `json:"-"`
+	PingInterval      time.Duration        `json:"-"`
+	MaxPingsOut       int                  `json:"-"`
 
 	// Not exported, for tests.
 	resolver         netResolver
@@ -200,10 +231,23 @@ type LeafNodeOpts struct {
 	// east-west propagation.
 	IsolateLeafnodeInterest bool `json:"-"`
 
+	// DialTimeout is the amount of time the server will wait for the TCP
+	// connection to a remote server to be established. This is useful on high
+	// latency links where the default (DEFAULT_ROUTE_DIAL, 1 second) is not
+	// enough for the handshake to complete. It applies to all remotes, but can
+	// be overridden on a per-remote basis with RemoteLeafOpts.DialTimeout.
+	// If not set (or <= 0), DEFAULT_ROUTE_DIAL is used.
+	DialTimeout time.Duration `json:"-"`
+
+	// PingInterval and MaxPingsOut, if set, override the default PingInterval
+	// and MaxPingsOut for leafnode connections.
+	PingInterval time.Duration `json:"-"`
+	MaxPingsOut  int           `json:"-"`
+
 	// Not exported, for tests.
-	resolver    netResolver
-	dialTimeout time.Duration
-	connDelay   time.Duration
+	resolver  netResolver
+	connDelay time.Duration
+	dialer    leafNodeDialer
 
 	// Snapshot of configured TLS options.
 	tlsConfigOpts *TLSConfigOpts
@@ -235,6 +279,13 @@ type RemoteLeafOpts struct {
 	// connection.
 	FirstInfoTimeout time.Duration `json:"-"`
 
+	// DialTimeout is the amount of time the server will wait for the TCP
+	// connection to this remote server to be established. This is useful on
+	// high latency links where the default is not enough for the handshake to
+	// complete. If not set (or <= 0), the server-wide LeafNodeOpts.DialTimeout
+	// is used, which itself defaults to DEFAULT_ROUTE_DIAL (1 second).
+	DialTimeout time.Duration `json:"-"`
+
 	// Compression options for this remote. Each remote could have a different
 	// setting and also be different from the LeafNode options.
 	Compression CompressionOpts `json:"-"`
@@ -248,7 +299,7 @@ type RemoteLeafOpts struct {
 		NoMasking   bool `json:"-"`
 	}
 
-	// HTTP Proxy configuration for WebSocket connections
+	// HTTP proxy configuration, used for all remote URLs
 	Proxy struct {
 		// URL of the HTTP proxy server (e.g., "http://proxy.example.com:8080")
 		URL string `json:"-"`
@@ -258,6 +309,10 @@ type RemoteLeafOpts struct {
 		Password string `json:"-"`
 		// Timeout for proxy connection
 		Timeout time.Duration `json:"-"`
+		// TLSConfig for the connection to an https proxy, nil uses system roots
+		TLSConfig *tls.Config `json:"-"`
+		// TLSTimeout for the TLS handshake with an https proxy, in seconds, defaults to DEFAULT_LEAF_TLS_TIMEOUT
+		TLSTimeout float64 `json:"-"`
 	}
 
 	tlsConfigOpts *TLSConfigOpts
@@ -283,18 +338,63 @@ type RemoteLeafOpts struct {
 	// existing connection will be closed and not solicited again (until it is changed
 	// to `false` again.
 	Disabled bool `json:"-"`
+
+	// If this is set to true, this remote will ignore any server leafnode URLs
+	// returned by the hub, allowing the user to fully manage the servers this
+	// remote can connect to.
+	IgnoreDiscoveredServers bool `json:"-"`
+}
+
+// Returns a string representation of this `RemoteLeafOpts` object, containing
+// the URLs (unredacted), the account (or "$G" if none is specified) and, if present,
+// the credentials filename.
+func (r *RemoteLeafOpts) name() string {
+	return generateRemoteLeafOptsName(r, false)
+}
+
+// Same than RemoteLeafOpts.name() but uses redacted URLs. This is to be used for logging.
+func (r *RemoteLeafOpts) safeName() string {
+	return generateRemoteLeafOptsName(r, true)
+}
+
+func generateRemoteLeafOptsName(r *RemoteLeafOpts, redacted bool) string {
+	acc := r.LocalAccount
+	if acc == _EMPTY_ {
+		acc = globalAccountName
+	}
+	var optional string
+	// There could be Credentials or NKey, not both (would be caught as a misconfig)
+	if c := r.Credentials; c != _EMPTY_ {
+		optional = fmt.Sprintf(", credentials=%q", c)
+	} else if nk := r.Nkey; nk != _EMPTY_ {
+		if redacted {
+			optional = ", nkey=\"[REDACTED]\""
+		} else {
+			optional = fmt.Sprintf(", nkey=%q", nk)
+		}
+	}
+	var urls []*url.URL
+	if redacted {
+		urls = redactURLList(r.URLs)
+	} else {
+		urls = r.URLs
+	}
+	return fmt.Sprintf("urls=%q, account=%q%s", urls, acc, optional)
 }
 
 // JSLimitOpts are active limits for the meta cluster
 type JSLimitOpts struct {
 	MaxRequestBatch           int           `json:"max_request_batch,omitempty"`             // MaxRequestBatch is the maximum amount of updates that can be sent in a batch
 	MaxAckPending             int           `json:"max_ack_pending,omitempty"`               // MaxAckPending is the server limit for maximum amount of outstanding Acks
-	MaxHAAssets               int           `json:"max_ha_assets,omitempty"`                 // MaxHAAssets is the maximum of Streams and Consumers that may have more than 1 replica
+	MaxHAAssets               int           `json:"max_ha_assets,omitempty"`                 // MaxHAAssets is the maximum number of Streams and Consumers that may have more than 1 replica, per server, enforced by the meta leader
 	Duplicates                time.Duration `json:"max_duplicate_window,omitempty"`          // Duplicates is the maximum value for duplicate tracking on Streams
 	MaxBatchInflightPerStream int           `json:"max_batch_inflight_per_stream,omitempty"` // MaxBatchInflightPerStream is the maximum amount of open batches per stream
 	MaxBatchInflightTotal     int           `json:"max_batch_inflight_total,omitempty"`      // MaxBatchInflightTotal is the maximum amount of total open batches per server
 	MaxBatchSize              int           `json:"max_batch_size,omitempty"`                // MaxBatchSize is the maximum amount of messages allowed in a batch publish to a Stream
 	MaxBatchTimeout           time.Duration `json:"max_batch_timeout,omitempty"`             // MaxBatchTimeout is the maximum time to receive the commit message after receiving the first message of a batch
+
+	// Max asset limits
+	DefaultMaxConsumers int `json:"default_max_consumers,omitempty"` // DefaultMaxConsumers is the maximum number of consumers per stream (unless overwritten on the stream or the account) (-1=unlimited)
 }
 
 type JSTpmOpts struct {
@@ -387,9 +487,11 @@ type Options struct {
 	JetStreamTpm               JSTpmOpts
 	JetStreamMaxCatchup        int64
 	JetStreamRequestQueueLimit int64
+	JetStreamInfoQueueLimit    int64
 	JetStreamMetaCompact       uint64
 	JetStreamMetaCompactSize   uint64
 	JetStreamMetaCompactSync   bool
+	JetStreamConcurrentIOs     int
 	StreamMaxBufferedMsgs      int               `json:"-"`
 	StreamMaxBufferedSize      int64             `json:"-"`
 	StoreDir                   string            `json:"-"`
@@ -412,6 +514,7 @@ type Options struct {
 	TLSTimeout                 float64           `json:"tls_timeout"`
 	TLS                        bool              `json:"-"`
 	TLSVerify                  bool              `json:"-"`
+	TLSVerifyOptional          bool              `json:"-"`
 	TLSMap                     bool              `json:"-"`
 	TLSCert                    string            `json:"-"`
 	TLSKey                     string            `json:"-"`
@@ -458,6 +561,10 @@ type Options struct {
 	// CheckConfig configuration file syntax test was successful and exit.
 	CheckConfig bool `json:"-"`
 
+	// CheckReloadTo is a config file to check, together with CheckConfig, whether
+	// a server running with these options can reload it or requires a restart.
+	CheckReloadTo string `json:"-"`
+
 	// DisableJetStreamBanner will not print the ascii art on startup for JetStream enabled servers
 	DisableJetStreamBanner bool `json:"-"`
 
@@ -477,6 +584,9 @@ type Options struct {
 
 	// Metadata describing the server. They will be included in 'Z' responses.
 	Metadata map[string]string `json:"-"`
+
+	// FeatureFlags the server opts-in to (or opts-out of). They will be included in 'Z' responses.
+	FeatureFlags map[string]bool `json:"-"`
 
 	// OCSPConfig enables OCSP Stapling in the server.
 	OCSPConfig    *OCSPConfig
@@ -792,6 +902,7 @@ type TLSConfigOpts struct {
 	KeyFile              string
 	CaFile               string
 	Verify               bool
+	VerifyOptional       bool
 	Insecure             bool
 	Map                  bool
 	TLSCheckKnownURLs    bool
@@ -861,6 +972,9 @@ e.g.
             "CurveP521"
         ]
     }
+
+The verify option accepts "true" (require a valid client certificate),
+"false" (do not request one) or "optional" (verify only if provided).
 
 Available cipher suites include:
 `
@@ -1748,6 +1862,29 @@ func (o *Options) processConfigFileLine(k string, v any, errors *[]error, warnin
 			*errors = append(*errors, err)
 			return
 		}
+	case "feature_flags":
+		var err error
+		switch v := v.(type) {
+		case map[string]any:
+			for mk, mv := range v {
+				tk, mv = unwrapValue(mv, &lt)
+				b, ok := mv.(bool)
+				if !ok {
+					err = &configErr{tk, fmt.Sprintf("error parsing feature flag %q: expected bool, got %T", mk, mv)}
+					break
+				}
+				if o.FeatureFlags == nil {
+					o.FeatureFlags = make(map[string]bool)
+				}
+				o.FeatureFlags[mk] = b
+			}
+		default:
+			err = &configErr{tk, fmt.Sprintf("error parsing feature flags: unsupported type %T", v)}
+		}
+		if err != nil {
+			*errors = append(*errors, err)
+			return
+		}
 	case "default_js_domain":
 		vv, ok := v.(map[string]any)
 		if !ok {
@@ -1922,6 +2059,11 @@ func parseCluster(v any, opts *Options, errors *[]error, warnings *[]error) erro
 				*errors = append(*errors, err)
 				continue
 			}
+			if cn == leafNoOriginCluster {
+				err := &configErr{tk, ErrClusterNameReserved.Error()}
+				*errors = append(*errors, err)
+				continue
+			}
 			opts.Cluster.Name = cn
 		case "listen":
 			hp, err := parseListen(mv)
@@ -1963,6 +2105,10 @@ func parseCluster(v any, opts *Options, errors *[]error, warnings *[]error) erro
 			opts.Cluster.AuthTimeout = auth.timeout
 
 			if auth.defaultPermissions != nil {
+				if err := checkClusterPermissionSubjects(auth.defaultPermissions); err != nil {
+					*errors = append(*errors, &configErr{tk, err.Error()})
+					continue
+				}
 				err := &configWarningErr{
 					field: mk,
 					configErr: configErr{
@@ -2016,6 +2162,10 @@ func parseCluster(v any, opts *Options, errors *[]error, warnings *[]error) erro
 			if perms.Response != nil {
 				err := &configErr{tk, "Cluster permissions do not support dynamic responses"}
 				*errors = append(*errors, err)
+				continue
+			}
+			if err := checkClusterPermissionSubjects(perms); err != nil {
+				*errors = append(*errors, &configErr{tk, err.Error()})
 				continue
 			}
 			// This will possibly override permissions that were define in auth block
@@ -2164,6 +2314,11 @@ func parseGateway(v any, o *Options, errors *[]error, warnings *[]error) error {
 				*errors = append(*errors, err)
 				continue
 			}
+			if gn == leafNoOriginCluster {
+				err := &configErr{tk, ErrClusterNameReserved.Error()}
+				*errors = append(*errors, err)
+				continue
+			}
 			o.Gateway.Name = gn
 		case "listen":
 			hp, err := parseListen(mv)
@@ -2232,6 +2387,13 @@ func parseGateway(v any, o *Options, errors *[]error, warnings *[]error) error {
 			o.Gateway.WriteDeadline = parseDuration("write_deadline", tk, mv, errors, warnings)
 		case "write_timeout":
 			o.Gateway.WriteTimeout = parseWriteDeadlinePolicy(tk, mv.(string), errors)
+		case "ping_interval":
+			o.Gateway.PingInterval = parseDuration("ping_interval", tk, mv, errors, warnings)
+			if o.Gateway.PingInterval > gatewayMaxPingInterval {
+				*warnings = append(*warnings, &configErr{tk, fmt.Sprintf("Gateway 'ping_interval' will reset to %v which is the max for gateways", gatewayMaxPingInterval)})
+			}
+		case "ping_max":
+			o.Gateway.MaxPingsOut = int(mv.(int64))
 		default:
 			if !tk.IsUsedVariable() {
 				err := &unknownConfigFieldErr{
@@ -2413,6 +2575,8 @@ func parseJetStreamLimits(v any, opts *Options, errors *[]error) error {
 			opts.JetStreamLimits.MaxHAAssets = int(mv.(int64))
 		case "max_request_batch":
 			opts.JetStreamLimits.MaxRequestBatch = int(mv.(int64))
+		case "default_max_consumers":
+			opts.JetStreamLimits.DefaultMaxConsumers = int(mv.(int64))
 		case "duplicate_window":
 			var err error
 			opts.JetStreamLimits.Duplicates, err = time.ParseDuration(mv.(string))
@@ -2641,6 +2805,12 @@ func parseJetStream(v any, opts *Options, errors *[]error, warnings *[]error) er
 					return &configErr{tk, fmt.Sprintf("Expected a parseable size for %q, got %v", mk, mv)}
 				}
 				opts.JetStreamRequestQueueLimit = lim
+			case "info_queue_limit":
+				lim, ok := mv.(int64)
+				if !ok {
+					return &configErr{tk, fmt.Sprintf("Expected a parseable size for %q, got %v", mk, mv)}
+				}
+				opts.JetStreamInfoQueueLimit = lim
 			case "meta_compact":
 				thres, ok := mv.(int64)
 				if !ok || thres < 0 {
@@ -2658,6 +2828,12 @@ func parseJetStream(v any, opts *Options, errors *[]error, warnings *[]error) er
 				opts.JetStreamMetaCompactSize = uint64(s)
 			case "meta_compact_sync":
 				opts.JetStreamMetaCompactSync = mv.(bool)
+			case "max_concurrent_io":
+				dios, ok := mv.(int64)
+				if !ok || dios < minConcurrentIOs || dios > maxConcurrentIOs {
+					return &configErr{tk, fmt.Sprintf("Expected an absolute size for %q between 4 and 8192, got %v", mk, mv)}
+				}
+				opts.JetStreamConcurrentIOs = int(dios)
 			default:
 				if !tk.IsUsedVariable() {
 					err := &unknownConfigFieldErr{
@@ -2735,6 +2911,8 @@ func parseLeafNodes(v any, opts *Options, errors *[]error, warnings *[]error) er
 			opts.LeafNode.Remotes = remotes
 		case "reconnect", "reconnect_delay", "reconnect_interval":
 			opts.LeafNode.ReconnectInterval = parseDuration("reconnect", tk, mv, errors, warnings)
+		case "dial_timeout":
+			opts.LeafNode.DialTimeout = parseDuration("dial_timeout", tk, mv, errors, warnings)
 		case "tls":
 			tc, err := parseTLS(tk, true)
 			if err != nil {
@@ -2776,6 +2954,10 @@ func parseLeafNodes(v any, opts *Options, errors *[]error, warnings *[]error) er
 			opts.LeafNode.WriteDeadline = parseDuration("write_deadline", tk, mv, errors, warnings)
 		case "write_timeout":
 			opts.LeafNode.WriteTimeout = parseWriteDeadlinePolicy(tk, mv.(string), errors)
+		case "ping_interval":
+			opts.LeafNode.PingInterval = parseDuration("ping_interval", tk, mv, errors, warnings)
+		case "ping_max":
+			opts.LeafNode.MaxPingsOut = int(mv.(int64))
 		default:
 			if !tk.IsUsedVariable() {
 				err := &unknownConfigFieldErr{
@@ -2928,6 +3110,26 @@ func parseLeafUsers(mv any, errors *[]error) ([]*User, error) {
 	return users, nil
 }
 
+// proxyTLSSupportedKeys are the TLS options that apply to the client connection to a proxy.
+var proxyTLSSupportedKeys = map[string]struct{}{
+	"cert_file":                    {},
+	"key_file":                     {},
+	"ca_file":                      {},
+	"insecure":                     {},
+	"cipher_suites":                {},
+	"allow_insecure_cipher_suites": {},
+	"curve_preferences":            {},
+	"min_version":                  {},
+	"timeout":                      {},
+	"cert_store":                   {},
+	"cert_match_by":                {},
+	"cert_match":                   {},
+	"cert_match_skip_invalid":      {},
+	"ca_certs_match":               {},
+	"certs":                        {},
+	"certificates":                 {},
+}
+
 func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteLeafOpts, error) {
 	var lt token
 	defer convertPanicToErrorList(&lt, errors)
@@ -2936,6 +3138,7 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 	if !ok {
 		return nil, &configErr{tk, fmt.Sprintf("Expected remotes field to be an array, got %T", v)}
 	}
+	names := make(map[string]struct{})
 	remotes := make([]*RemoteLeafOpts, 0, len(ra))
 	for _, r := range ra {
 		tk, r = unwrapValue(r, &lt)
@@ -3022,14 +3225,14 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 			case "hub":
 				remote.Hub = v.(bool)
 			case "deny_imports", "deny_import":
-				subjects, err := parsePermSubjects(tk, errors)
+				subjects, err := parsePermSubjects(tk, errors, false)
 				if err != nil {
 					*errors = append(*errors, err)
 					continue
 				}
 				remote.DenyImports = subjects
 			case "deny_exports", "deny_export":
-				subjects, err := parsePermSubjects(tk, errors)
+				subjects, err := parsePermSubjects(tk, errors, false)
 				if err != nil {
 					*errors = append(*errors, err)
 					continue
@@ -3071,6 +3274,8 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				}
 			case "first_info_timeout":
 				remote.FirstInfoTimeout = parseDuration(k, tk, v, errors, warnings)
+			case "dial_timeout":
+				remote.DialTimeout = parseDuration(k, tk, v, errors, warnings)
 			case "disabled":
 				remote.Disabled = v.(bool)
 			case "proxy":
@@ -3092,6 +3297,33 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 						remote.Proxy.Password = pv.(string)
 					case "timeout":
 						remote.Proxy.Timeout = parseDuration("proxy timeout", tk, pv, errors, warnings)
+					case "tls":
+						var unsupported bool
+						tlsMap, _ := pv.(map[string]any)
+						for tlsKey, tlsValue := range tlsMap {
+							ttk, _ := unwrapValue(tlsValue, &lt)
+							if _, ok := proxyTLSSupportedKeys[strings.ToLower(tlsKey)]; !ok {
+								*errors = append(*errors, &configErr{ttk, fmt.Sprintf("%q is not supported for proxy TLS", tlsKey)})
+								unsupported = true
+							}
+						}
+						if unsupported {
+							continue
+						}
+						tc, err := parseTLS(tk, true)
+						if err != nil {
+							*errors = append(*errors, err)
+							continue
+						}
+						tlsConfig, err := GenTLSConfig(tc)
+						if err != nil {
+							*errors = append(*errors, &configErr{tk, err.Error()})
+							continue
+						}
+						// Used as a client, so ca_file must populate RootCAs.
+						tlsConfig.RootCAs = tlsConfig.ClientCAs
+						remote.Proxy.TLSConfig = tlsConfig
+						remote.Proxy.TLSTimeout = tc.Timeout
 					default:
 						if !tk.IsUsedVariable() {
 							err := &unknownConfigFieldErr{
@@ -3105,6 +3337,8 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 						}
 					}
 				}
+			case "ignore_discovered_servers":
+				remote.IgnoreDiscoveredServers = v.(bool)
 			default:
 				if !tk.IsUsedVariable() {
 					err := &unknownConfigFieldErr{
@@ -3128,6 +3362,12 @@ func parseRemoteLeafNodes(v any, errors *[]error, warnings *[]error) ([]*RemoteL
 				*warnings = append(*warnings, &configErr{proxyToken, warn})
 			}
 		}
+		rn := remote.name()
+		if _, dup := names[rn]; dup {
+			*errors = append(*errors, &configErr{tk, fmt.Sprintf("duplicate remote %s", remote.safeName())})
+			continue
+		}
+		names[rn] = struct{}{}
 		remotes = append(remotes, remote)
 	}
 	return remotes, nil
@@ -3231,6 +3471,29 @@ func setClusterPermissions(opts *ClusterOpts, perms *Permissions) {
 		Import: perms.Publish,
 		Export: perms.Subscribe,
 	}
+}
+
+func checkClusterPermissionSubjects(perms *Permissions) error {
+	if perms == nil {
+		return nil
+	}
+	if perms.Publish != nil {
+		if err := checkPermSubjectArray(perms.Publish.Allow, false); err != nil {
+			return fmt.Errorf("cluster import allow: %w", err)
+		}
+		if err := checkPermSubjectArray(perms.Publish.Deny, false); err != nil {
+			return fmt.Errorf("cluster import deny: %w", err)
+		}
+	}
+	if perms.Subscribe != nil {
+		if err := checkPermSubjectArray(perms.Subscribe.Allow, false); err != nil {
+			return fmt.Errorf("cluster export allow: %w", err)
+		}
+		if err := checkPermSubjectArray(perms.Subscribe.Deny, false); err != nil {
+			return fmt.Errorf("cluster export deny: %w", err)
+		}
+	}
+	return nil
 }
 
 // Temp structures to hold account import and export defintions since they need
@@ -3716,7 +3979,14 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 			}
 			accounts = append(accounts, ta)
 		}
-		if err := stream.acc.addStreamExportWithAccountPos(stream.sub, accounts, stream.tPos); err != nil {
+		// Account scoped mapping functions (e.g. {{account-hash()}}) are resolved into literals here, once.
+		sub, err := expandSubjectPlaceholders(stream.sub, subjectPlaceholderContext{account: stream.acc.Name})
+		if err != nil {
+			msg := fmt.Sprintf("Error adding stream export %q: %v", stream.sub, err)
+			*errors = append(*errors, &configErr{tk, msg})
+			continue
+		}
+		if err := stream.acc.addStreamExportWithAccountPos(sub, accounts, stream.tPos); err != nil {
 			msg := fmt.Sprintf("Error adding stream export %q: %v", stream.sub, err)
 			*errors = append(*errors, &configErr{tk, msg})
 			continue
@@ -3734,7 +4004,13 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 			}
 			accounts = append(accounts, ta)
 		}
-		if err := service.acc.addServiceExportWithResponseAndAccountPos(service.sub, service.rt, accounts, service.tPos); err != nil {
+		sub, err := expandSubjectPlaceholders(service.sub, subjectPlaceholderContext{account: service.acc.Name})
+		if err != nil {
+			msg := fmt.Sprintf("Error adding service export %q: %v", service.sub, err)
+			*errors = append(*errors, &configErr{tk, msg})
+			continue
+		}
+		if err := service.acc.addServiceExportWithResponseAndAccountPos(sub, service.rt, accounts, service.tPos); err != nil {
 			msg := fmt.Sprintf("Error adding service export %q: %v", service.sub, err)
 			*errors = append(*errors, &configErr{tk, msg})
 			continue
@@ -3779,6 +4055,13 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 			*errors = append(*errors, &configErr{tk, msg})
 			continue
 		}
+		// Account scoped mapping functions (e.g. {{account-hash-import()}}) are resolved into literals here, once.
+		ictx := subjectPlaceholderContext{account: stream.acc.Name, importAccount: ta.Name}
+		if err := expandSubjectsPlaceholders(ictx, &stream.sub, &stream.pre, &stream.to); err != nil {
+			msg := fmt.Sprintf("Error adding stream import %q: %v", stream.sub, err)
+			*errors = append(*errors, &configErr{tk, msg})
+			continue
+		}
 		if stream.pre != _EMPTY_ {
 			if err := stream.acc.addStreamImportWithClaim(ta, stream.sub, stream.pre, stream.atrc, nil); err != nil {
 				msg := fmt.Sprintf("Error adding stream import %q: %v", stream.sub, err)
@@ -3797,6 +4080,12 @@ func parseAccounts(v any, opts *Options, errors *[]error, warnings *[]error) err
 		ta := am[service.an]
 		if ta == nil {
 			msg := fmt.Sprintf("%q account not defined for service import", service.an)
+			*errors = append(*errors, &configErr{tk, msg})
+			continue
+		}
+		ictx := subjectPlaceholderContext{account: service.acc.Name, importAccount: ta.Name}
+		if err := expandSubjectsPlaceholders(ictx, &service.sub, &service.to); err != nil {
+			msg := fmt.Sprintf("Error adding service import %q: %v", service.sub, err)
 			*errors = append(*errors, &configErr{tk, msg})
 			continue
 		}
@@ -4674,14 +4963,14 @@ func parseUserPermissions(mv any, errors *[]error) (*Permissions, error) {
 		// Import is Publish
 		// Export is Subscribe
 		case "pub", "publish", "import":
-			perms, err := parseVariablePermissions(mv, errors)
+			perms, err := parseVariablePermissions(mv, errors, false)
 			if err != nil {
 				*errors = append(*errors, err)
 				continue
 			}
 			p.Publish = perms
 		case "sub", "subscribe", "export":
-			perms, err := parseVariablePermissions(mv, errors)
+			perms, err := parseVariablePermissions(mv, errors, true)
 			if err != nil {
 				*errors = append(*errors, err)
 				continue
@@ -4721,19 +5010,19 @@ func parseUserPermissions(mv any, errors *[]error) (*Permissions, error) {
 }
 
 // Top level parser for authorization configurations.
-func parseVariablePermissions(v any, errors *[]error) (*SubjectPermission, error) {
+func parseVariablePermissions(v any, errors *[]error, allowQueue bool) (*SubjectPermission, error) {
 	switch vv := v.(type) {
 	case map[string]any:
 		// New style with allow and/or deny properties.
-		return parseSubjectPermission(vv, errors)
+		return parseSubjectPermission(vv, errors, allowQueue)
 	default:
 		// Old style
-		return parseOldPermissionStyle(v, errors)
+		return parseOldPermissionStyle(v, errors, allowQueue)
 	}
 }
 
 // Helper function to parse subject singletons and/or arrays
-func parsePermSubjects(v any, errors *[]error) ([]string, error) {
+func parsePermSubjects(v any, errors *[]error, allowQueue bool) ([]string, error) {
 	var lt token
 	defer convertPanicToErrorList(&lt, errors)
 
@@ -4758,7 +5047,7 @@ func parsePermSubjects(v any, errors *[]error) ([]string, error) {
 	default:
 		return nil, &configErr{tk, fmt.Sprintf("Expected subject permissions to be a subject, or array of subjects, got %T", v)}
 	}
-	if err := checkPermSubjectArray(subjects); err != nil {
+	if err := checkPermSubjectArray(subjects, allowQueue); err != nil {
 		return nil, &configErr{tk, err.Error()}
 	}
 	return subjects, nil
@@ -4823,8 +5112,8 @@ func parseAllowResponses(v any, errors *[]error) *ResponsePermission {
 }
 
 // Helper function to parse old style authorization configs.
-func parseOldPermissionStyle(v any, errors *[]error) (*SubjectPermission, error) {
-	subjects, err := parsePermSubjects(v, errors)
+func parseOldPermissionStyle(v any, errors *[]error, allowQueue bool) (*SubjectPermission, error) {
+	subjects, err := parsePermSubjects(v, errors, allowQueue)
 	if err != nil {
 		return nil, err
 	}
@@ -4832,7 +5121,7 @@ func parseOldPermissionStyle(v any, errors *[]error) (*SubjectPermission, error)
 }
 
 // Helper function to parse new style authorization into a SubjectPermission with Allow and Deny.
-func parseSubjectPermission(v any, errors *[]error) (*SubjectPermission, error) {
+func parseSubjectPermission(v any, errors *[]error, allowQueue bool) (*SubjectPermission, error) {
 	var lt token
 	defer convertPanicToErrorList(&lt, errors)
 
@@ -4845,14 +5134,14 @@ func parseSubjectPermission(v any, errors *[]error) (*SubjectPermission, error) 
 		tk, _ := unwrapValue(v, &lt)
 		switch strings.ToLower(k) {
 		case "allow":
-			subjects, err := parsePermSubjects(tk, errors)
+			subjects, err := parsePermSubjects(tk, errors, allowQueue)
 			if err != nil {
 				*errors = append(*errors, err)
 				continue
 			}
 			p.Allow = subjects
 		case "deny":
-			subjects, err := parsePermSubjects(tk, errors)
+			subjects, err := parsePermSubjects(tk, errors, allowQueue)
 			if err != nil {
 				*errors = append(*errors, err)
 				continue
@@ -4869,15 +5158,20 @@ func parseSubjectPermission(v any, errors *[]error) (*SubjectPermission, error) 
 }
 
 // Helper function to validate permissions subjects.
-func checkPermSubjectArray(sa []string) error {
+func checkPermSubjectArray(sa []string, allowQueue bool) error {
 	for _, s := range sa {
 		if !IsValidSubject(s) {
+			if !allowQueue {
+				return fmt.Errorf("subject %q is not a valid subject", s)
+			}
 			// Check here if this is a queue group qualified subject.
 			elements := strings.Fields(s)
 			if len(elements) != 2 {
 				return fmt.Errorf("subject %q is not a valid subject", s)
 			} else if !IsValidSubject(elements[0]) {
 				return fmt.Errorf("subject %q is not a valid subject", elements[0])
+			} else if !IsValidSubject(elements[1]) {
+				return fmt.Errorf("queue %q is not a valid queue", elements[1])
 			}
 		}
 	}
@@ -4976,11 +5270,17 @@ func parseTLS(v any, isClientCtx bool) (t *TLSConfigOpts, retErr error) {
 			}
 			tc.Insecure = insecure
 		case "verify":
-			verify, ok := mv.(bool)
-			if !ok {
-				return nil, &configErr{tk, "error parsing tls config, expected 'verify' to be a boolean"}
+			switch verify := mv.(type) {
+			case bool:
+				tc.Verify = verify
+			case string:
+				if !strings.EqualFold(verify, "optional") {
+					return nil, &configErr{tk, "error parsing tls config, expected 'verify' to be a boolean or 'optional'"}
+				}
+				tc.VerifyOptional = true
+			default:
+				return nil, &configErr{tk, "error parsing tls config, expected 'verify' to be a boolean or 'optional'"}
 			}
-			tc.Verify = verify
 		case "verify_and_map":
 			verify, ok := mv.(bool)
 			if !ok {
@@ -5229,6 +5529,10 @@ func parseTLS(v any, isClientCtx bool) (t *TLSConfigOpts, retErr error) {
 	}
 	if len(tc.Certificates) > 0 && tc.CertFile != _EMPTY_ {
 		return nil, &configErr{tk, "error parsing tls config, cannot combine 'cert_file' option with 'certs' option"}
+	}
+
+	if tc.Verify && tc.VerifyOptional {
+		return nil, &configErr{tk, "error parsing tls config, cannot combine 'verify: optional' with options requiring client certificates"}
 	}
 
 	// If cipher suites were not specified then use the defaults
@@ -5637,11 +5941,10 @@ func GenTLSConfig(tc *TLSConfigOpts) (*tls.Config, error) {
 	// It will determine the cipher suites that we prefer.
 	// FIXME(dlc) change if ARM based.
 	config := tls.Config{
-		MinVersion:               tls.VersionTLS12,
-		CipherSuites:             tc.Ciphers,
-		PreferServerCipherSuites: true,
-		CurvePreferences:         tc.CurvePreferences,
-		InsecureSkipVerify:       tc.Insecure,
+		MinVersion:         tls.VersionTLS12,
+		CipherSuites:       tc.Ciphers,
+		CurvePreferences:   tc.CurvePreferences,
+		InsecureSkipVerify: tc.Insecure,
 	}
 
 	switch {
@@ -5683,10 +5986,19 @@ func GenTLSConfig(tc *TLSConfigOpts) (*tls.Config, error) {
 		}
 	}
 
-	// Require client certificates as needed
-	if tc.Verify {
-		config.ClientAuth = tls.RequireAndVerifyClientCert
+	// Optional verification permits clients without certificates, but verifies
+	// any certificate they present (for example, for an auth callout). Technically
+	// a duplicate check but covers caller building TLSConfigOpts directly.
+	if tc.Verify && tc.VerifyOptional {
+		return nil, fmt.Errorf("cannot enable both required and optional client certificate verification")
 	}
+	switch {
+	case tc.Verify:
+		config.ClientAuth = tls.RequireAndVerifyClientCert
+	case tc.VerifyOptional:
+		config.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+
 	// Add in CAs if applicable.
 	if tc.CaFile != _EMPTY_ {
 		rootPEM, err := os.ReadFile(tc.CaFile)
@@ -5963,6 +6275,10 @@ func setBaselineOptions(opts *Options) {
 	if opts.LameDuckGracePeriod == 0 {
 		opts.LameDuckGracePeriod = DEFAULT_LAME_DUCK_GRACE_PERIOD
 	}
+	// Same default as the config parser, so the auth callout account is always known.
+	if opts.AuthCallout != nil && opts.AuthCallout.Account == _EMPTY_ {
+		opts.AuthCallout.Account = globalAccountName
+	}
 	if opts.Gateway.Port != 0 {
 		if opts.Gateway.Host == _EMPTY_ {
 			opts.Gateway.Host = DEFAULT_HOST
@@ -6005,6 +6321,15 @@ func setBaselineOptions(opts *Options) {
 	}
 	if opts.JetStreamRequestQueueLimit <= 0 {
 		opts.JetStreamRequestQueueLimit = JSDefaultRequestQueueLimit
+	}
+	if opts.JetStreamInfoQueueLimit <= 0 {
+		opts.JetStreamInfoQueueLimit = opts.JetStreamRequestQueueLimit
+	}
+	if opts.JetStreamConcurrentIOs <= 0 {
+		opts.JetStreamConcurrentIOs = defaultConcurrentIOs
+	}
+	if opts.JetStreamLimits.DefaultMaxConsumers == 0 {
+		opts.JetStreamLimits.DefaultMaxConsumers = JSDefaultMaxConsumersPerStream
 	}
 }
 
@@ -6067,6 +6392,7 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	fs.StringVar(&configFile, "c", _EMPTY_, "Configuration file.")
 	fs.StringVar(&configFile, "config", _EMPTY_, "Configuration file.")
 	fs.BoolVar(&opts.CheckConfig, "t", false, "Check configuration and exit.")
+	fs.StringVar(&opts.CheckReloadTo, "test_reload", _EMPTY_, "With -t, check whether this configuration file can be reloaded.")
 	fs.StringVar(&signal, "sl", "", "Send signal to nats-server process (ldm, stop, quit, term, reopen, reload).")
 	fs.StringVar(&signal, "signal", "", "Send signal to nats-server process (ldm, stop, quit, term, reopen, reload).")
 	fs.StringVar(&opts.PidFile, "P", "", "File to store process pid.")
@@ -6086,12 +6412,23 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 	fs.StringVar(&opts.Cluster.ListenStr, "cluster", _EMPTY_, "Cluster url from which members can solicit routes.")
 	fs.StringVar(&opts.Cluster.ListenStr, "cluster_listen", _EMPTY_, "Cluster url from which members can solicit routes.")
 	fs.StringVar(&opts.Cluster.Advertise, "cluster_advertise", _EMPTY_, "Cluster URL to advertise to other servers.")
-	fs.BoolVar(&opts.Cluster.NoAdvertise, "no_advertise", false, "Advertise known cluster IPs to clients.")
+	fs.BoolVar(&opts.Cluster.NoAdvertise, "no_advertise", false, "Do not advertise known cluster IPs to clients.")
 	fs.IntVar(&opts.Cluster.ConnectRetries, "connect_retries", 0, "For implicit routes, number of connect retries.")
 	fs.StringVar(&opts.Cluster.Name, "cluster_name", _EMPTY_, "Cluster Name, if not set one will be dynamically generated.")
 	fs.BoolVar(&showTLSHelp, "help_tls", false, "TLS help.")
 	fs.BoolVar(&opts.TLS, "tls", false, "Enable TLS.")
-	fs.BoolVar(&opts.TLSVerify, "tlsverify", false, "Enable TLS with client verification.")
+	fs.BoolFunc("tlsverify", "Enable TLS with client verification (true, false, or optional).", func(value string) error {
+		if strings.EqualFold(value, "optional") {
+			opts.TLSVerify, opts.TLSVerifyOptional = false, true
+			return nil
+		}
+		verify, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("expected true, false, or optional: %w", err)
+		}
+		opts.TLSVerify, opts.TLSVerifyOptional = verify, false
+		return nil
+	})
 	fs.StringVar(&opts.TLSCert, "tlscert", _EMPTY_, "Server certificate file.")
 	fs.StringVar(&opts.TLSKey, "tlskey", _EMPTY_, "Private key for server certificate.")
 	fs.StringVar(&opts.TLSCaCert, "tlscacert", _EMPTY_, "Client certificate CA for verification.")
@@ -6182,9 +6519,8 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 
 	// Process signal control.
 	if signal != _EMPTY_ {
-		if err := processSignal(signal); err != nil {
-			return nil, err
-		}
+		// processSignal always either returns an error or calls os.Exit(0).
+		return nil, processSignal(signal)
 	}
 
 	// Parse config if given
@@ -6200,9 +6536,6 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 			}
 			// If we get here we only have warnings and can still continue
 			fmt.Fprint(os.Stderr, err)
-		} else if opts.CheckConfig {
-			// Report configuration file syntax test was successful and exit.
-			return opts, nil
 		}
 
 		// Call this again to override config file options with options from command line.
@@ -6281,6 +6614,29 @@ func ConfigureOptions(fs *flag.FlagSet, args []string, printVersion, printHelp, 
 		return nil, errors.New("solicited routes require cluster capabilities, e.g. --cluster")
 	}
 
+	// Validate the same way server startup does, on a copy to not change the options.
+	if opts.CheckConfig {
+		copts := opts.Clone()
+		setBaselineOptions(copts)
+		if err = validateOptions(copts); err != nil {
+			return nil, err
+		}
+		// Check whether a server running with these options can reload the config file.
+		if opts.CheckReloadTo != _EMPTY_ {
+			newOpts, err := ProcessConfigFile(opts.CheckReloadTo)
+			if err != nil {
+				return nil, err
+			}
+			// A running server doesn't have the options for checking the config.
+			copts.CheckConfig, copts.CheckReloadTo = false, _EMPTY_
+			if err = checkReload(copts, newOpts); err != nil {
+				return nil, err
+			}
+		}
+	} else if opts.CheckReloadTo != _EMPTY_ {
+		return nil, errors.New("--test_reload can only be used together with -t")
+	}
+
 	return opts, nil
 }
 
@@ -6303,12 +6659,16 @@ func overrideTLS(opts *Options) error {
 	if opts.TLSKey == _EMPTY_ {
 		return errors.New("TLS Server private key must be present and valid")
 	}
+	if opts.TLSVerify && opts.TLSVerifyOptional {
+		return errors.New("cannot enable both required and optional client certificate verification")
+	}
 
 	tc := TLSConfigOpts{}
 	tc.CertFile = opts.TLSCert
 	tc.KeyFile = opts.TLSKey
 	tc.CaFile = opts.TLSCaCert
 	tc.Verify = opts.TLSVerify
+	tc.VerifyOptional = opts.TLSVerifyOptional
 	tc.Ciphers = defaultCipherSuites()
 
 	var err error

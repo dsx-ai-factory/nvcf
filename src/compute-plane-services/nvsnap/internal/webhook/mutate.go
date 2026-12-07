@@ -496,6 +496,10 @@ type Mutator struct {
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
 	// scope is the namespace itself.
 	CRIUScope func(ctx context.Context, namespace string) (string, error)
+	// SameTenant reports whether pods in namespace podNS may restore a
+	// rootfs or cachedir capture taken in namespace captureNS
+	// (restore_scope.go). Nil: only captures of the pod's own namespace.
+	SameTenant func(ctx context.Context, podNS, captureNS string) (bool, error)
 
 	// CRIUGroupAdmits reports whether pod's instance of several ranks can
 	// restore as a group, and why not: a group restore needs every rank to
@@ -808,6 +812,15 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	if haveManifest && criuCheckpointID(manifest) != "" {
 		plog.Info("CRIU capture not restored; cold start")
 		return coldStart()
+	}
+	// The restore-from value is the pod author's to write, so the capture
+	// it names must belong to the pod's tenant before any of its trees is
+	// mounted, on the L2 and the L1 path alike.
+	if haveManifest {
+		if why := m.restoreScopeMismatch(ctx, pod, manifest); why != "" {
+			plog.WithField("reason", why).Warn("restore refused: " + why + "; cold start")
+			return coldStart()
+		}
 	}
 	// Dispatch on the AUTHORITATIVE capture method stamped at capture
 	// time (v0.0.56). Fall back to the shape heuristic only for

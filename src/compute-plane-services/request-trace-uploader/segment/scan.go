@@ -93,6 +93,26 @@ func families(prefixes []string) []family {
 // ScanDir lists the top level of directory once and classifies segments for
 // every prefix. Subdirectories are never entered.
 func ScanDir(directory string, prefixes []string) (Scan, error) {
+	return scanDir(directory, prefixes, false)
+}
+
+// ActivePaths returns the highest indexed regular-file paths for each
+// prefix, including ties. It uses directory entry types without statting
+// files or sorting and merging the closed backlog. Callers must recheck
+// file types when reading metadata because the listing can become stale.
+func ActivePaths(directory string, prefixes []string) ([]string, error) {
+	scan, err := scanDir(directory, prefixes, true)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(scan.Active))
+	for _, item := range scan.Active {
+		paths = append(paths, item.Path)
+	}
+	return paths, nil
+}
+
+func scanDir(directory string, prefixes []string, activeOnly bool) (Scan, error) {
 	if err := ValidatePrefixes(prefixes); err != nil {
 		return Scan{}, err
 	}
@@ -121,6 +141,19 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 			}
 			if !entry.Type().IsRegular() {
 				skipped.NonRegular++
+				continue
+			}
+			if activeOnly {
+				active := byPrefix[f]
+				if len(active) > 0 && index < active[0].Index {
+					continue
+				}
+				if len(active) > 0 && index > active[0].Index {
+					active = active[:0]
+				}
+				byPrefix[f] = append(active, Segment{
+					Path: filepath.Join(directory, name), Prefix: fam.prefix, Index: index,
+				})
 				continue
 			}
 			info, err := entry.Info()
@@ -153,6 +186,10 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 		if len(segments) == 0 {
 			continue
 		}
+		if activeOnly {
+			scan.Active = append(scan.Active, segments...)
+			continue
+		}
 		sort.SliceStable(segments, func(i, j int) bool { return segments[i].Index < segments[j].Index })
 		// Every file at the highest index is active: two names can carry the
 		// same number, such as 000001 and 0000001, and neither is proven
@@ -166,7 +203,9 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 			queues = append(queues, segments[:first])
 		}
 	}
-	scan.Closed = mergeOldestFirst(queues)
+	if !activeOnly {
+		scan.Closed = mergeOldestFirst(queues)
+	}
 	return scan, nil
 }
 

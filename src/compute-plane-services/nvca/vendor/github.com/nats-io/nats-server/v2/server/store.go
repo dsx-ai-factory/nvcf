@@ -1,4 +1,4 @@
-// Copyright 2019-2025 The NATS Authors
+// Copyright 2019-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"math/bits"
 	"os"
 	"strings"
 	"time"
@@ -92,15 +94,16 @@ type ProcessJetStreamMsgHandler func(*inMsg)
 
 type StreamStore interface {
 	StoreMsg(subject string, hdr, msg []byte, ttl int64) (uint64, int64, error)
-	StoreRawMsg(subject string, hdr, msg []byte, seq uint64, ts int64, ttl int64) error
+	StoreRawMsg(subject string, hdr, msg []byte, seq uint64, ts int64, ttl int64, discardNewCheck bool) error
 	SkipMsg(seq uint64) (uint64, error)
 	SkipMsgNoInterest(seq uint64) (uint64, error)
 	SkipMsgs(seq uint64, num uint64) error
-	FlushAllPending()
+	FlushAllPending() error
 	LoadMsg(seq uint64, sm *StoreMsg) (*StoreMsg, error)
 	LoadNextMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	LoadNextMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	LoadLastMsg(subject string, sm *StoreMsg) (*StoreMsg, error)
+	LoadLastSeq(subject string) (uint64, error)
 	LoadPrevMsg(filter string, wc bool, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	LoadPrevMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error)
 	RemoveMsg(seq uint64) (bool, error)
@@ -110,28 +113,33 @@ type StreamStore interface {
 	Compact(seq uint64) (uint64, error)
 	Truncate(seq uint64) error
 	GetSeqFromTime(t time.Time) uint64
-	FilteredState(seq uint64, subject string) SimpleState
+	FilteredState(seq uint64, subject string) (SimpleState, error)
 	SubjectsState(filterSubject string) map[string]SimpleState
 	SubjectsTotals(filterSubject string) map[string]uint64
+	SourcesState() map[string]StreamSourceState
 	AllLastSeqs() ([]uint64, error)
 	MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed int) ([]uint64, error)
+	MultiLastMsgs(filters []string, minSeq, maxSeq uint64, maxAllowed int, cb func(sm *StoreMsg, np uint64) bool) (uint64, uint64, error)
 	SubjectForSeq(seq uint64) (string, error)
 	NumPending(sseq uint64, filter string, lastPerSubject bool) (total, validThrough uint64, err error)
 	NumPendingMulti(sseq uint64, sl *gsl.SimpleSublist, lastPerSubject bool) (total, validThrough uint64, err error)
 	State() StreamState
 	FastState(*StreamState)
-	EncodedStreamState(failed uint64) (enc []byte, err error)
-	SyncDeleted(dbs DeleteBlocks)
+	EncodedStreamState(failed uint64, withSources bool) (enc []byte, err error)
+	ApplySourcesState(sources map[string]StreamSourceState)
+	SyncDeleted(dbs DeleteBlocks) error
 	Type() StorageType
 	RegisterStorageUpdates(StorageUpdateHandler)
 	RegisterStorageRemoveMsg(StorageRemoveMsgHandler)
 	RegisterProcessJetStreamMsg(ProcessJetStreamMsgHandler)
 	UpdateConfig(cfg *StreamConfig) error
+	Ready() // Only needed if store started in recovering mode.
 	Delete(inline bool) error
 	Stop() error
 	ConsumerStore(name string, created time.Time, cfg *ConsumerConfig) (ConsumerStore, error)
 	AddConsumer(o ConsumerStore) error
 	RemoveConsumer(o ConsumerStore) error
+	Consumers() iter.Seq[ConsumerStore]
 	Snapshot(deadline time.Duration, includeConsumers, checkMsgs bool) (*SnapshotResult, error)
 	Utilization() (total, reported uint64, err error)
 	ResetState()
@@ -199,7 +207,7 @@ type LostStreamData struct {
 type SnapshotResult struct {
 	Reader io.ReadCloser
 	State  StreamState
-	errCh  chan string
+	errCh  chan error
 }
 
 const (
@@ -207,6 +215,10 @@ const (
 	streamStateMagic = uint8(42)
 	// Version
 	streamStateVersion = uint8(1)
+	// Version that additionally carries the stream's sourcing state. Only emitted
+	// when explicitly enabled, since a server that only understands the previous
+	// version rejects the encoding outright.
+	streamStateVersionSources = uint8(2)
 	// Magic / Identifier for run length encodings.
 	runLengthMagic = uint8(33)
 	// Magic / Identifier for AVL seqsets.
@@ -234,20 +246,27 @@ type StreamReplicatedState struct {
 	LastSeq  uint64
 	Failed   uint64
 	Deleted  DeleteBlocks
+	// Sources is the stream's sourcing state, only present in encodings of
+	// streamStateVersionSources and above. It can't be derived from the messages
+	// alone, since it outlives the messages it was collected from.
+	Sources map[string]StreamSourceState
 }
 
 // Determine if this is an encoded stream state.
 func IsEncodedStreamState(buf []byte) bool {
-	return len(buf) >= hdrLen && buf[0] == streamStateMagic && buf[1] == streamStateVersion
+	return len(buf) >= hdrLen && buf[0] == streamStateMagic &&
+		(buf[1] == streamStateVersion || buf[1] == streamStateVersionSources)
 }
 
 var ErrBadStreamStateEncoding = errors.New("bad stream state encoding")
 
 func DecodeStreamState(buf []byte) (*StreamReplicatedState, error) {
 	ss := &StreamReplicatedState{}
-	if len(buf) < hdrLen || buf[0] != streamStateMagic || buf[1] != streamStateVersion {
+	if len(buf) < hdrLen || buf[0] != streamStateMagic ||
+		(buf[1] != streamStateVersion && buf[1] != streamStateVersionSources) {
 		return nil, ErrBadStreamStateEncoding
 	}
+	withSources := buf[1] == streamStateVersionSources
 	var bi = hdrLen
 
 	readU64 := func() uint64 {
@@ -278,6 +297,42 @@ func DecodeStreamState(buf []byte) (*StreamReplicatedState, error) {
 		return nil, ErrCorruptStreamState
 	}
 
+	// Sources come before the deleted blocks, since those are read up to the end
+	// of the buffer and can't be followed by anything else.
+	if withSources {
+		numSources := readU64()
+		if parserFailed() {
+			return nil, ErrCorruptStreamState
+		}
+		// Same entry layout as the on-disk sources index, all lengths as varints
+		// since both strings are short.
+		readStr := func() (string, bool) {
+			n := readU64()
+			if parserFailed() || uint64(len(buf)-bi) < n {
+				bi = -1
+				return _EMPTY_, false
+			}
+			s := string(buf[bi : bi+int(n)])
+			bi += int(n)
+			return s, true
+		}
+		for i := uint64(0); i < numSources; i++ {
+			name, ok := readStr()
+			if !ok {
+				return nil, ErrCorruptStreamState
+			}
+			seq := readU64()
+			ident, ok := readStr()
+			if !ok || parserFailed() {
+				return nil, ErrCorruptStreamState
+			}
+			if ss.Sources == nil {
+				ss.Sources = make(map[string]StreamSourceState, numSources)
+			}
+			ss.Sources[name] = StreamSourceState{Seq: seq, Ident: ident}
+		}
+	}
+
 	if numDeleted := readU64(); numDeleted > 0 {
 		// If we have some deleted blocks.
 		for l := len(buf); l > bi; {
@@ -305,6 +360,27 @@ func DecodeStreamState(buf []byte) (*StreamReplicatedState, error) {
 	}
 
 	return ss, nil
+}
+
+// uvarintLen returns the number of bytes binary.PutUvarint/binary.AppendUvarint
+// write for v: ceil(bits/7), with v=0 taking one byte.
+func uvarintLen(v uint64) int {
+	return (bits.Len64(v|1) + 6) / 7
+}
+
+// runLengthEncodeLen returns the encoded size of a run-length delete record,
+// exactly matching what appendRunLength writes.
+func runLengthEncodeLen(first, num uint64) int {
+	return 1 + uvarintLen(first) + uvarintLen(num)
+}
+
+// appendRunLength appends a run-length encoded delete record for num
+// deleted sequences starting at first.
+func appendRunLength(b []byte, first, num uint64) []byte {
+	b = append(b, runLengthMagic)
+	b = binary.AppendUvarint(b, first)
+	b = binary.AppendUvarint(b, num)
+	return b
 }
 
 // DeleteRange is a run length encoded delete range.
@@ -361,12 +437,15 @@ func (dbs DeleteBlocks) NumDeleted() (total uint64) {
 type ConsumerStore interface {
 	SetStarting(sseq uint64) error
 	UpdateStarting(sseq uint64)
+	Reset(sseq uint64) error
 	HasState() bool
 	UpdateDelivered(dseq, sseq, dc uint64, ts int64) error
 	UpdateAcks(dseq, sseq uint64) error
 	RemoveRedeliveredBelow(seq uint64)
+	GetConfig() *ConsumerConfig
 	UpdateConfig(cfg *ConsumerConfig) error
 	Update(*ConsumerState) error
+	ForceUpdate(*ConsumerState) error
 	State() (*ConsumerState, error)
 	BorrowState() (*ConsumerState, error)
 	EncodedState() ([]byte, error)
@@ -464,13 +543,6 @@ func encodeConsumerState(state *ConsumerState) []byte {
 type Pending struct {
 	Sequence  uint64
 	Timestamp int64
-}
-
-// TemplateStore stores templates.
-// Deprecated: stream templates are deprecated and will be removed in a future version.
-type TemplateStore interface {
-	Store(*streamTemplate) error
-	Delete(*streamTemplate) error
 }
 
 const (
@@ -604,15 +676,17 @@ func (st *StorageType) UnmarshalJSON(data []byte) error {
 }
 
 const (
-	ackNonePolicyJSONString     = `"none"`
-	ackAllPolicyJSONString      = `"all"`
-	ackExplicitPolicyJSONString = `"explicit"`
+	ackNonePolicyJSONString        = `"none"`
+	ackAllPolicyJSONString         = `"all"`
+	ackExplicitPolicyJSONString    = `"explicit"`
+	ackFlowControlPolicyJSONString = `"flow_control"`
 )
 
 var (
-	ackNonePolicyJSONBytes     = []byte(ackNonePolicyJSONString)
-	ackAllPolicyJSONBytes      = []byte(ackAllPolicyJSONString)
-	ackExplicitPolicyJSONBytes = []byte(ackExplicitPolicyJSONString)
+	ackNonePolicyJSONBytes        = []byte(ackNonePolicyJSONString)
+	ackAllPolicyJSONBytes         = []byte(ackAllPolicyJSONString)
+	ackExplicitPolicyJSONBytes    = []byte(ackExplicitPolicyJSONString)
+	ackFlowControlPolicyJSONBytes = []byte(ackFlowControlPolicyJSONString)
 )
 
 func (ap AckPolicy) MarshalJSON() ([]byte, error) {
@@ -623,6 +697,8 @@ func (ap AckPolicy) MarshalJSON() ([]byte, error) {
 		return ackAllPolicyJSONBytes, nil
 	case AckExplicit:
 		return ackExplicitPolicyJSONBytes, nil
+	case AckFlowControl:
+		return ackFlowControlPolicyJSONBytes, nil
 	default:
 		return nil, fmt.Errorf("can not marshal %v", ap)
 	}
@@ -636,6 +712,8 @@ func (ap *AckPolicy) UnmarshalJSON(data []byte) error {
 		*ap = AckAll
 	case ackExplicitPolicyJSONString:
 		*ap = AckExplicit
+	case ackFlowControlPolicyJSONString:
+		*ap = AckFlowControl
 	default:
 		return fmt.Errorf("can not unmarshal %q", data)
 	}
@@ -755,6 +833,12 @@ func (smo *StoreMsg) copy(sm *StoreMsg) {
 	// We set cap on header in case someone wants to expand it.
 	sm.hdr, sm.msg = sm.buf[:len(smo.hdr):len(smo.hdr)], sm.buf[len(smo.hdr):]
 	sm.subj, sm.seq, sm.ts = smo.subj, smo.seq, smo.ts
+}
+
+// Copy all fields, cloning the subject string.
+func (smo *StoreMsg) deepCopy(sm *StoreMsg) {
+	smo.copy(sm)
+	sm.subj = strings.Clone(smo.subj)
 }
 
 // Clear all fields except underlying buffer but reset that if present to [:0].

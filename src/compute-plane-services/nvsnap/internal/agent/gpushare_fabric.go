@@ -189,6 +189,22 @@ func (s *fabricSessionDir) write(name string, data []byte) error {
 	return s.parent.writeFileAtomic(s.name+"/"+name, data) // read by the tool inside the workload
 }
 
+// fabricMembersFile names the session file that says how many GPU members
+// the session has (a number and a newline). The tool's memory guard reads
+// it: in a session of one GPU member it refuses a suspend whose checkpoint
+// copy would not fit in the container's memory, as on a single node; across
+// more it only reports, since a rollback after release waits on peers.
+const fabricMembersFile = "members"
+
+// writeFabricMembers writes n as the session's GPU member count. n <= 0 (a
+// driver that does not send it) writes nothing.
+func writeFabricMembers(s *fabricSessionDir, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	return s.write(fabricMembersFile, []byte(strconv.Itoa(n)+"\n"))
+}
+
 // fabricSmallLimit bounds the files of a session other than the handle
 // lists: a vote, a verdict.
 const fabricSmallLimit = 4 << 10
@@ -1178,6 +1194,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		}
 		m.GPUShareGroupIndex, m.GPUShareGroupSize = i, len(req.Members)
 		m.GPUShareRankNodes = rankNodes(rankPods)
+		m.GPUShareFabricMembers = len(fabric)
 		m.GroupFreeze = true
 		wg.Add(1)
 		go func(i int, m CheckpointRequest) {

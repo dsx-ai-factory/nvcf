@@ -212,7 +212,7 @@ impl CassandraServiceManager {
         // Configure TLS only if SSL is enabled and certs are provided
         let tls_context = if self.config.ssl.enabled {
             if let Some(certs) = ssl_certs {
-                Some(Self::create_ssl_context(certs)?.build())
+                Some(Self::create_ssl_context(certs, self.config.ssl.verify_peer)?.build())
             } else {
                 return Err(anyhow::anyhow!(
                     "SSL is enabled but no certificates provided"
@@ -265,7 +265,10 @@ impl CassandraServiceManager {
             .map_err(|e| anyhow::anyhow!("Failed to build Cassandra session: {}", e))
     }
 
-    fn create_ssl_context(ssl_certs: &CassandraSslCertificates) -> Result<SslContextBuilder> {
+    fn create_ssl_context(
+        ssl_certs: &CassandraSslCertificates,
+        verify_peer: bool,
+    ) -> Result<SslContextBuilder> {
         use openssl::pkey::PKey;
         use openssl::x509::X509;
 
@@ -293,7 +296,14 @@ impl CassandraServiceManager {
 
         context_builder.set_certificate(&client_cert)?;
         context_builder.set_private_key(&private_key)?;
-        context_builder.set_verify(SslVerifyMode::NONE);
+        if verify_peer {
+            context_builder.set_verify(SslVerifyMode::PEER);
+        } else {
+            tracing::warn!(
+                "Cassandra server certificate verification is disabled (cassandra.ssl.verify_peer=false)"
+            );
+            context_builder.set_verify(SslVerifyMode::NONE);
+        }
 
         Ok(context_builder)
     }
@@ -872,6 +882,157 @@ mod tests {
         assert_eq!(health_check_cache_ttl(&settings), Duration::from_secs(17));
     }
 
+    mod tls {
+        use super::*;
+        use base64::Engine;
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::{PKey, Private};
+        use openssl::rsa::Rsa;
+        use openssl::ssl::{Ssl, SslContextBuilder, SslMethod};
+        use openssl::x509::extension::BasicConstraints;
+        use openssl::x509::{X509Builder, X509NameBuilder, X509};
+        use std::net::{TcpListener, TcpStream};
+
+        fn key() -> PKey<Private> {
+            PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap()
+        }
+
+        fn cert(
+            cn: &str,
+            key: &PKey<Private>,
+            issuer: Option<(&X509, &PKey<Private>)>,
+            ca: bool,
+        ) -> X509 {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_text("CN", cn).unwrap();
+            let name = name.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_pubkey(key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            if ca {
+                builder
+                    .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                    .unwrap();
+            }
+            match issuer {
+                Some((issuer_cert, issuer_key)) => {
+                    builder.set_issuer_name(issuer_cert.subject_name()).unwrap();
+                    builder.sign(issuer_key, MessageDigest::sha256()).unwrap();
+                }
+                None => {
+                    builder.set_issuer_name(&name).unwrap();
+                    builder.sign(key, MessageDigest::sha256()).unwrap();
+                }
+            }
+            builder.build()
+        }
+
+        fn b64(pem: Vec<u8>) -> String {
+            base64::engine::general_purpose::STANDARD.encode(pem)
+        }
+
+        struct Pki {
+            ca: X509,
+            ca_key: PKey<Private>,
+            client_certs: CassandraSslCertificates,
+        }
+
+        fn pki() -> Pki {
+            let ca_key = key();
+            let ca = cert("test-ca", &ca_key, None, true);
+            let client_key = key();
+            let client = cert("autoscaler", &client_key, Some((&ca, &ca_key)), false);
+            let client_certs = CassandraSslCertificates {
+                tls_cert: b64(ca.to_pem().unwrap()),
+                app_cert: b64(client.to_pem().unwrap()),
+                app_key: b64(client_key.private_key_to_pem_pkcs8().unwrap()),
+            };
+            Pki {
+                ca,
+                ca_key,
+                client_certs,
+            }
+        }
+
+        /// Runs one TLS handshake against a server presenting `server_cert`.
+        fn handshake(
+            client: &CassandraSslCertificates,
+            verify_peer: bool,
+            server_cert: &X509,
+            server_key: &PKey<Private>,
+        ) -> bool {
+            let mut server_ctx = SslContextBuilder::new(SslMethod::tls()).unwrap();
+            server_ctx.set_certificate(server_cert).unwrap();
+            server_ctx.set_private_key(server_key).unwrap();
+            let server_ctx = server_ctx.build();
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = Ssl::new(&server_ctx).unwrap().accept(stream);
+            });
+
+            let client_ctx = CassandraServiceManager::create_ssl_context(client, verify_peer)
+                .unwrap()
+                .build();
+            let stream = TcpStream::connect(addr).unwrap();
+            let connected = Ssl::new(&client_ctx).unwrap().connect(stream).is_ok();
+            server.join().unwrap();
+            connected
+        }
+
+        #[test]
+        fn ssl_settings_verify_peer_by_default() {
+            assert!(SslSettings::default().verify_peer);
+            let parsed: SslSettings = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+            assert!(parsed.enabled);
+            assert!(parsed.verify_peer);
+        }
+
+        #[test]
+        fn tls_accepts_server_certificate_issued_by_configured_ca() {
+            let pki = pki();
+            let server_key = key();
+            let server_cert = cert(
+                "cassandra",
+                &server_key,
+                Some((&pki.ca, &pki.ca_key)),
+                false,
+            );
+            assert!(handshake(
+                &pki.client_certs,
+                true,
+                &server_cert,
+                &server_key
+            ));
+        }
+
+        #[test]
+        fn tls_rejects_server_certificate_from_unknown_issuer() {
+            let pki = pki();
+            let rogue_key = key();
+            let rogue_cert = cert("cassandra", &rogue_key, None, false);
+            assert!(!handshake(&pki.client_certs, true, &rogue_cert, &rogue_key));
+        }
+
+        #[test]
+        fn tls_verification_can_be_disabled_explicitly() {
+            let pki = pki();
+            let rogue_key = key();
+            let rogue_cert = cert("cassandra", &rogue_key, None, false);
+            assert!(handshake(&pki.client_certs, false, &rogue_cert, &rogue_key));
+        }
+    }
+
     const LWT_DELETE_COLUMNS: [&str; 3] = ["[applied]", "node_id", "acquired_at"];
 
     fn lwt_row(columns: Vec<Option<CqlValue>>) -> Row {
@@ -979,7 +1140,10 @@ mod tests {
             compression: "lz4".to_string(),
             keyspace: "nvcf_autoscaler".to_string(),
             connection_timeout: Duration::from_secs(5),
-            ssl: SslSettings { enabled: true },
+            ssl: SslSettings {
+                enabled: true,
+                ..Default::default()
+            },
             pool: PoolSettings { local_size: 1 },
             execution_profile: ExecutionProfileSettings::default(),
             is_development: true,
