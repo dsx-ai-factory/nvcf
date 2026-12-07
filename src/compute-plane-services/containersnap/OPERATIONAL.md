@@ -52,7 +52,7 @@ For every snapshot in containerd's meta.db (under the `containersnap` namespace)
 there must be a corresponding entry in containersnapd's redb. If they drift, the
 next pull fails with:
 
-```
+```text
 unable to prepare extraction snapshot:
   target snapshot "sha256:cfaaf...": already exists
 ```
@@ -95,7 +95,7 @@ When containerd calls `containersnapd.Prepare(key, parent, opts)`:
 Violating this previously produced an overlay mount with no `lowerdir`,
 which the Linux kernel rejects with cryptic `EINVAL`:
 
-```
+```text
 mount source: "overlay", ..., data: "index=off,metacopy=off,workdir=...,upperdir=...",
 err: invalid argument
 ```
@@ -130,7 +130,8 @@ restarting containerd restarts containersnapd. After a containerd restart, the
 containersnapd socket disappears for ~1–3s while containersnapd reinitializes.
 
 **Verification protocol** (used in `install.sh`):
-```
+
+```text
 restart containerd → wait crictl info responsive → wait containersnapd active → wait socket exists
 ```
 
@@ -216,7 +217,7 @@ false`, so a single config works across the version boundary.
 
 ### 4.1 Install (fresh node, never had containersnapd)
 
-```
+```text
 1. Stop existing containersnapd (idempotent; safe if absent)
 2. Install binary, mkdir state, write systemd unit
 3. Run update_containerd_config.py (idempotent TOML edit; pristine .bak on first run)
@@ -231,7 +232,7 @@ running clusters survive the install.
 
 ### 4.2 Binary upgrade (state preserved)
 
-```
+```text
 1. systemctl stop containersnapd
 2. cp <new-binary> /usr/local/bin/containersnapd
 3. systemctl start containersnapd
@@ -245,7 +246,7 @@ schema change needs a migration.
 
 Always couple meta.db and containersnapd metadata.db wipes (§2.1):
 
-```
+```text
 systemctl stop kubelet containersnapd containerd
 pkill -9 -f containerd-shim
 rm -f /var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db
@@ -265,7 +266,7 @@ The chart's revert mode (`helm upgrade ... --set mode=revert`, which sets
 `CONTAINERSNAP_MODE=revert` for the installer) runs
 `deploy/installer/uninstall-on-host.sh` on each node:
 
-```
+```text
 0. Drain containersnap-namespace snapshots from containerd's meta.db via
    ctr, while containersnapd is STILL serving so the Remove RPCs route
    through the proxy plugin and clear both sides atomically.
@@ -339,6 +340,7 @@ Check follower's `journalctl -u containersnapd | grep "P2P"`. Expect either
 before the P2P code path.
 
 Likely causes:
+
 1. `cri.image-ref` label is empty AND the fallback is disabled (shouldn't
    be — it's permanent in `snapshotter.rs`).
 2. `chain_id` (snapshot.ref label) is empty — containerd isn't asking
@@ -358,7 +360,7 @@ use to push a fix.**
 
 Symptom in `kubectl describe pod`:
 
-```
+```text
 Warning  FailedCreatePodSandBox  Nm  kubelet  Failed to create pod
 sandbox: rpc error: code = Unavailable desc = failed to create
 containerd container: connection error: ... dial unix:///run/containersnap/
@@ -377,7 +379,6 @@ CNI binaries in `/opt/cni/bin` may be missing. Calico's init container
 re-installs them, but this is order-sensitive and slow. If kube-system
 takes >5 min to recover after a wipe, restart kubelet on the affected
 node.
-
 
 ## 6. What this document is NOT
 
@@ -417,6 +418,7 @@ What gets healed:
 | Chain-index entry mismatched with disk | Rebuilt from disk every 30s | (existing `chain_index.rebuild()`) |
 
 **What this does NOT auto-heal**:
+
 - containerd's `meta.db` having containersnap-namespace snapshot refs we don't
   know about — handled instead by returning `ErrNotFound` from `Prepare`,
   which prompts containerd to re-unpack.
@@ -536,7 +538,7 @@ covers the counters that matter to an operator and how to use them.
 
 ### 9.1 Endpoint
 
-```
+```text
 http://<node-ip>:9880/metrics
 ```
 

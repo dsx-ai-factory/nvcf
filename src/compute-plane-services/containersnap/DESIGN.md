@@ -31,6 +31,7 @@ independently, which wastes bandwidth, time and registry capacity.
 
 The proposal was P2P layer distribution that works with **both containerd and
 CRI-O** without:
+
 - Restarting the container runtime
 - Modifying runtime internals
 - Installing custom snapshotter plugins (containerd-only)
@@ -41,7 +42,7 @@ CRI-O** without:
 containersnapd runs on every node as a **local OCI registry mirror**. Both
 containerd and CRI-O support registry mirrors natively.
 
-```
+```text
 ┌─────────────────────────────────────────────────┐
 │ Node                                            │
 │                                                 │
@@ -81,7 +82,7 @@ containerd and CRI-O support registry mirrors natively.
 
 ### First node pulls from the registry (source)
 
-```
+```text
 CRI-O: pull docker.io/vllm/vllm:v0.11
   → tries mirror localhost:9880
   → containersnapd: no peers, no layers → 404
@@ -97,7 +98,7 @@ After pull:
 
 ### Later nodes pull via P2P (followers)
 
-```
+```text
 CRI-O: pull docker.io/vllm/vllm:v0.11
   → tries mirror localhost:9880
   → containersnapd: check manifest → have it from peer → serve it
@@ -111,7 +112,7 @@ layers, so the number of sources grows as the image spreads.
 
 ### OCI Distribution API (minimal subset)
 
-```
+```text
 GET /v2/                              → 200 {}  (API version check)
 HEAD /v2/<name>/manifests/<reference> → manifest or 404
 GET  /v2/<name>/manifests/<reference> → manifest content
@@ -192,6 +193,7 @@ a time does not compound: the constraint moves (for example to serve
 concurrency), so the data path has to be designed as a whole.
 
 For every byte that goes through containersnap, the goal is:
+
 - Read from disk → write to network without entering userspace
 - Receive from network → write to disk without an intermediate buffer
 - erofs → kernel mount (zero-copy by construction)

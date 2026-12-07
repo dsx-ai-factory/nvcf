@@ -154,7 +154,7 @@ Files it writes:
 | `/usr/local/bin/mkfs.erofs` | only if the host had none |
 | `/etc/systemd/system/containersnapd.service` | `--mode crio` |
 | `/etc/systemd/system/containersnap-registries.{path,service}` | rewrite the drop-in when any registries.conf file changes, then `systemctl reload crio` |
-| `/etc/containers/storage.conf` | `"/var/lib/containersnap/crio/store", ` inserted in `additionalimagestores` |
+| `/etc/containers/storage.conf` | `"/var/lib/containersnap/crio/store",` inserted in `additionalimagestores` |
 | `/root/.config/containers/registries.conf.d/zz-containersnap.conf` | the trigger as first mirror of each covered registry |
 | `/var/lib/containersnap/crio/` | `store` (read-only store), `erofs` (erofs images + image documents) |
 | `/var/lib/containersnap/crio-rollback.sh` | the rollback |

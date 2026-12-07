@@ -88,7 +88,7 @@ it without entering the wait path (which is what the counter counts).
 
 Decomposing the 151s S4 wall-clock:
 
-```
+```text
 Wall-clock = puller's serial chain extract + tail follower catch-up
            ≈ 135s (puller's work)        +   ~16s (last adoption + mount)
            ≈ 151s

@@ -22,7 +22,7 @@ The panels and queries mirror the metric groups documented in
 
 In Grafana:
 
-```
+```text
 Dashboards → New → Import → Upload JSON file
 ```
 

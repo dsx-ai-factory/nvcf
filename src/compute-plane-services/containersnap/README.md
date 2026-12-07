@@ -66,7 +66,7 @@ no extraction.
    through the page cache.
 6. containerd gets `ErrAlreadyExists` and skips the registry download.
 
-```
+```text
                     ┌─────────────┐
                     │   Registry  │
                     └──────┬──────┘
@@ -245,7 +245,7 @@ bazel build //src/compute-plane-services/containersnap/...
 
 ## Layout
 
-```
+```text
 .
 ├── Cargo.toml, Cargo.lock, build.rs
 ├── Dockerfile               # CRI-O kit image (containersnapd + CRI-O scripts)
