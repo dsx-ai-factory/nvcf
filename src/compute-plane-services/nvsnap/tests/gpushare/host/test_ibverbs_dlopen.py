@@ -22,7 +22,8 @@ loads its verbs as NCCL 2.29 does and opens a device. The test checks that
     itself;
   * NCCL keeps the system's verbs, and the process runs on, when the
     library cannot be loaded (and "quiesce" refuses, as before), when the
-    variable is unset or names another library, and for a global load;
+    variable is unset, names another library or is a bare name, and for a
+    global load;
   * a library that is not NCCL (TensorPipe-like) loading libibverbs.so.1
     keeps the system's;
   * every other dlopen still searches its caller's RUNPATH (the library
@@ -302,8 +303,12 @@ class IbverbsDlopen(unittest.TestCase):
         # Unset, another library named, a global load: as without nvsnap.
         base, _ = self.app(None, preload=False)
         self.assertEqual((base["nccl"], base["other"], base["runpath"]), ("system", "system", "found"), base)
+        # A bare name is searched from the library's RUNPATH, not NCCL's:
+        # left alone too, even where it would resolve (LD_LIBRARY_PATH).
         for lib, env in ((None, {}), (os.path.join(self.tmp, "sys", "libibverbs.so.1"), {}),
-                         (self.ours, {"GLOBAL": "1"})):
+                         (self.ours, {"GLOBAL": "1"}),
+                         ("libnvsnap_ibv.so", {"LD_LIBRARY_PATH": self.env["LD_LIBRARY_PATH"] + ":" +
+                                               os.path.dirname(self.ours)})):
             out, err = self.app(lib, **env)
             self.assertEqual(out, base, "%s %s: %s %s" % (lib, env, out, err))
             self.assertNotIn("NCCL's dlopen", err)

@@ -429,8 +429,10 @@ bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
 NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
 `libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
-that dlopen to the library the variable names, when it names
-`libnvsnap_ibv.so` (`gpushare.c`, `ibv_redirect`):
+that dlopen to the library the variable names, when it is a path to
+`libnvsnap_ibv.so`, as the webhook sets it (`gpushare.c`, `ibv_redirect`). A bare
+name is left alone: it would be searched from the preload library's `RUNPATH`, not
+NCCL's.
 
 - Only NCCL's call: one from code in an object that defines
   `ncclGetVersion`, loading locally. `libnvsnap_ibv.so` exports only the verbs
