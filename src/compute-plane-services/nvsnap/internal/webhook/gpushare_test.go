@@ -547,6 +547,28 @@ func TestGPUSharePatches_IBV(t *testing.T) {
 	}
 }
 
+// A verbs library the operator configured for the pod through DebugEnv
+// wins over the bundled default, after the full admission patch plan.
+func TestGPUSharePatches_IBVDebugEnvWins(t *testing.T) {
+	m := &Mutator{DebugEnv: []DebugEnv{{Label: "app", Values: []string{"w"},
+		Env: map[string]string{ncclIBVerbsLibEnv: "/opt/custom.so"}}}}
+	pod := gpushareTestPod(true, nil)
+	pod.Labels = map[string]string{"app": "w"}
+	if p := m.gpusharePatches(context.Background(), pod); envOf(applyPatches(t, pod, p).Spec.Containers[1], ncclIBVerbsLibEnv) != nil {
+		t.Fatalf("gpushare set %s although DebugEnv sets it", ncclIBVerbsLibEnv)
+	}
+	placed := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+	got := applyPatches(t, placed, m.debugEnvPatches(placed))
+	if e := envOf(got.Spec.Containers[1], ncclIBVerbsLibEnv); e == nil || e.Value != "/opt/custom.so" {
+		t.Errorf("%s = %+v, want the DebugEnv value /opt/custom.so", ncclIBVerbsLibEnv, e)
+	}
+	other := gpushareTestPod(true, nil)
+	other.Labels = map[string]string{"app": "x"}
+	if e := envOf(applyPatches(t, other, m.gpusharePatches(context.Background(), other)).Spec.Containers[1], ncclIBVerbsLibEnv); e == nil || e.Value != GPUShareIBVLibPath {
+		t.Errorf("a pod DebugEnv does not match: %s = %+v, want %s", ncclIBVerbsLibEnv, e, GPUShareIBVLibPath)
+	}
+}
+
 // A verbs library the pod may bring through envFrom wins when the pod is
 // not annotated; only the annotation "true" overrides what admission
 // cannot read. An

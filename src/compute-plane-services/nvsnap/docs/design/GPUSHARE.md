@@ -423,7 +423,8 @@ such a pod. So every pod under the library, unless annotated
 `nvsnap.io/gpushare-ibv: "false"`, has its GPU containers get `NCCL_IBVERBS_LIB`
 pointed at `libnvsnap_ibv.so` from the node bundle; there is no cluster switch. A value the pod sets itself in
 `env` wins. So does one an `envFrom` source might set, except over the
-annotation `"true"`. A container that mounts anything but the selected node
+annotation `"true"`. So does a value an operator configures for the pod in the
+chart's `webhook.debugEnv`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
 The workload keeps its transport: NCCL still runs over RDMA. NCCL then loads its verbs from that

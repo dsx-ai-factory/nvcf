@@ -484,7 +484,10 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 		// source may make wins when the pod is not annotated, not over the
 		// annotation "true".
 		// The path goes only where the bundle that has it is mounted.
-		if ibv && !hasEnv(c, ncclIBVerbsLibEnv) && (ibvExplicit || !envFromMaySet(c, ncclIBVerbsLibEnv)) {
+		// A value the operator configured for the pod (webhook.debugEnv) also
+		// wins: debugEnvPatches sets it after this.
+		if ibv && !hasEnv(c, ncclIBVerbsLibEnv) && !m.debugEnvSets(pod, ncclIBVerbsLibEnv) &&
+			(ibvExplicit || !envFromMaySet(c, ncclIBVerbsLibEnv)) {
 			if libMountedAt[i] && !m.mountsBundle(pod, c) {
 				m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("container", c.Name).
 					Warn("gpushare: the container mounts something other than the node bundle at " + nvsnapToolsMountPath +
