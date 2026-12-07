@@ -22,17 +22,22 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UnprocessableEntityException;
 import com.nvidia.icms.outbound.apikeys.model.ApiKeyValidationResult;
 import com.nvidia.icms.service.ClusterManagementService;
 import jakarta.servlet.http.HttpServletRequest;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.test.util.ReflectionTestUtils;
 
 class NvcaAccountAuthorizationTest {
@@ -55,7 +60,7 @@ class NvcaAccountAuthorizationTest {
     void apiKeyCannotOperateOnAnotherAccount(AccountOperation operation) {
         var authentication = apiKeyAuthentication(KEY_ACCOUNT);
 
-        assertThrows(AccessDeniedException.class,
+        assertThrows(ForbiddenException.class,
                 () -> operation.run(controller, request, authentication, OTHER_ACCOUNT));
         verifyNoInteractions(service);
     }
@@ -71,12 +76,24 @@ class NvcaAccountAuthorizationTest {
 
     @Test
     void jwtAccountManagementBehaviorIsUnchanged() {
-        var authentication = mock(Authentication.class);
-        when(authentication.getPrincipal()).thenReturn("jwt-principal");
+        var jwt = new Jwt("token", Instant.now(), Instant.now().plusSeconds(60),
+                Map.of("alg", "RS256"), Map.of("sub", "jwt-principal"));
+        var authentication = new JwtAuthenticationToken(jwt);
 
         controller.getClusters(request, authentication, OTHER_ACCOUNT, null, null, null);
 
         verify(service).getClusters(OTHER_ACCOUNT, null, null);
+    }
+
+    @Test
+    void unsupportedAuthenticationIsRejected() {
+        var authentication = mock(Authentication.class);
+        when(authentication.getPrincipal()).thenReturn("unsupported-principal");
+
+        assertThrows(UnprocessableEntityException.class,
+                () -> controller.getClusters(request, authentication, KEY_ACCOUNT,
+                        null, null, null));
+        verifyNoInteractions(service);
     }
 
     private static Authentication apiKeyAuthentication(String ncaId) {
