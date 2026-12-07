@@ -116,7 +116,8 @@ type criuAutoRestorer struct {
 	// servedRestores: "served|<record>|<restored pods>" -> how that
 	// restore was found serving, so it is not asked again;
 	// "noapi|..." -> its readiness-only verification was logged;
-	// "reask|..." -> it is asked again (restored_verify.go). Every value
+	// "reask|..." -> it is asked again; "settle|..." -> what waits for its
+	// probation is scheduled (restored_verify.go). Every value
 	// is a serveVerdict, its at when it was stored (sweepVerifyMemo).
 	servedRestores sync.Map
 	// engineConns samples a pod's inbound connections for the verify's
@@ -124,8 +125,12 @@ type criuAutoRestorer struct {
 	engineConns func(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error)
 	// reasked, when set (tests), is told each re-ask's outcome: why the
 	// restore stopped serving, or "".
-	reasked    func(key, why string)
-	watchStart time.Time
+	reasked func(key, why string)
+	// pastProbation, when set, is called once a capture verified here is
+	// past its probation without failing (afterProbation); nil: nothing
+	// waits on it in this tree.
+	pastProbation func(ctx context.Context, key string)
+	watchStart    time.Time
 
 	mu        sync.Mutex
 	blocked   map[string]bool

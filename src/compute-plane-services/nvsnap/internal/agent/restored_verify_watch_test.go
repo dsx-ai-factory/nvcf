@@ -493,3 +493,94 @@ func TestCheckEdgePod_RealFrontendFixture(t *testing.T) {
 		}
 	}
 }
+
+// pastProbationCalls records the calls of c.pastProbation.
+func pastProbationCalls(c *criuAutoRestorer) *atomic.Int32 {
+	var n atomic.Int32
+	c.pastProbation = func(context.Context, string) { n.Add(1) }
+	return &n
+}
+
+// Major 2. What cannot be undone after a pass (an int tree's namespace
+// group settle) waits for the probation of a pass by requests to end
+// without failure: not at the pass, but once it is over.
+func TestAfterProbation_RunsOnceAPassByRequestsIsPastProbation(t *testing.T) {
+	old := verifyProbation
+	verifyProbation = 1500 * time.Millisecond
+	t.Cleanup(func() { verifyProbation = old })
+	c, kc, leader := verifyWith(t, serving(oneModel), time.Now())
+	calls := pastProbationCalls(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.considerVerify(ctx, leader, restoredRef{container: "engine", group: "k1"})
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupProbationKey] == "" {
+		t.Fatalf("record = %v, want a pass by requests on probation", d)
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("ran %d times during probation", n)
+	}
+	waitUntil(t, "the run past probation", func() bool { return calls.Load() == 1 })
+}
+
+// Major 2. An engine death during probation fails the capture: what waits
+// for the probation never runs.
+func TestAfterProbation_NeverRunsAfterAnEngineDeathOnProbation(t *testing.T) {
+	old := verifyProbation
+	verifyProbation = 2 * time.Second // the record keeps whole seconds
+	t.Cleanup(func() { verifyProbation = old })
+	c, kc, leader := verifyWith(t, serving(oneModel), time.Now())
+	calls := pastProbationCalls(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.considerVerify(ctx, leader, restoredRef{container: "engine", group: "k1"})
+	until, err := time.Parse(time.RFC3339, groupRecord(t, kc)[groupProbationKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.failRestored(ctx, leader, restoredRef{container: "engine", group: "k1"},
+		restoredGoneCause("container engine restarted after the restore", true))
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateRestoreFailed {
+		t.Fatalf("record = %v, want the capture failed by the engine's death on probation", d)
+	}
+	time.Sleep(time.Until(until) + 1500*time.Millisecond)
+	if n := calls.Load(); n != 0 {
+		t.Errorf("ran %d times after the capture failed on probation", n)
+	}
+}
+
+// Major 2. A pass by readiness has no probation: it runs at once.
+func TestAfterProbation_ReadinessPassRunsAtOnce(t *testing.T) {
+	long := time.Now().Add(-restoredReadyHeldFor - time.Minute)
+	c, kc, leader := verifyFixture(t, long, long)
+	calls := pastProbationCalls(c)
+	c.considerVerify(context.Background(), leader, restoredRef{container: "engine", group: "k1"})
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupProbationKey] != "" {
+		t.Fatalf("record = %v, want a readiness pass without probation", d)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("ran %d times, want once at the pass", n)
+	}
+}
+
+// Major 2. The gate the node sweep applies: complete, past probation, no
+// failed restore counted.
+func TestProbationOver(t *testing.T) {
+	now := time.Now()
+	at := func(d time.Duration) string { return now.Add(d).UTC().Format(time.RFC3339) }
+	for _, tc := range []struct {
+		name string
+		d    map[string]string
+		want bool
+	}{
+		{"no probation", map[string]string{"state": criuGroupStateComplete}, true},
+		{"past it", map[string]string{"state": criuGroupStateComplete, groupProbationKey: at(-time.Minute)}, true},
+		{"on it", map[string]string{"state": criuGroupStateComplete, groupProbationKey: at(time.Minute)}, false},
+		{"a failure counted", map[string]string{"state": criuGroupStateComplete, groupProbationKey: at(-time.Minute), groupRestoreFailuresKey: "1"}, false},
+		{"failed", map[string]string{"state": criuGroupStateRestoreFailed, groupProbationKey: at(-time.Minute)}, false},
+		{"verifying", map[string]string{"state": criuGroupStateVerifying}, false},
+	} {
+		if got := probationOver(tc.d, now); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

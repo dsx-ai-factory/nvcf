@@ -2365,3 +2365,11 @@ func onProbation(d map[string]string, now time.Time) bool {
 	t, err := time.Parse(time.RFC3339, d[groupProbationKey])
 	return err == nil && now.Before(t)
 }
+
+// probationOver reports whether verified capture d is past its probation
+// without failing at now: complete, not on probation (onProbation), and no
+// failed restore counted. Steps that cannot be undone after a pass (a
+// namespace group's settle) wait for it.
+func probationOver(d map[string]string, now time.Time) bool {
+	return d["state"] == criuGroupStateComplete && !onProbation(d, now) && d[groupRestoreFailuresKey] == ""
+}

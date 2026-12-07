@@ -433,7 +433,11 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   readiness later. The capture is on probation for 10 min (`probationUntil`):
   a restore of it whose engine surely dies then (the restored-pod watch saw
   its container restart or its restored tree's root end) fails the capture
-  as a failed verification would. Nothing else fails it outright. The edge
+  as a failed verification would. Nothing else fails it outright. A step
+  that cannot be undone after a pass waits until the probation is over with
+  the capture still complete and no failed restore counted
+  (`probationOver`, `afterProbation`); a pass by readiness has no
+  probation. The edge
   is asked again once, 5 min after the pass, as patiently as the verify asks
   (at least two attempts, 3 min from the re-ask's start, at least 1 min);
   a restore that still does not serve is failed like any failed restore: its

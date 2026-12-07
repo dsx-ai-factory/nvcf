@@ -235,6 +235,11 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			Info("CRIU restore: the restored pods served; their capture is verified")
 		c.observeVerify(ctx, key, pod, cm.Data, v, log)
 		c.reaskLater(ctx, pod, ref, key, pinned, v, log)
+		c.afterProbation(ctx, key, pinned, func(ctx context.Context) {
+			if c.pastProbation != nil {
+				c.pastProbation(ctx, key)
+			}
+		})
 	case v.failure != "":
 		c.observeVerify(ctx, key, pod, cm.Data, v, log)
 		c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine never served: %s", v.failure))
@@ -741,4 +746,57 @@ func restoredPodUIDs(v string) []types.UID {
 		}
 	}
 	return out
+}
+
+// afterProbation runs run once the capture verified on record key (by
+// restore pinned) is past its probation without failing (probationOver):
+// at once when it has none (a pass by readiness), else when it ends, in
+// the background. It never runs when the capture fails meanwhile (an
+// engine's death on probation), or counts a failed restore. What cannot be
+// undone after a pass waits on it. Once per restore; an agent stopping
+// first leaves it to a later sweep (which applies probationOver too).
+func (c *criuAutoRestorer) afterProbation(ctx context.Context, key, pinned string, run func(context.Context)) {
+	if _, started := c.servedRestores.LoadOrStore("settle|"+key+"|"+pinned, serveVerdict{at: time.Now()}); started {
+		return
+	}
+	// due reads the record: run now, wait until, or never.
+	due := func() (now bool, until time.Time, ok bool) {
+		cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		if err != nil {
+			return false, time.Time{}, false
+		}
+		t := time.Now()
+		if probationOver(cm.Data, t) {
+			return true, time.Time{}, true
+		}
+		if !onProbation(cm.Data, t) || cm.Data["state"] != criuGroupStateComplete {
+			return false, time.Time{}, false // failed, or failures counted
+		}
+		until, _ = time.Parse(time.RFC3339, cm.Data[groupProbationKey])
+		return false, until, true
+	}
+	now, until, ok := due()
+	switch {
+	case now:
+		run(ctx)
+		return
+	case !ok:
+		return
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Until(until) + time.Second):
+			}
+			if now, until, ok = due(); now {
+				run(ctx)
+				return
+			} else if !ok {
+				c.a.log.WithField("criuGroup", key).Info("CRIU restore: the capture failed or counted a failed restore on probation; what waits for its probation does not run")
+				return
+			}
+		}
+	}()
 }
