@@ -27,9 +27,11 @@ events associated with each instance, see [Event Ledger](./event-ledger.md).
 Creating a function records it and checks that the artifacts it references
 (container image, Helm chart, models, resources) exist, unless artifact
 validation is disabled for that registry. A failed check rejects creation
-unless artifact validation is set to log only. In that mode creation continues,
-and a failed registry credential check skips the remaining artifact checks. It
-does not start any instances.
+unless artifact validation is set to log only. In that mode, registry errors
+(not found, unauthorized, forbidden, bad request, or rate limited) are logged
+and creation continues, and a failed registry credential check skips the
+remaining artifact checks. Other errors still reject creation. It does not
+start any instances.
 
 ```mermaid
 sequenceDiagram
@@ -56,7 +58,7 @@ sequenceDiagram
         API->>REG: check each referenced artifact (container image, Helm chart, models, resources)
         REG-->>API: artifacts found
     end
-    Note over API,REG: a failed check rejects creation unless artifact validation is log only, where creation continues and a failed credential check skips the remaining checks
+    Note over API,REG: a failed check rejects creation unless artifact validation is log only, where registry errors are logged, creation continues, and a failed credential check skips the remaining checks
     API->>DB: store function and version (INACTIVE)
     API-->>C: functionId, versionId, status INACTIVE
 ```
@@ -84,7 +86,7 @@ sequenceDiagram
     opt artifact validation enabled for the registry
         API->>REG: check each referenced artifact
     end
-    Note over API,REG: same rule: a failed check rejects the request unless artifact validation is log only
+    Note over API,REG: same rule as creation, but when validation is enabled for the registry, a missing credential still fails a deployment that requests instances
     alt every deployment specification has minInstances 0
         API->>DB: store deployment (ACTIVE)
         Note over API: the autoscaler deploys instances when needed
@@ -106,7 +108,7 @@ sequenceDiagram
     GW->>SIS: instance status
     loop scheduled reconciliation, default every minute
         API->>SIS: get instances for the deployment
-        alt instance lookup or status update fails
+        alt instance lookup fails
             SIS-->>API: error
             API->>DB: DEPLOYING to ERROR
         else lookup succeeds
@@ -118,6 +120,7 @@ sequenceDiagram
             else otherwise
                 Note over API: stays DEPLOYING (instances still starting or not yet reported), may request more instances
             end
+            Note over API: if saving the result fails, the deployment moves to ERROR
         end
     end
 ```
