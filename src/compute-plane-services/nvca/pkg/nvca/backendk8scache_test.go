@@ -18,6 +18,7 @@ limitations under the License.
 package nvca
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/base64"
@@ -5842,5 +5843,41 @@ func TestCreateICMSRequestsReusedMessageID(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, requests.Items, 2)
 		})
+	}
+}
+
+// The registration GPUs are recomputed on every sync tick, so the shared instance type name
+// warning must be logged when the set changes, not on every tick.
+func TestWarnSharedInstanceTypeNamesLogsOnChange(t *testing.T) {
+	var buf bytes.Buffer
+	logger := logrus.New()
+	logger.SetOutput(&buf)
+	ctx := core.WithLogger(t.Context(), logrus.NewEntry(logger))
+	const msg = "GPU products share an instance type name"
+
+	mixed := map[types.InstanceName][]string{
+		"NCP.GPU.A100": {"NVIDIA-A100-80GB-PCIe", "NVIDIA-A100-SXM4-80GB"},
+	}
+	c := &BackendK8sCache{}
+	steps := []struct {
+		name     string
+		shared   map[types.InstanceName][]string
+		wantLogs int
+	}{
+		{"nothing shared at start", map[types.InstanceName][]string{}, 0},
+		{"mixed products appear", mixed, 1},
+		{"same set on the next tick", map[types.InstanceName][]string{
+			"NCP.GPU.A100": {"NVIDIA-A100-80GB-PCIe", "NVIDIA-A100-SXM4-80GB"},
+		}, 0},
+		{"a third product joins", map[types.InstanceName][]string{
+			"NCP.GPU.A100": {"NVIDIA-A100-80GB-PCIe", "NVIDIA-A100-SXM4-40GB", "NVIDIA-A100-SXM4-80GB"},
+		}, 1},
+		{"workaround applied", map[types.InstanceName][]string{}, 0},
+		{"mixed products return", mixed, 1},
+	}
+	for _, s := range steps {
+		buf.Reset()
+		c.warnSharedInstanceTypeNames(ctx, s.shared)
+		assert.Equal(t, s.wantLogs, strings.Count(buf.String(), msg), s.name)
 	}
 }
