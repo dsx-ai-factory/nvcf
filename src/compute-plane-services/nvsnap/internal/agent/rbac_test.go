@@ -259,8 +259,8 @@ func TestAgentRBACCoversItsClientCalls(t *testing.T) {
 
 // TestAgentRBACCoversNamespaceCaptureScale: namespace capture reads
 // /scale through the dynamic client, which the typed-call scan does not
-// see; every controller kind it reads must have its get rule, inside the
-// agent.namespaceCapture condition.
+// see; every controller kind it reads must have its get rule, granted
+// unconditionally (namespace capture has no switch).
 func TestAgentRBACCoversNamespaceCaptureScale(t *testing.T) {
 	allowed := agentRules(t)
 	for gk, resource := range nscapture.DefaultConfig().ScaleResources {
@@ -273,10 +273,7 @@ func TestAgentRBACCoversNamespaceCaptureScale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(raw)
-	cond := strings.Index(s, "if and .Values.agent.namespaceCapture .Values.agent.namespaceCapture.enabled")
-	end := strings.Index(s[max(cond, 0):], "{{- end }}")
-	if cond < 0 || end < 0 || !strings.Contains(s[cond:cond+end], "/scale") || strings.Count(s, "/scale\"") != strings.Count(s[cond:cond+end], "/scale\"") {
-		t.Error("the /scale rules are not all inside the agent.namespaceCapture condition")
+	if strings.Contains(string(raw), "namespaceCapture.enabled") {
+		t.Error("the agent ClusterRole still gates namespace capture on a switch")
 	}
 }

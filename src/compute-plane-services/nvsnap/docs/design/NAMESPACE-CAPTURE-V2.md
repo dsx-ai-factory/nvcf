@@ -377,7 +377,6 @@ aliases (`serviceAddrs`) are kept for the restore.
 
 | Value | Default | What |
 |---|---|---|
-| `agent.namespaceCapture.enabled` | `false` | Turn v2 on. Off: no v2 code runs, the v1 path is unchanged. |
 | `agent.namespaceCapture.edgeServiceSelector` | `""` | Override: label selector of the edge Services. Empty: the edge is the Service the NVCF worker health-checks, or the worker's own pod ([Edge hold](#edge-hold)). |
 | `agent.namespaceCapture.excludeSelector` | `""` | Extra pods to exclude, by label selector. |
 | `agent.namespaceCapture.indexLabelKeys` | the four above | Pod labels that carry a pod's index. |
@@ -385,12 +384,14 @@ aliases (`serviceAddrs`) are kept for the restore.
 | `agent.namespaceCapture.restoreWait` | `10m` | How long a restore session waits with no placeholder advancing; `transientWait` bounds the whole wait. |
 | `agent.namespaceCapture.transientWait` | `30m` | Longest a held namespace waits out a refusal that clears on its own, from when it could first be captured ([Waiting out a refusal](#waiting-out-a-refusal)). |
 
-With the flag on, the agent's ClusterRole gains `get` on the `/scale`
+There is no on/off switch: v2 is how nvsnap captures a function
+namespace, and which nvsnap version is deployed gates it. The agent's
+ClusterRole has `get` on the `/scale`
 subresource and `list` on statefulsets, replicasets, deployments,
 podcliques, podcliquescalinggroups and leaderworkersets. The worker hold
 uses the agent's existing `patch` on pods.
 
-Rollback: set `agent.namespaceCapture.enabled=false`. v2 records are then
+Rollback: deploy the previous nvsnap version. v2 records are then
 unused; v1 records are untouched by v2.
 
 ## Refusals

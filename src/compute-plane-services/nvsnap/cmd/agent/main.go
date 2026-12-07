@@ -332,8 +332,6 @@ func main() {
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
 	// Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md).
-	flag.BoolVar(&config.NamespaceCapture.Enabled, "namespace-capture", false,
-		"Capture and restore a function's namespace as one unit (namespace capture v2): every member pod, GPU or not, by slot. Replaces the per-instance group capture for function namespaces.")
 	flag.StringVar(&config.NamespaceCapture.EdgeServiceSelector, "namespace-capture-edge-service-selector", "",
 		"Override: label selector of the Services that front a captured namespace; the pods they select are its edge, held out of service until captured. Empty: the Service the NVCF worker health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.")
 	flag.StringVar(&config.NamespaceCapture.ExcludeSelector, "namespace-capture-exclude-selector", "",

@@ -199,9 +199,7 @@ spec:
             - --tenant-label={{ . }}
             {{- end }}
             {{- with .Values.agent.namespaceCapture }}
-            {{- if .enabled }}
-            # namespace capture v2 (values: agent.namespaceCapture)
-            - --namespace-capture
+            # namespace capture v2 tuning (values: agent.namespaceCapture)
             {{- with .edgeServiceSelector }}
             - {{ printf "--namespace-capture-edge-service-selector=%s" . | quote }}
             {{- end }}
@@ -219,7 +217,6 @@ spec:
             {{- end }}
             {{- with .transientWait }}
             - --namespace-capture-transient-wait={{ . }}
-            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.webhook.enabled }}

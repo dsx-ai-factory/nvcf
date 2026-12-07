@@ -11,11 +11,10 @@ package agent
 // restore, the records and the capture hold. Nothing here branches on a
 // controller type, an engine or a role.
 //
-// Behind --namespace-capture (agent.namespaceCapture.enabled), off by
-// default. With it off, nothing here runs and the v1 group capture is as
-// before. With it on, every pod of a function namespace (one carrying a
-// scope label) is v2's: the v1 instance capture, its hold and its
-// companion placeholders leave such a namespace alone.
+// Every pod of a function namespace (one carrying a scope label) is v2's:
+// the v1 instance capture, its hold and its companion placeholders leave
+// such a namespace alone. There is no switch: which nvsnap version is
+// deployed decides.
 
 import (
 	"context"
@@ -50,7 +49,6 @@ import (
 
 // NamespaceCaptureConfig is namespace capture v2's configuration.
 type NamespaceCaptureConfig struct {
-	Enabled bool
 	// EdgeServiceSelector, when set, overrides the edge: the Services
 	// traffic enters a function namespace by. Empty: the Service the NVCF
 	// worker health-checks, or the worker's own pod.
@@ -132,9 +130,10 @@ func (n *nsCapture) forget(ns string) {
 	})
 }
 
-// namespaceCapture returns the agent's namespace capture, nil when off.
+// namespaceCapture returns the agent's namespace capture; nil with no
+// Kubernetes client, or a configuration it cannot run with (logged).
 func (a *Agent) namespaceCapture() *nsCapture {
-	if !a.config.NamespaceCapture.Enabled || a.kubeClient == nil {
+	if a.kubeClient == nil {
 		return nil
 	}
 	a.nsCaptureOnce.Do(func() {
@@ -144,7 +143,7 @@ func (a *Agent) namespaceCapture() *nsCapture {
 		}
 		n.sessions = &nscapture.Sessions{Client: a.kubeClient, Namespace: a.criuFailedNamespace(), Config: n.cfg, Scale: n.scale}
 		if err := n.cfg.Validate(); err != nil {
-			a.log.WithError(err).Error("namespace capture: invalid configuration; it is off")
+			a.log.WithError(err).Error("namespace capture: invalid configuration; function namespaces are not captured")
 			return
 		}
 		a.nsCapture = n

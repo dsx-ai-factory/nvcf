@@ -188,7 +188,6 @@ func TestConsiderNamespaceRenewsTheUtilsWorker(t *testing.T) {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-hold", Labels: map[string]string{"function-version-id": "fv-1"}}})
 	a := newTestAgent(t, t.TempDir())
 	a.kubeClient = kc
-	a.config.NamespaceCapture.Enabled = true
 	a.config.NodeName = "node-a"
 	n := a.namespaceCapture()
 	n.next.Store("sr-hold", time.Now().Add(time.Hour)) // no attempt runs here

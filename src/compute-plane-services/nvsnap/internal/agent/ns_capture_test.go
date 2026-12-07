@@ -159,27 +159,21 @@ func TestNamespaceCaptureConfig(t *testing.T) {
 	}
 }
 
-// Off, nothing changes: v1 handles every pod. On, a function namespace's
-// pods are namespace capture's and any other namespace's stay v1's.
+// A function namespace's pods are namespace capture's and any other
+// namespace's stay v1's.
 func TestNamespaceCaptureOwnsFunctionNamespacesOnly(t *testing.T) {
 	kc := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-nscap-fn", Labels: map[string]string{"function-version-id": "fv-1"}}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "nscap-plain"}},
 	)
-	a := newTestAgent(t, t.TempDir())
-	a.kubeClient = kc
 	pod := func(ns string) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "p"}}
 	}
-	if a.namespaceCapture() != nil || a.criuRestorer().considerNamespace(context.Background(), pod("sr-nscap-fn")) {
-		t.Fatal("off: namespace capture acted")
-	}
 	b := newTestAgent(t, t.TempDir())
 	b.kubeClient = kc
-	b.config.NamespaceCapture.Enabled = true
 	n := b.namespaceCapture()
 	if n == nil {
-		t.Fatal("on: no namespace capture")
+		t.Fatal("no namespace capture")
 	}
 	if owned, ok := n.owns(context.Background(), pod("sr-nscap-fn")); !owned || !ok {
 		t.Fatalf("function namespace: owned %v ok %v", owned, ok)
@@ -192,27 +186,20 @@ func TestNamespaceCaptureOwnsFunctionNamespacesOnly(t *testing.T) {
 	}
 	c := newTestAgent(t, t.TempDir())
 	c.kubeClient = kc
-	c.config.NamespaceCapture = NamespaceCaptureConfig{Enabled: true, EdgeServiceSelector: "a in (b"}
+	c.config.NamespaceCapture = NamespaceCaptureConfig{EdgeServiceSelector: "a in (b"}
 	if c.namespaceCapture() != nil {
-		t.Fatal("an invalid configuration turned on")
+		t.Fatal("an invalid configuration ran")
 	}
 }
 
-// The webhook finds the record the capture wrote, under the same key; off,
-// admission gets no namespace capture.
+// The webhook finds the record the capture wrote, under the same key.
 func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-rec", Labels: map[string]string{"function-version-id": "fv-rec"}}})
-	a := newTestAgent(t, t.TempDir())
-	a.kubeClient = kc
-	if a.namespaceCaptureAdmission() != nil {
-		t.Fatal("off: admission got namespace capture")
-	}
 	b := newTestAgent(t, t.TempDir())
 	b.kubeClient = kc
-	b.config.NamespaceCapture.Enabled = true
 	adm := b.namespaceCaptureAdmission()
 	if adm == nil || adm.Sessions == nil {
-		t.Fatal("on: no namespace capture admission")
+		t.Fatal("no namespace capture admission")
 	}
 	ctx := context.Background()
 	labels := map[string]string{"function-version-id": "fv-rec"}
@@ -416,7 +403,6 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 			a := newTestAgent(t, t.TempDir())
 			a.kubeClient = kc
 			a.config.NodeName = "node-1"
-			a.config.NamespaceCapture.Enabled = true
 			n := a.namespaceCapture()
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-any"})
 			key := nscapture.RecordKey(scope, 0)
@@ -474,7 +460,6 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 	kc := fake.NewSimpleClientset(capt, await)
 	a := newTestAgent(t, t.TempDir())
 	a.kubeClient = kc
-	a.config.NamespaceCapture.Enabled = true
 	e := &nsEngine{n: a.namespaceCapture(), log: logrus.NewEntry(a.log)}
 	e.ReleaseEdge(context.Background(), []*corev1.Pod{capt, await}, "NotCaptured", "test")
 	for name, want := range map[string]bool{"capt": false, "await": true} {

@@ -125,13 +125,10 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
-  # Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): capture and
-  # restore a function's namespace as one unit, every member pod by slot,
-  # whatever its controller. Off keeps the per-instance group capture.
-  # Turning it on also grants the agent get on the /scale subresource of
-  # the controller kinds listed there, and patch on namespaces.
+  # Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): how nvsnap
+  # captures and restores a function's namespace, as one unit, every
+  # member pod by slot, whatever its controller. Always on; these tune it.
   namespaceCapture:
-    enabled: false
     # Override: label selector of the Services that front a function; the
     # pods they select are its edge, the only pods held out of service
     # until the capture. Empty: the edge is the Service the NVCF worker
