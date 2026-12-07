@@ -554,7 +554,11 @@ func (s *Sessions) ExpiredWhy(sess *Session) string {
 	now := s.now()
 	if sess.State == SessionRestoring {
 		bound := s.Config.RestoreTimeout + s.Config.RestoreWait
-		if since := now.Sub(sess.DecidedAt); since > bound {
+		started := sess.DecidedAt
+		if started.IsZero() {
+			started = sess.CreatedAt // no decision time recorded: the session's own
+		}
+		if since := now.Sub(started); since > bound {
 			return fmt.Sprintf("the restore started %s ago, past its bound %s: its driver stopped", since.Round(time.Second), bound)
 		}
 		return ""

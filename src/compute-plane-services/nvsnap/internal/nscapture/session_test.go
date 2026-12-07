@@ -510,3 +510,32 @@ func TestTruncateRuneSafe(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// A restoring session is past its bound only RestoreTimeout and
+// RestoreWait (70 min by default) after its restore started: at 65 min it
+// may still run, at 71 min its driver stopped. With no decision time
+// recorded, the session's creation counts.
+func TestRestoringSessionBound(t *testing.T) {
+	b := newSessionBed(t, shapes[0])
+	if b.s.Config.RestoreTimeout+b.s.Config.RestoreWait != 70*time.Minute {
+		t.Fatalf("bound %s", b.s.Config.RestoreTimeout+b.s.Config.RestoreWait)
+	}
+	start := b.clock()
+	sess := &Session{State: SessionRestoring, CreatedAt: start.Add(-time.Hour), DecidedAt: start}
+	b.advance(65 * time.Minute)
+	if why := b.s.ExpiredWhy(sess); why != "" {
+		t.Fatalf("at 65 min: %s", why)
+	}
+	b.advance(6 * time.Minute)
+	if why := b.s.ExpiredWhy(sess); why == "" {
+		t.Fatal("at 71 min: not expired")
+	}
+	noDecision := &Session{State: SessionRestoring, CreatedAt: b.clock().Add(-65 * time.Minute)}
+	if why := b.s.ExpiredWhy(noDecision); why != "" {
+		t.Fatalf("no decision time, created 65 min ago: %s (a zero time read as long ago)", why)
+	}
+	noDecision.CreatedAt = b.clock().Add(-71 * time.Minute)
+	if why := b.s.ExpiredWhy(noDecision); why == "" {
+		t.Fatal("no decision time, created 71 min ago: not expired")
+	}
+}
