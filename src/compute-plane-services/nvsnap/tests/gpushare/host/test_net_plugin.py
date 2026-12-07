@@ -23,11 +23,14 @@ fake libmlx5 as NCCL's DOCA layer does. The test checks that
     count 0 and only the net plugin's RDMA refuses; a plugin that holds no
     RDMA and no context is not refused;
   * NCCL's RMA lookup of ncclGinPlugin_v13 is refused as RMA;
-  * the table NCCL gets follows a plugin that fills in an entry later;
+  * the table NCCL gets follows a plugin that fills in an entry later, and
+    one its init fills in, with no call through the table in between;
+  * one table looked up as v14 and then as v13 gets a v13 copy of its own,
+    whose contexts are counted;
   * plugins loaded and unloaded more times than there are slots are still
     counted;
   * DEVX objects NCCL makes (its GDAKI backend) refuse as built-in GIN,
-    and not once destroyed;
+    also after a destroy that failed, and not once destroyed;
   * a NIC doorbell registered for GPU access refuses;
   * one DEVX file alone (NIXL's UCX) is not refused;
   * RDMA left by another user is refused naming the objects that link
@@ -120,18 +123,26 @@ IBVERBS_1.1 {
 } IBVERBS_1.0;
 """
 
-# libmlx5's DEVX objects.
+# libmlx5's DEVX objects; mlx5_fail makes destroys fail (the object stays).
 MLX5 = r"""
+#include <errno.h>
 #include <stdlib.h>
-static int live;
+static int live, fail;
 void *mlx5dv_devx_obj_create(void *c, const void *i, size_t il, void *o, size_t ol)
 {
     (void)c; (void)i; (void)il; (void)o; (void)ol;
     live++;
     return malloc(16);
 }
-int mlx5dv_devx_obj_destroy(void *o) { free(o); live--; return 0; }
+int mlx5dv_devx_obj_destroy(void *o)
+{
+    if (fail) return EBUSY;
+    free(o);
+    live--;
+    return 0;
+}
 int mlx5_live(void) { return live; }
+void mlx5_fail(int on) { fail = on; }
 """
 
 # UCX's IB transport as NIXL bundles it: linked to its own libibverbs copy;
@@ -200,11 +211,41 @@ static int create(void *coll, void *cfg, void **x, struct handle **dh)
 static int destroy(void *x) { free(x); live--; return 0; }
 static int query(void *x, int *e) { (void)x; *e = 0; return 0; }
 int spcx_live(void) { return live; }
-/* ncclGin_v14_t: createContext 7th, destroyContext 11th, queryLastError 15th. */
-void *ncclGinPlugin_v14[17] = { "SPCX_GIN", 0, 0, 0, 0, 0, 0, (void *)create, 0, 0, 0, (void *)destroy };
+void *ncclGinPlugin_v14[17];
+/* devices is filled in by init, as a plugin may. */
+static int devices(int *n) { *n = 4; return 0; }
+static int gin_init(void **c, unsigned long f, void *l)
+{
+    (void)c; (void)f; (void)l;
+    ncclGinPlugin_v14[2] = (void *)devices;
+    return 0;
+}
+/* ncclGin_v14_t: init 1st, devices 2nd, createContext 7th, destroyContext 11th, queryLastError 15th. */
+void *ncclGinPlugin_v14[17] = { "SPCX_GIN", (void *)gin_init, 0, 0, 0, 0, 0, (void *)create, 0, 0, 0,
+                                (void *)destroy };
 /* ncclGin_v13_t: createContext 6th, destroyContext 10th. */
 void *ncclGinPlugin_v13[21] = { "SPCX_GIN", 0, 0, 0, 0, 0, (void *)create, 0, 0, 0, (void *)destroy };
 void spcx_patch(void) { ncclGinPlugin_v14[15] = (void *)query; }
+"""
+
+# One table exported under two names, ncclGinPlugin_v14 and _v13 (at one
+# address, as a plugin unloaded and another loaded where it was would
+# be): createContext and destroyContext where either version has them.
+ALIAS = r"""
+#include <stdlib.h>
+struct handle { int type, version; void *h; size_t size; int needs_proxy; };
+static struct handle gdaki = { 3, 1, NULL, 0, 0 };
+static int create(void *coll, void *cfg, void **x, struct handle **dh)
+{
+    (void)coll; (void)cfg;
+    *x = malloc(1);
+    *dh = &gdaki;
+    return 0;
+}
+static int destroy(void *x) { free(x); return 0; }
+void *ncclGinPlugin_v14[21] = { "ALIAS_GIN", 0, 0, 0, 0, 0, (void *)create, (void *)create, 0, 0,
+                                (void *)destroy, (void *)destroy };
+extern void *ncclGinPlugin_v13[21] __attribute__((alias("ncclGinPlugin_v14")));
 """
 
 # NCCL 2.31's lookups: the net plugin's table; GIN (v14); RMA
@@ -279,10 +320,25 @@ int nccl_gdaki(int k)
         if (!(objs[nobjs++] = devx_create(NULL, NULL, 0, NULL, 0))) return -1;
     return 0;
 }
+/* The objects whose destroy failed are kept, to try again: how many. */
 int nccl_gdaki_free(void)
 {
-    while (nobjs) devx_destroy(objs[--nobjs]);
-    return 0;
+    int n = 0;
+    for (int i = 0; i < nobjs; i++)
+        if (devx_destroy(objs[i])) objs[n++] = objs[i];
+    nobjs = n;
+    return n;
+}
+/* The table looked up as v14, then as v13 (GIN, not RMA); k contexts made
+ * through the v13 one. 1 when the two copies differ. */
+int nccl_alias(const char *path, int k)
+{
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL), *dh, *x;
+    void **t14 = h ? dlsym(h, "ncclGinPlugin_v14") : NULL, **t13 = h ? dlsym(h, "ncclGinPlugin_v13") : NULL;
+    if (!t14 || !t13) return -1;
+    for (int i = 0; i < k; i++)
+        if (((create_fn)t13[6])(NULL, NULL, &x, &dh)) return -2;
+    return t13 != t14;
 }
 """
 
@@ -346,6 +402,23 @@ static void act(const char *a)
         printf("copied=%d\n", (void *)t != own_sym(h, a[0] == 'g' ? "ncclGinPlugin_v14" : "ncclGinPlugin_v13"));
         printf("contexts=%d\n", ((int (*)(int))sym("nccl_contexts"))(x));
         printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
+    } else if (!strcmp(a, "initfill")) {
+        /* NCCL 2.31: init, then devices straight from the table. */
+        void **t = ((void **(*)(const char *))sym("nccl_gin"))(path);
+        int n = 0;
+        printf("devices_before=%d\n", t[2] != NULL);
+        printf("init=%d\n", ((int (*)(void **, unsigned long, void *))t[1])(NULL, 0, NULL));
+        printf("devices_after=%d\n", t[2] != NULL);
+        int r = t[2] ? ((int (*)(int *))t[2])(&n) : -1;
+        printf("devices_call=%d,%d\n", r, n);
+    } else if (sscanf(a, "alias:%d", &x) == 1) {
+        snprintf(path, sizeof(path), "%s/libnccl-gin-alias.so", tmp);
+        printf("alias=%d\n", ((int (*)(const char *, int))sym("nccl_alias"))(path, x));
+    } else if (sscanf(a, "mlx5fail:%d", &x) == 1) {
+        void *h = dlopen("libmlx5.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (!h) { printf("error=mlx5\n"); exit(5); }
+        ((void (*)(int))dlsym(h, "mlx5_fail"))(x);
+        printf("mlx5fail=%d\n", x);
     } else if (!strcmp(a, "gindestroy")) {
         printf("destroyed=%d\n", ((int (*)(void))sym("nccl_destroy_contexts"))());
     } else if (!strcmp(a, "patch")) {
@@ -444,7 +517,8 @@ class Phase0(unittest.TestCase):
             with open(os.path.join(cls.ib, "uverbs%d" % i), "wb") as f:
                 f.write(b"\0" * 4096)
         for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("mlx5.c", MLX5), ("uct.c", UCT),
-                           ("spcx.c", SPCX), ("nccl.c", NCCL), ("work.c", WORK), ("stub.c", STUB)):
+                           ("spcx.c", SPCX), ("alias.c", ALIAS), ("nccl.c", NCCL), ("work.c", WORK),
+                           ("stub.c", STUB)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
 
@@ -469,6 +543,7 @@ class Phase0(unittest.TestCase):
         spcx = os.path.join(t, "libnccl-net-spcx.so")
         cc("-shared", "-fPIC", "-o", spcx, os.path.join(t, "spcx.c"),
            "-L" + sysdir, "-l:libibverbs.so.1", "-Wl,-rpath," + sysdir)
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "libnccl-gin-alias.so"), os.path.join(t, "alias.c"))
         for i in range(6):  # copies, each loaded at an address of its own
             os.mkdir(os.path.join(t, "spcx%d" % i))
             shutil.copy(spcx, os.path.join(t, "spcx%d" % i, "libnccl-net-spcx.so"))
@@ -545,12 +620,14 @@ class Phase0(unittest.TestCase):
             s.close()
 
     def quiesce(self):
-        """quiesce's reply; across a refusal the workload's launches go on."""
-        t0 = self.ticks()
+        """quiesce's reply; after a refusal the workload's launches go on
+        (counted from when the reply came: launches made while "quiesce"
+        ran do not hide a gate it left closed)."""
         reply = self.ctl("quiesce")
         if reply != "ok quiesced":
+            t0 = self.ticks()
             time.sleep(0.1)
-            self.assertGreater(self.ticks(), t0 + 10, "launches stopped across a refusal: " + reply)
+            self.assertGreater(self.ticks(), t0 + 10, "launches stopped after a refusal: " + reply)
         return reply
 
     def test_no_verbs_symbols_and_each_copy_reaches_its_own(self):
@@ -581,6 +658,17 @@ class Phase0(unittest.TestCase):
         out = self.start("patch")
         self.assertEqual((out["query_before"], out["query_after"], out["query_call"]), ("0", "1", "0,0"), out)
 
+    def test_table_follows_an_entry_init_fills_in(self):
+        out = self.start("initfill")
+        self.assertEqual((out["devices_before"], out["init"], out["devices_after"], out["devices_call"]),
+                         ("0", "0", "1", "0,4"), out)
+
+    def test_one_table_at_two_versions_gets_a_copy_each(self):
+        out = self.start("alias:2")
+        self.assertEqual(out["alias"], "1", out)
+        self.assertEqual(self.quiesce(), "err NCCL GIN is in use (2 device context(s), plugin ALIAS_GIN, type GDAKI): "
+                         "GPU kernels hold NIC queues and doorbells that no release can take back")
+
     def test_more_plugin_loads_than_slots_are_counted(self):
         out = self.start("cycle:6", "gin:1")
         self.assertEqual(out["cycled"], "0", out)
@@ -592,6 +680,16 @@ class Phase0(unittest.TestCase):
         self.assertEqual(self.quiesce(), "err NCCL GIN is in use (5 DEVX object(s), plugin NCCL built-in, type "
                          "GDAKI): GPU kernels hold NIC queues and doorbells that no release can take back")
         self.send("do gdakifree")
+        self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_devx_object_whose_destroy_failed_still_refuses(self):
+        out = self.start("gdaki:3", "mlx5fail:1")
+        self.assertEqual((out["gdaki"], out["mlx5fail"]), ("0", "1"), out)
+        self.assertEqual(self.send("do gdakifree")["gdakifree"], "3")
+        self.assertEqual(self.quiesce(), "err NCCL GIN is in use (3 DEVX object(s), plugin NCCL built-in, type "
+                         "GDAKI): GPU kernels hold NIC queues and doorbells that no release can take back")
+        self.send("do mlx5fail:0")
+        self.assertEqual(self.send("do gdakifree")["gdakifree"], "0")
         self.assertEqual(self.quiesce(), "ok quiesced")
 
     def test_gpu_mapped_doorbell_is_refused(self):

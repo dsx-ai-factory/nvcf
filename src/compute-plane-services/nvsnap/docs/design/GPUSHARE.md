@@ -594,8 +594,10 @@ back only functions that call the ones asked for:
 
 - GIN contexts of a plugin: a lookup of `ncclGinPlugin_v13` or `v14` gets a
   copy of the plugin's table whose entries call the plugin's current ones
-  (an entry the plugin fills in later appears at the next call);
-  `createContext` and `destroyContext` also count live contexts. `err NCCL
+  (an entry the plugin fills in later appears at the next call, and as
+  each call returns: NCCL calls `devices` straight after `init`, which may
+  fill it in); `createContext` and `destroyContext` also count live
+  contexts. One table looked up at two versions gets a copy for each. `err NCCL
   GIN is in use (2 device context(s), plugin SPCX_GIN, type GDAKI): GPU
   kernels hold NIC queues and doorbells that no release can take back`.
   NCCL's RMA loader looks `ncclGinPlugin_v13` up after `ncclRmaPlugin_v13`
@@ -605,7 +607,8 @@ back only functions that call the ones asked for:
 - GIN of NCCL's own GDAKI backend: its DOCA layer dlopens libmlx5 and looks
   up `mlx5dv_devx_obj_create`/`_destroy`; its queue pairs and completion
   queues are DEVX objects, and nothing else in NCCL makes them. gpushare
-  counts the live objects made from libnccl: `err NCCL GIN is in use (N
+  counts the live objects made from libnccl, until libmlx5 has destroyed
+  them (one whose destroy failed stays counted): `err NCCL GIN is in use (N
   DEVX object(s), plugin NCCL built-in, type GDAKI): ...`. They live until
   NCCL tears GIN down, whatever made the connections (a device
   communicator, a symmetric window). NCCL's GIN proxy backend

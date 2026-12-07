@@ -21,14 +21,17 @@ SPDX-License-Identifier: Apache-2.0
  * - GIN and RMA plugin contexts. A lookup of ncclGinPlugin_v13 or v14 gets
  *   a copy of the plugin's table. Each of its functions calls the plugin's
  *   current entry (an entry the plugin fills in or clears later is filled
- *   in or cleared in the copy at the next call); createContext and
- *   destroyContext also count live contexts. NCCL's RMA loader looks
+ *   in or cleared in the copy at the next call, and as each call returns:
+ *   NCCL calls devices right after init, which may fill it in);
+ *   createContext and destroyContext also count live contexts. A table
+ *   looked up under another version (or role) gets a copy of its own. NCCL's RMA loader looks
  *   ncclGinPlugin_v13 up right after ncclRmaPlugin_v13 is not found on the
  *   same handle (NCCL 2.31 src/plugin/rma/rma_v13.cc): that lookup gets a
  *   copy of its own, counted as RMA. A table of another version, or more
  *   loaded tables than slots, is handed out as it is and refuses every
  *   capture (its contexts cannot be counted). A slot whose contexts are all
- *   destroyed and whose plugin is unloaded is used again.
+ *   destroyed and whose plugin is unloaded is used again, only if no other
+ *   lookup took it meanwhile (its generation).
  * - GIN in NCCL's own GDAKI backend. Its DOCA layer (src/transport/net_ib/
  *   gdaki/doca-gpunetio, built with DOCA_VERBS_USE_NET_WRAPPER) dlopens
  *   libmlx5 and looks mlx5dv_devx_obj_create and _destroy up with dlsym;
@@ -69,7 +72,8 @@ static struct gin_table {
     const void *orig;         /* the plugin's table */
     void *copy[GIN_MAX_PTRS]; /* what NCCL gets */
     int ver, np, ci, di, role, used;
-    long live; /* contexts created and not destroyed */
+    unsigned gen; /* times the slot was taken */
+    long live;    /* contexts created and not destroyed */
     int type;  /* netDeviceType of the last one, -1 none */
 } gins[NCCL_SLOTS];
 /* A table whose contexts are not counted: "NAME (SYMBOL)". */
@@ -101,6 +105,7 @@ static nres gin_create(int s, void *coll, void *cfg, void **ctx, void **dh)
     nres (*f)(void *, void *, void **, void **) = (nres(*)(void *, void *, void **, void **))gin_cur(s, gins[s].ci);
     if (!f) return NCCL_INTERNAL_ERROR;
     nres r = f(coll, cfg, ctx, dh);
+    gin_sync(s);
     if (r == 0) {
         int t = dh && *dh ? *(const int *)*dh : -1; /* ncclNetDeviceHandle_v11_t.netDeviceType */
         pthread_mutex_lock(&nccl_mu);
@@ -117,6 +122,7 @@ static nres gin_destroy(int s, void *ctx)
     nres (*f)(void *) = (nres(*)(void *))gin_cur(s, gins[s].di);
     if (!f) return NCCL_INTERNAL_ERROR;
     nres r = f(ctx);
+    gin_sync(s);
     if (r == 0) {
         pthread_mutex_lock(&nccl_mu);
         if (gins[s].live > 0) gins[s].live--;
@@ -127,13 +133,17 @@ static nres gin_destroy(int s, void *ctx)
 
 /* One function per entry, per slot: the entry's own prototype
  * (src/include/plugin/gin/gin_v13.h, gin_v14.h), calling the plugin's
- * current entry. */
+ * current entry. The copy follows the plugin's table again when the call
+ * returns: NCCL calls an entry init filled in (devices) straight from the
+ * copy, with no call through it in between. */
 #define GIN_FWD(s, v, i, P, A)                         \
     static nres gin##v##_##i##_##s P                   \
     {                                                  \
         gin_sync(s);                                   \
         nres(*fn_) P = (nres(*) P)gin_cur(s, i);       \
-        return fn_ ? fn_ A : NCCL_INTERNAL_ERROR;      \
+        nres r_ = fn_ ? fn_ A : NCCL_INTERNAL_ERROR;   \
+        gin_sync(s);                                   \
+        return r_;                                     \
     }
 #define GIN_COMMON(s, v, X)                                \
     X(s, v, 1, (void **a, uint64_t b, void *c), (a, b, c)) \
@@ -224,51 +234,71 @@ static void nccl_miss(void *handle, const char *name)
     if (!strncmp(name, "nccl", 4)) rma_miss = strcmp(name, "ncclRmaPlugin_v13") ? NULL : handle;
 }
 
-/* ncclGinPlugin_vN on handle: the table NCCL is to use. */
+/* ncclGinPlugin_vN on handle: the table NCCL is to use. A copy is the
+ * table's at one version and role: the same address looked up at another
+ * version (a plugin unloaded and another loaded where it was, or one table
+ * exported under two names) gets a copy of its own, with that version's
+ * entries; the other copy may still be in use, so it is not changed. */
 static void *gin_sym(void *handle, const char *name, void *real)
 {
     int ver = atoi(name + sizeof("ncclGinPlugin_v") - 1);
     int role = ver == 13 && rma_miss == handle ? ROLE_RMA : ROLE_GIN;
     rma_miss = NULL;
-    /* Slots free again: no context left, and the plugin unloaded (looked
-     * at outside the lock: dladdr takes the loader's). */
-    int stale[NCCL_SLOTS] = { 0 };
-    for (int i = 0; i < NCCL_SLOTS; i++) {
-        pthread_mutex_lock(&nccl_mu);
-        const void *o = gins[i].used && !gins[i].live ? gins[i].orig : NULL;
-        pthread_mutex_unlock(&nccl_mu);
-        Dl_info di;
-        stale[i] = o && o != real && !dladdr(o, &di);
-    }
     void *out = real;
-    pthread_mutex_lock(&nccl_mu);
-    int i = 0;
-    while (i < NCCL_SLOTS && !(gins[i].used && gins[i].orig == real && gins[i].role == role)) i++;
-    if (i < NCCL_SLOTS) out = gins[i].copy;
-    else if (ver == 13 || ver == 14) {
-        for (i = 0; i < NCCL_SLOTS && gins[i].used && !(stale[i] && !gins[i].live); i++) {}
-        if (i < NCCL_SLOTS) {
-            struct gin_table *g = &gins[i];
-            memset(g, 0, sizeof(*g));
-            g->orig = real;
-            g->ver = ver;
-            g->np = ver == 14 ? 17 : 21;
-            g->ci = ver == 14 ? 7 : 6;
-            g->di = ver == 14 ? 11 : 10;
-            g->role = role;
-            g->type = -1;
-            g->used = 1;
-            gin_sync(i);
-            out = g->copy;
+    for (;;) {
+        /* Slots free again: no context left, and the plugin unloaded
+         * (looked at outside the lock: dladdr takes the loader's). Each
+         * with the generation it was seen at: another lookup may take it
+         * before this one locks again. */
+        int stale[NCCL_SLOTS] = { 0 };
+        unsigned gen[NCCL_SLOTS];
+        for (int i = 0; i < NCCL_SLOTS; i++) {
+            pthread_mutex_lock(&nccl_mu);
+            const void *o = gins[i].used && !gins[i].live ? gins[i].orig : NULL;
+            gen[i] = gins[i].gen;
+            pthread_mutex_unlock(&nccl_mu);
+            Dl_info di;
+            stale[i] = o && o != real && !dladdr(o, &di);
         }
+        pthread_mutex_lock(&nccl_mu);
+        int i = 0;
+        while (i < NCCL_SLOTS &&
+               !(gins[i].used && gins[i].orig == real && gins[i].role == role && gins[i].ver == ver))
+            i++;
+        if (i < NCCL_SLOTS) out = gins[i].copy;
+        else if (ver == 13 || ver == 14) {
+            for (i = 0; i < NCCL_SLOTS && gins[i].used && !(stale[i] && !gins[i].live); i++) {}
+            if (i < NCCL_SLOTS && gins[i].used && gins[i].gen != gen[i]) {
+                /* Taken by another lookup since it was seen stale: it
+                 * may already be that lookup's copy. Choose again. */
+                pthread_mutex_unlock(&nccl_mu);
+                continue;
+            }
+            if (i < NCCL_SLOTS) {
+                struct gin_table *g = &gins[i];
+                unsigned next = g->gen + 1;
+                memset(g, 0, sizeof(*g));
+                g->gen = next;
+                g->orig = real;
+                g->ver = ver;
+                g->np = ver == 14 ? 17 : 21;
+                g->ci = ver == 14 ? 7 : 6;
+                g->di = ver == 14 ? 11 : 10;
+                g->role = role;
+                g->type = -1;
+                g->used = 1;
+                gin_sync(i);
+                out = g->copy;
+            }
+        }
+        if (out == real && !gin_uncounted[0]) {
+            char nm[NCCL_NAME];
+            table_name(real, nm);
+            snprintf(gin_uncounted, sizeof(gin_uncounted), "%s (%s)", nm, name);
+        }
+        pthread_mutex_unlock(&nccl_mu);
+        return out;
     }
-    if (out == real && !gin_uncounted[0]) {
-        char nm[NCCL_NAME];
-        table_name(real, nm);
-        snprintf(gin_uncounted, sizeof(gin_uncounted), "%s (%s)", nm, name);
-    }
-    pthread_mutex_unlock(&nccl_mu);
-    return out;
 }
 
 static void net_note(void *real)
@@ -294,6 +324,7 @@ static void *devx_create_real[NCCL_SLOTS], *devx_destroy_real[NCCL_SLOTS];
 static int devx_uncounted;
 static struct devx_obj {
     const void *obj, *caller;
+    int dying; /* its destroy is under way: still live until it succeeds */
 } *devx_objs;
 static int n_devx_objs, cap_devx_objs;
 
@@ -310,7 +341,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
             void *q = realloc(devx_objs, nc * sizeof(*devx_objs));
             if (q) devx_objs = q, cap_devx_objs = nc;
         }
-        if (n_devx_objs < cap_devx_objs) devx_objs[n_devx_objs++] = (struct devx_obj){ o, caller };
+        if (n_devx_objs < cap_devx_objs) devx_objs[n_devx_objs++] = (struct devx_obj){ o, caller, 0 };
         else devx_uncounted = 1; /* no memory: refuse rather than miss one */
         pthread_mutex_unlock(&nccl_mu);
         errno = e;
@@ -318,16 +349,31 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
     return o;
 }
 
+/* An object stays counted until libmlx5 has destroyed it: a destroy that
+ * fails leaves it allocated, and live, for the caller to try again. Marked
+ * while the destroy runs, so a new object libmlx5 makes at the same
+ * address meanwhile is not the one taken off. */
 static int devx_destroy(int s, void *o)
 {
     pthread_mutex_lock(&nccl_mu);
     for (int i = 0; i < n_devx_objs; i++)
-        if (devx_objs[i].obj == o) {
-            devx_objs[i] = devx_objs[--n_devx_objs];
+        if (devx_objs[i].obj == o && !devx_objs[i].dying) {
+            devx_objs[i].dying = 1;
             break;
         }
     pthread_mutex_unlock(&nccl_mu);
-    return ((int (*)(void *))devx_destroy_real[s])(o);
+    int r = ((int (*)(void *))devx_destroy_real[s])(o);
+    int e = errno;
+    pthread_mutex_lock(&nccl_mu);
+    for (int i = 0; i < n_devx_objs; i++)
+        if (devx_objs[i].obj == o && devx_objs[i].dying) {
+            if (r) devx_objs[i].dying = 0;
+            else devx_objs[i] = devx_objs[--n_devx_objs];
+            break;
+        }
+    pthread_mutex_unlock(&nccl_mu);
+    errno = e;
+    return r;
 }
 
 #define DEVX_SLOT(s)                                                                    \
