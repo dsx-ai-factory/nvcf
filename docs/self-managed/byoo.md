@@ -120,13 +120,13 @@ flag, which any `Enforce*ResourceLimits` flag also turns on), NVCA subtracts
 type, including each instance type carved from a node. It also subtracts the
 ephemeral-storage requests of the DaemonSet pods bound to each node, once per
 instance type and before it carves instance types. Nodes that share an instance
-type are charged the largest amount requested on any of them, so a node whose
-DaemonSet pods are missing or being replaced does not raise the storage of its
-instance type while another node of that type still has its DaemonSet pods
-bound. When no node of the type has a DaemonSet pod bound, for example a
-single-node instance type whose DaemonSet pod is being replaced, the instance
-type advertises its full allocatable storage until a replacement pod is bound
-and the next registration sync runs. An `ephemeral-storage` entry in
+type are charged the largest amount currently requested on any of them. A node
+whose DaemonSet pods are missing or being replaced raises the storage of its
+instance type only when no other node of the type has DaemonSet pods bound that
+request as much, and only until a replacement pod is bound and the next
+registration sync runs. A single-node instance type, for example, advertises its
+full allocatable storage while its DaemonSet pod is being replaced. An
+`ephemeral-storage` entry in
 `byoo.additionalResourceOverhead` that only reserved room for DaemonSet pods can
 then be removed. DaemonSet CPU and memory requests are not subtracted, so keep
 any reservation for them. Static instance types are not changed.
