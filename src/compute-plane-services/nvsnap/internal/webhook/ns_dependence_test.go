@@ -5,6 +5,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -33,18 +34,59 @@ func realAdmitted(t *testing.T, name, ns string) *corev1.Pod {
 	return adm
 }
 
+// realRefs are the ConfigMaps the real pods reference, as their
+// namespace held them: the collector's configuration names the namespace
+// (its scrape targets' FQDNs), the frontend's router policy and readiness
+// configuration do not, and the optional NATS ConfigMap does not exist.
+// Secrets are not read.
+func realRefs(ns string) nscapture.Refs {
+	return func(kind, name string) (map[string]string, bool, error) {
+		if kind != "ConfigMap" {
+			return nil, false, errors.New("secrets are not read")
+		}
+		switch name {
+		case "grafana-alloy-config":
+			return map[string]string{"config.alloy": `"__address__" = "dynamo-frontend-0.dynamo-frontend-headless.` + ns + `.svc.cluster.local:8000"`}, true, nil
+		case "mini-service-frontend-router-policy":
+			return map[string]string{"policy.yaml": "mode: round-robin"}, true, nil
+		case "mini-service-worker-readiness":
+			return map[string]string{"config.json": `{"port": 8000}`, "frontend-readiness.py": "import json"}, true, nil
+		}
+		return nil, false, nil
+	}
+}
+
+// MAJOR 1: every real pod mounts the service-account volume, whose
+// projected namespace file is the API client's default namespace. It is
+// not a dependence: the real prefill's restored container has none.
+func TestRealPodsServiceAccountVolumeIsNotADependence(t *testing.T) {
+	for _, n := range []string{"prefill", "decode-leader", "frontend"} {
+		p := realAdmitted(t, n, "sr-a")
+		sa := false
+		for _, v := range p.Spec.Volumes {
+			sa = sa || strings.HasPrefix(v.Name, "kube-api-access-")
+		}
+		if !sa {
+			t.Fatalf("%s: the fixture lacks the service-account volume", n)
+		}
+	}
+	if d := nscapture.NamespaceDependence(realAdmitted(t, "prefill", "sr-a"), "sr-a", "main", realRefs("sr-a")); d.Why != "" {
+		t.Fatalf("prefill main: %+v", d)
+	}
+}
+
 // A1: the real frontend, admitted with the shared Dynamo namespace, runs
 // Kubernetes discovery in its restored container "main", whose namespace
 // it read at startup from POD_NAMESPACE (downward API): it depends on its
 // namespace.
 func TestRealFrontendDependsOnItsNamespace(t *testing.T) {
 	fe := realAdmitted(t, "frontend", "sr-a")
-	d := nscapture.NamespaceDependence(fe, "sr-a", "main")
-	if d.Why == "" {
+	d := nscapture.NamespaceDependence(fe, "sr-a", "main", realRefs("sr-a"))
+	if d.Why == "" || !strings.Contains(d.Why, "POD_NAMESPACE") {
 		t.Fatal("the restored frontend's main does not depend on its namespace")
 	}
 	// Its readiness sidecar carries only the neutral headless service.
-	if d := nscapture.NamespaceDependence(fe, "sr-a", "frontend-readiness-http"); d.Why != "" {
+	if d := nscapture.NamespaceDependence(fe, "sr-a", "frontend-readiness-http", realRefs("sr-a")); d.Why != "" {
 		t.Fatalf("readiness sidecar: %+v", d)
 	}
 }
@@ -108,15 +150,19 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 			}
 			members = append(members, nscapture.Member{Pod: p, Slot: s, GPU: nscapture.IsGPUPod(p)})
 			// The container the agent dumps: the GPU container, or the
-			// frontend's server.
-			results = append(results, nscapture.MemberResult{CheckpointID: "ck-" + p.Name, Container: "main", Registrations: regs[p.Name]})
+			// server of a pod without GPUs.
+			ctr := "main"
+			if p.Name == "alloy" {
+				ctr = "grafana-alloy"
+			}
+			results = append(results, nscapture.MemberResult{CheckpointID: "ck-" + p.Name, Container: ctr, Registrations: regs[p.Name]})
 			rec.Slots, rec.Checkpoints = append(rec.Slots, s), append(rec.Checkpoints, "ck-"+p.Name)
 			rec.GPU = append(rec.GPU, nscapture.IsGPUPod(p))
 			rec.Controllers[s.ControllerKey()]++
 		}
-		nscapture.DecideNamespace(&rec, members, "sr-a", results, nil)
+		nscapture.DecideNamespace(&rec, members, "sr-a", results, nil, realRefs("sr-a"))
 		for i, m := range members {
-			t.Logf("%-14s gpu=%-5v dependsOn=%q registration=%v", m.Pod.Labels["grove.io/podclique"], m.GPU, rec.DependsOn[i], rec.Registrations[i] != "")
+			t.Logf("%-14s gpu=%-5v dependsOn=%q registration=%v", m.Pod.Name, m.GPU, rec.DependsOn[i], rec.Registrations[i] != "")
 		}
 		t.Logf("bound=%q by %q; cold elsewhere %+v", rec.BoundNamespace, rec.BoundBy, rec.ColdElsewhere)
 		return rec
@@ -153,16 +199,19 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 			t.Fatal(why)
 		}
 	})
-	t.Run("one-pod roles: the frontend starts cold, the prefill restores", func(t *testing.T) {
-		rec := capture(t, []string{"frontend", "prefill"}, nil, nil)
-		if rec.BoundNamespace != "" || len(rec.ColdElsewhere) != 1 || !strings.Contains(rec.ColdElsewhere[0].Controller, "frontend") {
+	t.Run("one-pod roles: the frontend and the collector start cold, the prefill restores", func(t *testing.T) {
+		rec := capture(t, []string{"frontend", "prefill", "alloy"}, nil, nil)
+		if rec.BoundNamespace != "" || len(rec.ColdElsewhere) != 2 {
 			t.Fatalf("bound %q (%s) cold %+v", rec.BoundNamespace, rec.BoundBy, rec.ColdElsewhere)
 		}
+		if a := rec.DependsOn[index(t, rec, "alloy")]; !strings.Contains(a, "volume grafana-alloy-config (ConfigMap grafana-alloy-config key config.alloy)") {
+			t.Fatalf("collector depends %q", a)
+		}
 		v, ok, why := rec.For("sr-b")
-		if !ok || len(v.Slots) != 1 || !strings.Contains(v.Checkpoints[0], "prefill") || len(v.LeftOut) != 1 {
+		if !ok || len(v.Slots) != 1 || !strings.Contains(v.Checkpoints[0], "prefill") || len(v.LeftOut) != 2 {
 			t.Fatalf("%v %s %s left out %+v", ok, why, nscapture.DescribeSlots(v.Slots), v.LeftOut)
 		}
-		if own, ok, _ := rec.For("sr-a"); !ok || len(own.Slots) != 2 {
+		if own, ok, _ := rec.For("sr-a"); !ok || len(own.Slots) != 3 {
 			t.Fatal("own namespace restores every member")
 		}
 	})

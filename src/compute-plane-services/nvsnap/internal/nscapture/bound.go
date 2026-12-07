@@ -5,6 +5,7 @@ package nscapture
 
 import (
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -39,9 +40,9 @@ func RestoreNeutral(c *corev1.Container, name string) bool {
 const GroveScalingGroupSizeEnv = "GROVE_PCSG_TEMPLATE_NUM_PODS"
 
 // NamesNamespace returns where container of pod depends on namespace ns
-// (NamespaceDependence), "" when it does not.
+// (NamespaceDependence, with no references read), "" when it does not.
 func NamesNamespace(pod *corev1.Pod, ns, container string) string {
-	return NamespaceDependence(pod, ns, container).Why
+	return NamespaceDependence(pod, ns, container, nil).Why
 }
 
 // Dependence is how a restored container depends on its pod's namespace.
@@ -50,31 +51,50 @@ type Dependence struct {
 	// args", "...: volume <name>"), "" when it does not. Names come
 	// before reads.
 	Why string
-	// ByName: a string of it names the namespace (a literal, or a
-	// $(VAR) expansion), a name a restore elsewhere would look up again
-	// and that would resolve to the old namespace or not at all. False
-	// when every dependence is a read of the namespace itself from the
-	// downward API (an env fieldRef or a downward-API volume file), as a
-	// Dynamo component reads the namespace it registers in.
+	// ByName: a string of it names the namespace (a literal, a value a
+	// ConfigMap supplies, or an expansion), a name a restore elsewhere
+	// would look up again and that would resolve to the old namespace or
+	// not at all; or what it reads cannot be told. False when every
+	// dependence is a read of the namespace itself from the downward API
+	// (an env fieldRef or a downward-API volume file), as a Dynamo
+	// component reads the namespace it registers in.
 	ByName bool
 }
 
+// Refs reads what a container references in its pod's namespace: the
+// data of ConfigMap or Secret name (kind "ConfigMap" or "Secret"). found
+// is false for one that does not exist; err is set when it cannot be
+// read. A nil Refs reads nothing: every reference is unknown.
+type Refs func(kind, name string) (data map[string]string, found bool, err error)
+
 // NamespaceDependence returns how container of pod depends on namespace
-// ns once restored.
+// ns once restored, reading the ConfigMaps and Secrets it references
+// through refs.
 //
 // A restored process keeps the environment, arguments and namespace it
 // was started with: CRIU restores its environment, so an env the downward
 // API filled carries the old namespace, and so does what the process read
-// from a downward-API volume at startup. The restored container's own
-// spec counts: its env (literal values, $(VAR) references expanded as
-// the kubelet expands them, metadata.namespace fieldRefs), its command
-// and args (expanded), and the downward-API volumes mounted into it that
-// carry metadata.namespace. Every other container of the pod (init
-// containers, native sidecars, other containers) starts again in the
-// placeholder from the new namespace's spec. RestoreNeutral env never
-// counts. A container that is not known ("", or not in the pod) depends
-// on it: what it reads cannot be told.
-func NamespaceDependence(pod *corev1.Pod, ns, container string) Dependence {
+// from a downward-API volume, or a ConfigMap, at startup. The restored
+// container's own spec counts:
+//
+//   - its env as the kubelet builds it: envFrom sources, then env
+//     (literal values with $(VAR) references expanded, ConfigMap and
+//     Secret keys, metadata.namespace fieldRefs);
+//   - its command and args, with $(VAR) expanded as the kubelet does and
+//     $VAR or ${VAR} as a shell would;
+//   - the volumes mounted into it: a downward-API volume carrying
+//     metadata.namespace, and a ConfigMap or Secret volume whose content
+//     names it.
+//
+// A reference that cannot be read, or that is required and missing, is a
+// dependence that cannot be told, as is a container that is not known
+// ("", or not in the pod). The service-account volume (a projected volume
+// with a serviceAccountToken source) never counts: every pod has it, and
+// its namespace file is the default namespace of the API client it
+// authenticates. Every other container of the pod (init containers, native
+// sidecars, other containers) starts again in the placeholder from the
+// new namespace's spec. RestoreNeutral env never counts.
+func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Dependence {
 	if ns == "" {
 		return Dependence{}
 	}
@@ -87,37 +107,123 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string) Dependence {
 	// taken as depending on it.
 	token := regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(ns) + `([^a-z0-9]|$)`)
 	names := func(s string) bool { return strings.Contains(s, ns) && token.MatchString(s) }
-	var read string
-	// The env as the kubelet makes it: a value may reference the env
-	// defined before it; a reference that cannot be resolved here (a
-	// ConfigMap's or Secret's key) stays as written.
+	byName := func(why string) Dependence { return Dependence{Why: c.Name + ": " + why, ByName: true} }
+	read := func(kind, name string) (map[string]string, bool, string) {
+		if refs == nil {
+			return nil, false, kind + " " + name + " is not read"
+		}
+		d, found, err := refs(kind, name)
+		switch {
+		case err != nil:
+			return nil, false, kind + " " + name + " cannot be read: " + err.Error()
+		case !found:
+			return nil, false, ""
+		}
+		return d, true, ""
+	}
+	var reads string
 	env := map[string]string{}
+	for _, f := range c.EnvFrom {
+		kind, name, optional := "ConfigMap", "", false
+		switch {
+		case f.ConfigMapRef != nil:
+			name, optional = f.ConfigMapRef.Name, f.ConfigMapRef.Optional != nil && *f.ConfigMapRef.Optional
+		case f.SecretRef != nil:
+			kind, name, optional = "Secret", f.SecretRef.Name, f.SecretRef.Optional != nil && *f.SecretRef.Optional
+		default:
+			continue
+		}
+		d, found, why := read(kind, name)
+		if why != "" || (!found && !optional) {
+			return byName("envFrom " + kind + " " + name + ": what it supplies cannot be told (" + orMissing(why) + ")")
+		}
+		keys := make([]string, 0, len(d))
+		for k := range d {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env[f.Prefix+k] = d[k]
+			if !RestoreNeutral(c, f.Prefix+k) && names(d[k]) {
+				return byName("envFrom " + kind + " " + name + " key " + k)
+			}
+		}
+	}
 	for _, e := range c.Env {
+		var kind, name, key string
+		optional := false
 		switch {
 		case e.ValueFrom == nil:
 			env[e.Name] = expandEnv(e.Value, env)
 			if !RestoreNeutral(c, e.Name) && names(env[e.Name]) {
-				return Dependence{Why: c.Name + ": " + e.Name, ByName: true}
+				return byName(e.Name)
 			}
+			continue
 		case e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.namespace":
 			env[e.Name] = ns
-			if read == "" && !RestoreNeutral(c, e.Name) {
-				read = c.Name + ": " + e.Name + " (downward API metadata.namespace)"
+			if reads == "" && !RestoreNeutral(c, e.Name) {
+				reads = c.Name + ": " + e.Name + " (downward API metadata.namespace)"
 			}
+			continue
+		case e.ValueFrom.ConfigMapKeyRef != nil:
+			r := e.ValueFrom.ConfigMapKeyRef
+			kind, name, key, optional = "ConfigMap", r.Name, r.Key, r.Optional != nil && *r.Optional
+		case e.ValueFrom.SecretKeyRef != nil:
+			r := e.ValueFrom.SecretKeyRef
+			kind, name, key, optional = "Secret", r.Name, r.Key, r.Optional != nil && *r.Optional
+		default:
+			continue // the pod's own fields and resources: not its namespace
+		}
+		d, _, why := read(kind, name)
+		v, has := d[key]
+		if why != "" || (!has && !optional) {
+			return byName(e.Name + " from " + kind + " " + name + ": what it supplies cannot be told (" + orMissing(why) + ")")
+		}
+		if !has {
+			continue // optional and absent: unset
+		}
+		env[e.Name] = v
+		if !RestoreNeutral(c, e.Name) && names(v) {
+			return byName(e.Name + " from " + kind + " " + name)
 		}
 	}
 	for _, a := range append(append([]string(nil), c.Command...), c.Args...) {
-		if names(expandEnv(a, env)) {
-			return Dependence{Why: c.Name + ": args", ByName: true}
+		if names(expandShell(expandEnv(a, env), env)) {
+			return byName("args")
 		}
 	}
-	if read != "" {
-		return Dependence{Why: read}
+	if why, unknown := namespaceVolume(pod, c, names, read); why != "" && unknown {
+		return byName(why)
+	} else if why != "" && reads == "" {
+		reads = c.Name + ": " + why
 	}
-	if v := namespaceVolume(pod, c); v != "" {
-		return Dependence{Why: c.Name + ": volume " + v + " (downward API metadata.namespace)"}
+	return Dependence{Why: reads}
+}
+
+func orMissing(why string) string {
+	if why == "" {
+		return "required, and it does not exist"
 	}
-	return Dependence{}
+	return why
+}
+
+// shellVar is a shell parameter reference: $NAME or ${NAME...}.
+var shellVar = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)`)
+
+// expandShell replaces s's shell references to env's variables with
+// their values, as a shell the container runs would: an env value that
+// names the namespace then names it in the command. Unknown variables
+// stay as written.
+func expandShell(s string, env map[string]string) string {
+	if !strings.Contains(s, "$") {
+		return s
+	}
+	return shellVar.ReplaceAllStringFunc(s, func(m string) string {
+		if v, ok := env[shellVar.FindStringSubmatch(m)[1]]; ok {
+			return v
+		}
+		return m
+	})
 }
 
 // podContainer is pod's container (or init container) name, nil when it
@@ -171,9 +277,30 @@ func expandEnv(s string, env map[string]string) string {
 	return b.String()
 }
 
-// namespaceVolume names a downward-API volume (or projected downward-API
-// source) mounted into c that carries metadata.namespace, "" for none.
-func namespaceVolume(pod *corev1.Pod, c *corev1.Container) string {
+// rootCAConfigMap is the ConfigMap of the cluster's CA bundle that
+// Kubernetes publishes in every namespace, for the service-account volume.
+const rootCAConfigMap = "kube-root-ca.crt"
+
+// saNamespaceOnly reports downward-API items that carry nothing but
+// metadata.namespace, as the service-account volume's namespace file does.
+func saNamespaceOnly(items []corev1.DownwardAPIVolumeFile) bool {
+	for _, it := range items {
+		if it.FieldRef == nil || it.FieldRef.FieldPath != "metadata.namespace" {
+			return false
+		}
+	}
+	return true
+}
+
+// namespaceVolume says how a volume mounted into c depends on the
+// namespace: a downward-API volume (or projected downward-API source)
+// carrying metadata.namespace (a read), or a ConfigMap or Secret volume
+// (or projected source) whose content names it, or whose content cannot
+// be read (unknown, by name). "" for none. In the service-account volume
+// (projected, with a serviceAccountToken source) the namespace file and
+// the cluster CA bundle are neutral.
+func namespaceVolume(pod *corev1.Pod, c *corev1.Container, names func(string) bool,
+	read func(kind, name string) (map[string]string, bool, string)) (why string, byName bool) {
 	mounted := map[string]bool{}
 	for _, m := range c.VolumeMounts {
 		mounted[m.Name] = true
@@ -186,20 +313,75 @@ func namespaceVolume(pod *corev1.Pod, c *corev1.Container) string {
 		}
 		return false
 	}
+	content := func(vol, kind, name string, items []corev1.KeyToPath, optional bool) (string, bool) {
+		d, found, why := read(kind, name)
+		if why != "" || (!found && !optional) {
+			return "volume " + vol + " (" + kind + " " + name + "): what it supplies cannot be told (" + orMissing(why) + ")", true
+		}
+		keys := make([]string, 0, len(d))
+		if len(items) > 0 {
+			for _, it := range items {
+				keys = append(keys, it.Key)
+			}
+		} else {
+			for k := range d {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if names(d[k]) {
+				return "volume " + vol + " (" + kind + " " + name + " key " + k + ")", true
+			}
+		}
+		return "", false
+	}
+	var reads string
 	for _, v := range pod.Spec.Volumes {
 		if !mounted[v.Name] {
 			continue
 		}
-		if v.DownwardAPI != nil && carries(v.DownwardAPI.Items) {
-			return v.Name
-		}
-		if v.Projected != nil {
-			for _, s := range v.Projected.Sources {
-				if s.DownwardAPI != nil && carries(s.DownwardAPI.Items) {
-					return v.Name
+		switch {
+		case v.DownwardAPI != nil:
+			if carries(v.DownwardAPI.Items) && reads == "" {
+				reads = "volume " + v.Name + " (downward API metadata.namespace)"
+			}
+		case v.ConfigMap != nil:
+			if why, ok := content(v.Name, "ConfigMap", v.ConfigMap.Name, v.ConfigMap.Items, v.ConfigMap.Optional != nil && *v.ConfigMap.Optional); ok {
+				return why, true
+			}
+		case v.Secret != nil:
+			if why, ok := content(v.Name, "Secret", v.Secret.SecretName, v.Secret.Items, v.Secret.Optional != nil && *v.Secret.Optional); ok {
+				return why, true
+			}
+		case v.Projected != nil:
+			// The service-account volume: its namespace file is the
+			// default namespace of an in-cluster API client, and
+			// kube-root-ca.crt is the cluster's CA bundle. Neither is how
+			// a member reaches its peers. Any other source of it counts.
+			sa := false
+			for _, src := range v.Projected.Sources {
+				sa = sa || src.ServiceAccountToken != nil
+			}
+			for _, src := range v.Projected.Sources {
+				switch {
+				case sa && src.DownwardAPI != nil && saNamespaceOnly(src.DownwardAPI.Items):
+				case sa && src.ConfigMap != nil && src.ConfigMap.Name == rootCAConfigMap:
+				case src.DownwardAPI != nil:
+					if carries(src.DownwardAPI.Items) && reads == "" {
+						reads = "volume " + v.Name + " (downward API metadata.namespace)"
+					}
+				case src.ConfigMap != nil:
+					if why, ok := content(v.Name, "ConfigMap", src.ConfigMap.Name, src.ConfigMap.Items, src.ConfigMap.Optional != nil && *src.ConfigMap.Optional); ok {
+						return why, true
+					}
+				case src.Secret != nil:
+					if why, ok := content(v.Name, "Secret", src.Secret.Name, src.Secret.Items, src.Secret.Optional != nil && *src.Secret.Optional); ok {
+						return why, true
+					}
 				}
 			}
 		}
 	}
-	return ""
+	return reads, false
 }

@@ -154,8 +154,11 @@ type Capturer struct {
 	Node string
 	// EdgeWindow is the time between the two inbound samples.
 	EdgeWindow time.Duration
-	Now        func() time.Time
-	Sleep      func(context.Context, time.Duration) error
+	// ReadRef reads ConfigMap or Secret name (kind) of namespace ns, what
+	// a member's container references (Refs); nil reads none.
+	ReadRef func(ctx context.Context, ns, kind, name string) (data map[string]string, found bool, err error)
+	Now     func() time.Time
+	Sleep   func(context.Context, time.Duration) error
 	// Seen returns when key was first asked about (and remembers now on
 	// the first call): when a worker was first seen unheld with its
 	// inference ready. nil: always now, so no worker ever times out.
@@ -406,9 +409,6 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
-	// Which members that may start cold in another namespace another
-	// member is a client of: read while they run.
-	clients := c.clientsOfDependent(ctx, plan, ns, nowSvcs)
 	serving, err := c.Engine.MarkCapturing(ctx, plan.Edge)
 	if err != nil {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
@@ -417,6 +417,14 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if serving != "" && mode == HoldModeEdge {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeNotHeld, "edge pod %s already serves", serving)))
+	}
+	// Which members that may start cold in another namespace another
+	// member is a client of: read with the edge held, while they run.
+	refs := c.refsCache(ctx, ns)
+	clients, r := c.clientsOfDependent(ctx, plan, ns, nowSvcs, refs)
+	if r != nil {
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
 	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
 	if err != nil {
@@ -465,7 +473,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// How each member's restored container depends on the namespace;
 	// known only now, from the container each member's dump saved.
-	DecideNamespace(&rec, plan.Members, ns, results, clients)
+	DecideNamespace(&rec, plan.Members, ns, results, clients, refs)
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
 		rec.Nodes = append(rec.Nodes, m.Pod.Spec.NodeName)
@@ -534,7 +542,9 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 //     client would find its server gone. Then it binds the capture.
 //
 // A bound capture restores only into ns.
-func DecideNamespace(rec *Record, members []Member, ns string, results []MemberResult, clients map[string]string) {
+//
+// refs reads what the members' containers reference (NamespaceDependence).
+func DecideNamespace(rec *Record, members []Member, ns string, results []MemberResult, clients map[string]string, refs Refs) {
 	rec.Namespace = ns
 	deps := make([]Dependence, len(members))
 	bind := func(i int, why string) {
@@ -545,7 +555,7 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 	var cold []string
 	first := map[string]int{}
 	for i, m := range members {
-		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container)
+		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container, refs)
 		d := deps[i]
 		reg := ""
 		switch {
@@ -593,11 +603,17 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 // clientsOfDependent says, for each member that holds no GPU state, of a
 // controller with a member that depends on namespace ns in any container
 // (a candidate to start cold in another namespace, DecideNamespace),
-// which member of another controller holds a connection to it as its
-// client: an established connection, sampled now, from a port it does not
-// listen on to one of the member's addresses. One that cannot be read is
-// taken as one. Members that do not depend are not sampled.
-func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string, svcs []corev1.Service) map[string]string {
+// which member of another controller is its client: holds an established
+// connection from a port it does not listen on to one of the member's
+// addresses, in two samples a window apart. It runs once the edge is
+// held (MarkCapturing), and a connection must last across both samples:
+// a short connection a request makes (a worker's response stream dialled
+// back to a frontend) is not a client the restore would break. A sample
+// that cannot be read refuses the attempt (agents-unsettled for an agent
+// that cannot be reached, else member-changed): waited out and tried
+// again, never recorded. Members that do not depend are not sampled.
+func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string, svcs []corev1.Service, refs Refs) (map[string]string, *Refusal) {
+	out := map[string]string{}
 	dependent := map[string]bool{}
 	for _, m := range plan.Members {
 		if m.GPU || dependent[m.Slot.ControllerKey()] {
@@ -605,37 +621,96 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 		}
 		for _, cs := range [][]corev1.Container{m.Pod.Spec.InitContainers, m.Pod.Spec.Containers} {
 			for _, ct := range cs {
-				if NamespaceDependence(m.Pod, ns, ct.Name).Why != "" {
+				if NamespaceDependence(m.Pod, ns, ct.Name, refs).Why != "" {
 					dependent[m.Slot.ControllerKey()] = true
 				}
 			}
 		}
 	}
-	out := map[string]string{}
 	if len(dependent) == 0 {
-		return out
+		return out, nil
 	}
-	sampled := map[*corev1.Pod][]Conn{}
+	window := c.EdgeWindow
+	if window == 0 {
+		window = 2 * time.Second
+	}
+	sample := func() (map[*corev1.Pod][]Conn, *Refusal) {
+		got := map[*corev1.Pod][]Conn{}
+		for _, m := range plan.Members {
+			cs, err := c.Engine.InboundConns(ctx, m.Pod)
+			if err != nil {
+				if errors.Is(err, ErrAgentUnreachable) {
+					return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: %v", m.Pod.Name, err)
+				}
+				return nil, refuse(ReasonMemberChanged, "whether a member is the client of a member that depends on its namespace: pod %s: cannot read its connections: %v", m.Pod.Name, err)
+			}
+			got[m.Pod] = cs
+		}
+		return got, nil
+	}
+	first, r := sample()
+	if r != nil {
+		return nil, r
+	}
+	if err := c.sleep(ctx, window); err != nil {
+		return nil, refuse(ReasonMemberChanged, "%v", err)
+	}
+	second, r := sample()
+	if r != nil {
+		return nil, r
+	}
 	for _, m := range plan.Members {
 		k := m.Slot.ControllerKey()
 		if m.GPU || !dependent[k] {
 			continue
 		}
-		var others []*corev1.Pod
+		to := map[string]bool{}
+		for _, a := range LeftOutAddrs(m.Pod, svcs) {
+			to[a] = true
+		}
 		for _, o := range plan.Members {
-			if o.Slot.ControllerKey() != k {
-				others = append(others, o.Pod)
+			if o.Slot.ControllerKey() == k {
+				continue
+			}
+			lasting := map[Conn]bool{}
+			for _, conn := range first[o.Pod] {
+				lasting[Conn{Local: conn.Local, Remote: conn.Remote}] = true
+			}
+			for _, conn := range second[o.Pod] {
+				if !conn.Inbound && to[connHost(conn.Remote)] && lasting[Conn{Local: conn.Local, Remote: conn.Remote}] {
+					out[m.Pod.Name] = "member " + o.Pod.Name + " held a connection to it as its client"
+				}
+			}
+			if out[m.Pod.Name] != "" {
+				break
 			}
 		}
-		who, err := c.connectedBy(ctx, LeftOutAddrs(m.Pod, svcs), others, sampled, func(conn Conn) bool { return !conn.Inbound })
-		switch {
-		case err != nil:
-			out[m.Pod.Name] = "whether a member is its client cannot be read: " + err.Error()
-		case who != "":
-			out[m.Pod.Name] = "member " + who + " held a connection to it as its client"
-		}
 	}
-	return out
+	return out, nil
+}
+
+// refsCache reads each ConfigMap or Secret of namespace ns once per
+// attempt through c.ReadRef; nil when there is no ReadRef (every
+// reference is then unknown).
+func (c *Capturer) refsCache(ctx context.Context, ns string) Refs {
+	if c.ReadRef == nil {
+		return nil
+	}
+	type entry struct {
+		d     map[string]string
+		found bool
+		err   error
+	}
+	seen := map[string]entry{}
+	return func(kind, name string) (map[string]string, bool, error) {
+		k := kind + "/" + name
+		e, ok := seen[k]
+		if !ok {
+			e.d, e.found, e.err = c.ReadRef(ctx, ns, kind, name)
+			seen[k] = e
+		}
+		return e.d, e.found, e.err
+	}
 }
 
 // settling are the members of plan that LeaveOut kept but may yet leave

@@ -252,6 +252,11 @@
      {
       "mountPath": "/shared-data",
       "name": "data-volume"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-5sd2h",
+      "readOnly": true
      }
     ]
    }
@@ -304,6 +309,11 @@
      {
       "mountPath": "/merged-certs",
       "name": "merged-certs"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-5sd2h",
+      "readOnly": true
      }
     ]
    },
@@ -347,6 +357,11 @@
      {
       "mountPath": "/extracted",
       "name": "extracted"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-5sd2h",
+      "readOnly": true
      }
     ]
    }
@@ -406,6 +421,44 @@
      "sizeLimit": "1Mi"
     },
     "name": "data-volume"
+   },
+   {
+    "name": "kube-api-access-5sd2h",
+    "projected": {
+     "defaultMode": 420,
+     "sources": [
+      {
+       "serviceAccountToken": {
+        "expirationSeconds": 3607,
+        "path": "token"
+       }
+      },
+      {
+       "configMap": {
+        "items": [
+         {
+          "key": "ca.crt",
+          "path": "ca.crt"
+         }
+        ],
+        "name": "kube-root-ca.crt"
+       }
+      },
+      {
+       "downwardAPI": {
+        "items": [
+         {
+          "fieldRef": {
+           "apiVersion": "v1",
+           "fieldPath": "metadata.namespace"
+          },
+          "path": "namespace"
+         }
+        ]
+       }
+      }
+     ]
+    }
    }
   ]
  }

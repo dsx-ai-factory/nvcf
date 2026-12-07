@@ -41,8 +41,12 @@ type fakeEngine struct {
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
-	// inboundErr: InboundConns's error, for every pod.
-	inboundErr error
+	// inboundErr: InboundConns's error, for every pod; inboundErrFor, by
+	// pod name. unmarkedSamples: the pods sampled while no edge was
+	// marked as being captured (MarkCapturing).
+	inboundErr      error
+	inboundErrFor   map[string]error
+	unmarkedSamples []string
 
 	// registrations: pod name -> the registration its Checkpoint result
 	// carries; dumped: pod name -> the container its dump says it saved
@@ -163,8 +167,14 @@ func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.prefl
 func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.marks == e.unmarks {
+		e.unmarkedSamples = append(e.unmarkedSamples, p.Name)
+	}
 	if e.inboundErr != nil {
 		return nil, e.inboundErr
+	}
+	if err := e.inboundErrFor[p.Name]; err != nil {
+		return nil, err
 	}
 	s := e.inbound[p.Name]
 	n := e.sampled[p.Name]

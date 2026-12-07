@@ -693,6 +693,11 @@
       "name": "shared-memory"
      },
      {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-jhbgx",
+      "readOnly": true
+     },
+     {
       "mountPath": "/var/run/nvcf/info",
       "name": "kns-data",
       "readOnly": true
@@ -857,6 +862,11 @@
       "mountPath": "/var/secrets",
       "name": "secrets-data",
       "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-jhbgx",
+      "readOnly": true
      }
     ]
    },
@@ -1000,6 +1010,11 @@
      {
       "mountPath": "/var/secrets",
       "name": "secrets-data",
+      "readOnly": true
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-jhbgx",
       "readOnly": true
      }
     ]
@@ -1220,6 +1235,11 @@
      {
       "mountPath": "/config/models",
       "name": "ngc-models"
+     },
+     {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-jhbgx",
+      "readOnly": true
      },
      {
       "mountPath": "/var/run/nvcf/info",
@@ -1732,6 +1752,11 @@
       "readOnly": true
      },
      {
+      "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+      "name": "kube-api-access-jhbgx",
+      "readOnly": true
+     },
+     {
       "mountPath": "/var/run/nvcf/info",
       "name": "kns-data",
       "readOnly": true
@@ -1832,6 +1857,44 @@
      ]
     },
     "name": "dgd-runtime-podinfo"
+   },
+   {
+    "name": "kube-api-access-jhbgx",
+    "projected": {
+     "defaultMode": 420,
+     "sources": [
+      {
+       "serviceAccountToken": {
+        "expirationSeconds": 3607,
+        "path": "token"
+       }
+      },
+      {
+       "configMap": {
+        "items": [
+         {
+          "key": "ca.crt",
+          "path": "ca.crt"
+         }
+        ],
+        "name": "kube-root-ca.crt"
+       }
+      },
+      {
+       "downwardAPI": {
+        "items": [
+         {
+          "fieldRef": {
+           "apiVersion": "v1",
+           "fieldPath": "metadata.namespace"
+          },
+          "path": "namespace"
+         }
+        ]
+       }
+      }
+     ]
+    }
    },
    {
     "name": "kns-data",

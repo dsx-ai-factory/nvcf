@@ -5,10 +5,13 @@ package nscapture
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // A restored process keeps what it read of its namespace at startup.
@@ -25,6 +28,42 @@ func repeated(c Conn) [][]Conn {
 		out[i] = []Conn{c}
 	}
 	return out
+}
+
+// testRefs are the ConfigMaps of sr-a the tests reference: names (whose
+// key etcd names the namespace), nsonly (NS is the namespace), plain,
+// broken (cannot be read); absent does not exist. Secrets are not read.
+func testRefs(kind, name string) (map[string]string, bool, error) {
+	if kind != "ConfigMap" {
+		return nil, false, errors.New("secrets are not read")
+	}
+	switch name {
+	case "names":
+		return map[string]string{"etcd": "http://etcd.sr-a.svc:2379"}, true, nil
+	case "nsonly":
+		return map[string]string{"NS": "sr-a"}, true, nil
+	case "plain":
+		return map[string]string{"x": "y"}, true, nil
+	case "broken":
+		return nil, false, errors.New("forbidden")
+	}
+	return nil, false, nil
+}
+
+func cmKeyRef(env, cm, key string, optional bool) corev1.EnvVar {
+	return corev1.EnvVar{Name: env, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: cm}, Key: key, Optional: &optional}}}
+}
+
+// serviceAccountVolume is the volume the ServiceAccount admission plugin
+// adds to every pod.
+func serviceAccountVolume() corev1.Volume {
+	exp := int64(3607)
+	return corev1.Volume{Name: "kube-api-access-x1", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+		{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{ExpirationSeconds: &exp, Path: "token"}},
+		{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"}, Items: []corev1.KeyToPath{{Key: "ca.crt", Path: "ca.crt"}}}},
+		{DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{Path: "namespace", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}}},
+	}}}}
 }
 
 func nsFieldRef(name string) corev1.EnvVar {
@@ -104,6 +143,84 @@ func TestNamespaceDependence(t *testing.T) {
 				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
 				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "n"}}})
 		}, why: "main: GROVE_HEADLESS_SERVICE", byName: true},
+		// The service-account volume every pod mounts carries the
+		// namespace for its API client: not a dependence.
+		{name: "service-account volume", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, serviceAccountVolume())
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "kube-api-access-x1", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
+		}, why: ""},
+		// Only its namespace file and CA bundle are neutral: another
+		// source projected beside the token still counts.
+		{name: "service-account volume with a ConfigMap source that names it", pod: func(p *corev1.Pod) {
+			v := serviceAccountVolume()
+			v.Projected.Sources = append(v.Projected.Sources, corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "names"}}})
+			p.Spec.Volumes = append(p.Spec.Volumes, v)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "kube-api-access-x1", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
+		}, why: "main: volume kube-api-access-x1 (ConfigMap names key etcd)", byName: true},
+		// What a ConfigMap supplies is read; a Secret, or a ConfigMap that
+		// cannot be read, is unknown.
+		{name: "env from a ConfigMap key that names it", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("ETCD_ENDPOINTS", "names", "etcd", false))
+		}, why: "main: ETCD_ENDPOINTS from ConfigMap names", byName: true},
+		{name: "env from a ConfigMap key that does not", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "plain", "x", false))
+		}, why: ""},
+		{name: "env from an optional ConfigMap that does not exist", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("NATS_SERVER", "absent", "NATS_SERVER", true))
+		}, why: ""},
+		{name: "env from a required ConfigMap that does not exist", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "absent", "x", false))
+		}, why: "cannot be told (required", byName: true},
+		{name: "env from a ConfigMap that cannot be read", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "broken", "x", false))
+		}, why: "cannot be read", byName: true},
+		{name: "env from a Secret", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "PW", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s"}, Key: "pw"}}})
+		}, why: "main: PW from Secret s: what it supplies cannot be told", byName: true},
+		{name: "envFrom a ConfigMap that names it", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].EnvFrom = append(p.Spec.Containers[0].EnvFrom, corev1.EnvFromSource{Prefix: "APP_",
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "names"}}})
+		}, why: "main: envFrom ConfigMap names key etcd", byName: true},
+		{name: "envFrom a ConfigMap that does not", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].EnvFrom = append(p.Spec.Containers[0].EnvFrom, corev1.EnvFromSource{
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "plain"}}})
+		}, why: ""},
+		{name: "an envFrom value expanded into args", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].EnvFrom = append(p.Spec.Containers[0].EnvFrom, corev1.EnvFromSource{
+				ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "nsonly"}}})
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=etcd.$(NS).svc")
+		}, why: "main: envFrom ConfigMap nsonly key NS", byName: true},
+		{name: "a mounted ConfigMap that names it", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "cfg", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "names"}}}})
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "cfg", MountPath: "/cfg"})
+		}, why: "main: volume cfg (ConfigMap names key etcd)", byName: true},
+		{name: "a mounted ConfigMap that does not", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "cfg", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "plain"}}}})
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "cfg", MountPath: "/cfg"})
+		}, why: ""},
+		{name: "a mounted Secret", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "sec", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "s"}}})
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "sec", MountPath: "/sec"})
+		}, why: "main: volume sec (Secret s): what it supplies cannot be told", byName: true},
+		// A shell the container runs expands $VAR and ${VAR}: a
+		// fieldRef's namespace then forms a name.
+		{name: "shell ${VAR} of a fieldRef forms a name", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
+			p.Spec.Containers[0].Command = []string{"sh", "-c", `exec engine --etcd=http://etcd.${NS}.svc:2379`}
+		}, why: "main: args", byName: true},
+		{name: "shell $VAR of a fieldRef forms a name", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
+			p.Spec.Containers[0].Command = []string{"sh", "-c", `exec engine --namespace $NS`}
+		}, why: "main: args", byName: true},
+		{name: "shell $VAR of another env", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
+			p.Spec.Containers[0].Command = []string{"sh", "-c", `exec engine "$@" --model $MODEL`}
+		}, why: "main: NS (downward API"},
 		// A4: the container the dump saved is not known.
 		{name: "no container", container: "-", why: "is not one of the pod's", byName: true},
 		{name: "a container the pod does not have", container: "gone", why: "is not one of the pod's", byName: true},
@@ -120,14 +237,11 @@ func TestNamespaceDependence(t *testing.T) {
 			case "-":
 				ctr = ""
 			}
-			d := NamespaceDependence(p, "sr-a", ctr)
+			d := NamespaceDependence(p, "sr-a", ctr, testRefs)
 			if (tc.why == "") != (d.Why == "") || !strings.Contains(d.Why, tc.why) || d.ByName != tc.byName {
 				t.Fatalf("got %+v, want why ~%q byName %v", d, tc.why, tc.byName)
 			}
-			if NamesNamespace(p, "sr-a", ctr) != d.Why {
-				t.Fatalf("NamesNamespace disagrees")
-			}
-			if NamespaceDependence(p, "", ctr).Why != "" {
+			if NamespaceDependence(p, "", ctr, testRefs).Why != "" {
 				t.Fatalf("no namespace: nothing depends")
 			}
 		})
@@ -416,5 +530,79 @@ func TestRestoreElsewhereStartsDependentMembersCold(t *testing.T) {
 	// Into the captured namespace, every member restores.
 	if own, ok, _ := b.rec.For("sr-src"); !ok || len(own.Slots) != 3 {
 		t.Fatalf("own namespace %s", DescribeSlots(own.Slots))
+	}
+}
+
+// edgeFrontendBed is the Grove shape with its frontend as the edge and
+// reading its namespace (a candidate to start cold elsewhere).
+func edgeFrontendBed(t *testing.T) *captureBed {
+	t.Helper()
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	b.cap.Config.EdgeServiceSelector = "nvsnap-test/edge=true"
+	b.eng.svcs = []corev1.Service{{ObjectMeta: metav1.ObjectMeta{Name: "frontend", Labels: map[string]string{"nvsnap-test/edge": "true"}},
+		Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}, ClusterIP: "172.20.0.10"}}}
+	fe := podNamed(b, "dsv-0-frontend")
+	fe.Spec.Containers[0].Env = append(fe.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"))
+	fe.Annotations[FingerprintAnnotation] = Fingerprint(&fe.Spec)
+	return b
+}
+
+// Whether a member is the client of one that would start cold elsewhere
+// is read with the edge held (after MarkCapturing), from two samples: a
+// connection in only one of them (a request's short dial-back to the
+// frontend) is not a client; one in both is.
+func TestClientSamplingIsHeldAndCountsOnlyLastingConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		samples func(c Conn) [][]Conn
+		bound   bool
+	}{
+		{name: "in one sample", samples: func(c Conn) [][]Conn { return [][]Conn{{c}, nil} }},
+		{name: "in the second only", samples: func(c Conn) [][]Conn { return [][]Conn{nil, {c}} }},
+		{name: "in both", samples: func(c Conn) [][]Conn { return [][]Conn{{c}, {c}} }, bound: true},
+		{name: "in both, another local port", samples: func(c Conn) [][]Conn {
+			d := c
+			d.Local = "10.0.1.1:40001"
+			return [][]Conn{{c}, {d}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := edgeFrontendBed(t)
+			fe, pf := podNamed(b, "dsv-0-frontend"), podNamed(b, "dsv-0-prefill")
+			b.eng.inbound[pf.Name] = tc.samples(Conn{Local: "10.0.1.1:40000", Remote: fe.Status.PodIP + ":8000"})
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureCaptured {
+				t.Fatalf("%+v", res)
+			}
+			rec := b.eng.records[res.Key]
+			if (rec.BoundNamespace != "") != tc.bound || (len(rec.ColdElsewhere) == 1) == tc.bound {
+				t.Fatalf("bound %q (%s) cold %+v", rec.BoundNamespace, rec.BoundBy, rec.ColdElsewhere)
+			}
+			for _, n := range b.eng.unmarkedSamples {
+				if n == pf.Name {
+					t.Fatalf("a member was sampled before the edge was held: %v", b.eng.unmarkedSamples)
+				}
+			}
+			if b.eng.sampled[pf.Name] != 2 {
+				t.Fatalf("prefill sampled %d times", b.eng.sampled[pf.Name])
+			}
+		})
+	}
+}
+
+// A sample that cannot be read refuses the attempt, transiently: it is
+// waited out and tried again, never recorded as bound.
+func TestClientSamplingFailureIsTriedAgain(t *testing.T) {
+	for _, err := range []error{fmt.Errorf("dial: %w", ErrAgentUnreachable), errors.New("boom")} {
+		b := edgeFrontendBed(t)
+		b.eng.inboundErrFor = map[string]error{podNamed(b, "dsv-0-prefill").Name: err}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome == CaptureCaptured || len(b.eng.records) != 0 || len(b.eng.checkpoints) != 0 || res.Refusal == nil ||
+			res.Refusal.Class() != Transient || !strings.Contains(res.Detail, "client of a member that depends on its namespace") {
+			t.Fatalf("%v: %+v records %v", err, res, b.eng.records)
+		}
+		if b.eng.unmarks == 0 {
+			t.Fatal("the edge was left marked as being captured")
+		}
 	}
 }

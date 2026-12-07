@@ -248,7 +248,8 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
 		return nsDecidedRecheck
 	}
-	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt}
+	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt,
+		ReadRef: n.a.readMemberRef}
 	res := capt.Attempt(ctx, ns)
 	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members, "holdMode": res.HoldMode}
 	if res.HoldDetail != "" {
@@ -794,6 +795,30 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 		defer n.driving.Delete(id)
 		n.drive(ctx, pod, key)
 	}()
+}
+
+// readMemberRef reads ConfigMap name (kind) of namespace ns for a
+// member's namespace dependence (nscapture.Refs). A Secret is not read:
+// the agent has no access to Secrets, so what one supplies is unknown.
+func (a *Agent) readMemberRef(ctx context.Context, ns, kind, name string) (map[string]string, bool, error) {
+	if kind != "ConfigMap" {
+		return nil, false, fmt.Errorf("the agent does not read %ss", kind)
+	}
+	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	d := map[string]string{}
+	for k, v := range cm.Data {
+		d[k] = v
+	}
+	for k, v := range cm.BinaryData {
+		d[k] = string(v)
+	}
+	return d, true, nil
 }
 
 // nsRecordReadBackoff are the waits between reads of a restore's record
