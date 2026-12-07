@@ -137,10 +137,17 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 					return fmt.Errorf("LLM Gateway response is encoded; cannot hide the function ID: content-encoding %q, function %s", encoding, id)
 				}
 			}
+			// After modify, so a tooManyRequestsMessage it appends is filtered too.
+			if err := modify(resp); err != nil {
+				return err
+			}
 			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel, target.OverrideName)
 			resp.ContentLength = -1
+			// The body changes, so its length and digests no longer match.
 			resp.Header.Del("Content-Length")
-			return modify(resp)
+			resp.Header.Del("Content-Digest")
+			resp.Header.Del("Repr-Digest")
+			return nil
 		}
 	}
 	proxy.ServeHTTP(writer, request)

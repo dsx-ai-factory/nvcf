@@ -513,8 +513,12 @@ filtered on its way to the caller:
 - `overrideName` goes in escaped for a JSON string. Matching ignores ASCII case.
 - Only LLM models in `openai` sections accept the field, and their `functionID`
   must be a UUID, since it is replaced anywhere in the body, model output included.
-- Streamed events are not delayed. The response has no `Content-Length`, except a
-  429 whose message `tooManyRequestsMessage` extends.
+- `tooManyRequestsMessage`, appended to a 429, is filtered too.
+- Matching is on the raw bytes: `\uXXXX` escapes are not decoded. Common JSON
+  encoders do not escape UUID characters. In a model name, `&`, `<` and `>`
+  match only as `&`, `<` and `>`.
+- Streamed events are not delayed. The response has no `Content-Length`,
+  `Content-Digest` or `Repr-Digest`, since the body changes.
 - The gateway asks the LLM Gateway for `Accept-Encoding: identity`, so the
   response reaches the caller uncompressed. An encoded upstream response that
   cannot be filtered gets 502 instead of passing through.

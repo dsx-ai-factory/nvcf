@@ -69,6 +69,8 @@ func TestOpenAIDirector_HideFunctionIDNonStreamed(t *testing.T) {
 	rec, _ := serveHidden(t, hiddenMappings(llmModelEntry()), func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Length", strconv.Itoa(len(upstreamBody)))
+		w.Header().Set("Content-Digest", "sha-256=:AAAA:")
+		w.Header().Set("Repr-Digest", "sha-256=:AAAA:")
 		_, _ = w.Write([]byte(upstreamBody))
 	}, nil)
 
@@ -76,6 +78,8 @@ func TestOpenAIDirector_HideFunctionIDNonStreamed(t *testing.T) {
 	assert.Equal(t, `{"id":"x","model":"`+overrideModel+`"}`, rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
 	assert.NotEqual(t, strconv.Itoa(len(upstreamBody)), rec.Header().Get("Content-Length"))
+	assert.Empty(t, rec.Header().Get("Content-Digest"))
+	assert.Empty(t, rec.Header().Get("Repr-Digest"))
 }
 
 func TestOpenAIDirector_HideFunctionIDStreamed(t *testing.T) {
@@ -128,7 +132,8 @@ func TestOpenAIDirector_HideFunctionIDFirstEventNotDelayed(t *testing.T) {
 
 func TestOpenAIDirector_HideFunctionIDOn429(t *testing.T) {
 	entry := llmModelEntry()
-	entry.TooManyRequestsMessage = "try later"
+	// The appended message is filtered too.
+	entry.TooManyRequestsMessage = "try later, function " + llmFunctionID
 	rec, _ := serveHidden(t, hiddenMappings(entry), func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -136,9 +141,9 @@ func TestOpenAIDirector_HideFunctionIDOn429(t *testing.T) {
 	}, nil)
 
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
-	assert.Contains(t, rec.Body.String(), "try later")
+	assert.Contains(t, rec.Body.String(), "try later, function "+overrideModel)
 	assert.NotContains(t, rec.Body.String(), llmFunctionID)
-	assert.Equal(t, strconv.Itoa(rec.Body.Len()), rec.Header().Get("Content-Length"))
+	assert.Empty(t, rec.Header().Get("Content-Length"))
 }
 
 func TestOpenAIDirector_HideFunctionIDEncodedIs502(t *testing.T) {
