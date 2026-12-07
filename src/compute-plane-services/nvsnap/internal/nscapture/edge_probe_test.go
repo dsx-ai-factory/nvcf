@@ -108,7 +108,7 @@ func TestProbePorts(t *testing.T) {
 		},
 	}}
 	got := ProbePorts(p)
-	want := map[int]bool{8000: true, 8001: true, 9090: true}
+	want := map[int]time.Duration{8000: time.Second, 8001: time.Second, 9090: time.Second}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("probe ports %v, want %v", got, want)
 	}
@@ -154,5 +154,34 @@ func TestCaptureEdgeNodeProxyOnSharedProbePortAborts(t *testing.T) {
 				t.Fatalf("a node proxy's request on a shared probe port was taken for a probe: %+v", res)
 			}
 		})
+	}
+}
+
+// A readiness probe slower than the edge window (timeoutSeconds 10) is
+// not taken for traffic: the third sample waits past the probe's timeout,
+// by when the kubelet has closed it, and the capture goes ahead.
+func TestCaptureEdgeSlowProbeWaitsPastItsTimeout(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	edge := probedEdge(t, b)
+	b.eng.pods[0].Spec.Containers[0].ReadinessProbe.TimeoutSeconds = 10
+	var slept []time.Duration
+	b.cap.Sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
+	probe := Conn{Local: "10.0.0.2:8001", Remote: "10.0.28.9:58470", Inbound: true, BytesReceived: 120, FromNode: true}
+	b.eng.inbound[edge] = [][]Conn{nil, {probe}, nil}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured {
+		t.Fatalf("%+v", res)
+	}
+	if len(slept) != 2 || slept[1] < 10*time.Second {
+		t.Fatalf("slept %v: the third sample must come past the probe's 10 s timeout", slept)
+	}
+}
+
+func TestProbePortTimeouts(t *testing.T) {
+	p := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main",
+		ReadinessProbe: &corev1.Probe{TimeoutSeconds: 10, ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(8000)}}},
+		LivenessProbe:  &corev1.Probe{TimeoutSeconds: 3, ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Port: intstr.FromInt32(8000)}}},
+		StartupProbe:   &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(8001)}}}}}}}
+	if got := ProbePorts(p); got[8000] != 10*time.Second || got[8001] != time.Second {
+		t.Fatalf("%v", got)
 	}
 }

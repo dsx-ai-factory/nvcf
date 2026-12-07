@@ -312,22 +312,29 @@ var ErrAgentUnreachable = errors.New("node agent unreachable")
 // (sidecars' too) readiness, liveness and startup probe that is an HTTP
 // GET, TCP or gRPC check of the pod itself (no host of its own), a named
 // port resolved against that container's ports, as the kubelet resolves
-// it. A port that does not resolve is left out.
-func ProbePorts(p *corev1.Pod) map[int]bool {
-	out := map[int]bool{}
-	add := func(c *corev1.Container, host string, port intstr.IntOrString) {
+// it. A port that does not resolve is left out. Each port maps to the
+// longest timeout of the probes on it (timeoutSeconds, 1 s when unset):
+// the kubelet gives up on a probe, and closes its connection, by then.
+func ProbePorts(p *corev1.Pod) map[int]time.Duration {
+	out := map[int]time.Duration{}
+	set := func(port int, timeout time.Duration) {
+		if timeout > out[port] {
+			out[port] = timeout
+		}
+	}
+	add := func(c *corev1.Container, host string, port intstr.IntOrString, timeout time.Duration) {
 		if host != "" {
 			return
 		}
 		if port.Type == intstr.Int {
 			if port.IntVal > 0 {
-				out[int(port.IntVal)] = true
+				set(int(port.IntVal), timeout)
 			}
 			return
 		}
 		for _, cp := range c.Ports {
 			if cp.Name == port.StrVal && cp.ContainerPort > 0 {
-				out[int(cp.ContainerPort)] = true
+				set(int(cp.ContainerPort), timeout)
 				return
 			}
 		}
@@ -341,14 +348,20 @@ func ProbePorts(p *corev1.Pod) map[int]bool {
 	}
 	for _, c := range cs {
 		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.LivenessProbe, c.StartupProbe} {
+			if pr == nil {
+				continue
+			}
+			timeout := time.Second
+			if pr.TimeoutSeconds > 0 {
+				timeout = time.Duration(pr.TimeoutSeconds) * time.Second
+			}
 			switch {
-			case pr == nil:
 			case pr.HTTPGet != nil:
-				add(c, pr.HTTPGet.Host, pr.HTTPGet.Port)
+				add(c, pr.HTTPGet.Host, pr.HTTPGet.Port, timeout)
 			case pr.TCPSocket != nil:
-				add(c, pr.TCPSocket.Host, pr.TCPSocket.Port)
+				add(c, pr.TCPSocket.Host, pr.TCPSocket.Port, timeout)
 			case pr.GRPC != nil:
-				add(c, "", intstr.FromInt32(pr.GRPC.Port))
+				add(c, "", intstr.FromInt32(pr.GRPC.Port), timeout)
 			}
 		}
 	}
@@ -372,15 +385,16 @@ const maxProbeRequest = 4 << 10
 // every probe), from an address of the pod's own node, to one of its
 // probe ports (probePorts), with nothing left unread and no more than a
 // probe request received (maxProbeRequest). They are not in active; the
-// caller samples once more and counts any still open as traffic
-// (StillOpen): the kubelet closes a probe connection once answered. A
+// caller samples once more, past the longest timeout of the probes on
+// their ports, and counts any still open as traffic (StillOpen): the
+// kubelet closes a probe connection once answered or timed out. A
 // node address is not the kubelet's alone (a hostNetwork proxy on the
 // node, or a NodePort client masqueraded to it, has one too, and a pod
 // often serves on the port it is probed on), so a node-address connection
 // already open at the first sample, on any other port, holding unread
 // data, carrying more than a probe, or still open a window later, is
 // traffic.
-func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[int]bool) (active, probes []Conn) {
+func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[int]time.Duration) (active, probes []Conn) {
 	member := map[string]bool{}
 	for _, ip := range memberAddrs {
 		member[ip] = true
@@ -404,7 +418,8 @@ func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[in
 			continue
 		}
 		was, seen := prev[connKey(c)]
-		if c.FromNode && !seen && probePorts[localPort(c)] && c.RecvQ == 0 && c.BytesReceived <= maxProbeRequest {
+		_, probePort := probePorts[localPort(c)]
+		if c.FromNode && !seen && probePort && c.RecvQ == 0 && c.BytesReceived <= maxProbeRequest {
 			probes = append(probes, c)
 			continue
 		}

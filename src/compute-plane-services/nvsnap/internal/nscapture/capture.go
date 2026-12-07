@@ -573,14 +573,24 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 	}
 	probes := make([][]Conn, len(plan.Edge))
 	anyProbe := false
+	// The third sample comes a window later, and past the longest timeout
+	// of the probes the connections taken for probes are on: a slow probe
+	// is closed by the kubelet by then.
+	third := window
 	for i, p := range plan.Edge {
 		after, err := c.Engine.InboundConns(ctx, p)
 		if err != nil {
 			return unreadable(p, err)
 		}
-		active, pr := ActiveInbound(before[i], after, plan.Addrs, ProbePorts(p))
+		ports := ProbePorts(p)
+		active, pr := ActiveInbound(before[i], after, plan.Addrs, ports)
 		if len(active) > 0 {
 			return refuse(ReasonEdgeNotHeld, "pod %s receives traffic from outside the namespace: %s", p.Name, DescribeConns(active))
+		}
+		for _, conn := range pr {
+			if t := ports[localPort(conn)] + time.Second; t > third {
+				third = t
+			}
 		}
 		probes[i] = pr
 		anyProbe = anyProbe || len(pr) > 0
@@ -588,9 +598,10 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 	if !anyProbe {
 		return nil
 	}
-	// A probe connection is closed once answered; one still open a window
-	// later is a request from the node (a hostNetwork proxy), traffic.
-	if err := c.sleep(ctx, window); err != nil {
+	// A probe connection is closed once answered or timed out; one still
+	// open past that is a request from the node (a hostNetwork proxy),
+	// traffic.
+	if err := c.sleep(ctx, third); err != nil {
 		return refuse(ReasonEdgeNotHeld, "%v", err)
 	}
 	for i, p := range plan.Edge {
@@ -602,7 +613,7 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 			return unreadable(p, err)
 		}
 		if open := StillOpen(probes[i], now); len(open) > 0 {
-			return refuse(ReasonEdgeNotHeld, "pod %s: a connection from its node on a probe port is still open a window later, not a probe: %s", p.Name, DescribeConns(open))
+			return refuse(ReasonEdgeNotHeld, "pod %s: a connection from its node on a probe port is still open past the probe's timeout, not a probe: %s", p.Name, DescribeConns(open))
 		}
 	}
 	return nil
