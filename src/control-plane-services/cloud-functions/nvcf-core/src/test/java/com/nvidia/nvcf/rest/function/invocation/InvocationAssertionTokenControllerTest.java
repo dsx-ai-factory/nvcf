@@ -40,6 +40,9 @@ import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.Resource;
 import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
 import com.nvidia.nvcf.util.MockApiKeysServer;
 import com.nvidia.nvcf.util.MockNotaryServer;
+import com.nvidia.nvcf.util.NotaryTokenUtils;
+import java.net.URI;
+import java.util.Date;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Stream;
@@ -380,7 +383,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
         setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
 
-        var response = issueBulkToken(new BasicFunctionDto(OTHER_FUNCTION_ID, null));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(OTHER_FUNCTION_ID, null));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
@@ -390,7 +393,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
         setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
 
-        var response = issueBulkToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(intendedFunctions(response))
@@ -404,7 +407,45 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
         setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
 
-        var response = issueBulkToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    @Test
+    @SneakyThrows
+    void assertionTokenCannotIssueTokenForAnotherFunction() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        var assertion = new InvocationAssertion(
+                TEST_NCA_ID, null, null, List.of(new BasicFunctionDto(TEST_FUNCTION_ID, null)),
+                "test_client_id");
+        var assertionToken = NotaryTokenUtils.getJwt(TEST_CLIENT_SUBJECT,
+                                                     jsonMapper.writeValueAsString(assertion),
+                                                     URI.create(notaryBaseUrl).toURL(),
+                                                     nvcfAudience,
+                                                     new Date());
+
+        var response = issueBulkToken(assertionToken,
+                                      new BasicFunctionDto(OTHER_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void versionScopedApiKeySingleFunctionTokenIsPinnedToAllowedVersions() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = testRestTemplate.exchange(
+                RequestEntity.post("/v2/nvcf/tokens/functions/" + TEST_FUNCTION_ID)
+                        .header("Authorization", "Bearer " + API_KEY)
+                        .body(new InvocationTokenRequest("test_client_id")),
+                InvocationTokenResponse.class);
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(intendedFunctions(response))
@@ -416,9 +457,10 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
                                       List.of(SCOPE_INVOKE_FUNCTION));
     }
 
-    private ResponseEntity<InvocationTokenResponse> issueBulkToken(BasicFunctionDto... functions) {
+    private ResponseEntity<InvocationTokenResponse> issueBulkToken(String bearer,
+                                                                   BasicFunctionDto... functions) {
         var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions")
-                .header("Authorization", "Bearer " + API_KEY)
+                .header("Authorization", "Bearer " + bearer)
                 .body(MultiFunctionsInvocationTokenRequest.builder()
                               .functions(List.of(functions))
                               .clientId("test_client_id")

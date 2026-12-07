@@ -30,9 +30,11 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken;
 import com.nvidia.nvcf.persistence.function.entity.ApiBodyFormat;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionStatus;
+import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.ApiKeyFunctionAccess;
@@ -41,6 +43,7 @@ import com.nvidia.nvcf.service.function.FunctionManagementService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService.FunctionContext;
 import com.nvidia.nvcf.service.token.client.NotaryClient;
+import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +54,7 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.security.authentication.TestingAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.DefaultOAuth2AuthenticatedPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 
 class FunctionInvocationFacadeTokenScopeTest {
 
@@ -142,6 +146,58 @@ class FunctionInvocationFacadeTokenScopeTest {
         facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
 
         assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_B, null));
+    }
+
+    @Test
+    void assertionTokenCannotIssueTokenForAnotherFunction() {
+        var request = request(new BasicFunctionDto(FUNCTION_B, null));
+
+        assertThatThrownBy(() -> facade.issueMultiFunctionsInvocationToken(
+                request, NCA_ID, notaryToken(new BasicFunctionDto(FUNCTION_A, null))))
+                .isInstanceOf(ForbiddenException.class);
+        verify(notaryClient, never()).issueFunctionInvocationAssertionToken(any(), any());
+    }
+
+    @Test
+    void assertionTokenCannotWidenVersions() {
+        var request = request(new BasicFunctionDto(FUNCTION_A, null));
+
+        assertThatThrownBy(() -> facade.issueMultiFunctionsInvocationToken(
+                request, NCA_ID, notaryToken(new BasicFunctionDto(FUNCTION_A, VERSION_A1))))
+                .isInstanceOf(ForbiddenException.class);
+        verify(notaryClient, never()).issueFunctionInvocationAssertionToken(any(), any());
+    }
+
+    @Test
+    void assertionTokenCanIssueTokenWithinItsFunctions() {
+        var request = request(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+
+        facade.issueMultiFunctionsInvocationToken(
+                request, NCA_ID, notaryToken(new BasicFunctionDto(FUNCTION_A, null)));
+
+        assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+    }
+
+    @Test
+    void singleFunctionTokenForVersionScopedKeyIsPinnedToAllowedVersions() {
+        var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
+                                                       isNull()))
+                .thenReturn(List.of(context(FUNCTION_A, VERSION_A1)));
+
+        facade.issueFunctionInvocationToken(new InvocationTokenRequest("client"), NCA_ID,
+                                            FUNCTION_A, null, auth);
+
+        assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_A, VERSION_A1));
+    }
+
+    private static NotaryServiceAuthenticationToken notaryToken(BasicFunctionDto... functions) {
+        var jwt = Jwt.withTokenValue("token")
+                .header("alg", "none")
+                .subject("client")
+                .build();
+        var assertion = new InvocationAssertion(NCA_ID, null, null, List.of(functions), "client");
+        return new NotaryServiceAuthenticationToken(jwt, List.of(), assertion);
     }
 
     private List<BasicFunctionDto> signedFunctions() {
