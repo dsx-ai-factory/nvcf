@@ -200,8 +200,9 @@ enum ux_kind { K_CTX = 1, K_WORKER, K_EP, K_MEMH, K_RKEY, K_CONFIG, K_REQ };
 
 struct ux_conf_mod { char *name, *value; };
 
-/* An epoll set's entry on a worker's event fd (see ux_epoll_entries). */
-struct ux_epreg { int epfd; struct epoll_event ev; };
+/* An epoll set's entry on a worker's event fd, or on a dup of it, by the
+ * number tfd it was added with (see ux_epoll_entries). */
+struct ux_epreg { int epfd, tfd; struct epoll_event ev; };
 
 /* Bytes the app was given and may have sent to peers (a worker's address,
  * a packed rkey), and what they are after the latest rebuild. */
@@ -235,8 +236,10 @@ struct ux_obj {
             int efd;                     /* the number the app polls, or -1 */
             int real_efd;                /* UCX's own number for it (efd until a rebuild) */
             int placeholder;             /* eventfd at efd while released */
-            struct ux_epreg *epr;        /* the app's epoll entries on efd, read at the release */
+            struct ux_epreg *epr;        /* the app's epoll entries on efd and its dups, read at the release */
             int n_epr;
+            int *alias;                  /* the app's other numbers for efd's file (dups), found at the release */
+            int n_alias;
             ucp_am_handler_param_t am[16];
             int n_am;
             uint64_t unknown_bits;       /* field_mask bits this library cannot give UCX again */
@@ -250,7 +253,7 @@ struct ux_obj {
             int revivable;
         } e;
         struct {  /* K_RKEY */
-            unsigned char buf[256];   /* the start of the packed rkey the app gave */
+            unsigned char *buf;       /* the packed rkey the app gave, as much as was readable up to UX_RKEY_MAX */
             size_t buf_n;
         } k;
         struct {  /* K_MEMH */
@@ -338,9 +341,11 @@ static void ux_free_obj(struct ux_obj *o)
         free(o->u.c.mods);
     }
     if (o->kind == K_EP) free(o->u.e.name);
+    if (o->kind == K_RKEY) free(o->u.k.buf);
     if (o->kind == K_WORKER) {
         free(o->u.w.name);
         free(o->u.w.epr);
+        free(o->u.w.alias);
         if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
     }
     for (int i = 0; i < o->n_blobs; i++) free(o->blobs[i].old), free(o->blobs[i].cur);
@@ -388,12 +393,28 @@ static const struct ux_blob *ux_rebound(char type, const void *p)
  * and never makes a context) does not refuse. Each holder is kept as the
  * address span of its loaded segments; a call from outside every loaded
  * object (generated code), or more holders than the table keeps, makes the
- * audit look at every loaded object, as before. */
+ * audit look at every loaded object, as before.
+ *
+ * The caller is told by the call's return address, which alone can name
+ * the wrong object: a function that ends in a call to UCX may jump to it
+ * (a tail call, as optimized code does), and the return address is then
+ * its own caller's, maybe in another object. So the call instruction
+ * before the return address is read too (see ux_call_target). Only when
+ * it calls this library, directly or through a PLT or GOT entry, is the
+ * object at the return address the caller alone. When it calls a function
+ * in an object that imports the UCX call made, that object is noted as
+ * well (it made the call by a tail call). Otherwise (a call through a
+ * register, a chain of tail calls through an object that does not import
+ * the UCX call, code this cannot read) every loaded object importing that
+ * call is noted. One residual: two tail calls in a row, through an object
+ * that imports the UCX call itself, name that object and not the last. */
 struct ux_span { uintptr_t lo, hi; };
 static struct ux_span ux_holders[64];
 static int ux_n_holders;        /* entries before it are written; read without a lock */
 static int ux_holders_unknown;  /* audit every loaded object */
 static pthread_mutex_t ux_holder_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int ux_imports(const struct dl_phdr_info *info, const char *name);
 
 /* The span of an object's loaded segments. */
 static struct ux_span ux_obj_span(const struct dl_phdr_info *info)
@@ -408,17 +429,32 @@ static struct ux_span ux_obj_span(const struct dl_phdr_info *info)
     return sp;
 }
 
-struct ux_place { uintptr_t a; struct ux_span sp; int found; };
+/* The object with a readable loaded segment holding [a, a + n): its span,
+ * and (fn given) whether it imports fn. */
+struct ux_place { uintptr_t a; size_t n; const char *fn; struct ux_span sp; int found, imports; };
 
 static int ux_place_cb(struct dl_phdr_info *info, size_t size, void *arg)
 {
     struct ux_place *p = arg;
     (void)size;
-    struct ux_span sp = ux_obj_span(info);
-    if (p->a < sp.lo || p->a >= sp.hi) return 0;
-    p->sp = sp;
-    p->found = 1;
-    return 1;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_R)) continue;
+        uintptr_t lo = info->dlpi_addr + ph->p_vaddr, hi = lo + ph->p_memsz;
+        if (p->a < lo || p->a + p->n > hi || p->a + p->n < p->a) continue;
+        p->sp = ux_obj_span(info);
+        p->found = 1;
+        p->imports = p->fn && ux_imports(info, p->fn);
+        return 1;
+    }
+    return 0;
+}
+
+static int ux_place(uintptr_t a, size_t n, const char *fn, struct ux_place *p)
+{
+    *p = (struct ux_place){ a, n, fn, { 0, 0 }, 0, 0 };
+    dl_iterate_phdr(ux_place_cb, p);
+    return p->found;
 }
 
 static int ux_known_holder(uintptr_t a)
@@ -429,31 +465,183 @@ static int ux_known_holder(uintptr_t a)
     return 0;
 }
 
-/* The object with code at ra (a caller's return address) can hold a handle. */
-static void ux_note_holder(const void *ra)
+/* The pointer in a loaded object at slot (a GOT entry), or 0. */
+static uintptr_t ux_slot(uintptr_t slot)
 {
-    uintptr_t a = (uintptr_t)ra;
-    if (__atomic_load_n(&ux_holders_unknown, __ATOMIC_ACQUIRE) || ux_known_holder(a)) return;
-    struct ux_place p = { a, { 0, 0 }, 0 };
-    dl_iterate_phdr(ux_place_cb, &p);
-    pthread_mutex_lock(&ux_holder_mu);
-    if (!ux_known_holder(a)) {
-        if (!p.found || ux_n_holders == (int)(sizeof(ux_holders) / sizeof(ux_holders[0])))
-            __atomic_store_n(&ux_holders_unknown, 1, __ATOMIC_RELEASE);
-        else {
-            ux_holders[ux_n_holders] = p.sp;
-            __atomic_store_n(&ux_n_holders, ux_n_holders + 1, __ATOMIC_RELEASE);
+    struct ux_place p;
+    uintptr_t v = 0;
+    if (ux_place(slot, sizeof(v), NULL, &p)) memcpy(&v, (const void *)slot, sizeof(v));
+    return v;
+}
+
+/* Where a call to t goes: through a PLT entry, the function its GOT entry
+ * names (0 if unreadable); else t. */
+static uintptr_t ux_plt_target(uintptr_t t)
+{
+    struct ux_place p;
+    if (!ux_place(t, 16, NULL, &p)) return t;
+#if defined(__x86_64__)
+    const unsigned char *b = (const unsigned char *)t;
+    int i = 0;
+    if (b[0] == 0xf3 && b[1] == 0x0f && b[2] == 0x1e && b[3] == 0xfa) i = 4;  /* endbr64 (.plt.sec) */
+    if (b[i] == 0xf2) i++;                                                    /* bnd */
+    if (b[i] == 0xff && b[i + 1] == 0x25) {                                   /* jmp *disp32(%rip) */
+        int32_t d;
+        memcpy(&d, b + i + 2, sizeof(d));
+        return ux_slot(t + i + 6 + (intptr_t)d);
+    }
+#elif defined(__aarch64__)
+    uint32_t w[4];
+    memcpy(w, (const void *)t, sizeof(w));
+    int i = w[0] == 0xd503245fu;  /* bti c */
+    if ((w[i] & 0x9f00001fu) == 0x90000010u && (w[i + 1] & 0xffc003ffu) == 0xf9400211u) {  /* adrp x16; ldr x17, [x16, #] */
+        int64_t imm = (int64_t)(((w[i] >> 29) & 3) | (((w[i] >> 5) & 0x7ffff) << 2));
+        imm = (int64_t)((uint64_t)imm << 43) >> 43;
+        uintptr_t page = ((t + 4 * i) & ~(uintptr_t)0xfff) + (uintptr_t)(imm * 4096);
+        return ux_slot(page + ((w[i + 1] >> 10) & 0xfff) * 8);
+    }
+#endif
+    return t;
+}
+
+/* The function the call instruction just before ra calls (through a PLT or
+ * GOT entry, the function it resolves to), or 0 when that cannot be read:
+ * a call through a register, or an architecture this does not decode. */
+static uintptr_t ux_call_target(uintptr_t ra)
+{
+    struct ux_place p;
+#if defined(__x86_64__)
+    if (ra < 6 || !ux_place(ra - 6, 6, NULL, &p)) return 0;
+    const unsigned char *b = (const unsigned char *)(ra - 6);
+    int32_t d;
+    if (b[1] == 0xe8) {  /* call rel32 */
+        memcpy(&d, b + 2, sizeof(d));
+        return ux_plt_target(ra + (intptr_t)d);
+    }
+    if (b[0] == 0xff && b[1] == 0x15) {  /* call *disp32(%rip) (-fno-plt) */
+        memcpy(&d, b + 2, sizeof(d));
+        return ux_slot(ra + (intptr_t)d);
+    }
+#elif defined(__aarch64__)
+    uint32_t w;
+    if (ra < 4 || !ux_place(ra - 4, 4, NULL, &p)) return 0;
+    memcpy(&w, (const void *)(ra - 4), sizeof(w));
+    if ((w & 0xfc000000u) == 0x94000000u) {  /* bl imm26 */
+        int64_t off = (int64_t)((int32_t)(w << 6) >> 6) * 4;
+        return ux_plt_target(ra - 4 + (uintptr_t)off);
+    }
+#else
+    (void)p;
+    (void)ra;
+#endif
+    return 0;
+}
+
+/* This library's own span. */
+static struct ux_span ux_self(void)
+{
+    static struct ux_span self;
+    if (!__atomic_load_n(&self.hi, __ATOMIC_ACQUIRE)) {
+        struct ux_place p;
+        if (ux_place((uintptr_t)&ux_self, 1, NULL, &p)) {
+            self.lo = p.sp.lo;
+            __atomic_store_n(&self.hi, p.sp.hi, __ATOMIC_RELEASE);
         }
     }
+    return self;
+}
+
+/* Objects importing fn, each noted at most once per pass. */
+struct ux_importers { const char *fn; struct ux_span sp[64]; int n, full; };
+
+static int ux_importers_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ux_importers *im = arg;
+    (void)size;
+    if (!ux_imports(info, im->fn)) return 0;
+    if (im->n == (int)(sizeof(im->sp) / sizeof(im->sp[0]))) {
+        im->full = 1;
+        return 1;
+    }
+    im->sp[im->n++] = ux_obj_span(info);
+    return 0;
+}
+
+/* Call sites looked at already (return address and the call made), so a
+ * progress loop looks once. Written under ux_holder_mu, read without. */
+#define UX_SITES 1024
+static struct { uintptr_t ra; const char *fn; } ux_sites[UX_SITES];
+static int ux_n_sites;
+
+static unsigned ux_site_slot(uintptr_t ra, const char *fn)
+{
+    return ux_hp((void *)(ra ^ (uintptr_t)fn)) & (UX_SITES - 1);
+}
+
+static int ux_site_known(uintptr_t ra, const char *fn)
+{
+    for (unsigned i = ux_site_slot(ra, fn), k = 0; k < UX_SITES; i = (i + 1) & (UX_SITES - 1), k++) {
+        uintptr_t r = __atomic_load_n(&ux_sites[i].ra, __ATOMIC_ACQUIRE);
+        if (!r) return 0;
+        if (r == ra && ux_sites[i].fn == fn) return 1;
+    }
+    return 0;
+}
+
+/* ux_holder_mu held */
+static int ux_add_holder(struct ux_span sp)
+{
+    if (ux_known_holder(sp.lo)) return 0;
+    if (ux_n_holders == (int)(sizeof(ux_holders) / sizeof(ux_holders[0]))) return -1;
+    ux_holders[ux_n_holders] = sp;
+    __atomic_store_n(&ux_n_holders, ux_n_holders + 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* The object that called fn, whose return address is ra, can hold a handle
+ * (and those that may have made the call by a tail call: see above). */
+static void ux_note_holder(const void *ra_, const char *fn)
+{
+    uintptr_t ra = (uintptr_t)ra_;
+    if (__atomic_load_n(&ux_holders_unknown, __ATOMIC_ACQUIRE) || ux_site_known(ra, fn)) return;
+    struct ux_importers im = { fn, { { 0, 0 } }, 0, 0 };
+    struct ux_place at, by;
+    int all = !ux_place(ra, 1, NULL, &at), via = 0, everyone = 0;
+    if (!all) {
+        uintptr_t f = ux_call_target(ra);
+        struct ux_span self = ux_self();
+        if (f && f >= self.lo && f < self.hi) {
+        } else if (f && ux_place(f, 1, fn, &by) && by.imports) {
+            via = 1;
+        } else {
+            everyone = 1;
+            dl_iterate_phdr(ux_importers_cb, &im);
+            all = im.full;
+        }
+    }
+    pthread_mutex_lock(&ux_holder_mu);
+    if (!all) all = ux_add_holder(at.sp) < 0 || (via && ux_add_holder(by.sp) < 0);
+    for (int i = 0; !all && everyone && i < im.n; i++) all = ux_add_holder(im.sp[i]) < 0;
+    if (!all && !ux_site_known(ra, fn)) {
+        if (ux_n_sites >= UX_SITES * 3 / 4) all = 1;
+        else {
+            unsigned i = ux_site_slot(ra, fn);
+            while (ux_sites[i].ra) i = (i + 1) & (UX_SITES - 1);
+            ux_sites[i].fn = fn;
+            __atomic_store_n(&ux_sites[i].ra, ra, __ATOMIC_RELEASE);
+            ux_n_sites++;
+        }
+    }
+    if (all) __atomic_store_n(&ux_holders_unknown, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&ux_holder_mu);
 }
 
 /* o, noting its caller as a holder when the call names a handle we map.
  * Wraps ux_take and ux_look in the API functions, so the return address is
- * the app's. */
-static inline struct ux_obj *ux_held_by(struct ux_obj *o, const void *ra)
+ * the app's, and fn the UCX call it made. */
+static inline struct ux_obj *ux_held_by(struct ux_obj *o, const void *ra, const char *fn)
 {
-    if (o) ux_note_holder(ra);
+    if (o) ux_note_holder(ra, fn);
     return o;
 }
 
@@ -478,7 +666,7 @@ static struct ux_obj *ux_take(void *app, enum ux_kind kind)
     pthread_mutex_unlock(&ux_mu);
     return o;
 }
-#define ux_take(app, kind) ux_held_by(ux_take(app, kind), __builtin_return_address(0))
+#define ux_take(app, kind) ux_held_by(ux_take(app, kind), __builtin_return_address(0), __func__)
 
 /* ux_mu held: the value to give the app for a new object real. */
 static void *ux_app_value(void *real, int *alloc)
@@ -687,7 +875,7 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     o->u.c.major = api_major_version;
     o->u.c.minor = api_minor_version;
     o->u.c.maker = maker;
-    ux_note_holder(__builtin_return_address(0));
+    ux_note_holder(__builtin_return_address(0), __func__);
     uint64_t fm = params->field_mask;
     o->u.c.unknown_bits = fm & ~ux_ctx_known;
     o->u.c.p.field_mask = fm & ux_ctx_known;
@@ -731,7 +919,7 @@ static struct ux_obj *ux_look(void *app, enum ux_kind ux_kind)
     pthread_mutex_unlock(&ux_mu);
     return o;
 }
-#define ux_look(app, kind) ux_held_by(ux_look(app, kind), __builtin_return_address(0))
+#define ux_look(app, kind) ux_held_by(ux_look(app, kind), __builtin_return_address(0), __func__)
 
 #define UREAL(o, app) ((o) ? (o)->real : (void *)(app))
 #define ULIB(o) ((o) ? (o)->lib : ux_lib_for(__builtin_return_address(0)))
@@ -1112,6 +1300,13 @@ API ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h ep, const ucp_ep_evaluate_perf_pa
     return s;
 }
 
+/* How much of a packed rkey is kept to match a peer's map against at the
+ * remap. Its length is not given at the unpack, and UCX packs a key per
+ * memory domain (each NIC, CUDA IPC, ...): 320 bytes and more on a node with
+ * several NICs. A peer's key is matched whole, so a fixed short prefix would
+ * leave every longer rkey dead after the remap. */
+#define UX_RKEY_MAX 4096
+
 static const void *ux_rebound_rkey(const void *buf)
 {
     if (!__atomic_load_n(&ux_n_rb, __ATOMIC_RELAXED)) return buf;
@@ -1132,7 +1327,12 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
     else if (!l) s = UCS_ERR_NO_ELEM;
     else if ((s = l->ep_rkey_unpack(UREAL(e, ep), ux_rebound_rkey(rkey_buffer), rkey_p)) == UCS_OK && e) {
         struct ux_obj *o = ux_new_obj(K_RKEY, *rkey_p, l, e);
-        o->u.k.buf_n = ux_peek(o->u.k.buf, rkey_buffer, sizeof(o->u.k.buf));
+        unsigned char *kb = malloc(UX_RKEY_MAX);
+        size_t kn = kb ? ux_peek(kb, rkey_buffer, UX_RKEY_MAX) : 0;
+        unsigned char *kt = kn ? realloc(kb, kn) : NULL;
+        if (!kt) free(kb), kn = 0;
+        o->u.k.buf = kt;
+        o->u.k.buf_n = kn;
         pthread_mutex_lock(&ux_mu);
         o->app = ux_app_value(*rkey_p, &o->alloc);
         *rkey_p = o->app;
@@ -1236,10 +1436,11 @@ API ucs_status_t ucp_rkey_pack(ucp_context_h context, ucp_mem_h memh, void **rke
 
 /* param with its memh mapped, in *copy when it changes; NULL (for a
  * param) when it cannot be copied whole. */
-static const ucp_request_param_t *ux_map_param(const ucp_request_param_t *param, ucp_request_param_t *copy)
+static const ucp_request_param_t *ux_map_param(const ucp_request_param_t *param, ucp_request_param_t *copy,
+                                               const void *ra, const char *fn)
 {
     if (!param || !(param->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) || !ux_generation) return param;
-    struct ux_obj *m = ux_look(param->memh, K_MEMH);
+    struct ux_obj *m = ux_held_by((ux_look)(param->memh, K_MEMH), ra, fn);
     if (!m) return param;
     if (param->op_attr_mask & 0xfe00) return NULL;  /* fields (bits 9-15) this library does not know: see callers */
     *copy = *param;
@@ -1258,7 +1459,7 @@ API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, 
     if ((e && e->dead) || (k && k->dead)) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        const ucp_request_param_t *mp = ux_map_param(param, &copy, __builtin_return_address(0), __func__);
         r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->put_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
@@ -1278,7 +1479,7 @@ API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64
     if ((e && e->dead) || (k && k->dead)) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        const ucp_request_param_t *mp = ux_map_param(param, &copy, __builtin_return_address(0), __func__);
         r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->get_nbx(UREAL(e, ep), buffer, count, remote_addr, UREAL(k, rkey), mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
@@ -1298,7 +1499,7 @@ API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *heade
     if (e && e->dead) r = DEAD_PTR;
     else {
         struct ux_ucpl *l = ULIB(e);
-        const ucp_request_param_t *mp = ux_map_param(param, &copy);
+        const ucp_request_param_t *mp = ux_map_param(param, &copy, __builtin_return_address(0), __func__);
         r = param && !mp ? UCS_STATUS_PTR(UCS_ERR_UNSUPPORTED) : l ? l->am_send_nbx(UREAL(e, ep), id, header, header_length, buffer, count, mp)
               : UCS_STATUS_PTR(UCS_ERR_NO_ELEM);
         ux_track(r, param);
@@ -1439,13 +1640,13 @@ static int ux_handled_name(const char *s)
     return 0;
 }
 
-static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
+/* The first ucp_* call the object imports (an undefined symbol one of its
+ * relocations names) for which want(name, arg) is nonzero, or NULL. */
+static const char *ux_find_import(const struct dl_phdr_info *info, int (*want)(const char *, const void *),
+                                  const void *arg)
 {
-    struct ux_audit *a = arg;
-    (void)size;
-    if (!a->sc->all && !ux_in_scope(a->sc, info)) return 0;
     const ElfW(Dyn) *dyn = ux_dynamic(info);
-    if (!dyn) return 0;
+    if (!dyn) return NULL;
     const ElfW(Sym) *symtab = NULL;
     const char *strtab = NULL;
     const char *rel[2] = { NULL, NULL };
@@ -1464,7 +1665,7 @@ static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
         case DT_RELSZ: relsz[1] = d->d_un.d_val; break;
         }
     }
-    if (!symtab || !strtab) return 0;
+    if (!symtab || !strtab) return NULL;
     if (!rela) relent = sizeof(ElfW(Rel));
     for (int t = 0; t < 2; t++)
         for (size_t off = 0; rel[t] && off + relent <= relsz[t]; off += relent) {
@@ -1474,12 +1675,31 @@ static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
             if (!si) continue;
             const ElfW(Sym) *s = &symtab[si];
             const char *name = strtab + s->st_name;
-            if (s->st_shndx != SHN_UNDEF || strncmp(name, "ucp_", 4) || ux_handled_name(name)) continue;
-            snprintf(a->bad, sizeof(a->bad), "%s", info->dlpi_name[0] ? info->dlpi_name : "the program");
-            snprintf(a->sym, sizeof(a->sym), "%s", name);
-            return 1;
+            if (s->st_shndx != SHN_UNDEF || strncmp(name, "ucp_", 4) || !want(name, arg)) continue;
+            return name;
         }
-    return 0;
+    return NULL;
+}
+
+static int ux_unhandled_name(const char *s, const void *arg) { (void)arg; return !ux_handled_name(s); }
+static int ux_same_name(const char *s, const void *arg) { return !strcmp(s, arg); }
+
+/* Does the object import the call name (a ucp_* one)? */
+static int ux_imports(const struct dl_phdr_info *info, const char *name)
+{
+    return !strncmp(name, "ucp_", 4) && ux_find_import(info, ux_same_name, name);
+}
+
+static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ux_audit *a = arg;
+    (void)size;
+    if (!a->sc->all && !ux_in_scope(a->sc, info)) return 0;
+    const char *name = ux_find_import(info, ux_unhandled_name, NULL);
+    if (!name) return 0;
+    snprintf(a->bad, sizeof(a->bad), "%s", info->dlpi_name[0] ? info->dlpi_name : "the program");
+    snprintf(a->sym, sizeof(a->sym), "%s", name);
+    return 1;
 }
 
 /* An object that can hold a handle this library maps imports a ucp_* call
@@ -1643,7 +1863,7 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
                 }
                 *out = t;
             }
-            (*out)[(*n)++] = (struct ux_epreg){ epfd, { .events = events, .data.u64 = data } };
+            (*out)[(*n)++] = (struct ux_epreg){ epfd, fd, { .events = events, .data.u64 = data } };
         }
         fclose(f);
         if (err) break;
@@ -1659,15 +1879,107 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
     return 0;
 }
 
-/* Add the entries again on the file now at fd. One whose set the app
- * closed meanwhile (EBADF, or a number now not an epoll set: EINVAL) is
- * dropped; one already there (EEXIST: the file did not change) stays. */
-static void ux_epoll_add(int fd, const struct ux_epreg *e, int n)
+/* The entries on the files now at each of fds[0..nf), as above, in one list. */
+static int ux_epoll_entries_of(const int *fds, int nf, struct ux_epreg **out, int *n)
+{
+    *out = NULL;
+    *n = 0;
+    for (int i = 0; i < nf; i++) {
+        struct ux_epreg *e, *t = NULL;
+        int k;
+        if (ux_epoll_entries(fds[i], &e, &k) < 0) goto fail;
+        if (k && !(t = realloc(*out, (*n + k) * sizeof(*t)))) {
+            free(e);
+            errno = ENOMEM;
+            goto fail;
+        }
+        if (k) memcpy((*out = t) + *n, e, k * sizeof(*e)), *n += k;
+        free(e);
+    }
+    return 0;
+fail:
+    free(*out);
+    *out = NULL;
+    *n = 0;
+    return -1;
+}
+
+/* The app's other numbers for the file now at fd: dups it made of a
+ * worker's event fd (dup, F_DUPFD, or a system call no hook sees). Not fd
+ * nor skip (UCX's own number for the file). An epoll entry or a poll made
+ * through a dup belongs to the file, not to the number efd, so a rebuild
+ * that moved only efd to the new worker's file would leave the dup on the
+ * old one, which nothing signals again: each dup is moved with efd. In
+ * *out (malloc'ed; *n of them); -1 (errno set) when kcmp is refused (a
+ * seccomp profile without it): the dups cannot be told from other files. */
+static int ux_fd_aliases(int fd, int skip, int **out, int *n)
+{
+    *out = NULL;
+    *n = 0;
+    DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
+    if (!d) return -1;
+    int cap = 0, err = 0;
+    pid_t me = getpid();
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        int k = atoi(e->d_name);
+        if (k == fd || k == skip || k == dirfd(d)) continue;
+        long same = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, k);
+        if (same < 0 && errno == EBADF) continue;  /* closed meanwhile */
+        if (same < 0) {
+            err = errno;
+            break;
+        }
+        if (same) continue;
+        if (*n == cap) {
+            int *t = realloc(*out, (cap = cap ? 2 * cap : 4) * sizeof(*t));
+            if (!t) {
+                err = ENOMEM;
+                break;
+            }
+            *out = t;
+        }
+        (*out)[(*n)++] = k;
+    }
+    closedir(d);
+    if (err) {
+        free(*out);
+        *out = NULL;
+        *n = 0;
+        errno = err;
+        return -1;
+    }
+    return 0;
+}
+
+/* efd and its aliases, in one malloc'ed list of 1 + n_alias. */
+static int *ux_efd_numbers(int efd, const int *alias, int n_alias)
+{
+    int *v = malloc((1 + n_alias) * sizeof(*v));
+    if (!v) return NULL;
+    v[0] = efd;
+    if (n_alias) memcpy(v + 1, alias, n_alias * sizeof(*v));
+    return v;
+}
+
+static void ux_said_kcmp_file(void)
+{
+    static int said;
+    if (!said++)
+        ux_ulog("kcmp(KCMP_FILE): %s: dups the app made of a worker's event fd cannot be found, and keep the old "
+                "file after a rebuild", strerror(errno));
+}
+
+/* Add the entries again on the files now at their numbers. One whose set
+ * the app closed meanwhile (EBADF, or a number now not an epoll set:
+ * EINVAL) is dropped; one already there (EEXIST: the file did not change)
+ * stays. */
+static void ux_epoll_add(const struct ux_epreg *e, int n)
 {
     for (int i = 0; i < n; i++) {
         struct epoll_event ev = e[i].ev;
-        if (epoll_ctl(e[i].epfd, EPOLL_CTL_ADD, fd, &ev) && errno != EEXIST)
-            ux_ulog("epoll set %d: could not watch worker event fd %d again: %s", e[i].epfd, fd, strerror(errno));
+        if (epoll_ctl(e[i].epfd, EPOLL_CTL_ADD, e[i].tfd, &ev) && errno != EEXIST)
+            ux_ulog("epoll set %d: could not watch worker event fd %d again: %s", e[i].epfd, e[i].tfd, strerror(errno));
     }
 }
 
@@ -1823,7 +2135,14 @@ int nvsnap_ucx_release(char *reply, size_t n)
         struct ux_obj *o = ux_objs[k];
         if (o->kind != K_WORKER || !o->real || o->u.w.efd < 0) continue;
         free(o->u.w.epr);
-        if (ux_epoll_entries(o->u.w.efd, &o->u.w.epr, &o->u.w.n_epr) < 0) {
+        o->u.w.epr = NULL;
+        o->u.w.n_epr = 0;
+        free(o->u.w.alias);
+        if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias) < 0) ux_said_kcmp_file();
+        int *nums = ux_efd_numbers(o->u.w.efd, o->u.w.alias, o->u.w.n_alias);
+        int r = nums ? ux_epoll_entries_of(nums, 1 + o->u.w.n_alias, &o->u.w.epr, &o->u.w.n_epr) : (errno = ENOMEM, -1);
+        free(nums);
+        if (r < 0) {
             snprintf(reply, n, "err UCX cannot be released: this process's epoll sets cannot be read (%s): the "
                      "app's watch on a UCX worker's event fd would be lost", strerror(errno));
             pthread_mutex_unlock(&ux_mu);
@@ -1866,6 +2185,7 @@ int nvsnap_ucx_release(char *reply, size_t n)
          * dup of UCX's (after a rebuild), else when UCX closes it. */
         if (o->u.w.efd >= 0) {
             o->u.w.placeholder = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            for (int i = 0; i < o->u.w.n_alias; i++) dup2(o->u.w.placeholder, o->u.w.alias[i]);  /* the app's dups */
             if (o->u.w.real_efd != o->u.w.efd) dup2(o->u.w.placeholder, o->u.w.efd);
             else ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
         }
@@ -1874,7 +2194,7 @@ int nvsnap_ucx_release(char *reply, size_t n)
         o->real = NULL;
         /* The stand-in is at efd now: the app's epoll sets watch it (and
          * CRIU saves them so), until the rebuild moves them on. */
-        if (o->u.w.efd >= 0) ux_epoll_add(o->u.w.efd, o->u.w.epr, o->u.w.n_epr);
+        if (o->u.w.efd >= 0) ux_epoll_add(o->u.w.epr, o->u.w.n_epr);
     }
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_CTX && ux_objs[k]->real) {
@@ -1922,9 +2242,21 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             /* The app's epoll entries on the stand-in, as they are now: made
              * at the release, by the app while released (by any call), or by
              * CRIU's restore. If they cannot be read, the release's. */
+            /* The app's dups of the stand-in, as they are now: those the
+             * release moved to it, and any the app made while released
+             * (one it closed is gone). If they cannot be found, the
+             * release's. */
+            int *al, nal;
+            if (o->u.w.placeholder >= 0 && ux_fd_aliases(o->u.w.placeholder, o->u.w.efd, &al, &nal) == 0) {
+                free(o->u.w.alias);
+                o->u.w.alias = al;
+                o->u.w.n_alias = nal;
+            } else if (o->u.w.placeholder >= 0) {
+                ux_said_kcmp_file();
+            }
             struct ux_epreg *now;
-            int nn;
-            if (ux_epoll_entries(o->u.w.efd, &now, &nn) == 0) {
+            int nn, *nums = ux_efd_numbers(o->u.w.efd, o->u.w.alias, o->u.w.n_alias);
+            if (nums && ux_epoll_entries_of(nums, 1 + o->u.w.n_alias, &now, &nn) == 0) {
                 free(o->u.w.epr);
                 o->u.w.epr = now;
                 o->u.w.n_epr = nn;
@@ -1932,19 +2264,25 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
                 ux_ulog("epoll sets cannot be read (%s): watching worker event fd %d again as at the release",
                         strerror(errno), o->u.w.efd);
             }
+            free(nums);
             uint64_t wake = 1;
             if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &wake, sizeof(wake)) < 0) {}  /* wake a poll */
             o->u.w.real_efd = fd;
             if (fd != o->u.w.efd && dup2(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
+            for (int i = 0; s == UCS_OK && i < o->u.w.n_alias; i++)
+                if (o->u.w.alias[i] != fd && dup2(fd, o->u.w.alias[i]) < 0) s = UCS_ERR_IO_ERROR;
             if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
             o->u.w.placeholder = -1;
-            /* UCX keeps polling fd; the app polls efd: the same file now.
-             * The app's epoll sets watch it again (the signal after the
-             * rebuild then wakes them). */
-            if (s == UCS_OK) ux_epoll_add(o->u.w.efd, o->u.w.epr, o->u.w.n_epr);
+            /* UCX keeps polling fd; the app polls efd and its dups: the same
+             * file now. The app's epoll sets watch it again (the signal
+             * after the rebuild then wakes them). */
+            if (s == UCS_OK) ux_epoll_add(o->u.w.epr, o->u.w.n_epr);
             free(o->u.w.epr);
             o->u.w.epr = NULL;
             o->u.w.n_epr = 0;
+            free(o->u.w.alias);
+            o->u.w.alias = NULL;
+            o->u.w.n_alias = 0;
         }
     }
     return s;

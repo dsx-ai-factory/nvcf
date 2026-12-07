@@ -64,6 +64,14 @@ worker's control socket. It checks that
   * an app's epoll set on a worker's event fd wakes after a rebuild also
     when it was added by the raw epoll_ctl system call (as Go's runtime
     adds it), before the release or while released;
+  * the importer refuses also when its UCX call is a tail call (the return
+    address is its caller's, in the worker program), and a tail call inside
+    the plugin's own code names the plugin alone (the importer beside it
+    does not refuse);
+  * an epoll set watching a dup of a worker's event fd wakes after a
+    rebuild, and the dup is the new worker's file;
+  * a 320-byte packed rkey (UCX packs a key per memory domain) is unpacked
+    again at the remap, and a put and a get on it work;
   * a context made as NIXL 1.4.0's UCX backend makes it (a config read and
     changed key by key) and one made as Open MPI 5's pml/ucx makes it (with
     node_local_id, which UCX headers before 1.22 lack) are released and
@@ -149,6 +157,7 @@ static int ok(void *p, int kind)
     if (!o || o->magic != LIVE || o->kind != kind) { stub_uaf++; return 0; }
     return 1;
 }
+int stub_ok(void *p, int kind) { return ok(p, kind); }  /* for calls in a file of their own */
 static void rm(void *p)
 {
     struct o *o = p;
@@ -300,7 +309,22 @@ ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem
 }
 ucs_status_t ucp_mem_unmap(ucp_context_h x, ucp_mem_h m) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; rm(m); return UCS_OK; }
 ucs_status_t ucp_mem_query(const ucp_mem_h m, ucp_mem_attr_t *a) { (void)a; return ok(m, 4) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
-ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; *b = stamp(m); *n = sizeof(struct stamp); return UCS_OK; }
+/* A packed rkey is the stamp, then (stub_rkey_len set) bytes of the
+ * object's own up to that length, as UCX packs a key per memory domain. */
+int stub_rkey_len;
+ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n)
+{
+    if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM;
+    size_t len = stub_rkey_len > (int)sizeof(struct stamp) ? (size_t)stub_rkey_len : sizeof(struct stamp);
+    unsigned char *p = malloc(len);
+    void *s = stamp(m);
+    memcpy(p, s, sizeof(struct stamp));
+    free(s);
+    for (size_t i = sizeof(struct stamp); i < len; i++) p[i] = (unsigned char)(((struct o *)m)->serial * 31 + i);
+    *b = p;
+    *n = len;
+    return UCS_OK;
+}
 void ucp_rkey_buffer_release(void *b) { free(b); }
 ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h e, const void *b, ucp_rkey_h *k)
 {
@@ -363,7 +387,8 @@ static ucp_rkey_h rkey, rkey2;
 static void *held_req;
 static int efd = -1;
 static char buf[4096];
-static char cached_addr[64], cached_rkey[64];  /* as NIXL keeps them in its agent metadata */
+static int dupfd = -1;  /* the app's dup of the worker's event fd */
+static char cached_addr[64], cached_rkey[1024];  /* as NIXL keeps them in its agent metadata */
 static ucs_status_t am(void *a, const void *h, size_t hl, void *d, size_t l, const ucp_am_recv_param_t *p)
 { (void)a; (void)h; (void)hl; (void)d; (void)l; (void)p; return UCS_OK; }
 
@@ -443,6 +468,10 @@ int race_gate_open(void)
     ucp_worker_signal(w);
     return stub_signals != before;
 }
+
+/* As an engine's worker wrapper: optimized, it tail-calls UCX (from code
+ * in this same object). */
+__attribute__((noinline)) static unsigned progress_once(ucp_worker_h x) { return ucp_worker_progress(x); }
 
 static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
 {
@@ -618,6 +647,17 @@ int plugin(char c, char *out, size_t n)
         else if (!s) s = 100 + n;
     }
     else if (c == 'Z') { s = close(epfd); epfd = -1; }              /* the app closes its epoll set */
+    else if (c == 'Y') {                                            /* an epoll set watching a dup of the event fd */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        dupfd = dup(efd);
+        s = dupfd < 0 ? -1 : epoll_ctl(epfd, EPOLL_CTL_ADD, dupfd, &ev);
+    } else if (c == 'j') {                                          /* is the dup the live worker's event fd? */
+        extern int stub_efd;
+        s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, dupfd, stub_efd) != 0;
+    }
+    else if (c == '5') { extern int stub_rkey_len; stub_rkey_len = 320; }  /* rkeys pack to 320 bytes from now */
+    else if (c == '6') s = (int)progress_once(w);                  /* progress through the plugin's own wrapper */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
     else if (c == '=') {                                            /* the latest init was given what the first was */
         extern char stub_init[];
@@ -654,9 +694,11 @@ int main(int argc, char **argv)
     fflush(stdout);
     char c, out[64];
     while (scanf(" %c", &c) == 1) {
-        if (c == 'B' || c == 'U') {  /* that library makes a context; or is handed the plugin's worker, and uses it */
+        if (c == 'B' || c == 'U' || c == 'K' || c == 'L') {
+            /* that library makes a context; or is handed the plugin's worker, and uses it (K: its
+             * progress, a tail call; L: a fence, a call the library does not handle) */
             int (*make)(void) = (int (*)(void))dlsym(by, "opal_make");
-            int (*use)(void *) = (int (*)(void *))dlsym(by, "opal_use");
+            int (*use)(void *) = (int (*)(void *))dlsym(by, c == 'U' ? "opal_use" : c == 'K' ? "opal_progress" : "opal_fence");
             void *(*worker)(void) = (void *(*)(void))dlsym(pl, "plugin_worker");
             snprintf(out, sizeof(out), "%d", c == 'B' ? make() : use(worker()));
         } else plugin(c, out, sizeof(out));
@@ -787,7 +829,8 @@ void *ucp_disconnect_nb(void *e) { (void)e; return 0; }
 void ucp_ep_destroy(void *e) { (void)e; }
 void *ucp_ep_flush_nb(void *e, unsigned f, void *cb) { (void)e; (void)f; (void)cb; return 0; }
 void ucp_request_release(void *r) { (void)r; }
-int ucp_worker_fence(void *w) { (void)w; return 0; }
+int stub_ok(void *p, int kind);
+int ucp_worker_fence(void *w) { return stub_ok(w, 2) ? 0 : -1; }  /* on a destroyed worker: a use after free */
 void *ucp_worker_flush_nb(void *w, unsigned f, void *cb) { (void)w; (void)f; (void)cb; return 0; }
 int ucp_worker_get_address(void *w, void **a, unsigned long *n) { (void)w; (void)a; (void)n; return 0; }
 """
@@ -834,6 +877,10 @@ int opal_use(void *w)
     ucp_worker_progress(w);
     return ucp_worker_fence(w);
 }
+/* Handed a worker, as opal_use: optimized, the progress is a tail call
+ * (a jump), so UCX's caller looks like this function's caller. */
+unsigned opal_progress(void *w) { return ucp_worker_progress(w); }
+int opal_fence(void *w) { return ucp_worker_fence(w); }
 """
 
 # Needs libopal-x.so and calls nothing in it: what a plugin's own needed
@@ -980,6 +1027,22 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
         self.assertEqual(self.do("Z"), "0 live=1,1,0,1,0,0 uaf=0")  # a set the app closed is not added to again
         self.cycle()
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
+
+    def test_an_epoll_set_watching_a_dup_of_the_event_fd_wakes_after_a_rebuild(self):
+        # The app dup'ed the worker's event fd and put the dup in its epoll
+        # set. The dup is the app's number for the same file: after the
+        # rebuild it must be the new worker's file, and the set must wake.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "the dup is not the rebuilt worker's event fd")
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the epoll set on the dup missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
 
     def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
@@ -1281,6 +1344,19 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")
 
+    def test_a_long_packed_rkey_is_made_again_at_the_remap(self):
+        # UCX packs an rkey with a key per memory domain: with several NICs
+        # it is longer than 256 bytes (320 here). An rkey unpacked from it
+        # before the release is unpacked again from the peer's new key.
+        self.start()
+        self.assertEqual(self.do("5"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle()
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")  # endpoint and 320-byte rkey from cached metadata
+        self.cycle()
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0", "the 320-byte rkey was not made again")
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")
+
     def test_a_context_made_as_nixl_makes_it_is_released_and_rebuilt(self):
         self.released_and_rebuilt_as_made("1")
 
@@ -1319,6 +1395,42 @@ class UcxRelease(unittest.TestCase):
                               r"does not handle", rep)
         self.assertEqual(self.rdma_open(), 1)
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_importer_whose_ucx_call_is_a_tail_call_refuses(self):
+        # opal_progress ends in a jump to ucp_worker_progress (optimized), so
+        # the call's return address is in its caller (the worker program),
+        # not in libopal. The library must still count libopal as holding
+        # the worker: it can then call ucp_worker_fence, which goes straight
+        # to UCX, on a worker the release destroyed.
+        objdump = shutil.which("objdump")
+        if objdump:
+            dis = subprocess.run([objdump, "-d", "--no-show-raw-insn", os.path.join(self.tmp, "libopal-x.so")],
+                                 capture_output=True, text=True, check=True).stdout
+            body = dis.split("<opal_progress>:", 1)[1].split("\n\n", 1)[0]
+            self.assertRegex(body, r"jmp\s+\S+\s+<ucp_worker_progress@plt>", "the fixture's progress is not a tail call")
+            self.assertNotIn("call", body)
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("K"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        if rep.startswith("ok"):
+            rel = self.ctl("release")
+            self.fail("quiesce let the release go on (%s; %s); libopal's fence then: %s" % (rep, rel, self.do("L")))
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("L"), "0 live=1,1,1,1,1,0 uaf=0")  # its fence reaches a live worker
+
+    def test_a_tail_call_inside_the_plugin_does_not_refuse(self):
+        # NIXL's worker wrapper may end in a jump to ucp_worker_progress: the
+        # return address is then the plugin's own caller, in the plugin. That
+        # names the plugin alone, not every object importing the call (here
+        # libopal, which holds nothing).
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("6"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_an_importer_in_the_makers_needed_closure_refuses(self):
         # plugin-mid.so needs libmid-x.so, which needs libopal-x.so: the

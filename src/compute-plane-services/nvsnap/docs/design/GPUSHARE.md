@@ -642,6 +642,15 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   again. The tool exchanges lists between the pids it drives also when
   only UCX is in use (`ucx` verb). Processes restored as clones are not in
   their sources' exchange: their peers outside it keep the sources.
+  A packed rkey is kept up to 4 KiB to match a peer's map against (its
+  length is not given at the unpack; UCX packs a key per memory domain, 320
+  bytes and more with several NICs); a longer one stays dead.
+- **Worker event fd dups:** a dup the app made of a worker's event fd (by
+  any call) is the same file: at the release each dup moves to the
+  stand-in with the event fd, and at the rebuild to the new worker's file,
+  with the app's epoll entries on it. Dups are found with
+  `kcmp(KCMP_FILE)`; where a seccomp profile refuses `kcmp`, dups are not
+  found (logged once) and keep the old file, which nothing signals again.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.
@@ -658,6 +667,16 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     A call from outside every loaded object (generated code), more than 64
     holders, or a closure over 256 objects or 512 needed names checks every
     loaded object, as before.
+    The caller is told by the call's return address and the call
+    instruction before it. A function that ends in a jump to a `ucp_*` call
+    (a tail call, as optimized code does) leaves its own caller's return
+    address: the call before it then goes to that function, not to the
+    library, so the object holding that function is noted too when it
+    imports the call; a call through a register, or to an object that does
+    not import the call, notes every loaded object importing it (x86-64 and
+    arm64 call and PLT forms are read; on others every importer is noted).
+    Two tail calls in a row through an object that imports the call itself
+    name that object, not the last one.
     Residual risk, not checked: an object outside that set that is handed a
     handle (a callback argument, a pointer the holder exports, or a library
     the holder `dlopen`s rather than needs) and passes it only to calls the
