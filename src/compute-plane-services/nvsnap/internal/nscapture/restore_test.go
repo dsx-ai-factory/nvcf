@@ -6,6 +6,7 @@ package nscapture
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -441,5 +442,44 @@ func TestDriveRestoringWithEverySlotRestoredIsRestored(t *testing.T) {
 	}
 	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionRestored {
 		t.Fatalf("session %s", s.State)
+	}
+}
+
+// A driver's looks back off: while nothing advances, the wait doubles from
+// Poll up to MaxPoll; while another driver restores, it looks every
+// MaxPoll. Every placeholder's node drives, and each look reads the API.
+func TestDriveBacksOffItsLooks(t *testing.T) {
+	b, d, _, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	*pods = (*pods)[:2] // one slot not running: the driver waits
+	d.Poll, d.MaxPoll = time.Second, 8*time.Second
+	var slept []time.Duration
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.Sleep = func(_ context.Context, t time.Duration) error {
+		slept = append(slept, t)
+		if len(slept) == 6 {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	}
+	_, _, _ = d.Drive(ctx, "sr-new", b.rec)
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second, 8 * time.Second}
+	if fmt.Sprint(slept) != fmt.Sprint(want) {
+		t.Fatalf("waits %v, want %v", slept, want)
+	}
+
+	if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionRestoring); !moved || err != nil {
+		t.Fatalf("mark %v %v", moved, err)
+	}
+	slept = nil
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	_, _, _ = d.Drive(ctx, "sr-new", b.rec)
+	for _, s := range slept {
+		if s != 8*time.Second {
+			t.Fatalf("restoring: waits %v, want every 8s", slept)
+		}
 	}
 }

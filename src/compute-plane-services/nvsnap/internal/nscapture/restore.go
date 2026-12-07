@@ -44,7 +44,15 @@ type RestoreDriver struct {
 	Sessions *Sessions
 	Pods     func(ctx context.Context, ns string) ([]corev1.Pod, error)
 	Engine   RestoreEngine
-	Poll     time.Duration
+	// Poll is the first wait between looks while placeholders come up
+	// (default 5 s); it doubles while nothing advances, up to MaxPoll
+	// (default 6 Poll), which is also the wait between looks while
+	// another driver restores. Each look lists the namespace's pods and
+	// reads its session from the API: on every placeholder's node.
+	Poll    time.Duration
+	MaxPoll time.Duration
+	// Sleep waits d, or until ctx ends; nil is a timer.
+	Sleep func(ctx context.Context, d time.Duration) error
 	// Report, when set, is told what the restore waits on whenever a
 	// placeholder advances, and every ReportEvery (default a minute)
 	// otherwise.
@@ -63,6 +71,11 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 	if poll == 0 {
 		poll = 5 * time.Second
 	}
+	maxPoll := d.MaxPoll
+	if maxPoll == 0 {
+		maxPoll = 6 * poll
+	}
+	wait := poll
 	every := d.ReportEvery
 	if every == 0 {
 		every = time.Minute
@@ -107,10 +120,8 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 				}
 				continue
 			}
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(poll):
+			if err := d.sleep(ctx, maxPoll); err != nil {
+				return "", "", err
 			}
 			continue
 		default:
@@ -132,7 +143,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		// ReportEvery.
 		working := !advanced && prog.busy(pods, rec) && now.Sub(worked) >= every
 		if advanced || working {
-			worked = now
+			worked, wait = now, poll
 		}
 		if advanced || working || now.Sub(reported) >= every {
 			reported = now
@@ -163,11 +174,10 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			continue
 		}
 		if waiting != "" {
-			select {
-			case <-ctx.Done():
-				return "", "", ctx.Err()
-			case <-time.After(poll):
+			if err := d.sleep(ctx, wait); err != nil {
+				return "", "", err
 			}
+			wait = min(2*wait, maxPoll)
 			continue
 		}
 		moved, err := d.Sessions.Mark(ctx, ns, SessionPending, SessionRestoring)
@@ -187,6 +197,18 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
 		}
 		return OutcomeRestored, "", nil
+	}
+}
+
+func (d *RestoreDriver) sleep(ctx context.Context, t time.Duration) error {
+	if d.Sleep != nil {
+		return d.Sleep(ctx, t)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(t):
+		return nil
 	}
 }
 
