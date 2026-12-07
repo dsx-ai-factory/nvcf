@@ -381,8 +381,11 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
 | Batch size | twice the GPU members (at most 256), per edge pod | `verifyBatch` |
 
 - **Edge pods:** the pods the namespace's edge source selects, restored or
-  not. With no edge source, the restored pods; those without the API are
-  workers behind the ones that answered.
+  not, that are Ready with a pod IP. A replica that is not (starting, or
+  replaced after the restore) gets no traffic from its Service and is not
+  asked; with none Ready, nothing is decided until a later event. With no
+  edge source, the restored pods; those without the API are workers behind
+  the ones that answered.
 - **When:** at once when the checks hold; no fixed wait.
 - **Fail:** not served 3 min after the last restored pod became Ready
   (`restoredRequestDeadline`), decided by an attempt that started past it,
@@ -407,9 +410,12 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   and never answers, refuses, or resets is not serving, and fails.
 - **From:** the edge pod's own network namespace when it runs on the
   deciding agent's node; else the namespace's NVCF worker pod on that node
-  (the platform's own client of the edge); else, and when a dial from a pod
-  fails within 5 s, the agent's network. Never another member (etcd, NATS).
-  A namespace handle is released only once no dial runs in it.
+  (the platform's own client of the edge); else a pod the restore made on
+  that node, a GPU member first (a peer of the edge inside the namespace,
+  which a policy admitting only the namespace's pods lets through); else,
+  and when a dial from a pod fails within 5 s, the agent's network. Never a
+  member the restore did not make (etcd, NATS). A namespace handle is
+  released only once no dial runs in it.
 - **Edges that cannot be asked** are verified by every restored pod staying
   Ready for 6 min (`restoredReadyHeldFor`: longer than vLLM's 300 s step
   timeout, the only sign of a hang readiness gives), logged at Warn and
@@ -421,11 +427,23 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   | `auth` | answers 401 or 403 |
   | `no-generating-model` | lists models that all refuse both completion endpoints as a client error (embedding, reranking) |
 
-- **After a pass:** the capture is on probation for 10 min
-  (`probationUntil` in its record): a restore of it that fails then, its
-  engine dying included (restored-pod watch), fails the capture as a failed
-  verification would. The edge is asked again once, 5 min after the pass; a
-  restore that no longer serves then is failed the same way.
+- **After a pass:** the record names the restore that served
+  (`servedRestore`, `servedAt`), so an agent that restarts neither asks it
+  again nor fails it under the 20 min rule when a pod of it drops its
+  readiness later. The capture is on probation for 10 min (`probationUntil`):
+  a restore of it whose engine surely dies then (the restored-pod watch saw
+  its container restart or its restored tree's root end) fails the capture
+  as a failed verification would. Nothing else fails it outright. The edge
+  is asked again once, 5 min after the pass, as patiently as the verify asks
+  (at least two attempts, 3 min from the re-ask's start, at least 1 min);
+  a restore that still does not serve is failed like any failed restore: its
+  session's pods are deleted and the failure counts against the capture's
+  budget (3).
+- **Taken down, not failed:** before any failure is recorded, the agent
+  re-reads the namespace and the restore's pods. A namespace terminating, or
+  a pod of the restore or its session being deleted or gone (a scale-down
+  deletes ranks one by one, and a rank whose peer went first dies of it),
+  decides nothing.
 
 What it covers and does not:
 
@@ -440,7 +458,10 @@ samples every GPU member's inbound connections through its node's agent (the
 samples the capture already takes, `Conn.BytesReceived`). A member is reached
 when a connection from a pod of the namespace carried data between two
 samples. While a sampled member is not reached, more batches go through the
-edge pods that served, up to 256 completions per edge pod. The count is in
+edge pods that served: at most 3 more batches (a batch of 2M spread at
+random over M members misses one with probability under e^-2, all four
+under e^-8, 3 in 10,000; a member missed past that is not reached by
+spreading) and at most 256 completions per edge pod. The count is in
 the verify's summary line, `enginesReached=N/M` ("(k unknown)" when a
 member's connections could not be sampled). It does not gate: a worker whose
 requests arrive over NATS or RDMA, or on a connection opened before the

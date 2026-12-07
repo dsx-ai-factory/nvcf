@@ -198,7 +198,8 @@ func addFrontend(t *testing.T, kc *fake.Clientset, name string, port int) {
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe",
 			Ports:          []corev1.ContainerPort{{Name: "http", ContainerPort: int32(port)}},
 			ReadinessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health", Port: intstr.FromString("http")}}}}}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1"}}
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "127.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	worker := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils", Namespace: "fn"},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "utils",
 			Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}, {Name: "INFERENCE_SERVICE_NAME", Value: "frontend"}}}}},
@@ -276,70 +277,14 @@ func TestVerifySource(t *testing.T) {
 	etcd := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "etcd"}, Spec: corev1.PodSpec{NodeName: "n2", Containers: []corev1.Container{{Name: "etcd"}}}}
 	worker := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils"}, Spec: corev1.PodSpec{NodeName: "n2",
 		Containers: []corev1.Container{{Name: "utils", Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}}}}}}
-	if p, c := verifySource(edge, []corev1.Pod{etcd, worker}, "n1", cfg); p != edge || c != "fe" {
+	if p, c := verifySource(edge, []corev1.Pod{etcd, worker}, nil, "n1", cfg); p != edge || c != "fe" {
 		t.Errorf("edge on this node: from %v/%s, want the edge pod itself", p, c)
 	}
-	if p, c := verifySource(edge, []corev1.Pod{etcd, worker}, "n2", cfg); p == nil || p.Name != "utils" || c != "utils" {
+	if p, c := verifySource(edge, []corev1.Pod{etcd, worker}, nil, "n2", cfg); p == nil || p.Name != "utils" || c != "utils" {
 		t.Errorf("edge elsewhere: from %v/%s, want the worker pod", p, c)
 	}
-	if p, _ := verifySource(edge, []corev1.Pod{etcd}, "n2", cfg); p != nil {
+	if p, _ := verifySource(edge, []corev1.Pod{etcd}, nil, "n2", cfg); p != nil {
 		t.Errorf("no worker here: from %s, want the agent's network", p.Name)
-	}
-}
-
-// 8. A restore that served is asked again verifyReaskAfter later; one that
-// stopped serving then fails, and the capture, on probation, fails with
-// it.
-func TestConsiderVerify_ReaskFailureFailsTheCaptureOnProbation(t *testing.T) {
-	old := verifyReaskAfter
-	verifyReaskAfter = 50 * time.Millisecond
-	t.Cleanup(func() { verifyReaskAfter = old })
-	f := serving(oneModel)
-	var broken sync.Map
-	f.complete = func(string, string) (int, string) {
-		if _, b := broken.Load("x"); b {
-			return http.StatusInternalServerError, "engine gone"
-		}
-		return http.StatusOK, chatOK
-	}
-	c, kc, leader := verifyWith(t, f, time.Now())
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c.considerVerify(ctx, leader, restoredRef{container: "engine", group: "k1"})
-	d := groupRecord(t, kc)
-	if d["state"] != criuGroupStateComplete || d[groupProbationKey] == "" {
-		t.Fatalf("record = %v, want it verified and on probation", d)
-	}
-	broken.Store("x", true)
-	deadline := time.Now().Add(5 * time.Second)
-	for groupRecord(t, kc)["state"] != criuGroupStateRestoreFailed {
-		if time.Now().After(deadline) {
-			t.Fatalf("record = %v, want the capture failed by the re-ask", groupRecord(t, kc))
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if r := groupRecord(t, kc)["reason"]; !strings.Contains(r, "stopped serving") {
-		t.Errorf("reason %q, want the re-ask named", r)
-	}
-}
-
-// 8. A verified capture's failed restore fails it outright while it is on
-// probation, and counts against its budget after.
-func TestRecordFailure_Probation(t *testing.T) {
-	cause := errors.New("the restored engine is gone")
-	for _, tc := range []struct {
-		name  string
-		until time.Time
-		want  string
-	}{
-		{"on probation", time.Now().Add(time.Minute), criuGroupStateRestoreFailed},
-		{"past it", time.Now().Add(-time.Minute), criuGroupStateComplete},
-	} {
-		d := map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "c0",
-			groupProbationKey: tc.until.UTC().Format(time.RFC3339)}
-		if !recordFailure(d, "c0", true, cause) || d["state"] != tc.want {
-			t.Errorf("%s: record = %v, want state %s", tc.name, d, tc.want)
-		}
 	}
 }
 

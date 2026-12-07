@@ -48,7 +48,7 @@ func TestRestoreReady(t *testing.T) {
 		{"one gone, past the deadline: left to verify", []corev1.Pod{restoredPod("a", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, time.Time{}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ready, since, _, why := restoreReady(tc.pods, uids, now)
+			ready, since, _, why := restoreReady(tc.pods, uids, now, false)
 			if ready != tc.ready || !since.Equal(tc.since) || (tc.failsWith == "") != (why == "") || !strings.Contains(why, tc.failsWith) {
 				t.Errorf("restoreReady = %v, %v, %q; want %v, %v, %q", ready, since, why, tc.ready, tc.since, tc.failsWith)
 			}

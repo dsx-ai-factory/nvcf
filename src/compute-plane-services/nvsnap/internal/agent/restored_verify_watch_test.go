@@ -1,0 +1,495 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// What happens to a restore after it served: the re-ask, probation, the
+// served restore kept across an agent restart, a namespace being taken
+// down, and where the requests leave from.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// waitRecord polls the fixture's record until done holds of it, at most
+// within; it returns the record last read.
+func waitRecord(t *testing.T, kc *fake.Clientset, within time.Duration, done func(map[string]string) bool) map[string]string {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		d := groupRecord(t, kc)
+		if done(d) || time.Now().After(deadline) {
+			return d
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func promptsSent(f *fakeFrontend) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.prompts)
+}
+
+func shortReask(t *testing.T) {
+	t.Helper()
+	old := verifyReaskAfter
+	verifyReaskAfter = 50 * time.Millisecond
+	t.Cleanup(func() { verifyReaskAfter = old })
+}
+
+// reaskOutcome returns a channel told the outcome of c's re-asks.
+func reaskOutcome(c *criuAutoRestorer) chan string {
+	done := make(chan string, 4)
+	c.reasked = func(_, why string) { done <- why }
+	return done
+}
+
+// awaitReask waits for a re-ask's outcome.
+func awaitReask(t *testing.T, done chan string) string {
+	t.Helper()
+	select {
+	case why := <-done:
+		return why
+	case <-time.After(30 * time.Second):
+		t.Fatal("the re-ask never finished")
+		return ""
+	}
+}
+
+// B1. The frontend answers 503 for a while at the re-ask (its discovery
+// refreshing, a rolling restart of another replica): the re-ask keeps
+// asking as patiently as the verify does, so the blip neither fails the
+// restore nor counts against the capture.
+func TestReask_BlipIsRiddenOut(t *testing.T) {
+	shortReask(t)
+	f := serving(oneModel)
+	var blipUntil atomic.Int64
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" && time.Now().UnixNano() < blipUntil.Load() {
+			http.Error(w, "no instances", http.StatusServiceUnavailable)
+			return
+		}
+		f.ServeHTTP(w, r)
+	})
+	c, kc, leader := verifyWith(t, h, time.Now())
+	done := reaskOutcome(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.considerVerify(ctx, leader, restoredRef{container: "engine", group: "k1"})
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
+		t.Fatalf("verify: %v", d)
+	}
+	sent := promptsSent(f)
+	// Past the re-ask's first tries (backoff 5-10 ms): tens of attempts.
+	blipUntil.Store(time.Now().Add(verifyReaskAfter + 500*time.Millisecond).UnixNano())
+	if why := awaitReask(t, done); why != "" {
+		t.Errorf("the re-ask failed the restore over a blip: %s", why)
+	}
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupRestoreFailuresKey] != "" {
+		t.Fatalf("record = %v: a frontend blip at the re-ask failed a restore that served", d)
+	}
+	if promptsSent(f) < sent+2*verifyBatch(2) {
+		t.Fatalf("the re-ask sent no batch past the blip")
+	}
+}
+
+// B1. A restore that stopped serving at the re-ask, past the verify's
+// whole patience, fails like any failed restore: it counts against the
+// capture's budget and does not fail the capture outright, probation or
+// not.
+func TestReask_FailureCountsAgainstTheBudget(t *testing.T) {
+	shortReask(t)
+	oldD := restoredRequestDeadline
+	restoredRequestDeadline = 200 * time.Millisecond
+	t.Cleanup(func() { restoredRequestDeadline = oldD })
+	f := serving(oneModel)
+	var broken atomic.Bool
+	f.complete = func(string, string) (int, string) {
+		if broken.Load() {
+			return http.StatusInternalServerError, "engine gone"
+		}
+		return http.StatusOK, chatOK
+	}
+	c, kc, leader := verifyWith(t, f, time.Now())
+	done := reaskOutcome(c)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c.considerVerify(ctx, leader, restoredRef{container: "engine", group: "k1"})
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupProbationKey] == "" {
+		t.Fatalf("record = %v, want it verified and on probation", d)
+	}
+	broken.Store(true)
+	if why := awaitReask(t, done); why == "" {
+		t.Fatal("the re-ask found a restore answering 500 serving")
+	}
+	d := groupRecord(t, kc)
+	if d["state"] != criuGroupStateComplete || d[groupRestoreFailuresKey] != "1" {
+		t.Fatalf("record = %v, want the capture kept with one failed restore counted", d)
+	}
+	if r := d[groupLastRestoreFailureKey]; !strings.Contains(r, "stopped serving") {
+		t.Errorf("last failure %q, want the re-ask named", r)
+	}
+}
+
+// B1. On probation only an engine's sure death fails the capture
+// outright; any other failed restore counts against its budget. Past
+// probation both count.
+func TestRecordFailure_ProbationIsForEngineDeathOnly(t *testing.T) {
+	plain := errors.New("the restored engine stopped serving: 500")
+	died := restoredGoneCause("container main restarted after the restore", true)
+	for _, tc := range []struct {
+		name  string
+		until time.Time
+		cause error
+		want  string
+		fails string
+	}{
+		{"died on probation", time.Now().Add(time.Minute), died, criuGroupStateRestoreFailed, ""},
+		{"requests on probation", time.Now().Add(time.Minute), plain, criuGroupStateComplete, "1"},
+		{"died past it", time.Now().Add(-time.Minute), died, criuGroupStateComplete, "1"},
+		{"requests past it", time.Now().Add(-time.Minute), plain, criuGroupStateComplete, "1"},
+	} {
+		d := map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "c0",
+			groupProbationKey: tc.until.UTC().Format(time.RFC3339)}
+		if !recordFailure(d, "c0", true, tc.cause) || d["state"] != tc.want || d[groupRestoreFailuresKey] != tc.fails {
+			t.Errorf("%s: record = %v, want state %s with %q failures", tc.name, d, tc.want, tc.fails)
+		}
+	}
+}
+
+// B1. The watch's cause is an engine death only when it is sure.
+func TestRestoredGoneCause(t *testing.T) {
+	if c := restoredGoneCause("container main restarted after the restore", true); !engineDied(c) {
+		t.Errorf("a sure death %v is not marked one", c)
+	}
+	if c := restoredGoneCause("only the placeholder's shell runs", false); engineDied(c) {
+		t.Errorf("an unsure one %v is marked a death", c)
+	}
+	if c := restoredGoneCause("x", true); c.Error() != "the restored engine is gone: x" {
+		t.Errorf("cause %q", c)
+	}
+}
+
+// B2. An edge replica that is not Ready (still starting, no IP yet), and
+// that the restore did not make, is not asked: the re-ask passes through
+// the Ready ones.
+func TestReask_StartingEdgeReplicaIsNotAsked(t *testing.T) {
+	shortReask(t)
+	f := serving(oneModel)
+	c, kc, leader := verifyWith(t, f, time.Now())
+	done := reaskOutcome(c)
+	ctx := context.Background()
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		p, _ := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if p.Labels == nil {
+			p.Labels = map[string]string{}
+		}
+		p.Labels["app"] = "frontend"
+		if _, err := kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "utils", Namespace: "fn"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "utils",
+			Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i"}, {Name: "INFERENCE_SERVICE_NAME", Value: "frontend"}}}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, &worker, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	svc := corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "frontend", Namespace: "fn"},
+		Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}}}
+	if _, err := kc.CoreV1().Services("fn").Create(ctx, &svc, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	c.considerVerify(cctx, leader, restoredRef{container: "engine", group: "k1"})
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
+		t.Fatalf("verify: %v", d)
+	}
+	nu := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-new", Namespace: "fn", UID: "uid-new", Labels: map[string]string{"app": "frontend"}},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Ports: []corev1.ContainerPort{{ContainerPort: 8000}}}}},
+		Status: corev1.PodStatus{Phase: corev1.PodPending}}
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, &nu, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if why := awaitReask(t, done); why != "" {
+		t.Errorf("the re-ask failed the restore: %s", why)
+	}
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupRestoreFailuresKey] != "" {
+		t.Fatalf("record = %v: a starting edge replica the restore did not make failed it", d)
+	}
+}
+
+// B2. With no edge pod Ready, nothing is decided: the restore is not
+// failed for a frontend that has not started, however long its own pods
+// have been Ready.
+func TestConsiderVerify_NoReadyEdgeDecidesNothing(t *testing.T) {
+	fastVerify(t)
+	long := time.Now().Add(-25 * time.Minute)
+	c, kc, leader := verifyFixture(t, long, long)
+	addFrontend(t, kc, "frontend-0", 8000)
+	ctx := context.Background()
+	fe, err := kc.CoreV1().Pods("fn").Get(ctx, "frontend-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fe.Status.PodIP, fe.Status.Conditions = "", nil // starting: no IP, not Ready
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, fe, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	considerOnce(c, leader, 10*time.Second)
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateVerifying {
+		t.Fatalf("record = %v, want it still being verified", d)
+	}
+}
+
+// B3. A pod of a restore that served may drop its readiness later (a
+// probe blip) without that being read as "never Ready".
+func TestRestoreReady_ServedRestoreBlipIsNoFailure(t *testing.T) {
+	now := time.Now()
+	a := restoredPod("a", now.Add(-30*time.Minute), now.Add(-29*time.Minute))
+	b := restoredPod("b", now.Add(-30*time.Minute), time.Time{})
+	if _, _, _, why := restoreReady([]corev1.Pod{a, b}, []types.UID{"a", "b"}, now, true); why != "" {
+		t.Errorf("a readiness blip of a restore that served is a failure: %s", why)
+	}
+	if _, _, _, why := restoreReady([]corev1.Pod{a, b}, []types.UID{"a", "b"}, now, false); why == "" {
+		t.Error("a pod never Ready 30 min after its restore is no failure")
+	}
+}
+
+// B3. The verify records on the record which restore served, so an agent
+// that restarts (its memory gone) does not fail it later.
+func TestConsiderVerify_RecordsTheServedRestore(t *testing.T) {
+	c, kc, leader := verifyWith(t, serving(oneModel), time.Now())
+	considerOnce(c, leader, 10*time.Second)
+	d := groupRecord(t, kc)
+	if d["state"] != criuGroupStateComplete || d[groupServedRestoreKey] != d[groupRestoredPodsKey] {
+		t.Fatalf("record = %v, want the served restore recorded", d)
+	}
+	if _, err := time.Parse(time.RFC3339, d[groupServedAtKey]); err != nil {
+		t.Errorf("servedAt %q: %v", d[groupServedAtKey], err)
+	}
+}
+
+// B3. A namespace restore of a verified capture that served, read by an
+// agent that restarted since, whose pod is now not Ready and was restored
+// long ago: not failed, not asked again.
+func TestNamespaceRestoreServedBeforeARestartIsKept(t *testing.T) {
+	key := nscapture.RecordKeyPrefix + "served"
+	restored := time.Now().Add(-restoredServeDeadline - 10*time.Minute)
+	r := restoredPod("p0", restored, time.Time{})
+	r.Namespace = "fn"
+	r.Annotations[nscapture.SessionAnnotation] = key
+	r.Annotations[webhook.CRIUGroupAnnotation] = key
+	r.Status.Phase = corev1.PodRunning
+	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": nscapture.StateComplete, groupRestoredPodsKey: "p0/main",
+			groupServedRestoreKey: "p0/main", groupServedAtKey: restored.Add(time.Minute).UTC().Format(time.RFC3339)}}
+	kc := fake.NewSimpleClientset(&r, rec)
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	a.criuRestorer().considerVerify(context.Background(), &r, restoredRef{container: "main", group: key})
+	if left := remainingPods(t, kc); len(left) != 1 {
+		t.Fatalf("pods left = %v; a restore that served was ended", left)
+	}
+	// Another restore's served mark is not this one's.
+	rec2 := rec.DeepCopy()
+	rec2.Data[groupServedRestoreKey] = "other/main"
+	kc2 := fake.NewSimpleClientset(r.DeepCopy(), rec2)
+	b := &Agent{kubeClient: kc2, log: logrus.New()}
+	b.config.CheckpointDir = t.TempDir()
+	b.criuRestorer().considerVerify(context.Background(), &r, restoredRef{container: "main", group: key})
+	if left := remainingPods(t, kc2); len(left) != 0 {
+		t.Fatalf("pods left = %v; a restore that never served must end", left)
+	}
+}
+
+// B4. A rank whose peer is being deleted (a scale-down) dies with it: no
+// failure is recorded and nothing is deleted.
+func TestFailRestored_PeerBeingDeletedDecidesNothing(t *testing.T) {
+	c, kc, leader := verifyFixture(t, time.Now(), time.Now())
+	ctx := context.Background()
+	peer, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	peer.DeletionTimestamp = &now
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, peer, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.failRestored(ctx, leader, restoredRef{container: "engine", group: "k1"},
+		restoredGoneCause("container engine restarted after the restore", true))
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateVerifying || d["reason"] != "" {
+		t.Fatalf("record = %v: a scale-down recorded a failure", d)
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); err != nil {
+		t.Errorf("the rank was deleted: %v", err)
+	}
+}
+
+// B4. A namespace being deleted decides nothing either; one that is not
+// still records the failure.
+func TestFailRestored_NamespaceTerminatingDecidesNothing(t *testing.T) {
+	for _, terminating := range []bool{true, false} {
+		c, kc, leader := verifyFixture(t, time.Now(), time.Now())
+		ctx := context.Background()
+		ns, err := kc.CoreV1().Namespaces().Get(ctx, "fn", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if terminating {
+			ns.Status.Phase = corev1.NamespaceTerminating
+			if _, err := kc.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c.failRestored(ctx, leader, restoredRef{container: "engine", group: "k1"},
+			restoredGoneCause("container engine restarted after the restore", true))
+		d := groupRecord(t, kc)
+		if terminating && d["state"] != criuGroupStateVerifying {
+			t.Errorf("terminating: record = %v, want nothing recorded", d)
+		}
+		if !terminating && d["state"] != criuGroupStateRestoreFailed {
+			t.Errorf("live: record = %v, want the failure recorded", d)
+		}
+	}
+}
+
+// B5. An edge pod on another node, no NVCF worker pod here: the requests
+// leave from a restored member here (a GPU member first), not the host.
+func TestVerifySource_RestoredMemberBeforeTheHost(t *testing.T) {
+	cfg := nscapture.DefaultConfig()
+	edge := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fe"}, Spec: corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "fe"}}}}
+	cpu := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "router", UID: "r"}, Spec: corev1.PodSpec{NodeName: "n2", Containers: []corev1.Container{{Name: "router"}}}}
+	gpu := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode", UID: "d"}, Spec: corev1.PodSpec{NodeName: "n2", Containers: []corev1.Container{{Name: "engine",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}}}}}}
+	other := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "etcd", UID: "e"}, Spec: corev1.PodSpec{NodeName: "n2", Containers: []corev1.Container{{Name: "etcd"}}}}
+	pods := []corev1.Pod{other, cpu, gpu}
+	if p, c := verifySource(edge, pods, []types.UID{"r", "d"}, "n2", cfg); p == nil || p.Name != "decode" || c != "engine" {
+		t.Errorf("from %v/%s, want the restored GPU member", p, c)
+	}
+	if p, _ := verifySource(edge, pods, []types.UID{"r"}, "n2", cfg); p == nil || p.Name != "router" {
+		t.Errorf("from %v, want the restored member", p)
+	}
+	if p, _ := verifySource(edge, pods, nil, "n2", cfg); p != nil {
+		t.Errorf("from %s, want the agent's network (no restored member here)", p.Name)
+	}
+}
+
+// B6. A member never seen reached stops the extra rounds at
+// verifyReachRounds.
+func TestConsiderVerify_EngineReachRoundsAreCapped(t *testing.T) {
+	f := serving(oneModel)
+	c, _, leader := verifyWith(t, f, time.Now())
+	c.engineConns = func(context.Context, *corev1.Pod) ([]nscapture.Conn, error) { return nil, nil }
+	considerOnce(c, leader, 10*time.Second)
+	const rounds = 3 // P(a member missed by 1+3 batches) < e^-8
+	if verifyReachRounds != rounds {
+		t.Errorf("verifyReachRounds = %d, want %d", verifyReachRounds, rounds)
+	}
+	batch := verifyBatch(2)
+	if n, max := promptsSent(f), 2*batch*(1+rounds); n > max {
+		t.Errorf("%d completions, want at most %d (the batch and %d more rounds through each of 2 edge pods)", n, max, rounds)
+	}
+}
+
+// B6. Memo entries of a record never revisited go once they are older
+// than a record lives.
+func TestSweepVerifyMemo(t *testing.T) {
+	c := &criuAutoRestorer{}
+	now := time.Now()
+	c.servedRestores.Store("served|k1|a", serveVerdict{at: now.Add(-idleRecordAge - time.Hour)})
+	c.servedRestores.Store("reask|k2|a", serveVerdict{at: now.Add(-idleRecordAge - time.Hour)})
+	c.servedRestores.Store("served|k3|a", serveVerdict{at: now.Add(-time.Hour)})
+	c.sweepVerifyMemo(now)
+	var left []string
+	c.servedRestores.Range(func(k, _ any) bool { left = append(left, k.(string)); return true })
+	if len(left) != 1 || left[0] != "served|k3|a" {
+		t.Errorf("left %v, want only served|k3|a", left)
+	}
+}
+
+// B6. The real frontend pod (a Dynamo frontend with a readiness helper
+// container): its ports are asked in apiPorts' order; the helper's port
+// answers /v1/models with 404 and the API is found on the frontend's.
+func TestCheckEdgePod_RealFrontendFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "webhook", "testdata", "realpods", "frontend.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p corev1.Pod
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	ports := apiPorts(&p)
+	if len(ports) != 2 || ports[0] != 8000 || ports[1] != 8001 {
+		t.Fatalf("apiPorts = %v, want [8000 8001] (the frontend's own probes first, then the helper's)", ports)
+	}
+	helper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer helper.Close()
+	fe := httptest.NewServer(serving(oneModel))
+	defer fe.Close()
+	var mu sync.Mutex
+	var asked []int
+	byPort := map[int]string{8001: helper.Listener.Addr().String(), 8000: fe.Listener.Addr().String()}
+	for _, order := range [][]int{{8000, 8001}, {8001, 8000}} {
+		asked = nil
+		hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, _ := net.SplitHostPort(addr)
+			n, _ := strconv.Atoi(port)
+			mu.Lock()
+			asked = append(asked, n)
+			mu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, network, byPort[n])
+		}}}
+		q := p.DeepCopy()
+		q.Status.PodIP = "127.0.0.1"
+		if order[0] == 8001 {
+			// The helper's port first: the order a placeholder that lost
+			// the frontend's probes would give.
+			q.Spec.Containers[0], q.Spec.Containers[1] = q.Spec.Containers[1], q.Spec.Containers[0]
+		}
+		v, why, use, n := checkEdgePod(context.Background(), hc, q, 2)
+		if v != edgeServed || n != 2 || use.base != "http://127.0.0.1:8000" {
+			t.Errorf("order %v: verdict %v (%s), base %q, %d sent; want served through 8000", order, v, why, use.base, n)
+		}
+		if len(asked) == 0 || asked[0] != order[0] {
+			t.Errorf("order %v: asked %v", order, asked)
+		}
+		if use.release != nil {
+			use.release()
+		}
+	}
+}

@@ -144,7 +144,10 @@ func TestConsiderVerify_ServingVerifiesAtOnce(t *testing.T) {
 	}
 }
 
-// A served restore is not asked again on its next event.
+// A served restore is not asked again on its next event; a failure
+// recorded after it served (its engine died, a re-ask failed) is not
+// cleared by that event: the record names the restore that served, and
+// only a restore found serving anew clears failures.
 func TestConsiderVerify_ServedRestoreIsNotAskedAgain(t *testing.T) {
 	f := serving(oneModel)
 	c, kc, leader := verifyWith(t, f, time.Now())
@@ -156,8 +159,9 @@ func TestConsiderVerify_ServedRestoreIsNotAskedAgain(t *testing.T) {
 	if len(f.prompts) != sent {
 		t.Errorf("%d more completions on the second event, want none", len(f.prompts)-sent)
 	}
-	if d := groupRecord(t, kc); d[groupRestoreFailuresKey] != "" {
-		t.Errorf("record = %v, want the failures cleared again from the memo", d)
+	d := groupRecord(t, kc)
+	if d[groupServedRestoreKey] != d[groupRestoredPodsKey] || d[groupRestoreFailuresKey] != "1" {
+		t.Errorf("record = %v, want the served restore recorded and the later failure kept", d)
 	}
 }
 
@@ -392,7 +396,9 @@ func TestRestoredWatch_VerifiesByRequests(t *testing.T) {
 	c, kc, leader := verifyWith(t, f, time.Now())
 	c.a.runtime = pidRuntime{pid: 0} // no container to probe: the engine is not found gone
 	leader.Annotations[webhook.CRIUGroupOrdinalAnnotation], leader.Annotations[webhook.CRIUGroupSizeAnnotation] = "0", "2"
-	c.considerRestored(context.Background(), leader)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel() // ends the re-ask the pass starts
+	c.considerRestored(ctx, leader)
 	deadline := time.Now().Add(5 * time.Second)
 	for groupRecord(t, kc)["state"] != criuGroupStateComplete {
 		if time.Now().After(deadline) {

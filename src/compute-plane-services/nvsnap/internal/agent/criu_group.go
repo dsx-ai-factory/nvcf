@@ -2182,14 +2182,15 @@ func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id stri
 // recordFailure records on group record d a restore of checkpoint id that
 // failed (restoreFailed) or did not get to run. A restore that failed ends
 // a capture being verified, and a verified one once it has failed
-// criuGroupMaxRestoreFailures times since a restore of it last served. A
-// record of another capture is left as it is.
+// criuGroupMaxRestoreFailures times since a restore of it last served, or
+// at once when its engine surely died while the capture is on probation
+// (onProbation). A record of another capture is left as it is.
 func recordFailure(d map[string]string, id string, restoreFailed bool, cause error) bool {
 	if !recordUsable(d) || !recordOf(d, id) {
 		return false
 	}
 	if restoreFailed {
-		if d["state"] == criuGroupStateComplete && !onProbation(d, time.Now()) {
+		if d["state"] == criuGroupStateComplete && !(engineDied(cause) && onProbation(d, time.Now())) {
 			n, _ := strconv.Atoi(d[groupRestoreFailuresKey])
 			if n+1 < criuGroupMaxRestoreFailures {
 				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
@@ -2357,8 +2358,9 @@ func (c *criuAutoRestorer) groupServiceAddrs(ctx context.Context, key string) st
 }
 
 // onProbation reports whether verified capture d is still on probation at
-// now (groupProbationKey): a restore of it that fails then fails it, as
-// one that failed its verification.
+// now (groupProbationKey): a restore of it whose engine surely dies then
+// (engineDied) fails it, as one that failed its verification. Any other
+// failed restore counts against its budget, on probation or not.
 func onProbation(d map[string]string, now time.Time) bool {
 	t, err := time.Parse(time.RFC3339, d[groupProbationKey])
 	return err == nil && now.Before(t)

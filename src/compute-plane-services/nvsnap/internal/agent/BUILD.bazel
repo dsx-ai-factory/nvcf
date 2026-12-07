@@ -332,6 +332,7 @@ go_test(
         "restored_stacks_test.go",
         "restored_tree_exited_test.go",
         "restored_verify_test.go",
+        "restored_verify_watch_test.go",
         "restored_watch_test.go",
         "restoreoverlay_http_test.go",
         "restoreoverlay_integration_test.go",
@@ -364,6 +365,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/rootfsonly:go_srcs",
         "//src/compute-plane-services/nvsnap/internal/tenant:go_srcs",
         "//src/compute-plane-services/nvsnap/internal/webhook:go_srcs",
+        "//src/compute-plane-services/nvsnap/internal/webhook:testdata/realpods/frontend.json",
     ],  # keep
     embed = [":agent"],
     deps = [

@@ -114,14 +114,18 @@ type criuAutoRestorer struct {
 	// could not be told this many times in a row (criu_group.go).
 	companionFailures sync.Map
 	// servedRestores: "served|<record>|<restored pods>" -> how that
-	// restore was found serving, so it is not asked again; and
-	// "noapi|..." -> its readiness-only verification was logged
-	// (restored_verify.go).
+	// restore was found serving, so it is not asked again;
+	// "noapi|..." -> its readiness-only verification was logged;
+	// "reask|..." -> it is asked again (restored_verify.go). Every value
+	// is a serveVerdict, its at when it was stored (sweepVerifyMemo).
 	servedRestores sync.Map
 	// engineConns samples a pod's inbound connections for the verify's
 	// engine reach; nil: through its node's agent (podInboundConns).
 	engineConns func(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error)
-	watchStart  time.Time
+	// reasked, when set (tests), is told each re-ask's outcome: why the
+	// restore stopped serving, or "".
+	reasked    func(key, why string)
+	watchStart time.Time
 
 	mu        sync.Mutex
 	blocked   map[string]bool

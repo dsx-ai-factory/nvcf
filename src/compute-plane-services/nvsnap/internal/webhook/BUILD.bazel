@@ -142,6 +142,12 @@ go_test(
 )
 
 # Sources read by internal/agent's TestAgentRBACCoversItsClientCalls.
+# A real pod fixture other packages' tests read (the agent's verify).
+exports_files(
+    ["testdata/realpods/frontend.json"],
+    visibility = ["//src/compute-plane-services/nvsnap/internal/agent:__pkg__"],
+)
+
 filegroup(
     name = "go_srcs",
     srcs = glob(

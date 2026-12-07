@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -110,7 +112,7 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 			}
 		}
 		c.goneSince.Delete(pod.UID)
-		c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine is gone: %s", reason))
+		c.failRestored(ctx, pod, ref, restoredGoneCause(reason, sure))
 	}()
 }
 
@@ -190,6 +192,11 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		c.disposeFailedRestored(ctx, pod, ref, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": ref.checkpoint}))
 		return
 	}
+	if down, err := c.restoreWindingDown(ctx, pod, ref.group); err != nil || down {
+		c.a.log.WithError(err).WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group, "cause": cause.Error()}).
+			Info("CRIU restore: the restore is being taken down (a pod of it or its namespace is being deleted) or cannot be read; no failure is recorded")
+		return
+	}
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
 	if strings.HasPrefix(ref.group, nscapture.RecordKeyPrefix) {
 		c.endNamespaceRestore(ctx, pod, ref.group, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group}))
@@ -243,4 +250,78 @@ func (c *criuAutoRestorer) disposeFailedRestored(ctx context.Context, pod *corev
 	// Dropped after: an agent that stops before the pod is marked or gone
 	// finds the record, and the dead engine, again.
 	c.dropRestoreRecord(pod.UID)
+}
+
+// engineDiedError is the cause of a restore failed because its restored
+// engine surely died (its container restarted, or the restored tree's
+// root ended): the one failure that fails a capture on probation
+// (recordFailure). A request that went unanswered is not one.
+type engineDiedError struct{ error }
+
+func (e engineDiedError) Unwrap() error { return e.error }
+
+// engineDied reports whether cause is a restored engine's sure death.
+func engineDied(cause error) bool {
+	var e engineDiedError
+	return errors.As(cause, &e)
+}
+
+// restoredGoneCause is the failure of a restore whose engine the watch
+// found gone for reason.
+func restoredGoneCause(reason string, sure bool) error {
+	err := fmt.Errorf("the restored engine is gone: %s", reason)
+	if sure {
+		return engineDiedError{err}
+	}
+	return err
+}
+
+// restoreWindingDown reports whether the restore pod is of (record key,
+// "" for a lone restore) is being taken down rather than failing: its
+// namespace terminating, or the pod, a pod of its session or group, or a
+// pod its restore made (the record's restored pods, when they include
+// pod) being deleted or gone. A scale-down deletes the ranks of an
+// instance one by one; a rank whose peer went first dies of it, which
+// says nothing of the capture. An error: the pods or the namespace could
+// not be read, and nothing is decided now.
+func (c *criuAutoRestorer) restoreWindingDown(ctx context.Context, pod *corev1.Pod, key string) (bool, error) {
+	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, pod.Namespace, metav1.GetOptions{})
+	switch {
+	case err == nil && (ns.DeletionTimestamp != nil || ns.Status.Phase == corev1.NamespaceTerminating):
+		return true, nil
+	case err != nil && !apierrors.IsNotFound(err):
+		return false, err
+	}
+	pods, err := c.a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	byUID := make(map[types.UID]*corev1.Pod, len(pods.Items))
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		byUID[p.UID] = p
+		if p.DeletionTimestamp == nil {
+			continue
+		}
+		if p.UID == pod.UID || (key != "" && (p.Annotations[nscapture.SessionAnnotation] == key || p.Annotations[webhook.CRIUGroupAnnotation] == key)) {
+			return true, nil
+		}
+	}
+	if key == "" {
+		return false, nil
+	}
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		return false, nil // no record to read the restore's pods from: the failure path decides
+	}
+	pinned := restoredPodUIDs(cm.Data[groupRestoredPodsKey])
+	if !slices.Contains(pinned, pod.UID) {
+		return false, nil
+	}
+	for _, u := range pinned {
+		if p := byUID[u]; p == nil || p.DeletionTimestamp != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
