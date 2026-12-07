@@ -84,7 +84,7 @@ static void alloc(int i)
 static void import_self(void)
 {
     CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-        .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 },
+        .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 },
         .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
     CUmemGenericAllocationHandle h, h2;
     CUdeviceptr va;
@@ -93,8 +93,8 @@ static void import_self(void)
     CK(cuMemCreate(&h, SIZE, &p, 0));
     CK(cuMemAddressReserve(&va, SIZE, 0, 0, 0));  /* the exporter's own mapping */
     CK(cuMemMap(va, SIZE, 0, h, 0));
-    CUmemAccessDesc a0 = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
-    CUmemAccessDesc a1 = { { CU_MEM_LOCATION_TYPE_DEVICE, 1 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a0 = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a1 = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 1 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemSetAccess(va, SIZE, &a0, 1));
     CK(cuMemExportToShareableHandle(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
     CK(cuMemImportFromShareableHandle(&h2, (void *)(uintptr_t)fd, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));

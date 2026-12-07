@@ -459,7 +459,7 @@ func runService(cfg config.Config) error {
 	// =======================================================
 
 	// K8s event/OTLP receiver endpoint (with gzip decompression support)
-	wrapper, err := gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
+	wrapper, err := newK8sEventsCompressionWrapper()
 	if err != nil {
 		logger.Error("failed to wrap k8s events receiver handler with gzip decompression", zap.Error(err))
 		os.Exit(1)
@@ -576,4 +576,11 @@ func runService(cfg config.Config) error {
 	}
 
 	return nil
+}
+
+// newK8sEventsCompressionWrapper decompresses gzip request bodies and
+// compresses responses with the gzhttp defaults: zstd or gzip, preferring
+// zstd when the client accepts both.
+func newK8sEventsCompressionWrapper() (func(http.Handler) http.HandlerFunc, error) {
+	return gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
 }

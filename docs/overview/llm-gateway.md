@@ -513,12 +513,15 @@ gateway records these failures as 502.
 
 The gateway preserves `anthropic-version`, all `anthropic-beta` values,
 `Content-Type`, `Accept`, `User-Agent`, and W3C trace headers. NVCF sets
-`X-Request-Id` from its request context and sends it to the backend. Every
-Messages response, including gateway errors, carries the same ID in the
-Anthropic `request-id` header, which Anthropic SDKs report as the request ID.
-NVCF replaces any `request-id` or `X-Request-Id` the backend returns. Error
-bodies also include it as `request_id`, including backend error bodies, where
-it replaces any backend value. Use this ID to find the request in gateway logs.
+`X-Request-Id` from its request context and sends it to the backend. The
+gateways check only the first `X-Request-Id` header value and preserve it only
+when it contains 1 to 128 ASCII letters, digits, or `.`, `_`, `:`, and `-`;
+otherwise they generate a UUID. Every Messages response, including gateway
+errors, carries the same ID in the Anthropic `request-id` header, which
+Anthropic SDKs report as the request ID. NVCF replaces any `request-id` or
+`X-Request-Id` the backend returns. Error bodies also include it as
+`request_id`, including backend error bodies, where it replaces any backend
+value. Use this ID to find the request in gateway logs.
 The gateway requests identity response encoding so usage can be observed without decoding or changing the
 response. Send the NVCF API key in
 `Authorization: Bearer` or in `x-api-key`, the Anthropic SDK default. When a
@@ -704,11 +707,19 @@ The gateway chooses the sticky routing key in this order:
 
 For Responses API follow-up calls, `previous_response_id` does not override the sticky routing key. Continue sending `prompt_cache_key`, `conversation.id`, or the returned `x-multi-turn-session-id` header when the next request needs the same backend affinity.
 
-The gateway accepts a nonempty `prompt_cache_key` of up to 256 bytes without
-control characters. An empty value is ignored. The gateway preserves the raw
-value in the upstream request body and returns it in
-`x-multi-turn-session-id`. The gateway derives a SHA-256 value for the
-internal `x-cache-affinity-key` header. Clients must not send
+The gateway trims leading and trailing Unicode whitespace from
+`prompt_cache_key`, `conversation.id`, `x-multi-turn-session-id`, and
+`x-claude-code-session-id`.
+A value that is empty after the trim is ignored. The gateway accepts a
+session ID of up to 256 bytes without control characters. The gateway
+preserves the raw value in the upstream request body and returns the trimmed
+value in `x-multi-turn-session-id`.
+
+The gateway derives a SHA-256 value from the session ID for the internal
+`x-cache-affinity-key` header. A session ID in a form that the gateway derives,
+`mt:v1:payload:<hex>` or `mt:v1:session:<hex>` with 64 lowercase hex digits,
+is used unchanged, so a returned ID keeps its affinity when the client resends
+it in the header or in a body field. Clients must not send
 `x-cache-affinity-key`.
 
 ```mermaid
@@ -720,11 +731,11 @@ sequenceDiagram
 
     Client->>Gateway: Chat request with raw prompt_cache_key
     Note over Gateway: Validate key and derive SHA-256 affinity value
-    Gateway->>Router: Chat JSON and hashed X-Cache-Affinity-Key
+    Gateway->>Router: Chat JSON and derived X-Cache-Affinity-Key
     Router->>Backend: Chat JSON with raw prompt_cache_key
     Backend-->>Router: Completion response
     Router-->>Gateway: Completion response
-    Gateway-->>Client: Response and raw x-multi-turn-session-id
+    Gateway-->>Client: Response and trimmed x-multi-turn-session-id
 ```
 
 Sticky routing only affects backend selection when the LLM request router is

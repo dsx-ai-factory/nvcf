@@ -219,6 +219,9 @@ nvct:
     registry-credential-cache:
       ttl: PT5M
       max-size: 3072
+    secret-names-cache:
+      ttl: PT5M
+      max-size: 10000
   sidecars:
     tracing-key: ${kv.worker-tracing}
     hostname: stg.nvcr.io

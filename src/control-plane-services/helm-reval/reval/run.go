@@ -69,6 +69,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/pkg/telemetry/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/cache"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/chartlimit"
 )
 
 type Handler struct {
@@ -98,6 +99,16 @@ type HandlerOptions struct {
 	PreserveLabels []string
 	// Configured annotations to preserve
 	PreserveAnnotations []string
+	// Largest OCI blob accepted while pulling a chart. Zero uses
+	// chartlimit.DefaultMaxBlobBytes.
+	MaxOCIChartBlobBytes int64
+	// Largest Helm chart config blob accepted while pulling a chart. Zero
+	// uses chartlimit.DefaultMaxConfigBytes.
+	MaxOCIChartConfigBytes int64
+	// Largest total of OCI blobs and manifests accepted for one chart pull.
+	// Zero uses MaxOCIChartBlobBytes plus MaxOCIChartConfigBytes plus
+	// chartlimit.PullAllowanceBytes.
+	MaxOCIChartPullBytes int64
 }
 
 type Config struct {
@@ -174,7 +185,7 @@ func shouldTraceOutboundRequest(req *http.Request) bool {
 
 func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(
-		base,
+		redactingTransport{next: base},
 		// Query parameters commonly contain short-lived registry or object-store
 		// credentials. Skip those spans because otelhttp records url.full.
 		otelhttp.WithFilter(shouldTraceOutboundRequest),
@@ -182,6 +193,21 @@ func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper 
 		// unbounded server.address metric cardinality while retaining client spans.
 		otelhttp.WithMeterProvider(metricnoop.NewMeterProvider()),
 	)
+}
+
+// newChartRegistryClient returns an HTTP client for Helm chart pulls. It
+// matches h.httpClient and adds a size limiter that the caller resets before
+// each pull, since Helm offers no per-pull hook.
+func (h *Handler) newChartRegistryClient() (*http.Client, *chartlimit.Transport) {
+	limiter := chartlimit.NewTransport(retry.NewTransport(h.safeTransport), chartlimit.Limits{
+		MaxBlobBytes:   h.MaxOCIChartBlobBytes,
+		MaxConfigBytes: h.MaxOCIChartConfigBytes,
+		MaxPullBytes:   h.MaxOCIChartPullBytes,
+	})
+	return &http.Client{
+		Transport:     newInstrumentedOutboundTransport(limiter),
+		CheckRedirect: checkRedirect,
+	}, limiter
 }
 
 func logIntoContext(ctx context.Context, l *zap.Logger) context.Context {
@@ -316,7 +342,7 @@ func (h *Handler) Run(ctx context.Context, cfg Config, out io.Writer) (result Re
 		if _, err := io.Copy(os.Stderr, helmOut); err != nil {
 			logger.Error("Copy error output", zap.Error(err))
 		}
-		span.RecordError(err)
+		recordSpanError(span, err)
 		return Result{
 			ValidationErrors: []error{fmt.Errorf("run helm template: %v", err)},
 		}, nil

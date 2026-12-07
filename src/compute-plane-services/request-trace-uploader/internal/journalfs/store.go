@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -424,6 +425,7 @@ func copySegment(seg *journal.Segment) journal.Segment {
 			out.Destinations[name] = &d
 		}
 	}
+	out.DestinationResends = maps.Clone(seg.DestinationResends)
 	return out
 }
 

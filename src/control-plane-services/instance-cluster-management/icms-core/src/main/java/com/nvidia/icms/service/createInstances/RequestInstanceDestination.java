@@ -131,4 +131,5 @@ public class RequestInstanceDestination {
     public static boolean isReservedOrReservedBackupDestination(RequestInstanceDestination destination) {
         return destination != null && (destination.isReserved() || destination.isReservedBackup());
     }
+
 }

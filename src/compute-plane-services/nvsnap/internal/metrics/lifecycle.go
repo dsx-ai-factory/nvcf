@@ -281,6 +281,14 @@ var (
 		Help:      "Node model cache operations by kind (harvest, fetch, evict) and result (ok, error, skipped).",
 	}, []string{"op", "result"})
 
+	// RecordsRetired counts the group records the agents retired, by
+	// reason: idle (unused a week) or disk (a node's checkpoint disk short).
+	RecordsRetired = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "records_retired_total",
+		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
+	}, []string{"reason"})
+
 	// ModelCacheBytes counts the bytes harvests and fetches wrote.
 	ModelCacheBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
@@ -295,7 +303,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
-	ModelCacheInits, ModelCacheOps, ModelCacheBytes,
+	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -347,6 +355,12 @@ const (
 	// capture (the GPU tool's mx-pause refuses it). Not captured until
 	// the workload updates ModelExpress.
 	ModelExpressVersionText = "needs modelexpress >= 0.7"
+	// HostMemoryText: the GPU tool refused the suspend before the driver
+	// checkpoint, because the checkpoint would copy more GPU memory into
+	// host memory than the container's memory limit leaves room for (it
+	// would be OOM-killed). The tool rolled back: the workload runs as
+	// before, uncaptured.
+	HostMemoryText = "refused: the checkpoint would copy"
 )
 
 // The texts Reason classes as a capture that broke the workload it left
@@ -388,6 +402,8 @@ func Reason(text string) string {
 		return "no_gpu_process"
 	case strings.Contains(t, ModelExpressVersionText):
 		return "modelexpress_version"
+	case strings.Contains(t, HostMemoryText):
+		return "host_memory"
 	case strings.Contains(t, ResumeStalledText):
 		return "resume_stalled"
 	case strings.Contains(t, "mptcp"):
@@ -532,6 +548,12 @@ func CountModelCacheInit(result string) {
 // evict) by result, held on first sight.
 func CountModelCacheOp(op, result string) {
 	count("model_cache_operations", ModelCacheOps, op, result)
+}
+
+// CountRecordRetired counts a group record retired for reason, held on
+// first sight.
+func CountRecordRetired(reason string) {
+	count("records_retired", RecordsRetired, reason)
 }
 
 // AddModelCacheBytes adds the n bytes op wrote, held on first sight.
