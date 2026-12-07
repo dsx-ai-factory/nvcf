@@ -16,6 +16,10 @@ from pathlib import Path
 STABLE_SEMVER_PATTERN = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 SEMVER_PATTERN = rf"{STABLE_SEMVER_PATTERN}(?:-(?:rc|dev)\.(?:0|[1-9]\d*))?"
 RELEASE_RULES = [
+    # Conventional Commits 1.0.0: a breaking change is a major whatever its type.
+    # commit-analyzer consults its own defaults, which carry this rule, only when
+    # no custom rule matches, so without it here `feat` wins and caps at minor.
+    {"breaking": True, "release": "major"},
     {"type": "feat", "release": "minor"},
     {"type": "fix", "release": "patch"},
     {"type": "perf", "release": "patch"},
@@ -27,6 +31,13 @@ RELEASE_RULES = [
     {"type": "test", "release": False},
     {"type": "build", "release": False},
 ]
+# The angular preset's header pattern has no `!`, so `feat(x)!: y` fails to
+# parse and releases nothing. Accept the marker and record it as a breaking
+# note, which is what the `breaking` rule above matches.
+COMMIT_PARSER_OPTS = {
+    "headerPattern": r"^(\w*)(?:\((.*)\))?!?: (.*)$",
+    "breakingHeaderPattern": r"^(\w*)(?:\((.*)\))?!: (.*)$",
+}
 VERSION_PLACEHOLDER = "${version}"
 UPSTREAM_VERSION_PLACEHOLDER = "${upstream_version}"
 INITIAL_RELEASE_VERSION = "0.1.0"
@@ -774,10 +785,16 @@ def write_semantic_release_files(service_dir, service_name, release_tag_format, 
         "semantic-release-monorepo": "^7.0.0",
     }
     plugins = [
-        ["@semantic-release/commit-analyzer", {"releaseRules": RELEASE_RULES}],
+        [
+            "@semantic-release/commit-analyzer",
+            {"releaseRules": RELEASE_RULES, "parserOpts": COMMIT_PARSER_OPTS},
+        ],
         [
             "@semantic-release/release-notes-generator",
-            {"writerOpts": {"headerPartial": RELEASE_NOTES_HEADER_PARTIAL}},
+            {
+                "parserOpts": COMMIT_PARSER_OPTS,
+                "writerOpts": {"headerPartial": RELEASE_NOTES_HEADER_PARTIAL},
+            },
         ],
     ]
     if publish:
@@ -1558,7 +1575,7 @@ def release_level(subject):
         return None
     if match.group("breaking"):
         return "major"
-    by_type = {rule["type"]: rule["release"] for rule in RELEASE_RULES}
+    by_type = {rule["type"]: rule["release"] for rule in RELEASE_RULES if "type" in rule}
     return by_type.get(match.group("type").lower()) or None
 
 
