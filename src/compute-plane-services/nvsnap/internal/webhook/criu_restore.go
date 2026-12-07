@@ -21,6 +21,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
@@ -30,6 +31,11 @@ const (
 	// this pod; CRIURestoreContainerAnnotation names the container.
 	CRIURestoreAnnotation          = "nvsnap.io/criu-restore"
 	CRIURestoreContainerAnnotation = "nvsnap.io/criu-restore-container"
+	// CRIURestoreProbePortsAnnotation lists the ports of the probes the
+	// placeholder's container lost (liveness, startup), as
+	// "http:<port>,tcp:<port>": the agent's verify still finds the API on
+	// them (restored_requests.go).
+	CRIURestoreProbePortsAnnotation = "nvsnap.io/criu-restore-probe-ports"
 
 	// CRIURestoredCondition gates a restore placeholder's readiness: the
 	// agent sets it True once the restore is done. The pod's own readiness
@@ -237,6 +243,7 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/args"})
 	}
 	patches = append(patches, placeholderInitPatches(pod, group)...)
+	strippedPorts := StrippedProbePorts(c)
 	if c.LivenessProbe != nil {
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/livenessProbe"})
 	}
@@ -319,6 +326,9 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreAnnotation), Value: checkpointID},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreContainerAnnotation), Value: c.Name},
 	)
+	if strippedPorts != "" {
+		patches = append(patches, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreProbePortsAnnotation), Value: strippedPorts})
+	}
 	// A GPU placeholder keeps the configuration a cold admission stamps
 	// (criuIdentityPatches), for the restore's trust check, which binds it
 	// to the record; not the cache rank stamps, a capture pod's.
@@ -606,4 +616,45 @@ func withPIDReserve(pod *corev1.Pod, patches []PatchOp) []PatchOp {
 		return append(patches, PatchOp{Op: "add", Path: "/spec/initContainers", Value: []corev1.Container{c}})
 	}
 	return append(patches, PatchOp{Op: "add", Path: "/spec/initContainers/0", Value: c})
+}
+
+// StrippedProbePorts is the CRIURestoreProbePortsAnnotation value for
+// container c: the ports of its liveness and startup probes, which the
+// placeholder drops, that probe the pod itself ("http:<port>" for an HTTP
+// GET, "tcp:<port>" for a TCP check; named ports resolved against c's
+// ports). Empty when there are none.
+func StrippedProbePorts(c *corev1.Container) string {
+	var out []string
+	seen := map[string]bool{}
+	for _, pr := range []*corev1.Probe{c.LivenessProbe, c.StartupProbe} {
+		if pr == nil {
+			continue
+		}
+		kind, port := "", 0
+		switch {
+		case pr.HTTPGet != nil && pr.HTTPGet.Host == "" && pr.HTTPGet.Scheme != corev1.URISchemeHTTPS:
+			kind, port = "http", resolveContainerPort(c, pr.HTTPGet.Port)
+		case pr.TCPSocket != nil && pr.TCPSocket.Host == "":
+			kind, port = "tcp", resolveContainerPort(c, pr.TCPSocket.Port)
+		}
+		if e := kind + ":" + strconv.Itoa(port); kind != "" && port > 0 && !seen[e] {
+			seen[e] = true
+			out = append(out, e)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+// resolveContainerPort is port as a number, a named port resolved against
+// c's ports; 0 when it does not resolve.
+func resolveContainerPort(c *corev1.Container, port intstr.IntOrString) int {
+	if port.Type == intstr.Int {
+		return int(port.IntVal)
+	}
+	for _, cp := range c.Ports {
+		if cp.Name == port.StrVal {
+			return int(cp.ContainerPort)
+		}
+	}
+	return 0
 }

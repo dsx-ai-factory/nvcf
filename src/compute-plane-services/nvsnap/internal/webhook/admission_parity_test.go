@@ -179,6 +179,8 @@ var placeholderMechanics = []struct {
 }{
 	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1(criu-restore|criu-group|criu-group-ordinal|criu-group-size|criu-group-companion|ns-session|ns-slot|criu-restore-container)$`),
 		"names the checkpoint, group, session and slot the agent restores into the pod"},
+	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1criu-restore-probe-ports$`),
+		"the ports of the probes the placeholder drops, where the agent's verify still finds the API"},
 	{regexp.MustCompile(`^/metadata/labels/nvsnap\.io~1criu-group$`), "nvsnap-server's watch of a restore's pods"},
 	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1(cache-ordinal|cache-group-size)$`),
 		"the cache rank stamps are a capture pod's; a placeholder's ranks come from its record (placeholderReplaces)"},
