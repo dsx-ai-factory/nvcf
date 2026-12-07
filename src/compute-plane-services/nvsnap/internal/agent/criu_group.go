@@ -2187,15 +2187,38 @@ func groupPlaceholders(pods []corev1.Pod, leader *corev1.Pod, key string, includ
 // filled the record's whole reason (2026-10-26).
 const (
 	groupMemberErrorMax = 768
+	groupMemberErrorMin = 96
 	groupReasonMax      = 16 << 10
 )
 
-// memberFailure is one member's part of a group's failure: the start of
-// its error (what failed) and its end (why: a tool's error comes last,
-// after its command line and progress). A failed gpushare resume's error
-// was cut after the progress, losing the cause (2026-11-06).
-func memberFailure(name, err string) string {
-	return name + ": " + truncateMiddle(err, groupMemberErrorMax)
+// memberFailure is one member's part of a group's failure of members
+// members: the start of its error (what failed) and its end (why: a
+// tool's error comes last, after its command line and progress). A failed
+// gpushare resume's error was cut after the progress, losing the cause
+// (2026-11-06). Each member's part is bounded (memberErrorBound) so that
+// every member's fits in a record's reason.
+func memberFailure(name, err string, members int) string {
+	return name + ": " + truncateMiddle(err, memberErrorBound(members))
+}
+
+// memberErrorBound is one member's share of a reason that names the
+// errors of members members: groupMemberErrorMax, less for so many
+// members that their shares would overflow groupReasonMax (with room for
+// the text around them: the failure's header, and the prefixes a cold
+// session and a failed verify add), never under groupMemberErrorMin.
+func memberErrorBound(members int) int {
+	const room = 1 << 10
+	n := groupMemberErrorMax
+	if members > 0 {
+		// Each part also carries its pod's name and a separator.
+		if share := (groupReasonMax-room)/members - 128; share < n {
+			n = share
+		}
+	}
+	if n < groupMemberErrorMin {
+		n = groupMemberErrorMin
+	}
+	return n
 }
 
 // truncateMiddle bounds s to n bytes, keeping its first third and its end,
@@ -2224,11 +2247,15 @@ func membersFailed(what, session string, total int, failed []string) error {
 	return fmt.Errorf("%s %s: %d of %d members failed: %s", what, session, len(failed), total, strings.Join(failed, "; "))
 }
 
+// truncate bounds s to n bytes, cut at a rune boundary.
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // groupServiceAddrs returns the Service aliases group key's capture

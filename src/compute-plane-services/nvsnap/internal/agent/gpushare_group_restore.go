@@ -379,7 +379,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	var failed []string
 	for _, m := range res.Members {
 		if m.Error != "" {
-			failed = append(failed, memberFailure(m.Pod, m.Error))
+			failed = append(failed, memberFailure(m.Pod, m.Error, len(res.Members)))
 		}
 	}
 	if len(failed) == 0 {

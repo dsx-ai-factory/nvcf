@@ -120,6 +120,11 @@ func describeExit(st procStat) string {
 	if !st.hasExit {
 		return "ended (its exit status is not in its stat)"
 	}
+	if st.exitCode == 0 {
+		// The kernel shows a zombie's status only to a reader allowed to
+		// ptrace it, and 0 to any other: 0 is no evidence of a clean exit.
+		return "ended; its stat shows wait status 0, a clean exit or a status this agent may not read"
+	}
 	ws := syscall.WaitStatus(st.exitCode)
 	switch {
 	case ws.Exited():

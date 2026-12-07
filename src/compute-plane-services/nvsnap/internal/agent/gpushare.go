@@ -716,15 +716,26 @@ func openHeldGPUOnUnlock(session, verdict string, err error, open func() error) 
 
 // openRestoredOnUnlock is openHeldGPUOnUnlock for a restored tree: once
 // the wait has ended, a tree that exited after it resumed (exited, from
-// restoredTreeExited) fails the restore with that, whatever the verdict,
-// rather than as an open of a process that is gone.
+// restoredTreeExited) fails the restore with that rather than as an open
+// of a process that is gone. On an abort the abort's text stays first,
+// with the exit after it: a tree that died because a peer failed is the
+// peer's failure (abortedByAPeer), not this pod's.
 func openRestoredOnUnlock(session, verdict string, err error, exited func() error, open func() error) error {
-	if err == nil {
-		if xerr := exited(); xerr != nil {
-			return xerr
-		}
+	if err != nil {
+		return openHeldGPUOnUnlock(session, verdict, err, open)
 	}
-	return openHeldGPUOnUnlock(session, verdict, err, open)
+	xerr := exited()
+	if verdict != fabricVerdictUnlock {
+		aerr := openHeldGPUOnUnlock(session, verdict, nil, open)
+		if xerr != nil {
+			return fmt.Errorf("%w; %v", aerr, xerr)
+		}
+		return aerr
+	}
+	if xerr != nil {
+		return xerr
+	}
+	return openHeldGPUOnUnlock(session, verdict, nil, open)
 }
 
 func intsToStrings(v []int) []string {

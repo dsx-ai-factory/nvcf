@@ -44,12 +44,14 @@ func TestRestoredTreeExited(t *testing.T) {
 	writeFullStat(t, proc, 13, "S", 1, start+1, 0)     // the pid reused
 	writeFullStat(t, proc, 14, "Z", 5, start, 9)       // a zombie leader whose threads run
 	writeFullStat(t, proc, 15, "Z", 1, start, 11|0x80) // SIGSEGV, core dumped
+	writeFullStat(t, proc, 16, "Z", 1, start, 0)       // status 0, or not readable
 	for pid, want := range map[int]string{
 		99: "is gone (no " + proc + "/99)",
 		11: "was killed by signal 9 (killed)",
 		12: "exited with status 3",
 		13: "the pid now belongs to a later process",
 		15: "was killed by signal 11 (segmentation fault), core dumped",
+		16: "a clean exit or a status this agent may not read",
 	} {
 		err := restoredTreeExited(proc, pid, start)
 		if err == nil || !strings.Contains(err.Error(), "restored tree exited after resume") || !strings.Contains(err.Error(), want) {
@@ -69,17 +71,24 @@ func TestRestoredTreeExited(t *testing.T) {
 }
 
 // The check runs once the wait for the verdict ends, before the open: a
-// tree that exited is never opened, whatever the verdict; one that runs
-// is opened as before.
+// tree that exited is never opened. On an abort the abort's text stays
+// first, so a tree that died because a peer failed is still read as
+// aborted by a peer (abortedByAPeer), with the exit after it.
 func TestOpenRestoredOnUnlock(t *testing.T) {
 	gone := errors.New("criu-v2: the restored tree exited after resume: its root, host pid 7, is gone")
 	opened := 0
 	open := func() error { opened++; return nil }
-	for _, verdict := range []string{fabricVerdictUnlock, "abort"} {
-		err := openRestoredOnUnlock("s1", verdict, nil, func() error { return gone }, open)
-		if !errors.Is(err, gone) || opened != 0 {
-			t.Fatalf("verdict %s: %v opened %d", verdict, err, opened)
-		}
+	err := openRestoredOnUnlock("s1", fabricVerdictUnlock, nil, func() error { return gone }, open)
+	if !errors.Is(err, gone) || opened != 0 {
+		t.Fatalf("unlock, exited: %v opened %d", err, opened)
+	}
+	err = openRestoredOnUnlock("s1", "abort", nil, func() error { return gone }, open)
+	if err == nil || !abortedByAPeer(err.Error()) || !strings.Contains(err.Error(), "restored tree exited after resume") || opened != 0 {
+		t.Fatalf("abort, exited: %v opened %d", err, opened)
+	}
+	err = openRestoredOnUnlock("s1", "abort", nil, func() error { return nil }, open)
+	if err == nil || !abortedByAPeer(err.Error()) || strings.Contains(err.Error(), "exited") {
+		t.Fatalf("abort, alive: %v", err)
 	}
 	if err := openRestoredOnUnlock("s1", fabricVerdictUnlock, nil, func() error { return nil }, open); err != nil || opened != 1 {
 		t.Fatalf("alive: %v opened %d", err, opened)

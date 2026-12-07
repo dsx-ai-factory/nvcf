@@ -1275,7 +1275,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	replace := false
 	for _, m := range res.Members {
 		if m.Error != "" {
-			failed = append(failed, memberFailure(m.Namespace+"/"+m.PodName, m.Error))
+			failed = append(failed, memberFailure(m.Namespace+"/"+m.PodName, m.Error, len(res.Members)))
 			replace = replace || sourceMustBeReplacedText(m.Error)
 		}
 	}

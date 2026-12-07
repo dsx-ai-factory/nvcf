@@ -501,3 +501,12 @@ func TestFlipColdKeepsEveryMembersReason(t *testing.T) {
 	}
 }
 
+// truncate never splits a rune.
+func TestTruncateRuneSafe(t *testing.T) {
+	if got := truncate("ab\u00e9cd", 3); got != "ab" {
+		t.Fatalf("%q", got)
+	}
+	if got := truncate("ab\u00e9cd", 4); got != "ab\u00e9" {
+		t.Fatalf("%q", got)
+	}
+}
