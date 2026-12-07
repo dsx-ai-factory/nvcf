@@ -356,7 +356,11 @@ aliases (`serviceAddrs`) are kept for the restore.
      the cold reason names it. Timeout or a failed restore flips the
      session to `cold` once; claimed placeholders are deleted and their
      replacements start cold. The decision is stored on the session, so it
-     never loops.
+     never loops. A driver that finds its record gone (NotFound) or
+     undecodable ends only a `pending` session cold. A restore that has
+     already started is left to its driver. A transient error reading the
+     record ends nothing. The read is retried with back-off (1, 2, 4,
+     8 s), and after that the next look at a placeholder drives it again.
      A verify restore (the captured namespace restoring from its own
      capture) that ends cold fails the capture (`restore-failed`,
      `coldVerifyFailed`): the next warm instance captures again while the

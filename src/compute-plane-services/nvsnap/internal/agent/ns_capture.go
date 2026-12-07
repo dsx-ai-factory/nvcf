@@ -763,18 +763,43 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	}()
 }
 
+// nsRecordReadBackoff are the waits between reads of a restore's record
+// that failed for a reason other than its absence.
+var nsRecordReadBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+
 // drive runs the restore of leader's namespace from record key.
 func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 	log := n.a.log.WithFields(logrus.Fields{"namespace": leader.Namespace, "record": key})
-	cm, err := n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	var cm *corev1.ConfigMap
+	var err error
+	for i := 0; ; i++ {
+		cm, err = n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		if err == nil || apierrors.IsNotFound(err) {
+			break
+		}
+		if i >= len(nsRecordReadBackoff) {
+			// Not decided: the next look at a placeholder drives it again.
+			log.WithError(err).Warn("namespace restore: cannot read the record; the session is left as it is")
+			return
+		}
+		log.WithError(err).Info("namespace restore: cannot read the record; trying again")
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(nsRecordReadBackoff[i]):
+		}
+	}
 	var rec nscapture.Record
 	ok := false
 	if err == nil {
 		rec, ok, err = nscapture.DecodeRecord(key, cm.Data)
 	}
 	if err != nil || !ok {
-		log.WithError(err).Warn("namespace restore: the record is gone or unreadable; the namespace starts cold")
-		_, _ = n.sessions.FlipCold(context.WithoutCancel(ctx), leader.Namespace, "the record is gone or unreadable")
+		// Gone or undecodable: nothing can restore from it. Only a
+		// pending session is ended: a restore already started is its
+		// driver's to decide.
+		log.WithError(err).Warn("namespace restore: the record is gone or unreadable; a pending session starts cold")
+		_, _ = n.sessions.FlipColdFrom(context.WithoutCancel(ctx), leader.Namespace, nscapture.SessionPending, "the record is gone or unreadable")
 		return
 	}
 	d := &nscapture.RestoreDriver{Sessions: n.sessions, Engine: &nsRestoreEngine{n: n, log: log},
