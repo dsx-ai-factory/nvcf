@@ -21,6 +21,7 @@ package agent
 import (
 	"bufio"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -213,13 +214,17 @@ func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID 
 
 // releaseFindings applies to a container's findings fs what the capture
 // releases before its suspend, with a GPU tool (its text, toolText) that
-// can: ModelExpress's RDMA (mx-pause) and, for a pod that opted in
+// can: ModelExpress's RDMA (mx-pause), UCX's that the shim itself releases
+// at the quiesce (releasedByShimUCX), and, for a pod that opted in
 // (nixlOptIn), the NIXL KV connector's (nixl-pause). sessionHostPID is the
 // container's init. A pod that asked for nixl-pause but is not opted in
 // gets a finding saying why, when RDMA blocks its capture.
 func (a *Agent) releaseFindings(ctx context.Context, fs []PreflightFinding, toolText, procBase string, sessionHostPID int, ns, pod, container string) []PreflightFinding {
 	if gpushareMXSupported(toolText) {
 		fs = releasedByMXPause(fs, mxPausable(procBase, sessionHostPID))
+	}
+	if gpushareUCXSupported(toolText) {
+		fs = releasedByShimUCX(fs, ucxReleasable(procBase, sessionHostPID))
 	}
 	if !gpushareNIXLSupported(toolText) {
 		return fs
@@ -429,6 +434,145 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 				pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))})
 	}
 	return fs
+}
+
+// gpushareUCXSupported reports whether the GPU tool (its text) exchanges
+// UCX's rebuilt addresses at a restore (its "ucx" verb): a bundle whose
+// shim releases UCX at the quiesce and makes it again at the load.
+func gpushareUCXSupported(toolText string) bool {
+	return strings.Contains(toolText, "ok ucx ")
+}
+
+// ucxLibPrefix starts the file name of UCX's protocol library (libucp.so.0,
+// or a wheel's renamed copy, libucp-<hash>.so.0.0.0).
+const ucxLibPrefix = "libucp"
+
+// shimUCXCache holds, per shim file (device, inode, size, mtime), whether
+// it releases UCX: a file's symbols do not change.
+var shimUCXCache sync.Map
+
+// shimReleasesUCX reports whether the shim file at path exports UCX's
+// calls (ucp_init_version, ucp_worker_create): one that does stands
+// between the app and its UCX, and its quiesce releases UCX's RDMA. A
+// variable for tests.
+var shimReleasesUCX = func(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	key := path
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		key = fmt.Sprintf("%d:%d:%d:%d", s.Dev, s.Ino, st.Size(), st.ModTime().UnixNano())
+	}
+	if v, ok := shimUCXCache.Load(key); ok {
+		return v.(bool)
+	}
+	ok := elfExports(path, "ucp_init_version", "ucp_worker_create")
+	shimUCXCache.Store(key, ok)
+	return ok
+}
+
+// elfExports reports whether the ELF file at path defines every one of
+// syms in its dynamic symbol table.
+func elfExports(path string, syms ...string) bool {
+	f, err := elf.Open(path)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	dyn, err := f.DynamicSymbols()
+	if err != nil {
+		return false
+	}
+	want := map[string]bool{}
+	for _, s := range syms {
+		want[s] = true
+	}
+	for _, s := range dyn {
+		if want[s.Name] && s.Section != elf.SHN_UNDEF && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			delete(want, s.Name)
+		}
+	}
+	return len(want) == 0
+}
+
+// mappedShimFile is the file the process pid has mapped as the shim, as
+// the agent can open it: the mapping itself (map_files, the file the
+// process loaded even when replaced since), else its path in the
+// process's root. "" when the process does not map the shim.
+func mappedShimFile(procBase string, pid int) string {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || filepath.Base(f[5]) != gpushareLibName {
+			continue
+		}
+		if p := filepath.Join(procBase, strconv.Itoa(pid), "map_files", f[0]); fileExists(p) {
+			return p
+		}
+		return filepath.Join(procBase, strconv.Itoa(pid), "root", strings.TrimPrefix(f[5], "/"))
+	}
+	return ""
+}
+
+// mapsUCX reports whether process pid has UCX's protocol library loaded.
+func mapsUCX(procBase string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), ucxLibPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ucxReleasable lists the processes of the session whose leader is
+// sessionHostPID (host numbering) whose RDMA the shim releases at the
+// quiesce: those the capture suspends (the shim mapped and GPU state, as
+// gpushareSession picks them) that have UCX loaded and run a shim that
+// stands between them and UCX (shimReleasesUCX).
+func ucxReleasable(procBase string, sessionHostPID int) map[int]bool {
+	out := map[int]bool{}
+	for _, pid := range sessionPIDs(procBase, sessionHostPID) {
+		dir := filepath.Join(procBase, strconv.Itoa(pid))
+		shim, gpu, _ := scanMaps(filepath.Join(dir, "maps"))
+		if !gpu {
+			gpu = holdsNvidiaFD(filepath.Join(dir, "fd"))
+		}
+		if !shim || !gpu || !mapsUCX(procBase, pid) {
+			continue
+		}
+		if lib := mappedShimFile(procBase, pid); lib != "" && shimReleasesUCX(lib) {
+			out[pid] = true
+		}
+	}
+	return out
+}
+
+// releasedByShimUCX turns the RDMA findings of the processes in
+// releasable (ucxReleasable) from blocking into information: the shim's
+// quiesce, the capture's one quiesce boundary, releases UCX's RDMA (NIXL's
+// KV transfers) for any engine, and refuses there, before anything is
+// stopped or destroyed, RDMA it cannot release (any left outside UCX's and
+// NCCL's), so the workload runs on. RDMA of any other process still
+// blocks: nothing releases it, and the dump would fail on it.
+func releasedByShimUCX(fs []PreflightFinding, releasable map[int]bool) []PreflightFinding {
+	out := make([]PreflightFinding, len(fs))
+	for i, f := range fs {
+		if f.Check == "rdma" && f.Severity == preflightBlock && releasable[f.PID] {
+			f.Severity = preflightInfo
+			f.Detail += "; the process runs UCX under the gpushare library, which releases UCX's RDMA at the quiesce and makes it again " +
+				"at the restore; the quiesce refuses, before the instance is stopped, any RDMA it cannot release"
+		}
+		out[i] = f
+	}
+	return out
 }
 
 // ghostFile is a deleted file a container's processes hold.

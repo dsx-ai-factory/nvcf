@@ -336,15 +336,17 @@ unused; v1 records are untouched by v2.
 |---|---|---|
 | `no-controller` | structural | a member has no controller |
 | `no-scale` | structural | a member's controller kind has no configured `/scale` |
-| `transport` | structural | a process holds RDMA device files the shim does not release (the v1 preflight's `rdma` finding) |
+| `transport` | structural | a process holds RDMA device files nothing releases (the v1 preflight's `rdma` finding): not NCCL's through `libnvsnap_ibv.so`, and not UCX's in a GPU process whose shim releases UCX at the quiesce (the shim exports `ucp_*` and the bundle's tool has the `ucx` verb). Whether that release succeeds is decided at the quiesce, which refuses with the workload running on |
 | `no-fingerprint` | transient | a member was admitted before v2 was on |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote |
 | `edge-dependency` | transient | a member waits on the held edge |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
 
-Structural refusals are keyed on the record key, the node bundle version
-and the shim flags, so a change of any of them retries.
+Structural refusals are keyed on the record key, the node bundle version,
+the shim flags (`gpushareIBV`, `nixlPause`) and the agent's build, so a
+change of any of them retries: turning a flag on, or an agent whose
+preflight changed, tries the configuration again.
 
 ## Open questions
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -413,5 +415,133 @@ func TestPidfdSocketProtocol(t *testing.T) {
 	defer func() { _ = unix.Close(mp) }()
 	if got, err := pidfdSocketProtocol(os.Getpid(), mp); err != nil || got != ipprotoMPTCP {
 		t.Errorf("MPTCP socket reads as %d, %v", got, err)
+	}
+}
+
+// ucxToolText is a GPU tool whose bundle's shim releases UCX at the
+// quiesce (its "ucx" verb), with nixl-pause too.
+const ucxToolText = nixlToolText + "ok ucx %d\n"
+
+// ucxShim puts a shim at testShim in process pid's root that exports UCX's
+// calls (exports) or not: a real ELF when a C compiler is at hand, else a
+// file the stubbed shimReleasesUCX reads.
+func ucxShim(t *testing.T, base string, pid int, exports bool) {
+	t.Helper()
+	dst := filepath.Join(base, fmt.Sprint(pid), "root", strings.TrimPrefix(testShim, "/"))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if cc, err := exec.LookPath("cc"); err == nil {
+		src := filepath.Join(t.TempDir(), "shim.c")
+		code := "int cuInit(unsigned f) { return (int)f; }\n"
+		if exports {
+			code += "int ucp_init_version(void) { return 0; }\nint ucp_worker_create(void) { return 0; }\n"
+		}
+		if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(cc, "-shared", "-fPIC", "-o", dst, src).CombinedOutput(); err != nil {
+			t.Fatalf("cc: %v: %s", err, out)
+		}
+		return
+	}
+	marker := "no-ucx"
+	if exports {
+		marker = "ucx"
+	}
+	if err := os.WriteFile(dst, []byte(marker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := shimReleasesUCX
+	shimReleasesUCX = func(p string) bool { b, _ := os.ReadFile(p); return string(b) == "ucx" }
+	t.Cleanup(func() { shimReleasesUCX = old })
+}
+
+// RDMA a GPU process holds through UCX, under a shim that releases UCX at
+// the quiesce, does not refuse the capture, with nixl-pause off on the
+// cluster: the shim releases it at the one quiesce boundary, and refuses
+// there, with the workload running on, what it cannot release. RDMA that
+// nothing releases still blocks: a process without UCX, a shim without
+// the UCX release, an older bundle's tool, or a process the capture does
+// not suspend (no GPU state).
+func TestReleaseFindings_ShimReleasesUCX(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rdmaPID   int    // the process holding RDMA
+		ucxLib    string // mapped by 5100; "" none
+		exports   bool   // the shim exports UCX's calls
+		toolText  string
+		wantBlock bool
+	}{
+		{"UCX under a releasing shim", 5100, "/opt/venv/lib/python3.12/site-packages/.nixl.mesonpy.libs/libucp-3a6f1b2c.so.0.0.0", true, ucxToolText, false},
+		{"libucp.so.0", 5100, "/usr/lib/x86_64-linux-gnu/libucp.so.0", true, ucxToolText, false},
+		{"no UCX in the process", 5100, "", true, ucxToolText, true},
+		{"shim without the UCX release", 5100, "/usr/lib/libucp.so.0", false, ucxToolText, true},
+		{"older bundle's tool", 5100, "/usr/lib/libucp.so.0", true, nixlToolText, true},
+		{"process without GPU state", 5000, "/usr/lib/libucp.so.0", true, ucxToolText, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			maps := []string{testShim, "/dev/nvidia1"}
+			if tc.ucxLib != "" {
+				maps = append(maps, tc.ucxLib)
+			}
+			fakeGPUProc(t, base, 5000, 1, 5000, []string{testShim, "/usr/lib/libucp.so.0"}, nil) // the API server: no GPU state
+			fakeGPUProc(t, base, 5100, 2, 5000, maps, nil)
+			for _, pid := range []int{5000, 5100} {
+				ucxShim(t, base, pid, tc.exports)
+			}
+			rdma := rdmaFindings(base, "w", "engine", map[int][]string{tc.rdmaPID: {"/dev/infiniband/uverbs4", "/dev/infiniband/uverbs5"}})
+			// The cluster leaves nixl-pause off; the pod asked for it.
+			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: false}}, kubeClient: fake.NewSimpleClientset(nixlPod(true, true))}
+			fs := a.releaseFindings(context.Background(), rdma, tc.toolText, base, 5000, "ns", "w", "engine")
+			if got := preflightBlocked(fs, "rdma"); got != tc.wantBlock {
+				t.Fatalf("rdma blocks %v, want %v: %+v", got, tc.wantBlock, fs)
+			}
+			// The nixl-pause finding only explains RDMA that still blocks.
+			if got := preflightBlocked(fs, "nixl-pause"); got != tc.wantBlock {
+				t.Errorf("nixl-pause blocks %v, want %v: %+v", got, tc.wantBlock, fs)
+			}
+			if !tc.wantBlock {
+				if b := blocking(fs); len(b) != 0 {
+					t.Errorf("namespace capture refused: %v", preflightRefusal(b))
+				}
+				if !strings.Contains(fs[0].Detail, "releases UCX's RDMA at the quiesce") {
+					t.Errorf("detail does not say who releases it: %s", fs[0].Detail)
+				}
+			}
+		})
+	}
+}
+
+// elfExports finds UCX's calls defined in a shared object, and not ones it
+// only imports or does not have.
+func TestElfExports(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	base := t.TempDir()
+	fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim}, nil)
+	ucxShim(t, base, 5100, true)
+	lib := mappedShimFile(base, 5100)
+	if !elfExports(lib, "ucp_init_version", "ucp_worker_create") {
+		t.Errorf("%s: UCX's calls not found", lib)
+	}
+	if elfExports(lib, "ucp_init_version", "ucp_ep_create") {
+		t.Error("a call the library does not define was found")
+	}
+	src := filepath.Join(t.TempDir(), "imp.c")
+	if err := os.WriteFile(src, []byte("extern int ucp_init_version(void);\nint f(void) { return ucp_init_version(); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imp := filepath.Join(t.TempDir(), "libimp.so")
+	if out, err := exec.Command("cc", "-shared", "-fPIC", "-o", imp, src).CombinedOutput(); err != nil {
+		t.Fatalf("cc: %v: %s", err, out)
+	}
+	if elfExports(imp, "ucp_init_version") {
+		t.Error("an imported call counted as exported")
+	}
+	if elfExports(filepath.Join(base, "missing.so"), "ucp_init_version") || mappedShimFile(base, 4242) != "" {
+		t.Error("a missing file or process exports something")
 	}
 }

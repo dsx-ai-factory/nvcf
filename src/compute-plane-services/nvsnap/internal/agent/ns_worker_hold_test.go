@@ -200,3 +200,46 @@ func TestConsiderNamespaceRenewsTheUtilsWorker(t *testing.T) {
 		t.Fatalf("not renewed: %v %v", d, ok)
 	}
 }
+
+// A structural refusal holds for the configuration under the flags and
+// the agent build that found it: turning nixl-pause or gpushareIBV on, or
+// an agent whose preflight changed, tries it again; nothing changed, it
+// stays refused.
+func TestNSStructuralRefusalTriedAgainWhenWhatDecidedItChanges(t *testing.T) {
+	old := agentBuildID
+	t.Cleanup(func() { agentBuildID = old })
+	build := "agent-1"
+	agentBuildID = func() string { return build }
+
+	const key = "ns2-glm"
+	a := &Agent{config: Config{}, log: logrus.New()}
+	e := &nsEngine{n: &nsCapture{a: a}, log: logrus.NewEntry(logrus.New())}
+	refused := e.Sticky(key)
+	a.kubeClient = fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: a.criuFailedNamespace()},
+		Data: map[string]string{nsRefusalClassKey: string(nscapture.Structural), nsRefusedStickyKey: refused,
+			"reason": "transport: rdma"},
+	})
+	blocks := func() string {
+		t.Helper()
+		why, err := e.RecordBlocks(context.Background(), key, e.Sticky(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return why
+	}
+	if blocks() == "" {
+		t.Fatal("nothing changed, and the structural refusal did not hold")
+	}
+	for name, change := range map[string]func(){
+		"nixlPause on":   func() { a.config.Webhook.NIXLPause = true },
+		"gpushareIBV on": func() { a.config.Webhook.GPUShareIBV = true },
+		"another agent":  func() { build = "agent-2" },
+	} {
+		a.config.Webhook.NIXLPause, a.config.Webhook.GPUShareIBV, build = false, false, "agent-1"
+		change()
+		if why := blocks(); why != "" {
+			t.Errorf("%s: still refused: %s", name, why)
+		}
+	}
+}

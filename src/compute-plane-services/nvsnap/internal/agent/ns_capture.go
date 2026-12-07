@@ -19,12 +19,15 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -317,9 +320,9 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 	d := cm.Data
 	if d[nsRefusalClassKey] == string(nscapture.Structural) {
 		if d[nsRefusedStickyKey] == sticky {
-			return "refused for this configuration, bundle and shim flags: " + d["reason"], nil
+			return "refused for this configuration, bundle, shim flags and agent build: " + d["reason"], nil
 		}
-		return "", nil // the bundle or a shim flag changed: tried again
+		return "", nil // the bundle, a shim flag or the agent changed: tried again
 	}
 	if !e.n.c.groupRecaptures(ctx, d) {
 		return "the record is " + d["state"], nil
@@ -327,12 +330,37 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 	return "", nil
 }
 
+// Sticky keys a structural refusal by what decided it: the node bundle
+// (the shim and its tool: what they release), the cluster's shim flags,
+// and this agent's build, whose preflight read them (an unversioned
+// bundle's id is a hash of its files, which an agent fix does not change).
+// A change of any of them tries the configuration again.
 func (e *nsEngine) Sticky(key string) string {
 	return nscapture.StickyKey(key, e.n.a.currentBundle(), map[string]string{
 		"gpushareIBV": strconv.FormatBool(e.n.a.config.Webhook.GPUShareIBV),
 		"nixlPause":   strconv.FormatBool(e.n.a.config.Webhook.NIXLPause),
+		"agent":       agentBuildID(),
 	})
 }
+
+// agentBuildID identifies this agent's build: a hash of its executable,
+// read once; "" when it cannot be read. A variable for tests.
+var agentBuildID = sync.OnceValue(func() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	f, err := os.Open(exe) //nolint:gosec // the agent's own executable
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+})
 
 // memberIPs is the set of plan's member addresses.
 func memberIPs(plan *nscapture.Plan) map[string]bool {
