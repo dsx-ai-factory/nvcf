@@ -5,6 +5,7 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -626,6 +628,45 @@ func TestNSPlaceholderRunsEveryInitEvenWithNoFileOpenAtDump(t *testing.T) {
 		}
 		if initSkipped(got, "download-ngc-model") || got.Annotations[SkippedInitsAnnotation] != "" {
 			t.Errorf("%s skips %q: a restored worker would find its model volume empty", got.Name, got.Annotations[SkippedInitsAnnotation])
+		}
+	}
+}
+
+// A dry-run admission (kubectl apply --dry-run=server, a policy engine's
+// preview) of a pod never persists, so it has no side effect: it claims no
+// slot and opens no restore session, and the real admission that follows
+// restores every slot as if the dry run never happened.
+func TestNSDryRunAdmissionHasNoSideEffects(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	rec := recordOf(t, nsShapes[1], "sr-src", b.scale)
+	b.records[rec.Key] = rec
+	h := &Handler{Mutator: b.m}
+	pods := nsShapes[1].pods("sr-b", "2")
+	for _, p := range pods {
+		body := admissionRequest(t, p)
+		var review admissionv1.AdmissionReview
+		if err := json.Unmarshal(body, &review); err != nil {
+			t.Fatal(err)
+		}
+		dry := true
+		review.Request.DryRun = &dry
+		body, err := json.Marshal(review)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Decide(context.Background(), body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessions, err := b.m.NamespaceCapture.Sessions.Client.CoreV1().ConfigMaps("nvsnap-system").List(context.Background(), metav1.ListOptions{})
+	if err != nil || len(sessions.Items) != 0 {
+		t.Fatalf("a dry run wrote %d session objects (%v)", len(sessions.Items), err)
+	}
+	for _, p := range pods {
+		got := b.admit(t, p)
+		if got.Annotations[nscapture.SessionAnnotation] != rec.Key {
+			t.Fatalf("%s%s starts cold after a dry run: %v", got.Name, got.GenerateName, got.Annotations)
 		}
 	}
 }
