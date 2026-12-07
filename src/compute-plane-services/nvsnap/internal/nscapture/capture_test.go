@@ -491,40 +491,6 @@ func TestUnaccountedController(t *testing.T) {
 	}
 }
 
-// The namespace's unused volumes, decided from the dumps, go into the
-// record and through it to every placeholder; a volume one member does not
-// name is not skipped.
-func TestCaptureRecordsUnusedVolumes(t *testing.T) {
-	b := newCaptureBed(t, shapes[0], "sr-a")
-	b.eng.unused = map[string][]string{}
-	for i, p := range b.eng.pods {
-		b.eng.unused[p.Name] = []string{"ngc-models", "scratch"}
-		if i == 0 {
-			b.eng.unused[p.Name] = []string{"ngc-models"}
-		}
-	}
-	res := b.cap.Attempt(context.Background(), "sr-a")
-	if res.Outcome != CaptureCaptured {
-		t.Fatalf("%+v", res)
-	}
-	rec := b.eng.records[res.Key]
-	if len(rec.UnusedVolumes) != 1 || rec.UnusedVolumes[0] != "ngc-models" {
-		t.Fatalf("unused volumes %v", rec.UnusedVolumes)
-	}
-	d := map[string]string{}
-	rec.Encode(d)
-	back, _, err := DecodeRecord(rec.Key, d)
-	if err != nil || len(back.UnusedVolumes) != 1 || back.UnusedVolumes[0] != "ngc-models" {
-		t.Fatalf("decoded %v %v", back.UnusedVolumes, err)
-	}
-	// None named: none recorded.
-	b = newCaptureBed(t, shapes[0], "sr-b")
-	res = b.cap.Attempt(context.Background(), "sr-b")
-	if rec := b.eng.records[res.Key]; res.Outcome != CaptureCaptured || len(rec.UnusedVolumes) != 0 {
-		t.Fatalf("%+v %v", res, rec.UnusedVolumes)
-	}
-}
-
 // A namespace whose capture read a true ordered start (its first pod set)
 // stays one: its replacements, which nvsnap's deletion also made, are not
 // excused when it is captured again (under another bundle).

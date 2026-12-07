@@ -29,7 +29,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -544,7 +543,7 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	reqs := make([]CheckpointRequest, len(plan.Members))
 	for i, m := range plan.Members {
 		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
-			CaptureID: capture, Companion: !m.GPU, VolumeUse: true, LargeReadOnlyEmptyDirs: true, KeepPeers: plan.Addrs}
+			CaptureID: capture, Companion: !m.GPU, KeepPeers: plan.Addrs}
 	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
 	defer cancel()
@@ -556,87 +555,18 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	if len(res.Members) != len(plan.Members) {
 		return nil, stopped, fmt.Errorf("%d checkpoints for %d members", len(res.Members), len(plan.Members))
 	}
+	// No setup is skipped on restore (no unused volumes): a dump shows
+	// only the files open at that instant, not the ones a worker opens
+	// later from a volume it mounts.
 	out := make([]nscapture.MemberResult, len(res.Members))
-	results := make([]*CheckpointResult, len(res.Members))
 	for i, m := range res.Members {
 		if m.Result == nil || m.Result.CheckpointID == "" {
 			return nil, stopped, fmt.Errorf("member %s/%s returned no checkpoint", m.Namespace, m.PodName)
 		}
-		results[i] = m.Result
 		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: reqs[i].ContainerName,
 			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
 	}
-	containers := make([]string, len(reqs))
-	for i := range reqs {
-		containers[i] = reqs[i].ContainerName
-	}
-	unused, why := nsUnusedVolumes(plan.Pods(), containers, results)
-	if len(unused) == 0 {
-		e.log.WithField("reason", why).Info("namespace capture: its restores run all their setup")
-	} else {
-		e.log.WithField("volumes", unused).Info("namespace capture: no dumped process uses these volumes; its placeholders skip the setup that fills only them")
-	}
-	for i := range out {
-		out[i].UnusedVolumes = unused
-	}
 	return out, stopped, nil
-}
-
-// nsUnusedVolumes decides, from every member's dump, the emptyDir volumes
-// a namespace's placeholders skip filling: v1's decision
-// (webhook.GroupUnusedVolumes) over every member, the emptyDirs too large
-// to copy including those a member mounts read-only (LargeReadOnlyEmptyDirs),
-// such as a model an init downloads for a frontend to read. pods,
-// containers and results are by member. None, and why, when any member's
-// use is unknown or some member would still fill one.
-func nsUnusedVolumes(pods []*corev1.Pod, containers []string, results []*CheckpointResult) ([]string, string) {
-	uses := make([]webhook.MemberVolumeUse, len(results))
-	for i, r := range results {
-		u := webhook.MemberVolumeUse{Pod: pods[i], Container: containers[i],
-			Large: webhook.VolumesAt(pods[i], containers[i], r.LargeEmptyDirs)}
-		if r.UsedMounts != nil {
-			u.Used = webhook.VolumesAt(pods[i], containers[i], *r.UsedMounts)
-		}
-		uses[i] = u
-	}
-	unused, why := webhook.GroupUnusedVolumes(uses)
-	// v1's decision pools volumes by name across members, which were
-	// ranks of one template. A namespace's members are different pods: a
-	// volume is skipped only when every member whose checkpointed
-	// container mounts it measured it large, so a small read-only volume
-	// of the same name in another pod (merged CA certificates, read again
-	// after the restore) keeps its setup.
-	var out []string
-	for _, v := range unused {
-		ok := true
-		for _, u := range uses {
-			if mounts(u.Pod, u.Container, v) && !slices.Contains(u.Large, v) {
-				ok, why = false, "member "+u.Pod.Namespace+"/"+u.Pod.Name+" mounts "+v+" but did not measure it large"
-			}
-		}
-		if ok {
-			out = append(out, v)
-		}
-	}
-	if len(out) == 0 {
-		return nil, why
-	}
-	return out, ""
-}
-
-// mounts reports whether container of pod mounts volume v, by any path.
-func mounts(pod *corev1.Pod, container, v string) bool {
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name != container {
-			continue
-		}
-		for _, vm := range pod.Spec.Containers[i].VolumeMounts {
-			if vm.Name == v {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // nsKeptKeys are the record keys a commit keeps from the claim.

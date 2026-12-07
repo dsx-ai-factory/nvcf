@@ -600,51 +600,32 @@ func initSkipped(p *corev1.Pod, name string) bool {
 	return false
 }
 
-// A namespace capture whose dumps used none of a volume (the model an
-// init downloads into an emptyDir) restores into placeholders that skip
-// the init filling only it: every placeholder runs in seconds instead of
-// downloading the model again, past the restore's wait. v1's rule decides
-// what is skippable: an init that also fills a volume a container reads
-// still runs, and, as it may read the unused volume, so does the init that
-// fills it (the negative check). A capture that found every volume used
-// skips nothing.
-func TestNSPlaceholderSkipsInitsFillingOnlyUnusedVolumes(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		unused     []string
-		alsoModels bool
-		skip       bool
-	}{
-		{"unused model volume", []string{"ngc-models"}, false, true},
-		{"an init that fills it and a used volume", []string{"ngc-models"}, true, false},
-		{"every volume used", nil, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := newNSBed(t)
-			b.labels["sr-b"] = nsFnLabels
-			setup := withModelDownload(tc.alsoModels)
-			rec := recordOf(t, nsShapes[1], "sr-src", b.scale, setup)
-			rec.UnusedVolumes = tc.unused
-			b.records[rec.Key] = rec
-			for _, p := range nsShapes[1].pods("sr-b", "2") {
-				got := b.admit(t, setup(p))
-				if got.Annotations[nscapture.SessionAnnotation] != rec.Key {
-					t.Fatalf("%s not a placeholder: %v", got.Name, got.Annotations)
-				}
-				if initSkipped(got, "download-ngc-model") != tc.skip {
-					t.Errorf("%s: download-ngc-model skipped=%v, want %v", got.Name, !tc.skip, tc.skip)
-				}
-				if initSkipped(got, "write-config") {
-					t.Errorf("%s: write-config skipped, but it fills config, which main reads", got.Name)
-				}
-				want := ""
-				if tc.skip {
-					want = "download-ngc-model"
-				}
-				if got.Annotations[SkippedInitsAnnotation] != want {
-					t.Errorf("%s: skipped-inits annotation %q, want %q", got.Name, got.Annotations[SkippedInitsAnnotation], want)
-				}
-			}
-		})
+// A dump shows only the files open at that instant. A worker that loaded
+// its base model and closed the files had nothing open in the model
+// volume, yet it reads the volume again later (a lazily loaded adapter, a
+// tokenizer reload). So a namespace placeholder runs every init, the one
+// downloading the model too, even for a record whose capture found the
+// volume unused: a restored worker never finds its volume empty.
+func TestNSPlaceholderRunsEveryInitEvenWithNoFileOpenAtDump(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	setup := withModelDownload(false)
+	rec := recordOf(t, nsShapes[1], "sr-src", b.scale, setup)
+	d := map[string]string{}
+	rec.Encode(d)
+	d["unusedVolumes"] = "ngc-models" // what a capture that saw no open file in it wrote
+	back, _, err := nscapture.DecodeRecord(rec.Key, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.records[back.Key] = back
+	for _, p := range nsShapes[1].pods("sr-b", "2") {
+		got := b.admit(t, setup(p))
+		if got.Annotations[nscapture.SessionAnnotation] != back.Key {
+			t.Fatalf("%s not a placeholder: %v", got.Name, got.Annotations)
+		}
+		if initSkipped(got, "download-ngc-model") || got.Annotations[SkippedInitsAnnotation] != "" {
+			t.Errorf("%s skips %q: a restored worker would find its model volume empty", got.Name, got.Annotations[SkippedInitsAnnotation])
+		}
 	}
 }

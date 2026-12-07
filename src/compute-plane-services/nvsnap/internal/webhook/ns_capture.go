@@ -16,7 +16,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -257,13 +256,10 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	if i < len(rec.Bundles) && rec.Bundles[i] != "" {
 		man.SourcePodMeta[BundleMeta] = rec.Bundles[i]
 	}
-	if len(rec.UnusedVolumes) > 0 {
-		// The placeholder skips the inits that fill only these
-		// (unusedForPlaceholder, v1's rule): a failed restore deletes the
-		// placeholders, and their replacements start cold, running every
-		// init.
-		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(rec.UnusedVolumes, ",")
-	}
+	// The placeholder runs every init: no volume of a namespace's pods is
+	// skipped. A dump shows only the files open at that instant; a worker
+	// that loaded its model and closed the files reads the volume again
+	// later (a lazily loaded adapter), and would find it empty.
 	cp, err := m.criuPlaceholderPatches(pod, rec.Checkpoints[i], man, len(rec.Checkpoints) > 1)
 	if err != nil {
 		return nil, err

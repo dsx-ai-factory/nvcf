@@ -306,12 +306,11 @@ aliases (`serviceAddrs`) are kept for the restore.
      capture) that ends cold fails the capture (`restore-failed`,
      `coldVerifyFailed`): the next warm instance captures again while the
      configuration has capture attempts left (3), and never past them.
-     Placeholders skip the inits that fill only volumes no dumped process
-     of any member used (v1's rule, `GroupUnusedVolumes`; emptyDirs a
-     member mounts read-only count by size too, such as a model a frontend
-     reads, and a volume counts only when every member that mounts it
-     measured it large): a failed restore deletes the placeholders and
-     their replacements run every init. A placeholder that already runs a GPU process (a
+     Placeholders run every init: no volume is skipped. A dump shows only
+     the files open at that instant, and a worker that loaded its model
+     and closed the files reads the volume again later (a lazily loaded
+     adapter, a tokenizer reload), so a volume with no file open at the
+     dump is not unused. A placeholder that already runs a GPU process (a
      CUDA sidecar sharing its pid namespace) refuses the restore, and the
      restore fails: unlike v1, an all-refused group is never read as
      already restored (`nsRestoreRequest`, `refusedIsFailure`).
