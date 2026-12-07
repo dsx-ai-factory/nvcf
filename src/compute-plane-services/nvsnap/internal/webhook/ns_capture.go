@@ -278,9 +278,6 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	if err != nil {
 		return nil, fmt.Errorf("the captured pod's model landing is not available: %w", err)
 	}
-	if uri, ok := m.cacheURI(pod); ok {
-		cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
-	}
 	// Mutate puts the parts of the cold admission a placeholder keeps
 	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)

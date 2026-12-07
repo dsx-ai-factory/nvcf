@@ -512,6 +512,7 @@ a table names it. The tables, each entry with its reason, are in the code
 | | companion-tools | it mounts the recorded bundle version under the same volume, into the same containers |
 | | model-cache | it runs only the inits that fill a volume a container reads |
 | | cachedir | it is restored, not captured |
+| | criu-identity | the cache rank stamps (`cache-ordinal`, `cache-group-size`) are a capture pod's; the agent reads a placeholder's ranks from its record. A GPU placeholder gets `cache-uri`, which the restore's trust check reads, from its own patches |
 | model volume, election, rootfs or cachedir restore | model-cache, cachedir | the model comes from elsewhere |
 | restore-from that starts cold | cachedir | the plumbing is for an unstamped pod |
 
@@ -552,6 +553,7 @@ not in this list:
 | `nvsnap-criu-bundle` volume source | the bundle version the checkpoint recorded |
 | `nvsnap-helper` volume and the restored container's mount | `nvsnap-idle` runs from it |
 | `nvsnap-reserve-pids` init container | frees the restored pids in a shared process namespace |
+| `cache-ordinal`, `cache-group-size` absent; `criu-group-companion` on a companion | a placeholder's ranks come from its record |
 | affinity | the node that holds the checkpoint |
 | `nvsnap.io/capture-settled` gate replaced by `nvsnap.io/restored` | gated on the restore, not held for a capture |
 | the worker hold (`hold-invocations`, `nvsnap-hold`, `nvsnap-worker`), on the NVCF utils pod | a namespace with a usable capture is not captured again |
@@ -569,8 +571,25 @@ stamped pod that starts cold is admitted as an unstamped one.
 Before a restore, its driver compares each placeholder with them
 (`IdentityDrift`). A placeholder that lacks one ends the session cold, in
 any namespace. In the verify restore (the source namespace) a different
-value does too. The capture then fails its verify (`restore-failed`)
-instead of being marked verified.
+value of `nvsnap.io/process-config` does too (`Config.IdentityValues`).
+The capture then fails its verify (`restore-failed`) instead of being
+marked verified.
+
+`nvsnap.io/admitted-config` is required present, not equal. Its hash
+folds in the namespace's tenant, which admission reads from the API
+(`tenant.Resolver.Scope`); a failed read takes the namespace as the
+tenant. That fallback is the isolation-safe answer (a cache is never
+shared on a guess), so it stays, and a retry would spend the webhook's
+time budget. Comparing the value would let one failed read fail a sound
+verify and burn the capture. Whether the configuration is the record's
+is the restore's trust check (`cache-uri` bound to the record), not this
+guard's. `process-config` is a hash of the spec alone, read from nothing.
+`TestTenantReadFailureDoesNotFailTheVerify` pins this.
+
+The plan's parts may set the same variable: a `DebugEnv` value wins over
+gpushare's `NCCL_IBVERBS_LIB` (`TestDebugEnvWinsOverGPUShare`). Two parts
+that add one label or annotation with different values are a bug:
+`mergePatchPlan` logs it, and the tests fail on it.
 
 ## Records
 

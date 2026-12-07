@@ -319,6 +319,12 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreAnnotation), Value: checkpointID},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIURestoreContainerAnnotation), Value: c.Name},
 	)
+	// A GPU placeholder keeps the configuration a cold admission stamps
+	// (criuIdentityPatches), for the restore's trust check, which binds it
+	// to the record; not the cache rank stamps, a capture pod's.
+	if uri, ok := m.cacheURI(pod); ok && gpuRequest(pod) > 0 {
+		patches = append(patches, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CacheURIAnnotation), Value: uri})
+	}
 	patches = append(patches, criuNodePreference(pod, man.CapturedOnNodes)...)
 	patches = append(patches, restoredGatePatches(pod)...)
 	return patches, nil

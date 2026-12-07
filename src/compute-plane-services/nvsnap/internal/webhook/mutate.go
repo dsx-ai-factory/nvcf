@@ -191,6 +191,13 @@ func isMetadataMap(path string) bool {
 	return path == "/metadata/labels" || path == "/metadata/annotations"
 }
 
+// metaConflict is called when one plan adds a label or annotation twice
+// with different values. Tests make it fail.
+var metaConflict = func(path, first, second string) {
+	logrus.WithFields(logrus.Fields{"path": path, "first": first, "second": second}).
+		Warn("webhook: two admission patches set one key to different values; the later wins")
+}
+
 func mergePatchPlan(patches []PatchOp) []PatchOp {
 	bootstrapped := map[string]bool{}    // array path -> already has a bootstrap add
 	seen := map[string]map[string]bool{} // array path -> element names emitted
@@ -204,16 +211,28 @@ func mergePatchPlan(patches []PatchOp) []PatchOp {
 		seen[arr][name] = true
 	}
 	metaAdded := map[string]string{} // label or annotation path -> value added
+	metaKey := func(path string) bool {
+		return strings.HasPrefix(path, "/metadata/annotations/") || strings.HasPrefix(path, "/metadata/labels/")
+	}
 	out := make([]PatchOp, 0, len(patches))
 	for _, p := range patches {
 		if p.Op != "add" {
+			// A remove or replace of a key ends what an earlier add set.
+			if metaKey(p.Path) {
+				delete(metaAdded, p.Path)
+			}
 			out = append(out, p)
 			continue
 		}
-		if strings.HasPrefix(p.Path, "/metadata/annotations/") || strings.HasPrefix(p.Path, "/metadata/labels/") {
+		if metaKey(p.Path) {
 			if v, ok := p.Value.(string); ok {
-				if prev, seen := metaAdded[p.Path]; seen && prev == v {
-					continue
+				if prev, seen := metaAdded[p.Path]; seen {
+					if prev == v {
+						continue
+					}
+					// Two parts of one plan disagree on a key: the later
+					// wins, as JSON Patch applies it; a bug to surface.
+					metaConflict(p.Path, prev, v)
 				}
 				metaAdded[p.Path] = v
 			}

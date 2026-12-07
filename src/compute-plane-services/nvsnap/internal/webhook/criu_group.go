@@ -293,7 +293,6 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		admit(metrics.AdmitCold, "model-unavailable")
 		return nil
 	}
-	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
 	// Mutate puts the parts of the cold admission a placeholder keeps
 	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)

@@ -264,7 +264,7 @@
      },
      {
       "name": "GROVE_HEADLESS_SERVICE",
-      "value": "redacted"
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
      },
      {
       "name": "GROVE_PCLQ_POD_INDEX",
@@ -380,7 +380,7 @@
      },
      {
       "name": "MX_MODEL_REVISION",
-      "value": "redacted"
+      "value": "hf-1bae0e1088993b9b82de08f59de5be5a34e42170"
      },
      {
       "name": "MX_POOL_REG",
@@ -1051,7 +1051,7 @@
      },
      {
       "name": "GROVE_HEADLESS_SERVICE",
-      "value": "redacted"
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
      },
      {
       "name": "GROVE_PCLQ_POD_INDEX",
@@ -1267,7 +1267,7 @@
      },
      {
       "name": "GROVE_HEADLESS_SERVICE",
-      "value": "redacted"
+      "value": "dsv-pd-0.sr-00000000-0000-0000-0000-000000000001.svc.cluster.local"
      },
      {
       "name": "GROVE_PCLQ_POD_INDEX",
@@ -1381,7 +1381,7 @@
      },
      {
       "name": "DYN_NAMESPACE",
-      "value": "redacted"
+      "value": "sr-00000000-0000-0000-0000-000000000001-dsv-pd"
      },
      {
       "name": "DYN_NAMESPACE_WORKER_SUFFIX",
@@ -1437,7 +1437,7 @@
      },
      {
       "name": "MX_MODEL_REVISION",
-      "value": "redacted"
+      "value": "hf-1bae0e1088993b9b82de08f59de5be5a34e42170"
      },
      {
       "name": "MX_POOL_REG",

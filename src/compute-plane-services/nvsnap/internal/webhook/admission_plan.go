@@ -59,6 +59,10 @@ var placeholderReplaces = map[planPart]string{
 	partModelCache: "the placeholder runs only the inits that fill a volume a container reads, its download seeded as " +
 		"placeholderModelCachePatches decides",
 	partCacheDir: "the cachedir capture plumbing is for a pod to be captured; a placeholder is restored",
+	partCRIUIdentity: "the cache rank stamps (cache-ordinal, cache-group-size) describe a pod to be captured; a " +
+		"placeholder carries its group's annotations instead, and the agent reads its ranks from the record " +
+		"(a lone rank's size 1 would make it ignore a sibling instance's worker); it gets cache-uri, which the " +
+		"restore's trust check reads, from its own patches",
 }
 
 // sourceReplaces are the parts a pod whose model comes from somewhere else
