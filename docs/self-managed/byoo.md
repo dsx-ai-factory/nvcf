@@ -122,7 +122,11 @@ ephemeral-storage requests of the DaemonSet pods bound to each node, once per
 instance type and before it carves instance types. Nodes that share an instance
 type are charged the largest amount requested on any of them, so a node whose
 DaemonSet pods are missing or being replaced does not raise the storage of its
-instance type. An `ephemeral-storage` entry in
+instance type while another node of that type still has its DaemonSet pods
+bound. When no node of the type has a DaemonSet pod bound, for example a
+single-node instance type whose DaemonSet pod is being replaced, the instance
+type advertises its full allocatable storage until a replacement pod is bound
+and the next registration sync runs. An `ephemeral-storage` entry in
 `byoo.additionalResourceOverhead` that only reserved room for DaemonSet pods can
 then be removed. DaemonSet CPU and memory requests are not subtracted, so keep
 any reservation for them. Static instance types are not changed.

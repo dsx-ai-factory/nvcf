@@ -4655,7 +4655,8 @@ func TestBackendK8sCache_Start_DaemonSetStorage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := newTestContext()
+			ctx, cancel := context.WithCancel(newTestContext())
+			t.Cleanup(cancel)
 			b := NewBackendk8sCacheBuilder().
 				WithNamespaceLabels(labels.Set{"foo": "bar"}).
 				WithClusterProvider("ON-PREM").
