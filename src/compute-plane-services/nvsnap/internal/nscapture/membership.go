@@ -41,6 +41,31 @@ func IsGPUPod(p *corev1.Pod) bool {
 	return false
 }
 
+// MayHoldGPU reports a pod that may hold a GPU: one IsGPUPod counts, one
+// that requests any extended resource with "gpu" in its name, or one with
+// a dynamic resource claim (whatever it claims: a claim's device class is
+// not read). Such a pod is never left out of a capture (LeaveOut).
+func MayHoldGPU(p *corev1.Pod) bool {
+	if IsGPUPod(p) || len(p.Spec.ResourceClaims) > 0 {
+		return true
+	}
+	for _, cs := range [][]corev1.Container{p.Spec.InitContainers, p.Spec.Containers} {
+		for _, c := range cs {
+			if len(c.Resources.Claims) > 0 {
+				return true
+			}
+			for _, rl := range []corev1.ResourceList{c.Resources.Limits, c.Resources.Requests} {
+				for name, q := range rl {
+					if strings.Contains(strings.ToLower(string(name)), "gpu") && !q.IsZero() {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Excluded reports whether p is excluded from namespace capture. A pod with
 // a GPU container never is (R8-H5): a container function's GPU pod carries
 // the platform's worker sidecar, and excluding is about freezing; the

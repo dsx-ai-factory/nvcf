@@ -112,13 +112,23 @@ CPU-only telemetry collector in CrashLoopBackOff because of its own config
 error. It will never become Ready, and before this rule it made the whole
 instance `not-warm` for good. Once the leader node is chosen from the
 whole namespace, the attempt leaves a member out when all of these hold
-(`Config.LeaveOut`, read from the pods alone):
+(`Config.LeaveOut`):
 
-- it requests no GPU, so the instance's warm state is not in it;
+- it can hold no GPU (`MayHoldGPU`): no `nvidia.com/gpu`, no extended
+  resource with "gpu" in its name, and no dynamic resource claim (pod
+  `resourceClaims` or container `resources.claims`, whatever is claimed);
 - it is not an edge pod. With the edge unknown, every member is the edge
   and none is left out;
-- it is crash-looping: Running, a container of it restarted, and it is not
-  Ready now (a container not running or not ready);
+- it is crash-looping: Running, not Ready, and a container (or init
+  container) that restarted is waiting in `CrashLoopBackOff` now, so no
+  process of it runs. A restart alone is not enough;
+- no member the capture keeps reaches it. Each kept member's network
+  namespace is sampled (the same connection list the edge sample reads,
+  every established TCP connection). None may have a connection to the
+  pod's IP, or to the cluster IP of any Service that selects it. If a
+  sample cannot be read, the member is not left out and the capture is
+  refused (`not-warm`). An agent that cannot be reached makes the attempt
+  wait;
 - every member of its controller is left out too. The record's count for
   each controller, and so the `/scale` check and the slots at restore,
   stay whole.
@@ -126,30 +136,53 @@ whole namespace, the attempt leaves a member out when all of these hold
 The rest of the attempt (hold, warm, preflight, edge sample, members
 unchanged, checkpoint, delete) runs on the remaining members. A left-out
 member is not held, dumped or deleted. If it was admitted with the capture
-readiness gate (held as if at the edge), the gate is released. The members' connections to it are
-closed before the dump, as for any pod outside the capture. Its restarts do
-not count as `member-changed`. A new pod in its place does count.
+readiness gate (held as if at the edge), the gate is released. Its
+restarts do not count as `member-changed`. Just before the record is
+claimed, each left-out member is checked again (`leftOutUnchanged`). It
+must be the same pod (same UID, not being deleted), still crash-looping,
+and still reached by no captured member, sampled again. Anything else is
+`member-changed`.
+
 The record lists each left-out member as `leftOut.<i>.pod`, `.controller`
 and `.why`. The agent's capture log line carries `leftOut`. Example why:
 "member grafana-alloy-... is not Ready (CrashLoopBackOff, 4 restarts):
-left out; it starts fresh".
+left out; it starts fresh". A crash-looping member that is kept says why
+in the `not-warm` refusal ("not left out: ... member X holds a connection
+to it").
 
 At restore, a pod of a left-out controller is admitted cold. It does not
 open or end the session, and it holds no slot. Its controller creates it
 cold, as it would without the capture. Placeholders cover the captured
 slots only.
 
+The verify restore runs in the source namespace, where the left-out pod
+still runs. It cannot show that a later instance, which starts that pod
+fresh, works. The rule makes this check unnecessary, for two reasons:
+
+- At the decision and again just before the dump, no captured member had
+  a connection to the pod, directly or through a Service.
+- The pod was in back-off, so it had no process and held no state. The
+  captured members' state cannot refer to a live session with it.
+
+A fresh pod in a later instance is what the captured members saw: a peer
+that is not up. Their handling of that peer is the same as before the
+capture.
+
+Limits: a member that connects to the pod only now and then, between the
+two samples, is not seen. Such connects fail while the pod is in back-off,
+before or after the capture.
+
 These cases still refuse or wait, as before:
 
 - a GPU member that restarted (`not-warm`);
 - an edge pod that restarted (`not-warm`), or is not Ready (waited for);
-- a member that restarted and is Ready again: the instance restarted
-  under the capture (`not-warm`);
+- a member that restarted and runs again, Ready or not: the instance
+  restarted under the capture, or a dependency is coming back (`not-warm`);
+- a crash-looping pod that a captured member reaches (`not-warm`);
 - one crash-looping pod of a controller whose other pods serve (`not-warm`);
 - a member that is not Ready but never restarted. It may still be coming
   up, or waiting on the held edge, so it is waited for (`edge-dependency`
-  past the wait). Leaving it out could hide a real not-warm, and would
-  close live connections to a member the others may need.
+  past the wait).
 
 ## Worker hold
 

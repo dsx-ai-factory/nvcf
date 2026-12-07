@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"time"
 
@@ -274,10 +275,19 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// The leader is the whole namespace's, so one node decides whatever
 	// each reads of a broken member. A member broken on its own (no GPU,
-	// not the edge, crash-looping) is left out from here: the rest is
-	// decided, held, checked and captured without it (LeaveOut).
-	plan = c.Config.LeaveOut(plan, pods, svcs, deleted)
+	// not the edge, crash-looping, reached by no kept member) is left out
+	// from here: the rest is decided, held, checked and captured without
+	// it (LeaveOut).
+	plan, notLeftOut, err := c.Config.LeaveOut(plan, pods, svcs, deleted, c.reaches(ctx))
+	if errors.Is(err, ErrAgentUnreachable) {
+		return CaptureResult{Outcome: CaptureWait, Key: key, Detail: "whether a member reaches a crash-looping pod: " + err.Error()}
+	}
 	res := CaptureResult{Key: key, Members: len(plan.Members)}
+	if err != nil {
+		// Cannot tell whether a member depends on it: not left out.
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNotWarm,
+			"a member crash-loops, and whether a captured member reaches it cannot be read: %v", err)))
+	}
 	for _, l := range plan.LeftOut {
 		res.LeftOut = append(res.LeftOut, l.Why)
 	}
@@ -320,7 +330,11 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if !ok {
 		if who, restarted := restartedMember(plan.Pods()); restarted {
 			// Never warm again: nothing would capture this pod set.
-			return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNotWarm, "member %s restarted before the capture", who)))
+			r := refuse(ReasonNotWarm, "member %s restarted before the capture", who)
+			if w := notLeftOut[who]; w != "" {
+				r = refuse(ReasonNotWarm, "member %s restarted before the capture; not left out: %s", who, w)
+			}
+			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
 		}
 		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
 			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who), edgeReadySince(plan.Edge)))
@@ -348,13 +362,16 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// The pod set the plan was made of, still: a member added, gone or
 	// restarted, or a controller rescaled, is another namespace.
-	_, now, _, err := c.Engine.Read(ctx, ns)
+	_, now, nowSvcs, err := c.Engine.Read(ctx, ns)
 	if err != nil {
 		res.Outcome, res.Detail = CaptureWait, err.Error()
 		return res
 	}
 	if r := c.Config.SameMembers(plan, now); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, asRefusal(r), warmAt))
+	}
+	if r := c.leftOutUnchanged(ctx, plan, now, nowSvcs); r != nil {
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
 	if again, r := c.readScale(ctx, plan, now); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
@@ -460,6 +477,87 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		}
 	}
 	return res
+}
+
+// reaches returns LeaveOut's question for this attempt: which of kept
+// holds an established connection (either way) to one of addrs, by
+// sampling each kept member's connections (CaptureEngine.InboundConns,
+// every established connection of its network namespace) once per
+// attempt. Only a crash-looping member asks: a namespace without one is
+// not sampled.
+func (c *Capturer) reaches(ctx context.Context) func(p *corev1.Pod, addrs []string, kept []*corev1.Pod) (string, error) {
+	sampled := map[*corev1.Pod][]Conn{}
+	return func(_ *corev1.Pod, addrs []string, kept []*corev1.Pod) (string, error) {
+		return c.reachedBy(ctx, addrs, kept, sampled)
+	}
+}
+
+// reachedBy names the first of members with an established connection to
+// one of addrs, "" for none; sampled caches each member's sample.
+func (c *Capturer) reachedBy(ctx context.Context, addrs []string, members []*corev1.Pod, sampled map[*corev1.Pod][]Conn) (string, error) {
+	to := map[string]bool{}
+	for _, a := range addrs {
+		to[a] = true
+	}
+	for _, m := range members {
+		cs, ok := sampled[m]
+		if !ok {
+			var err error
+			if cs, err = c.Engine.InboundConns(ctx, m); err != nil {
+				return "", fmt.Errorf("pod %s: %w", m.Name, err)
+			}
+			sampled[m] = cs
+		}
+		for _, conn := range cs {
+			if to[connHost(conn.Remote)] {
+				return m.Name, nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func connHost(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+// leftOutUnchanged checks, just before the record is claimed, that every
+// member the plan left out is still the same pod (by UID, not being
+// deleted), still crash-looping, and still reached by no captured member
+// (sampled again): otherwise the plan is not the namespace any more
+// (member-changed).
+func (c *Capturer) leftOutUnchanged(ctx context.Context, plan *Plan, now []corev1.Pod, svcs []corev1.Service) *Refusal {
+	if len(plan.leftOutPods) == 0 {
+		return nil
+	}
+	byUID := map[string]*corev1.Pod{}
+	for i := range now {
+		byUID[string(now[i].UID)] = &now[i]
+	}
+	sampled := map[*corev1.Pod][]Conn{}
+	for _, was := range plan.leftOutPods {
+		p := byUID[string(was.UID)]
+		switch {
+		case p == nil || p.DeletionTimestamp != nil || Terminal(p):
+			return refuse(ReasonMemberChanged, "left-out member %s is gone or being replaced", was.Name)
+		case func() bool { _, ok := crashLoop(p); return !ok }():
+			return refuse(ReasonMemberChanged, "left-out member %s is no longer crash-looping", was.Name)
+		}
+		who, err := c.reachedBy(ctx, LeftOutAddrs(p, svcs), plan.Pods(), sampled)
+		if err != nil {
+			if errors.Is(err, ErrAgentUnreachable) {
+				return refuse(ReasonAgentsUnsettled, "whether a member reaches left-out member %s: %v", was.Name, err)
+			}
+			return refuse(ReasonMemberChanged, "whether a member reaches left-out member %s cannot be read: %v", was.Name, err)
+		}
+		if who != "" {
+			return refuse(ReasonMemberChanged, "member %s now holds a connection to left-out member %s", who, was.Name)
+		}
+	}
+	return nil
 }
 
 // capturing reports a pod marked as being captured (MarkCapturing).

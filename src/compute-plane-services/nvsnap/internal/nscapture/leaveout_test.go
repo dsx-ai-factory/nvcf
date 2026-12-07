@@ -5,11 +5,13 @@ package nscapture
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
@@ -267,3 +269,152 @@ func TestCaptureReleasesALeftOutMembersGate(t *testing.T) {
 		t.Fatalf("released %v", b.eng.released)
 	}
 }
+
+// conns repeats one established connection for n samples.
+func conns(n int, c Conn) [][]Conn {
+	out := make([][]Conn, n)
+	for i := range out {
+		out[i] = []Conn{c}
+	}
+	return out
+}
+
+// A CPU member that restarted once and whose container runs again, only
+// its readiness probe failing, is not crash-looping (no CrashLoopBackOff):
+// it may be a dependency coming back. Not left out; refused as before.
+func TestCaptureRestartedOnceReadinessFailingIsNotLeftOut(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	a := podNamed(b, "grafana-alloy")
+	yes := true
+	a.Status.ContainerStatuses[0].RestartCount = 1
+	a.Status.ContainerStatuses[0].Started = &yes
+	a.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(t0.Add(50 * time.Minute))}}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("want refused not-warm, nothing left out, got %+v", res)
+	}
+}
+
+// A crash-looping CPU pod a captured member holds a connection to (by its
+// pod IP, or by a Service that selects it) is a dependency: never left
+// out. The instance is refused.
+func TestCaptureCrashLoopingPodAMemberReachesIsRefused(t *testing.T) {
+	for _, tc := range []struct{ name, remote string }{
+		{"pod IP", "10.0.99.4:4317"},
+		{"Service", "172.20.0.44:4317"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := alloyBed(t, groveWithAlloy)
+			b.eng.svcs = append(b.eng.svcs, corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "alloy"},
+				Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "grafana-alloy"}, ClusterIP: "172.20.0.44"}})
+			dec := podNamed(b, "dsv-0-decode-q2w8")
+			b.eng.inbound[dec.Name] = conns(10, Conn{Local: dec.Status.PodIP + ":51234", Remote: tc.remote})
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonNotWarm || len(res.LeftOut) != 0 ||
+				!strings.Contains(res.Detail, dec.Name) || len(b.eng.checkpoints) != 0 {
+				t.Fatalf("want refused not-warm naming %s, got %+v", dec.Name, res)
+			}
+		})
+	}
+}
+
+// Whether a member reaches the pod cannot be read (not an agent
+// restarting): refused, never left out blind.
+func TestCaptureCrashLoopingPodUnreadableConnsIsRefused(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	b.eng.inboundErr = errTest
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || len(res.LeftOut) != 0 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("want refused, got %+v", res)
+	}
+}
+
+// A left-out pod changed during the attempt: replaced (a new UID), being
+// deleted, or Ready again. The plan is not the namespace any more:
+// member-changed.
+func TestCaptureLeftOutPodChangedDuringTheAttempt(t *testing.T) {
+	for name, change := range map[string]func(p *corev1.Pod){
+		"replaced": func(p *corev1.Pod) { p.UID = "new-uid"; p.Name = "grafana-alloy-6c9d-zz9q1" },
+		"being deleted": func(p *corev1.Pod) {
+			now := metav1.NewTime(t0.Add(time.Hour))
+			p.DeletionTimestamp = &now
+		},
+		"Ready again": func(p *corev1.Pod) {
+			warmSince(t0.Add(59*time.Minute), true)(p)
+			p.Status.ContainerStatuses[0].RestartCount = 4
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := alloyBed(t, groveWithAlloy)
+			b.eng.onRead = func(n int, pods []corev1.Pod) {
+				if n < 2 {
+					return
+				}
+				for i := range pods {
+					if strings.HasPrefix(pods[i].Name, "grafana-alloy") {
+						change(&pods[i])
+					}
+				}
+			}
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Refusal == nil || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+				t.Fatalf("want member-changed, got %+v", res)
+			}
+		})
+	}
+}
+
+// A member that comes to reach the left-out pod during the attempt (the
+// second look) refuses it too.
+func TestCaptureLeftOutPodReachedLaterIsMemberChanged(t *testing.T) {
+	b := alloyBed(t, groveWithAlloy)
+	dec := podNamed(b, "dsv-0-decode-q2w8")
+	b.eng.inbound[dec.Name] = append([][]Conn{nil}, conns(10, Conn{Local: dec.Status.PodIP + ":51234", Remote: "10.0.99.4:4317"})...)
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Refusal == nil || res.Refusal.Reason != ReasonMemberChanged || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("want member-changed, got %+v", res)
+	}
+}
+
+// A record with no member left out reads back with none.
+func TestRecordWithoutLeftOutDecodes(t *testing.T) {
+	d := map[string]string{}
+	Record{Key: "k", State: StateComplete, Scope: "s", Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}},
+		Checkpoints: []string{"ck"}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}.Encode(d)
+	r, ok, err := DecodeRecord("k", d)
+	if !ok || err != nil || len(r.LeftOut) != 0 || len(r.Slots) != 1 {
+		t.Fatalf("%+v %v %v", r, ok, err)
+	}
+	if _, left := r.LeftOutController("apps/StatefulSet/w"); left {
+		t.Fatal("a captured controller reads as left out")
+	}
+}
+
+// A pod that may hold a GPU some other way than nvidia.com/gpu (a DRA
+// resource claim, or another GPU extended resource) is never left out.
+func TestCaptureDRAOrOtherGPUPodIsNeverLeftOut(t *testing.T) {
+	for name, opt := range map[string]podOpt{
+		"pod resource claim": func(p *corev1.Pod) {
+			p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpus"}}
+			p.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "gpus"}}
+		},
+		"other gpu resource": func(p *corev1.Pod) {
+			p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"example.com/gpu-h100": *resourceOne()}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sh := shape{name: name, pods: func(ns, salt string) []corev1.Pod {
+				return append(shapes[1].pods(ns, salt), *alloy(ns, "xk2p9"+salt, opt, stamped()))
+			}}
+			b := alloyBed(t, sh)
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome == CaptureCaptured || len(res.LeftOut) != 0 {
+				t.Fatalf("want not left out, got %+v", res)
+			}
+		})
+	}
+}
+
+var errTest = errors.New("test: cannot read the connections")
+
+func resourceOne() *resource.Quantity { return resource.NewQuantity(1, resource.DecimalSI) }
