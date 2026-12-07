@@ -145,8 +145,12 @@ stream. It is opt-in. `TestSingleClusterHelmfile` skips it unless
   drains in-flight requests until its shutdown deadline. Against an older
   Pylon the scenario fails with 502s or cut streams. If the stack-pinned
   Pylon predates that behavior, set
-  `api.remoteConfig.configData.nvcf.sidecars.llm-router-client-image` in the
-  Helmfile environment to a Pylon image that includes it.
+  `api.remoteConfig.configData.nvcf.sidecars.llm-router-client-image` to a
+  Pylon image that includes it in
+  `tests/bdd/fixtures/self-managed-local-bdd.yaml`. Do not edit
+  `deploy/stacks/self-managed/environments/local-bdd.yaml`: the feature
+  Background recreates it from that fixture on every run. Keep the fixture
+  change local and do not commit it.
 - `python3` on `PATH` for the load script.
 
 The load phase lasts 15s before the removal, through the removed pod's drain
