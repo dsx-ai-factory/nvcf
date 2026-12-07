@@ -236,7 +236,7 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 	} else if c.Args != nil {
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/args"})
 	}
-	patches = append(patches, placeholderInitPatches(pod, group, c.Name, m.unusedForPlaceholder(pod, group, man))...)
+	patches = append(patches, placeholderInitPatches(pod, group)...)
 	if c.LivenessProbe != nil {
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/livenessProbe"})
 	}
@@ -449,19 +449,16 @@ func jsonPointerEscape(s string) string {
 // like any other sidecar, and runs unchanged. Skipped, it would exit, be
 // restarted, and hold back every init container after it.
 //
-// unused names the emptyDir volumes the group's capture found no restored
-// process using (UnusedVolumes), when the group skips the setup that fills
-// them; nil keeps every init that writes what the checkpointed container
-// mounts. The restored processes keep the files they had open, so a volume
-// none of them used needs none of its contents.
-func placeholderInitPatches(pod *corev1.Pod, group bool, container string, unused map[string]bool) []PatchOp {
+// Every init that writes a volume the checkpointed container mounts runs,
+// whatever its dump saw open: a dump shows only the files open at that
+// instant, and a restored engine reads its volumes again later (a lazily
+// loaded adapter, a tokenizer reload).
+func placeholderInitPatches(pod *corev1.Pod, group bool) []PatchOp {
 	if !group {
 		return nil
 	}
-	keep := initsToKeep(pod, container, unused)
-	base0 := initsToKeep(pod, container, nil)
+	keep := initsToKeep(pod)
 	var patches []PatchOp
-	var skippedForUnused []string
 	for i := range pod.Spec.InitContainers {
 		init := &pod.Spec.InitContainers[i]
 		if keep[i] {
@@ -473,10 +470,6 @@ func placeholderInitPatches(pod *corev1.Pod, group bool, container string, unuse
 			op = "replace"
 		}
 		reason := init.Name + " leaves nothing the pod's running containers read"
-		if base0[i] {
-			reason = init.Name + " fills only volumes no restored process uses"
-			skippedForUnused = append(skippedForUnused, init.Name)
-		}
 		patches = append(patches, PatchOp{Op: op, Path: base + "/command",
 			Value: []string{HelperBin, "skip", "--reason", "restore placeholder: " + reason}})
 		if init.Args != nil {
@@ -488,9 +481,6 @@ func placeholderInitPatches(pod *corev1.Pod, group bool, container string, unuse
 			patches = append(patches, PatchOp{Op: "add", Path: base + "/volumeMounts/-", Value: helperMount()})
 		}
 	}
-	if len(skippedForUnused) > 0 {
-		patches = append(patches, newMetaPatcher(pod).annotation(SkippedInitsAnnotation, strings.Join(skippedForUnused, ","))...)
-	}
 	return patches
 }
 
@@ -498,11 +488,7 @@ func placeholderInitPatches(pod *corev1.Pod, group bool, container string, unuse
 // runs: native sidecars, and every init that writes a data volume read by a
 // container that runs in the placeholder (every regular container, every
 // native sidecar, every init kept), until no more are kept.
-//
-// The checkpointed container's mounts of emptyDir volumes in unused do not
-// count as reads: its processes are restored, not started, and the capture
-// found none of them using those volumes. Every other container's do.
-func initsToKeep(pod *corev1.Pod, container string, unused map[string]bool) map[int]bool {
+func initsToKeep(pod *corev1.Pod) map[int]bool {
 	volumes := map[string]corev1.Volume{}
 	for i := range pod.Spec.Volumes {
 		volumes[pod.Spec.Volumes[i].Name] = pod.Spec.Volumes[i]
@@ -514,19 +500,7 @@ func initsToKeep(pod *corev1.Pod, container string, unused map[string]bool) map[
 		}
 	}
 	for i := range pod.Spec.Containers {
-		c := &pod.Spec.Containers[i]
-		if c.Name != container || len(unused) == 0 {
-			mount(c)
-			continue
-		}
-		for _, vm := range c.VolumeMounts {
-			// A subPath mount reads a file the setup put there; without it
-			// kubelet would make a directory in its place.
-			if v, ok := volumes[vm.Name]; ok && v.EmptyDir != nil && unused[vm.Name] && vm.SubPath == "" && vm.SubPathExpr == "" {
-				continue
-			}
-			read[vm.Name] = true
-		}
+		mount(&pod.Spec.Containers[i])
 	}
 	keep := map[int]bool{}
 	for i := range pod.Spec.InitContainers {

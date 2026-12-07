@@ -374,11 +374,6 @@ type CheckpointRequest struct {
 	// gets an identity of its own instead of the content hash, which
 	// several captures of one configuration share.
 	CaptureID string `json:"captureId,omitempty"`
-
-	// VolumeUse asks for the mounts the dumped processes use
-	// (CheckpointResult.UsedMounts), for a group capture's decision on the
-	// setup its placeholders skip (webhook/unused_volumes.go).
-	VolumeUse bool `json:"volumeUse,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -420,10 +415,6 @@ type CheckpointResult struct {
 	// checkpointstore.HashInput).
 	CatalogInfo *CatalogInfo `json:"catalogInfo,omitempty"`
 
-	// UsedMounts are the mountpoints of the mounts the dumped processes
-	// use (volume_uses.go), when the request asked (VolumeUse): nil when
-	// not known, empty for none.
-	UsedMounts *[]string `json:"usedMounts,omitempty"`
 	// LargeEmptyDirs are the mountpoints of the emptyDirs too large to
 	// copy into the checkpoint (captureReplayMounts), whose contents a
 	// restore does not bring back.
@@ -1144,14 +1135,6 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		Hash:           catalog.Hash,
 		CatalogInfo:    &catalog,
 		LargeEmptyDirs: largeEmptyDirs,
-	}
-	if req.VolumeUse {
-		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {
-			log.WithError(uerr).Warn("Cannot tell which mounts the dumped processes use; the group's restores run all their setup")
-		} else {
-			result.UsedMounts = &used
-			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": largeEmptyDirs}).Info("Mounts the dumped processes use")
-		}
 	}
 
 	// Phase 5d: removed the legacy promoteCheckpointToBackend call. The

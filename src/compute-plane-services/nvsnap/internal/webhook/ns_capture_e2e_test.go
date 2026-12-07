@@ -125,7 +125,9 @@ func (r *e2eRestorer) Restore(_ context.Context, rec nscapture.Record, ph []*cor
 	return nil
 }
 func (r *e2eRestorer) Delete(context.Context, *corev1.Pod) error { return nil }
-func (r *e2eRestorer) Restored(p *corev1.Pod) bool { return p.Annotations[CRIURestoredAnnotation] != "" }
+func (r *e2eRestorer) Restored(p *corev1.Pod) bool {
+	return p.Annotations[CRIURestoredAnnotation] != ""
+}
 
 // runWarm makes ns's admitted pods run on node-a, ready since e2eT0 (the
 // edge still held: not Ready), but for a held worker container: NotReady

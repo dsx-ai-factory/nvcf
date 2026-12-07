@@ -627,8 +627,8 @@ func TestNSPlaceholderRunsEveryInitEvenWithNoFileOpenAtDump(t *testing.T) {
 		if got.Annotations[nscapture.SessionAnnotation] != back.Key {
 			t.Fatalf("%s not a placeholder: %v", got.Name, got.Annotations)
 		}
-		if initSkipped(got, "download-ngc-model") || got.Annotations[SkippedInitsAnnotation] != "" {
-			t.Errorf("%s skips %q: a restored worker would find its model volume empty", got.Name, got.Annotations[SkippedInitsAnnotation])
+		if initSkipped(got, "download-ngc-model") {
+			t.Errorf("%s skips its model download: a restored worker would find its model volume empty", got.Name)
 		}
 	}
 }

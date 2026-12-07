@@ -19,7 +19,6 @@ default namespace, `nvsnap-system`.
   - [Leave-running capture failures](#leave-running-capture-failures)
 - [NvsnapInventoryStale](#nvsnapinventorystale)
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
-- [Group restores that skip setup](#group-restores-that-skip-setup)
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
@@ -153,18 +152,6 @@ only its own namespace restores from it.
 `kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying" and (.data.abandonedAt|not)) | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
 An instance deleted and restored again within 6 min each time (a test loop) never verifies; otherwise
 [follow its last restore](#following-one-capture-or-restore).
-
-## Group restores that skip setup
-
-A capture records emptyDirs too large to copy (usually the model download) that no restored process uses; its restores
-then skip the inits that only fill them.
-
-- Decision: the leader agent logs `no restored process uses these volumes` or `its restores run all their setup`; the
-  record has it: `kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o jsonpath='{.data.unusedVolumes}'`.
-- A placeholder's `nvsnap.io/skipped-inits` names what it skipped.
-- A workload that reads its model files again after it starts must keep its setup: annotate its pods
-  `nvsnap.io/keep-inits: "true"`. Verification checks that pods stay Ready, not that they serve, so it does not catch
-  this.
 
 ## NCCL over RDMA (`webhook.gpushareIBV`)
 
