@@ -111,7 +111,7 @@ sequenceDiagram
         API->>SIS: get instances for the deployment
         alt instance lookup fails
             SIS-->>API: error
-            API->>DB: DEPLOYING to ERROR
+            API->>DB: save error health info, then attempt DEPLOYING to ERROR
         else lookup succeeds
             SIS-->>API: instance states
             alt every specification has at least its minimum number of running instances
@@ -121,8 +121,8 @@ sequenceDiagram
             else otherwise
                 Note over API: stays DEPLOYING (instances still starting or not yet reported), may request more instances
             end
-            Note over API: if saving health info fails, reconciliation attempts DEPLOYING to ERROR, but an already persisted ACTIVE status can remain
         end
+        Note over API: a health-info save failure can prevent the ERROR transition, leaving DEPLOYING or an already persisted ACTIVE status unchanged
     end
 ```
 
