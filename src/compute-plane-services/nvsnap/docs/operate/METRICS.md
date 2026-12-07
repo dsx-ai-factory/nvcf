@@ -74,6 +74,7 @@ percentiles there.
 | `nvsnap_build_info` | `version` | 1 per agent, for its bundle version |
 | `nvsnap_model_cache_inits_total` | `result` | Model downloads: `seeded` (from the cache), `downloaded`, `failed` |
 | `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
+| `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
 | `nvsnap_namespace_capture_hold_mode_total` | `mode`, `outcome` | Decided namespace capture attempts (v2) by how invocations were kept away: `worker` (every NVCF worker held) or `edge` (the edge hold fallback); see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md#worker-hold) |
 

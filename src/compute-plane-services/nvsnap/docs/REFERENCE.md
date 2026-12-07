@@ -124,6 +124,7 @@ where the files column says.
 | `nvsnap.io/rails-serves` | `railsLabelServes` (internal/agent/rails_serve.go) | Names, on a serve pod, the node it serves. |
 | `nvsnap.io/rails-sources` | `railsAnnoSources` (internal/agent/rails_serve.go) | Lists, on a fetch pod, the nodes it reads from (railsLabelValue of each, comma-separated). |
 | `nvsnap.io/rails-wanted-until` | `railsAnnoWantedUntil` (internal/agent/rails_serve.go) | Keeps a serve pod until a fetcher that is waiting for it has created its fetch pod. |
+| `nvsnap.io/reclaim-pending` | `labelReclaimPending` (internal/checkpointstore/promoter_shared.go) | On a primary PV is the short hash of a delete that found it through a view and is waiting for the views to go: a later Delete finds the primary through it when no view is left. |
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |
@@ -132,11 +133,12 @@ where the files column says.
 | `nvsnap.io/source-engine` | `LabelSourceEngine` (internal/checkpointstore/cmregistry.go) | Is the engine type ("vllm", "sglang", "trtllm", "nim"). |
 | `nvsnap.io/source-image-base` | `LabelSourceImageBase` (internal/checkpointstore/cmregistry.go) | Is the base image name (no registry, no tag, DNS-label-sanitized). |
 | `nvsnap.io/source-namespace` | `LabelSourceNamespace` (internal/checkpointstore/cmregistry.go) | Identifies the originating pod's namespace. |
-| `nvsnap.io/source-pv` | `SourcePVLabel` (internal/modelvolume/modelvolume.go) | On a read-only view names the primary it was minted from, so liveness and retirement work per generation. |
+| `nvsnap.io/source-pv` | `SourcePVLabel` (internal/modelvolume/modelvolume.go)<br>`labelSourcePV` (internal/checkpointstore/promoter_shared.go) | On a read-only view names the primary it was minted from (modelvolume.SourcePVLabel), so liveness and retirement work per generation and a checkpoint delete hands back exactly that primary. |
 | `nvsnap.io/target-node` | `TargetNodeAnnotation` (internal/webhook/mutate.go) | Overrides the auto-pin to manifest.CapturedOnNodes. |
 | `nvsnap.io/tenant` | `LabelTenant` (internal/fnstatus/fnstatus.go) |  |
 | `nvsnap.io/v1alpha1` | inline: internal/server/server.go |  |
 | `nvsnap.io/volume-bytes` | `BytesAnnotation` (internal/modelvolume/modelvolume.go) | On a primary PV is the byte count of the tree it holds, measured at completion. |
+| `nvsnap.io/volume-handle-transform` | `annVolumeHandleTransform` (internal/checkpointstore/promoter_shared.go) | On a view names the volumeHandleTransforms entry that minted its handle from the primary's. |
 | `nvsnap.io/wait-for-cache` | `GateName` (internal/election/election.go) | Is the schedulingGates entry a follower carries until the capture for its hash is promoted. |
 
 ## Environment variables

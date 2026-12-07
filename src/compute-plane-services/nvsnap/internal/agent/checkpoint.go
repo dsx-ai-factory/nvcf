@@ -374,6 +374,20 @@ type CheckpointRequest struct {
 	// gets an identity of its own instead of the content hash, which
 	// several captures of one configuration share.
 	CaptureID string `json:"captureId,omitempty"`
+
+	// ResetPeersOutside, when set, holds the pod addresses of the captured
+	// group: after a dump that kills the source, its connections to any
+	// other peer are reset, so a registry or frontend outside the group
+	// drops the dead source at once (identity_peer_reset.go).
+	ResetPeersOutside []string `json:"resetPeersOutside,omitempty"`
+
+	// IdentityCheck, when set, is the etcd identity a capture read from
+	// this container's worker before the freeze (identity_etcd.go). Once
+	// the container is frozen, before CRIU runs, the worker's lease must
+	// still hold exactly those keys and values, else the dump fails
+	// before it runs (frozenIdentityCheck). CheckpointResult.IdentityChecked
+	// says it passed.
+	IdentityCheck *capturedIdentity `json:"identityCheck,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -399,6 +413,10 @@ type CheckpointResult struct {
 	// Job uses to name the per-capture PVC and ConfigMap.
 	Hash string `json:"hash,omitempty"`
 
+	// PeersReset reports a dump that reset its dead source's connections
+	// to peers outside the captured group, as ResetPeersOutside asked.
+	PeersReset bool `json:"peersReset,omitempty"`
+
 	// ReaderPVCName is the per-capture reader PVC the artifact lives
 	// on. Restorers mount this PVC at /checkpoints (subPath="criu")
 	// instead of hostPath. Set together with Hash when rootfs-capture
@@ -415,6 +433,10 @@ type CheckpointResult struct {
 	// checkpointstore.HashInput).
 	CatalogInfo *CatalogInfo `json:"catalogInfo,omitempty"`
 
+	// IdentityChecked: the request's IdentityCheck passed under the
+	// freeze. An agent that predates it leaves it false, and the capture
+	// fails rather than record an identity nobody checked.
+	IdentityChecked bool `json:"identityChecked,omitempty"`
 	// LargeEmptyDirs are the mountpoints of the emptyDirs too large to
 	// copy into the checkpoint (captureReplayMounts), whose contents a
 	// restore does not bring back.
@@ -907,7 +929,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
 	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
-		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot}
+		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot, ResetPeersOutside: req.ResetPeersOutside}
+	identityChecked := false
+	dopts.IdentityCheck = a.frozenIdentityCheck(ctx, req, &identityChecked)
 	var (
 		frozenAt, dumpAt clocks
 		held             bool
@@ -1123,18 +1147,23 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 
 	result := &CheckpointResult{
-		CheckpointID:   checkpointID,
-		CheckpointPath: checkpointDir,
-		CheckpointRef:  "", // Direct CRIU checkpoint, no containerd image
-		CheckpointSize: checkpointSize,
-		ContainerID:    containerInfo.ID,
-		OriginalImage:  containerInfo.Image,
-		GPUPID:         gpuPID,
-		Duration:       duration,
-		Timestamp:      time.Now(),
-		Hash:           catalog.Hash,
-		CatalogInfo:    &catalog,
-		LargeEmptyDirs: largeEmptyDirs,
+		CheckpointID:    checkpointID,
+		CheckpointPath:  checkpointDir,
+		CheckpointRef:   "", // Direct CRIU checkpoint, no containerd image
+		CheckpointSize:  checkpointSize,
+		ContainerID:     containerInfo.ID,
+		OriginalImage:   containerInfo.Image,
+		GPUPID:          gpuPID,
+		Duration:        duration,
+		Timestamp:       time.Now(),
+		Hash:            catalog.Hash,
+		CatalogInfo:     &catalog,
+		LargeEmptyDirs:  largeEmptyDirs,
+		IdentityChecked: identityChecked,
+		// The reset of the source's outside connections was asked and
+		// done (beginPeerReset): an agent too old to know the request
+		// leaves this false, and the capture's driver fails the capture.
+		PeersReset: len(req.ResetPeersOutside) > 0 && !req.LeaveRunning && a.identityEnabled(),
 	}
 
 	// Phase 5d: removed the legacy promoteCheckpointToBackend call. The

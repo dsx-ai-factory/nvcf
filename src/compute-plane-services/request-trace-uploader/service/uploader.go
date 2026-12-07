@@ -165,6 +165,9 @@ type Uploader struct {
 	cleaner   *cleanup.Cleaner
 	batcher   *batch.Batcher
 	guard     *diskguard.Guard
+	// guardRound is the cleanup round every give-up of one guard pass
+	// shares. Only enforceDiskBounds sets it, under the submit lock.
+	guardRound *cleanup.Cleaner
 
 	// Each stage has its own lock, so polling never waits behind a slow
 	// submit or a long intake. Close takes them all, in this order.
@@ -371,8 +374,9 @@ var errNotReady = errors.New("request trace uploader cannot start safely")
 // Run serves health at once, runs the startup steps, reports ready, and then
 // runs scan passes on the scan interval and poll rounds on the status
 // interval until ctx ends. Then it drains: it lets work in progress
-// finish, scans the spool one last time, submits what is prepared and polls
-// once more, all within the drain timeout, and releases
+// finish, keeps taking segments that close until the spool has been quiet
+// for the quiet window, then scans the spool one last time, submits what is
+// prepared and polls once more, all within the drain timeout, and releases
 // the spool. A backend or spool fault never stops the process; a journal it
 // cannot read keeps it live and not ready.
 func (u *Uploader) Run(ctx context.Context) error {
@@ -423,26 +427,39 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// finish and save its job id; the drain timeout bounds it.
 	work, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWork()
-	stop := make(chan struct{})
+	// The scan loop stops when the drain starts. Polling and the spool
+	// check keep running while the drain waits for a quiet spool, so an
+	// export that finishes frees its space, and stop before the final pass.
+	// Their work runs on rest, which ends with the wait, so a poll still
+	// running then does not use the final pass's time.
+	// A scan in progress at SIGTERM runs on scanning, which ends at the
+	// wait's cutoff, one quiet window before the drain timeout, so a create
+	// it started and that stalls cannot use the final pass's time.
+	stopScan, stopRest := make(chan struct{}), make(chan struct{})
+	scanning, stopScanWork := context.WithCancel(work)
+	defer stopScanWork()
+	rest, stopRestWork := context.WithCancel(work)
+	defer stopRestWork()
 	// Polling runs on the status interval, apart from scans, so a slow
 	// submit never holds back the confirmation of jobs already created.
 	// It also runs once when the first scan has submitted what it found.
 	scanned := make(chan struct{})
-	var loops sync.WaitGroup
-	loops.Add(3)
+	var scanLoop, restLoops sync.WaitGroup
+	scanLoop.Add(1)
+	restLoops.Add(2)
 	go func() {
-		defer loops.Done()
-		u.loop(work, stop, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
+		defer scanLoop.Done()
+		u.loop(scanning, stopScan, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
 	}()
 	go func() {
-		defer loops.Done()
-		u.loop(work, stop, u.pollInterval(), u.Poll, scanned, nil)
+		defer restLoops.Done()
+		u.loop(rest, stopRest, u.pollInterval(), u.Poll, scanned, nil)
 	}()
 	// The spool check runs on its own interval, so a long prepare or submit
 	// never delays it.
 	go func() {
-		defer loops.Done()
-		u.loop(work, stop, u.spoolCheckInterval(), func(ctx context.Context) error {
+		defer restLoops.Done()
+		u.loop(rest, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
 			u.reportUptime(readyAt)
 			// Job ages come from the journal, so they keep moving while a
 			// poll round waits on slow status calls.
@@ -454,18 +471,28 @@ func (u *Uploader) Run(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 	case err := <-serveErr:
-		close(stop)
+		close(stopScan)
+		close(stopRest)
 		stopWork()
-		loops.Wait()
+		scanLoop.Wait()
+		restLoops.Wait()
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
 
 	u.health.SetReady(false)
 	u.draining.Store(true)
+	drainBegan := time.Now()
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
-	close(stop)
-	loops.Wait()
+	// A cancel, as in the wait, so a create cut off here is interrupted.
+	scanCutoff := time.AfterFunc(u.cfg.DrainTimeout-u.cfg.DrainQuiet, stopScanWork)
+	defer scanCutoff.Stop()
+	close(stopScan)
+	scanLoop.Wait()
+	u.awaitQuiet(work, drainBegan)
+	stopRestWork()
+	close(stopRest)
+	restLoops.Wait()
 	if err := u.drain(work); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))
 	}
