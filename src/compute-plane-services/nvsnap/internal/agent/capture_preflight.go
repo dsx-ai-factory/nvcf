@@ -424,9 +424,9 @@ func netPlugin(procBase string, pid int) string {
 // the process itself tells them apart (nvsnap_ibv_fds), and its "quiesce"
 // refuses RDMA left outside NCCL's (UCX, NIXL), before anything stops, so
 // the workload runs on (gpushare.c do_quiesce). The warning names the NCCL
-// net plugin the process has loaded: if the plugin holds the devices (or
-// NCCL GIN is in use, which is not visible from here), "quiesce" refuses
-// by name (nvsnap_rdma_users.c). DEVX channel files are not looked at:
+// net plugin the process has loaded: if the plugin links libibverbs
+// (DT_NEEDED) and holds the devices (or NCCL GIN is in use, which is not
+// visible from here), "quiesce" refuses by name (nvsnap_rdma_users.c). DEVX channel files are not looked at:
 // UCX's IB transport (NIXL) keeps one, and the nixl pause handles it.
 func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []PreflightFinding {
 	pids := make([]int, 0, len(rdma))
@@ -440,7 +440,7 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 		if mapsIBVLib(procBase, pid) {
 			plugin := ""
 			if p := netPlugin(procBase, pid); p != "" {
-				plugin = fmt.Sprintf("; NCCL net plugin %s is loaded: if it holds them, or NCCL GIN is in use, the quiesce refuses by name", p)
+				plugin = fmt.Sprintf("; NCCL net plugin %s is loaded: if it links libibverbs and holds them, or NCCL GIN is in use, the quiesce refuses by name", p)
 			}
 			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "rdma", PID: pid,
 				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured%s",
