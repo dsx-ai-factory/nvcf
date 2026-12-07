@@ -704,6 +704,13 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		// multi-cluster control-plane is absent.
 		"k3d cluster get ncp-local-cp": {ExitCode: 1},
 	})
+	taskLifecycle, llmUndeploy := runner.respond, llmUndeployUnderLoadResults(true)
+	runner.respond = func(command string) (harness.Result, bool) {
+		if result, ok := llmUndeploy(command); ok {
+			return result, true
+		}
+		return taskLifecycle(command)
+	}
 	suite := newWiringSuite(t, runner)
 	runner.onRun = func(command string) error {
 		if command != templateCommand {
@@ -846,7 +853,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "function delete --deployment-only") {
 		t.Fatal("function deployment cleanup was never invoked")
 	}
-	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 12)
+	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 13)
 	assertVanityScenariosObserved(t, requestBody.seen, vanityShadow.seen)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"function delete --deployment-only --function-id", "--version-id") {
@@ -3390,6 +3397,9 @@ func TestSingleClusterHelmfile(t *testing.T) {
 	if os.Getenv(sampleLLMDecisionsImageEnv) == "" {
 		t.Logf("%s is not set, so the @llm-decision-routes scenarios are skipped", sampleLLMDecisionsImageEnv)
 	}
+	if os.Getenv(llmUndeployUnderLoadEnv) == "" {
+		t.Logf("%s is not set, so the @llm-undeploy-under-load scenario is skipped", llmUndeployUnderLoadEnv)
+	}
 	runLiveFeatureTags(t, "single-cluster-helmfile.feature", tags)
 }
 
@@ -3399,13 +3409,23 @@ func TestSingleClusterHelmfile(t *testing.T) {
 // only when an operator sets this variable.
 const sampleLLMDecisionsImageEnv = "SAMPLE_LLM_DECISIONS_IMAGE"
 
+// llmUndeployUnderLoadEnv opts in to the LLM undeploy-under-load scenario. It
+// needs free capacity for two instances and a Pylon that closes its
+// registration before it stops serving, which older pinned Pylon images do not.
+const llmUndeployUnderLoadEnv = "BDD_LLM_UNDEPLOY_UNDER_LOAD"
+
 // singleClusterHelmfileTags keeps candidate-only capacity validation in its
-// dedicated suite and excludes decision routes unless their sample is set.
+// dedicated suite and excludes the opt-in decision routes and undeploy-under-load
+// scenarios unless their variables are set.
 func singleClusterHelmfileTags() string {
+	tags := "~@capacity-recovery"
 	if os.Getenv(sampleLLMDecisionsImageEnv) == "" {
-		return "~@llm-decision-routes && ~@capacity-recovery"
+		tags = "~@llm-decision-routes && " + tags
 	}
-	return "~@capacity-recovery"
+	if os.Getenv(llmUndeployUnderLoadEnv) == "" {
+		tags += " && ~@llm-undeploy-under-load"
+	}
+	return tags
 }
 
 // sampleLLMEchoImageEnv selects the OpenAI-compatible sample the LLM
@@ -4866,7 +4886,7 @@ func TestVanityRequestBodyScenarioRejectsChangedBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, scenario, found := strings.Cut(string(data), "    @vanity-request-body\n")
-	scenario, _, ended := strings.Cut(scenario, "\n    # Proves the serve path")
+	scenario, _, ended := strings.Cut(scenario, "\n    # LLM undeploy under load")
 	if !found || !ended {
 		t.Fatal("missing vanity request body scenario")
 	}

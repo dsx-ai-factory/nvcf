@@ -1000,6 +1000,73 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
       And the HTTP response JSON field "choices.0.message.content.model" should equal "bdd-request-body"
       And the HTTP response JSON field "choices.0.message.content.messages.0.content" should equal "bdd-late-${BDD_REQUEST_BODY_PADDING}"
 
+    # LLM undeploy under load. Removes one of two serving instances of an LLM
+    # function while streamed chat completions run through the LLM gateway,
+    # and requires every response to be a complete 200. Each stream lasts about 8.5s, longer than
+    # the 5s a Pylon without the registration drain allowed in-flight
+    # requests. The scenario needs free capacity for two instances and a Pylon
+    # that closes its registration before it stops serving, so it is opt-in:
+    # TestSingleClusterHelmfile runs it only when BDD_LLM_UNDEPLOY_UNDER_LOAD
+    # is set. Depends on the earlier install and registration scenarios.
+    @llm-function-type @llm-undeploy-under-load
+    Scenario: LLM gateway keeps streamed responses complete while one instance is removed
+      Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
+
+      When I successfully create function "bdd-llm-undeploy-under-load" from image "nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:local" with CLI options:
+        | option           | value                                                                             |
+        | --function-type  | LLM                                                                               |
+        | --inference-url  | /v1/chat/completions                                                              |
+        | --inference-port | 8000                                                                              |
+        | --health-uri     | /health                                                                           |
+        | --health-port    | 8000                                                                              |
+        | --health-timeout | PT30S                                                                             |
+        | --llm-model      | name=openai-compatible-sample,uris=/v1/chat/completions,routingMethod=round_robin |
+
+      And the function selected by NVCF CLI is undeployed at scenario teardown
+
+      And I successfully deploy the function selected by NVCF CLI with options:
+        | option          | value               |
+        | --gpu           | H100                |
+        | --instance-type | NCP.GPU.H100_1x     |
+        | --backend       | ncp-local           |
+        | --regions       | us-west-1           |
+        | --min-instances | 2                   |
+        | --max-instances | 2                   |
+        | --timeout       | 900                 |
+
+      And I successfully generate a function API key with CLI options:
+        | option        | value                                                                       |
+        | --description | bdd-llm-undeploy-under-load                                                 |
+        | --scopes      | invoke_function,list_functions,queue_details,list_functions_details         |
+
+      When I successfully invoke model "openai-compatible-sample" at "/v1/chat/completions" with timeout "120" seconds:
+        """
+        {"messages":[{"role":"user","content":"bdd-llm-undeploy-under-load-ready"}]}
+        """
+      Then the command output should contain "chat.completion"
+
+      And I export the function selected by NVCF CLI to environment variables "BDD_LLM_UNDEPLOY_FUNCTION_ID" and "BDD_LLM_UNDEPLOY_VERSION_ID"
+
+      # Both instances must serve before the load starts, so the removal
+      # takes an instance that the router is sending traffic to.
+      When I poll command for up to 600 seconds until output contains "True True":
+        """
+        kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=${BDD_LLM_UNDEPLOY_FUNCTION_ID} -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}'
+        """
+
+      # The load runs 15s, then scales the deployment to one instance. It keeps
+      # streaming until a single Ready pod is left, which happens only after
+      # the removed pod finished its drain, and 10s more. The action and the
+      # until command are the visible operator commands.
+      When I successfully run command:
+        """
+        python3 ${REPO_ROOT}/tests/bdd/scripts/llm-stream-load.py --url http://llm.localhost:8080/v1/chat/completions --body '{"model":"${BDD_LLM_UNDEPLOY_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-undeploy-under-load"}],"stream":true,"ttft_ms":0,"inter_token_delay_ms":500,"repeat_count":1}' --expect-content 128-byte --state-file ${HOME}/.nvcf-cli.nvcf-cli-local.state --concurrency 4 --warmup 15 --action "${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml function deploy update --function-id ${BDD_LLM_UNDEPLOY_FUNCTION_ID} --version-id ${BDD_LLM_UNDEPLOY_VERSION_ID} --gpu H100 --instance-type NCP.GPU.H100_1x --min-instances 1 --max-instances 1" --until "kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=${BDD_LLM_UNDEPLOY_FUNCTION_ID} -o jsonpath='{.items[*].status.conditions[?(@.type==\"Ready\")].status}'" --until-output True --until-timeout 300 --tail 10
+        """
+      Then the command output should contain "llm stream load passed"
+
+      # Leave the GPU capacity free, same as the other LLM scenarios.
+      And I successfully undeploy the function selected by NVCF CLI
+
     # Proves the serve path the @llm-gateway scenario only installs:
     # LLM-type functions route through llm-api-gateway and
     # llm-request-router. The CLI maps invocation.localhost to the
