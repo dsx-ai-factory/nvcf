@@ -58,19 +58,21 @@ RUN ! readelf -d mkfs/mkfs.erofs | grep -q 'NEEDED' || \
      readelf -d mkfs/mkfs.erofs | grep NEEDED; exit 1)
 
 # --- containersnapd build stage --------------------------------------------
-# Compile a static musl containersnapd. The same binary is shipped from CI
+# Compile a static musl containersnapd for the build's own architecture
+# (amd64 or arm64): on Alpine the host target is *-unknown-linux-musl, which
+# links statically by default. The same binary is shipped from CI
 # in the published image; building inside Docker lets contributors
 # `docker build` without needing a host musl toolchain.
 # Pinned to a Rust new enough for edition 2024 (>=1.85) AND for the
 # transitive `icu_*@2.2.0` dependencies (>=1.86). Latest stable alpine
 # tag tracks above both at the time of this commit.
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev protobuf-dev pkgconfig openssl-dev openssl-libs-static
+RUN apk add --no-cache musl-dev protobuf-dev pkgconfig openssl-dev openssl-libs-static binutils
 WORKDIR /src
 COPY . ./containersnap/
 WORKDIR /src/containersnap
-RUN rustup target add x86_64-unknown-linux-musl && \
-    cargo build --release --target x86_64-unknown-linux-musl
+RUN cargo build --release --locked && \
+    ! readelf -d target/release/containersnapd | grep -q 'NEEDED'
 
 # --- Runtime stage ----------------------------------------------------
 # Tiny image: just the binaries, the install scripts, and Python+toml
@@ -84,7 +86,7 @@ RUN apk add --no-cache \
         util-linux       # for nsenter
 
 # containersnapd binary (static musl — runs on any glibc/musl host).
-COPY --from=build /src/containersnap/target/x86_64-unknown-linux-musl/release/containersnapd \
+COPY --from=build /src/containersnap/target/release/containersnapd \
      /opt/containersnap/bin/containersnapd
 
 # mkfs.erofs binary (static musl — same portability story as containersnapd).
