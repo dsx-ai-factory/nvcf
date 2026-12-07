@@ -48,6 +48,7 @@ go_test(
         "hold_test.go",
         "identity_test.go",
         "leaveout_test.go",
+        "namespace_dependence_test.go",
         "nscapture_test.go",
         "release_test.go",
         "restore_test.go",

@@ -392,15 +392,18 @@ type CheckpointRequest struct {
 
 // CheckpointResult is the result of a checkpoint operation
 type CheckpointResult struct {
-	CheckpointID   string    `json:"checkpointId"`
-	CheckpointPath string    `json:"checkpointPath"`
-	CheckpointRef  string    `json:"checkpointRef"` // containerd image reference
-	CheckpointSize int64     `json:"checkpointSize"`
-	ContainerID    string    `json:"containerID"`
-	OriginalImage  string    `json:"originalImage"`
-	GPUPID         int       `json:"gpuPid"`
-	Duration       float64   `json:"durationSeconds"`
-	Timestamp      time.Time `json:"timestamp"`
+	CheckpointID   string `json:"checkpointId"`
+	CheckpointPath string `json:"checkpointPath"`
+	CheckpointRef  string `json:"checkpointRef"` // containerd image reference
+	CheckpointSize int64  `json:"checkpointSize"`
+	ContainerID    string `json:"containerID"`
+	// ContainerName is the container dumped: the one asked for, or the
+	// one the runtime found when none was named.
+	ContainerName string    `json:"containerName,omitempty"`
+	OriginalImage string    `json:"originalImage"`
+	GPUPID        int       `json:"gpuPid"`
+	Duration      float64   `json:"durationSeconds"`
+	Timestamp     time.Time `json:"timestamp"`
 
 	// Hash is the content-addressed identity computed from
 	// CatalogInfo (image digest + model + engine flags + driver +
@@ -1152,6 +1155,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		CheckpointRef:   "", // Direct CRIU checkpoint, no containerd image
 		CheckpointSize:  checkpointSize,
 		ContainerID:     containerInfo.ID,
+		ContainerName:   containerInfo.Name,
 		OriginalImage:   containerInfo.Image,
 		GPUPID:          gpuPID,
 		Duration:        duration,

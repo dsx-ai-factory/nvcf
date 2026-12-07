@@ -44,6 +44,12 @@ type fakeEngine struct {
 	// inboundErr: InboundConns's error, for every pod.
 	inboundErr error
 
+	// registrations: pod name -> the registration its Checkpoint result
+	// carries; dumped: pod name -> the container its dump says it saved
+	// (default: its first container).
+	registrations map[string]string
+	dumped        map[string]string
+
 	notClaimed  bool
 	ckErr       error
 	ckStopped   bool
@@ -185,7 +191,11 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 	}
 	out := make([]MemberResult, len(plan.Members))
 	for i, m := range plan.Members {
-		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: m.Pod.Spec.Containers[0].Name, Bundle: "b1"}
+		ctr, ok := e.dumped[m.Pod.Name]
+		if !ok {
+			ctr = m.Pod.Spec.Containers[0].Name
+		}
+		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name]}
 	}
 	return out, false, nil
 }

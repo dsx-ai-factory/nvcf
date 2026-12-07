@@ -1311,6 +1311,11 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 	case criuGroupStateCapturing:
 		started, err := time.Parse(time.RFC3339, data["startedAt"])
 		return n < criuGroupMaxCaptures && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+	case criuGroupStateComplete:
+		// A namespace capture recorded before captures kept their
+		// members' namespace dependence restores nowhere: its
+		// configuration is captured again.
+		return n < criuGroupMaxCaptures && nscapture.RecordedUnderOlderRule(data)
 	}
 	return false
 }

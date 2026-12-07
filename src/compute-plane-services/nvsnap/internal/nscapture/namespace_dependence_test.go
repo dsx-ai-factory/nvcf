@@ -1,0 +1,420 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package nscapture
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+)
+
+// A restored process keeps what it read of its namespace at startup.
+// The tests below pin how a member's restored container is judged
+// (NamespaceDependence), what the capture records per member
+// (DecideNamespace), and what a restore into another namespace makes of
+// it (Record.For).
+
+// repeated is a pod's connection samples: c in every one (the edge's
+// probe samples before the capture does).
+func repeated(c Conn) [][]Conn {
+	out := make([][]Conn, 10)
+	for i := range out {
+		out[i] = []Conn{c}
+	}
+	return out
+}
+
+func nsFieldRef(name string) corev1.EnvVar {
+	return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}
+}
+
+func TestNamespaceDependence(t *testing.T) {
+	podinfo := corev1.Volume{Name: "podinfo", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+		Items: []corev1.DownwardAPIVolumeFile{{Path: "pod_namespace", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}}}}
+	projected := corev1.Volume{Name: "proj", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{
+		DownwardAPI: &corev1.DownwardAPIProjection{Items: []corev1.DownwardAPIVolumeFile{{Path: "ns", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}}}}}}}
+	annotations := corev1.Volume{Name: "ann", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+		Items: []corev1.DownwardAPIVolumeFile{{Path: "a", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations"}}}}}}
+	for _, tc := range []struct {
+		name      string
+		pod       func(p *corev1.Pod)
+		container string // default "main"
+		why       string // "" for none; else a substring
+		byName    bool
+	}{
+		{name: "nothing", why: ""},
+		{name: "env fieldRef reads it", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"))
+		}, why: "main: POD_NAMESPACE (downward API metadata.namespace)"},
+		{name: "downward volume mounted reads it", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, podinfo)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "podinfo", MountPath: "/etc/podinfo"})
+		}, why: "main: volume podinfo (downward API metadata.namespace)"},
+		{name: "projected downward source mounted reads it", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, projected)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "proj", MountPath: "/p"})
+		}, why: "main: volume proj"},
+		{name: "downward volume another container mounts", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, podinfo)
+			p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "side", VolumeMounts: []corev1.VolumeMount{{Name: "podinfo", MountPath: "/x"}}})
+		}, why: ""},
+		{name: "downward volume without the namespace", pod: func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, annotations)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "ann", MountPath: "/a"})
+		}, why: ""},
+		{name: "another container's fieldRef", pod: func(p *corev1.Pod) {
+			p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "runtime", Env: []corev1.EnvVar{nsFieldRef("POD_NAMESPACE")}})
+		}, why: ""},
+		{name: "literal name", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "w-0.w.sr-a.svc"})
+		}, why: "main: LEADER_ADDR", byName: true},
+		{name: "a name before a read", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"), corev1.EnvVar{Name: "LEADER_ADDR", Value: "w-0.w.sr-a.svc"})
+		}, why: "main: LEADER_ADDR", byName: true},
+		// A3: the kubelet expands $(VAR) into the restored process's env
+		// and argv.
+		{name: "args expand a fieldRef into a name", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=http://etcd.$(NS).svc:2379")
+		}, why: "main: args", byName: true},
+		{name: "env expands a neutral env into a name", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: "LEADER", Value: "worker-0.$(GROVE_HEADLESS_SERVICE)"})
+		}, why: "main: LEADER", byName: true},
+		{name: "an escaped reference is not expanded", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--x=etcd.$$(NS).svc")
+		}, why: "main: NS (downward API"},
+		{name: "a reference to a later env is not expanded", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append([]corev1.EnvVar{{Name: "A", Value: "etcd.$(B)"}}, corev1.EnvVar{Name: "B", Value: "x"})
+		}, why: ""},
+		{name: "neutral env alone", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: "DYN_PARENT_DGD_K8S_NAMESPACE", Value: "sr-a"})
+		}, why: ""},
+		// A5: a scaling-group size read from a reference cannot be told
+		// to be one pod: the headless service names the leader of a group.
+		{name: "headless service with a referenced group size", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "n"}}})
+		}, why: "main: GROVE_HEADLESS_SERVICE", byName: true},
+		// A4: the container the dump saved is not known.
+		{name: "no container", container: "-", why: "is not one of the pod's", byName: true},
+		{name: "a container the pod does not have", container: "gone", why: "is not one of the pod's", byName: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPod("sr-a", "x")
+			if tc.pod != nil {
+				tc.pod(p)
+			}
+			ctr := tc.container
+			switch ctr {
+			case "":
+				ctr = "main"
+			case "-":
+				ctr = ""
+			}
+			d := NamespaceDependence(p, "sr-a", ctr)
+			if (tc.why == "") != (d.Why == "") || !strings.Contains(d.Why, tc.why) || d.ByName != tc.byName {
+				t.Fatalf("got %+v, want why ~%q byName %v", d, tc.why, tc.byName)
+			}
+			if NamesNamespace(p, "sr-a", ctr) != d.Why {
+				t.Fatalf("NamesNamespace disagrees")
+			}
+			if NamespaceDependence(p, "", ctr).Why != "" {
+				t.Fatalf("no namespace: nothing depends")
+			}
+		})
+	}
+}
+
+// A2: a complete record written before captures recorded their members'
+// namespace dependence restores nowhere, says so without an empty "()",
+// and its configuration is captured again.
+func TestRecordUnderAnOlderRule(t *testing.T) {
+	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}}, Checkpoints: []string{"c"},
+		BoundNamespace: "sr-a"}
+	d := map[string]string{}
+	r.Encode(d)
+	if !RecordedUnderOlderRule(d) {
+		t.Fatalf("older rule not recognised: %v", d)
+	}
+	back, _, err := DecodeRecord(r.Key, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range []string{"sr-a", "sr-b"} {
+		ok, why := back.Restorable(ns)
+		if ok || !strings.Contains(why, "older rule") || strings.Contains(why, "()") {
+			t.Fatalf("%s: restorable %v %q", ns, ok, why)
+		}
+	}
+	// One that knows its namespace is not, and a bound one without a
+	// reason prints none.
+	r.Namespace = "sr-a"
+	d = map[string]string{}
+	r.Encode(d)
+	if RecordedUnderOlderRule(d) {
+		t.Fatal("a record with its namespace is not of the older rule")
+	}
+	if ok, why := r.Restorable("sr-b"); ok || strings.Contains(why, "()") {
+		t.Fatalf("restorable %v %q", ok, why)
+	}
+	if ok, why := r.Restorable("sr-a"); !ok {
+		t.Fatal(why)
+	}
+	// Being verified in its own namespace, a record restores there.
+	v := Record{State: StateVerifying, SourceNamespace: "sr-a", Checkpoints: []string{"c"}}
+	if ok, why := v.Restorable("sr-a"); !ok {
+		t.Fatal(why)
+	}
+}
+
+// groveDecide captures the Grove shape (frontend without GPUs; prefill and
+// two decode pods with GPUs) in sr-a after set changes its pods, and
+// returns the record.
+func groveDecide(t *testing.T, set func(b *captureBed)) Record {
+	t.Helper()
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	if set != nil {
+		set(b)
+	}
+	for i := range b.eng.pods {
+		b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec)
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured {
+		t.Fatalf("%+v", res)
+	}
+	rec := b.eng.records[res.Key]
+	d := map[string]string{}
+	rec.Encode(d)
+	back, _, err := DecodeRecord(rec.Key, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return back
+}
+
+func slotOf(t *testing.T, rec Record, prefix string) int {
+	t.Helper()
+	for i, s := range rec.Slots {
+		if strings.Contains(s.Name, prefix) {
+			return i
+		}
+	}
+	t.Fatalf("no slot of %s in %s", prefix, DescribeSlots(rec.Slots))
+	return -1
+}
+
+// Per member, as a restore into another namespace takes it: a member
+// without GPU state that reads its namespace starts cold there, as a
+// left-out member does; a GPU member restores when its restore can write
+// its registration again (a Kubernetes discovery Dynamo worker reading its
+// namespace from the downward API), and otherwise binds the capture to
+// its namespace.
+func TestCaptureDecidesEachMemberForAnotherNamespace(t *testing.T) {
+	frontendReads := func(b *captureBed) {
+		fe := podNamed(b, "dsv-0-frontend")
+		fe.Spec.Containers[0].Env = append(fe.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"))
+	}
+	prefillReads := func(b *captureBed) {
+		p := podNamed(b, "dsv-0-prefill")
+		p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"))
+	}
+	registered := func(b *captureBed) {
+		b.eng.registrations = map[string]string{podNamed(b, "dsv-0-prefill").Name: `{"podIP":"10.0.0.1","objects":[]}`}
+	}
+	clientOf := func(inbound bool) func(b *captureBed) {
+		return func(b *captureBed) {
+			fe := podNamed(b, "dsv-0-frontend")
+			b.eng.inbound[podNamed(b, "dsv-0-prefill").Name] = repeated(Conn{Local: "10.0.1.1:40000", Remote: fe.Status.PodIP + ":8000", Inbound: inbound})
+		}
+	}
+	all := func(fs ...func(b *captureBed)) func(b *captureBed) {
+		return func(b *captureBed) {
+			for _, f := range fs {
+				f(b)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		set   func(b *captureBed)
+		bound string // "" for not bound; else a substring of BoundBy
+		cold  bool   // the frontend starts cold in another namespace
+		reg   bool   // the prefill's registration is kept for it
+	}{
+		{name: "nothing depends"},
+		{name: "frontend reads its namespace: cold elsewhere", set: frontendReads, cold: true},
+		{name: "frontend another member was a client of", set: all(frontendReads, clientOf(false)), bound: "held a connection to it as its client"},
+		{name: "frontend another member serves", set: all(frontendReads, clientOf(true)), cold: true},
+		{name: "GPU worker reads it, registration kept", set: all(prefillReads, registered), reg: true},
+		{name: "GPU worker reads it, no registration", set: prefillReads, bound: "no registration of it was kept"},
+		{name: "GPU worker reads it from a volume, registration kept", set: all(func(b *captureBed) {
+			p := podNamed(b, "dsv-0-prefill")
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "podinfo", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+				Items: []corev1.DownwardAPIVolumeFile{{Path: "pod_namespace", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}}}})
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "podinfo", MountPath: "/etc/podinfo"})
+		}, registered), reg: true},
+		{name: "GPU worker names it: no rewrite covers a name", set: all(func(b *captureBed) {
+			p := podNamed(b, "dsv-0-prefill")
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=etcd.sr-a.svc:2379")
+		}, registered), bound: "main: args"},
+		{name: "multi-pod Grove gang stays bound", set: func(b *captureBed) {
+			for _, n := range []string{"dsv-0-decode-q2w8", "dsv-0-decode-z5c1"} {
+				p := podNamed(b, n)
+				p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+					corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+					corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "2"})
+			}
+		}, bound: "GROVE_HEADLESS_SERVICE"},
+		{name: "one-pod Grove scaling group restores", set: func(b *captureBed) {
+			p := podNamed(b, "dsv-0-prefill")
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "1"})
+		}},
+		{name: "dumped container not known", set: func(b *captureBed) {
+			b.eng.dumped = map[string]string{podNamed(b, "dsv-0-prefill").Name: ""}
+		}, bound: "is not one of the pod's"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := groveDecide(t, tc.set)
+			if rec.Namespace != "sr-a" || len(rec.DependsOn) != len(rec.Slots) || len(rec.Registrations) != len(rec.Slots) {
+				t.Fatalf("per-member fields: %+v", rec)
+			}
+			if (rec.BoundNamespace != "") != (tc.bound != "") || !strings.Contains(rec.BoundBy, tc.bound) {
+				t.Fatalf("bound %q by %q, want ~%q", rec.BoundNamespace, rec.BoundBy, tc.bound)
+			}
+			fe, pf := slotOf(t, rec, "frontend"), slotOf(t, rec, "prefill")
+			if (rec.Registrations[pf] != "") != tc.reg {
+				t.Fatalf("prefill registration %q, want kept %v", rec.Registrations[pf], tc.reg)
+			}
+			if got := len(rec.ColdElsewhere) == 1 && strings.Contains(rec.ColdElsewhere[0].Controller, "frontend"); got != tc.cold {
+				t.Fatalf("cold elsewhere %+v, want frontend %v", rec.ColdElsewhere, tc.cold)
+			}
+			if tc.cold && !strings.Contains(rec.DependsOn[fe], "POD_NAMESPACE") {
+				t.Fatalf("frontend depends %q", rec.DependsOn[fe])
+			}
+			rec.State, rec.SourceNamespace = StateComplete, ""
+			// Its own namespace restores every member.
+			own, ok, why := rec.For("sr-a")
+			if !ok || len(own.Slots) != 4 || len(own.LeftOut) != 0 {
+				t.Fatalf("own namespace: %v %s %s", ok, why, DescribeSlots(own.Slots))
+			}
+			other, ok, why := rec.For("sr-b")
+			if ok == (tc.bound != "") {
+				t.Fatalf("another namespace: restorable %v (%s)", ok, why)
+			}
+			if !ok {
+				if strings.Contains(why, "()") {
+					t.Fatal(why)
+				}
+				return
+			}
+			want := 4
+			if tc.cold {
+				want = 3
+			}
+			if len(other.Slots) != want || len(other.Checkpoints) != want || len(other.GPU) != want || len(other.Registrations) != want {
+				t.Fatalf("another namespace slots %s", DescribeSlots(other.Slots))
+			}
+			if why, left := other.LeftOutController(rec.Slots[fe].ControllerKey()); left != tc.cold || (left && !strings.Contains(why, "starts cold outside it")) {
+				t.Fatalf("frontend left out %v %q", left, why)
+			}
+			for i := range other.Slots {
+				j := -1
+				for k, c := range rec.Checkpoints {
+					if c == other.Checkpoints[i] {
+						j = k
+					}
+				}
+				if j < 0 || other.Slots[i] != rec.Slots[j] || other.Checkpoints[i] != rec.Checkpoints[j] || other.Registrations[i] != rec.Registrations[j] || other.GPU[i] != rec.GPU[j] {
+					t.Fatalf("slot %d is not record slot %d", i, j)
+				}
+			}
+		})
+	}
+}
+
+// A captured etcd that reads its namespace (its advertised name) starts
+// cold elsewhere only when no worker is its client: a restored worker
+// would find its server gone. The workers' connections to it bind the
+// capture to its namespace.
+func TestCaptureCompanionServerStaysBoundWhileItsClientsRestore(t *testing.T) {
+	for _, client := range []bool{false, true} {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		e := podNamed(b, "etcd-0")
+		e.Spec.Containers[0].Env = append(e.Spec.Containers[0].Env, nsFieldRef("MY_POD_NAMESPACE"),
+			corev1.EnvVar{Name: "ETCD_ADVERTISE_CLIENT_URLS", Value: "http://etcd-0.etcd.$(MY_POD_NAMESPACE).svc:2379"})
+		e.Annotations[FingerprintAnnotation] = Fingerprint(&e.Spec)
+		if client {
+			b.eng.inbound["worker-0"] = repeated(Conn{Local: "10.0.1.1:51000", Remote: e.Status.PodIP + ":2379"})
+		}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureCaptured {
+			t.Fatalf("%+v", res)
+		}
+		rec := b.eng.records[res.Key]
+		if client != (rec.BoundNamespace == "sr-a") || client == (len(rec.ColdElsewhere) == 1) {
+			t.Fatalf("client %v: bound %q (%s) cold %+v", client, rec.BoundNamespace, rec.BoundBy, rec.ColdElsewhere)
+		}
+		if client && !strings.Contains(rec.BoundBy, "etcd-0/main: ETCD_ADVERTISE_CLIENT_URLS; member worker-0 held a connection") {
+			t.Fatalf("bound by %q", rec.BoundBy)
+		}
+	}
+}
+
+// A restore into another namespace admits the members that start cold
+// there as left out, and restores the rest into the slots For gives.
+func TestRestoreElsewhereStartsDependentMembersCold(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	b.rec.Namespace = "sr-src"
+	etcdKey := ""
+	for _, s := range b.rec.Slots {
+		if s.Name == "etcd" {
+			etcdKey = s.ControllerKey()
+		}
+	}
+	b.rec.ColdElsewhere = []LeftOutMember{{Pod: "etcd-0", Controller: etcdKey, Why: "main: MY_POD_NAMESPACE (downward API metadata.namespace)"}}
+	view, ok, why := b.rec.For("sr-new")
+	if !ok || len(view.Slots) != 2 {
+		t.Fatalf("%v %s %s", ok, why, DescribeSlots(view.Slots))
+	}
+	for _, p := range shapes[0].pods("sr-new", "9") {
+		sub := submitted(p, "sr-new")
+		a, err := b.s.Admit(context.Background(), sub, view, *pods)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Name == "etcd-0" {
+			if a.Restore || !strings.Contains(a.Reason, "left out of the capture") || !strings.Contains(a.Reason, "starts cold outside it") {
+				t.Fatalf("etcd: %+v", a)
+			}
+			*pods = append(*pods, *sub) // started cold: no slot
+			continue
+		}
+		if !a.Restore {
+			t.Fatalf("%s: %+v", p.Name, a)
+		}
+		*pods = append(*pods, admitted(sub, b.rec.Key, a.Slot, p.Name))
+	}
+	out, detail, err := d.Drive(context.Background(), "sr-new", view)
+	if err != nil || out != OutcomeRestored {
+		t.Fatalf("%s %s %v", out, detail, err)
+	}
+	if len(eng.restored) != 1 || len(eng.restored[0]) != 2 {
+		t.Fatalf("restored %v", eng.restored)
+	}
+	// Into the captured namespace, every member restores.
+	if own, ok, _ := b.rec.For("sr-src"); !ok || len(own.Slots) != 3 {
+		t.Fatalf("own namespace %s", DescribeSlots(own.Slots))
+	}
+}

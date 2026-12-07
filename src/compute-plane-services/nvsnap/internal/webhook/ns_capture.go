@@ -196,7 +196,11 @@ func (m *Mutator) nsEdgeGate(ctx context.Context, pod *corev1.Pod, log *logrus.E
 func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, log *logrus.Entry) []PatchOp {
 	n := m.NamespaceCapture
 	log = log.WithField("record", rec.Key)
-	if ok, why := rec.Restorable(pod.Namespace); !ok {
+	// As a restore into this namespace reads it: into another than the
+	// captured one, the members that depend on theirs start cold
+	// (nscapture.Record.For), as left-out members do.
+	rec, ok, why := rec.For(pod.Namespace)
+	if !ok {
 		log.WithField("reason", why).Info("namespace capture: the capture does not restore here; cold start")
 		return nil
 	}

@@ -462,25 +462,87 @@ aliases (`serviceAddrs`) are kept for the restore.
   a StatefulSet deletes it before creating the replacement under the same
   name, so such a replacement still counts, and the capture is
   capture-only.
-- **Names that carry the namespace.** A restored process keeps its
-  captured environment and arguments. Addresses are rewritten at restore
-  (member pod IPs, and single-backend Service cluster IPs through
-  `serviceAddrs`), but names are not: a name without the namespace
-  (`worker-0.worker`) resolves through the new pod's DNS search path, and
-  a name with it (`worker-0.worker.<ns>.svc`, a controller's leader
-  address env) does not resolve in another namespace. When a member's
-  restored container names its namespace in a literal env value, command
-  or args, the record carries `boundNamespace` (and `boundBy`, where) and
-  is restored only into that namespace; other namespaces start cold
-  (`Record.Restorable`, `nscapture.NamesNamespace`). Only the restored
-  container counts: init containers and sidecars start again from the new
-  namespace's spec. Env from the downward API is the new pod's and does
-  not bind, and neither does `nscapture.RestoreNeutral` env, the same rule
-  v1 uses: `DYN_PARENT_DGD_K8S_NAMESPACE`, and `GROVE_HEADLESS_SERVICE`
-  outside a multi-pod Grove scaling group. Before this rule, every
-  Dynamo/Grove capture was bound to its namespace (the runtime sidecar's
-  `DYN_NAMESPACE`, Grove's headless service), so no later deployment of the
-  function restored from it.
+- **Namespace dependence, per member.** A redeploy of a function always
+  gets a new namespace, so most restores are into a namespace other than
+  the captured one. A restored process keeps what it read of its
+  namespace at startup: CRIU restores its environment, so an env the
+  downward API filled holds the old namespace, and so does what the
+  process read from a downward-API volume. Addresses are rewritten at
+  restore (member pod IPs, and single-backend Service cluster IPs through
+  `serviceAddrs`), but names are not: a name with the namespace
+  (`worker-0.worker.<ns>.svc`, a leader address env) resolves to the old
+  namespace or not at all. A name without it (`worker-0.worker`) resolves
+  through the new pod's DNS search path.
+
+  The capture records, for each member, how its restored container (the
+  container the dump saved, `containerName` in the checkpoint result)
+  depends on its namespace (`nscapture.NamespaceDependence`,
+  `dependsOn.<i>`):
+
+  - by name: a literal env value, command or args that names it, after
+    `$(VAR)` references are expanded as the kubelet expands them, with
+    a `metadata.namespace` fieldRef standing for the namespace;
+  - by read: an env `metadata.namespace` fieldRef, or a downward-API
+    volume carrying `metadata.namespace` that is mounted into the
+    container;
+  - unknown: the dump names no container of the pod, which counts as
+    by name.
+
+  Only the restored container counts. Init containers, native sidecars and
+  other containers start again in the placeholder from the new
+  namespace's spec. `nscapture.RestoreNeutral` env never counts:
+  `DYN_PARENT_DGD_K8S_NAMESPACE`, and `GROVE_HEADLESS_SERVICE` outside a
+  multi-pod Grove scaling group. A scaling-group size read from a
+  reference (`valueFrom`) cannot be told to be one pod, so the headless
+  service then counts. v1 judges the same env with the same function
+  (`webhook.kubeDiscoveryExempt`), so v1 also fails closed on such a pod.
+
+  A restore into the captured namespace (the verify restore) restores
+  every member. A restore into another namespace treats each member as
+  follows (`nscapture.DecideNamespace`, `Record.For`):
+
+  | Member | Depends on its namespace | Restore into another namespace |
+  | --- | --- | --- |
+  | any | no | restores |
+  | GPU | by read, and its Kubernetes registration was kept | restores. Before the restore, its registration is written again in the new namespace for its placeholder (see below). |
+  | GPU | by read, no registration kept | the whole capture is bound to its namespace |
+  | GPU | by name, or unknown | the whole capture is bound to its namespace |
+  | no GPU | any | starts cold, with every member of its controller, as a left-out member does. Exception: the capture is bound if a member of that controller holds GPU state, or if another member held a client connection to one (or that could not be read). |
+
+  A kept registration is v1's. The agent reads it while the member
+  serves, for a GPU member that is a Kubernetes-discovery Dynamo component
+  (`kube_discovery.go` `registrationsOf`, with its container-mode
+  readiness check). The record keeps it as `kubeRegistrations.<i>`, the
+  key a v1 group record uses. Before the restore, it is written for the
+  placeholder (`writeRegistrations`): named after the placeholder, owned
+  by it, at its address, in its namespace. If it cannot be written, the
+  namespace starts cold. A restored worker's own watches still point at
+  the old namespace. A v1 restore of a Kubernetes-discovery worker into a
+  new namespace runs the same way: those watches are refused (403), and
+  the frontend routes by the rewritten registration.
+
+  A member that starts cold is admitted as a left-out member is: the
+  restore session neither opens nor ends for it, and the other members
+  restore into slots renumbered in order. Admission, the restore driver
+  and the restore's trust check all read the record through `Record.For`,
+  so they agree on the slots.
+
+  A client connection to a member that starts cold would be left pointing
+  at an address that no longer exists. The capture samples it before the
+  dump: an established connection from a member's port it does not listen
+  on, to one of the cold member's addresses. A connection the cold member
+  opened to a server that restores does not count. That server sees a
+  dead peer, as it would from any client that went away.
+
+  A bound capture (`boundNamespace`, `boundBy` says which member and why)
+  restores only into its own namespace. Multi-pod Grove gangs stay bound:
+  their headless service names the leader of the gang, and the `/etc/hosts`
+  aliases that follow it (#3769) exist only for v1 groups.
+
+  A complete record written before this rule has no `namespace`. It
+  restores nowhere (`Record.Restorable`), and its configuration is
+  captured again while it has attempts left (`criuGroupRecaptures`,
+  `nscapture.RecordedUnderOlderRule`).
 
 ### Admission parity
 
@@ -606,9 +668,13 @@ that add one label or annotation with different values are a bug:
 - Key `ns2-<hash(scope, driver major)>`, one per function version and
   driver. Data carries `schemaVersion: 2`, the slots, checkpoints, nodes,
   containers and bundles by slot, each controller's member count, the edge
-  outcome, `orderedStart`, `boundNamespace`, the left-out members
-  (`leftOut.<i>.pod`, `.controller`, `.why`), and each member's admission
-  identity (`identity.<i>`, [Admission parity](#admission-parity)).
+  outcome, `orderedStart`, the captured `namespace`, `boundNamespace` and
+  `boundBy`, the left-out members (`leftOut.<i>.pod`, `.controller`,
+  `.why`), the controllers that start cold in another namespace
+  (`coldElsewhere.<i>.pod`, `.controller`, `.why`), and by member its
+  namespace dependence (`dependsOn.<i>`), its kept Kubernetes registration
+  (`kubeRegistrations.<i>`) and its admission identity (`identity.<i>`,
+  [Admission parity](#admission-parity)).
 - v2 ignores v1 records. This build's v1 code refuses a record with a
   schema version it does not know.
 
@@ -711,3 +777,6 @@ preflight changed, tries the configuration again.
 - Q5: rewriting namespace-bearing names at restore (for example a
   resolver alias from the old name to the new pod), so a bound capture can
   restore into a new namespace. Until then it restores only into its own.
+  The same goes for a GPU member that reads its namespace with no
+  registration rewrite to cover it, and for a cold-start candidate that
+  another member is a client of.

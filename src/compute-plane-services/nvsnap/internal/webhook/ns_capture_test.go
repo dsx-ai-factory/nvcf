@@ -348,7 +348,7 @@ func recordOf(t *testing.T, sh nsShape, ns string, scale nsScale, mod ...func(*c
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := nscapture.Record{Key: nscapture.RecordKey(plan.Scope, 0), State: nscapture.StateComplete, Scope: plan.Scope,
+	rec := nscapture.Record{Key: nscapture.RecordKey(plan.Scope, 0), State: nscapture.StateComplete, Scope: plan.Scope, Namespace: ns,
 		Slots: plan.Slots(), Controllers: plan.Controllers, GPUShare: true}
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, fmt.Sprintf("ck-%d", i))

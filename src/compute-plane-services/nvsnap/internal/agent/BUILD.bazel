@@ -285,6 +285,7 @@ go_test(
         "node_model_cache_test.go",
         "ns_capture_agents_test.go",
         "ns_capture_test.go",
+        "ns_registrations_test.go",
         "ns_restore_drive_test.go",
         "ns_worker_hold_test.go",
         "nsenter_fd_test.go",

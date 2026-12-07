@@ -208,7 +208,7 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	}
 	scope, _ := adm.Config.Scope(labels)
 	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
-	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Checkpoints: []string{"ck-0"}, GPU: []bool{true},
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
 		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
 	d := map[string]string{}
 	rec.Encode(d)
@@ -220,9 +220,31 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	if !ok || err != nil || got.Key != key || got.Checkpoints[0] != "ck-0" {
 		t.Fatalf("record %+v ok %v err %v", got, ok, err)
 	}
+	// A2: one recorded under an older rule (no namespace) is captured
+	// again: admission finds none, and holds the namespace for it. Out of
+	// attempts, it is found (and restores nowhere).
+	cm, _ := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	delete(cm.Data, "namespace")
+	cm.Data["captures"] = "1"
+	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := adm.Record(ctx, "sr-rec", labels); ok || err != nil {
+		t.Fatalf("an older-rule record with attempts left was found: %v %v", ok, err)
+	}
+	cm.Data["captures"] = strconv.Itoa(criuGroupMaxCaptures)
+	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := adm.Record(ctx, "sr-rec", labels); !ok || err != nil {
+		t.Fatalf("out of attempts: not found: %v %v", ok, err)
+	} else if ok, _ := got.Restorable("sr-rec"); ok {
+		t.Fatal("an older-rule record restores")
+	}
+	d["namespace"] = "sr-cap"
 	// A v1 record under the key is not a namespace capture.
 	delete(d, nscapture.SchemaVersionKey)
-	cm, _ := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm, _ = kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	cm.Data = d
 	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -406,7 +428,7 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 			n := a.namespaceCapture()
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-any"})
 			key := nscapture.RecordKey(scope, 0)
-			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
+			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
 				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"},
 					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "1"}},
 				Controllers: map[string]int{"apps/StatefulSet/w": 2}}

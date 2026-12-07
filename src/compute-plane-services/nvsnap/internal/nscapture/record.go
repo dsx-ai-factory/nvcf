@@ -78,9 +78,30 @@ type Record struct {
 	// restore to the member's new pod (criu_companion.go serviceAliases).
 	ServiceAddrs string
 	GPUShare     bool
-	// BoundNamespace is set when a member's restored container names its
-	// namespace (NamesNamespace): only that namespace restores from the
-	// capture. BoundBy says where ("<pod>/<container>: <ENV>").
+	// Namespace is the namespace captured. A record without one was
+	// written under an older rule and restores nowhere (Restorable); its
+	// configuration is captured again (RecordedUnderOlderRule).
+	Namespace string
+	// DependsOn is, by member, how its restored container depends on
+	// Namespace (NamespaceDependence's Why), "" when it does not.
+	DependsOn []string
+	// Registrations is, by member, the Kubernetes discovery registration
+	// a restore writes again for its placeholder (the agent's
+	// kube_discovery.go), for a GPU member whose restored container reads
+	// its namespace from the downward API: what it registered in at
+	// startup. "" for every other member.
+	Registrations []string
+	// ColdElsewhere are the controllers whose members depend on Namespace
+	// and start cold in a restore into another namespace (For), as left-out
+	// members do: none holds GPU state and no other member held a
+	// connection to one. Pod is the first such member, Why its dependence.
+	ColdElsewhere []LeftOutMember
+	// BoundNamespace is set when a member depends on its namespace in a
+	// way a restore elsewhere cannot follow (a GPU member that names it,
+	// or reads it with no registration rewrite to cover it; a member that
+	// would start cold elsewhere but holds GPU state or is connected to):
+	// only that namespace restores from the capture. BoundBy says which
+	// member and why ("<pod>/<container>: <ENV>...").
 	BoundNamespace string
 	BoundBy        string
 	// Identity is, by member, the admission-identity annotations its pod
@@ -117,6 +138,8 @@ func (r Record) Encode(d map[string]string) {
 		if i < len(r.GPU) && !r.GPU[i] {
 			d["companion."+strconv.Itoa(i)] = "true"
 		}
+		put(d, "dependsOn."+strconv.Itoa(i), at(r.DependsOn, i))
+		put(d, RegistrationsKey+strconv.Itoa(i), at(r.Registrations, i))
 	}
 	ctrl := make([]string, 0, len(r.Controllers))
 	for k, n := range r.Controllers {
@@ -131,6 +154,7 @@ func (r Record) Encode(d map[string]string) {
 	put(d, "holdMode", r.HoldMode)
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
+	put(d, "namespace", r.Namespace)
 	put(d, "boundNamespace", r.BoundNamespace)
 	put(d, "boundBy", r.BoundBy)
 	if r.GPUShare {
@@ -140,6 +164,24 @@ func (r Record) Encode(d map[string]string) {
 		n := strconv.Itoa(i)
 		d["leftOut."+n+".pod"], d["leftOut."+n+".controller"], d["leftOut."+n+".why"] = l.Pod, l.Controller, l.Why
 	}
+	for i, l := range r.ColdElsewhere {
+		n := strconv.Itoa(i)
+		d["coldElsewhere."+n+".pod"], d["coldElsewhere."+n+".controller"], d["coldElsewhere."+n+".why"] = l.Pod, l.Controller, l.Why
+	}
+}
+
+// RegistrationsKey starts the record data key of a member's Kubernetes
+// discovery registration (Record.Registrations), followed by its slot:
+// the key a v1 group record keeps a rank's under (the agent's
+// kubeRegistrationKey), so the agent's registration writer reads either.
+const RegistrationsKey = "kubeRegistrations."
+
+// RecordedUnderOlderRule reports v2 record data d of a complete capture
+// written before captures recorded their members' namespace dependence
+// (no "namespace"): it restores nowhere (Restorable), and its
+// configuration is captured again while it has attempts left.
+func RecordedUnderOlderRule(d map[string]string) bool {
+	return d[SchemaVersionKey] == SchemaVersion && d["state"] == StateComplete && d["namespace"] == ""
 }
 
 // LeftOutController reports whether controller (Slot.ControllerKey) is
@@ -178,7 +220,7 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 	}
 	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
-		BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
+		Namespace: d["namespace"], BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
 		Controllers: map[string]int{}}
 	for i := 0; i < n; i++ {
 		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
@@ -191,6 +233,8 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 		r.Containers = append(r.Containers, d["container."+strconv.Itoa(i)])
 		r.Bundles = append(r.Bundles, d["bundle."+strconv.Itoa(i)])
 		r.GPU = append(r.GPU, d["companion."+strconv.Itoa(i)] != "true")
+		r.DependsOn = append(r.DependsOn, d["dependsOn."+strconv.Itoa(i)])
+		r.Registrations = append(r.Registrations, d[RegistrationsKey+strconv.Itoa(i)])
 		var id map[string]string
 		if v := d["identity."+strconv.Itoa(i)]; v != "" {
 			if err := json.Unmarshal([]byte(v), &id); err != nil {
@@ -206,6 +250,14 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 			break
 		}
 		r.LeftOut = append(r.LeftOut, LeftOutMember{Pod: d["leftOut."+n+".pod"], Controller: k, Why: d["leftOut."+n+".why"]})
+	}
+	for i := 0; ; i++ {
+		n := strconv.Itoa(i)
+		k := d["coldElsewhere."+n+".controller"]
+		if k == "" {
+			break
+		}
+		r.ColdElsewhere = append(r.ColdElsewhere, LeftOutMember{Pod: d["coldElsewhere."+n+".pod"], Controller: k, Why: d["coldElsewhere."+n+".why"]})
 	}
 	for _, f := range SplitList(d["controllers"]) {
 		k, v, ok := strings.Cut(f, "=")
@@ -225,8 +277,14 @@ func (r Record) Restorable(ns string) (bool, string) {
 	switch {
 	case r.OrderedStart:
 		return false, "ordered-start: the namespace's pods start in order; captured, not restored"
+	case r.State == StateComplete && r.Namespace == "":
+		return false, "the capture was recorded under an older rule, without its members' namespace dependence; its configuration is captured again"
 	case r.BoundNamespace != "" && r.BoundNamespace != ns:
-		return false, "the capture's pods name their namespace " + r.BoundNamespace + " (" + r.BoundBy + "), a name a restore elsewhere could not resolve; it restores only there"
+		by := ""
+		if r.BoundBy != "" {
+			by = " (" + r.BoundBy + ")"
+		}
+		return false, "the capture depends on its namespace " + r.BoundNamespace + by + " in a way a restore elsewhere cannot follow; it restores only there"
 	case r.State == StateComplete:
 	case r.State == StateVerifying && r.SourceNamespace == ns:
 	case r.State == StateVerifying:
@@ -240,6 +298,63 @@ func (r Record) Restorable(ns string) (bool, string) {
 		}
 	}
 	return true, ""
+}
+
+// For returns r as a restore into namespace ns uses it, or why it does
+// not restore there (Restorable). Into the captured namespace, or into
+// any when no member depends on it, that is r. Into another, the members
+// of r's ColdElsewhere controllers are left out (Record.LeftOut): their
+// pods start cold, as a left-out member's do, and the rest restore into
+// slots renumbered in order. Admission, the restore driver and the
+// restore's checks all read the record through For, so they agree on the
+// slots.
+func (r Record) For(ns string) (Record, bool, string) {
+	if ok, why := r.Restorable(ns); !ok {
+		return Record{}, false, why
+	}
+	if ns == r.Namespace || len(r.ColdElsewhere) == 0 {
+		return r, true, ""
+	}
+	cold := map[string]bool{}
+	for _, l := range r.ColdElsewhere {
+		cold[l.Controller] = true
+	}
+	v := r
+	v.Slots, v.Checkpoints, v.Nodes, v.Containers, v.GPU, v.Bundles = nil, nil, nil, nil, nil, nil
+	v.Identity, v.DependsOn, v.Registrations, v.ColdElsewhere = nil, nil, nil, nil
+	v.LeftOut = append([]LeftOutMember(nil), r.LeftOut...)
+	v.Controllers = map[string]int{}
+	for k, n := range r.Controllers {
+		if !cold[k] {
+			v.Controllers[k] = n
+		}
+	}
+	for i, s := range r.Slots {
+		if cold[s.ControllerKey()] {
+			continue
+		}
+		v.Slots = append(v.Slots, s)
+		v.Checkpoints = append(v.Checkpoints, at(r.Checkpoints, i))
+		v.Nodes = append(v.Nodes, at(r.Nodes, i))
+		v.Containers = append(v.Containers, at(r.Containers, i))
+		v.Bundles = append(v.Bundles, at(r.Bundles, i))
+		v.GPU = append(v.GPU, i < len(r.GPU) && r.GPU[i])
+		var id map[string]string
+		if i < len(r.Identity) {
+			id = r.Identity[i]
+		}
+		v.Identity = append(v.Identity, id)
+		v.DependsOn = append(v.DependsOn, at(r.DependsOn, i))
+		v.Registrations = append(v.Registrations, at(r.Registrations, i))
+	}
+	for _, l := range r.ColdElsewhere {
+		v.LeftOut = append(v.LeftOut, LeftOutMember{Pod: l.Pod, Controller: l.Controller,
+			Why: "it depends on its namespace " + r.Namespace + " (" + l.Why + ") and starts cold outside it"})
+	}
+	if len(v.Slots) == 0 {
+		return Record{}, false, "every member of the capture depends on its namespace " + r.Namespace + " and starts cold outside it"
+	}
+	return v, true, ""
 }
 
 // IdentityDrift says why placeholders (by slot, Placeholders) do not carry

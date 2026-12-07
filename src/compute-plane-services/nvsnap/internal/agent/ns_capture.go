@@ -548,6 +548,32 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
 			CaptureID: capture, Companion: !m.GPU, KeepPeers: plan.Addrs}
 	}
+	// Read while the members serve, as a v1 group capture does: a
+	// restore into another namespace writes a worker's registration again
+	// for its placeholder (kube_discovery.go). One that cannot be read is
+	// not kept: the member's capture then restores only into this
+	// namespace when it reads its namespace (nscapture.DecideNamespace).
+	regs := make([]string, len(plan.Members))
+	total := 0
+	for i, m := range plan.Members {
+		if !m.GPU || !kubeDiscoveryRank(m.Pod) {
+			continue
+		}
+		r, err := a.registrationsOf(ctx, m.Pod)
+		if err == nil {
+			var b []byte
+			if b, err = json.Marshal(r); err == nil {
+				if total += len(b); total > kubeRegistrationBudget {
+					err = fmt.Errorf("the members' registrations take more than %d bytes", kubeRegistrationBudget)
+				} else {
+					regs[i] = string(b)
+				}
+			}
+		}
+		if err != nil {
+			e.log.WithError(err).WithField("pod", m.Pod.Name).Info("namespace capture: the member's Kubernetes registration is not kept; its capture restores into another namespace only if it does not read its namespace")
+		}
+	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
 	defer cancel()
 	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1}, e.log)
@@ -567,8 +593,15 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		if m.Result == nil || m.Result.CheckpointID == "" {
 			return nil, stopped, fmt.Errorf("member %s/%s returned no checkpoint", m.Namespace, m.PodName)
 		}
-		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: reqs[i].ContainerName,
-			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
+		// The container the dump saved: what its namespace dependence is
+		// read from (nscapture.NamespaceDependence). One not known ("")
+		// is taken as depending on it.
+		dumped := m.Result.ContainerName
+		if dumped == "" {
+			dumped = reqs[i].ContainerName
+		}
+		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: dumped,
+			Bundle: webhook.PodBundleID(plan.Members[i].Pod), Registrations: regs[i]}
 	}
 	return out, stopped, nil
 }
@@ -794,19 +827,28 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 	if err == nil {
 		rec, ok, err = nscapture.DecodeRecord(key, cm.Data)
 	}
+	why := "the record is gone or unreadable"
+	if ok && err == nil {
+		// As admission read it for this namespace (nscapture.Record.For):
+		// the same slots.
+		var view nscapture.Record
+		if view, ok, why = rec.For(leader.Namespace); ok {
+			rec = view
+		}
+	}
 	if err != nil || !ok {
-		// Gone or undecodable: nothing can restore from it. Only a
-		// pending session is ended: a restore already started is its
-		// driver's to decide.
-		log.WithError(err).Warn("namespace restore: the record is gone or unreadable; a pending session starts cold")
+		// Gone, undecodable, or not restoring here (any more): nothing
+		// can restore from it. Only a pending session is ended: a restore
+		// already started is its driver's to decide.
+		log.WithError(err).WithField("reason", why).Warn("namespace restore: the capture does not restore here; a pending session starts cold")
 		bg := context.WithoutCancel(ctx)
-		_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionPending, "the record is gone or unreadable")
+		_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionPending, why)
 		// A restore past its bound (its driver stopped) would otherwise
 		// wait for a driver that never comes: no driver runs without
 		// the record.
 		if sess, gerr := n.sessions.Get(bg, leader.Namespace); gerr == nil && sess != nil && sess.State == nscapture.SessionRestoring && sess.Record == key {
-			if why := n.sessions.ExpiredWhy(sess); why != "" {
-				_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionRestoring, "the record is gone or unreadable; "+why)
+			if exp := n.sessions.ExpiredWhy(sess); exp != "" {
+				_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionRestoring, why+"; "+exp)
 			}
 		}
 		return
@@ -939,6 +981,13 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
 		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
+	// Before the restore, as a v1 group restore does: a worker that
+	// registers through Kubernetes is routed to only once its
+	// registration names its placeholder. Not written, the namespace
+	// starts cold rather than restore unreachable.
+	if err := a.writeNamespaceRegistrations(ctx, rec, ph); err != nil {
+		return fmt.Errorf("registrations: %w", err)
+	}
 	req := nsRestoreRequest(rec, ph)
 	// Bounded by the session's restore timeout: a session left restoring
 	// past it ends cold (nscapture.Sessions.ExpiredWhy).
@@ -966,6 +1015,25 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	return nil
 }
 
+// writeNamespaceRegistrations writes, for each placeholder of ph (by
+// slot of rec, as nscapture.Record.For gives it) whose member's
+// registration the capture kept (rec.Registrations), that registration as
+// the placeholder's, in the placeholder's namespace (writeRegistrations).
+func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+	data := map[string]string{}
+	var ranks []*corev1.Pod
+	for i, p := range ph {
+		if i < len(rec.Registrations) && rec.Registrations[i] != "" {
+			data[fmt.Sprintf(kubeRegistrationKey, len(ranks))] = rec.Registrations[i]
+			ranks = append(ranks, p)
+		}
+	}
+	if len(ranks) == 0 {
+		return nil
+	}
+	return a.writeRegistrations(ctx, data, ranks)
+}
+
 // nsRestoreRefusal is why pod may not restore checkpoint id from v2
 // record key, "" when it may: the record is v2, of the pod's namespace's
 // scope, and lists id at the slot the pod holds; a GPU member's
@@ -989,7 +1057,8 @@ func (c *criuAutoRestorer) nsRestoreRefusal(ctx context.Context, pod *corev1.Pod
 	if rec.Scope != scope {
 		return "the record is of another tenant scope", nil
 	}
-	if ok, why := rec.Restorable(pod.Namespace); !ok {
+	rec, ok, why := rec.For(pod.Namespace)
+	if !ok {
 		return why, nil
 	}
 	slot, err := strconv.Atoi(pod.Annotations[nscapture.SlotAnnotation])
@@ -1210,6 +1279,11 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 	rec, ok, err := nscapture.DecodeRecord(key, cm.Data)
 	if !ok || err != nil {
 		return nscapture.Record{}, false, err
+	}
+	if nscapture.RecordedUnderOlderRule(cm.Data) && criuGroupRecaptures(cm.Data, time.Now(), n.a.currentBundle()) {
+		// Restores nowhere and is captured again: admitted as a namespace
+		// without a capture, held for it.
+		return nscapture.Record{}, false, nil
 	}
 	return rec, true, nil
 }

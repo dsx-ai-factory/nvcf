@@ -184,6 +184,10 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 // not one of several pods of a Grove scaling group (it names the leader
 // a multi-pod engine joins). Such a pod's restore into another instance
 // still registers correctly (kube_discovery.go writes its registration).
+// A scaling-group size the pod reads from a reference (valueFrom) cannot
+// be told to be one pod: its headless service is then not exempt, and the
+// pod names its namespace (fails closed). nscapture.RestoreNeutral judges
+// both v1 and v2.
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
 	if !kubeDiscoveryComponent(pod) {
 		return false

@@ -30,8 +30,14 @@ import (
 // MemberResult is one member's checkpoint.
 type MemberResult struct {
 	CheckpointID string
-	Container    string
-	Bundle       string
+	// Container is the container the dump saved, "" when not known.
+	Container string
+	Bundle    string
+	// Registrations is the member's Kubernetes discovery registration,
+	// read while it served, that its restore can write again for its
+	// placeholder (Record.Registrations); "" when it has none or it could
+	// not be read.
+	Registrations string
 }
 
 // CaptureEngine is what the capture needs from the agent.
@@ -400,6 +406,9 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
+	// Which members that may start cold in another namespace another
+	// member is a client of: read while they run.
+	clients := c.clientsOfDependent(ctx, plan, ns, nowSvcs)
 	serving, err := c.Engine.MarkCapturing(ctx, plan.Edge)
 	if err != nil {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
@@ -454,14 +463,9 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}
-	// Bound when a restored container names the namespace; known only
-	// now, from the container each member's dump saved.
-	for i, m := range plan.Members {
-		if w := NamesNamespace(m.Pod, ns, results[i].Container); w != "" {
-			rec.BoundNamespace, rec.BoundBy = ns, m.Pod.Name+"/"+w
-			break
-		}
-	}
+	// How each member's restored container depends on the namespace;
+	// known only now, from the container each member's dump saved.
+	DecideNamespace(&rec, plan.Members, ns, results, clients)
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
 		rec.Nodes = append(rec.Nodes, m.Pod.Spec.NodeName)
@@ -513,6 +517,127 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	return res
 }
 
+// DecideNamespace records in rec, by member of members, how its restored container depends
+// on namespace ns (NamespaceDependence), and what a restore into another
+// namespace does with it:
+//
+//   - a GPU member that only reads the namespace from the downward API,
+//     and whose registration was kept (results' Registrations: a
+//     Kubernetes discovery Dynamo worker), restores; its restore writes
+//     the registration again in the new namespace, for its placeholder.
+//     Its own watches of the old namespace are refused there, as a v1
+//     restore's are.
+//   - any other GPU member that depends on it binds the capture to ns.
+//   - a member that holds no GPU state starts cold (ColdElsewhere), with
+//     every member of its controller, unless one of them holds GPU state
+//     or another member was a client of one (clients): the restored
+//     client would find its server gone. Then it binds the capture.
+//
+// A bound capture restores only into ns.
+func DecideNamespace(rec *Record, members []Member, ns string, results []MemberResult, clients map[string]string) {
+	rec.Namespace = ns
+	deps := make([]Dependence, len(members))
+	bind := func(i int, why string) {
+		if rec.BoundNamespace == "" {
+			rec.BoundNamespace, rec.BoundBy = ns, members[i].Pod.Name+"/"+why
+		}
+	}
+	var cold []string
+	first := map[string]int{}
+	for i, m := range members {
+		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container)
+		d := deps[i]
+		reg := ""
+		switch {
+		case d.Why == "":
+		case m.GPU && !d.ByName && results[i].Registrations != "":
+			reg = results[i].Registrations
+		case m.GPU && !d.ByName:
+			bind(i, d.Why+"; no registration of it was kept for a restore elsewhere to write again")
+		case m.GPU:
+			bind(i, d.Why)
+		default:
+			if k := m.Slot.ControllerKey(); !contains(cold, k) {
+				cold, first[k] = append(cold, k), i
+			}
+		}
+		rec.DependsOn = append(rec.DependsOn, d.Why)
+		rec.Registrations = append(rec.Registrations, reg)
+	}
+	for _, k := range cold {
+		i := first[k]
+		why := deps[i].Why
+		for _, m := range members {
+			switch {
+			case m.Slot.ControllerKey() != k:
+				continue
+			case m.GPU:
+				why += "; its controller's member " + m.Pod.Name + " holds GPU state"
+			case clients[m.Pod.Name] != "":
+				why += "; " + clients[m.Pod.Name]
+			default:
+				continue
+			}
+			bind(i, why)
+			break
+		}
+		if why == deps[i].Why {
+			rec.ColdElsewhere = append(rec.ColdElsewhere, LeftOutMember{Pod: members[i].Pod.Name, Controller: k, Why: why})
+		}
+	}
+	if rec.BoundNamespace != "" {
+		rec.ColdElsewhere = nil
+	}
+}
+
+// clientsOfDependent says, for each member that holds no GPU state, of a
+// controller with a member that depends on namespace ns in any container
+// (a candidate to start cold in another namespace, DecideNamespace),
+// which member of another controller holds a connection to it as its
+// client: an established connection, sampled now, from a port it does not
+// listen on to one of the member's addresses. One that cannot be read is
+// taken as one. Members that do not depend are not sampled.
+func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string, svcs []corev1.Service) map[string]string {
+	dependent := map[string]bool{}
+	for _, m := range plan.Members {
+		if m.GPU || dependent[m.Slot.ControllerKey()] {
+			continue
+		}
+		for _, cs := range [][]corev1.Container{m.Pod.Spec.InitContainers, m.Pod.Spec.Containers} {
+			for _, ct := range cs {
+				if NamespaceDependence(m.Pod, ns, ct.Name).Why != "" {
+					dependent[m.Slot.ControllerKey()] = true
+				}
+			}
+		}
+	}
+	out := map[string]string{}
+	if len(dependent) == 0 {
+		return out
+	}
+	sampled := map[*corev1.Pod][]Conn{}
+	for _, m := range plan.Members {
+		k := m.Slot.ControllerKey()
+		if m.GPU || !dependent[k] {
+			continue
+		}
+		var others []*corev1.Pod
+		for _, o := range plan.Members {
+			if o.Slot.ControllerKey() != k {
+				others = append(others, o.Pod)
+			}
+		}
+		who, err := c.connectedBy(ctx, LeftOutAddrs(m.Pod, svcs), others, sampled, func(conn Conn) bool { return !conn.Inbound })
+		switch {
+		case err != nil:
+			out[m.Pod.Name] = "whether a member is its client cannot be read: " + err.Error()
+		case who != "":
+			out[m.Pod.Name] = "member " + who + " held a connection to it as its client"
+		}
+	}
+	return out
+}
+
 // settling are the members of plan that LeaveOut kept but may yet leave
 // out, by name, with why: whether a member reaches one could not be read
 // (undecided), or one that can hold no GPU, is not the edge and is not
@@ -552,6 +677,11 @@ func (c *Capturer) reaches(ctx context.Context) func(p *corev1.Pod, addrs []stri
 // reachedBy names the first of members with an established connection to
 // one of addrs, "" for none; sampled caches each member's sample.
 func (c *Capturer) reachedBy(ctx context.Context, addrs []string, members []*corev1.Pod, sampled map[*corev1.Pod][]Conn) (string, error) {
+	return c.connectedBy(ctx, addrs, members, sampled, func(Conn) bool { return true })
+}
+
+// connectedBy is reachedBy over the connections that count says count.
+func (c *Capturer) connectedBy(ctx context.Context, addrs []string, members []*corev1.Pod, sampled map[*corev1.Pod][]Conn, count func(Conn) bool) (string, error) {
 	to := map[string]bool{}
 	for _, a := range addrs {
 		to[a] = true
@@ -566,7 +696,7 @@ func (c *Capturer) reachedBy(ctx context.Context, addrs []string, members []*cor
 			sampled[m] = cs
 		}
 		for _, conn := range cs {
-			if to[connHost(conn.Remote)] {
+			if to[connHost(conn.Remote)] && count(conn) {
 				return m.Name, nil
 			}
 		}

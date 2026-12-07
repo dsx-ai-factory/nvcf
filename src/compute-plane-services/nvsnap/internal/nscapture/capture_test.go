@@ -351,9 +351,12 @@ func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 		{name: "short name", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "worker-0.worker"})
 		}},
+		// CRIU restores the env the downward API filled: the old
+		// namespace. A GPU member whose registration is not kept for a
+		// restore elsewhere binds (TestCaptureDecidesEachMemberForAnotherNamespace).
 		{name: "downward API", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "NS", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}})
-		}},
+		}, bound: true},
 		{name: "namespace as part of a word", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "X", Value: "usr-ab"})
 		}},
