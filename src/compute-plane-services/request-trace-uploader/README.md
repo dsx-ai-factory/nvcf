@@ -462,8 +462,8 @@ set any of:
   and nothing after it, so it knows no flush follows. What it still holds
   then, such as after a failed final write, or takes later from a handler
   that outlived the listener, is not written, and the task should count
-  it in its own metric. What it holds when `FinalFlush` returns is counted
-  before the final metrics export. A count for a record that arrives
+  it in its own metric. A count the task makes before `FinalFlush`
+  returns comes before the final metrics export. A count for a record that arrives
   later is best effort: that handler can outlive `Run`, so its count can
   miss the final export, or never be made if the process exits first. A
   failed sweep or flush is logged by the
