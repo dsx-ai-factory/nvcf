@@ -32,7 +32,9 @@ node bundle:
   a pod's `nvsnap.io/gpushare-ibv` annotation (`"true"` or `"false"`)
   overrides it. The webhook never replaces a `NCCL_IBVERBS_LIB` the container
   sets in `env`, and skips a container whose `envFrom` may set it unless the
-  annotation is `"true"`.
+  annotation is `"true"`. The preload library hands an NCCL older than
+  2.30.7, which ignores the variable, the same library when NCCL dlopens
+  `libibverbs.so[.1]`.
 
 ## Key files
 
