@@ -107,7 +107,7 @@ sequenceDiagram
     GW->>SIS: acknowledge the instance request
     NVCA->>GW: POST /v1/sirs/{requestId}/{instanceId}
     GW->>SIS: instance status
-    loop scheduled reconciliation, default every minute
+    loop while DEPLOYING, scheduled reconciliation (default every minute)
         API->>SIS: get instances for the deployment
         alt instance lookup fails
             SIS-->>API: error

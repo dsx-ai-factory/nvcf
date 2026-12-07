@@ -92,9 +92,9 @@ The `/v1/admin/keys` route is exposed on the gateway only when
 Admin Issuer Proxy Service type is `ClusterIP` (the default) and no other
 ingress exposes it; a `LoadBalancer` or `NodePort` Service makes it reachable
 from outside the cluster. Admin Issuer
-Proxy does not authenticate callers, so anyone who can reach the route can
-obtain an admin-scoped token. Put authentication in front of the route before
-you expose it. See [Gateway Routing](../self-managed/gateway-routing.md) and
+Proxy does not authenticate callers, so anyone who can reach it can
+obtain an admin-scoped token. Put authentication in front of both the gateway
+route and any directly exposed Service. See [Gateway Routing](../self-managed/gateway-routing.md) and
 [Disabling Admin Issuer Proxy](../self-managed/control-plane-operations.md#disabling-admin-issuer-proxy).
 
 `nvcf-cli init` calls the API Keys admin endpoint and mints the JWT used as
