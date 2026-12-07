@@ -8,8 +8,9 @@ Workers send the visible request body in a loop. After the warm-up, the script
 runs the action command once, then polls the until command until its trimmed
 output equals the expected text, keeps the load for the tail period, and stops.
 Every response must be HTTP 200 with a complete server-sent event stream: at
-least one chunk, no error event, and a final "data: [DONE]". The function API
-key is read from the nvcf-cli state file and never printed.
+least one chunk, no error event, string content, and a final "data: [DONE]".
+Every request started before the stop must finish within the request timeout.
+The function API key is read from the nvcf-cli state file and never printed.
 """
 
 import argparse
@@ -42,8 +43,23 @@ def stream_problem(status, body, expect_content):
             return "stream event is not JSON"
         if not isinstance(chunk, dict) or "error" in chunk:
             return "stream carried an error event"
-        for choice in chunk.get("choices") or []:
-            content.append(((choice or {}).get("delta") or {}).get("content") or "")
+        choices = chunk.get("choices")
+        if choices is None:
+            choices = []
+        if not isinstance(choices, list):
+            return "stream chunk has malformed choices"
+        for choice in choices:
+            delta = choice.get("delta") if isinstance(choice, dict) else None
+            if delta is None:
+                delta = {}
+            if not isinstance(choice, dict) or not isinstance(delta, dict):
+                return "stream chunk has a malformed choice"
+            text = delta.get("content")
+            if text is None:
+                continue
+            if not isinstance(text, str):
+                return "stream chunk has non-string content"
+            content.append(text)
     if len(events) < 2:
         return "stream had no chunks"
     if expect_content and expect_content not in "".join(content):
@@ -58,6 +74,7 @@ class Load:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.results = []
+        self.unfinished = 0
 
     def send(self):
         request = urllib.request.Request(
@@ -97,8 +114,12 @@ class Load:
             return self.drive()
         finally:
             self.stop.set()
+            deadline = time.monotonic() + self.args.request_timeout + 5
             for thread in workers:
-                thread.join(self.args.request_timeout + 5)
+                thread.join(max(0, deadline - time.monotonic()))
+            # A request that keeps receiving bytes never hits the socket
+            # timeout, so it has no result yet; count it so the run fails.
+            self.unfinished = sum(1 for thread in workers if thread.is_alive())
 
     def drive(self):
         time.sleep(self.args.warmup)
@@ -164,8 +185,9 @@ def main(argv):
     overlapping = sum(1 for r in load.results if r["start"] < removed_at and r["end"] > action_at)
     for failure in failures:
         print(f"response at {failure['start'] - action_at:+.1f}s from the action: {failure['problem']}", file=sys.stderr)
-    summary = f"{len(load.results)} responses, {len(failures)} incomplete, {overlapping} overlapped the removal"
-    if failures or not overlapping:
+    summary = (f"{len(load.results)} responses, {len(failures)} incomplete, {load.unfinished} unfinished, "
+               f"{overlapping} overlapped the removal")
+    if failures or load.unfinished or not overlapping:
         print(f"llm stream load failed: {summary}", file=sys.stderr)
         return 1
     print(f"llm stream load passed: {summary}")
