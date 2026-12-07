@@ -552,47 +552,53 @@ or the type could not be told (a RoCE version that differs from the peer's
 would not connect). Other users of verbs in the process (an NCCL net
 plugin such as Spectrum-X's, UCX, NIXL) are not covered: their devices
 still fail the dump, which rolls the workload back, unless they release
-them first. `quiesce` refuses RDMA left outside libnvsnap_ibv naming the
-objects that opened it, for example `err 8 RDMA device file(s) open, 0
-mapped, outside NCCL's verbs library (8 opened by
-/opt/hpcx/nccl_spectrum-x_plugin/lib/libnccl-net.so)`: gpushare defines
-`ibv_open_device` and `ibv_close_device` at `IBVERBS_1.1` ahead of
-libibverbs (`gpushare.map`; a caller bound to `IBVERBS_1.0` reaches
-libibverbs directly), records each context's files and the caller's
-return address, passes the call on unchanged, and resolves the address to
-an object only when it refuses (`docker/agent/gpushare/nvsnap_ibv_users.c`).
-A plugin that looks those functions up in libibverbs itself (`dlsym` on its
-handle) is handed the same functions, only when they call the libibverbs it
-asked; any other pointer from `dlsym` is not seen, and its contexts are
-counted as "by an opener this library did not see". The check counts DEVX
-(mlx5dv) channel files, `anon_inode:[devx_async_event]` and
-`[devx_async_cmd]`, too.
+them first. `quiesce` refuses RDMA left outside libnvsnap_ibv and names the
+loaded objects that link libibverbs, for example `err 8 RDMA device file(s)
+open, 0 mapped, outside NCCL's verbs library (objects linking libibverbs:
+/opt/nixl/lib/libuct_ib.so): CRIU cannot dump them`. gpushare defines no
+verbs function: a process can load several copies of libibverbs (NIXL
+bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
+files are counted in that message, but alone they refuse nothing (UCX's IB
+transport keeps one).
 
-NCCL GIN and net plugins (`docker/agent/gpushare/nvsnap_nccl_users.c`) are
-refused at the start of `quiesce`, before any gate closes, so the workload
-runs on unchanged and the capture rolls back cold:
+NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
+are refused at the start of `quiesce`, before any gate closes, so the
+workload runs on unchanged and the capture rolls back cold. gpushare sees
+them through the lookups NCCL makes with `dlsym` on a handle, and hands
+back only functions that call the ones asked for:
 
 - GIN contexts of a plugin: a lookup of `ncclGinPlugin_v13` or `v14` gets a
-  copy of the plugin's table whose `createContext` and `destroyContext`
-  count live contexts around the plugin's own. `err NCCL GIN is in use (2
-  device context(s), plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC
-  queues and doorbells that no release can take back`. A GIN table of
-  another version is handed out as it is, and refuses every capture.
-- GIN of NCCL's own backends: gpushare defines `ncclDevCommCreate` and
-  `ncclDevCommDestroy` (and hands them out from `dlsym`), passes each call
-  on, and counts device communicators with GIN connections, read in the
-  layout of the struct's version (NCCL 2.29 to 2.31, `src/devcomm`); the
-  same message names `plugin NCCL built-in`. One of a layout not known
-  refuses.
+  copy of the plugin's table whose entries call the plugin's current ones
+  (an entry the plugin fills in later appears at the next call);
+  `createContext` and `destroyContext` also count live contexts. `err NCCL
+  GIN is in use (2 device context(s), plugin SPCX_GIN, type GDAKI): GPU
+  kernels hold NIC queues and doorbells that no release can take back`.
+  NCCL's RMA loader looks `ncclGinPlugin_v13` up after `ncclRmaPlugin_v13`
+  is not found (NCCL 2.31 `rma_v13.cc`): `err NCCL RMA is in use (...)`. A
+  GIN table of another version, or more tables than slots, refuses every
+  capture.
+- GIN of NCCL's own GDAKI backend: its DOCA layer dlopens libmlx5 and looks
+  up `mlx5dv_devx_obj_create`/`_destroy`; its queue pairs and completion
+  queues are DEVX objects, and nothing else in NCCL makes them. gpushare
+  counts the live objects made from libnccl: `err NCCL GIN is in use (N
+  DEVX object(s), plugin NCCL built-in, type GDAKI): ...`. They live until
+  NCCL tears GIN down, whatever made the connections (a device
+  communicator, a symmetric window). NCCL's GIN proxy backend
+  (host-initiated, over NCCL's own verbs) has no such signal and is not
+  refused.
+- NIC doorbells registered for GPU access (`CU_MEMHOSTREGISTER_IOMEMORY`
+  over a mapping of an RDMA device, as DOCA exports a queue pair's
+  doorbell): `err N NIC doorbell page(s) registered for GPU access ...`.
 - Net plugins: a lookup of `ncclNetPlugin_v*` or `ncclCollNetPlugin_v*`
-  records the plugin's name and object. When devices it opened are still
-  open: `err NCCL net plugin SPCX holds RDMA (12 device file(s), 72 DEVX
-  event file(s)): not releasable yet` (the DEVX count is the process's).
+  records the plugin's name and object. A plugin that links libibverbs,
+  with RDMA files left outside libnvsnap_ibv: `err NCCL net plugin SPCX
+  holds RDMA (12 device file(s), 72 DEVX event file(s)): not releasable
+  yet` (the counts are the process's, outside NCCL's verbs library).
 
-The agent's preflight blocks a process holding DEVX files, naming the
-`libnccl-net*` library it has loaded; GIN is not visible from there.
+The agent's preflight names a loaded `libnccl-net*` library in its RDMA
+warning; GIN is not visible from there.
 ModelExpress (`mx-pause`) and vLLM's NIXL
-KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
+KV connector (`nixl-pause`) release theirs before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file

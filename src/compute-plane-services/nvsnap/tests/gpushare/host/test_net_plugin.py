@@ -1,41 +1,38 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""RDMA left outside libnvsnap_ibv, NCCL's GIN and a net plugin holding RDMA
-are refused by name, before anything stops; and the library's recording of
-who opens devices changes nothing for the caller.
+"""What no release can take back is refused by name at "quiesce", before
+anything stops; and the library changes nothing for a workload that is never
+checkpointed.
 
-An NCCL net plugin (an object exporting ncclNetPlugin_v*) that links
-libibverbs gets the system's verbs from ld.so, not libnvsnap_ibv: its
-devices stay open, and "quiesce" refused the capture without saying whose
-they were.
+Every case runs a workload with the library preloaded (LD_PRELOAD of the
+built libnvsnap_gpushare.so) and sends "quiesce" to its control socket.
+No NIC, no GPU and no root: fake libibverbs copies open IBDIR/uverbsN
+(plain files standing for /dev/infiniband's) and a timerfd as a context's
+event file; a signalfd stands for a DEVX event channel; a stub libcuda
+answers the driver calls, and cuLaunchKernel through the library's gate is
+the workload's progress. A fake NCCL loads a stub plugin "SPCX" (exporting
+ncclNetPlugin_v12, ncclGinPlugin_v14 "SPCX_GIN" with GDAKI contexts, and
+ncclGinPlugin_v13) as NCCL 2.31 does, and makes DEVX objects through a
+fake libmlx5 as NCCL's DOCA layer does. The test checks that
 
-No NIC and no root: a fake libibverbs opens IBDIR/uverbsN (a plain file
-standing for /dev/infiniband's) as a context's command file and a timerfd
-as its event file. A fake NCCL dlopens a plugin and looks up its entry with
-dlsym, then the plugin's init opens N devices. A probe program built around
-gpushare.c (exported with -rdynamic, as the preloaded library is) then runs
-"quiesce". The test checks that
-
-  * a plugin's devices refuse "quiesce", which names the plugin, and the
-    workload's devices still work and close afterwards;
-  * an object that is no plugin is named as their opener;
-  * a context closed through a function pointer from dlsym (which the
-    library does not see) leaves a record that is not matched to a later
-    file with the same number;
-  * tens of NICs of NCCL's own (libnvsnap_ibv; more files than the 64 the
-    check used to hold) are all left out;
-  * a program that is not NCCL, preloaded with the library, gets the same
-    files and contexts as without it, at IBVERBS_1.1 and at 1.0.
-
-Phase 0 of GIN capture (class Phase0): a stub plugin "SPCX" exporting
-ncclNetPlugin_v12 and ncclGinPlugin_v14 ("SPCX_GIN", GDAKI contexts) holds
-devices and DEVX-style files (signalfds stand for them), and the fake NCCL
-has ncclDevCommCreate/Destroy. "quiesce" refuses GIN contexts, then a net
-plugin holding RDMA, with the design's text, and never closes a gate: a
-worker thread keeps running through it. A plugin with no GIN context gets
-only the net message, destroyed contexts count 0, and a device
-communicator without GIN connections is not refused.
+  * the library defines no verbs function: with two copies of libibverbs
+    in one process (NIXL bundles its own), each user reaches its own copy,
+    as without the library;
+  * live GIN contexts refuse, naming the plugin and type; destroyed, they
+    count 0 and only the net plugin's RDMA refuses; a plugin that holds no
+    RDMA and no context is not refused;
+  * NCCL's RMA lookup of ncclGinPlugin_v13 is refused as RMA;
+  * the table NCCL gets follows a plugin that fills in an entry later;
+  * plugins loaded and unloaded more times than there are slots are still
+    counted;
+  * DEVX objects NCCL makes (its GDAKI backend) refuse as built-in GIN,
+    and not once destroyed;
+  * a NIC doorbell registered for GPU access refuses;
+  * one DEVX file alone (NIXL's UCX) is not refused;
+  * RDMA left by another user is refused naming the objects that link
+    libibverbs; tens of NCCL's own NICs are left out;
+  * a refusal closes no gate: the workload's launches go on throughout.
 
 Run: python3 -I tests/gpushare/host/test_net_plugin.py
 (IBV_INC names the directory with infiniband/verbs.h; default /usr/include.
@@ -43,20 +40,37 @@ CUDA_INC names the one with cuda.h; default /usr/local/cuda/include.)
 """
 
 import os
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_mx_host import CUDA_INC, SRC  # noqa: E402
-from test_rdma_nccl import STUB, rdma_defines  # noqa: E402
+from test_rdma_nccl import STUB as RDMA_STUB  # noqa: E402
+from test_rdma_nccl import rdma_defines  # noqa: E402
 
 IBV_INC = os.environ.get("IBV_INC", "/usr/include")
 NDEVS = 48
 
+STUB = RDMA_STUB + r"""
+CUresult cuMemHostRegister_v2(void *p, unsigned long s, unsigned f) { (void)p; (void)s; (void)f; return 0; }
+CUresult cuMemHostUnregister(void *p) { (void)p; return 0; }
+CUresult cuMemHostGetDevicePointer_v2(unsigned long long *d, void *p, unsigned f) { (void)f; *d = (unsigned long long)p; return 0; }
+CUresult cuLaunchKernel(void *f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g,
+                        unsigned sm, void *st, void **p, void **x)
+{
+    (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)sm; (void)st; (void)p; (void)x;
+    return 0;
+}
+"""
+
+# A libibverbs copy; MARK tells which (a context's num_comp_vectors).
 FAKE = r"""
 #include <fcntl.h>
 #include <infiniband/verbs.h>
@@ -67,7 +81,7 @@ FAKE = r"""
 
 static struct ibv_device devs[%(n)d];
 static struct ibv_device *list[%(n)d + 1];
-struct ibv_device **(ibv_get_device_list)(int *n)
+struct ibv_device **ibv_get_device_list(int *n)
 {
     for (int i = 0; i < %(n)d; i++) {
         snprintf(devs[i].name, sizeof(devs[i].name), "fake%%d", i);
@@ -78,7 +92,7 @@ struct ibv_device **(ibv_get_device_list)(int *n)
 }
 void ibv_free_device_list(struct ibv_device **l) { (void)l; }
 const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
-static struct ibv_context *open_dev(struct ibv_device *d)
+struct ibv_context *ibv_open_device(struct ibv_device *d)
 {
     char p[512];
     struct ibv_context *c = calloc(1, sizeof(*c));
@@ -86,19 +100,9 @@ static struct ibv_context *open_dev(struct ibv_device *d)
     c->device = d;
     c->cmd_fd = open(p, O_RDWR | O_CLOEXEC);
     c->async_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-    c->num_comp_vectors = 1;
+    c->num_comp_vectors = MARK;
     return c;
 }
-struct ibv_context *ibv_open_device(struct ibv_device *d) { return open_dev(d); }
-/* IBVERBS_1.0's function, as libibverbs keeps one for old callers: marked
- * by its vector count. */
-struct ibv_context *open_device_1_0(struct ibv_device *d)
-{
-    struct ibv_context *c = open_dev(d);
-    c->num_comp_vectors = 10;
-    return c;
-}
-__asm__(".symver open_device_1_0, ibv_open_device@IBVERBS_1.0");
 int ibv_close_device(struct ibv_context *c)
 {
     close(c->cmd_fd);
@@ -106,169 +110,328 @@ int ibv_close_device(struct ibv_context *c)
     free(c);
     return 0;
 }
-struct ibv_comp_channel *ibv_create_comp_channel(struct ibv_context *c) { (void)c; return NULL; }
-struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *a) { (void)pd; (void)a; return NULL; }
-int ibv_destroy_ah(struct ibv_ah *h) { (void)h; return 0; }
 """ % {"n": NDEVS}
 
 FAKE_MAP = r"""
 IBVERBS_1.0 { };
 IBVERBS_1.1 {
-  global:
-    ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_open_device;
-    ibv_close_device; ibv_create_comp_channel; ibv_create_ah; ibv_destroy_ah;
+  global: ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_open_device; ibv_close_device;
   local: *;
 } IBVERBS_1.0;
 """
 
-# Not NCCL: a program linking libibverbs that opens devices at both
-# versions and prints what it got, run with and without the library
-# preloaded (the output must not change).
-USER = r"""
-#include <infiniband/verbs.h>
-#include <stdio.h>
-struct ibv_context *open_old(struct ibv_device *d);
-__asm__(".symver open_old, ibv_open_device@IBVERBS_1.0");
-int main(void)
+# libmlx5's DEVX objects.
+MLX5 = r"""
+#include <stdlib.h>
+static int live;
+void *mlx5dv_devx_obj_create(void *c, const void *i, size_t il, void *o, size_t ol)
 {
-    int n;
+    (void)c; (void)i; (void)il; (void)o; (void)ol;
+    live++;
+    return malloc(16);
+}
+int mlx5dv_devx_obj_destroy(void *o) { free(o); live--; return 0; }
+int mlx5_live(void) { return live; }
+"""
+
+# UCX's IB transport as NIXL bundles it: linked to its own libibverbs copy;
+# a DEVX event channel beside its devices.
+UCT = r"""
+#include <infiniband/verbs.h>
+#include <signal.h>
+#include <sys/signalfd.h>
+int uct_open(int ndev)
+{
+    int n, mark = -1;
     struct ibv_device **l = ibv_get_device_list(&n);
-    struct ibv_context *a = ibv_open_device(l[0]), *b = ibv_open_device(l[1]), *o = open_old(l[2]);
-    printf("a=%d,%d,%d b=%d,%d,%d old=%d,%d,%d\n", a->cmd_fd, a->async_fd, a->num_comp_vectors, b->cmd_fd,
-           b->async_fd, b->num_comp_vectors, o->cmd_fd, o->async_fd, o->num_comp_vectors);
-    printf("close=%d,%d,%d\n", ibv_close_device(a), ibv_close_device(b), ibv_close_device(o));
-    return 0;
+    for (int i = 0; i < ndev; i++) mark = ibv_open_device(l[i])->num_comp_vectors;
+    sigset_t ss;
+    sigemptyset(&ss);
+    signalfd(-1, &ss, SFD_CLOEXEC);
+    return mark;
 }
 """
 
-# A net plugin (or, with another ENTRY, any object) linking libibverbs.
-# Its close goes through a function address kept in read-only data, as a
-# table of operations would. STALE: it closes its first device through
-# libibverbs's own function (from dlvsym: not seen), then opens another
-# the same way, whose files may take the first one's numbers.
-PLUGIN = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
+# A net plugin that is also a GIN plugin, as SPCX is; linked to the system
+# libibverbs. Its tables are writable: spcx_patch fills in queryLastError.
+SPCX = r"""
 #include <infiniband/verbs.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <sys/signalfd.h>
+#include <unistd.h>
 
-static struct ibv_context *ctx[128];
-static int nctx;
-static int (*const closer)(struct ibv_context *) = ibv_close_device;
-
-static int init(int ndev)
+static struct ibv_context *ctx[64];
+static int nctx, devx[256], ndevx, mark;
+static int init(int ndev, int nx)
 {
     int n;
     struct ibv_device **l = ibv_get_device_list(&n);
-    if (!l) return -1;
-    for (int i = 0; i < n && i < ndev; i++)
+    for (int i = 0; i < n && i < ndev; i++) {
         if (!(ctx[nctx++] = ibv_open_device(l[i]))) return -2;
-#ifdef STALE
-    void *h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_NOLOAD);
-    int (*cl)(struct ibv_context *) = h ? dlvsym(h, "ibv_close_device", "IBVERBS_1.1") : NULL;
-    struct ibv_context *(*op)(struct ibv_device *) = h ? dlvsym(h, "ibv_open_device", "IBVERBS_1.1") : NULL;
-    if (!cl || !op) return -3;
-    cl(ctx[0]);
-    if (!(ctx[0] = op(l[n - 1]))) return -4;
-#endif
-    ibv_free_device_list(l);
-    return nctx;
+        mark = ctx[0]->num_comp_vectors;
+    }
+    sigset_t ss;
+    sigemptyset(&ss);
+    for (int i = 0; i < nx; i++)
+        if ((devx[ndevx++] = signalfd(-1, &ss, SFD_CLOEXEC)) < 0) return -4;
+    return mark;
 }
 static int fini(void)
 {
-    while (nctx) closer(ctx[--nctx]);
+    while (nctx) ibv_close_device(ctx[--nctx]);
+    while (ndevx) close(devx[--ndevx]);
     return 0;
 }
-struct plugin { const char *name; int (*init)(int); int (*fini)(void); };
-const struct plugin ENTRY = { "fake", init, fini };
+struct net { const char *name; int (*init)(int, int); int (*fini)(void); };
+const struct net ncclNetPlugin_v12 = { "SPCX", init, fini };
+
+struct handle { int type, version; void *h; size_t size; int needs_proxy; };
+static struct handle gdaki = { 3, 1, NULL, 0, 0 };
+static int live;
+static int create(void *coll, void *cfg, void **x, struct handle **dh)
+{
+    (void)coll; (void)cfg;
+    *x = malloc(1);
+    *dh = &gdaki;
+    live++;
+    return 0;
+}
+static int destroy(void *x) { free(x); live--; return 0; }
+static int query(void *x, int *e) { (void)x; *e = 0; return 0; }
+int spcx_live(void) { return live; }
+/* ncclGin_v14_t: createContext 7th, destroyContext 11th, queryLastError 15th. */
+void *ncclGinPlugin_v14[17] = { "SPCX_GIN", 0, 0, 0, 0, 0, 0, (void *)create, 0, 0, 0, (void *)destroy };
+/* ncclGin_v13_t: createContext 6th, destroyContext 10th. */
+void *ncclGinPlugin_v13[21] = { "SPCX_GIN", 0, 0, 0, 0, 0, (void *)create, 0, 0, 0, (void *)destroy };
+void spcx_patch(void) { ncclGinPlugin_v14[15] = (void *)query; }
 """
 
-# NCCL's loading of a plugin: dlopen, then dlsym of its entry.
+# NCCL 2.31's lookups: the net plugin's table; GIN (v14); RMA
+# (ncclRmaPlugin_v13, then ncclGinPlugin_v13); its DOCA layer's libmlx5.
 NCCL = r"""
 #include <dlfcn.h>
 #include <stddef.h>
-#include <string.h>
-int ncclGetVersion(int *v) { *v = 23100; return 0; }
-/* A 2.31 device communicator: NCCL_API_MAGIC, version, a number of its
- * own, its GIN connection count (reqs) at 96 and their type at 98. */
-static int dc_live, dc_seq;
-int ncclDevCommCreate(void *comm, const void *reqs, void *out)
+struct net { const char *name; int (*init)(int, int); int (*fini)(void); };
+typedef int (*create_fn)(void *, void *, void **, void **);
+typedef int (*destroy_fn)(void *);
+static void *plugin, *ctxs[64], *objs[64];
+static void **gin;
+static int nctxs, nobjs, ci, di;
+static void *(*devx_create)(void *, const void *, size_t, void *, size_t);
+static int (*devx_destroy)(void *);
+
+int ncclGetVersion(int *v) { *v = 23102; return 0; }
+static void *load(const char *path)
 {
-    (void)comm;
-    unsigned char *b = out;
-    unsigned m = 0xcafebeefu, v = 23102;
-    memset(b, 0, 248);
-    memcpy(b, &m, 4);
-    memcpy(b + 4, &v, 4);
-    dc_seq++;
-    memcpy(b + 8, &dc_seq, 4);
-    b[96] = (unsigned char)*(const int *)reqs;
-    b[98] = 3;
-    dc_live++;
+    if (!plugin) plugin = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    return plugin;
+}
+int nccl_net(const char *path, int ndev, int ndevx)
+{
+    const struct net *n = load(path) ? dlsym(plugin, "ncclNetPlugin_v12") : NULL;
+    return n ? n->init(ndev, ndevx) : -100;
+}
+void **nccl_gin(const char *path)
+{
+    if (!load(path) || !(gin = dlsym(plugin, "ncclGinPlugin_v14"))) return NULL;
+    ci = 7, di = 11;
+    return gin;
+}
+void **nccl_rma(const char *path)
+{
+    if (!load(path) || dlsym(plugin, "ncclRmaPlugin_v13") || !(gin = dlsym(plugin, "ncclGinPlugin_v13"))) return NULL;
+    ci = 6, di = 10;
+    return gin;
+}
+int nccl_contexts(int k)
+{
+    void *dh;
+    for (int i = 0; i < k; i++)
+        if (((create_fn)gin[ci])(NULL, NULL, &ctxs[nctxs++], &dh)) return -1;
     return 0;
 }
-int ncclDevCommDestroy(void *comm, const void *d) { (void)comm; (void)d; dc_live--; return 0; }
-int nccl_dc_live(void) { return dc_live; }
-void *nccl_load(const char *path, const char *sym)
+int nccl_destroy_contexts(void)
 {
-    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    return h ? dlsym(h, sym) : NULL;
+    while (nctxs)
+        if (((destroy_fn)gin[di])(ctxs[--nctxs])) return -1;
+    return 0;
+}
+/* A plugin loaded, a context made and destroyed, the plugin loaded before
+ * unloaded (after this one is loaded: each is at an address of its own). */
+int nccl_cycle(const char *path)
+{
+    static void *prev;
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL), *x, *dh;
+    void **t = h ? dlsym(h, "ncclGinPlugin_v14") : NULL;
+    if (!t || ((create_fn)t[7])(NULL, NULL, &x, &dh) || ((destroy_fn)t[11])(x)) return -1;
+    int r = prev ? dlclose(prev) : 0;
+    prev = h;
+    return r;
+}
+int nccl_gdaki(int k)
+{
+    void *h = dlopen("libmlx5.so.1", RTLD_NOW);
+    devx_create = h ? (void *(*)(void *, const void *, size_t, void *, size_t))dlsym(h, "mlx5dv_devx_obj_create") : NULL;
+    devx_destroy = h ? (int (*)(void *))dlsym(h, "mlx5dv_devx_obj_destroy") : NULL;
+    if (!devx_create || !devx_destroy) return -1;
+    for (int i = 0; i < k; i++)
+        if (!(objs[nobjs++] = devx_create(NULL, NULL, 0, NULL, 0))) return -1;
+    return 0;
+}
+int nccl_gdaki_free(void)
+{
+    while (nobjs) devx_destroy(objs[--nobjs]);
+    return 0;
 }
 """
 
-PROBE = r"""
-#include "gpushare.c"
+# The workload: actions from argv, then a thread launching through the
+# library's gate; stdin: "ticks", "do ACTION"; EOF ends it.
+WORK = r"""
+#define _GNU_SOURCE
+#include <cuda.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/signalfd.h>
+#include <unistd.h>
 
-struct plugin { const char *name; int (*init)(int); int (*fini)(void); };
+static long ticks;
+static void *nccl;
+static char *tmp;
 
-static void quiesce(void)
+static void *ticker(void *a)
 {
-    int o = -1, m = -1;
-    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
-    printf("scanned=%d\nopen=%d\n", scanned, o);
-    char rep[GPUSHARE_REPLY_MAX];
-    do_quiesce(rep, sizeof(rep));
-    printf("quiesce_ok=%d\nreply=%s\n", !strcmp(rep, "ok quiesced"), rep);
-    gate_open();
-    ibv_unfence();
+    (void)a;
+    for (;;) {
+        if (cuLaunchKernel(NULL, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_SUCCESS)
+            __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static void *sym(const char *n)
+{
+    void *f = dlsym(nccl, n);
+    if (!f) { printf("error=%s\n", n); exit(3); }
+    return f;
+}
+
+static void *own_sym(void *h, const char *n)  /* what the plugin has, past the library */
+{
+    void *(*rd)(void *, const char *) = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (!rd) rd = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    if (!rd) rd = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
+    return rd(h, n);
+}
+
+static void act(const char *a)
+{
+    char path[600];
+    int x, y;
+    snprintf(path, sizeof(path), "%s/libnccl-net-spcx.so", tmp);
+    if (sscanf(a, "net:%d:%d", &x, &y) == 2) {
+        printf("net=%d\n", ((int (*)(const char *, int, int))sym("nccl_net"))(path, x, y));
+    } else if (sscanf(a, "gin:%d", &x) == 1 || sscanf(a, "rma:%d", &x) == 1) {
+        void **t = ((void **(*)(const char *))sym(a[0] == 'g' ? "nccl_gin" : "nccl_rma"))(path);
+        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+        if (!t || !h) { printf("error=table\n"); exit(4); }
+        printf("copied=%d\n", (void *)t != own_sym(h, a[0] == 'g' ? "ncclGinPlugin_v14" : "ncclGinPlugin_v13"));
+        printf("contexts=%d\n", ((int (*)(int))sym("nccl_contexts"))(x));
+        printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
+    } else if (!strcmp(a, "gindestroy")) {
+        printf("destroyed=%d\n", ((int (*)(void))sym("nccl_destroy_contexts"))());
+    } else if (!strcmp(a, "patch")) {
+        void **t = ((void **(*)(const char *))sym("nccl_gin"))(path);
+        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+        printf("query_before=%d\n", t[15] != NULL);
+        ((void (*)(void))own_sym(h, "spcx_patch"))();
+        void *dh, *c;  /* any call through the table */
+        ((int (*)(void *, void *, void **, void **))t[7])(NULL, NULL, &c, &dh);
+        ((int (*)(void *))t[11])(c);
+        int e = 1;
+        printf("query_after=%d\n", t[15] != NULL);
+        int r = t[15] ? ((int (*)(void *, int *))t[15])(NULL, &e) : -1;
+        printf("query_call=%d,%d\n", r, e);
+    } else if (sscanf(a, "cycle:%d", &x) == 1) {
+        int r = 0;
+        for (int i = 0; i < x; i++) {
+            snprintf(path, sizeof(path), "%s/spcx%d/libnccl-net-spcx.so", tmp, i);
+            r |= ((int (*)(const char *))sym("nccl_cycle"))(path);
+        }
+        printf("cycled=%d\n", r);
+    } else if (sscanf(a, "gdaki:%d", &x) == 1) {
+        printf("gdaki=%d\n", ((int (*)(int))sym("nccl_gdaki"))(x));
+    } else if (!strcmp(a, "gdakifree")) {
+        printf("gdakifree=%d\n", ((int (*)(void))sym("nccl_gdaki_free"))());
+    } else if (sscanf(a, "uct:%d", &x) == 1) {
+        snprintf(path, sizeof(path), "%s/libuct_ib.so", tmp);
+        void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        printf("uct=%d\n", h ? ((int (*)(int))dlsym(h, "uct_open"))(x) : -100);
+    } else if (sscanf(a, "nccl:%d", &x) == 1) {
+        /* NCCL's own NICs, through libnvsnap_ibv. */
+        void *ib = dlopen(getenv("NCCL_IBVERBS_LIB"), RTLD_NOW | RTLD_LOCAL);
+        void **(*list)(int *) = ib ? (void **(*)(int *))dlvsym(ib, "ibv_get_device_list", "IBVERBS_1.1") : NULL;
+        void *(*op)(void *) = ib ? (void *(*)(void *))dlvsym(ib, "ibv_open_device", "IBVERBS_1.1") : NULL;
+        int nd, k = 0;
+        void **l = list ? list(&nd) : NULL;
+        for (int i = 0; l && i < x; i++) k += op(l[i]) != NULL;
+        printf("nccl=%d\n", k);
+    } else if (!strcmp(a, "devx1")) {
+        sigset_t ss;
+        sigemptyset(&ss);
+        printf("devx1=%d\n", signalfd(-1, &ss, SFD_CLOEXEC) >= 0);
+    } else if (!strcmp(a, "doorbell")) {
+        snprintf(path, sizeof(path), "%s/uverbs0", getenv("IBDIR"));
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        printf("doorbell=%d\n", cuMemHostRegister(p, 4096, CU_MEMHOSTREGISTER_IOMEMORY | CU_MEMHOSTREGISTER_DEVICEMAP));
+    } else {
+        printf("error=action %s\n", a);
+        exit(2);
+    }
 }
 
 int main(int argc, char **argv)
 {
-    void *ib = NULL;
-    int (*count)(void) = NULL;
-    if (argc == 3 && !strcmp(argv[1], "nccl")) {
-        /* NCCL's own devices, through libnvsnap_ibv. */
-        ib = dlopen(getenv("NCCL_IBVERBS_LIB"), RTLD_NOW | RTLD_LOCAL);
-        struct ibv_device **(*list)(int *) = ib ? dlvsym(ib, "ibv_get_device_list", "IBVERBS_1.1") : NULL;
-        struct ibv_context *(*op)(struct ibv_device *) = ib ? dlvsym(ib, "ibv_open_device", "IBVERBS_1.1") : NULL;
-        if (!list || !op) { printf("error=%s\n", dlerror()); return 3; }
-        int nd, k = 0;
-        struct ibv_device **l = list(&nd);
-        for (int i = 0; i < nd && i < atoi(argv[2]); i++) k += op(l[i]) != NULL;
-        count = (int (*)(void))dlsym(ib, "nvsnap_ibv_count");
-        printf("opened=%d\nibv_count=%d\n", k, count ? count() : -1);
-        quiesce();
-        return 0;
+    tmp = getenv("TESTDIR");
+    char nc[600];
+    snprintf(nc, sizeof(nc), "%s/libnccl.so.2", tmp);
+    nccl = dlopen(nc, RTLD_NOW | RTLD_LOCAL);
+    if (!nccl) { printf("error=%s\n", dlerror()); return 3; }
+    /* Host memory registered: the library's control thread starts. */
+    static char host[4096] __attribute__((aligned(4096)));
+    cuMemHostRegister(host, sizeof(host), 0);
+    for (int i = 1; i < argc; i++) act(argv[i]);
+    pthread_t t;
+    pthread_create(&t, NULL, ticker, NULL);
+    printf("ready\n");
+    fflush(stdout);
+    char line[256];
+    while (fgets(line, sizeof(line), stdin)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!strcmp(line, "ticks")) printf("ticks=%ld\n", __atomic_load_n(&ticks, __ATOMIC_RELAXED));
+        else if (!strncmp(line, "do ", 3)) act(line + 3);
+        printf("done\n");
+        fflush(stdout);
     }
-    if (argc != 5) return 2;
-    void *nccl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    void *(*load)(const char *, const char *) = nccl ? (void *(*)(const char *, const char *))dlsym(nccl, "nccl_load") : NULL;
-    if (!load) { printf("error=%s\n", dlerror()); return 3; }
-    const struct plugin *p = load(argv[2], argv[3]);
-    if (!p) { printf("error=%s\n", dlerror()); return 4; }
-    printf("opened=%d\n", p->init(atoi(argv[4])));
-    quiesce();
-    printf("fini=%d\n", p->fini());
-    int o = -1, m = -1;
-    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
-    printf("scanned_after=%d\nopen_after=%d\n", scanned, o);
     return 0;
 }
 """
 
+GIN_TEXT = ("err NCCL GIN is in use (%d device context(s), plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC "
+            "queues and doorbells that no release can take back")
+NET_TEXT = "err NCCL net plugin SPCX holds RDMA (%d device file(s), %d DEVX event file(s)): not releasable yet"
 
-class NetPlugin(unittest.TestCase):
+
+class Phase0(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not shutil.which("gcc") or not os.path.exists(os.path.join(IBV_INC, "infiniband/verbs.h")) or \
@@ -280,300 +443,180 @@ class NetPlugin(unittest.TestCase):
         for i in range(NDEVS):
             with open(os.path.join(cls.ib, "uverbs%d" % i), "wb") as f:
                 f.write(b"\0" * 4096)
-        for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("plugin.c", PLUGIN), ("nccl.c", NCCL),
-                           ("probe.c", PROBE), ("stub.c", STUB), ("user.c", USER)):
+        for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("mlx5.c", MLX5), ("uct.c", UCT),
+                           ("spcx.c", SPCX), ("nccl.c", NCCL), ("work.c", WORK), ("stub.c", STUB)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
-        fake_dir = os.path.join(t, "verbs")
-        os.mkdir(fake_dir)
 
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", IBV_INC, "-I", SRC, "-I", CUDA_INC,
                             *args], check=True)
-        cls.fake = os.path.join(fake_dir, "libibverbs.so.1")
-        cc("-shared", "-fPIC", "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" + os.path.join(t, "fake.map"),
-           "-o", cls.fake, os.path.join(t, "fake.c"))
-        cls.ibv = os.path.join(t, "libnvsnap_ibv.so")
-        cc("-fPIC", "-shared", "-fvisibility=hidden", "-Wl,--version-script=" + os.path.join(SRC, "nvsnap_ibv.map"),
-           "-Wl,-soname,libnvsnap_ibv.so", "-o", cls.ibv, os.path.join(SRC, "nvsnap_ibv.c"), "-ldl", "-lpthread")
-        cls.nccl = os.path.join(t, "libnccl.so.2")
-        cc("-shared", "-fPIC", "-Wl,-soname,libnccl.so.2", "-o", cls.nccl, os.path.join(t, "nccl.c"), "-ldl")
-        link = ["-L" + fake_dir, "-l:libibverbs.so.1", "-Wl,-rpath," + fake_dir]
-        cls.plugins = {}
-        for name, flags in (("now", ["-DENTRY=ncclNetPlugin_v12", "-Wl,-z,relro", "-Wl,-z,now"]),
-                            ("stale", ["-DENTRY=verbsUserApi", "-DSTALE"]),
-                            ("user", ["-DENTRY=verbsUserApi"])):
-            out = os.path.join(t, "libnccl-net-%s.so" % name)
-            cc("-shared", "-fPIC", *flags, "-o", out, os.path.join(t, "plugin.c"), *link, "-ldl")
-            cls.plugins[name] = out
+        # Two libibverbs copies: the system's, and one bundled as NIXL's is.
+        sysdir, bundir = os.path.join(t, "verbs"), os.path.join(t, "bun")
+        os.mkdir(sysdir)
+        os.mkdir(bundir)
+        bundled = "libibverbs-f44649ea.so.1.14.48.0"
+        cc("-shared", "-fPIC", "-DMARK=1", "-Wl,-soname,libibverbs.so.1",
+           "-Wl,--version-script=" + os.path.join(t, "fake.map"), "-o", os.path.join(sysdir, "libibverbs.so.1"),
+           os.path.join(t, "fake.c"))
+        cc("-shared", "-fPIC", "-DMARK=2", "-Wl,-soname," + bundled,
+           "-Wl,--version-script=" + os.path.join(t, "fake.map"), "-o", os.path.join(bundir, bundled),
+           os.path.join(t, "fake.c"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libmlx5.so.1", "-o", os.path.join(t, "libmlx5.so.1"),
+           os.path.join(t, "mlx5.c"))
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "libuct_ib.so"), os.path.join(t, "uct.c"),
+           os.path.join(bundir, bundled), "-Wl,-rpath," + bundir)
+        spcx = os.path.join(t, "libnccl-net-spcx.so")
+        cc("-shared", "-fPIC", "-o", spcx, os.path.join(t, "spcx.c"),
+           "-L" + sysdir, "-l:libibverbs.so.1", "-Wl,-rpath," + sysdir)
+        for i in range(6):  # copies, each loaded at an address of its own
+            os.mkdir(os.path.join(t, "spcx%d" % i))
+            shutil.copy(spcx, os.path.join(t, "spcx%d" % i, "libnccl-net-spcx.so"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libnccl.so.2", "-o", os.path.join(t, "libnccl.so.2"),
+           os.path.join(t, "nccl.c"), "-ldl")
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
-        cc("-Wno-unused-function", "-rdynamic", *rdma_defines(cls.ib), "-o", os.path.join(t, "probe"),
-           os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
-        cls.env = dict(os.environ, LD_LIBRARY_PATH=t, IBDIR=cls.ib, NCCL_IBVERBS_LIB=cls.ibv,
-                       NVSNAP_IBV_REAL_LIB=cls.fake)
-        cls.user = os.path.join(t, "user")
-        cc("-o", cls.user, os.path.join(t, "user.c"), *link)
-        # The library as the Makefile builds it (its version script).
+        cc("-o", os.path.join(t, "work"), os.path.join(t, "work.c"), os.path.join(t, "libcuda.so.1"),
+           "-Wl,-rpath," + t, "-ldl", "-lpthread")
+        ibv = os.path.join(t, "libnvsnap_ibv.so")
+        cc("-fPIC", "-shared", "-fvisibility=hidden", "-Wl,--version-script=" + os.path.join(SRC, "nvsnap_ibv.map"),
+           "-Wl,-soname,libnvsnap_ibv.so", "-o", ibv, os.path.join(SRC, "nvsnap_ibv.c"), "-ldl", "-lpthread")
+        # The library as the Makefile builds it, with this test's device
+        # directory, a timerfd for a verbs event file and a signalfd for a
+        # DEVX one.
         cls.shim = os.path.join(t, "libnvsnap_gpushare.so")
-        cc("-fpatchable-function-entry=4", "-fPIC", "-shared", "-Wl,--version-script=" + os.path.join(SRC, "gpushare.map"),
-           "-o", cls.shim, os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
+        cc("-fpatchable-function-entry=4", "-fPIC", "-shared", *rdma_defines(cls.ib),
+           "-DGPUSHARE_DEVX_EVENT=\"anon_inode:[signalfd]\"", "-o", cls.shim, os.path.join(SRC, "gpushare.c"),
+           "-ldl", "-lpthread")
+        cls.env = dict(os.environ, LD_LIBRARY_PATH=t, IBDIR=cls.ib, TESTDIR=t, NCCL_IBVERBS_LIB=ibv,
+                       NVSNAP_IBV_REAL_LIB=os.path.join(sysdir, "libibverbs.so.1"))
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def run_probe(self, *args):
-        p = subprocess.run([os.path.join(self.tmp, "probe"), *args], capture_output=True, text=True, timeout=120,
-                           env=self.env)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        out = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-        out["stderr"] = p.stderr
-        return out
+    def start(self, *actions, preload=True):
+        env = dict(self.env, LD_PRELOAD=self.shim) if preload else self.env
+        p = subprocess.Popen([os.path.join(self.tmp, "work"), *actions], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.addCleanup(p.stdin.close)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.proc, self.buf = p, b""
+        return self.read_until("ready")
 
-    def probe(self, plugin, entry="ncclNetPlugin_v12", ndev=4):
-        return self.run_probe(self.nccl, self.plugins[plugin], entry, str(ndev))
+    def read_until(self, last):
+        """KEY=VALUE lines up to the line last (read unbuffered: a line
+        buffered and not yet seen would hide behind a select)."""
+        out, fd = {}, self.proc.stdout.fileno()
+        while True:
+            while b"\n" not in self.buf:
+                r, _, _ = select.select([fd], [], [], 30)
+                if not r:
+                    self.fail("workload silent: %r" % out)
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    self.fail("workload ended: %r" % out)
+                self.buf += chunk
+            line, self.buf = self.buf.split(b"\n", 1)
+            line = line.decode().strip()
+            if line == last:
+                return out
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out[k] = v
 
-    def test_plugin_devices_are_refused_naming_the_plugin(self):
-        out = self.probe("now")
-        self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("4", "8", "0"), out)
-        self.assertEqual("err NCCL net plugin fake holds RDMA (8 device file(s), 0 DEVX event file(s)): not "
-                         "releasable yet", out["reply"])
-        # It runs on: its devices close through the system's verbs.
-        self.assertEqual((out["fini"], out["scanned_after"], out["open_after"]), ("0", "1", "0"), out)
+    def send(self, line):
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        return self.read_until("done")
 
-    def test_object_that_is_no_plugin_is_named(self):
-        out = self.probe("user", entry="verbsUserApi", ndev=3)
-        self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("3", "6", "0"), out)
-        self.assertIn("outside NCCL's verbs library (6 opened by %s)" % self.plugins["user"], out["reply"])
+    def ticks(self):
+        return int(self.send("ticks")["ticks"])
 
-    def test_context_closed_unseen_leaves_no_wrong_name(self):
-        # 4 devices opened as seen, the first closed and another opened
-        # through libibverbs's own functions: its 2 files are no one's the
-        # library saw, even where they took the closed one's numbers.
-        out = self.probe("stale", entry="verbsUserApi")
-        self.assertEqual((out["opened"], out["open"], out["quiesce_ok"]), ("4", "8", "0"), out)
-        self.assertIn("(6 opened by %s; 2 by an opener this library did not see)" % self.plugins["stale"], out["reply"])
+    def ctl(self, cmd):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(30)
+        try:
+            s.connect("\0nvsnap-gpushare.%d" % self.proc.pid)
+            s.send(cmd.encode())
+            return s.recv(4096).split(b"\0")[0].decode()
+        finally:
+            s.close()
+
+    def quiesce(self):
+        """quiesce's reply; across a refusal the workload's launches go on."""
+        t0 = self.ticks()
+        reply = self.ctl("quiesce")
+        if reply != "ok quiesced":
+            time.sleep(0.1)
+            self.assertGreater(self.ticks(), t0 + 10, "launches stopped across a refusal: " + reply)
+        return reply
+
+    def test_no_verbs_symbols_and_each_copy_reaches_its_own(self):
+        syms = subprocess.run(["nm", "-D", "--defined-only", self.shim], capture_output=True, text=True).stdout
+        self.assertNotRegex(syms, r"\b(ibv_|mlx5dv_|nccl)\w*", "the library defines a verbs or NCCL symbol")
+        plain = self.start("uct:1", "net:1:0", preload=False)
+        self.assertEqual((plain["uct"], plain["net"]), ("2", "1"), plain)
+        self.assertEqual(self.start("uct:1", "net:1:0"), plain, "the library changed which libibverbs a user reached")
+
+    def test_gin_contexts_refused_then_only_the_net_plugin(self):
+        out = self.start("net:4:3", "gin:2")
+        self.assertEqual((out["net"], out["copied"], out["contexts"], out["plugin_live"]), ("1", "1", "0", "2"), out)
+        self.assertEqual(self.quiesce(), GIN_TEXT % 2)
+        self.assertEqual(self.send("do gindestroy")["destroyed"], "0")
+        self.assertEqual(self.quiesce(), NET_TEXT % (8, 3))
+
+    def test_plugin_with_neither_rdma_nor_context_is_not_refused(self):
+        self.start("gin:3")
+        self.send("do gindestroy")
+        self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_rma_lookup_is_refused_as_rma(self):
+        out = self.start("rma:2")
+        self.assertEqual((out["copied"], out["plugin_live"]), ("1", "2"), out)
+        self.assertEqual(self.quiesce(), "err NCCL RMA is in use (2 context(s), plugin SPCX_GIN): not releasable yet")
+
+    def test_table_follows_an_entry_the_plugin_fills_in(self):
+        out = self.start("patch")
+        self.assertEqual((out["query_before"], out["query_after"], out["query_call"]), ("0", "1", "0,0"), out)
+
+    def test_more_plugin_loads_than_slots_are_counted(self):
+        out = self.start("cycle:6", "gin:1")
+        self.assertEqual(out["cycled"], "0", out)
+        self.assertEqual(self.quiesce(), GIN_TEXT % 1)
+
+    def test_nccl_devx_objects_are_builtin_gin(self):
+        out = self.start("gdaki:5")
+        self.assertEqual(out["gdaki"], "0", out)
+        self.assertEqual(self.quiesce(), "err NCCL GIN is in use (5 DEVX object(s), plugin NCCL built-in, type "
+                         "GDAKI): GPU kernels hold NIC queues and doorbells that no release can take back")
+        self.send("do gdakifree")
+        self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_gpu_mapped_doorbell_is_refused(self):
+        out = self.start("doorbell")
+        self.assertEqual(out["doorbell"], "0", out)
+        self.assertEqual(self.quiesce(), "err 1 NIC doorbell page(s) registered for GPU access (GPU-initiated "
+                         "networking, as NCCL GIN's GDAKI): GPU kernels hold NIC queues and doorbells that no "
+                         "release can take back")
+
+    def test_one_devx_file_alone_is_not_refused(self):
+        out = self.start("devx1")
+        self.assertEqual(out["devx1"], "1", out)
+        self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_other_rdma_names_the_objects_linking_libibverbs(self):
+        out = self.start("uct:2")
+        self.assertEqual(out["uct"], "2", out)
+        self.assertEqual(self.quiesce(), "err 4 RDMA device file(s) open, 0 mapped, 1 DEVX event file(s), outside "
+                         "NCCL's verbs library (objects linking libibverbs: %s/libuct_ib.so): CRIU cannot dump them"
+                         % self.tmp)
 
     def test_tens_of_nics_of_nccl_are_all_left_out(self):
-        out = self.run_probe("nccl", "40")
-        self.assertEqual((out["opened"], out["ibv_count"]), ("40", "40"), out)
-        self.assertEqual((out["scanned"], out["open"], out["quiesce_ok"]), ("1", "0", "1"), out)
-
-    def test_a_program_not_nccl_sees_the_same_verbs_with_the_library(self):
-        plain = subprocess.run([self.user], capture_output=True, text=True, timeout=60, env=self.env)
-        shim = subprocess.run([self.user], capture_output=True, text=True, timeout=60,
-                              env=dict(self.env, LD_PRELOAD=self.shim))
-        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
-        self.assertEqual(shim.returncode, 0, shim.stdout + shim.stderr)
-        self.assertRegex(plain.stdout, r"old=\d+,\d+,10\b", "the 1.0 caller did not reach the 1.0 function")
-        self.assertEqual(shim.stdout, plain.stdout, "the library changed what a caller of the verbs got")
-        syms = subprocess.run(["nm", "-D", "--defined-only", self.shim], capture_output=True, text=True).stdout
-        for name in ("ibv_open_device", "ibv_close_device"):
-            self.assertIn("%s@@IBVERBS_1.1" % name, syms)
-
-# Phase 0: a net plugin that is also a GIN plugin, as SPCX is. DLSYM_VERBS:
-# it looks ibv_open_device up in libibverbs itself, as NCCL's IB transport
-# does. Signalfds stand for its DEVX channels.
-SPCX = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <infiniband/verbs.h>
-#include <signal.h>
-#include <stdlib.h>
-#include <sys/signalfd.h>
-#include <unistd.h>
-
-static struct ibv_context *ctx[64];
-static int nctx, devx[256], ndevx;
-static int init(int ndev, int nx)
-{
-    struct ibv_context *(*op)(struct ibv_device *) = ibv_open_device;
-#ifdef DLSYM_VERBS
-    void *h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
-    op = h ? (struct ibv_context *(*)(struct ibv_device *))dlsym(h, "ibv_open_device") : NULL;
-    if (!op) return -3;
-#endif
-    int n;
-    struct ibv_device **l = ibv_get_device_list(&n);
-    for (int i = 0; i < n && i < ndev; i++)
-        if (!(ctx[nctx++] = op(l[i]))) return -2;
-    sigset_t ss;
-    sigemptyset(&ss);
-    for (int i = 0; i < nx; i++)
-        if ((devx[ndevx++] = signalfd(-1, &ss, SFD_CLOEXEC)) < 0) return -4;
-    return nctx;
-}
-static int fini(void)
-{
-    while (nctx) ibv_close_device(ctx[--nctx]);
-    while (ndevx) close(devx[--ndevx]);
-    return 0;
-}
-struct net { const char *name; int (*init)(int, int); int (*fini)(void); };
-const struct net ncclNetPlugin_v12 = { "SPCX", init, fini };
-
-/* ncclNetDeviceHandle_v11_t of a GDAKI context. */
-struct handle { int type, version; void *h; size_t size; int needs_proxy; };
-static struct handle gdaki = { 3, 1, NULL, 0, 0 };
-static int live;
-static int create(void *coll, void *cfg, void **x, struct handle **dh)
-{
-    (void)coll;
-    (void)cfg;
-    *x = malloc(1);
-    *dh = &gdaki;
-    live++;
-    return 0;
-}
-static int destroy(void *x)
-{
-    free(x);
-    live--;
-    return 0;
-}
-int spcx_live(void) { return live; }
-/* ncclGin_v14_t: 17 pointers, createContext 7th, destroyContext 11th. */
-const void *const ncclGinPlugin_v14[17] = { "SPCX_GIN", 0, 0, 0, 0, 0, 0, (void *)create, 0, 0, 0, (void *)destroy };
-"""
-
-# argv: nccl plugin ndev ndevx gin_contexts gin_destroyed devcomm_gin
-# (-1: no device communicator) devcomm_destroyed
-PROBE0 = r"""
-#include "gpushare.c"
-
-struct net { const char *name; int (*init)(int, int); int (*fini)(void); };
-static long ticks;
-static void *worker(void *a)
-{
-    (void)a;
-    for (;;) {
-        __atomic_add_fetch(&ticks, 1, __ATOMIC_RELAXED);
-        usleep(1000);
-    }
-    return NULL;
-}
-
-int main(int argc, char **argv)
-{
-    if (argc != 9) return 2;
-    void *nccl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
-    void *(*load)(const char *, const char *) = nccl ? (void *(*)(const char *, const char *))dlsym(nccl, "nccl_load") : NULL;
-    if (!load) { printf("error=%s\n", dlerror()); return 3; }
-    const struct net *net = load(argv[2], "ncclNetPlugin_v12");
-    void *const *gin = load(argv[2], "ncclGinPlugin_v14");
-    void *ph = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
-    int (*plugin_live)(void) = ph ? (int (*)(void))dlsym(ph, "spcx_live") : NULL;
-    if (!net || !gin || !plugin_live) { printf("error=lookup\n"); return 4; }
-    printf("opened=%d\n", net->init(atoi(argv[3]), atoi(argv[4])));
-    int (*create)(void *, void *, void **, void **) = (int (*)(void *, void *, void **, void **))gin[7];
-    int (*destroy)(void *) = (int (*)(void *))gin[11];
-    void *ctx[16], *dh = NULL;
-    int nc = atoi(argv[5]), nd = atoi(argv[6]), dc = atoi(argv[7]);
-    for (int i = 0; i < nc; i++) if (create(NULL, NULL, &ctx[i], &dh)) return 5;
-    for (int i = 0; i < nd; i++) if (destroy(ctx[i])) return 6;
-    unsigned char comm[248];
-    if (dc >= 0 && ncclDevCommCreate(NULL, &dc, comm)) return 7;
-    if (dc >= 0 && atoi(argv[8])) {
-        unsigned char copy[248];  /* destroyed through a copy, as a value type is */
-        memcpy(copy, comm, sizeof(copy));
-        if (ncclDevCommDestroy(NULL, copy)) return 8;
-    }
-    int (*dc_live)(void) = (int (*)(void))dlsym(nccl, "nccl_dc_live");
-    printf("gin_table_copied=%d\nplugin_live=%d\ncounted_live=%ld\ndc_real=%d\ndc_counted=%d\n",
-           (const void *)gin != real_dlsym(ph, "ncclGinPlugin_v14"), plugin_live(), gins[0].live, dc_live ? dc_live() : -1,
-           n_devcomms);
-    pthread_t t;
-    pthread_create(&t, NULL, worker, NULL);
-    usleep(50000);
-    long t0 = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
-    char rep[GPUSHARE_REPLY_MAX];
-    do_quiesce(rep, sizeof(rep));
-    int closed = __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST) || __atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST);
-    usleep(50000);
-    long t1 = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
-    printf("quiesce_ok=%d\nreply=%s\ngate_closed=%d\nprogressed=%d\n", !strcmp(rep, "ok quiesced"), rep, closed, t1 > t0);
-    gate_open();
-    ibv_unfence();
-    printf("fini=%d\n", net->fini());
-    return 0;
-}
-"""
-
-GIN_TEXT = ("err NCCL GIN is in use (%d device context(s), plugin %s, type GDAKI): GPU kernels hold NIC queues and "
-            "doorbells that no release can take back")
-NET_TEXT = "err NCCL net plugin SPCX holds RDMA (%d device file(s), %d DEVX event file(s)): not releasable yet"
-
-
-class Phase0(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        NetPlugin.setUpClass.__func__(cls)
-        t = cls.tmp
-        for name, text in (("spcx.c", SPCX), ("probe0.c", PROBE0)):
-            with open(os.path.join(t, name), "w") as f:
-                f.write(text)
-
-        def cc(*args):
-            subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", IBV_INC, "-I", SRC, "-I", CUDA_INC,
-                            *args], check=True)
-        fake_dir = os.path.dirname(cls.fake)
-        link = ["-L" + fake_dir, "-l:libibverbs.so.1", "-Wl,-rpath," + fake_dir]
-        cls.spcx = {}
-        for name, flags in (("link", []), ("dlsym", ["-DDLSYM_VERBS"])):
-            out = os.path.join(t, "libnccl-net-spcx-%s.so" % name)
-            cc("-shared", "-fPIC", "-Wno-cast-function-type", *flags, "-o", out, os.path.join(t, "spcx.c"), *link,
-               "-ldl")
-            cls.spcx[name] = out
-        cc("-Wno-unused-function", "-rdynamic", *rdma_defines(cls.ib),
-           "-DGPUSHARE_DEVX_EVENT=\"anon_inode:[signalfd]\"", "-o", os.path.join(t, "probe0"),
-           os.path.join(t, "probe0.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def run0(self, ndev, ndevx, nctx, ndestroy, devcomm=-1, dc_destroyed=0, plugin="link"):
-        p = subprocess.run([os.path.join(self.tmp, "probe0"), self.nccl, self.spcx[plugin], str(ndev), str(ndevx),
-                            str(nctx), str(ndestroy), str(devcomm), str(dc_destroyed)],
-                           capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        out = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
-        # A refusal stopped nothing: no gate closed. Either way the worker
-        # ran on, and the plugin's devices close as before.
-        self.assertEqual((out["progressed"], out["fini"]), ("1", "0"), out)
-        if out["quiesce_ok"] == "0":
-            self.assertEqual(out["gate_closed"], "0", out)
-        return out
-
-    def test_gin_contexts_are_refused_naming_the_plugin(self):
-        out = self.run0(ndev=4, ndevx=3, nctx=2, ndestroy=0)
-        self.assertEqual((out["opened"], out["gin_table_copied"], out["plugin_live"], out["counted_live"]),
-                         ("4", "1", "2", "2"), out)
-        self.assertEqual((out["quiesce_ok"], out["reply"]), ("0", GIN_TEXT % (2, "SPCX_GIN")), out)
-
-    def test_plugin_without_gin_context_gets_only_the_net_message(self):
-        out = self.run0(ndev=4, ndevx=3, nctx=0, ndestroy=0)
-        self.assertEqual((out["quiesce_ok"], out["reply"]), ("0", NET_TEXT % (8, 3)), out)
-
-    def test_plugin_looking_up_verbs_itself_is_named(self):
-        out = self.run0(ndev=2, ndevx=5, nctx=0, ndestroy=0, plugin="dlsym")
-        self.assertEqual((out["opened"], out["reply"]), ("2", NET_TEXT % (4, 5)), out)
-
-    def test_destroyed_contexts_count_zero(self):
-        out = self.run0(ndev=0, ndevx=0, nctx=3, ndestroy=3)
-        self.assertEqual((out["plugin_live"], out["counted_live"]), ("0", "0"), out)
-        self.assertEqual(out["quiesce_ok"], "1", out)
-
-    def test_devcomm_with_gin_is_refused_and_destroy_through_a_copy_forgets_it(self):
-        out = self.run0(ndev=0, ndevx=0, nctx=0, ndestroy=0, devcomm=2)
-        self.assertEqual((out["dc_real"], out["dc_counted"]), ("1", "1"), out)
-        self.assertEqual(out["reply"], GIN_TEXT % (1, "NCCL built-in"), out)
-        out = self.run0(ndev=0, ndevx=0, nctx=0, ndestroy=0, devcomm=2, dc_destroyed=1)
-        self.assertEqual((out["dc_real"], out["dc_counted"], out["quiesce_ok"]), ("0", "0", "1"), out)
-
-    def test_devcomm_without_gin_connections_is_not_refused(self):
-        out = self.run0(ndev=0, ndevx=0, nctx=0, ndestroy=0, devcomm=0)
-        self.assertEqual((out["dc_real"], out["dc_counted"], out["quiesce_ok"]), ("1", "0", "1"), out)
+        out = self.start("nccl:40")
+        self.assertEqual(out["nccl"], "40", out)
+        self.assertEqual(self.quiesce(), "ok quiesced")
 
 
 if __name__ == "__main__":

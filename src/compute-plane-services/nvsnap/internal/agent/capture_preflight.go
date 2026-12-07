@@ -401,27 +401,6 @@ func mapsIBVLib(procBase string, pid int) bool {
 	return false
 }
 
-// devxFiles is the number of DEVX (mlx5dv) event and command channel files
-// process pid has open. A device context makes them, and a dump cannot
-// save them. A net plugin such as Spectrum-X's makes them; NCCL's own IB
-// transport is not known to (not checked on hardware), and its GIN, which
-// might, is refused anyway.
-func devxFiles(procBase string, pid int) int {
-	dir := filepath.Join(procBase, strconv.Itoa(pid), "fd")
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
-	}
-	n := 0
-	for _, e := range ents {
-		if t, err := os.Readlink(filepath.Join(dir, e.Name())); err == nil &&
-			(t == "anon_inode:[devx_async_event]" || t == "anon_inode:[devx_async_cmd]") {
-			n++
-		}
-	}
-	return n
-}
-
 // netPlugin is the NCCL net plugin process pid has loaded (libnccl-net*.so,
 // the name NCCL looks for), by its file name, or "".
 func netPlugin(procBase string, pid int) string {
@@ -444,11 +423,11 @@ func netPlugin(procBase string, pid int) string {
 // again. Which of its device files are NCCL's cannot be told from here;
 // the process itself tells them apart (nvsnap_ibv_fds), and its "quiesce"
 // refuses RDMA left outside NCCL's (UCX, NIXL), before anything stops, so
-// the workload runs on (gpushare.c do_quiesce). DEVX channel files block
-// either way: an NCCL net plugin's verbs (or another user's outside NCCL)
-// are not releasable yet, and the process's "quiesce" refuses them by name
-// (nvsnap_nccl_users.c); NCCL GIN, refused there too, is not visible from
-// here.
+// the workload runs on (gpushare.c do_quiesce). The warning names the NCCL
+// net plugin the process has loaded: if the plugin holds the devices (or
+// NCCL GIN is in use, which is not visible from here), "quiesce" refuses
+// by name (nvsnap_rdma_users.c). DEVX channel files are not looked at:
+// UCX's IB transport (NIXL) keeps one, and the nixl pause handles it.
 func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []PreflightFinding {
 	pids := make([]int, 0, len(rdma))
 	for pid := range rdma {
@@ -458,20 +437,14 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 	fs := make([]PreflightFinding, 0, len(pids))
 	for _, pid := range pids {
 		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
-		if dx := devxFiles(procBase, pid); dx > 0 {
-			who := "a verbs user outside NCCL's verbs library"
-			if p := netPlugin(procBase, pid); p != "" {
-				who = "NCCL net plugin " + p
-			}
-			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
-				Detail: fmt.Sprintf("process %d (%s): %s holds RDMA (devices %s, %d DEVX event file(s)): not releasable yet",
-					pid, strings.TrimSpace(string(comm)), who, strings.Join(rdma[pid], ", "), dx)})
-			continue
-		}
 		if mapsIBVLib(procBase, pid) {
+			plugin := ""
+			if p := netPlugin(procBase, pid); p != "" {
+				plugin = fmt.Sprintf("; NCCL net plugin %s is loaded: if it holds them, or NCCL GIN is in use, the quiesce refuses by name", p)
+			}
 			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "rdma", PID: pid,
-				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured",
-					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName)})
+				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured%s",
+					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName, plugin)})
 			continue
 		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,

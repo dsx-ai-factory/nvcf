@@ -1341,7 +1341,9 @@ static int ibv_devices(void)
 #define GPUSHARE_PROC_SELF "/proc/self"  /* the host tests name one that is not there */
 #endif
 /* DEVX (mlx5dv) event and command channels: anonymous files a device
- * context makes, which a dump cannot save either. */
+ * context makes. Counted, and named in a refusal, but alone they refuse
+ * nothing: UCX's IB transport (NIXL) keeps one, and the nixl pause
+ * releases what it holds. */
 #ifndef GPUSHARE_DEVX_EVENT
 #define GPUSHARE_DEVX_EVENT "anon_inode:[devx_async_event]"
 #endif
@@ -1349,9 +1351,9 @@ static int ibv_devices(void)
 #define GPUSHARE_DEVX_CMD "anon_inode:[devx_async_cmd]"
 #endif
 
-/* RDMA device files this process has open (and verbs event files), its
- * DEVX channel files (devx, if not NULL), and mappings of devices: the dump
- * fails on any. nccl: leave out NCCL's own,
+/* RDMA device files this process has open (and verbs event files), and
+ * mappings of devices: the dump fails on any; and its DEVX channel files
+ * (devx, if not NULL). nccl: leave out NCCL's own,
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
  * another user's. Another user's open file still counts, even on one of
@@ -1455,22 +1457,32 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
     return r;
 }
 
-/* Who holds RDMA files outside libnvsnap_ibv (nvsnap_ibv_users.c). */
+/* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
+ * in use, or a net plugin holding RDMA (outside the state lock: they
+ * resolve addresses); NIC doorbells registered for GPU access (the state
+ * lock held). Reply set, 1. */
 static void rdma_owners(char *out, size_t n);
-/* NCCL GIN in use, or a net plugin holding RDMA (nvsnap_nccl_users.c):
- * reply set, 1. */
 static int nccl_refuse(char *reply, size_t n);
+static int doorbells_refuse(char *reply, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
  * process leaves every process's mappings untouched. */
 static void do_quiesce(char *reply, size_t n)
 {
+    /* What no release can take back is refused before anything stops: the
+     * workload runs on as it was. Named before the state lock is taken:
+     * naming takes the loader's lock. */
+    char gin[GPUSHARE_REPLY_MAX], who[1024];
+    int gin_refused = nccl_refuse(gin, sizeof(gin));
+    rdma_owners(who, sizeof(who));
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
-    /* What no release can take back is refused before anything stops: the
-     * workload runs on as it was. */
-    if (nccl_refuse(reply, n)) { pthread_mutex_unlock(&mu); return; }
+    if (gin_refused || doorbells_refuse(gin, sizeof(gin))) {
+        snprintf(reply, n, "%s", gin);
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
@@ -1534,9 +1546,8 @@ static void do_quiesce(char *reply, size_t n)
     if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
-    else if (!reply[0] && (ro || rm || rx)) {
-        char who[1024], dx[48] = "";
-        rdma_owners(who, sizeof(who));
+    else if (!reply[0] && (ro || rm)) {
+        char dx[48] = "";
         if (rx) snprintf(dx, sizeof(dx), ", %d DEVX event file(s)", rx);
         snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped%s, outside NCCL's verbs library%s%s%s: CRIU "
                  "cannot dump them", ro, rm, dx, who[0] ? " (" : "", who, who[0] ? ")" : "");
@@ -4809,7 +4820,8 @@ EXPORT(CUresult, cuCtxEnablePeerAccess, w_peer_on, (CUcontext c, unsigned f), (c
 EXPORT(CUresult, cuCtxDisablePeerAccess, w_peer_off, (CUcontext c), (c))
 EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, cuuint64_t f, CUdriverProcAddressQueryResult *q), (s, p, v, f, q))
 
-static void *nccl_sym(const char *name, void *real);
+static void *nccl_sym(void *handle, const char *name, void *real);
+static void nccl_miss(void *handle, const char *name);
 
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
@@ -4825,13 +4837,14 @@ void *dlsym(void *handle, const char *name)
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
-    /* NCCL's plugin tables and device communicators, and verbs a plugin
-     * looks up in libibverbs itself (nvsnap_nccl_users.c). Only from a
-     * handle: the default scope is the caller's. */
+    /* NCCL's plugin tables, and the DEVX functions its DOCA layer looks up
+     * in libmlx5 (nvsnap_rdma_users.c). Only from a handle: the default
+     * scope is the caller's. */
     if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
-        (!strncmp(name, "nccl", 4) || !strcmp(name, "ibv_open_device") || !strcmp(name, "ibv_close_device"))) {
+        (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16))) {
         void *real = real_dlsym(handle, name);
-        return real ? nccl_sym(name, real) : NULL;
+        if (!real) nccl_miss(handle, name);
+        return real ? nccl_sym(handle, name, real) : NULL;
     }
 #if __has_attribute(musttail)
     __attribute__((musttail))
@@ -4839,7 +4852,6 @@ void *dlsym(void *handle, const char *name)
     return real_dlsym(handle, name);
 }
 
-/* Who opens RDMA devices outside libnvsnap_ibv, and NCCL's GIN and net
- * plugins (one translation unit with this file). */
-#include "nvsnap_ibv_users.c"
-#include "nvsnap_nccl_users.c"
+/* What holds RDMA outside libnvsnap_ibv, and NCCL's GIN and net plugins
+ * (one translation unit with this file). */
+#include "nvsnap_rdma_users.c"
