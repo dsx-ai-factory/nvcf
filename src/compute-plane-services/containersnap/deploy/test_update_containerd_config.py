@@ -116,7 +116,7 @@ class Editor(unittest.TestCase):
         self.assertIs(c["plugins"][IMAGES]["disable_snapshot_annotations"], False)
         unpack = c["plugins"]["io.containerd.transfer.v1.local"]["unpack_config"]
         self.assertEqual({e["platform"] for e in unpack}, {"linux/amd64", "linux/arm64"})
-        self.assertTrue(os.path.exists(node.path("config.toml.bak")))
+        self.assertTrue(os.path.exists(node.path("containersnap-edits.json")))
 
         files = node.snapshot()
         run(node.config, "--platforms", "linux/amd64,linux/arm64")
@@ -162,13 +162,27 @@ class Editor(unittest.TestCase):
         self.assertIs(nv["disable_snapshot_annotations"], True)
         self.assertNotIn("proxy_plugins", node.load("config.toml"))
 
-    def test_revert_without_a_record_restores_the_backup(self):
+    def test_a_backup_made_by_another_tool_is_never_used(self):
+        # GPU nodes can carry a config.toml.bak from provisioning; it says
+        # nothing about containersnap and must survive install and revert.
         node = Node(self)
-        original = node.snapshot()["config.toml"]
-        shutil.copy(node.config, node.config + ".bak")
-        node.write("config.toml", original + '[proxy_plugins.containersnap]\ntype = "snapshot"\n')
+        node.write("config.toml.bak", "version = 2\n# made by another tool\n")
+        run(node.config)
         run(node.config, "--revert")
-        self.assertEqual(node.snapshot(), {"config.toml": original})
+        self.assertEqual(node.snapshot()["config.toml.bak"], "version = 2\n# made by another tool\n")
+
+        # Without a record of edits, revert never restores that file.
+        run(node.config, "--revert")
+        self.assertIn("config.toml.bak", node.snapshot())
+
+    def test_revert_without_a_record_refuses_when_containersnap_is_configured(self):
+        node = Node(self)
+        node.write("config.toml.bak", "version = 2\n")
+        text = node.snapshot()["config.toml"] + '[proxy_plugins.containersnap]\ntype = "snapshot"\n'
+        node.write("config.toml", text)
+        p = run(node.config, "--revert", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(node.snapshot()["config.toml"], text)
 
     def test_nested_imports_are_refused(self):
         node = Node(self, imports=["/etc/containerd/conf.d/*.toml"])

@@ -210,9 +210,6 @@ def apply(root, config_path, socket, platforms):
     if not changed:
         print("containerd already configured for containersnap")
         return
-    backup = host(root, config_path) + ".bak"  # install-on-host.sh reads it as "installed"
-    if not os.path.exists(backup):
-        shutil.copy2(host(root, config_path), backup)
     save(root, originals, docs, changed)
     write_atomic(state_path, json.dumps(state, indent=2) + "\n")
     print(f"recorded {len(state['edits'])} edits in {STATE_NAME}")
@@ -220,15 +217,14 @@ def apply(root, config_path, socket, platforms):
 
 def revert(root, config_path):
     state_path = state_file(root, config_path)
-    backup = host(root, config_path) + ".bak"
     if not os.path.exists(state_path):
-        # Installed by an earlier editor, which kept no record: restore its copy.
-        if not os.path.exists(backup):
-            print("no recorded edits and no backup; nothing to revert")
-            return
-        shutil.copy2(backup, host(root, config_path))
-        os.remove(backup)
-        print(f"reverted {config_path} from its backup (no recorded edits)")
+        # No record of edits. A config.toml.bak may exist, but nothing shows
+        # who made it or when, so restoring it could undo other changes.
+        with open(host(root, config_path)) as fh:
+            if SNAPSHOTTER in fh.read():
+                raise SystemExit(f"{config_path} names {SNAPSHOTTER} but no edits are "
+                                 f"recorded in {STATE_NAME}; revert it by hand")
+        print("no recorded edits; nothing to revert")
         return
     with open(state_path) as fh:
         state = json.load(fh)
@@ -254,8 +250,6 @@ def revert(root, config_path):
         print(f"{f}: restored {'.'.join(path)}")
     save(root, originals, docs, changed)
     os.remove(state_path)
-    if os.path.exists(backup):
-        os.remove(backup)
     print("containerd configuration reverted")
 
 

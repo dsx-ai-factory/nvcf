@@ -68,7 +68,7 @@ mkfs_host=/host/usr/local/bin/mkfs.erofs
 unit_host=/host/etc/systemd/system/containersnapd.service
 unit_link=/host/etc/systemd/system/multi-user.target.wants/containersnapd.service
 config_host=/host/etc/containerd/config.toml
-bak_host=/host/etc/containerd/config.toml.bak
+edits_host=/host/etc/containerd/containersnap-edits.json
 state_host=/host/var/lib/containersnap
 run_host=/host/run/containersnap
 
@@ -77,7 +77,7 @@ log "host state before revert:"
 log "  containersnapd binary:      $([ -f $bin_host ] && echo present || echo absent)"
 log "  containersnapd unit:        $([ -f $unit_host ] && echo present || echo absent)"
 log "  containerd config:    $(grep -q containersnap $config_host 2>/dev/null && echo 'has containersnap' || echo 'no containersnap')"
-log "  containerd config.bak:$([ -f $bak_host ] && echo present || echo absent)"
+log "  containerd edits record: $([ -f $edits_host ] && echo present || echo absent)"
 log "  /var/lib/containersnap:     $([ -d $state_host ] && echo present || echo absent)"
 
 # 0. Drain containersnap-namespace snapshots from containerd's meta.db via

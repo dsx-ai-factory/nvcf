@@ -143,12 +143,13 @@ require /host/etc/containerd
 #   binary_present       : /usr/local/bin/containersnapd exists
 #   binary_matches_image : sha256 of host binary == sha256 of binary in this image
 #   unit_present         : /etc/systemd/system/containersnapd.service exists
-#   bak_present          : /etc/containerd/config.toml.bak exists (proof we
-#                          edited containerd's config at some point)
+#   edits_present        : /etc/containerd/containersnap-edits.json exists
+#                          (update_containerd_config.py's record of its edits;
+#                          a config.toml.bak proves nothing, other tools make one)
 #   config_has_containersnap   : "containersnap" appears anywhere in /etc/containerd/config.toml
 #
 # Resulting state classification:
-#   FRESH       : none of binary/unit/bak/config_has_containersnap — proceed full install
+#   FRESH       : none of binary/unit/edits/config_has_containersnap — proceed full install
 #   INSTALLED_SAME_VERSION   : all 4 present and binary sha matches — no-op (idempotent)
 #   INSTALLED_DIFFERENT_VERSION : all 4 present, binary sha differs — upgrade in place
 #   HALF_STATE  : an inconsistent subset is present — refuse, point at revert mode
@@ -156,18 +157,18 @@ require /host/etc/containerd
 bin_host=/host/usr/local/bin/containersnapd
 bin_image=/opt/containersnap/bin/containersnapd
 unit_host=/host/etc/systemd/system/containersnapd.service
-bak_host=/host/etc/containerd/config.toml.bak
+edits_host=/host/etc/containerd/containersnap-edits.json
 config_host=/host/etc/containerd/config.toml
 
 binary_present=false
 unit_present=false
-bak_present=false
+edits_present=false
 config_has_containersnap=false
 binary_matches_image=false
 
 [ -f "$bin_host"   ] && binary_present=true
 [ -f "$unit_host"  ] && unit_present=true
-[ -f "$bak_host"   ] && bak_present=true
+[ -f "$edits_host" ] && edits_present=true
 if [ -f "$config_host" ] && grep -q containersnap "$config_host" 2>/dev/null; then
     config_has_containersnap=true
 fi
@@ -184,7 +185,7 @@ log "pre-flight state on $(hostname):"
 log "  binary_present=$binary_present"
 log "  binary_matches_image=$binary_matches_image"
 log "  unit_present=$unit_present"
-log "  bak_present=$bak_present"
+log "  edits_present=$edits_present"
 log "  config_has_containersnap=$config_has_containersnap"
 
 # --- Data-root migration detection -----------------------------------
@@ -251,9 +252,9 @@ fi
 
 # Classify.
 state=""
-if ! $binary_present && ! $unit_present && ! $bak_present && ! $config_has_containersnap; then
+if ! $binary_present && ! $unit_present && ! $edits_present && ! $config_has_containersnap; then
     state=FRESH
-elif $binary_present && $unit_present && $bak_present && $config_has_containersnap; then
+elif $binary_present && $unit_present && $edits_present && $config_has_containersnap; then
     if $binary_matches_image; then
         state=INSTALLED_SAME_VERSION
     else
@@ -288,7 +289,7 @@ HALF_STATE)
     warn "host is in a half-installed state. Inconsistent set of files present:"
     warn "  /usr/local/bin/containersnapd:             $([ -f $bin_host ] && echo PRESENT || echo absent)"
     warn "  /etc/systemd/system/containersnapd.service: $([ -f $unit_host ] && echo PRESENT || echo absent)"
-    warn "  /etc/containerd/config.toml.bak:     $([ -f $bak_host ] && echo PRESENT || echo absent)"
+    warn "  /etc/containerd/containersnap-edits.json: $([ -f $edits_host ] && echo PRESENT || echo absent)"
     warn "  containersnap in containerd config:        $($config_has_containersnap && echo YES || echo no)"
     warn ""
     warn "Refusing to proceed — overwriting in this state can wedge containerd."
