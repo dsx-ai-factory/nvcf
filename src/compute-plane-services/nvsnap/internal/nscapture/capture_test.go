@@ -185,7 +185,8 @@ func TestCaptureOrderedStartIsCaptureOnly(t *testing.T) {
 	}
 	// No restore session is opened: the deletion leaves one cold, so the
 	// replacements start cold, and it says when the members were deleted.
-	if s, _ := b.sessions.Get(context.Background(), "sr-a"); s == nil || s.State != SessionCold || !s.MembersDeletedAt.Equal(b.now) {
+	if s, _ := b.sessions.Get(context.Background(), "sr-a"); s == nil || s.State != SessionCold || !s.MembersDeletedAt.Equal(b.now) ||
+		!s.OrderedStartSeen || !strings.Contains(s.Reason, "ordered-start") {
 		t.Fatalf("session %+v", s)
 	}
 	if len(b.eng.deleted) != 3 {
@@ -521,5 +522,47 @@ func TestCaptureRecordsUnusedVolumes(t *testing.T) {
 	res = b.cap.Attempt(context.Background(), "sr-b")
 	if rec := b.eng.records[res.Key]; res.Outcome != CaptureCaptured || len(rec.UnusedVolumes) != 0 {
 		t.Fatalf("%+v %v", res, rec.UnusedVolumes)
+	}
+}
+
+// A namespace whose capture read a true ordered start (its first pod set)
+// stays one: its replacements, which nvsnap's deletion also made, are not
+// excused when it is captured again (under another bundle).
+func TestCaptureOrderedStartSurvivesRecapture(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	recreate(b, shapes[0], "sr-a", t0)
+	b.now = t0.Add(time.Hour)
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured || !b.eng.records[res.Key].OrderedStart {
+		t.Fatalf("first capture %+v", res)
+	}
+	recreate(b, shapes[0], "sr-a", b.now)
+	b.now = b.now.Add(time.Hour)
+	res = b.cap.Attempt(context.Background(), "sr-a")
+	if rec := b.eng.records[res.Key]; res.Outcome != CaptureCaptured || !rec.OrderedStart || rec.State != StateFailed {
+		t.Fatalf("recapture %+v record %+v", res, rec)
+	}
+}
+
+// Members deleted one at a time (a cold restore's placeholders, each on
+// its own event): the first deletion's time is kept, so a replacement
+// made before a later deletion is still excused.
+func TestCaptureAfterSeveralDeletions(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	ctx := context.Background()
+	key := RecordKey("fv-123", 0)
+	first := b.now
+	if err := b.sessions.MembersDeleted(ctx, "sr-a", Deletion{Record: key}); err != nil {
+		t.Fatal(err)
+	}
+	recreate(b, shapes[0], "sr-a", first) // workers created first+15s
+	b.now = first.Add(time.Minute)        // another placeholder deleted
+	if err := b.sessions.MembersDeleted(ctx, "sr-a", Deletion{Record: key}); err != nil {
+		t.Fatal(err)
+	}
+	b.now = first.Add(time.Hour)
+	res := b.cap.Attempt(ctx, "sr-a")
+	if rec := b.eng.records[res.Key]; res.Outcome != CaptureCaptured || rec.OrderedStart {
+		t.Fatalf("%+v record %+v", res, rec)
 	}
 }

@@ -170,7 +170,7 @@ func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec R
 		if !marked {
 			// Before the first delete: what replaces them is created after
 			// (Sessions.MembersDeleted).
-			_ = d.Sessions.MembersDeleted(context.WithoutCancel(ctx), ns, rec.Key)
+			_ = d.Sessions.MembersDeleted(context.WithoutCancel(ctx), ns, Deletion{Record: rec.Key})
 			marked = true
 		}
 		_ = d.Engine.Delete(context.WithoutCancel(ctx), p)

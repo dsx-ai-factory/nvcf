@@ -79,9 +79,12 @@ type Session struct {
 	ProgressAt time.Time
 	// Waiting is what the restore was last seen waiting on.
 	Waiting string
-	// MembersDeletedAt is when nvsnap last deleted members of the
-	// namespace (MembersDeleted); zero for never.
+	// MembersDeletedAt is when nvsnap first deleted members of the
+	// namespace since the session was reset (MembersDeleted); zero for
+	// never. OrderedStartSeen is set when a capture there read an ordered
+	// start.
 	MembersDeletedAt time.Time
+	OrderedStartSeen bool
 }
 
 func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
@@ -98,6 +101,7 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 	if t, err := time.Parse(time.RFC3339Nano, d[membersDeletedKey]); err == nil {
 		s.MembersDeletedAt = t
 	}
+	s.OrderedStartSeen = d[orderedStartSeenKey] == "true"
 	for k, v := range d {
 		if !strings.HasPrefix(k, "claim.") {
 			continue
@@ -178,36 +182,80 @@ func (s *Sessions) Reset(ctx context.Context, ns, record string) error {
 	return err
 }
 
-// membersDeletedKey is the session key MembersDeleted writes.
-const membersDeletedKey = "membersDeletedAt"
+// Session keys MembersDeleted writes.
+const (
+	membersDeletedKey   = "membersDeletedAt"
+	orderedStartSeenKey = "orderedStartSeen"
+)
+
+// Deletion is nvsnap deleting members of a namespace (a capture's
+// members, a cold restore's placeholders).
+type Deletion struct {
+	// Record is the capture the members belong to.
+	Record string
+	// OrderedStart is set by a capture that read an ordered start in the
+	// namespace: its replacements are not excused (ReplacementsSince).
+	OrderedStart bool
+	// Why, for a namespace with no session, says why none is open: the
+	// reason of the cold session MembersDeleted then creates.
+	Why string
+}
 
 // MembersDeleted records on namespace ns's session that nvsnap is about to
-// delete members of it (a capture's members, a cold restore's
-// placeholders): called before the delete, so every replacement is created
-// at or after the time it writes. A capture's plan reads it
-// (Config.PlanAfter): a controller that waits for the deleted pod to be
-// gone before it creates its replacement (a StatefulSet, under the same
-// name) creates it late, which is no ordered start. A namespace with no
-// session gets one, cold for record: its replacements start cold, which
-// is what a deletion without a restore session means.
-func (s *Sessions) MembersDeleted(ctx context.Context, ns, record string) error {
+// delete members of it: called before the delete, so every replacement is
+// created after the time it writes. It keeps the earliest such time since
+// the session was last reset (a capture's Reset starts it afresh): one
+// cold restore deletes its placeholders one event at a time, and a later
+// time would no longer excuse the replacements of the first ones.
+//
+// A namespace with no session gets one, cold for d.Record, with d.Why: a
+// deletion with no restore session open has replacements that start cold.
+// Such a session is consulted only for a pod admitted to restore from
+// d.Record into this namespace, whose other members run (one member
+// restored alone is no restore; pending, it would hold that pod for
+// RestoreWait before starting it cold); the namespace's next capture
+// resets it.
+func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) error {
 	at := s.now().UTC().Format(time.RFC3339Nano)
+	mark := func(m map[string]string) bool {
+		changed := false
+		if m[membersDeletedKey] == "" {
+			m[membersDeletedKey], changed = at, true
+		}
+		if d.OrderedStart && m[orderedStartSeenKey] != "true" {
+			m[orderedStartSeenKey], changed = "true", true
+		}
+		return changed
+	}
 	for attempt := 0; ; attempt++ {
-		err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
-			d[membersDeletedKey] = at
-			return true, nil
-		})
+		err := s.update(ctx, ns, func(m map[string]string) (bool, error) { return mark(m), nil })
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		cm := s.newSessionCM(ns, record)
-		cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, "nvsnap deleted the namespace's members with no restore session open; their replacements start cold", at
-		cm.Data[membersDeletedKey] = at
+		why := d.Why
+		if why == "" {
+			why = "nvsnap deleted the namespace's members with no restore session for them"
+		}
+		cm := s.newSessionCM(ns, d.Record)
+		cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), at
+		mark(cm.Data)
 		_, err = s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 		if !apierrors.IsAlreadyExists(err) || attempt >= 3 {
 			return err
 		}
 	}
+}
+
+// ReplacementsSince is the time from which the namespace's members count
+// as replacements of pods nvsnap deleted (Config.PlanAfter): zero when
+// nothing was deleted since the last reset, or when a capture in the
+// namespace read an ordered start, whose replacements start late because
+// their controller waits, not because of the deletion.
+func (sess *Session) ReplacementsSince() time.Time {
+	if sess == nil || sess.OrderedStartSeen {
+		return time.Time{}
+	}
+	return sess.MembersDeletedAt
 }
 
 func (s *Sessions) newSessionCM(ns, record string) *corev1.ConfigMap {

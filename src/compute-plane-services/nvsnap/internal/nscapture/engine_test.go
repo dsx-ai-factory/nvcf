@@ -191,9 +191,9 @@ func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
 
 // DeleteMembers deletes the pods; a test recreates them as their
 // controllers would.
-func (e *fakeEngine) DeleteMembers(ctx context.Context, key string, pods []*corev1.Pod) {
+func (e *fakeEngine) DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod) {
 	if e.sessions != nil && len(pods) > 0 {
-		_ = e.sessions.MembersDeleted(ctx, pods[0].Namespace, key)
+		_ = e.sessions.MembersDeleted(ctx, pods[0].Namespace, d)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -211,7 +211,7 @@ func (e *fakeEngine) DeleteMembers(ctx context.Context, key string, pods []*core
 	e.pods = keep
 }
 
-func (e *fakeEngine) MembersDeletedAt(ctx context.Context, ns string) (time.Time, error) {
+func (e *fakeEngine) ReplacementsSince(ctx context.Context, ns string) (time.Time, error) {
 	if e.sessions == nil {
 		return time.Time{}, nil
 	}
@@ -219,7 +219,7 @@ func (e *fakeEngine) MembersDeletedAt(ctx context.Context, ns string) (time.Time
 	if err != nil || sess == nil {
 		return time.Time{}, err
 	}
-	return sess.MembersDeletedAt, nil
+	return sess.ReplacementsSince(), nil
 }
 
 func (e *fakeEngine) ReleaseEdge(_ context.Context, _ []*corev1.Pod, _, message string) {

@@ -705,9 +705,9 @@ func (e *nsEngine) ResetSession(ctx context.Context, ns, key string) error {
 	return e.n.sessions.Reset(ctx, ns, key)
 }
 
-func (e *nsEngine) DeleteMembers(ctx context.Context, key string, pods []*corev1.Pod) {
+func (e *nsEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pods []*corev1.Pod) {
 	if len(pods) > 0 {
-		e.n.membersDeleted(ctx, pods[0].Namespace, key, e.log)
+		e.n.membersDeleted(ctx, pods[0].Namespace, d, e.log)
 	}
 	for _, p := range pods {
 		if err := e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
@@ -716,20 +716,20 @@ func (e *nsEngine) DeleteMembers(ctx context.Context, key string, pods []*corev1
 	}
 }
 
-func (e *nsEngine) MembersDeletedAt(ctx context.Context, ns string) (time.Time, error) {
+func (e *nsEngine) ReplacementsSince(ctx context.Context, ns string) (time.Time, error) {
 	sess, err := e.n.sessions.Get(ctx, ns)
-	if err != nil || sess == nil {
+	if err != nil {
 		return time.Time{}, err
 	}
-	return sess.MembersDeletedAt, nil
+	return sess.ReplacementsSince(), nil
 }
 
 // membersDeleted records on namespace ns's session that nvsnap deletes
 // members of it next (Sessions.MembersDeleted): their replacements, created
 // late by a controller that waits for the old pod to be gone, are then no
 // ordered start. A failure is logged: the deletion goes on.
-func (n *nsCapture) membersDeleted(ctx context.Context, ns, key string, log *logrus.Entry) {
-	if err := n.sessions.MembersDeleted(context.WithoutCancel(ctx), ns, key); err != nil {
+func (n *nsCapture) membersDeleted(ctx context.Context, ns string, d nscapture.Deletion, log *logrus.Entry) {
+	if err := n.sessions.MembersDeleted(context.WithoutCancel(ctx), ns, d); err != nil {
 		log.WithError(err).WithField("namespace", ns).Warn("namespace capture: cannot record the members' deletion on the namespace's session; a capture of their replacements may read a late one as an ordered start")
 	}
 }
@@ -760,6 +760,21 @@ func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
 	e.n.c.unholdForCapture(ctx, edge, e.log)
 }
 
+// placeholderDeleted records, before pod is deleted, the deletion of a
+// namespace restore session's placeholder (nscapture.SessionAnnotation)
+// on its namespace's session, whatever path deletes it: its replacement,
+// created late by a controller that waits for it to be gone, is no
+// ordered start. Any other pod is left as it is.
+func (a *Agent) placeholderDeleted(ctx context.Context, pod *corev1.Pod, why string, log *logrus.Entry) {
+	key := pod.Annotations[nscapture.SessionAnnotation]
+	if key == "" {
+		return
+	}
+	if n := a.namespaceCapture(); n != nil {
+		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Why: why}, log)
+	}
+}
+
 // considerPlaceholder acts on pod, a placeholder of a namespace's restore
 // session: deleted when the session went cold (its replacement starts
 // cold), and, for slot 0, the namespace's restore driven from here.
@@ -776,7 +791,7 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 		n.resolveColdVerify(ctx, key, pod.Namespace, n.a.log.WithFields(logrus.Fields{"namespace": pod.Namespace, "record": key}))
 	}
 	if sess == nil || sess.Record != key || sess.State == nscapture.SessionCold {
-		n.membersDeleted(ctx, pod.Namespace, key, logrus.NewEntry(n.a.log))
+		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Why: "a placeholder of record " + key + " was found with no restore session for it"}, logrus.NewEntry(n.a.log))
 		if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
 			n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key}).
 				Info("namespace restore: the session is cold; deleting the placeholder, whose replacement starts cold")
@@ -1134,7 +1149,7 @@ func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.
 	}
 	victims := sessionPods(pods.Items, key)
 	if n := c.a.namespaceCapture(); n != nil && len(victims) > 0 {
-		n.membersDeleted(ctx, pod.Namespace, key, log)
+		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Why: "the namespace's restore failed: " + cause.Error()}, log)
 	}
 	for _, p := range victims {
 		if err := c.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {

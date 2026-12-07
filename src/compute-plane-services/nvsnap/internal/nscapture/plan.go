@@ -83,9 +83,9 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 	return c.PlanAfter(ns, nsLabels, pods, svcs, time.Time{})
 }
 
-// PlanAfter is Plan for a namespace whose members nvsnap last deleted at
-// deleted (Session.MembersDeletedAt; zero for never): a member created at
-// or after it replaces a deleted pod (replacements).
+// PlanAfter is Plan for a namespace whose members nvsnap deleted from
+// deleted on (Session.ReplacementsSince; zero for never): a member created
+// then replaces a deleted pod (replacements).
 func (c Config) PlanAfter(ns string, nsLabels map[string]string, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time) (*Plan, error) {
 	ms := c.Members(pods)
 	scope, ok := c.Qualifies(nsLabels, ms)
@@ -186,17 +186,26 @@ func DescribeSlots(slots []Slot) string {
 	return fmt.Sprintf("[%s]", strings.Join(parts, " "))
 }
 
+// DeletionClockSkew is how far an agent's clock may run ahead of the API
+// server's when a deletion's mark (written by the agent) is compared with
+// a replacement's creation time (the API server's). An assumption of
+// NTP-synchronised nodes, not a measurement: a replacement is created
+// after the delete returns, and the cost of too large a value is only
+// that a member created that much before the deletion is excused too.
+const DeletionClockSkew = 2 * time.Second
+
 // replacements returns the members created to replace an earlier pod:
 //
-//   - every member created at or after deleted, when nvsnap last deleted
-//     members of the namespace (a capture's, or a cold restore's
+//   - every member created at or after deleted (less DeletionClockSkew),
+//     from when nvsnap deleted members of the namespace (a capture's, or a cold restore's
 //     placeholders). Their controllers recreate them as each sees its pod
 //     gone: a Deployment at once, a StatefulSet only once the old pod has
 //     terminated, under the same name, so seconds after the rest are
 //     Ready. That lag is nvsnap's deletion, not the controller waiting
 //     for another member. An ordered start is read from a namespace's
-//     first pod set, before nvsnap deleted any of it, and its capture's
-//     record keeps it.
+//     first pod set, before nvsnap deleted any of it; once read, the
+//     namespace's session keeps it (Session.ReplacementsSince is zero),
+//     so a later capture there reads it again.
 //   - a member of the same slot as a pod the namespace still shows, one
 //     that failed or was evicted, or is being deleted, created before the
 //     member. Each such pod explains one member. A predecessor deleted by
@@ -205,8 +214,11 @@ func DescribeSlots(slots []Slot) string {
 func (c Config) replacements(members []Member, pods []corev1.Pod, deleted time.Time) map[*corev1.Pod]bool {
 	out := map[*corev1.Pod]bool{}
 	if !deleted.IsZero() {
+		// The mark is the agent's clock; a creation time is the API
+		// server's, in whole seconds.
+		from := deleted.Truncate(time.Second).Add(-DeletionClockSkew)
 		for _, m := range members {
-			if !m.Pod.CreationTimestamp.IsZero() && !m.Pod.CreationTimestamp.Time.Before(deleted) {
+			if !m.Pod.CreationTimestamp.IsZero() && !m.Pod.CreationTimestamp.Time.Before(from) {
 				out[m.Pod] = true
 			}
 		}

@@ -576,6 +576,18 @@ func TestOrderedStartExcusesMembersAfterDeletion(t *testing.T) {
 	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(30*time.Second)); !p.OrderedStart {
 		t.Fatal("a deletion after the late members were created excused them")
 	}
+	// The API server keeps whole seconds, and its clock may trail the
+	// agent's: a member created 700ms after the mark, in the same second,
+	// reads as created before it; one the agent's clock put 1s ahead too.
+	for _, mark := range []time.Time{t0.Add(20*time.Second + 300*time.Millisecond), t0.Add(21 * time.Second)} {
+		if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, mark); p.OrderedStart {
+			t.Fatalf("mark %s: %s", mark.Format(time.RFC3339Nano), p.OrderedStartDetail)
+		}
+	}
+	// Negative: beyond the skew allowance it is not a replacement.
+	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(20*time.Second+DeletionClockSkew+time.Second)); !p.OrderedStart {
+		t.Fatal("a member created well before the deletion was excused")
+	}
 }
 
 // R8-H5: a container function's GPU pod carries the worker sidecar, which

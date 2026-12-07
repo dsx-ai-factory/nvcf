@@ -417,35 +417,53 @@ func TestSessionResetAndMark(t *testing.T) {
 }
 
 // MembersDeleted keeps an open session as it is, adding when the members
-// were deleted; a namespace with none gets one, cold, so its replacements
-// start cold.
+// were first deleted since its reset; a namespace with none gets one,
+// cold, so its replacements start cold.
 func TestSessionMembersDeleted(t *testing.T) {
 	ctx := context.Background()
 	b := newSessionBed(t, shapes[0])
 	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.s.MembersDeleted(ctx, "sr-a", b.rec.Key); err != nil {
+	first := b.now
+	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key}); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || !s.MembersDeletedAt.Equal(b.now) {
+	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || !s.ReplacementsSince().Equal(first) {
 		t.Fatalf("open session: %+v", s)
 	}
-	if err := b.s.MembersDeleted(ctx, "sr-b", b.rec.Key); err != nil {
+	// A later deletion (the next placeholder of a cold restore) keeps the
+	// first time: the earlier replacements stay excused.
+	b.advance(time.Minute)
+	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.Equal(first) {
+		t.Fatalf("a later mark moved the first: %+v", s)
+	}
+	if err := b.s.MembersDeleted(ctx, "sr-b", Deletion{Record: b.rec.Key, Why: "the capture could not open the restore session: boom"}); err != nil {
 		t.Fatal(err)
 	}
 	s, _ := b.s.Get(ctx, "sr-b")
-	if s == nil || s.State != SessionCold || s.Record != b.rec.Key || !s.MembersDeletedAt.Equal(b.now) {
+	if s == nil || s.State != SessionCold || s.Record != b.rec.Key || !s.MembersDeletedAt.Equal(b.now) || !strings.Contains(s.Reason, "boom") {
 		t.Fatalf("no session: %+v", s)
 	}
 	if a, _ := b.s.Admit(ctx, submitted(shapes[0].pods("sr-b", "1")[0], "sr-b"), b.rec, nil); a.Restore {
 		t.Fatal("a replacement of members deleted with no session open was admitted to restore")
 	}
+	// An ordered start read in the namespace is kept: its replacements
+	// are never excused.
+	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key, OrderedStart: true}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); !s.OrderedStartSeen || !s.ReplacementsSince().IsZero() {
+		t.Fatalf("ordered start: %+v", s)
+	}
 	// A reset (the next capture) starts the session afresh.
 	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() {
+	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() || s.OrderedStartSeen {
 		t.Fatalf("reset kept the deletion: %+v", s)
 	}
 }
@@ -482,3 +500,4 @@ func TestFlipColdKeepsEveryMembersReason(t *testing.T) {
 		t.Fatalf("unbounded reason: %d bytes", len(s.Reason))
 	}
 }
+

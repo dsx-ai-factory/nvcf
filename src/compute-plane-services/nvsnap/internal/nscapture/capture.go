@@ -99,13 +99,13 @@ type CaptureEngine interface {
 	ServiceAddrs(ctx context.Context, plan *Plan) string
 	// ResetSession opens namespace ns's restore session for record key.
 	ResetSession(ctx context.Context, ns, key string) error
-	// DeleteMembers deletes the members' pods of record key's capture,
-	// each bound to its UID, first recording the deletion on their
-	// namespace's session (Sessions.MembersDeleted).
-	DeleteMembers(ctx context.Context, key string, pods []*corev1.Pod)
-	// MembersDeletedAt is when nvsnap last deleted members of namespace
-	// ns (Session.MembersDeletedAt); zero for never.
-	MembersDeletedAt(ctx context.Context, ns string) (time.Time, error)
+	// DeleteMembers deletes the members' pods, each bound to its UID,
+	// first recording the deletion d on their namespace's session
+	// (Sessions.MembersDeleted).
+	DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod)
+	// ReplacementsSince is Session.ReplacementsSince of namespace ns's
+	// session; zero when it has none.
+	ReplacementsSince(ctx context.Context, ns string) (time.Time, error)
 	// ReleaseEdge lets the edge pods serve.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
 	// MarkCapturing marks the held edge pods as being captured, so that
@@ -213,7 +213,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
 	}
-	deleted, err := c.Engine.MembersDeletedAt(ctx, ns)
+	deleted, err := c.Engine.ReplacementsSince(ctx, ns)
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace's restore session: " + err.Error()}
 	}
@@ -356,7 +356,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		if stopped {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.
-			c.Engine.DeleteMembers(context.WithoutCancel(ctx), key, plan.Pods())
+			c.Engine.DeleteMembers(context.WithoutCancel(ctx), Deletion{Record: key, Why: "the capture failed after it stopped the members: " + f.Error()}, plan.Pods())
 		} else {
 			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
 		}
@@ -390,14 +390,24 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		rec.GPU = append(rec.GPU, m.GPU)
 	}
 	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, ordered)
-	if err == nil && written && !plan.OrderedStart {
+	del := Deletion{Record: key, OrderedStart: plan.OrderedStart}
+	switch {
+	case err != nil:
+		del.Why = "the capture could not be recorded: " + err.Error()
+	case !written:
+		del.Why = "another capture took the record over"
+	case plan.OrderedStart:
+		del.Why = "ordered-start: captured, no restore offered"
+	default:
 		// Before the delete: the replacements are admitted against it.
-		err = c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key)
+		if err = c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key); err != nil {
+			del.Why = "the capture could not open the restore session: " + err.Error()
+		}
 	}
 	// Dumped without leave-running, the members are stopped for good:
 	// deleted, their replacements restore from the capture (or, with no
 	// session or an ordered start, start cold).
-	c.Engine.DeleteMembers(context.WithoutCancel(ctx), key, plan.Pods())
+	c.Engine.DeleteMembers(context.WithoutCancel(ctx), del, plan.Pods())
 	switch {
 	case err != nil:
 		res.Outcome, res.Detail = CaptureFailed, "captured, but not recorded: "+err.Error()
