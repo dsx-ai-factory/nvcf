@@ -110,9 +110,15 @@ func (discardMetrics) Observe(string, float64, telemetry.Labels) {}
 // the process: Run logs it and tries again until it starts or is stopped.
 // Logs are JSON lines on stderr.
 //
+// With release-stranded as its first argument, Run instead asks the
+// uploader running beside it to release stranded batches and returns.
+//
 // distribution names the build in the start log only. Which backends exist
 // is decided by what the calling main linked.
 func Run(distribution string, opts ...Option) int {
+	if code, ok := command(os.Args[1:], os.LookupEnv, os.Environ(), collect(opts), os.Stdout, os.Stderr); ok {
+		return code
+	}
 	slog.SetDefault(newLogger(os.Stderr, os.LookupEnv))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

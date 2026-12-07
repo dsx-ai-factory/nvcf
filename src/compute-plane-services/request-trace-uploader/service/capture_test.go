@@ -102,6 +102,9 @@ func spoolEnv(t *testing.T, dir string, extra map[string]string) map[string]stri
 		config.EnvSourceDir:   dir,
 		config.EnvBackend:     string(config.BackendDebug),
 		config.EnvSecretsFile: secrets,
+		// Most tests stop Run on an idle spool; the drain tests turn the
+		// wait for a quiet spool back on.
+		config.EnvDrainQuiet: "0s",
 	}
 	for name, value := range extra {
 		env[name] = value
