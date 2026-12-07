@@ -157,6 +157,12 @@ func (c *criuAutoRestorer) releaseInstanceHold(ctx context.Context, leader *core
 	}
 }
 
+// holdStarts is, for each member held for a capture (by pod UID), when
+// its hold began to cost service: its containers' latest transition to
+// Ready, read as holdForCapture marked it. The zero time for a member not
+// warm then. A member without the gate has no entry.
+type holdStarts map[types.UID]time.Time
+
 // holdForCapture marks the held members of an instance whose capture is
 // about to start as being captured: their hold then lasts the capture's
 // timeout from now (holdExpired). Each member is read afresh and marked
@@ -164,28 +170,33 @@ func (c *criuAutoRestorer) releaseInstanceHold(ctx context.Context, leader *core
 // raced it is never overwritten. serves names a member already released
 // into service: the instance must not be captured. The mark's time is
 // this attempt's: an attempt that does not start the capture removes it
-// (unholdForCapture).
-func (c *criuAutoRestorer) holdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) (serves string, err error) {
+// (unholdForCapture). starts is when each marked member became warm, from
+// the pod it marked, not from members, an earlier list: a rank that went
+// unready and Ready again since is warm from its latest transition.
+func (c *criuAutoRestorer) holdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) (serves string, starts holdStarts, err error) {
+	starts = holdStarts{}
 	for _, m := range members {
 		if !capturehold.HasGate(m) {
 			continue
 		}
 		cur, err := c.a.kubeClient.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
 		if err != nil {
-			return "", fmt.Errorf("read member %s: %w", m.Name, err)
+			return "", nil, fmt.Errorf("read member %s: %w", m.Name, err)
 		}
 		if cur.UID != m.UID || cur.DeletionTimestamp != nil {
-			return "", fmt.Errorf("member %s was replaced or is being deleted", m.Name)
+			return "", nil, fmt.Errorf("member %s was replaced or is being deleted", m.Name)
 		}
 		if capturehold.Settled(cur) {
-			return m.Name, nil
+			return m.Name, nil, nil
 		}
 		if err := c.a.patchCaptureHold(ctx, cur, corev1.ConditionFalse, capturehold.CapturingReason, "the instance is being captured"); err != nil {
-			return "", fmt.Errorf("mark member %s as being captured: %w", m.Name, err)
+			return "", nil, fmt.Errorf("mark member %s as being captured: %w", m.Name, err)
 		}
+		since, _ := capturehold.WarmSince(cur)
+		starts[m.UID] = since
 		log.WithField("member", m.Name).Debug("capture hold: member held for the capture")
 	}
-	return "", nil
+	return "", starts, nil
 }
 
 // unholdForCapture removes the capturing mark of members whose capture
@@ -355,13 +366,18 @@ func heldWarm(pod *corev1.Pod) time.Duration {
 	return time.Since(since)
 }
 
-// observeCapturedHolds records the holds of a captured instance's
-// members, which end as their pods are replaced by its restore; a member
-// without the gate was not held.
-func observeCapturedHolds(members []*corev1.Pod) {
-	for _, m := range members {
-		if capturehold.HasGate(m) {
-			metrics.ObserveCaptureHold(metrics.HoldCaptured, heldWarm(m))
-		}
+// observeCapturedHold records the hold of a captured instance's member
+// p, which ends as its delete is accepted (deleteInstance): from when it
+// became warm (starts) to now, 0 for one not warm. A member with no entry
+// in starts was not held.
+func observeCapturedHold(starts holdStarts, p *corev1.Pod) {
+	since, ok := starts[p.UID]
+	if !ok {
+		return
 	}
+	var d time.Duration
+	if !since.IsZero() {
+		d = time.Since(since)
+	}
+	metrics.ObserveCaptureHold(metrics.HoldCaptured, d)
 }

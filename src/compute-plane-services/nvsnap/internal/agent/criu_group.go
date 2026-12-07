@@ -948,12 +948,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Held for the capture before it is claimed: a member already
 	// released into service (its hold expired) is not stopped for it.
-	if serves, err := c.holdForCapture(ctx, members, log); serves != "" {
+	serves, starts, herr := c.holdForCapture(ctx, members, log)
+	if serves != "" {
 		log.WithField("member", serves).Warn("CRIU group capture: skipped; a member of the instance already serves")
 		c.unholdForCapture(ctx, members, log)
 		return false
-	} else if err != nil {
-		log.WithError(err).Info("CRIU group capture: cannot hold the instance for its capture; tried again")
+	} else if herr != nil {
+		log.WithError(herr).Info("CRIU group capture: cannot hold the instance for its capture; tried again")
 		// The members it marked before the failure did not start a
 		// capture either.
 		c.unholdForCapture(ctx, members, log)
@@ -1066,7 +1067,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
 	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
-	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
+	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, starts, replaceStopped, func() {
 		c.writeGroupAliases(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), log)
 		nodes := make([]string, len(members))
 		for i, m := range members {
@@ -1093,14 +1094,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 // A failed capture that stopped its instance (replaceStopped) has its pods
 // deleted first, without listing them: rather than resume a stopped
 // instance, its controllers replace every pod of it, cold.
-func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, replaceStopped bool, published func(), log *logrus.Entry) {
+func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, starts holdStarts, replaceStopped bool, published func(), log *logrus.Entry) {
 	if replaceStopped {
 		log.Error("CRIU group capture: the instance was stopped for it; replacing its pods, which start fresh")
 		metrics.CountHarm(metrics.HarmSourceReplaced)
 		// No key: the record is not being verified, so no replacement of
 		// theirs restores and nothing is listed; a read of it would only
-		// hold the stopped pods back.
-		c.deleteInstance(ctx, "", "", members, log)
+		// hold the stopped pods back. Not captured: its holds are not
+		// counted (source_replaced harm).
+		c.deleteInstance(ctx, "", "", members, nil, log)
 	}
 	written := false
 	if uerr := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -1125,19 +1127,19 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	if data["state"] != criuGroupStateVerifying {
 		return
 	}
-	// Captured: the members' holds end as their pods go.
-	observeCapturedHolds(members)
+	// Captured: the members' holds end as their deletes are accepted
+	// (deleteInstance counts each then).
 	if !written {
 		log.Warn("CRIU group capture: deleting the captured pods unlisted; their replacements start fresh")
 		if !replaceStopped {
 			// Stopped by a dump nothing restores from: replaced cold.
 			metrics.CountHarm(metrics.HarmSourceReplaced)
 		}
-		c.deleteInstance(ctx, "", "", members, log)
+		c.deleteInstance(ctx, "", "", members, starts, log)
 		return
 	}
 	published()
-	c.deleteInstance(ctx, key, started, members, log)
+	c.deleteInstance(ctx, key, started, members, starts, log)
 }
 
 // companionMaxFailures bounds the attempts to tell an instance's
@@ -1188,7 +1190,12 @@ var deleteMember = (*Agent).deletePodRetrying
 //
 // Every member's delete is then issued at once, each retried on its own,
 // so the listed pods are gone soon after they are listed.
-func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started string, members []*corev1.Pod, log *logrus.Entry) {
+//
+// A captured instance's holds (starts, nil for an instance not captured)
+// end as each member's delete is accepted, and are counted then
+// (nvsnap_capture_hold_seconds{outcome="captured"}): one whose delete
+// fails is still held, and is counted when its hold is released.
+func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started string, members []*corev1.Pod, starts holdStarts, log *logrus.Entry) {
 	c.listLeaving(ctx, key, started, members, log)
 	var wg sync.WaitGroup
 	for _, p := range members {
@@ -1197,7 +1204,9 @@ func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started stri
 			defer wg.Done()
 			if err := deleteMember(c.a, ctx, p.Namespace, p.Name, p.UID); err != nil {
 				log.WithError(err).WithField("pod", p.Name).Error("CRIU group capture: cannot delete a pod of the captured instance")
+				return
 			}
+			observeCapturedHold(starts, p)
 		}(p)
 	}
 	wg.Wait()

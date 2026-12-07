@@ -5,12 +5,18 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
@@ -157,7 +163,8 @@ func TestCommitCapture_CapturedMembersEndTheirHolds(t *testing.T) {
 	data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn", "size": "2", "captures": "1",
 		"startedAt": "t0", "checkpoint.0": "c0", "checkpoint.1": "c1"}
 	published := false
-	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { published = true }, c.a.log.WithField("t", 1))
+	starts := holdStarts{members[0].UID: time.Now().Add(-2 * time.Minute)}
+	c.commitCapture(ctx, "k1", "t0", data, members, starts, false, func() { published = true }, c.a.log.WithField("t", 1))
 	if !published {
 		t.Fatal("the capture was not published")
 	}
@@ -182,7 +189,7 @@ func TestCommitCapture_UnrecordedCaptureIsHarm(t *testing.T) {
 	}
 	before := harm(t, metrics.HarmSourceReplaced)
 	data := map[string]string{"state": criuGroupStateVerifying, "startedAt": "t0"}
-	c.commitCapture(ctx, "k1", "t0", data, members, false, func() { t.Error("published") }, c.a.log.WithField("t", 1))
+	c.commitCapture(ctx, "k1", "t0", data, members, nil, false, func() { t.Error("published") }, c.a.log.WithField("t", 1))
 	if got := harm(t, metrics.HarmSourceReplaced); got != before+1 {
 		t.Errorf("harm_events_total{kind=source_replaced} = %v, want %v", got, before+1)
 	}
@@ -220,7 +227,7 @@ func TestCommitCapture_ReplacingTheSourceIsHarm(t *testing.T) {
 		}
 		before := harm(t, metrics.HarmSourceReplaced)
 		data := map[string]string{"state": criuGroupStateFailed, "reason": "dump failed", "startedAt": "t0"}
-		c.commitCapture(ctx, "k1", "t0", data, members, replace, func() {}, c.a.log.WithField("t", 1))
+		c.commitCapture(ctx, "k1", "t0", data, members, nil, replace, func() {}, c.a.log.WithField("t", 1))
 		want := before
 		if replace {
 			want++
@@ -259,5 +266,104 @@ func TestObserveRefusalCountsNotCapturable(t *testing.T) {
 	c.observeRefusal(context.Background(), "k", &p, 1, "no nvsnap agent came after 10m0s: n1", log)
 	if mptcp() != m0+1 || other() != o0+1 {
 		t.Errorf("not_capturable_total mptcp %v other %v, want %v and %v", mptcp(), other(), m0+1, o0+1)
+	}
+}
+
+// holdSum is the total of capture_hold_seconds{outcome} in seconds.
+func holdSum(t *testing.T, outcome string) float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(metrics.CaptureHoldSeconds)
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range mfs {
+		for _, m := range mf.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "outcome" && l.GetValue() == outcome {
+					return m.GetHistogram().GetSampleSum()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// A rank that went unready and Ready again after the pod list the
+// capture started from is held from its latest transition to Ready, the
+// one on the pod holdForCapture marks, not the list's earlier one: a hold
+// measured from the earlier one reads past the limit (NvsnapHoldLong)
+// although the pod served until minutes ago.
+func TestHoldForCapture_StartsFromTheLatestWarmTransition(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	latest := time.Now().Add(-time.Minute).Truncate(time.Second)
+	createPods(t, kc, held(stsRank("h", "0", "1", "rs-1", false), latest))
+	cur, err := kc.CoreV1().Pods("fn").Get(ctx, "h", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The list the capture started from: warm since two hours ago.
+	listed := held(*cur.DeepCopy(), time.Now().Add(-2*time.Hour))
+	notWarm := stsRank("cold", "0", "1", "rs-2", false)
+	notWarm.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}
+	createPods(t, kc, &notWarm)
+	plain := stsRank("plain", "0", "1", "rs-3", true)
+	createPods(t, kc, &plain)
+	_, starts, err := c.holdForCapture(ctx, []*corev1.Pod{listed, &notWarm, &plain}, c.a.log.WithField("t", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := starts[listed.UID]; !ok || !got.Equal(latest) {
+		t.Errorf("hold start %v (present %v), want the latest transition to Ready %v", got, ok, latest)
+	}
+	if got, ok := starts[notWarm.UID]; !ok || !got.IsZero() {
+		t.Errorf("a held member not warm: start %v (present %v), want the zero time", got, ok)
+	}
+	if _, ok := starts[plain.UID]; ok {
+		t.Error("a member without the gate has a hold start")
+	}
+}
+
+// A captured member's hold is counted as its delete is accepted, not
+// before: a delete retried past the limit counts past the limit. One
+// whose delete fails is still held and not counted as captured; a member
+// without a hold start (no gate) is not counted.
+func TestDeleteInstance_CapturedHoldCountedWhenDeleteAccepted(t *testing.T) {
+	c, _, members := capturedInstance(t)
+	before, sumBefore := holds(t, metrics.HoldCaptured), holdSum(t, metrics.HoldCaptured)
+	prev := deleteMember
+	t.Cleanup(func() { deleteMember = prev })
+	var mu sync.Mutex
+	checking := true
+	deleteMember = func(a *Agent, ctx context.Context, ns, name string, uid types.UID) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == members[1].Name {
+			return errors.New("delete refused")
+		}
+		// The only member counted is this one, after this returns.
+		if got := holds(t, metrics.HoldCaptured); checking && got != before {
+			t.Errorf("%s: the hold was counted before its delete was accepted (%v observations, want %v)", name, got, before)
+		}
+		return prev(a, ctx, ns, name, uid)
+	}
+	starts := holdStarts{members[0].UID: time.Now().Add(-(captureHoldLimit + time.Minute)), members[1].UID: time.Now()}
+	c.deleteInstance(context.Background(), "k1", "t0", members, starts, c.a.log.WithField("t", 1))
+	if got := holds(t, metrics.HoldCaptured); got != before+1 {
+		t.Fatalf("capture_hold_seconds{outcome=captured} = %v observations, want %v (the member whose delete was accepted)", got, before+1)
+	}
+	if d := holdSum(t, metrics.HoldCaptured) - sumBefore; d < (captureHoldLimit + time.Minute).Seconds() {
+		t.Errorf("the hold counted %.0fs, want at least %.0fs, from its start to its delete", d, (captureHoldLimit + time.Minute).Seconds())
+	}
+
+	// Not captured (nil starts): nothing is counted.
+	mu.Lock()
+	checking = false
+	mu.Unlock()
+	c.deleteInstance(context.Background(), "k1", "t0", members[:1], nil, c.a.log.WithField("t", 1))
+	if got := holds(t, metrics.HoldCaptured); got != before+1 {
+		t.Errorf("an instance not captured counted a captured hold: %v", got)
 	}
 }
