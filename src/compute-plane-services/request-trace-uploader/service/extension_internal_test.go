@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 )
 
 type headerOnlyWriter struct{ header http.Header }
@@ -79,5 +80,50 @@ func TestRequestGateAdmitsNothingOnceTheStopRequestEnds(t *testing.T) {
 	closed.open()
 	if closed.enter() {
 		t.Error("a closed gate reopened")
+	}
+}
+
+// hookTask records the contexts its final flush gets and counts plain
+// flushes.
+type hookTask struct {
+	flushes   int
+	finalErrs []error
+}
+
+func (h *hookTask) Sweep(context.Context) error  { return nil }
+func (h *hookTask) Flush(context.Context) error  { h.flushes++; return nil }
+func (h *hookTask) FlushInterval() time.Duration { return time.Hour }
+func (h *hookTask) FinalFlush(ctx context.Context) error {
+	h.finalErrs = append(h.finalErrs, ctx.Err())
+	return nil
+}
+
+// The final flush hook runs once, in place of the last Flush, even when the
+// drain has already run out, so the task can still count what it holds.
+func TestTheFinalFlushHookRunsOnceEvenOnAnEndedContext(t *testing.T) {
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := map[string]struct {
+		ctx     context.Context
+		wantErr error
+	}{
+		"a live context":   {ctx: context.Background()},
+		"an ended context": {ctx: ended, wantErr: context.Canceled},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			task := &hookTask{}
+			u := &Uploader{ext: Extension{Spool: task}}
+			<-u.stopExtension(context.Background(), tc.ctx, func(context.Context) {}, func() {})
+			if len(task.finalErrs) != 1 {
+				t.Fatalf("final flush ran %d times, want 1", len(task.finalErrs))
+			}
+			if !errors.Is(task.finalErrs[0], tc.wantErr) {
+				t.Errorf("final flush context error = %v, want %v", task.finalErrs[0], tc.wantErr)
+			}
+			if task.flushes != 0 {
+				t.Errorf("plain Flush ran %d times, want none beside the hook", task.flushes)
+			}
+		})
 	}
 }

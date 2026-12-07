@@ -1325,14 +1325,19 @@ func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
 			if n := task.afterFinal.Load(); n > 0 {
 				t.Errorf("%d flushes ran after the final flush, want none", n)
 			}
+			// Every export of each record counts, so one exported twice
+			// fails here as well as one never exported.
 			var exported []string
-			for _, id := range []string{"early", "overstayed"} {
-				if slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"`+id+`"`) }) {
-					exported = append(exported, id)
+			for _, line := range exporter.exported() {
+				for _, id := range []string{"early", "overstayed"} {
+					if strings.Contains(line, `"`+id+`"`) {
+						exported = append(exported, id)
+					}
 				}
 			}
+			slices.Sort(exported)
 			if !slices.Equal(exported, tc.wantExported) {
-				t.Errorf("exported %v, want %v", exported, tc.wantExported)
+				t.Errorf("exported %v, want %v, each once", exported, tc.wantExported)
 			}
 			if got := task.lost.Load(); got != tc.wantLost {
 				t.Errorf("task counted %d records lost, want %d", got, tc.wantLost)
