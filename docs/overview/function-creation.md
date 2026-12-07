@@ -26,11 +26,12 @@ events associated with each instance, see [Event Ledger](./event-ledger.md).
 
 Creating a function records it and checks that the artifacts it references
 (container image, Helm chart, models, resources) exist, unless artifact
-validation is disabled for that registry. A failed check rejects creation
-unless artifact validation is set to log only. In that mode, registry errors
-(not found, unauthorized, forbidden, bad request, or rate limited) are logged
-and creation continues, and a failed registry credential check skips the
-remaining artifact checks. Other errors still reject creation. It does not
+validation is disabled for that registry. By default, a validation error
+rejects creation. In log-only mode, handled exceptions (not found,
+unauthorized, forbidden, bad request, or rate limited) stop validation, skip
+the remaining checks, and allow creation to continue. Credential-lookup
+exceptions are wrapped as bad-request errors before this handling.
+Exceptions outside those handled types still propagate. Creation does not
 start any instances.
 
 ```mermaid
@@ -58,7 +59,7 @@ sequenceDiagram
         API->>REG: check each referenced artifact (container image, Helm chart, models, resources)
         REG-->>API: artifacts found
     end
-    Note over API,REG: a failed check rejects creation unless artifact validation is log only, where registry errors are logged, creation continues, and a failed credential check skips the remaining checks
+    Note over API,REG: validation errors reject creation unless handled in log-only mode, which logs the error, skips remaining credential and artifact checks, and continues creation
     API->>DB: store function and version (INACTIVE)
     API-->>C: functionId, versionId, status INACTIVE
 ```
@@ -120,7 +121,7 @@ sequenceDiagram
             else otherwise
                 Note over API: stays DEPLOYING (instances still starting or not yet reported), may request more instances
             end
-            Note over API: if saving the result fails, the deployment moves to ERROR
+            Note over API: if saving health info fails, reconciliation attempts DEPLOYING to ERROR, but an already persisted ACTIVE status can remain
         end
     end
 ```
