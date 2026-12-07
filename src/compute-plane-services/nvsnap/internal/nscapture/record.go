@@ -78,9 +78,11 @@ type Record struct {
 	// restore to the member's new pod (criu_companion.go serviceAliases).
 	ServiceAddrs string
 	GPUShare     bool
-	// BoundNamespace is set when a member names its namespace
-	// (NamesNamespace): only that namespace restores from the capture.
+	// BoundNamespace is set when a member's restored container names its
+	// namespace (NamesNamespace): only that namespace restores from the
+	// capture. BoundBy says where ("<pod>/<container>: <ENV>").
 	BoundNamespace string
+	BoundBy        string
 	// Identity is, by member, the admission-identity annotations its pod
 	// carried at capture (Config.IdentityAnnotations): what its
 	// placeholder must carry (IdentityDrift).
@@ -130,6 +132,7 @@ func (r Record) Encode(d map[string]string) {
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
 	put(d, "boundNamespace", r.BoundNamespace)
+	put(d, "boundBy", r.BoundBy)
 	if r.GPUShare {
 		d["gpushare"] = "true"
 	}
@@ -175,7 +178,7 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 	}
 	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
-		BoundNamespace: d["boundNamespace"], HoldMode: d["holdMode"],
+		BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
 		Controllers: map[string]int{}}
 	for i := 0; i < n; i++ {
 		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
@@ -223,7 +226,7 @@ func (r Record) Restorable(ns string) (bool, string) {
 	case r.OrderedStart:
 		return false, "ordered-start: the namespace's pods start in order; captured, not restored"
 	case r.BoundNamespace != "" && r.BoundNamespace != ns:
-		return false, "the capture's pods name their namespace " + r.BoundNamespace + ", a name a restore elsewhere could not resolve; it restores only there"
+		return false, "the capture's pods name their namespace " + r.BoundNamespace + " (" + r.BoundBy + "), a name a restore elsewhere could not resolve; it restores only there"
 	case r.State == StateComplete:
 	case r.State == StateVerifying && r.SourceNamespace == ns:
 	case r.State == StateVerifying:

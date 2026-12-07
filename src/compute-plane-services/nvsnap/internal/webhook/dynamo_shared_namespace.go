@@ -26,6 +26,7 @@ package webhook
 
 import (
 	"context"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"regexp"
 
 	corev1 "k8s.io/api/core/v1"
@@ -186,12 +187,5 @@ func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool
 	if !kubeDiscoveryComponent(pod) {
 		return false
 	}
-	switch name {
-	case "DYN_PARENT_DGD_K8S_NAMESPACE":
-		return true
-	case "GROVE_HEADLESS_SERVICE":
-		v, _ := envValue(c, groveScalingGroupSizeEnv)
-		return v == "" || v == "1"
-	}
-	return false
+	return nscapture.RestoreNeutral(c, name)
 }
