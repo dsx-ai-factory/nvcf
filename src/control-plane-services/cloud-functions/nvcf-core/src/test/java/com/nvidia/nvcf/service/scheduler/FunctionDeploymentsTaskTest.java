@@ -106,7 +106,7 @@ class FunctionDeploymentsTaskTest {
     @Mock
     private Tracer tracer;
 
-    @Mock
+    @Autowired
     private FunctionsDeploymentRepository deploymentRepository;
 
     @Mock
