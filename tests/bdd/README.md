@@ -149,8 +149,11 @@ stream. It is opt-in. `TestSingleClusterHelmfile` skips it unless
   Pylon image that includes it in
   `tests/bdd/fixtures/self-managed-local-bdd.yaml`. Do not edit
   `deploy/stacks/self-managed/environments/local-bdd.yaml`: the feature
-  Background recreates it from that fixture on every run. Keep the fixture
-  change local and do not commit it.
+  Background recreates it from that fixture on every run. The install
+  scenario asserts the image starts with
+  `nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/pylon:`, so push or mirror
+  the candidate under that repository and change only the tag. Keep the
+  fixture change local and do not commit it.
 - `python3` on `PATH` for the load script.
 
 The load phase lasts 15s before the removal, through the removed pod's drain
