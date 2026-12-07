@@ -763,3 +763,38 @@ func TestConsiderVerify_ResetOnADeclaredPortIsNoAPI(t *testing.T) {
 		}
 	}
 }
+
+// Minor 2. One listed model answering 5xx does not fail an edge on which
+// another generates: the batch goes to the models that generate, the
+// others are logged. With none generating, the 5xx fails it.
+func TestConsiderVerify_OneFailingModelDoesNotFailTheEdge(t *testing.T) {
+	for _, goodToo := range []bool{true, false} {
+		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/health":
+				w.WriteHeader(http.StatusOK)
+			case "/v1/models":
+				_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"good"},{"id":"broken"}]}`))
+			default:
+				var req struct {
+					Model string `json:"model"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if req.Model == "good" && goodToo {
+					_, _ = w.Write([]byte(chatOK))
+					return
+				}
+				http.Error(w, "model crashed", http.StatusInternalServerError)
+			}
+		})
+		c, kc, leader := verifyWith(t, h, time.Now().Add(-restoredReadyHeldFor-time.Minute))
+		considerOnce(c, leader, 10*time.Second)
+		d := groupRecord(t, kc)
+		switch {
+		case goodToo && (d["state"] != criuGroupStateComplete || verifiedBy(c) != verifiedByRequests):
+			t.Errorf("one model generates: record = %v, verified by %q; want verified by requests", d, verifiedBy(c))
+		case !goodToo && d["state"] != criuGroupStateRestoreFailed:
+			t.Errorf("none generates: record = %v, want a failed restore", d)
+		}
+	}
+}

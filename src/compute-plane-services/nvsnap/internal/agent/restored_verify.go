@@ -315,6 +315,10 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 			var by []string
 			for _, u := range r.served {
 				by = append(by, u.pod)
+				if len(u.skipped) > 0 {
+					log.WithFields(logrus.Fields{"edgePod": u.pod, "generated": strings.Join(u.models, ","), "notGenerating": strings.Join(u.skipped, "; ")}).
+						Warn("CRIU restore: listed models did not generate on their first request; the restore is verified through the ones that did")
+				}
 			}
 			log.WithFields(fields).WithFields(logrus.Fields{"servedBy": strings.Join(by, ","), "enginesReached": reach.String()}).
 				Info("CRIU restore: every edge pod served real requests")

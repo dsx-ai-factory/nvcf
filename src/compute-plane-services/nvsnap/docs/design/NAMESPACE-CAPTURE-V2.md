@@ -377,7 +377,7 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
 |---|---|---|
 | `GET /v1/models` on the pod IP | lists at least one model | `listModels` |
 | First completion per listed model (up to 32): chat, then plain completions only on 400/404/405/422 | HTTP 200 with generated text (content, reasoning or text) | `completeBatch` |
-| The rest of the batch, concurrent, distinct prompts, `max_tokens` 16, over the models that generated | each HTTP 200 with generated text | `sendBatch` |
+| The rest of the batch, concurrent, distinct prompts, `max_tokens` 16, over the models that generated (a listed model that failed its first request is logged, not failed, while one generates) | each HTTP 200 with generated text | `sendBatch` |
 | Batch size | twice the GPU members (at most 256), per edge pod | `verifyBatch` |
 
 - **Edge pods:** the pods the namespace's edge source selects, restored or

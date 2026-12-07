@@ -182,6 +182,7 @@ type edgeUse struct {
 	release  func()
 	models   []string
 	endpoint map[string]string
+	skipped  []string // models listed that did not generate on their first request, and why
 }
 
 // servingCheck is one attempt's result over every edge pod.
@@ -395,10 +396,11 @@ func busyStatus(code int) bool {
 // error only, by plain completions: a model both refuse as a client error
 // does not generate (an embedding or reranking model). The rest of the
 // batch goes concurrently, distinct prompts, over the models that
-// generated. It returns edgeServed with how to ask again, edgeNoGen when no
-// listed model generates, edgeAuth, edgeBusy when only a saturated edge
-// kept it from serving, or edgeFailed with why; and the completions it
-// sent.
+// generated; a model that failed or was busy on its first request is left
+// out (edgeUse.skipped, logged), as long as one generates. It returns
+// edgeServed with how to ask again, edgeNoGen when no listed model
+// generates, edgeAuth, edgeBusy when only a saturated edge kept it from
+// serving, or edgeFailed with why; and the completions it sent.
 func completeBatch(ctx context.Context, hc *http.Client, base string, models []string, batch int) (edgeUse, edgeVerdict, string, int) {
 	if len(models) > verifyModelsMax {
 		models = models[:verifyModelsMax]
@@ -429,24 +431,30 @@ func completeBatch(ctx context.Context, hc *http.Client, base string, models []s
 	}
 	wg.Wait()
 	use := edgeUse{base: base, endpoint: map[string]string{}}
-	auth, busy := "", ""
+	auth, busy, failed := "", "", ""
 	for i, f := range firsts {
 		switch f.a {
 		case answerOK:
 			use.models = append(use.models, models[i])
 			use.endpoint[models[i]] = f.endpoint
 		case answerFailed:
-			return use, edgeFailed, f.why, len(models)
+			if failed == "" {
+				failed = f.why
+			}
+			use.skipped = append(use.skipped, f.why)
 		case answerBusy:
 			busy = f.why
+			use.skipped = append(use.skipped, f.why)
 		case answerAuth:
 			auth = f.why
 		}
 	}
 	switch {
+	case len(use.models) > 0:
+	case failed != "":
+		return use, edgeFailed, failed, len(models)
 	case busy != "":
 		return use, edgeBusy, busy, len(models)
-	case len(use.models) > 0:
 	case auth != "":
 		return use, edgeAuth, auth, len(models)
 	default:
