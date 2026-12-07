@@ -183,7 +183,9 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
   `NCCL_IBVERBS_LIB`. Annotating a running pod `"false"` does not remove it either.
 - **Restored pods keep it:** a pod restored from a capture taken while the library was loaded runs with it, whatever
   the webhook sets now: the restored processes keep their environment and mappings. To drop it after a rollback, start
-  those workloads cold, or delete their capture records (a deleted capture is gone; the next one is taken again).
+  those workloads cold: first delete every capture record of their configuration (the group record alone does not stop
+  every rank's restore; a deleted capture is gone, and the next one is taken again), then recreate their pods. A pod
+  restored before the records were deleted keeps the library until it is recreated again.
 - **Check a pod:** the library is loaded when an NCCL process maps it:
   `kubectl exec <pod> -c <container> -- sh -c 'grep -l libnvsnap_ibv.so /proc/[0-9]*/maps'`.
 - **One workload out:** annotate it `nvsnap.io/gpushare-ibv: "false"`.
