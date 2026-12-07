@@ -302,6 +302,16 @@ func (m *Mutator) criuPlaceholderPatches(pod *corev1.Pod, checkpointID string, m
 	patches = append(patches, addVolumes(pod, vols)...)
 	patches = m.withHelperVolume(pod, patches)
 	patches = append(patches, addContainerMounts(i, c, mounts)...)
+	// A pod without GPUs had the bundle in every container when it was
+	// captured (companionToolsPatches); its placeholder keeps it there, the
+	// version the checkpoint recorded.
+	if gpuRequest(pod) == 0 {
+		for j := range pod.Spec.Containers {
+			if j != i {
+				patches = append(patches, addContainerMounts(j, &pod.Spec.Containers[j], []corev1.VolumeMount{toolsMount})...)
+			}
+		}
+	}
 	if pod.Annotations == nil {
 		patches = append(patches, PatchOp{Op: "add", Path: "/metadata/annotations", Value: map[string]string{}})
 	}

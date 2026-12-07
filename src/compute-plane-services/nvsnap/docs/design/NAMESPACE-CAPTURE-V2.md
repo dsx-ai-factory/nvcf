@@ -472,13 +472,114 @@ aliases (`serviceAddrs`) are kept for the restore.
   namespaces start cold (`Record.Restorable`, `nscapture.NamesNamespace`).
   Env from the downward API is the new pod's and does not bind.
 
+### Admission parity
+
+A restored pod is not all restored. CRIU restores the dumped container,
+and every other container starts cold in the placeholder: a native
+sidecar init container, for example. A cold container reads the pod's
+spec and metadata, so the placeholder must carry what the captured pod
+carried.
+
+An example of the failure: a Dynamo worker's `runtime` sidecar sets its
+registration namespace from `nvsnap.io/admitted-config`, read through the
+downward API. A placeholder without that annotation registered under its
+own namespace, and the frontend dropped every card.
+
+**By construction.** `Mutate` computes a pod's cold admission once, as
+named parts (`admission_plan.go`):
+
+| Part | What it does |
+|---|---|
+| identity | `nvsnap.io/admitted-config`, `nvsnap.io/process-config`, the debug env, the fixed and the shared Dynamo namespace, `GODEBUG` `multipathtcp=0` (`admissionIdentityPatches`) |
+| gpushare | the library, the pod's own chunk store, their env |
+| capture-hold | the v1 capture hold's readiness gate |
+| namespace | v2's fingerprint stamp, edge gate and worker hold |
+| liveness-budget | liveness probes widened to outlast a capture |
+| companion-tools | the node bundle in every container of a pod without GPUs |
+| criu-identity | `nvsnap.io/cache-uri`, `cache-ordinal`, `cache-group-size` |
+| model-cache | the model download seeded from the node's copy |
+| cachedir | the cachedir capture plumbing |
+
+Every path takes every part, except the parts its table names, and adds
+its own patches after them. A part added later reaches every path unless
+a table names it. The tables, each entry with its reason, are in the code
+(`placeholderReplaces`, `sourceReplaces`, `coldStartReplaces`):
+
+| Path | Parts it replaces | Why |
+|---|---|---|
+| restore placeholder (v2, v1 group, v1 single) | gpushare | it mounts the checkpoint's chunk store read-only, and the library version the checkpoint recorded |
+| | capture-hold, namespace | it is gated on its restore (`nvsnap.io/restored`), and is not captured again |
+| | companion-tools | it mounts the recorded bundle version under the same volume, into the same containers |
+| | model-cache | it runs only the inits that fill a volume a container reads |
+| | cachedir | it is restored, not captured |
+| model volume, election, rootfs or cachedir restore | model-cache, cachedir | the model comes from elsewhere |
+| restore-from that starts cold | cachedir | the plumbing is for an unstamped pod |
+
+Every return of `Mutate`:
+
+| Return | Admission |
+|---|---|
+| `nvsnap.io/inject=false` | none: the pod opted out |
+| a mount of an undeclared volume | none: the API refuses the pod anyway |
+| v2 placeholder | placeholder parts + its own (before: its own + the shared namespace) |
+| v1 group placeholder | placeholder parts + its own (before: its own + the shared namespace) |
+| model volume, election | all but model-cache, cachedir |
+| no restore-from (cold) | every part |
+| restore-from that resolves to no hash | cold start (before: none) |
+| v1 single placeholder | placeholder parts + its own (before: its own + process-config + the shared namespace) |
+| v1 single that cannot be prepared, or whose model landing is gone | cold start (before, model gone: no model cache) |
+| scope or tenant refused, no capture for the hash | cold start |
+| L2 or L1 rootfs or cachedir restore | all but model-cache, cachedir |
+| an error | none: fail-open |
+
+**Parity test.** `TestPlaceholderParityOnRealPods` admits the pods of a
+disaggregated DeepSeek function (`internal/webhook/testdata/realpods`:
+frontend, decode leader and worker, prefill, the NVCF utils pod and the
+SMB server). They were taken from a live namespace, with status and
+every nvsnap patch removed and identifiers replaced. Each pod is admitted
+cold, and as a placeholder by each of the three paths, and the two
+resulting pods are compared field by field. It fails on any difference
+not in this list:
+
+| Difference | Why |
+|---|---|
+| `criu-restore`, `criu-restore-container`, `criu-group*`, `ns-session`, `ns-slot` annotations; `criu-group` label | name the checkpoint, group, session and slot the agent restores |
+| the restored container's command and args | it idles under `nvsnap-idle`, with its own argv to start cold in place |
+| the restored container's liveness and startup probes | removed: they would kill it before the restore |
+| `nvsnap-criu-checkpoints`, `nvsnap-restore-work` volumes and mounts | the checkpoint's images and the restore's work directory |
+| `nvsnap-gpushare-store` volume and the restored container's mount | the checkpoint's chunk store, read-only |
+| the restored container's `LD_PRELOAD`, `NCCL_IBVERBS_LIB`, `NVSNAP_GPUSHARE_FABRIC`, `NVSNAP_POD_UID` | the restored process keeps the env it was captured with; one started cold in place runs without the library rather than write into the checkpoint's store |
+| `nvsnap-criu-bundle` volume source | the bundle version the checkpoint recorded |
+| `nvsnap-helper` volume and the restored container's mount | `nvsnap-idle` runs from it |
+| `nvsnap-reserve-pids` init container | frees the restored pids in a shared process namespace |
+| affinity | the node that holds the checkpoint |
+| `nvsnap.io/capture-settled` gate replaced by `nvsnap.io/restored` | gated on the restore, not held for a capture |
+| the worker hold (`hold-invocations`, `nvsnap-hold`, `nvsnap-worker`), on the NVCF utils pod | a namespace with a usable capture is not captured again |
+
+On the code before this change it found, per GPU member (v2 and v1
+group): no `admitted-config`, `cache-ordinal`, `cache-group-size` or
+`GODEBUG`. On the frontend: no `admitted-config`, `process-config` or
+`GODEBUG`. The sidecar kept its submitted liveness threshold and had no
+bundle mount. `TestStampedColdStartIsTheColdAdmission` checks that a
+stamped pod that starts cold is admitted as an unstamped one.
+
+**The guard.** At capture, each member's identity annotations
+(`Config.IdentityAnnotations`: `nvsnap.io/admitted-config`,
+`nvsnap.io/process-config`) are recorded as `identity.<i>` (JSON).
+Before a restore, its driver compares each placeholder with them
+(`IdentityDrift`). A placeholder that lacks one ends the session cold, in
+any namespace. In the verify restore (the source namespace) a different
+value does too. The capture then fails its verify (`restore-failed`)
+instead of being marked verified.
+
 ## Records
 
 - Key `ns2-<hash(scope, driver major)>`, one per function version and
   driver. Data carries `schemaVersion: 2`, the slots, checkpoints, nodes,
   containers and bundles by slot, each controller's member count, the edge
-  outcome, `orderedStart`, `boundNamespace`, and the left-out members
-  (`leftOut.<i>.pod`, `.controller`, `.why`).
+  outcome, `orderedStart`, `boundNamespace`, the left-out members
+  (`leftOut.<i>.pod`, `.controller`, `.why`), and each member's admission
+  identity (`identity.<i>`, [Admission parity](#admission-parity)).
 - v2 ignores v1 records. This build's v1 code refuses a record with a
   schema version it does not know.
 

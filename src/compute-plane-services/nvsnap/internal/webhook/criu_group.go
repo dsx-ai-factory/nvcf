@@ -294,7 +294,8 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 		return nil
 	}
 	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
-	cp = append(cp, m.processConfigPatches(pod)...)
+	// Mutate puts the parts of the cold admission a placeholder keeps
+	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")

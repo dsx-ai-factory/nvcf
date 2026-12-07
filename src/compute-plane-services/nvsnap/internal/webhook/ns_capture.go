@@ -281,7 +281,8 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	if uri, ok := m.cacheURI(pod); ok {
 		cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
 	}
-	cp = append(cp, m.processConfigPatches(pod)...)
+	// Mutate puts the parts of the cold admission a placeholder keeps
+	// ahead of these (admission_plan.go), its admission identity among them.
 	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	return mergePatchPlan(withPIDReserve(pod, append(cp, vp...))), nil
 }

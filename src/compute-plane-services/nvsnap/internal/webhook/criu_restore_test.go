@@ -527,7 +527,8 @@ func placeholderInits(t *testing.T, pod *corev1.Pod, group bool) map[string]bool
 
 // A companion's checkpoint names its container (one of several, picked by
 // its connections to the ranks); the placeholder is that container, and the
-// pod's other containers run unchanged.
+// pod's other containers run unchanged but for the node bundle, which a
+// cold admission mounts into every container of a pod without GPUs.
 func TestCRIURestore_PlaceholderIsTheRecordedContainer(t *testing.T) {
 	pod := criuFunctionPod()
 	pod.Spec.Containers[0].Name, pod.Spec.Containers[1].Name = "frontend-readiness-http", "main"
@@ -543,8 +544,8 @@ func TestCRIURestore_PlaceholderIsTheRecordedContainer(t *testing.T) {
 	}
 	var placeholder bool
 	for _, p := range patches {
-		if strings.HasPrefix(p.Path, "/spec/containers/0/") {
-			t.Errorf("patched the sidecar: %s %s", p.Op, p.Path)
+		if strings.HasPrefix(p.Path, "/spec/containers/0/") && !bundleMountOp(p) {
+			t.Errorf("patched the sidecar: %s %s %v", p.Op, p.Path, p.Value)
 		}
 		placeholder = placeholder || p.Path == "/spec/containers/1/command"
 	}
@@ -555,6 +556,20 @@ func TestCRIURestore_PlaceholderIsTheRecordedContainer(t *testing.T) {
 	if _, err := m.criuRestorePatches(pod, "abc123__20261008-101010", man); err == nil {
 		t.Error("restored into a pod without the recorded container")
 	}
+}
+
+// bundleMountOp reports whether p adds the node bundle's mount, and only it.
+func bundleMountOp(p PatchOp) bool {
+	if p.Op != "add" || !strings.Contains(p.Path, "/volumeMounts") {
+		return false
+	}
+	switch v := p.Value.(type) {
+	case corev1.VolumeMount:
+		return v.MountPath == BundleToolsMountPath
+	case []corev1.VolumeMount:
+		return len(v) == 1 && v[0].MountPath == BundleToolsMountPath
+	}
+	return false
 }
 
 func TestWithPIDReserve(t *testing.T) {

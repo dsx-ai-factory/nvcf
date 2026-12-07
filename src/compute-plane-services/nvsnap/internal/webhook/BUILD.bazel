@@ -4,6 +4,7 @@ go_library(
     name = "webhook",
     srcs = [
         "admission.go",
+        "admission_plan.go",
         "admitted_config.go",
         "bundle_mount.go",
         "cache_volume.go",
@@ -68,6 +69,7 @@ go_test(
     name = "webhook_test",
     srcs = [
         "admission_metrics_test.go",
+        "admission_parity_test.go",
         "admission_test.go",
         "admitted_config_test.go",
         "cachedir_noshim_test.go",
@@ -84,6 +86,7 @@ go_test(
         "extract_coalesce_test.go",
         "gpushare_test.go",
         "helper_test.go",
+        "identity_parity_test.go",
         "instance_identity_test.go",
         "l2_mount_test.go",
         "liveness_test.go",
@@ -105,6 +108,7 @@ go_test(
         "server_test.go",
         "tools_mount_test.go",
     ],
+    data = glob(["testdata/**"]),
     embed = [":webhook"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/capturehold",

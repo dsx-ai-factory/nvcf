@@ -156,3 +156,17 @@ func TestMergePatchPlan_MountsAreWholeMounts(t *testing.T) {
 		t.Errorf("mounts after merge = %q, want %q", got, want)
 	}
 }
+
+// Two parts of one plan stamping the same annotation with the same value
+// emit it once; a different value is kept, for JSON Patch to apply in
+// order.
+func TestMergePatchPlan_DuplicateMetadataAdd(t *testing.T) {
+	a := PatchOp{Op: "add", Path: "/metadata/annotations/nvsnap.io~1cache-uri", Value: "cache://a"}
+	b := PatchOp{Op: "add", Path: "/metadata/annotations/nvsnap.io~1cache-uri", Value: "cache://b"}
+	if got := mergePatchPlan([]PatchOp{a, a}); len(got) != 1 {
+		t.Fatalf("same value twice: %v", got)
+	}
+	if got := mergePatchPlan([]PatchOp{a, b}); len(got) != 2 {
+		t.Fatalf("a different value dropped: %v", got)
+	}
+}
