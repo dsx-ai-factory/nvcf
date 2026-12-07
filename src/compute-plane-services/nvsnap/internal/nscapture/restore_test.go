@@ -388,3 +388,30 @@ func TestDriveRestoringLeftByAStoppedDriverEndsCold(t *testing.T) {
 		t.Fatalf("session %s", s.State)
 	}
 }
+
+// Driver A moves the session to restoring between driver B's read of it
+// (pending) and B's expiry check. B's decision was made on a stale view:
+// it must not end the restore A started, nor delete A's placeholders.
+func TestDriveStalePendingViewDoesNotEndARestore(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	*pods = (*pods)[:2] // slot 2 not running yet: B waits
+	calls := 0
+	d.Pods = func(context.Context, string) ([]corev1.Pod, error) {
+		calls++
+		if calls == 2 {
+			b.advance(b.s.Config.RestoreLimit() + time.Second)
+			if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionRestoring); !moved || err != nil {
+				t.Errorf("A mark %v %v", moved, err)
+			}
+		}
+		return *pods, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	out, detail, err := d.Drive(ctx, "sr-new", b.rec)
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if s.State != SessionRestoring || len(eng.deleted) != 0 || out == OutcomeCold {
+		t.Fatalf("B: %s %q %v; session %s, deleted %v: a stale pending view ended a restore", out, detail, err, s.State, eng.deleted)
+	}
+}

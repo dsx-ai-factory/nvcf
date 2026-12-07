@@ -226,7 +226,7 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 		// The slot is claimed and will not be restored: the session ends
 		// cold, once, rather than wait for it.
 		why := fmt.Sprintf("pod %s: cannot prepare the placeholder of slot %d: %v", election.PodIdentity(pod), a.Slot, err)
-		if _, ferr := n.Sessions.FlipCold(ctx, pod.Namespace, why); ferr != nil {
+		if _, ferr := n.Sessions.FlipColdFrom(ctx, pod.Namespace, nscapture.SessionPending, why); ferr != nil {
 			log.WithError(ferr).Warn("namespace capture: cannot mark the restore session cold")
 		}
 		log.WithError(err).Warn("namespace capture: cannot prepare the placeholder; cold start")

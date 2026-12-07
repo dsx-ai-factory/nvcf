@@ -82,7 +82,10 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		case SessionPending:
 		case SessionRestoring:
 			if why := d.Sessions.ExpiredWhy(sess); why != "" {
-				return d.cold(ctx, ns, rec, why)
+				if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, why); done {
+					return out, detail, err
+				}
+				continue
 			}
 			select {
 			case <-ctx.Done():
@@ -127,11 +130,17 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 		}
 		if why := d.Sessions.ExpiredWhy(sess); why != "" {
-			return d.cold(ctx, ns, rec, "not every slot had a running placeholder: "+withWaiting(why, on))
+			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, "not every slot had a running placeholder: "+withWaiting(why, on)); done {
+				return out, detail, err
+			}
+			continue
 		}
 		ph, waiting, perr := Placeholders(pods, rec, d.Engine.Running)
 		if perr != nil {
-			return d.cold(ctx, ns, rec, perr.Error())
+			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, perr.Error()); done {
+				return out, detail, err
+			}
+			continue
 		}
 		if waiting != "" {
 			select {
@@ -149,7 +158,10 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			continue // decided meanwhile: read it again
 		}
 		if rerr := d.Engine.Restore(ctx, rec, ph); rerr != nil {
-			return d.cold(ctx, ns, rec, "the restore failed: "+rerr.Error())
+			if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, "the restore failed: "+rerr.Error()); done {
+				return out, detail, err
+			}
+			continue
 		}
 		if _, err := d.Sessions.Mark(ctx, ns, SessionRestoring, SessionRestored); err != nil {
 			return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
@@ -158,13 +170,20 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 	}
 }
 
-// cold ends the session cold, once, and deletes its placeholders.
-func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, why string) (string, string, error) {
-	if _, err := d.Sessions.FlipCold(context.WithoutCancel(ctx), ns, why); err != nil {
-		return "", "", err
+// cold ends the session cold from state from, the state the decision was
+// made on, and deletes its placeholders. done is false when the session
+// had moved on from from (another driver decided, or started the
+// restore): nothing is deleted, and the session is read again.
+func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, from, why string) (outcome, detail string, done bool, err error) {
+	flipped, err := d.Sessions.FlipColdFrom(context.WithoutCancel(ctx), ns, from, why)
+	if err != nil {
+		return "", "", true, err
+	}
+	if !flipped {
+		return "", "", false, nil
 	}
 	d.deletePlaceholders(ctx, ns, rec)
-	return OutcomeCold, why, nil
+	return OutcomeCold, why, true, nil
 }
 
 // deletePlaceholders deletes the session's live placeholders; the engine

@@ -309,10 +309,21 @@ const SessionReasonMax = 16 << 10
 // with why (bounded by SessionReasonMax). A session already decided is left as it is: the decision is
 // made once. It reports whether this call made it.
 func (s *Sessions) FlipCold(ctx context.Context, ns, why string) (bool, error) {
+	return s.FlipColdFrom(ctx, ns, "", why)
+}
+
+// FlipColdFrom is FlipCold only from state from (pending or restoring;
+// "" for either): a decision made on a view of the session in from does
+// not end it once it has moved on (a pending wait that expired must not
+// end a restore another driver started meanwhile).
+func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool, error) {
 	flipped := false
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		flipped = false
 		if d["state"] != SessionPending && d["state"] != SessionRestoring {
+			return false, nil
+		}
+		if from != "" && d["state"] != from {
 			return false, nil
 		}
 		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
@@ -383,7 +394,7 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		return cold("the namespace's restore session is %s (%s)", sess.State, sess.Reason), nil
 	}
 	flip := func(why string) (Admission, error) {
-		if _, err := s.FlipCold(ctx, ns, why); err != nil {
+		if _, err := s.FlipColdFrom(ctx, ns, SessionPending, why); err != nil {
 			return cold("%s; the session could not be marked cold: %v", why, err), err
 		}
 		return cold("%s", why), nil
