@@ -176,7 +176,8 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
   `NCCL_IBVERBS_LIB` itself, `webhook.debugEnv` sets it for the pod, the container mounts something else at `/nvsnap`,
   or it has an `envFrom` that could set it (the annotation `nvsnap.io/gpushare-ibv: "true"` overrides that last case).
 - **Admission time only:** the webhook sets this when a pod is created. Pods already running when the agent is
-  upgraded keep what they had; recreate them to get it. Annotating a running pod `"false"` does not remove it either.
+  upgraded or rolled back keep what they had: recreate them to get it, or, after a rollback, to drop it. Annotating a
+  running pod `"false"` does not remove it either.
 - **Check a pod:** the library is loaded when an NCCL process maps it:
   `kubectl exec <pod> -c <container> -- sh -c 'grep -l libnvsnap_ibv.so /proc/[0-9]*/maps'`.
 - **One workload out:** annotate it `nvsnap.io/gpushare-ibv: "false"`.
