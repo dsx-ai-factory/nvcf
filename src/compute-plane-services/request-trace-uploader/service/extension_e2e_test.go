@@ -563,16 +563,35 @@ func TestExtensionRequestsAreCountedAndTimedByStatus(t *testing.T) {
 	// Stop Run and wait for it even when the test fails before it does.
 	t.Cleanup(func() { cancel(); <-exited })
 	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
-	if resp, err := http.Get(extraURL + "/ok"); err == nil {
-		resp.Body.Close()
-	}
 	// One connection per request, so the client never retries one the
-	// handler aborted.
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	for _, path := range []string{"/fail", "/plain", "/flushed", "/flusher", "/abort", "/hijacked"} {
-		if resp, err := client.Get(extraURL + path); err == nil {
-			resp.Body.Close()
+	// handler aborted. Each status the client gets is checked, so a class
+	// counted for a status the server never sent fails here.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/ok", http.StatusNoContent},
+		{"/fail", http.StatusInternalServerError},
+		{"/plain", http.StatusOK},
+		{"/flushed", http.StatusOK},
+		{"/flusher", http.StatusNoContent},
+		{"/hijacked", http.StatusNoContent},
+	} {
+		resp, err := client.Get(extraURL + tc.path)
+		if err != nil {
+			t.Errorf("GET %s: %v", tc.path, err)
+			continue
 		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("GET %s status = %d, want %d", tc.path, resp.StatusCode, tc.want)
+		}
+	}
+	// An aborted handler sends no response at all.
+	if resp, err := client.Get(extraURL + "/abort"); err == nil {
+		resp.Body.Close()
+		t.Errorf("GET /abort got status %d, want the connection closed with no response", resp.StatusCode)
 	}
 	if got := statusAfterHalfClose(t, extraURL, "/waits"); got != http.StatusOK {
 		t.Errorf("half-closed request got status %d, want 200", got)
