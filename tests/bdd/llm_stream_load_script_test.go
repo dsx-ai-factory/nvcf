@@ -47,6 +47,7 @@ func TestLLMStreamLoadScript(t *testing.T) {
 		actionFail bool
 		neverEnds  bool
 		untilHangs bool
+		trickle    bool
 		wantError  string
 	}{
 		{name: "complete streams", afterBody: complete},
@@ -54,7 +55,10 @@ func TestLLMStreamLoadScript(t *testing.T) {
 		{name: "stream cut before done", afterBody: strings.TrimSuffix(complete, "data: [DONE]\n\n"), wantError: "without data: [DONE]"},
 		{name: "error event", afterBody: "data: {\"error\":{\"message\":\"upstream closed\"}}\n\ndata: [DONE]\n\n", wantError: "error event"},
 		{name: "missing content", afterBody: "data: {\"choices\":[{\"delta\":{\"content\":\"a fixed \"}}]}\n\ndata: [DONE]\n\n", wantError: "content is incomplete"},
+		{name: "non-string content", afterBody: "data: {\"choices\":[{\"delta\":{\"content\":7}}]}\n\ndata: [DONE]\n\n", wantError: "non-string content"},
+		{name: "malformed choices", afterBody: "data: {\"choices\":{\"delta\":{}}}\n\ndata: [DONE]\n\n", wantError: "malformed choices"},
 		{name: "connection dropped", dropAfter: true, wantError: "transport error"},
+		{name: "stream never finishes", trickle: true, wantError: "unfinished"},
 		{name: "action fails", afterBody: complete, actionFail: true, wantError: "action exited 1"},
 		{name: "removal never observed", afterBody: complete, neverEnds: true, wantError: "did not print"},
 		{name: "until command hangs", afterBody: complete, untilHangs: true, wantError: "did not print"},
@@ -76,6 +80,21 @@ func TestLLMStreamLoadScript(t *testing.T) {
 						}
 						return
 					}
+					if tc.trickle {
+						// Send a byte faster than the socket timeout so only a
+						// total deadline can end the request.
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.WriteHeader(http.StatusOK)
+						for {
+							_, _ = fmt.Fprint(w, ":\n")
+							w.(http.Flusher).Flush()
+							select {
+							case <-r.Context().Done():
+								return
+							case <-time.After(200 * time.Millisecond):
+							}
+						}
+					}
 					body = tc.afterBody
 					if tc.afterCode != 0 {
 						code = tc.afterCode
@@ -86,6 +105,7 @@ func TestLLMStreamLoadScript(t *testing.T) {
 				_, _ = fmt.Fprint(w, body)
 			}))
 			defer server.Close()
+			defer server.CloseClientConnections()
 			state := filepath.Join(dir, "cli.state")
 			if err := os.WriteFile(state, []byte(`{"token":"admin-jwt","apiKey":"test-function-key"}`), 0o600); err != nil {
 				t.Fatal(err)
@@ -101,6 +121,10 @@ func TestLLMStreamLoadScript(t *testing.T) {
 			if tc.untilHangs {
 				until = "sleep 5"
 			}
+			requestTimeout := "5"
+			if tc.trickle {
+				requestTimeout = "1"
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "python3", "scripts/llm-stream-load.py",
@@ -109,7 +133,7 @@ func TestLLMStreamLoadScript(t *testing.T) {
 				"--state-file", state, "--expect-content", "fixed response",
 				"--concurrency", "2", "--warmup", "0.2", "--action", action,
 				"--until", until, "--until-output", "", "--until-timeout", "0.5",
-				"--poll-interval", "0.05", "--tail", "0.2", "--request-timeout", "5", "--command-timeout", "0.2")
+				"--poll-interval", "0.05", "--tail", "0.2", "--request-timeout", requestTimeout, "--command-timeout", "0.2")
 			output, err := cmd.CombinedOutput()
 			if tc.wantError == "" {
 				if err != nil || !strings.Contains(string(output), "llm stream load passed") {
