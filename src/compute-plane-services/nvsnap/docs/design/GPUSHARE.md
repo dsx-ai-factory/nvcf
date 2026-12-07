@@ -502,12 +502,24 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
     restore to run a library that sends key counts and tokens. With an
     older one among them, it fails.
 
+Address handles (`ibv_create_ah`, which the HPC-X Spectrum-X net plugin
+imports) are kept like queue pairs: the app's `struct ibv_ah *` stays the
+same, `release` destroys the real one, and `remap` makes it again on the
+re-created protection domain, with its peer's new GID and LID from the
+exchange (the peer's `ibvp` row) and the local entry the restore picked.
+NCCL's calls stay held until it is back; an exchange without the peer's
+row fails the remap, naming the address handle. One the app makes after a
+restore with a peer's old address is translated the same way. A destroy
+the provider refuses keeps the handle tracked.
+
 Every rank NCCL connects must be suspended and restored together, which the
 group checkpoint does. What the library cannot save is refused at one of
 two points, and the two have different results:
 
 - At the suspend, which refuses the capture: a shared receive queue, an
-  address handle, a queue pair other than reliable-connected, a receive
+  address handle whose own GID entry the app never read through the
+  library (or whose type the provider did not report), a queue pair other
+  than reliable-connected, a receive
   with more than four scatter entries, and a queue pair with a failed
   completion (which of its receives finished is unknown) make `quiesce`
   and `release` refuse. `release` also refuses on an async event of a
