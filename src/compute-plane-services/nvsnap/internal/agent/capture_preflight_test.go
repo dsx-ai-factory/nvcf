@@ -303,6 +303,42 @@ func TestRDMAFindingsIBVLibWarns(t *testing.T) {
 	}
 }
 
+// DEVX channel files block even beside libnvsnap_ibv.so, naming the NCCL
+// net plugin the process has loaded; without one, the verbs user is not
+// named. DEVX files of another kind of anonymous file are not counted.
+func TestRDMAFindingsDEVXBlocks(t *testing.T) {
+	proc := t.TempDir()
+	fakeRDMAProc(t, proc, 41, "trtllm-serve", map[string]string{
+		"3": "/dev/infiniband/uverbs0",
+		"4": "anon_inode:[devx_async_event]",
+		"5": "anon_inode:[devx_async_event]",
+		"6": "anon_inode:[devx_async_cmd]",
+		"7": "anon_inode:[infinibandevent]",
+		"8": "anon_inode:[eventfd]",
+	}, `7f0000002000-7f0000003000 r-xp 00000000 103:01 78 /opt/nvsnap/bin/libnvsnap_ibv.so
+7f0000003000-7f0000004000 r-xp 00000000 103:01 79 /opt/hpcx/nccl_spcx/lib/libnccl-net-spcx.so
+`)
+	fakeRDMAProc(t, proc, 9, "worker", map[string]string{"3": "/dev/infiniband/uverbs1", "4": "anon_inode:[devx_async_event]"}, "")
+	if n := devxFiles(proc, 41); n != 3 {
+		t.Errorf("DEVX files %d, want 3", n)
+	}
+	fs := rdmaFindings(proc, "w-0", "main", map[int][]string{
+		41: {"/dev/infiniband/uverbs0"},
+		9:  {"/dev/infiniband/uverbs1"},
+	})
+	if b := blocking(fs); len(b) != 2 {
+		t.Fatalf("want 2 blocking findings: %+v", fs)
+	}
+	for i, want := range []string{
+		"process 9 (worker): a verbs user outside NCCL's verbs library holds RDMA (devices /dev/infiniband/uverbs1, 1 DEVX event file(s)): not releasable yet",
+		"process 41 (trtllm-serve): NCCL net plugin libnccl-net-spcx.so holds RDMA (devices /dev/infiniband/uverbs0, 3 DEVX event file(s)): not releasable yet",
+	} {
+		if fs[i].Detail != want || fs[i].Check != "rdma" || fs[i].PID == 0 {
+			t.Errorf("finding %d: %+v, want detail %q", i, fs[i], want)
+		}
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.

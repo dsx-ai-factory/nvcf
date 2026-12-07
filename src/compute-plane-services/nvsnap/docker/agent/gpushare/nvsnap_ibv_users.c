@@ -21,10 +21,12 @@ SPDX-License-Identifier: Apache-2.0
  * inode): nothing in the caller's path takes the loader's lock after the
  * first call, and nothing the caller gets back changes. A refused
  * "quiesce" resolves the addresses to the objects that hold the files left
- * outside libnvsnap_ibv. A context opened through a function pointer from
- * dlsym (not by its link) is not seen, and is counted as an opener's this
- * library did not see; a record whose file was closed that way is not
- * matched to a later file with the same number (device and inode differ).
+ * outside libnvsnap_ibv. A lookup of these two in libibverbs by dlsym on a
+ * handle gets them too (verbs_sym). A context opened through another
+ * pointer (dlvsym, or another copy of the library) is not seen, and is
+ * counted as an opener's this library did not see; a record whose file was
+ * closed that way is not matched to a later file with the same number
+ * (device and inode differ).
  */
 #include <infiniband/verbs.h>
 
@@ -172,4 +174,37 @@ static void rdma_owners(char *out, size_t n)
     if (other) OUT("%s%d by other objects", off ? "; " : "", other);
     if (unseen) OUT("%s%d by an opener this library did not see", off ? "; " : "", unseen);
 #undef OUT
+}
+
+/* The RDMA files (command and event) still open of the contexts opened from
+ * object path. */
+static int rdma_opened_by(const char *path)
+{
+    int k = 0;
+    pthread_mutex_lock(&users_mu);
+    int n = n_openers;
+    struct opener *c = n ? malloc(n * sizeof(*c)) : NULL;
+    if (c) memcpy(c, openers, n * sizeof(*c));
+    else n = 0;
+    pthread_mutex_unlock(&users_mu);
+    for (int i = 0; i < n; i++) {
+        Dl_info di;
+        if (!opener_live(&c[i]) || !dladdr(c[i].caller, &di) || !di.dli_fname || strcmp(di.dli_fname, path)) continue;
+        k++;
+        struct stat st;
+        k += c[i].fd[1] >= 0 && !fstat(c[i].fd[1], &st) && st.st_dev == c[i].dev[1] && st.st_ino == c[i].ino[1];
+    }
+    free(c);
+    return k;
+}
+
+/* A plugin that looks the verbs up in libibverbs (dlsym on its handle, as
+ * NCCL's own IB transport does) gets the functions above, so its contexts
+ * are named too: only when libibverbs's are the ones those call, never
+ * another copy of the library. */
+static void *verbs_sym(const char *name, void *real)
+{
+    if (!strcmp(name, "ibv_open_device"))
+        return verbs_real(name, &real_open_fn, (const void *)ibv_open_device) == real ? (void *)ibv_open_device : real;
+    return verbs_real(name, &real_close_fn, (const void *)ibv_close_device) == real ? (void *)ibv_close_device : real;
 }

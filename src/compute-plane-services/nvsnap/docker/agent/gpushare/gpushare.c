@@ -1340,9 +1340,18 @@ static int ibv_devices(void)
 #ifndef GPUSHARE_PROC_SELF
 #define GPUSHARE_PROC_SELF "/proc/self"  /* the host tests name one that is not there */
 #endif
+/* DEVX (mlx5dv) event and command channels: anonymous files a device
+ * context makes, which a dump cannot save either. */
+#ifndef GPUSHARE_DEVX_EVENT
+#define GPUSHARE_DEVX_EVENT "anon_inode:[devx_async_event]"
+#endif
+#ifndef GPUSHARE_DEVX_CMD
+#define GPUSHARE_DEVX_CMD "anon_inode:[devx_async_cmd]"
+#endif
 
-/* RDMA device files this process has open (and verbs event files), and
- * mappings of devices: the dump fails on any. nccl: leave out NCCL's own,
+/* RDMA device files this process has open (and verbs event files), its
+ * DEVX channel files (devx, if not NULL), and mappings of devices: the dump
+ * fails on any. nccl: leave out NCCL's own,
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
  * another user's. Another user's open file still counts, even on one of
@@ -1375,12 +1384,13 @@ static int nccl_rdma_fds(int **own)
  * the file table or the mappings could not be read through, or a listed
  * file could not be looked at (other than one closed meanwhile): the
  * counts then prove nothing. */
-static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
+static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_own)
 {
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
-    int n_devs = 0;
+    int n_devs = 0, dx = 0;
     char (*devs)[128] = NULL, p[300], l[256];
     *open = *mapped = 0;
+    if (devx) *devx = 0;
     /* NCCL's devices: no more than its files. */
     if (n_own > 0 && !(devs = malloc(n_own * sizeof(*devs)))) return -1;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
@@ -1400,6 +1410,7 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
             return -1;
         }
         l[k] = 0;
+        if (!strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD)) { dx++; continue; }
         int dev = !strncmp(l, GPUSHARE_RDMA_DIR, dl);
         if (!dev && strcmp(l, GPUSHARE_RDMA_EVENT)) continue;
         int fd = atoi(e->d_name), mine = 0;
@@ -1426,18 +1437,19 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     int bad = ferror(f);
     fclose(f);
     free(devs);
+    if (devx) *devx = dx;
     return bad ? (errno = EIO, -1) : 0;
 }
 
 /* -1 (errno set) when the scan could not finish: see rdma_scan. */
-static int rdma_files(int *open, int *mapped, int nccl)
+static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 {
     int *own = NULL, *again = NULL;
-    int n = nccl ? nccl_rdma_fds(&own) : 0, r = rdma_scan(open, mapped, own, n);
+    int n = nccl ? nccl_rdma_fds(&own) : 0, r = rdma_scan(open, mapped, devx, own, n);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
     if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
-        r = rdma_scan(open, mapped, own, 0);
+        r = rdma_scan(open, mapped, devx, own, 0);
     free(own);
     free(again);
     return r;
@@ -1445,6 +1457,9 @@ static int rdma_files(int *open, int *mapped, int nccl)
 
 /* Who holds RDMA files outside libnvsnap_ibv (nvsnap_ibv_users.c). */
 static void rdma_owners(char *out, size_t n);
+/* NCCL GIN in use, or a net plugin holding RDMA (nvsnap_nccl_users.c):
+ * reply set, 1. */
+static int nccl_refuse(char *reply, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
@@ -1453,6 +1468,9 @@ static void do_quiesce(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
+    /* What no release can take back is refused before anything stops: the
+     * workload runs on as it was. */
+    if (nccl_refuse(reply, n)) { pthread_mutex_unlock(&mu); return; }
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
@@ -1512,15 +1530,16 @@ static void do_quiesce(char *reply, size_t n)
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
-    int ro, rm;
-    if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
+    int ro, rm, rx;
+    if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
-    else if (!reply[0] && (ro || rm)) {
-        char who[1024];
+    else if (!reply[0] && (ro || rm || rx)) {
+        char who[1024], dx[48] = "";
         rdma_owners(who, sizeof(who));
-        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library%s%s%s: CRIU "
-                 "cannot dump them", ro, rm, who[0] ? " (" : "", who, who[0] ? ")" : "");
+        if (rx) snprintf(dx, sizeof(dx), ", %d DEVX event file(s)", rx);
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped%s, outside NCCL's verbs library%s%s%s: CRIU "
+                 "cannot dump them", ro, rm, dx, who[0] ? " (" : "", who, who[0] ? ")" : "");
     }
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
@@ -2589,7 +2608,7 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
         if (k > 0) out[k] = 0;
         else if (r) snprintf(out, sizeof(out), "err Python raised (see stderr)");
     }
-    int scanned = rdma_files(&fds, &maps, 1) == 0;
+    int scanned = rdma_files(&fds, &maps, NULL, 1) == 0;
     /* RDMA left after a pause (UCX outside ModelExpress, say) fails the
      * dump: fail the pause instead. NCCL's is left to "release". A scan
      * that could not finish proves nothing: that fails it too. */
@@ -4790,6 +4809,8 @@ EXPORT(CUresult, cuCtxEnablePeerAccess, w_peer_on, (CUcontext c, unsigned f), (c
 EXPORT(CUresult, cuCtxDisablePeerAccess, w_peer_off, (CUcontext c), (c))
 EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, cuuint64_t f, CUdriverProcAddressQueryResult *q), (s, p, v, f, q))
 
+static void *nccl_sym(const char *name, void *real);
+
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
  * caller's, not ours. A library after this one asking for the next
@@ -4804,12 +4825,21 @@ void *dlsym(void *handle, const char *name)
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
+    /* NCCL's plugin tables and device communicators, and verbs a plugin
+     * looks up in libibverbs itself (nvsnap_nccl_users.c). Only from a
+     * handle: the default scope is the caller's. */
+    if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
+        (!strncmp(name, "nccl", 4) || !strcmp(name, "ibv_open_device") || !strcmp(name, "ibv_close_device"))) {
+        void *real = real_dlsym(handle, name);
+        return real ? nccl_sym(name, real) : NULL;
+    }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
     return real_dlsym(handle, name);
 }
 
-/* Who opens RDMA devices outside libnvsnap_ibv (one translation unit
- * with this file). */
+/* Who opens RDMA devices outside libnvsnap_ibv, and NCCL's GIN and net
+ * plugins (one translation unit with this file). */
 #include "nvsnap_ibv_users.c"
+#include "nvsnap_nccl_users.c"

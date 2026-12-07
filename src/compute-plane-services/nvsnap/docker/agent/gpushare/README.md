@@ -37,8 +37,10 @@ node bundle:
 ## Key files
 
 - `gpushare.h`, `gpushare.c`, `gpushare.map`: the preload library and the
-  versions of its verbs functions; `nvsnap_ibv_users.c`, part of it
-  (included), records who opens RDMA devices outside the verbs library.
+  versions of its verbs functions; `nvsnap_ibv_users.c` and
+  `nvsnap_nccl_users.c`, part of it (included), record who opens RDMA
+  devices outside the verbs library, and NCCL GIN contexts and net plugins,
+  which `quiesce` refuses by name.
 - `nvsnap-gpu-suspend.c`: the driver program.
 - `nvsnap_ibv.c`, `nvsnap_ibv.map`: the verbs library and its symbol versions.
 - `Makefile`: builds all three.

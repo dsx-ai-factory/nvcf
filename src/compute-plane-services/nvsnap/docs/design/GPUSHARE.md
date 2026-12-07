@@ -561,8 +561,37 @@ libibverbs (`gpushare.map`; a caller bound to `IBVERBS_1.0` reaches
 libibverbs directly), records each context's files and the caller's
 return address, passes the call on unchanged, and resolves the address to
 an object only when it refuses (`docker/agent/gpushare/nvsnap_ibv_users.c`).
-A context opened through a pointer from `dlsym` is not seen and is counted
-as "by an opener this library did not see". ModelExpress (`mx-pause`) and vLLM's NIXL
+A plugin that looks those functions up in libibverbs itself (`dlsym` on its
+handle) is handed the same functions, only when they call the libibverbs it
+asked; any other pointer from `dlsym` is not seen, and its contexts are
+counted as "by an opener this library did not see". The check counts DEVX
+(mlx5dv) channel files, `anon_inode:[devx_async_event]` and
+`[devx_async_cmd]`, too.
+
+NCCL GIN and net plugins (`docker/agent/gpushare/nvsnap_nccl_users.c`) are
+refused at the start of `quiesce`, before any gate closes, so the workload
+runs on unchanged and the capture rolls back cold:
+
+- GIN contexts of a plugin: a lookup of `ncclGinPlugin_v13` or `v14` gets a
+  copy of the plugin's table whose `createContext` and `destroyContext`
+  count live contexts around the plugin's own. `err NCCL GIN is in use (2
+  device context(s), plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC
+  queues and doorbells that no release can take back`. A GIN table of
+  another version is handed out as it is, and refuses every capture.
+- GIN of NCCL's own backends: gpushare defines `ncclDevCommCreate` and
+  `ncclDevCommDestroy` (and hands them out from `dlsym`), passes each call
+  on, and counts device communicators with GIN connections, read in the
+  layout of the struct's version (NCCL 2.29 to 2.31, `src/devcomm`); the
+  same message names `plugin NCCL built-in`. One of a layout not known
+  refuses.
+- Net plugins: a lookup of `ncclNetPlugin_v*` or `ncclCollNetPlugin_v*`
+  records the plugin's name and object. When devices it opened are still
+  open: `err NCCL net plugin SPCX holds RDMA (12 device file(s), 72 DEVX
+  event file(s)): not releasable yet` (the DEVX count is the process's).
+
+The agent's preflight blocks a process holding DEVX files, naming the
+`libnccl-net*` library it has loaded; GIN is not visible from there.
+ModelExpress (`mx-pause`) and vLLM's NIXL
 KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
