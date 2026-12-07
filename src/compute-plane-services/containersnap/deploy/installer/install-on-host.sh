@@ -38,7 +38,7 @@
 # Required hostPath mounts (configured by the DaemonSet manifest):
 #   /host/usr/local/bin              ← bin install dir
 #   /host/etc/systemd/system         ← service unit
-#   /host/etc/containerd/config.toml ← containerd config (file, not dir)
+#   /host/etc/containerd             ← containerd config dir (config.toml, conf.d/)
 #   /host/var/lib/containersnap            ← state dir (created if missing)
 #   /host/run/containersnap                ← socket dir (created if missing)
 #
@@ -440,11 +440,24 @@ if ! nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&
 fi
 
 # --- 6. NOW edit containerd config (containersnapd is verified up) --------
-log "editing /etc/containerd/config.toml"
-python3 /opt/containersnap/update_containerd_config.py \
-    /host/etc/containerd/config.toml \
+# The editor sets each key in the file whose plugin section containerd
+# actually uses (a conf.d drop-in can replace config.toml's), and records the
+# edits for revert. Then check containerd's own merge of the files before
+# reloading it; if it does not use containersnap, undo the edits and stop.
+case "$(uname -m)" in
+    x86_64) arch=amd64 ;;
+    aarch64) arch=arm64 ;;
+    *) die "unsupported architecture $(uname -m)" ;;
+esac
+log "editing the containerd configuration"
+python3 /opt/containersnap/update_containerd_config.py --root /host \
     --socket /run/containersnap/snapshotter.sock \
-    --platforms linux/amd64
+    --platforms "linux/$arch"
+if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
+        | python3 /opt/containersnap/update_containerd_config.py --check-dump -; then
+    python3 /opt/containersnap/update_containerd_config.py --root /host --revert || true
+    die "containerd's merged configuration does not use containersnap; edits undone (see docs/operate/troubleshoot.md)"
+fi
 
 # Try a graceful reload first (SIGHUP). Recent containerd builds
 # re-register proxy_plugins on reload, which avoids tearing down all

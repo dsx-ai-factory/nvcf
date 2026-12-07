@@ -26,8 +26,9 @@
 #      sides (containerd's bookkeeping + containersnap's redb). Without this,
 #      every uninstall leaves orphan refs that become landmines for any
 #      future containersnap install or any switch to a different snapshotter.
-#   1. Stop + disable containersnapd systemd unit
-#   2. Restore /etc/containerd/config.toml from .bak (or warn if missing)
+#   1. Undo the recorded containerd configuration edits
+#      (update_containerd_config.py --revert) and check the merged result
+#   2. Stop + disable containersnapd systemd unit
 #   3. Restart containerd to pick up the reverted config
 #   4. Remove containersnapd binary, mkfs.erofs binary, systemd unit
 #   5. Remove /var/lib/containersnap and /run/containersnap
@@ -171,36 +172,29 @@ drain_containersnap_snapshots() {
 
 drain_containersnap_snapshots
 
-# 1. Stop + disable containersnapd
+# 1. Undo the containerd configuration edits, and check containerd's merged
+# configuration no longer names containersnap. This runs before containersnapd
+# stops, so a failed check leaves the node as it was: still served by
+# containersnapd, and containerd not restarted.
+log "[1/7] reverting the containerd configuration"
+python3 /opt/containersnap/update_containerd_config.py --root /host --revert
+if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
+        | python3 /opt/containersnap/update_containerd_config.py --check-dump - --want absent; then
+    echo "[containersnap-revert] FATAL: containerd's merged configuration still names containersnap" >&2
+    echo "[containersnap-revert]        (containerd config dump); fix it by hand, then re-run revert." >&2
+    exit 1
+fi
+
+# 2. Stop + disable containersnapd
 if nsenter $HOST_NS_FLAGS -- systemctl list-unit-files containersnapd.service >/dev/null 2>&1; then
-    log "[1/7] stopping containersnapd"
+    log "[2/7] stopping containersnapd"
     nsenter $HOST_NS_FLAGS -- systemctl stop containersnapd 2>&1 || \
         warn "systemctl stop containersnapd returned non-zero (already stopped?)"
-    log "[1/7] disabling containersnapd"
+    log "[2/7] disabling containersnapd"
     nsenter $HOST_NS_FLAGS -- systemctl disable containersnapd 2>&1 || \
         warn "systemctl disable containersnapd returned non-zero (already disabled?)"
 else
-    log "[1/7] no containersnapd unit found, skipping stop/disable"
-fi
-
-# 2. Restore containerd config from .bak
-# .bak is the pristine pre-install copy made by update_containerd_config.py.
-# If it's missing, the install never wrote one — possibly install was abandoned
-# at a very early stage, or someone hand-rolled the install. Skip and warn.
-if [ -f "$bak_host" ]; then
-    log "[2/7] restoring $config_host from .bak"
-    # Keep the modified version as a safety copy so the user can inspect if
-    # anything goes wrong with the revert.
-    if [ -f "$config_host" ]; then
-        cp "$config_host" "${config_host}.preundo.$(date -u +%s)"
-    fi
-    mv "$bak_host" "$config_host"
-elif [ -f "$config_host" ] && grep -q containersnap "$config_host" 2>/dev/null; then
-    warn "[2/7] no .bak file but config has containersnap references — manual cleanup needed."
-    warn "      Skipping config revert. The DS will fail next install until you"
-    warn "      manually remove the [proxy_plugins.containersnap] block + restore snapshotter defaults."
-else
-    log "[2/7] no .bak and no containersnap config — nothing to revert"
+    log "[2/7] no containersnapd unit found, skipping stop/disable"
 fi
 
 # 3. Restart containerd to load reverted config

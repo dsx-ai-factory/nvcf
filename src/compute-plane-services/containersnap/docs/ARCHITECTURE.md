@@ -320,7 +320,7 @@ startup. `--db-token user:password` for etcd auth.
 | Startup marker | `/var/lib/containersnap/.state-marker.json` | containersnapd |
 | Image and snapshot references | `/var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db` | containerd |
 | Layer blobs | `/var/lib/containerd/io.containerd.content.v1.content/` | containerd |
-| Plugin configuration | `/etc/containerd/config.toml` | the installer |
+| Plugin configuration | `/etc/containerd/config.toml` and the import that defines each CRI section; the record of edits in `containersnap-edits.json` beside it | the installer |
 
 `<overlay root>` is `--overlay-root`, default `/var/lib/containersnap/overlay`.
 
@@ -363,25 +363,39 @@ lost: [operate/troubleshoot.md](operate/troubleshoot.md#a-node-refuses-every-new
 
 ## 9. What containersnap needs from containerd
 
-`deploy/update_containerd_config.py` writes these into
-`/etc/containerd/config.toml`, idempotently, keeping a copy of the original
-as `.bak`:
+`deploy/update_containerd_config.py` sets these, idempotently:
 
 | Setting | Why |
 |---|---|
 | `[proxy_plugins.containersnap]` `type = "snapshot"`, `address`, `platforms` | Registers the plugin; containerd 2.0.2 and later require `platforms`. |
-| CRI `snapshotter = "containersnap"` (both the 1.7 and the 2.x schema) | CRI pulls use containersnap. |
-| CRI `disable_snapshot_annotations = false` (both schemas) | Passes the chain ID label to Prepare. containerd 1.7 defaults it to `true`; then no Prepare carries a chain ID and containersnap never adopts, with no error. |
+| `snapshotter = "containersnap"` in `[plugins."io.containerd.grpc.v1.cri".containerd]` (1.7) and `[plugins."io.containerd.cri.v1.images"]` (2.x) | CRI pulls use containersnap. |
+| `disable_snapshot_annotations = false` in the same two tables | Passes the chain ID label to Prepare. containerd 1.7 defaults it to `true`; then no Prepare carries a chain ID and containersnap never adopts, with no error. |
 | `unpack_config` with `snapshotter = "containersnap"` (2.x) | Without it every pull fails with `no unpack platforms defined`. |
 
 containersnapd reads two Prepare labels: `containerd.io/snapshot.ref` (the
 chain ID; without it, delegate) and `containerd.io/snapshot/cri.image-ref`
 (the image reference, for the allow-list; §2).
 
-containerd merges files in `conf.d/` after `config.toml`. A drop-in that
-sets a different snapshotter or `disable_snapshot_annotations = true`, such
-as the one some GPU operator versions install, overrides these settings
-([SUPPORT.md](SUPPORT.md)).
+containerd reads `config.toml`, then each file in its `imports` in order (a
+glob in lexical order), and a plugin section in a later file replaces the
+earlier one whole. The NVIDIA Container Toolkit, for example, writes
+`conf.d/99-nvidia.toml` from `containerd config dump`: the whole CRI section
+plus its runtimes, so `config.toml`'s CRI section has no effect. The editor
+therefore sets each key in the last file that defines its plugin section
+(`config.toml` when none does), keeps everything else in that file, and
+records each edit with its previous value in
+`/etc/containerd/containersnap-edits.json`. It refuses imported files that
+have imports of their own.
+
+The installer then runs `containerd config dump` on the host and
+`update_containerd_config.py --check-dump`; if the merged configuration does
+not use containersnap, it undoes the edits and fails before it reloads
+containerd. Revert (`--revert`) restores each recorded key whose value is
+still the one the editor set, and leaves a key someone changed since; the
+uninstaller then checks the merged configuration no longer names
+containersnap before it stops containersnapd. The toolkit builds its file
+from `containerd config dump`, so a rewrite should keep these settings; that
+is read from its source, not tested on a node.
 
 ## 10. Copies on the data path
 

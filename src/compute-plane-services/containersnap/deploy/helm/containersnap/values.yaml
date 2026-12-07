@@ -110,8 +110,8 @@ restartContainerd: true
 
 # --- Mode -----------------------------------------------------------
 # `install` (default) — installer DS does the install on each scheduled node
-# `revert`             — installer DS undoes the install (stops containersnapd,
-#                        restores /etc/containerd/config.toml from .bak,
+# `revert`             — installer DS undoes the install (undoes the recorded
+#                        containerd configuration edits, stops containersnapd,
 #                        restarts containerd, removes binaries + state)
 #
 # Recovery / uninstall flow:

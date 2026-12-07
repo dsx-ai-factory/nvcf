@@ -15,167 +15,296 @@
 # limitations under the License.
 
 """
-Configure containerd to use containersnap as a proxy snapshotter plugin.
+Point containerd at containersnap, undo it, and check the result.
 
-Safety properties (idempotent TOML editor):
-  - Idempotent: reloading doesn't duplicate entries
-  - TOML-aware: uses `toml` library, not regex
-  - Pristine backup: .bak only on first run
-  - Restores backup if write fails
-  - Validates result before accepting
-
-Configures:
-  - [proxy_plugins.containersnap] with type, address, platforms (containerd 2.x)
-  - Default snapshotter in both CRI image and grpc plugin sections
+containerd reads config.toml and then each file in its `imports`, in order;
+a glob expands in lexical order. A plugin section defined in a later file
+replaces the earlier one whole: settings are not merged inside it
+(containerd services/server/config mergeConfig). A GPU operator's
+conf.d/99-nvidia.toml, for example, carries the whole CRI section, so an edit
+to config.toml's CRI section has no effect. This editor therefore sets each
+key in the last file that defines its plugin section, records every edit in
+containersnap-edits.json beside config.toml, and --revert undoes exactly
+those edits. Whatever this editor decides, the installer checks the merged
+result with `containerd config dump` and --check-dump before it reloads
+containerd.
 
 Usage:
-  update_containerd_config.py [config-file] [--socket PATH] [--platforms LIST]
-  update_containerd_config.py --revert [config-file]
+  update_containerd_config.py [CONFIG] [--root DIR] [--socket PATH] [--platforms LIST]
+  update_containerd_config.py --revert [CONFIG] [--root DIR]
+  containerd config dump | update_containerd_config.py --check-dump - [--want absent]
+
+CONFIG and the paths in `imports` are host paths; --root is where the host's
+root is mounted (the installer uses /host).
 """
 
 import argparse
+import copy
+import glob
+import json
 import os
 import shutil
 import sys
 
 import toml
 
+SNAPSHOTTER = "containersnap"
+STATE_NAME = "containersnap-edits.json"
+CRI_V1 = "io.containerd.grpc.v1.cri"  # containerd 1.7, and the version 2 schema
+IMAGES_V2 = "io.containerd.cri.v1.images"  # containerd 2.x
+TRANSFER = "io.containerd.transfer.v1.local"
+MISSING = {"missing": True}  # stands for "the key was absent", also in JSON
 
-def load(path):
-    with open(path, "r") as f:
-        return toml.load(f)
+
+def host(root, path):
+    return path if root == "/" else os.path.join(root, path.lstrip("/"))
 
 
-def write_with_rollback(path, config):
-    backup = path + ".bak"
-    if not os.path.exists(backup):
-        shutil.copy2(path, backup)
-        print(f"created pristine backup: {backup}")
+def merge_order(root, config_path, config):
+    """config.toml, then each import in the order containerd reads them."""
+    files = [config_path]
+    base = os.path.dirname(config_path)
+    for imp in config.get("imports", []):
+        if not os.path.isabs(imp):
+            imp = os.path.join(base, imp)
+        for m in sorted(glob.glob(host(root, imp))):
+            if root != "/":
+                m = "/" + os.path.relpath(m, root)
+            if m not in files:
+                files.append(m)
+    return files
 
+
+def get(tree, path):
+    for key in path:
+        if not isinstance(tree, dict) or key not in tree:
+            return MISSING
+        tree = tree[key]
+    return tree
+
+
+def set_key(tree, path, value):
+    """Set the key at path; return the tables it had to create."""
+    created = []
+    for i, key in enumerate(path[:-1]):
+        if key not in tree:
+            tree[key] = {}
+            created.append(list(path[: i + 1]))
+        tree = tree[key]
+    tree[path[-1]] = value
+    return created
+
+
+def delete_key(tree, path, created):
+    parent = get(tree, path[:-1])
+    if isinstance(parent, dict):
+        parent.pop(path[-1], None)
+    # Remove the tables the edit created, innermost first, once empty: an
+    # empty plugin section would still replace an earlier file's section.
+    for table in sorted(created, key=len, reverse=True):
+        if get(tree, table) == {}:
+            get(tree, table[:-1]).pop(table[-1], None)
+
+
+def last_definer(files, docs, plugin):
+    owner = files[0]
+    for f in files:
+        if plugin in docs[f].get("plugins", {}):
+            owner = f
+    return owner
+
+
+def write_atomic(path, text):
+    tmp = path + ".containersnap-tmp"  # not *.toml, so no conf.d glob reads it
+    with open(tmp, "w") as f:
+        f.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+
+def save(root, originals, docs, changed):
+    """Write every changed file; if one fails, put back those already written."""
+    done = []
     try:
-        with open(path, "w") as f:
-            toml.dump(config, f)
-        # Verify we can re-parse what we wrote
-        toml.load(path)
-    except Exception as e:
-        print(f"error writing/parsing config, restoring: {e}")
-        shutil.copy2(backup, path)
+        for f in changed:
+            text = toml.dumps(docs[f])
+            toml.loads(text)
+            write_atomic(host(root, f), text)
+            done.append(f)
+    except Exception:
+        for f in done:
+            write_atomic(host(root, f), originals[f])
         raise
 
 
-def configure_containersnap(config_path, socket, platforms):
-    if not os.path.exists(config_path):
+def state_file(root, config_path):
+    return os.path.join(os.path.dirname(host(root, config_path)), STATE_NAME)
+
+
+def read(root, f, originals, docs):
+    with open(host(root, f)) as fh:
+        originals[f] = fh.read()
+    docs[f] = toml.loads(originals[f])
+
+
+def apply(root, config_path, socket, platforms):
+    if not os.path.exists(host(root, config_path)):
         raise SystemExit(f"containerd config not found: {config_path}")
+    originals, docs = {}, {}
+    read(root, config_path, originals, docs)
+    files = merge_order(root, config_path, docs[config_path])
+    for f in files[1:]:
+        read(root, f, originals, docs)
+        if "imports" in docs[f]:
+            raise SystemExit(f"{f} has its own imports; configure containerd by hand")
 
-    config = load(config_path)
-
-    # 1) Add [proxy_plugins.containersnap]
-    pp = config.setdefault("proxy_plugins", {})
-    containersnap = pp.setdefault("containersnap", {})
-
-    desired = {
-        "type": "snapshot",
-        "address": socket,
-        "platforms": platforms,
-    }
-
-    if containersnap == desired:
-        print("containersnap proxy plugin already configured correctly")
-    else:
-        containersnap.clear()
-        containersnap.update(desired)
-        print("configured [proxy_plugins.containersnap]")
-
-    # 2) Set default snapshotter to containersnap in both places that control snapshotter choice:
-    #    - [plugins."io.containerd.grpc.v1.cri".containerd] snapshotter
-    #    - [plugins."io.containerd.cri.v1.images"] snapshotter (containerd 2.x)
+    state_path = state_file(root, config_path)
+    state = {"version": 1, "edits": []}
+    if os.path.exists(state_path):
+        with open(state_path) as fh:
+            state = json.load(fh)
+    recorded = {(e["file"], tuple(e["path"])): e for e in state["edits"]}
     changed = []
-    plugins = config.setdefault("plugins", {})
 
-    # containerd 1.x / 2.x v2-schema CRI plugin path. Even on 2.x clusters
-    # the v2 schema is still readable (it's a soft-deprecation), so writing
-    # both keys keeps the same config valid across the version boundary.
-    cri_1x = plugins.setdefault("io.containerd.grpc.v1.cri", {})
-    cri_1x_runtime = cri_1x.setdefault("containerd", {})
-    if cri_1x_runtime.get("snapshotter") != "containersnap":
-        cri_1x_runtime["snapshotter"] = "containersnap"
-        changed.append("plugins.io.containerd.grpc.v1.cri.containerd.snapshotter")
+    def ensure(f, path, value):
+        current = get(docs[f], path)
+        if current == value:
+            print(f"{f}: {'.'.join(path)} already set")
+            return
+        created = set_key(docs[f], path, copy.deepcopy(value))
+        key = (f, tuple(path))
+        if key in recorded:
+            recorded[key]["after"] = value  # keep the value from before the first install
+        else:
+            recorded[key] = {"file": f, "path": path, "before": current,
+                             "after": value, "created": created}
+            state["edits"].append(recorded[key])
+        if f not in changed:
+            changed.append(f)
+        print(f"{f}: set {'.'.join(path)}")
 
-    # On containerd 1.7 the CRI plugin defaults `disable_snapshot_annotations`
-    # to `true`, which strips `containerd.io/snapshot.ref` (and the rest of
-    # the snapshot annotations) from the labels passed to Prepare. That label
-    # is exactly how our snapshotter detects which chain ID a Prepare is for —
-    # without it, every image goes through the registry-pull path and P2P
-    # adoption never fires. containerd 2.x flipped the default to `false`.
-    # Force it explicitly so the deploy works the same way on either version.
-    if cri_1x.get("disable_snapshot_annotations") is not False:
-        cri_1x["disable_snapshot_annotations"] = False
-        changed.append("plugins.io.containerd.grpc.v1.cri.disable_snapshot_annotations")
+    ensure(config_path, ["proxy_plugins", SNAPSHOTTER],
+           {"type": "snapshot", "address": socket, "platforms": platforms})
 
-    # containerd 2.x v3-schema CRI images plugin. Ignored by 1.x; required by
-    # 2.x for snapshotter selection because the v2 path moved.
-    cri_2x = plugins.setdefault("io.containerd.cri.v1.images", {})
-    if cri_2x.get("snapshotter") != "containersnap":
-        cri_2x["snapshotter"] = "containersnap"
-        changed.append("plugins.io.containerd.cri.v1.images.snapshotter")
-    if cri_2x.get("disable_snapshot_annotations") is not False:
-        cri_2x["disable_snapshot_annotations"] = False
-        changed.append("plugins.io.containerd.cri.v1.images.disable_snapshot_annotations")
+    # containerd 1.7 reads the snapshotter and the annotations switch from
+    # the CRI plugin's `containerd` table, and defaults the switch to true,
+    # which strips the chain ID label from Prepare: containersnap would then
+    # never adopt. containerd 2.x reads both from the images plugin.
+    cri = last_definer(files, docs, CRI_V1)
+    ensure(cri, ["plugins", CRI_V1, "containerd", "snapshotter"], SNAPSHOTTER)
+    ensure(cri, ["plugins", CRI_V1, "containerd", "disable_snapshot_annotations"], False)
+    images = last_definer(files, docs, IMAGES_V2)
+    ensure(images, ["plugins", IMAGES_V2, "snapshotter"], SNAPSHOTTER)
+    ensure(images, ["plugins", IMAGES_V2, "disable_snapshot_annotations"], False)
 
-    # containerd 2.x transfer plugin requires unpack_config entries listing
-    # every (platform, snapshotter) pair it knows how to unpack. Without this,
-    # pulls fail with "no unpack platforms defined: invalid argument".
-    transfer = plugins.setdefault("io.containerd.transfer.v1.local", {})
-    unpack = transfer.setdefault("unpack_config", [])
+    # containerd 2.x fails every pull with "no unpack platforms defined"
+    # unless the transfer plugin lists a (platform, snapshotter) pair.
+    transfer = last_definer(files, docs, TRANSFER)
+    unpack = get(docs[transfer], ["plugins", TRANSFER, "unpack_config"])
+    entries = [] if unpack is MISSING else copy.deepcopy(unpack)
+    have = {e.get("platform") for e in entries if e.get("snapshotter") == SNAPSHOTTER}
+    entries += [{"platform": p, "snapshotter": SNAPSHOTTER} for p in platforms if p not in have]
+    ensure(transfer, ["plugins", TRANSFER, "unpack_config"], entries)
 
-    desired_entries = [{"platform": p, "snapshotter": "containersnap"} for p in platforms]
-    # Keep entries for other snapshotters (e.g. overlayfs) untouched; only
-    # ensure an containersnap entry exists for each requested platform.
-    existing_platforms = {
-        e.get("platform") for e in unpack if e.get("snapshotter") == "containersnap"
-    }
-    for entry in desired_entries:
-        if entry["platform"] not in existing_platforms:
-            unpack.append(entry)
-            changed.append(
-                f"plugins.io.containerd.transfer.v1.local.unpack_config+={entry}"
-            )
-
-    if changed:
-        print(f"set default snapshotter to containersnap at: {', '.join(changed)}")
-    else:
-        print("default snapshotter already containersnap")
-
-    write_with_rollback(config_path, config)
-    print(f"✓ containerd config updated: {config_path}")
-
-
-def revert(config_path):
-    backup = config_path + ".bak"
+    if not changed:
+        print("containerd already configured for containersnap")
+        return
+    backup = host(root, config_path) + ".bak"  # install-on-host.sh reads it as "installed"
     if not os.path.exists(backup):
-        raise SystemExit(f"no backup found at {backup} — nothing to revert")
-    shutil.copy2(backup, config_path)
-    print(f"✓ reverted {config_path} from {backup}")
+        shutil.copy2(host(root, config_path), backup)
+    save(root, originals, docs, changed)
+    write_atomic(state_path, json.dumps(state, indent=2) + "\n")
+    print(f"recorded {len(state['edits'])} edits in {STATE_NAME}")
+
+
+def revert(root, config_path):
+    state_path = state_file(root, config_path)
+    backup = host(root, config_path) + ".bak"
+    if not os.path.exists(state_path):
+        # Installed by an earlier editor, which kept no record: restore its copy.
+        if not os.path.exists(backup):
+            print("no recorded edits and no backup; nothing to revert")
+            return
+        shutil.copy2(backup, host(root, config_path))
+        os.remove(backup)
+        print(f"reverted {config_path} from its backup (no recorded edits)")
+        return
+    with open(state_path) as fh:
+        state = json.load(fh)
+
+    originals, docs, changed = {}, {}, []
+    for e in reversed(state["edits"]):
+        f, path = e["file"], e["path"]
+        if f not in docs:
+            if not os.path.exists(host(root, f)):
+                print(f"{f}: gone; nothing to restore for {'.'.join(path)}")
+                continue
+            read(root, f, originals, docs)
+        if get(docs[f], path) != e["after"]:
+            print(f"WARNING: {f}: {'.'.join(path)} changed since install; left as is",
+                  file=sys.stderr)
+            continue
+        if e["before"] == MISSING:
+            delete_key(docs[f], path, e["created"])
+        else:
+            set_key(docs[f], path, e["before"])
+        if f not in changed:
+            changed.append(f)
+        print(f"{f}: restored {'.'.join(path)}")
+    save(root, originals, docs, changed)
+    os.remove(state_path)
+    if os.path.exists(backup):
+        os.remove(backup)
+    print("containerd configuration reverted")
+
+
+def check_dump(dump_path, want):
+    """Check `containerd config dump` output, the configuration in effect."""
+    if dump_path == "-":
+        dump = toml.loads(sys.stdin.read())
+    else:
+        with open(dump_path) as f:
+            dump = toml.load(f)
+    plugins = dump.get("plugins", {})
+    if int(dump.get("version", 2)) >= 3:
+        section = plugins.get(IMAGES_V2, {})
+    else:
+        section = plugins.get(CRI_V1, {}).get("containerd", {})
+    snapshotter = section.get("snapshotter")
+    annotations_off = section.get("disable_snapshot_annotations")
+    proxy = dump.get("proxy_plugins", {}).get(SNAPSHOTTER)
+    print(f"in effect: snapshotter={snapshotter!r} "
+          f"disable_snapshot_annotations={annotations_off!r} "
+          f"proxy_plugins.{SNAPSHOTTER}={'present' if proxy else 'absent'}")
+    if want == SNAPSHOTTER:
+        ok = snapshotter == SNAPSHOTTER and annotations_off is False and proxy
+    else:
+        ok = snapshotter != SNAPSHOTTER
+    if not ok:
+        raise SystemExit(f"containerd's merged configuration is not as wanted ({want})")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("config", nargs="?", default="/etc/containerd/config.toml")
+    ap.add_argument("--root", default="/", help="where the host's root is mounted")
     ap.add_argument("--socket", default="/run/containersnap/snapshotter.sock")
-    ap.add_argument(
-        "--platforms",
-        default="linux/amd64",
-        help="comma-separated platform list (containerd 2.x requires at least one)",
-    )
-    ap.add_argument("--revert", action="store_true", help="restore pristine backup")
+    ap.add_argument("--platforms", default="linux/amd64",
+                    help="comma-separated platforms for containerd 2.x unpack_config")
+    ap.add_argument("--revert", action="store_true", help="undo the recorded edits")
+    ap.add_argument("--check-dump", metavar="FILE",
+                    help="check `containerd config dump` output (- for stdin)")
+    ap.add_argument("--want", choices=[SNAPSHOTTER, "absent"], default=SNAPSHOTTER)
     args = ap.parse_args()
 
-    if args.revert:
-        revert(args.config)
-        return
-
-    platforms = [p.strip() for p in args.platforms.split(",") if p.strip()]
-    configure_containersnap(args.config, args.socket, platforms)
+    if args.check_dump:
+        check_dump(args.check_dump, args.want)
+    elif args.revert:
+        revert(args.root, args.config)
+    else:
+        platforms = [p.strip() for p in args.platforms.split(",") if p.strip()]
+        apply(args.root, args.config, args.socket, platforms)
 
 
 if __name__ == "__main__":

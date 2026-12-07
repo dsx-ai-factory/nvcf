@@ -54,19 +54,9 @@ rm -f "$SERVICE"
 rm -f "$SOCKET"
 rm -rf "$DATA_ROOT"
 
-# Revert containerd config.
-echo "Reverting containerd to overlayfs..."
-if [ -f "${CONTAINERD_CONFIG}.pre-containersnap" ]; then
-    cp "${CONTAINERD_CONFIG}.pre-containersnap" "$CONTAINERD_CONFIG"
-    echo "  Restored config from pre-containersnap backup"
-else
-    # Remove containersnap proxy section and revert snapshotter.
-    if grep -q 'proxy_plugins.containersnap' "$CONTAINERD_CONFIG" 2>/dev/null; then
-        sed -i '/# containersnap P2P snapshotter/,/address = /d' "$CONTAINERD_CONFIG"
-        sed -i "s/snapshotter = 'containersnap'/snapshotter = 'overlayfs'/" "$CONTAINERD_CONFIG"
-        echo "  Removed containersnap config, reverted to overlayfs"
-    fi
-fi
+# Revert containerd config: undo the edits update_containerd_config.py recorded.
+echo "Reverting the containerd configuration..."
+python3 "$(dirname "$0")/update_containerd_config.py" "$CONTAINERD_CONFIG" --revert
 
 # Wipe containerd meta.db — required for clean snapshotter switch back.
 echo "Wiping containerd metadata..."

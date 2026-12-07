@@ -9,9 +9,9 @@ Installs a privileged DaemonSet on every node. The initContainer:
 
 1. Copies the `containersnapd` binary to `/usr/local/bin/` on the host.
 2. Writes `/etc/systemd/system/containersnapd.service`.
-3. Edits `/etc/containerd/config.toml` (adds `[proxy_plugins.containersnap]`,
-   sets it as the default snapshotter, adds `unpack_config` for
-   containerd 2.x).
+3. Sets the containerd configuration (`[proxy_plugins.containersnap]`, the
+   CRI snapshotter, `unpack_config` for containerd 2.x) in the file whose
+   section containerd uses, and checks containerd's merged configuration.
 4. Restarts containerd via `nsenter` into host PID 1.
 5. Starts `containersnapd` as a systemd service.
 
@@ -143,7 +143,7 @@ helm uninstall containersnap -n containersnap
 ```
 
 In revert mode the installer drains containersnap snapshots from
-containerd, stops containersnapd, restores `/etc/containerd/config.toml` from
-its `.bak`, restarts containerd, and removes the binary and state. Images
+containerd, undoes the recorded containerd configuration edits, stops
+containersnapd, restarts containerd, and removes the binary and state. Images
 pulled through containersnap are pulled again under overlayfs. See
 [docs/operate/containerd.md](../../../docs/operate/containerd.md#remove-with-helm).

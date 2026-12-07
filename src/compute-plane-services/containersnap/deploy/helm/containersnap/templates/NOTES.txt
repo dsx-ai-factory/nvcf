@@ -4,7 +4,7 @@ The installer DaemonSet is rolling out across your cluster. On each
 node, the initContainer is:
   1. Copying containersnapd to /usr/local/bin/
   2. Writing /etc/systemd/system/containersnapd.service
-  3. Editing /etc/containerd/config.toml (adds proxy_plugins.containersnap)
+  3. Setting the containerd configuration and checking containerd's merge of it
   4. Restarting containerd to pick up the proxy plugin
   5. Starting containersnapd as a host systemd service
 
@@ -48,11 +48,10 @@ Uninstall (the proper way — runs revert on each node before tearing down):
       -l app.kubernetes.io/name=containersnap --container install --tail=5
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 
-The revert init container is idempotent. It stops + disables containersnapd,
-restores /etc/containerd/config.toml from the .bak the install left, and
-restarts containerd. On any node where it can't find a .bak, it logs a
-warning and skips the config revert (manual cleanup needed there — but
-this should never happen if the install ran cleanly).
+The revert init container is idempotent. It undoes the containerd
+configuration edits the install recorded, checks containerd no longer uses
+containersnap (and stops there if it does), stops + disables containersnapd,
+and restarts containerd.
 
 Reinstalling on a node where a previous install was abandoned mid-way
 is now detected and refused with a clear diagnostic. See

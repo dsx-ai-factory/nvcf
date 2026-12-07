@@ -24,8 +24,9 @@ refers to is described in [ARCHITECTURE.md §7](../ARCHITECTURE.md#7-state).
 `P2P FAILED`. Check, in order:
 
 1. `crictl info | grep '"snapshotter"'` says `containersnap`. If not, a
-   `conf.d/` drop-in may set another snapshotter after `config.toml`
-   (`containerd config dump | grep -E 'snapshotter|disable_snapshot_annotations'`).
+   file in containerd's `imports` changed after install, or containerd was
+   not reloaded: `containerd config dump | python3 update_containerd_config.py --check-dump -`
+   shows what is in effect.
 2. `disable_snapshot_annotations` is `false` in the merged configuration.
    With `true`, no Prepare carries a chain ID and containersnap delegates
    every layer, with no error.

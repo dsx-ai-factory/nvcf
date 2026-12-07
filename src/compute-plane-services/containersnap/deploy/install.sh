@@ -164,6 +164,13 @@ echo "[4/6] Configuring containerd..."
 python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" \
     --socket "$SOCKET" \
     --platforms "$PLATFORMS"
+# Check containerd's own merge of config.toml and its imports.
+if ! containerd --config "$CONTAINERD_CONFIG" config dump \
+        | python3 "$CONFIG_SCRIPT" --check-dump -; then
+    python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" --revert || true
+    echo "ERROR: containerd's merged configuration does not use containersnap; edits undone"
+    exit 1
+fi
 
 # --- Start containersnapd ---
 echo "[5/6] Starting containersnapd..."

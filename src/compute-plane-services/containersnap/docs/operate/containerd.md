@@ -22,7 +22,7 @@ take it off again. What it changes in containerd and why:
 ## Before you install
 
 - Check the node against [SUPPORT.md](../SUPPORT.md): containerd version,
-  kernel erofs support, and any `conf.d/` drop-in that sets the snapshotter.
+  kernel erofs support.
 - Pick one discovery backend ([ARCHITECTURE.md §6](../ARCHITECTURE.md#6-discovery)).
   Use mesh unless the cluster already runs etcd; only mesh coordinates many
   nodes pulling the same image at once.
@@ -37,8 +37,9 @@ take it off again. What it changes in containerd and why:
 
 The chart in [deploy/helm/containersnap](../../deploy/helm/containersnap/README.md)
 runs a privileged DaemonSet whose init container installs containersnapd
-on the host as a systemd service, edits `/etc/containerd/config.toml`
-(keeping the original as `.bak`) and reloads containerd. containersnapd
+on the host as a systemd service, sets the containerd configuration
+([ARCHITECTURE.md §9](../ARCHITECTURE.md#9-what-containersnap-needs-from-containerd)),
+checks containerd's merged configuration, and reloads containerd. containersnapd
 itself is not a pod, so it does not depend on the snapshotter it provides.
 
 ```bash
@@ -94,8 +95,10 @@ On each node, `deploy/installer/uninstall-on-host.sh`:
    that running containers use are skipped and logged; containerd removes
    them when the pods exit. `CONTAINERSNAP_DRAIN_TIMEOUT` (default 60 s; 0
    skips this step) bounds it.
-2. Stops and disables containersnapd.
-3. Restores `/etc/containerd/config.toml` from `.bak`.
+2. Undoes the recorded containerd configuration edits and checks that
+   containerd's merged configuration no longer names containersnap; if it
+   does, stops here with containersnapd still running.
+3. Stops and disables containersnapd.
 4. Restarts containerd and waits for its CRI to answer.
 5. Removes the binary, the unit, `/var/lib/containersnap` and
    `/run/containersnap`, and the cached installer images.
