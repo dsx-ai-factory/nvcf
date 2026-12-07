@@ -46,9 +46,11 @@ jobs:
           persist-credentials: false
 
       - name: Install protoc
+        # libprotobuf-dev carries the well-known types (google/protobuf/*.proto)
+        # that proto/snapshots.proto imports; protobuf-compiler only recommends it.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
