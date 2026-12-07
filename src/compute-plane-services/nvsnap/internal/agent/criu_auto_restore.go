@@ -33,6 +33,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -117,7 +118,10 @@ type criuAutoRestorer struct {
 	// "noapi|..." -> its readiness-only verification was logged
 	// (restored_verify.go).
 	servedRestores sync.Map
-	watchStart     time.Time
+	// engineConns samples a pod's inbound connections for the verify's
+	// engine reach; nil: through its node's agent (podInboundConns).
+	engineConns func(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error)
+	watchStart  time.Time
 
 	mu        sync.Mutex
 	blocked   map[string]bool

@@ -2189,7 +2189,7 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		return false
 	}
 	if restoreFailed {
-		if d["state"] == criuGroupStateComplete {
+		if d["state"] == criuGroupStateComplete && !onProbation(d, time.Now()) {
 			n, _ := strconv.Atoi(d[groupRestoreFailuresKey])
 			if n+1 < criuGroupMaxRestoreFailures {
 				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
@@ -2354,4 +2354,12 @@ func (c *criuAutoRestorer) groupServiceAddrs(ctx context.Context, key string) st
 		return ""
 	}
 	return cm.Data["serviceAddrs"]
+}
+
+// onProbation reports whether verified capture d is still on probation at
+// now (groupProbationKey): a restore of it that fails then fails it, as
+// one that failed its verification.
+func onProbation(d map[string]string, now time.Time) bool {
+	t, err := time.Parse(time.RFC3339, d[groupProbationKey])
+	return err == nil && now.Before(t)
 }

@@ -48,7 +48,7 @@ func TestRestoreReady(t *testing.T) {
 		{"one gone, past the deadline: left to verify", []corev1.Pod{restoredPod("a", now.Add(-restoredServeDeadline-time.Minute), time.Time{})}, false, time.Time{}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ready, since, why := restoreReady(tc.pods, uids, now)
+			ready, since, _, why := restoreReady(tc.pods, uids, now)
 			if ready != tc.ready || !since.Equal(tc.since) || (tc.failsWith == "") != (why == "") || !strings.Contains(why, tc.failsWith) {
 				t.Errorf("restoreReady = %v, %v, %q; want %v, %v, %q", ready, since, why, tc.ready, tc.since, tc.failsWith)
 			}
@@ -120,8 +120,8 @@ func TestConsiderVerify_NoAPIVerifiedByReadiness(t *testing.T) {
 	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d["verifiedAt"] == "" || d["sourceNamespace"] != "" {
 		t.Errorf("record = %v, want the capture verified", d)
 	}
-	if v, _ := c.servedRestores.Load("served|k1|kimi-0/engine,kimi-1/engine"); v != verifiedByReadiness {
-		t.Errorf("verified by %v, want %s", v, verifiedByReadiness)
+	if by := verifiedBy(c); by != readinessNoAPI {
+		t.Errorf("verified by %q, want %s", by, readinessNoAPI)
 	}
 }
 

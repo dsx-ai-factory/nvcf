@@ -282,15 +282,15 @@ func TestObserveVerify(t *testing.T) {
 	d := map[string]string{"size": "4", "companion.1": "true", "companion.2": "true", "companion.3": "true",
 		"startedAt": time.Now().Add(-9 * time.Minute).UTC().Format(time.RFC3339)}
 	verified := map[string]string{"outcome": metrics.CaptureVerified, "reason": "", "gpu": "GB300-verify", "ranks": "1"}
-	readinessOnly := map[string]string{"outcome": metrics.CaptureVerified, "reason": verifiedByReadiness, "gpu": "GB300-verify", "ranks": "1"}
+	readinessOnly := map[string]string{"outcome": metrics.CaptureVerified, "reason": readinessNoAPI, "gpu": "GB300-verify", "ranks": "1"}
 	unverified := map[string]string{"outcome": metrics.CaptureUnverified, "gpu": "GB300-verify", "ranks": "1"}
 	phase := map[string]string{"phase": "verify", "gpu": "GB300-verify", "ranks": "1"}
 	v0, r0, u0 := metricValue(t, metrics.CaptureOutcomes, verified), metricValue(t, metrics.CaptureOutcomes, readinessOnly), metricValue(t, metrics.CaptureOutcomes, unverified)
 	p0 := metricValue(t, metrics.CapturePhaseSeconds, phase)
 	pod := admittedPod(0, 1, time.Second)
-	c.observeVerify(context.Background(), "k", pod, d, true, verifiedByRequests, "", quietEntry())
-	c.observeVerify(context.Background(), "k", pod, d, true, verifiedByReadiness, "", quietEntry())
-	c.observeVerify(context.Background(), "k", pod, d, false, "", "the engine exited", quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, serveVerdict{served: true, by: verifiedByRequests}, quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, serveVerdict{served: true, by: readinessNoAPI}, quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, serveVerdict{failure: "the engine exited"}, quietEntry())
 	if metricValue(t, metrics.CaptureOutcomes, verified)-v0 != 1 || metricValue(t, metrics.CaptureOutcomes, unverified)-u0 != 1 {
 		t.Fatal("verify outcomes not counted")
 	}

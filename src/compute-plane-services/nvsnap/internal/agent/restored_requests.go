@@ -13,10 +13,14 @@ package agent
 // What it proves: each completion went through the whole path a customer
 // request takes, frontend, router and the engines that produce tokens
 // (prefill and decode, when disaggregated). What it does not: that every
-// GPU member did work. A router may send the whole batch to some replicas
-// and none to others; the batch (twice the GPU members, distinct prompts)
-// makes that unlikely, not impossible. nvsnap has no generic per-member
-// evidence of work (docs/design/NAMESPACE-CAPTURE-V2.md, "Verify").
+// GPU member did work. The agent measures that where the connections it
+// already samples can tell (engineReach), and records it; it does not gate
+// on it (docs/design/NAMESPACE-CAPTURE-V2.md, "Verify").
+//
+// The models path is the protocol's, /v1/models. A frontend configured to
+// serve it elsewhere (an engine's own setting, such as Dynamo's
+// DYN_HTTP_SVC_MODELS_PATH) is not read: that would be one engine's knob
+// in nvsnap. Such an edge answers 404 there and is verified by readiness.
 
 import (
 	"bytes"
@@ -34,61 +38,59 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 var (
 	// verifyModelsTimeout bounds one GET /v1/models; verifyRequestTimeout
 	// one completion. A restored engine is warm (weights loaded, graphs
 	// captured): a 16-token completion takes well under a second, a batch
-	// of them a few. A minute covers a first request that sets up what
-	// the engine sets up lazily (KV transfer connections) without letting
-	// a hung engine hold an attempt for its whole step timeout.
+	// of them a few. 30 s covers a first request that sets up what the
+	// engine sets up lazily (KV transfer connections), and keeps the
+	// attempts past the deadline short (restoreServing).
 	verifyModelsTimeout  = 10 * time.Second
-	verifyRequestTimeout = 60 * time.Second
+	verifyRequestTimeout = 30 * time.Second
 	// verifyBackoff is the first wait between attempts, doubled up to
 	// verifyBackoffMax.
 	verifyBackoff    = 2 * time.Second
 	verifyBackoffMax = 20 * time.Second
+	// verifyDialTimeout bounds a dial from a pod's network namespace
+	// before the agent's own network is tried.
+	verifyDialTimeout = 5 * time.Second
 )
 
 const (
 	// verifyMaxTokens keeps each completion short: it proves tokens come
 	// out, not the model's quality.
 	verifyMaxTokens = 16
-	// verifyBatchMax bounds the batch: twice the GPU members, up to this
-	// many concurrent requests per edge pod.
+	// verifyBatchMax bounds the completions sent through one edge pod in
+	// one attempt: the batch, and the batches sent on to reach every
+	// engine (engineReach).
 	verifyBatchMax = 256
+	// verifyModelsMax bounds the models a first request is sent to.
+	verifyModelsMax = 32
 	// verifyBodyMax is the most of a response read; verifyReasonBody the
 	// most of it quoted in a failure.
 	verifyBodyMax    = 1 << 20
 	verifyReasonBody = 200
 )
 
-// portKind is where a candidate API port of a pod came from.
-type portKind int
-
-const (
-	portHTTPProbe portKind = iota // an HTTP GET probe: the pod serves HTTP there
-	portOther                     // a TCP probe, or a declared container port
-)
-
-type apiPort struct {
-	port int
-	kind portKind
-}
-
 // apiPorts are the ports pod p may serve an HTTP API on, in order: its
-// containers' HTTP readiness, startup and liveness probe ports, then
-// their TCP probe ports, then their declared TCP ports. A named port is
-// resolved against its container's ports; a probe of another host, an
-// HTTPS probe or a port that does not resolve is left out.
-func apiPorts(p *corev1.Pod) []apiPort {
-	var out []apiPort
+// containers' HTTP probe ports (readiness, startup, liveness, and those of
+// the probes a restore placeholder lost,
+// webhook.CRIURestoreProbePortsAnnotation), then their TCP probe ports,
+// then their declared TCP ports. A named port is resolved against its
+// container's ports; a probe of another host, an HTTPS probe or a port
+// that does not resolve is left out.
+func apiPorts(p *corev1.Pod) []int {
+	var out []int
 	seen := map[int]bool{}
-	add := func(port int, kind portKind) {
+	add := func(port int) {
 		if port > 0 && !seen[port] {
 			seen[port] = true
-			out = append(out, apiPort{port, kind})
+			out = append(out, port)
 		}
 	}
 	resolve := func(c *corev1.Container, port intstr.IntOrString) int {
@@ -102,26 +104,36 @@ func apiPorts(p *corev1.Pod) []apiPort {
 		}
 		return 0
 	}
+	stripped := func(kind string) {
+		for _, e := range strings.Split(p.Annotations[webhook.CRIURestoreProbePortsAnnotation], ",") {
+			if k, v, ok := strings.Cut(e, ":"); ok && k == kind {
+				n, _ := strconv.Atoi(v)
+				add(n)
+			}
+		}
+	}
 	for i := range p.Spec.Containers {
 		c := &p.Spec.Containers[i]
 		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.StartupProbe, c.LivenessProbe} {
 			if pr != nil && pr.HTTPGet != nil && pr.HTTPGet.Host == "" && pr.HTTPGet.Scheme != corev1.URISchemeHTTPS {
-				add(resolve(c, pr.HTTPGet.Port), portHTTPProbe)
+				add(resolve(c, pr.HTTPGet.Port))
 			}
 		}
 	}
+	stripped("http")
 	for i := range p.Spec.Containers {
 		c := &p.Spec.Containers[i]
 		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.StartupProbe, c.LivenessProbe} {
 			if pr != nil && pr.TCPSocket != nil && pr.TCPSocket.Host == "" {
-				add(resolve(c, pr.TCPSocket.Port), portOther)
+				add(resolve(c, pr.TCPSocket.Port))
 			}
 		}
 	}
+	stripped("tcp")
 	for i := range p.Spec.Containers {
 		for _, cp := range p.Spec.Containers[i].Ports {
 			if cp.Protocol == "" || cp.Protocol == corev1.ProtocolTCP {
-				add(int(cp.ContainerPort), portOther)
+				add(int(cp.ContainerPort))
 			}
 		}
 	}
@@ -133,14 +145,46 @@ type edgeVerdict int
 
 const (
 	edgeServed edgeVerdict = iota // listed a model and answered the batch
-	edgeNoAPI                     // speaks no OpenAI-compatible API on any port
-	edgeFailed                    // has the API and has not served (yet)
+	edgeNoAPI                     // a definite HTTP answer that it speaks no OpenAI-compatible API
+	edgeAuth                      // the API asks for credentials (401, 403)
+	edgeNoGen                     // the API lists models, none of which generates (embedding, reranker)
+	edgeFailed                    // has not served (yet)
 )
+
+// Reasons a restore is verified by readiness alone (the verified
+// outcome's reason).
+const (
+	readinessNoAPI = "readiness-only"
+	readinessAuth  = "auth"
+	readinessNoGen = "no-generating-model"
+)
+
+// edgeUse is how an edge pod that served is asked again: its base URL, its
+// client, and the endpoint of each model that generated.
+type edgeUse struct {
+	pod      string
+	base     string
+	hc       *http.Client
+	release  func()
+	models   []string
+	endpoint map[string]string
+}
 
 // servingCheck is one attempt's result over every edge pod.
 type servingCheck struct {
-	served, noAPI []string // edge pods, by name
-	failure       string   // the first edge pod that has not served, and why
+	served   []edgeUse
+	readyOn  map[string][]string // readiness-only reason -> edge pods
+	failure  string              // the first edge pod that has not served, and why
+	requests int                 // completions sent
+}
+
+// release releases the clients of the edge pods that served.
+func (s servingCheck) release() {
+	for _, u := range s.served {
+		if u.release != nil {
+			u.release()
+		}
+	}
 }
 
 // verifyBatch is the number of completions sent through each edge pod:
@@ -150,70 +194,96 @@ func verifyBatch(gpuMembers int) int {
 	return min(max(2*gpuMembers, 2), verifyBatchMax)
 }
 
-// checkServing sends one attempt's requests through every edge pod.
-func checkServing(ctx context.Context, hc *http.Client, edge []*corev1.Pod, batch int) servingCheck {
-	var out servingCheck
+// edgeClient returns the HTTP client edge pod p is asked by, and its
+// release.
+type edgeClient func(p *corev1.Pod) (*http.Client, func())
+
+// checkServing sends one attempt's requests through every edge pod. The
+// clients of the pods that served stay open for more batches; the caller
+// releases them (servingCheck.release).
+func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, batch int) servingCheck {
+	out := servingCheck{readyOn: map[string][]string{}}
 	for _, p := range edge {
-		v, why := checkEdgePod(ctx, hc, p, batch)
+		hc, release := clients(p)
+		v, why, use, n := checkEdgePod(ctx, hc, p, batch)
+		out.requests += n
 		switch v {
 		case edgeServed:
-			out.served = append(out.served, p.Name)
+			use.hc, use.release = hc, release
+			out.served = append(out.served, use)
+			continue
 		case edgeNoAPI:
-			out.noAPI = append(out.noAPI, p.Name)
+			out.readyOn[readinessNoAPI] = append(out.readyOn[readinessNoAPI], p.Name)
+		case edgeAuth:
+			out.readyOn[readinessAuth] = append(out.readyOn[readinessAuth], p.Name)
+		case edgeNoGen:
+			out.readyOn[readinessNoGen] = append(out.readyOn[readinessNoGen], p.Name)
 		case edgeFailed:
 			if out.failure == "" {
 				out.failure = why
 			}
 		}
+		release()
 	}
 	return out
 }
 
 // checkEdgePod finds the port pod p serves the OpenAI-compatible API on
-// and sends the batch through it.
-func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int) (edgeVerdict, string) {
+// and sends the batch through it. It returns the completions it sent.
+func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int) (edgeVerdict, string, edgeUse, int) {
 	ports := apiPorts(p)
 	if len(ports) == 0 {
-		return edgeNoAPI, ""
+		return edgeNoAPI, "", edgeUse{}, 0
 	}
 	ip := p.Status.PodIP
 	if ip == "" {
-		return edgeFailed, fmt.Sprintf("edge pod %s has no pod IP", p.Name)
+		return edgeFailed, fmt.Sprintf("edge pod %s has no pod IP", p.Name), edgeUse{}, 0
 	}
-	var empty, failed string
-	for _, ap := range ports {
-		base := "http://" + net.JoinHostPort(ip, strconv.Itoa(ap.port))
-		models, v, why := listModels(ctx, hc, base, ap.kind)
-		switch {
-		case v == edgeFailed && empty == "" && failed == "":
-			failed = fmt.Sprintf("edge pod %s: %s", p.Name, why)
-		case v != edgeServed:
-		case len(models) == 0:
+	var empty, auth, failed string
+	for _, port := range ports {
+		base := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
+		models, v, why := listModels(ctx, hc, base)
+		switch v {
+		case edgeServed:
+			if len(models) > 0 {
+				use, v, why, n := completeBatch(ctx, hc, base, models, batch)
+				use.pod = p.Name
+				if why != "" {
+					why = fmt.Sprintf("edge pod %s (port %d): %s", p.Name, port, why)
+				}
+				return v, why, use, n
+			}
 			if empty == "" {
-				empty = fmt.Sprintf("edge pod %s lists no model (port %d, GET /v1/models: %s)", p.Name, ap.port, why)
+				empty = fmt.Sprintf("edge pod %s lists no model (port %d, GET /v1/models: %s)", p.Name, port, why)
 			}
-		default:
-			if why := completeBatch(ctx, hc, base, models, batch); why != "" {
-				return edgeFailed, fmt.Sprintf("edge pod %s (port %d): %s", p.Name, ap.port, why)
+		case edgeAuth:
+			if auth == "" {
+				auth = fmt.Sprintf("edge pod %s (port %d): %s", p.Name, port, why)
 			}
-			return edgeServed, ""
+		case edgeFailed:
+			if failed == "" {
+				failed = fmt.Sprintf("edge pod %s (port %d): %s", p.Name, port, why)
+			}
 		}
 	}
 	switch {
 	case empty != "":
-		return edgeFailed, empty
+		return edgeFailed, empty, edgeUse{}, 0
+	case auth != "":
+		return edgeAuth, auth, edgeUse{}, 0
 	case failed != "":
-		return edgeFailed, failed
+		return edgeFailed, failed, edgeUse{}, 0
 	}
-	return edgeNoAPI, ""
+	return edgeNoAPI, "", edgeUse{}, 0
 }
 
 // listModels reads GET /v1/models at base: the model IDs (edgeServed,
-// maybe none, with the body quoted in why); edgeNoAPI when the port does
-// not speak the API (404 or 405, a body that is not a model list, not
-// HTTP, or, on a port no HTTP probe names, no answer at all); edgeFailed
-// otherwise (another status, or no answer on an HTTP probe's port).
-func listModels(ctx context.Context, hc *http.Client, base string, kind portKind) ([]string, edgeVerdict, string) {
+// maybe none, with the body quoted in why). Only a definite HTTP answer
+// says the port speaks no API (edgeNoAPI): 404 or 405, a body that is not
+// a model list, or a reply that is not HTTP. 401 or 403 is edgeAuth.
+// Anything else, a connection refused or reset or a timeout included, is
+// edgeFailed: a hung server must not pass as one without an API.
+func listModels(ctx context.Context, hc *http.Client, base string) ([]string, edgeVerdict, string) {
 	ctx, cancel := context.WithTimeout(ctx, verifyModelsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models", nil)
@@ -222,8 +292,11 @@ func listModels(ctx context.Context, hc *http.Client, base string, kind portKind
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		if strings.Contains(err.Error(), "malformed HTTP") || kind != portHTTPProbe {
+		if strings.Contains(err.Error(), "malformed HTTP") {
 			return nil, edgeNoAPI, ""
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, edgeFailed, fmt.Sprintf("GET /v1/models: no answer within %s", verifyModelsTimeout)
 		}
 		return nil, edgeFailed, "GET /v1/models: " + err.Error()
 	}
@@ -232,6 +305,8 @@ func listModels(ctx context.Context, hc *http.Client, base string, kind portKind
 	switch {
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
 		return nil, edgeNoAPI, ""
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return nil, edgeAuth, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))
 	case resp.StatusCode != http.StatusOK:
 		return nil, edgeFailed, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))
 	}
@@ -252,25 +327,93 @@ func listModels(ctx context.Context, hc *http.Client, base string, kind portKind
 	return ids, edgeServed, quote(body)
 }
 
-// completeBatch sends batch completions through base, spread over models,
-// concurrently, with distinct prompts; "" when each returned HTTP 200 with
-// generated text. The first goes alone and picks the endpoint: chat, or
-// plain completions for a server or model without chat.
-func completeBatch(ctx context.Context, hc *http.Client, base string, models []string, batch int) string {
-	endpoint := "/v1/chat/completions"
-	if why := completeOne(ctx, hc, base, endpoint, models[0], 0); why != "" {
-		endpoint = "/v1/completions"
-		if why2 := completeOne(ctx, hc, base, endpoint, models[0], 0); why2 != "" {
-			return why + "; " + why2
+// answer classes a completion's outcome.
+type answer int
+
+const (
+	answerOK     answer = iota // HTTP 200 with generated text
+	answerClient               // 400, 404, 405, 422: the request does not fit this endpoint or model
+	answerAuth                 // 401, 403
+	answerFailed               // 5xx, any other status, no answer in time, or 200 without text
+)
+
+// completeBatch sends batch completions through base. Each listed model
+// (up to verifyModelsMax) is first asked once, by chat and, on a client
+// error only, by plain completions: a model both refuse as a client error
+// does not generate (an embedding or reranking model). The rest of the
+// batch goes concurrently, distinct prompts, over the models that
+// generated. It returns edgeServed with how to ask again, edgeNoGen when no
+// listed model generates, edgeAuth, or edgeFailed with why; and the
+// completions it sent.
+func completeBatch(ctx context.Context, hc *http.Client, base string, models []string, batch int) (edgeUse, edgeVerdict, string, int) {
+	if len(models) > verifyModelsMax {
+		models = models[:verifyModelsMax]
+	}
+	type first struct {
+		endpoint string
+		a        answer
+		why      string
+	}
+	firsts := make([]first, len(models))
+	var wg sync.WaitGroup
+	for i, m := range models {
+		wg.Add(1)
+		go func(i int, m string) {
+			defer wg.Done()
+			endpoint := "/v1/chat/completions"
+			a, why := completeOne(ctx, hc, base, endpoint, m, i)
+			if a == answerClient {
+				a2, why2 := completeOne(ctx, hc, base, "/v1/completions", m, i)
+				if a2 == answerClient {
+					why = why + "; " + why2
+				} else {
+					a, why, endpoint = a2, why2, "/v1/completions"
+				}
+			}
+			firsts[i] = first{endpoint, a, why}
+		}(i, m)
+	}
+	wg.Wait()
+	use := edgeUse{base: base, endpoint: map[string]string{}}
+	auth := ""
+	for i, f := range firsts {
+		switch f.a {
+		case answerOK:
+			use.models = append(use.models, models[i])
+			use.endpoint[models[i]] = f.endpoint
+		case answerFailed:
+			return use, edgeFailed, f.why, len(models)
+		case answerAuth:
+			auth = f.why
 		}
 	}
-	errs := make([]string, batch)
+	switch {
+	case len(use.models) > 0:
+	case auth != "":
+		return use, edgeAuth, auth, len(models)
+	default:
+		return use, edgeNoGen, "", len(models)
+	}
+	n := max(batch-len(use.models), 0)
+	if why := sendBatch(ctx, hc, use, len(models), n); why != "" {
+		return use, edgeFailed, why, len(models) + n
+	}
+	return use, edgeServed, "", len(models) + n
+}
+
+// sendBatch sends n more completions through use, concurrently, numbered
+// from offset on; "" when each generated text.
+func sendBatch(ctx context.Context, hc *http.Client, use edgeUse, offset, n int) string {
+	errs := make([]string, n)
 	var wg sync.WaitGroup
-	for i := 1; i < batch; i++ {
+	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = completeOne(ctx, hc, base, endpoint, models[i%len(models)], i)
+			m := use.models[i%len(use.models)]
+			if a, why := completeOne(ctx, hc, use.base, use.endpoint[m], m, offset+i); a != answerOK {
+				errs[i] = why
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -283,7 +426,7 @@ func completeBatch(ctx context.Context, hc *http.Client, base string, models []s
 		}
 	}
 	if failed > 0 {
-		return fmt.Sprintf("%d of %d requests failed; first: %s", failed, batch, first)
+		return fmt.Sprintf("%d of %d requests failed; first: %s", failed, n, first)
 	}
 	return ""
 }
@@ -294,9 +437,8 @@ func verifyPrompt(i int) string {
 	return fmt.Sprintf("%d. Write one short sentence about the number %d.", i+1, 7*(i+1))
 }
 
-// completeOne sends completion i of model to endpoint at base; "" when it
-// returned HTTP 200 with generated text.
-func completeOne(ctx context.Context, hc *http.Client, base, endpoint, model string, i int) string {
+// completeOne sends completion i of model to endpoint at base.
+func completeOne(ctx context.Context, hc *http.Client, base, endpoint, model string, i int) (answer, string) {
 	ctx, cancel := context.WithTimeout(ctx, verifyRequestTimeout)
 	defer cancel()
 	body := map[string]any{"model": model, "max_tokens": verifyMaxTokens, "stream": false}
@@ -308,25 +450,32 @@ func completeOne(ctx context.Context, hc *http.Client, base, endpoint, model str
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+endpoint, bytes.NewReader(b))
 	if err != nil {
-		return fmt.Sprintf("POST %s: %v", endpoint, err)
+		return answerFailed, fmt.Sprintf("POST %s: %v", endpoint, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Sprintf("POST %s (model %s): no answer within %s", endpoint, model, verifyRequestTimeout)
+			return answerFailed, fmt.Sprintf("POST %s (model %s): no answer within %s", endpoint, model, verifyRequestTimeout)
 		}
-		return fmt.Sprintf("POST %s (model %s): %v", endpoint, model, err)
+		return answerFailed, fmt.Sprintf("POST %s (model %s): %v", endpoint, model, err)
 	}
 	out, _ := io.ReadAll(io.LimitReader(resp.Body, verifyBodyMax))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Sprintf("POST %s (model %s): HTTP %d: %s", endpoint, model, resp.StatusCode, quote(out))
+	why := fmt.Sprintf("POST %s (model %s): HTTP %d: %s", endpoint, model, resp.StatusCode, quote(out))
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return answerClient, why
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return answerAuth, why
+	default:
+		return answerFailed, why
 	}
 	if !generated(out) {
-		return fmt.Sprintf("POST %s (model %s): HTTP 200 with no generated text: %s", endpoint, model, quote(out))
+		return answerFailed, fmt.Sprintf("POST %s (model %s): HTTP 200 with no generated text: %s", endpoint, model, quote(out))
 	}
-	return ""
+	return answerOK, ""
 }
 
 // generated reports whether a completion response carries generated
@@ -365,4 +514,93 @@ func quote(body []byte) string {
 		return "(empty body)"
 	}
 	return s
+}
+
+// heldDialer dials from a network namespace whose handle is released only
+// once no dial runs in it: the HTTP transport may still be dialing after
+// the request that asked for the connection gave up.
+type heldDialer struct {
+	dial    func(context.Context, string, string) (net.Conn, error)
+	release func()
+	mu      sync.Mutex
+	closed  bool
+	running sync.WaitGroup
+}
+
+func (h *heldDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, errors.New("the network namespace is released")
+	}
+	h.running.Add(1)
+	h.mu.Unlock()
+	defer h.running.Done()
+	ctx, cancel := context.WithTimeout(ctx, verifyDialTimeout)
+	defer cancel()
+	return h.dial(ctx, network, addr)
+}
+
+// close waits for the dials running in the namespace, then releases it.
+func (h *heldDialer) close() {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+	h.running.Wait()
+	h.release()
+}
+
+// netnsThenHost dials from the namespace held by h, and from the agent's
+// own network when that fails (the dial timed out, or the namespace is
+// gone).
+func netnsThenHost(h *heldDialer) func(context.Context, string, string) (net.Conn, error) {
+	host := &net.Dialer{Timeout: verifyDialTimeout}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := h.DialContext(ctx, network, addr)
+		if err == nil || ctx.Err() != nil {
+			return conn, err
+		}
+		return host.DialContext(ctx, network, addr)
+	}
+}
+
+// engineReach is what the connections nvsnap samples show of the GPU
+// members during the requests: reached (an inbound connection from a pod
+// of the namespace carried data between two samples), or unknown (its
+// connections could not be sampled).
+type engineReach struct {
+	total, reached, unknown int
+}
+
+func (r engineReach) String() string {
+	s := fmt.Sprintf("%d/%d", r.reached, r.total)
+	if r.unknown > 0 {
+		s += fmt.Sprintf(" (%d unknown)", r.unknown)
+	}
+	return s
+}
+
+// reachedBetween reports whether, between samples before and after, a
+// connection into the pod from one of peers (pod IPs of the namespace)
+// carried data: new and with bytes received or queued, or with more bytes
+// received than before.
+func reachedBetween(before, after []nscapture.Conn, peers map[string]bool) bool {
+	prev := map[string]uint64{}
+	for _, c := range before {
+		prev[c.Local+"|"+c.Remote] = c.BytesReceived
+	}
+	for _, c := range after {
+		if !c.Inbound {
+			continue
+		}
+		host, _, err := net.SplitHostPort(c.Remote)
+		if err != nil || !peers[host] {
+			continue
+		}
+		was, seen := prev[c.Local+"|"+c.Remote]
+		if c.RecvQ > 0 || (seen && c.BytesReceived > was) || (!seen && c.BytesReceived > 0) {
+			return true
+		}
+	}
+	return false
 }

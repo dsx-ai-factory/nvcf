@@ -206,17 +206,20 @@ func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leade
 }
 
 // observeVerify records whether a capture's restored pods served, how
-// (by: verifiedByRequests, or verifiedByReadiness, counted as the
-// outcome's reason), and the time from the capture's start to then.
-func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, served bool, by, why string, log *logrus.Entry) {
+// (verifiedByRequests, or a readiness reason, counted as the outcome's
+// reason), which engines the requests reached, and the time from the
+// capture's start to then.
+func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, v serveVerdict, log *logrus.Entry) {
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := recordRanks(d)
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "ranks": ranks, "gpu": gpu}
-	outcome, reason := metrics.CaptureUnverified, ""
+	outcome, reason, served, why := metrics.CaptureUnverified, "", v.served, v.failure
 	if served {
-		outcome, fields["verifiedBy"] = metrics.CaptureVerified, by
-		if by == verifiedByReadiness {
-			reason = by
+		outcome, fields["verifiedBy"] = metrics.CaptureVerified, v.by
+		if v.by == verifiedByRequests {
+			fields["enginesReached"] = v.reach.String()
+		} else {
+			reason = v.by
 		}
 		if t, err := time.Parse(time.RFC3339, d["startedAt"]); err == nil {
 			took := time.Since(t)

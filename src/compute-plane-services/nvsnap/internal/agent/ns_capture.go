@@ -487,7 +487,13 @@ func preflightRefusal(b []PreflightFinding) *nscapture.Refusal {
 }
 
 func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error) {
-	base, err := e.n.a.peerAgentURL(ctx, p.Spec.NodeName)
+	return e.n.a.podInboundConns(ctx, p)
+}
+
+// podInboundConns samples pod p's inbound connections through its node's
+// agent.
+func (a *Agent) podInboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture.Conn, error) {
+	base, err := a.peerAgentURL(ctx, p.Spec.NodeName)
 	if err != nil {
 		return nil, err
 	}

@@ -61,7 +61,7 @@ percentiles there.
 | `nvsnap_restore_outcomes_total` | `method`, `outcome`, `reason`, `gpu`, `ranks` | `restored`, `failed`, `not-run` (could not run; pods replaced), `gpu-fault` (failed on a faulty GPU; not counted against the capture) |
 | `nvsnap_restore_fetches_total`, `nvsnap_restore_fetch_seconds` | `source`, `result` | A checkpoint fetched to a node, by `source`: `rails`, `peer`, `fsstore`, `volume`, `unknown` |
 | `nvsnap_capture_phase_seconds` | `method`, `phase`, `gpu`, `ranks` | Per rank: `dump`, `snapshot`, `rank`. Per instance: `group`, `verify` (capture start to its restore serving) |
-| `nvsnap_capture_outcomes_total` | `method`, `outcome`, `reason`, `gpu`, `ranks` | `captured`, `verified` (reason `readiness-only` when the edge has no OpenAI-compatible API to send requests to), `unverified`, `abandoned` (namespace gone before verification), `failed`, `refused`, `gpushare-failed` |
+| `nvsnap_capture_outcomes_total` | `method`, `outcome`, `reason`, `gpu`, `ranks` | `captured`, `verified` (reason `readiness-only`, `auth` or `no-generating-model` when the edge could not be asked, [Verify](../design/NAMESPACE-CAPTURE-V2.md#verify)), `unverified`, `abandoned` (namespace gone before verification), `failed`, `refused`, `gpushare-failed` |
 | `nvsnap_capture_bytes` | `method`, `part`, `gpu` | Capture size by `part`: `gpu`, `rootfs`, `memory`, `cachedir` |
 | `nvsnap_teardown_outcomes_total`, `nvsnap_teardown_seconds` | `outcome`, `gpu`, `ranks` | A deleted restored rank: `released` (every rank exited first) or `deadline` (killed at its grace period) |
 | `nvsnap_capture_records` | `state`, `bundle` | Records by state and capturing release (inventory leader only; read with `max`) |

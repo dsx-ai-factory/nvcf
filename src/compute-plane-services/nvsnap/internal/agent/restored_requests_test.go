@@ -24,6 +24,15 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
+// verifyBy is how the fixture's restore was found serving ("" not yet).
+func verifiedBy(c *criuAutoRestorer) string {
+	v, ok := c.servedRestores.Load("served|k1|kimi-0/engine,kimi-1/engine")
+	if !ok {
+		return ""
+	}
+	return v.(serveVerdict).by
+}
+
 // fastVerify shortens the waits between attempts and the least time an
 // agent tries, for the test.
 func fastVerify(t *testing.T) {
@@ -114,8 +123,8 @@ func TestConsiderVerify_ServingVerifiesAtOnce(t *testing.T) {
 	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d["verifiedAt"] == "" {
 		t.Fatalf("record = %v, want the capture verified", d)
 	}
-	if v, _ := c.servedRestores.Load("served|k1|kimi-0/engine,kimi-1/engine"); v != verifiedByRequests {
-		t.Errorf("verified by %v, want %s", v, verifiedByRequests)
+	if by := verifiedBy(c); by != verifiedByRequests {
+		t.Errorf("verified by %q, want %s", by, verifiedByRequests)
 	}
 	// Two edge pods (the edge unknown: every pod), each sent the batch.
 	f.mu.Lock()
@@ -280,8 +289,8 @@ func TestConsiderVerify_NoOpenAIAPIFallsBackToReadiness(t *testing.T) {
 	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
 		t.Fatalf("record = %v, want it verified by readiness", d)
 	}
-	if v, _ := c.servedRestores.Load("served|k1|kimi-0/engine,kimi-1/engine"); v != verifiedByReadiness {
-		t.Errorf("verified by %v, want %s", v, verifiedByReadiness)
+	if by := verifiedBy(c); by != readinessNoAPI {
+		t.Errorf("verified by %q, want %s", by, readinessNoAPI)
 	}
 }
 
@@ -369,7 +378,7 @@ func TestAPIPorts(t *testing.T) {
 			StartupProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 				Host: "10.0.0.1", Port: intstr.FromInt32(7000)}}}},
 	}}}
-	want := []apiPort{{8787, portHTTPProbe}, {9001, portOther}, {9000, portOther}}
+	want := []int{8787, 9001, 9000}
 	if got := apiPorts(p); !reflect.DeepEqual(got, want) {
 		t.Errorf("apiPorts = %v, want %v", got, want)
 	}

@@ -326,6 +326,7 @@ go_test(
         "restore_v2_test.go",
         "restored_condition_test.go",
         "restored_requests_int12_test.go",
+        "restored_requests_review_test.go",
         "restored_requests_test.go",
         "restored_root_test.go",
         "restored_stacks_test.go",
