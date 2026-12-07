@@ -440,9 +440,10 @@ NCCL's.
   `ibv_create_srq`) keeps the system's verbs, and so does the library's own
   dlopen of them. A global load would hand its verbs to every library loaded
   after it, so it is left alone too.
-- When the library cannot be loaded, the call goes on as NCCL made it: NCCL
-  runs on the system's verbs and `quiesce` refuses the capture, as without
-  the redirect.
+- When the library cannot be loaded, or the real verbs cannot be loaded from
+  the library's own search path (a copy only NCCL's `RUNPATH` finds), the call
+  goes on as NCCL made it: NCCL runs on the system's verbs and `quiesce`
+  refuses the capture, as without the redirect.
 - Every other dlopen goes on to glibc's as a tail call, so glibc still
   searches its caller's `RUNPATH` (`scripts/check-gpushare-tailcall.sh`).
 - A library linked against `libibverbs` (`DT_NEEDED`: UCX's `libuct_ib`, an

@@ -66,31 +66,33 @@ static void logf_(const char *fmt, ...)
 
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
-static void *(*real_dlsym)(void *, const char *);
+typedef void *(*dlsym_fn)(void *, const char *);
+static dlsym_fn real_dlsym_fn;
 
-/* glibc's dlsym (ours is exported over it), set before any caller uses
- * real_dlsym. No lock and no pthread_once: a caller that waited on another
+/* glibc's dlsym (ours is exported over it), read atomically by every
+ * caller. No lock and no pthread_once: a caller that waited on another
  * thread's lookup could deadlock, since dlvsym takes the loader lock, which
- * a constructor calling our dlsym already holds. Racing callers each look
- * it up and store the same address. Each attempt goes to a local, so no
- * thread ever reads a NULL that a later attempt replaces (glibc before
- * 2.34 has no GLIBC_2.34 dlsym). */
-static void init_real_dlsym(void)
+ * a constructor calling our dlsym already holds. Racing first callers each
+ * look it up and store the same address. Each attempt goes to a local and
+ * only the one found is stored, so no caller ever gets a NULL that a later
+ * attempt replaces (glibc before 2.34 has no GLIBC_2.34 dlsym). */
+static dlsym_fn real_dlsym(void)
 {
-    if (__atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE)) return;
-    void *(*f)(void *, const char *) = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-    if (!f) f = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");  /* x86_64 */
-    if (!f) f = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");   /* aarch64 */
-    if (f) __atomic_store_n(&real_dlsym, f, __ATOMIC_RELEASE);
+    dlsym_fn f = __atomic_load_n(&real_dlsym_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (!f) f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");  /* x86_64 */
+    if (!f) f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");   /* aarch64 */
+    if (f) __atomic_store_n(&real_dlsym_fn, f, __ATOMIC_RELEASE);
+    return f;
 }
 
 static void *cuda_sym(const char *name)
 {
     static void *lib;
-    init_real_dlsym();
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY);
-    return lib ? real_dlsym(lib, name) : NULL;
+    return lib ? real_dlsym()(lib, name) : NULL;
 }
 
 #define STR_(x) #x
@@ -180,8 +182,7 @@ int ioctl(int fd, unsigned long req, ...)
     va_end(ap);
     if (fd == -1 && import_ev >= 0 && ((req >> 8) & 0xff) == 'F') fd = import_ev;
     if (!real_ioctl) {
-        init_real_dlsym();
-        real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym(RTLD_NEXT, "ioctl");
+        real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym()(RTLD_NEXT, "ioctl");
     }
     int r = real_ioctl(fd, req, arg);
     if (r || !arg) return r;
@@ -247,8 +248,7 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
 {
     static int (*real)(struct pollfd *, nfds_t, int);
     if (!real) {
-        init_real_dlsym();
-        real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym(RTLD_NEXT, "poll");
+        real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym()(RTLD_NEXT, "poll");
     }
     int s = stand_in(fds, n), r = real(fds, n, timeout);
     if (s) fds[0].fd = -1;
@@ -259,8 +259,7 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
 {
     static int (*real)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
     if (!real) {
-        init_real_dlsym();
-        real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym(RTLD_NEXT, "ppoll");
+        real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym()(RTLD_NEXT, "ppoll");
     }
     int s = stand_in(fds, n), r = real(fds, n, ts, mask);
     if (s) fds[0].fd = -1;
@@ -1313,23 +1312,22 @@ static void ibv_unfence(void)
 static int ibv_devices(void)
 {
     if (!ibv.count) {
-        init_real_dlsym();  /* a pause can come first */
         void *h = dlopen("libnvsnap_ibv.so", RTLD_NOW | RTLD_NOLOAD);
         if (!h) return 0;
-        *(void **)&ibv.fence = real_dlsym(h, "nvsnap_ibv_fence");
-        *(void **)&ibv.suspend = real_dlsym(h, "nvsnap_ibv_suspend");
-        *(void **)&ibv.restore = real_dlsym(h, "nvsnap_ibv_restore");
-        *(void **)&ibv.map = real_dlsym(h, "nvsnap_ibv_map");
-        *(void **)&ibv.connect = real_dlsym(h, "nvsnap_ibv_connect");
-        *(void **)&ibv.open = real_dlsym(h, "nvsnap_ibv_open");
+        *(void **)&ibv.fence = real_dlsym()(h, "nvsnap_ibv_fence");
+        *(void **)&ibv.suspend = real_dlsym()(h, "nvsnap_ibv_suspend");
+        *(void **)&ibv.restore = real_dlsym()(h, "nvsnap_ibv_restore");
+        *(void **)&ibv.map = real_dlsym()(h, "nvsnap_ibv_map");
+        *(void **)&ibv.connect = real_dlsym()(h, "nvsnap_ibv_connect");
+        *(void **)&ibv.open = real_dlsym()(h, "nvsnap_ibv_open");
         if (!ibv.fence || !ibv.suspend || !ibv.restore || !ibv.map || !ibv.connect || !ibv.open) return 0;
         /* Optional: without it, the pause checks count NCCL's files too. */
-        *(void **)&ibv.fds = real_dlsym(h, "nvsnap_ibv_fds");
+        *(void **)&ibv.fds = real_dlsym()(h, "nvsnap_ibv_fds");
         /* Optional: without it, a refused release is not known to have
          * come after the fence (an older library reopens NCCL's calls). */
-        *(void **)&ibv.doomed = real_dlsym(h, "nvsnap_ibv_doomed");
-        *(void **)&ibv.doom_if_fenced = real_dlsym(h, "nvsnap_ibv_doom_if_fenced");
-        *(void **)&ibv.count = real_dlsym(h, "nvsnap_ibv_count");
+        *(void **)&ibv.doomed = real_dlsym()(h, "nvsnap_ibv_doomed");
+        *(void **)&ibv.doom_if_fenced = real_dlsym()(h, "nvsnap_ibv_doom_if_fenced");
+        *(void **)&ibv.count = real_dlsym()(h, "nvsnap_ibv_count");
         if (!ibv.count) return 0;
     }
     return ibv.count();
@@ -3105,9 +3103,8 @@ static void *ucx_sym(const char *stem, const char *name)
 {
     struct ucx_find f = { stem, "" };
     void *h, *p;
-    init_real_dlsym();
     if (!dl_iterate_phdr(ucx_find_cb, &f) || !(h = dlopen(f.path, RTLD_LAZY | RTLD_NOLOAD))) return NULL;
-    p = real_dlsym(h, name);
+    p = real_dlsym()(h, name);
     dlclose(h);
     return p;
 }
@@ -4780,15 +4777,15 @@ EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, c
  * and an interposer after this library wants the driver's. */
 void *dlsym(void *handle, const char *name)
 {
-    init_real_dlsym();
+    dlsym_fn next = real_dlsym();
     if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') {
-        void *real = real_dlsym(handle, name);
+        void *real = next(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
-    return real_dlsym(handle, name);
+    return next(handle, name);
 }
 
 /* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
@@ -4822,10 +4819,8 @@ static dlopen_fn real_dlopen(void)
     f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
-    if (!f) {
-        init_real_dlsym();
-        f = (dlopen_fn)real_dlsym(RTLD_NEXT, "dlopen");
-    }
+    dlsym_fn d = f ? NULL : real_dlsym();
+    if (d) f = (dlopen_fn)d(RTLD_NEXT, "dlopen");
     if (f) __atomic_store_n(&real_dlopen_fn, f, __ATOMIC_RELEASE);
     return f;
 }
@@ -4836,9 +4831,8 @@ static int nccl_code(const void *addr)
 {
     Dl_info ci, si;
     struct link_map *lm = NULL;
-    init_real_dlsym();
     if (!dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return 0;
-    void *s = real_dlsym(lm, "ncclGetVersion");
+    void *s = real_dlsym()(lm, "ncclGetVersion");
     return s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase;
 }
 
@@ -4854,10 +4848,21 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
     const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
     if (!base || strcmp(base + 1, "libnvsnap_ibv.so") || !nccl_code(caller)) return NULL;
     dlopen_fn next = real_dlopen();
-    void *h = next ? next(lib, mode) : NULL;
+    if (!next) return NULL;
+    /* libnvsnap_ibv loads the real verbs from its own search path (no
+     * RUNPATH; nvsnap_ibv.c load_real), which may miss a copy only NCCL's
+     * RUNPATH finds. Load them from the same path first; NCCL would load
+     * them anyway, so the reference is kept. */
+    const char *real = getenv("NVSNAP_IBV_REAL_LIB");
+    if (!real || !*real) real = "libibverbs.so.1";
+    if (!next(real, RTLD_NOW | RTLD_LOCAL)) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
+              dlerror());
+        return NULL;
+    }
+    void *h = next(lib, mode);
     if (h) logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
-    else logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib,
-               next ? dlerror() : "no dlopen");
+    else logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
     return h;
 }
 

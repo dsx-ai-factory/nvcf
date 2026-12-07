@@ -26,6 +26,8 @@ loads its verbs as NCCL 2.29 does and opens a device. The test checks that
     global load;
   * a library that is not NCCL (TensorPipe-like) loading libibverbs.so.1
     keeps the system's;
+  * NCCL keeps its own load when only its RUNPATH finds the system's
+    verbs, which libnvsnap_ibv could not load;
   * every other dlopen still searches its caller's RUNPATH (the library
     hands the call on as a tail call).
 
@@ -81,9 +83,11 @@ void *ibv_open_device(void *dev)
 {
     char p[512];
     (void)dev;
-    void *h = dlopen("libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
+    const char *rl = getenv("NVSNAP_IBV_REAL_LIB");
+    void *h = dlopen(rl && *rl ? rl : "libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
     const char *(*name)(void) = h ? (const char *(*)(void))dlsym(h, "fake_name") : NULL;
     real = name ? name() : "none";
+    if (!h) return NULL;  /* no real verbs: no device, as load_real */
     snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
     fd = open(p, O_RDWR | O_CLOEXEC);
     return fd < 0 ? NULL : &fd;
@@ -228,9 +232,15 @@ class IbverbsDlopen(unittest.TestCase):
         cc(*so, "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" + write("system.map", SYSTEM_MAP),
            "-o", os.path.join(t, "sys", "libibverbs.so.1"), write("system.c", SYSTEM))
         os.symlink("libibverbs.so.1", os.path.join(t, "sys", "libibverbs.so"))
+        # A name for the real verbs that only the sys directory has.
+        os.symlink("libibverbs.so.1", os.path.join(t, "sys", "libibverbs-test.so.1"))
         cc(*so, "-Wl,-soname,libnvsnap_ibv.so", "-Wl,--version-script=" + write("nvsnap_ibv.map", NVSNAP_IBV_MAP),
            "-o", os.path.join(t, "lib", "libnvsnap_ibv.so"), write("nvsnap_ibv.c", NVSNAP_IBV), "-ldl")
         cc(*so, "-o", os.path.join(t, "libnccl.so.2"), write("nccl.c", NCCL), "-ldl")
+        # An NCCL whose RUNPATH alone finds the system's verbs.
+        os.mkdir(os.path.join(t, "rpnccl"))
+        cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "sys"), "-o",
+           os.path.join(t, "rpnccl", "libnccl.so.2"), os.path.join(t, "nccl.c"), "-ldl")
         cc(*so, "-o", os.path.join(t, "libother.so"), write("other.c", OTHER), "-ldl")
         cc(*so, "-o", os.path.join(t, "rp", "libdep.so"), write("dep.c", "int dep;\n"))
         cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "rp"), "-o", os.path.join(t, "librunpath.so"),
@@ -312,6 +322,19 @@ class IbverbsDlopen(unittest.TestCase):
             out, err = self.app(lib, **env)
             self.assertEqual(out, base, "%s %s: %s %s" % (lib, env, out, err))
             self.assertNotIn("NCCL's dlopen", err)
+
+    def test_verbs_only_nccls_runpath_finds_are_kept(self):
+        # libnvsnap_ibv could not load them from its own search path: NCCL
+        # must keep its own load, which still finds them. The real verbs go
+        # by a name only the sys directory has (NVSNAP_IBV_REAL_LIB, which
+        # load_real honours), so a system libibverbs cannot stand in.
+        t = self.tmp
+        out, err = self.run_prog([os.path.join(t, "app"), os.path.join(t, "rpnccl", "libnccl.so.2"),
+                                  os.path.join(t, "libother.so"), os.path.join(t, "librunpath.so")],
+                                 self.ours, True, LD_LIBRARY_PATH=t, NVSNAP_IBV_REAL_LIB="libibverbs-test.so.1")
+        self.assertEqual((out["nccl"], out["opened"]), ("system", "1"),
+                         "NCCL lost the verbs only its RUNPATH finds: %s %s" % (out, err))
+        self.assertIn("cannot load the real verbs", err)
 
     def test_other_users_of_verbs_keep_the_systems(self):
         out, _ = self.app(self.ours)
