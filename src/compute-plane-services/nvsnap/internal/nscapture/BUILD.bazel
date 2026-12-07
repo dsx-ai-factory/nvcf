@@ -22,6 +22,7 @@ go_library(
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture",
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/capturehold",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
@@ -46,6 +47,7 @@ go_test(
         "fixtures_test.go",
         "hold_test.go",
         "nscapture_test.go",
+        "release_test.go",
         "restore_test.go",
         "scale_test.go",
         "session_test.go",
@@ -53,6 +55,7 @@ go_test(
     ],
     embed = [":nscapture"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/capturehold",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/resource",

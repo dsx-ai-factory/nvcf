@@ -22,6 +22,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 )
 
 // MemberResult is one member's checkpoint.
@@ -125,6 +127,9 @@ type CaptureResult struct {
 	// ReleaseErr is set when the worker holds of a decided namespace
 	// could not all be cleared: the decision is to be made again.
 	ReleaseErr string
+	// stopped: the attempt stopped the members (dumped them); they are
+	// deleted, not released into service.
+	stopped bool
 }
 
 // Capturer captures namespaces.
@@ -167,7 +172,11 @@ func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
 
 // Attempt runs one capture attempt of namespace ns. Every decision (any
 // outcome but waiting, deferred, or another node's lead) clears the
-// namespace's worker holds: nothing will capture it now.
+// namespace's worker holds: nothing will capture it now. A decision that
+// leaves the members running (not applicable, skipped, refused, failed
+// before the stop) also releases every pod of the namespace still held by
+// its readiness gate (releaseHeld), whatever admission gated it as: the
+// edge, or every member while the edge was unknown.
 func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	res := c.attempt(ctx, ns)
 	switch res.Outcome {
@@ -176,8 +185,37 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 			res.ReleaseErr = err.Error()
 		}
+		if res.Outcome != CaptureCaptured && !res.stopped {
+			c.releaseHeld(context.WithoutCancel(ctx), ns, res)
+		}
 	}
 	return res
+}
+
+// releaseHeld releases into service every live pod of namespace ns that
+// its capture readiness gate still holds, after res decided the namespace
+// with its members running. A namespace that cannot be read is left: the
+// agent's hold limit releases its pods.
+func (c *Capturer) releaseHeld(ctx context.Context, ns string, res CaptureResult) {
+	_, pods, _, err := c.Engine.Read(ctx, ns)
+	if err != nil {
+		return
+	}
+	var held []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp == nil && !Terminal(p) && capturehold.Held(p) {
+			held = append(held, p)
+		}
+	}
+	if len(held) == 0 {
+		return
+	}
+	why := res.Outcome
+	if res.Detail != "" {
+		why += ": " + res.Detail
+	}
+	c.Engine.ReleaseEdge(ctx, held, "NotCaptured", why)
 }
 
 func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
@@ -329,6 +367,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.
 			c.Engine.DeleteMembers(context.WithoutCancel(ctx), Deletion{Record: key, Why: "the capture failed after it stopped the members: " + f.Error()}, plan.Pods())
+			res.stopped = true
 		} else {
 			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
 		}
@@ -379,6 +418,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// deleted, their replacements restore from the capture (or, with no
 	// session or an ordered start, start cold).
 	c.Engine.DeleteMembers(context.WithoutCancel(ctx), del, plan.Pods())
+	res.stopped = true
 	switch {
 	case err != nil:
 		res.Outcome, res.Detail = CaptureFailed, "captured, but not recorded: "+err.Error()

@@ -13,6 +13,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 )
 
 // fakeEngine is a CaptureEngine over an in-memory namespace: the pods a
@@ -218,8 +220,16 @@ func (e *fakeEngine) ReplacementsSince(ctx context.Context, ns string) (time.Tim
 	return sess.ReplacementsSince(), nil
 }
 
-func (e *fakeEngine) ReleaseEdge(_ context.Context, _ []*corev1.Pod, _, message string) {
+func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, message string) {
 	e.released = append(e.released, message)
+	// Settle each released pod's gate, as the agent does.
+	for _, p := range edge {
+		for i := range e.pods {
+			if e.pods[i].Name == p.Name && capturehold.HasGate(&e.pods[i]) && !capturehold.Settled(&e.pods[i]) {
+				e.pods[i].Status.Conditions = append(e.pods[i].Status.Conditions, corev1.PodCondition{Type: capturehold.Condition, Status: corev1.ConditionTrue})
+			}
+		}
+	}
 }
 
 func (e *fakeEngine) Sticky(key string) string { return key + "|bundle-1" }

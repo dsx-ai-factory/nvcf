@@ -128,7 +128,10 @@ resource name of each controller kind's `/scale`.
   the pod. Every decision clears the annotation on every pod of the
   namespace (`Capturer.Attempt`, `nsEngine.ReleaseWorkers`): captured,
   refused, failed, skipped (a capture exists) or not applicable; a release
-  that fails is decided again. If nvsnap stops, the hold ends at most
+  that fails is decided again. A decision that leaves the members running
+  (not applicable, skipped, refused, failed before the stop) also releases
+  every pod the edge readiness gate still holds (`Capturer.releaseHeld`),
+  whatever admission gated it as. If nvsnap stops, the hold ends at most
   5 min after the last renewal.
 - **Coming up.** Nothing is decided while a function namespace comes up:
   while any controller of the configured kinds wants more pods than it
