@@ -68,8 +68,9 @@ volume, so every step survives a restart.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
    never submitted again under that id. A job whose status cannot be read or
-   is not one the core knows, past the max job age, is kept as stranded and
-   polled less often; a job the backend has no record of is kept as stranded
+   is not one the core knows, or that is still pending while the pending job
+   limit is off, past the max job age, is kept as stranded and polled less
+   often; a job the backend has no record of is kept as stranded
    at once. A job that failed in a way that may still have landed (class
    `uncertain`, such as an upload the destination could not confirm), or
    that stayed pending past the pending job limit, has its work sent again
@@ -91,11 +92,21 @@ volume, so every step survives a restart.
    restart under a backend that exports, that source is prepared and sent
    again. A cleanup round reads the spool's highest index once per segment
    family, not once per deletion.
-7. Shutdown: on SIGTERM the uploader lets work in progress finish, scans
-   the spool one last time so a segment that closed after the last scan is
-   not left behind, submits what is prepared, polls once more, and releases
-   the spool, all within the drain timeout. What is left stays in
-   the journal for the next start.
+7. Shutdown: on SIGTERM the uploader turns not ready and lets work in
+   progress finish. The frontend keeps serving, and writing segments, for a
+   while after the pod starts to stop, so the uploader keeps reading and
+   submitting each segment that closes, and sending again what is due,
+   every second, until the minimum wait has passed since SIGTERM and the
+   active segments have not changed for the quiet window. A pause in
+   traffic during the minimum wait does not end it. Polling and the spool
+   check keep their intervals meanwhile. It stops waiting one quiet window
+   before the drain timeout, stops any submit or poll still running then,
+   and starts no new scan after it, keeping that time for the final pass. The final pass scans the
+   spool one last time, submits what is prepared and what is due again,
+   polls once more, and releases the spool, all within the drain timeout. What is left stays in the journal for the next
+   start. The log line `drain stopped waiting for the spool to go quiet`
+   says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
+   in progress used up the drain timeout.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
    or upload never delays it, the uploader measures the spool, updates the
    spool gauges, and deletes quarantine entries older than 7 days, then the
@@ -108,8 +119,12 @@ volume, so every step survives a restart.
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
    segments that are in no batch. A segment that every other destination
-   confirmed while one destination is held is a candidate too: that
-   destination gives it up, and only that destination loses it. Between the two watermarks nothing is
+   confirmed while one destination is held, or since its hold ended with
+   no job in it confirmed, is a candidate too: that destination stops
+   retrying it without a confirmation, and only that destination can miss it.
+   On a backend that is safe to resubmit to, a submit whose outcome was
+   uncertain is only retried, so that destination may already have the
+   segment. Between the two watermarks nothing is
    deleted, so deletion is a backstop for a nearly full spool. A segment in
    a batch that may have been sent, and the active segment, are never
    deleted. Preparing pauses while the spool is above the high watermark,
@@ -144,7 +159,9 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. With several destinations, each one correlates
+batch is split to find it. A call the uploader stopped itself, such as a
+create the shutdown drain cut off, follows the configured retry or
+retention policy but never counts toward a segment's quarantine. With several destinations, each one correlates
 its own faults: when only one destination fails alike on several segments,
 only that destination is held, the others keep sending, and its backlog is
 sent once it recovers; a source is deleted when every destination has
@@ -199,7 +216,7 @@ Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
 - `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
-- `segments_given_up` (`destination`): segments a held destination gave up to free the spool after every other destination confirmed them; they never reach that destination, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
+- `segments_given_up` (`destination`): segments a held destination stopped retrying without a confirmation, to free the spool, after every other destination confirmed them; that destination may or may not have them, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
@@ -402,10 +419,24 @@ Optional, with defaults:
 - `REQUEST_TRACE_UPLOADER_DRAIN_TIMEOUT`: shutdown drain after SIGTERM;
   default `60s`, `0s` for none, at most `1h`. Set it to fit the pod's grace
   period.
+- `REQUEST_TRACE_UPLOADER_DRAIN_QUIET`: how long the active segments must
+  stay unchanged during the shutdown drain before the final pass; default
+  `10s`, or half the drain timeout when that is shorter. A value that is set
+  must be `0s`, which runs the final pass at once, or shorter than the drain
+  timeout.
+- `REQUEST_TRACE_UPLOADER_DRAIN_MIN_WAIT`: how long after SIGTERM the
+  shutdown drain keeps taking segments before a quiet spool may end it;
+  default `0s`. Set it to how long the frontend keeps writing after the pod
+  starts to stop, such as its preStop delay plus its graceful shutdown
+  window. A value above `0s` needs the quiet window above `0s`, and the
+  minimum wait plus the quiet window must fit within the drain timeout, or
+  startup fails.
 - `REQUEST_TRACE_UPLOADER_MAX_JOB_AGE`: how long a job that has an id may
-  stay unresolved, still pending or with a status that cannot be read or is
-  unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
-  stranded job is kept and polled less often.
+  stay unresolved, with a status that cannot be read or is unknown, before
+  it is reported stranded; default `6h`, from `1m` to `168h`. A stranded job
+  is kept and polled less often. A job still pending reaches the pending job
+  limit first and is handled there; only with that limit off is a pending
+  job stranded at the max job age.
 - `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
   before it is treated as a job that may have landed: its work is sent again
   once as a new job, counted in `submits_ambiguous`, and a job whose work was
