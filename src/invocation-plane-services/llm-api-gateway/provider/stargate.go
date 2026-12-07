@@ -191,9 +191,23 @@ func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return resp, nil
 }
 
-// redirectStatusError reports a redirect by status only, never by Location.
+// redirectError reports a refused redirect by status only, never by
+// Location. It matches errStargateRedirect, and carries the status so
+// recordUpstreamRequest can record it.
+type redirectError struct {
+	status int
+}
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("%s: status %d", errStargateRedirect, e.status)
+}
+
+func (e *redirectError) Unwrap() error {
+	return errStargateRedirect
+}
+
 func redirectStatusError(status int) error {
-	return fmt.Errorf("%w: status %d", errStargateRedirect, status)
+	return &redirectError{status: status}
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
@@ -320,6 +334,13 @@ func (p *StargateProvider) recordUpstreamRequest(
 	statusCode int,
 	err error,
 ) {
+	// A refused redirect leaves no response. Record its 3xx, not 0, so it
+	// does not look like a connection failure.
+	var redirect *redirectError
+	if statusCode == 0 && errors.As(err, &redirect) {
+		statusCode = redirect.status
+	}
+
 	result := "success"
 	if err != nil || statusCode >= http.StatusBadRequest || statusCode == 0 {
 		result = "error"

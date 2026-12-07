@@ -1720,6 +1720,7 @@ func TestStargateProviderRedirectErrorsOmitTheLocation(t *testing.T) {
 			}
 			logged := logs.String()
 			require.Contains(t, logged, "completed upstream request")
+			require.Contains(t, logged, fmt.Sprintf(`"upstream_status":"%d"`, tc.status))
 			for _, leaked := range []string{"redirect-secret", "redirect-token", "redirect-user", "198.51.100.9"} {
 				for op, err := range errs {
 					require.NotContains(t, err.Error(), leaked, op)
@@ -1841,6 +1842,76 @@ func TestStargateProviderDoRejectsRedirectStatusWithoutTransport(t *testing.T) {
 			require.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.status))
 			require.Nil(t, response, "Proxy must not relay a 3xx to the caller")
 			require.Equal(t, int32(1), stargateHits.Load())
+		})
+	}
+}
+
+func TestStargateProviderRecordsRefusedRedirectStatus(t *testing.T) {
+	t.Parallel()
+
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/elsewhere")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	for _, method := range []string{"complete", "stream", "proxy"} {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			reader := sdkmetric.NewManualReader()
+			meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() { _ = meterProvider.Shutdown(context.Background()) })
+			meter := meterProvider.Meter("refused-redirect")
+			p, err := NewStargateProvider(config.StargateConfig{URL: stargate.URL})
+			require.NoError(t, err)
+			p.upstreamRequestsTotal, err = meter.Int64Counter("upstream_requests")
+			require.NoError(t, err)
+			p.upstreamRequestDuration, err = meter.Float64Histogram("upstream_duration")
+			require.NoError(t, err)
+
+			request := &NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{Model: "model-a"}}
+			reqCtx := &requestctx.RequestContext{RequestID: "request-a", Model: "model-a"}
+			switch method {
+			case "complete":
+				_, err = p.Complete(context.Background(), reqCtx, request)
+			case "stream":
+				_, err = p.Stream(context.Background(), reqCtx, request)
+			case "proxy":
+				var response *ProxyResponse
+				response, err = p.Proxy(context.Background(), reqCtx, &ProxyRequest{Method: http.MethodPost, Path: "/v1/embeddings"})
+				if response != nil {
+					_ = response.Body.Close()
+				}
+			}
+			require.ErrorIs(t, err, errStargateRedirect)
+
+			var metrics metricdata.ResourceMetrics
+			require.NoError(t, reader.Collect(context.Background(), &metrics))
+			recorded := map[string][]attribute.Set{}
+			for _, scope := range metrics.ScopeMetrics {
+				for _, metric := range scope.Metrics {
+					switch data := metric.Data.(type) {
+					case metricdata.Sum[int64]:
+						for _, point := range data.DataPoints {
+							recorded[metric.Name] = append(recorded[metric.Name], point.Attributes)
+						}
+					case metricdata.Histogram[float64]:
+						for _, point := range data.DataPoints {
+							recorded[metric.Name] = append(recorded[metric.Name], point.Attributes)
+						}
+					}
+				}
+			}
+			for _, name := range []string{"upstream_requests", "upstream_duration"} {
+				require.Len(t, recorded[name], 1, name)
+				status, ok := recorded[name][0].Value(attribute.Key("status"))
+				require.True(t, ok, name)
+				require.Equal(t, "307", status.AsString(), name)
+				result, ok := recorded[name][0].Value(attribute.Key("result"))
+				require.True(t, ok, name)
+				require.Equal(t, "error", result.AsString(), name)
+			}
 		})
 	}
 }
