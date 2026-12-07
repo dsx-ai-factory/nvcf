@@ -246,10 +246,15 @@ func (r Record) Restorable(ns string) (bool, string) {
 // captured one read (a sidecar that sets its registration namespace from
 // one, say), and the restored member would register apart from its
 // instance. In the verify restore (ns is the record's source namespace),
-// a different value is drift too: the same controller recreates the same
-// pod there. Elsewhere a value may differ with the namespace.
-func IdentityDrift(rec Record, ns string, placeholders []*corev1.Pod) string {
+// a different value of an annotation in byValue (Config.IdentityValues) is
+// drift too: the same controller recreates the same pod there. Elsewhere a
+// value may differ with the namespace.
+func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*corev1.Pod) string {
 	verify := rec.State == StateVerifying && rec.SourceNamespace == ns
+	compared := map[string]bool{}
+	for _, k := range byValue {
+		compared[k] = true
+	}
 	for i, p := range placeholders {
 		if i >= len(rec.Identity) || p == nil {
 			continue
@@ -265,7 +270,7 @@ func IdentityDrift(rec Record, ns string, placeholders []*corev1.Pod) string {
 			switch {
 			case !ok:
 				return fmt.Sprintf("placeholder %s of slot %d lacks %s, which its captured member carried (%q): it would not start as the captured member did", p.Name, i, k, want)
-			case verify && got != want:
+			case verify && compared[k] && got != want:
 				return fmt.Sprintf("placeholder %s of slot %d has %s=%q, its captured member had %q", p.Name, i, k, got, want)
 			}
 		}

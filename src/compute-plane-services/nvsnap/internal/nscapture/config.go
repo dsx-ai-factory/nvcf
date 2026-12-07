@@ -67,12 +67,25 @@ type Config struct {
 	// recorded for each member at capture (Record.Identity), and required
 	// of its placeholder at restore (IdentityDrift).
 	IdentityAnnotations []string
+	// IdentityValues are the IdentityAnnotations whose value the verify
+	// restore requires unchanged (IdentityDrift); of the others only
+	// presence is required. A value belongs here only when it is a function
+	// of the pod's spec alone: nvsnap.io/admitted-config folds in the
+	// tenant, which admission reads from the API and, when the read fails,
+	// takes to be the namespace (the isolation-safe answer), so one failed
+	// read would fail a sound verify. Whether the configuration is the
+	// record's is the restore's trust check (cache-uri), not this one.
+	IdentityValues []string
 }
 
 // DefaultIdentityAnnotations are the admission-identity annotations the
 // webhook stamps (webhook.AdmittedConfigAnnotation,
 // webhook.ProcessConfigAnnotation).
 var DefaultIdentityAnnotations = []string{"nvsnap.io/admitted-config", "nvsnap.io/process-config"}
+
+// DefaultIdentityValues are the identity annotations compared by value:
+// nvsnap.io/process-config, a hash of the pod's spec.
+var DefaultIdentityValues = []string{"nvsnap.io/process-config"}
 
 // ExcludeRules are the pods a namespace runs that are not the function's
 // own: the platform's, or opted out. They are never held, frozen,
@@ -126,6 +139,7 @@ func DefaultConfig() Config {
 		RestoreTimeout:     60 * time.Minute,
 
 		IdentityAnnotations: DefaultIdentityAnnotations,
+		IdentityValues:      DefaultIdentityValues,
 	}
 }
 

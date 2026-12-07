@@ -35,7 +35,11 @@ func TestVerifyRestoreRefusesAPlaceholderWithoutItsAdmissionIdentity(t *testing.
 	}{
 		{"identity kept", func(*corev1.Pod) {}, OutcomeRestored},
 		{"admitted-config missing", func(p *corev1.Pod) { delete(p.Annotations, "nvsnap.io/admitted-config") }, OutcomeCold},
-		{"admitted-config differs", func(p *corev1.Pod) { p.Annotations["nvsnap.io/admitted-config"] = "cache://other" }, OutcomeCold},
+		{"process-config differs", func(p *corev1.Pod) { p.Annotations["nvsnap.io/process-config"] = "v1 main/args=2" }, OutcomeCold},
+		// Its value folds in the tenant, which admission reads from the
+		// API; a failed read takes the namespace. Presence is what is
+		// required of it.
+		{"admitted-config differs", func(p *corev1.Pod) { p.Annotations["nvsnap.io/admitted-config"] = "cache://other" }, OutcomeRestored},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -83,11 +87,11 @@ func TestIdentityDriftOutsideTheVerify(t *testing.T) {
 	rec := Record{State: StateComplete, Identity: []map[string]string{{"nvsnap.io/admitted-config": "cache://a"}}}
 	p := &corev1.Pod{}
 	p.Name, p.Annotations = "w-0", map[string]string{"nvsnap.io/admitted-config": "cache://b"}
-	if why := IdentityDrift(rec, "sr-b", []*corev1.Pod{p}); why != "" {
+	if why := IdentityDrift(rec, "sr-b", DefaultIdentityValues, []*corev1.Pod{p}); why != "" {
 		t.Fatalf("a differing value outside the verify: %s", why)
 	}
 	delete(p.Annotations, "nvsnap.io/admitted-config")
-	if why := IdentityDrift(rec, "sr-b", []*corev1.Pod{p}); !strings.Contains(why, "lacks nvsnap.io/admitted-config") {
+	if why := IdentityDrift(rec, "sr-b", DefaultIdentityValues, []*corev1.Pod{p}); !strings.Contains(why, "lacks nvsnap.io/admitted-config") {
 		t.Fatalf("a missing annotation: %q", why)
 	}
 }
