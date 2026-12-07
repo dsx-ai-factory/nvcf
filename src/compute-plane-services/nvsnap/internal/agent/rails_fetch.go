@@ -330,9 +330,18 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	cfg := a.config.Rails
 	log := a.log.WithField("checkpoint_id", checkpointID)
 
-	sources, size := a.railsSources(ctx, checkpointID, peers, log)
+	// Over pod NICs a source needs no rails pod, so every node listing the
+	// checkpoint may serve; the rails pods below take only nodes that can
+	// run one (railsNodeUsable), so one that cannot never takes a slot.
+	pod := railsPodFrom(ctx)
+	overPodNICs := cfg.podNICs() && pod != nil
+	var canServe func(context.Context, string) error
+	if !overPodNICs {
+		canServe = a.railsNodeUsable
+	}
+	sources, size := a.railsSources(ctx, checkpointID, peers, canServe, log)
 	if len(sources) == 0 {
-		return fmt.Errorf("%w: no other node lists %s", errRailsUnavailable, checkpointID)
+		return fmt.Errorf("%w: no other node lists %s and can serve it", errRailsUnavailable, checkpointID)
 	}
 	if size < cfg.minBytes() {
 		return fmt.Errorf("%w (%d bytes, minimum %d); the peers move it sooner", errRailsSmall, size, cfg.minBytes())
@@ -354,7 +363,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	// The restoring pod's own NICs, from pods of the checkpoint's scope on
 	// the source nodes (rails_netns.go). Without such a source, the rails
 	// pods below; without those, the next tier.
-	if pod := railsPodFrom(ctx); cfg.podNICs() && pod != nil {
+	if overPodNICs {
 		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, size, timeout, log); done {
 			return err
 		}
@@ -368,18 +377,14 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	if err := a.railsNodeUsable(ctx, a.config.NodeName); err != nil {
 		return fmt.Errorf("this node's rails pod: %w", err)
 	}
-	usable := sources[:0:0]
-	for _, node := range sources {
-		if err := a.railsNodeUsable(ctx, node); err != nil {
-			log.WithError(err).WithField("source_node", node).Info("rails: source node cannot run a rails pod; dropping that source")
-			continue
-		}
-		usable = append(usable, node)
+	if overPodNICs && cfg.resourceNICs() {
+		// The sources were picked for the pod NICs: pick them again among
+		// the nodes that can run a rails pod.
+		sources, _ = a.railsSources(ctx, checkpointID, peers, a.railsNodeUsable, log)
 	}
-	if len(usable) == 0 {
+	if len(sources) == 0 {
 		return fmt.Errorf("%w: no source node can run a rails pod", errRailsUnavailable)
 	}
-	sources = usable
 
 	// The claims cover the wait for the pods and the whole fetch: a source
 	// node's agent deletes its rails pod only once every claim has passed.
@@ -492,8 +497,10 @@ func (a *Agent) checkpointHostDir() string {
 // whose agent lists the checkpoint. A node running a fetch of its own is
 // taken only when no other node lists it: its one rails pod at a time is
 // busy, and serving would hold up its fetch. Among the rest, a node whose
-// serve pod is Ready comes first.
-func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []peerInfo, log *logrus.Entry) (sources []string, size int64) {
+// serve pod is Ready comes first. A node canServe refuses (non-nil) is
+// skipped and takes no source slot: the next candidate is tried.
+func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []peerInfo,
+	canServe func(context.Context, string) error, log *logrus.Entry) (sources []string, size int64) {
 	fetching, serving, err := a.railsNodeStates(ctx)
 	if err != nil {
 		log.WithError(err).Info("rails: cannot read the nodes' rails pods; taking the sources in catalog order")
@@ -539,6 +546,12 @@ func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []p
 	for _, p := range candidates {
 		if len(sources) == limit || (len(sources) > 0 && rank(p) == busy) {
 			break
+		}
+		if canServe != nil {
+			if err := canServe(ctx, p.NodeName); err != nil {
+				log.WithError(err).WithField("peer_node", p.NodeName).Info("rails: peer cannot run a rails pod; not a source")
+				continue
+			}
 		}
 		m, err := railsPeerManifest(ctx, p.AgentURL, checkpointID)
 		if err != nil {

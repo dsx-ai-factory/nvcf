@@ -1600,12 +1600,12 @@ func TestRailsSources_PrefersANodeWithATenantPod(t *testing.T) {
 	pod := nicWorker("decode", "receiver-node", 4, corev1.PodRunning)
 	ctx := withRailsPod(t.Context(), pod)
 	peers := []peerInfo{{NodeName: "node-plain", AgentURL: has}, {NodeName: "node-other", AgentURL: has}, {NodeName: "node-tenant", AgentURL: has}}
-	got, _ := a.railsSources(ctx, id, peers, a.log.WithField("t", "tenant"))
+	got, _ := a.railsSources(ctx, id, peers, nil, a.log.WithField("t", "tenant"))
 	if strings.Join(got, ",") != "node-tenant" {
 		t.Errorf("sources %v, want node-tenant", got)
 	}
 	// Without a restoring pod (not a pod-NIC fetch): catalog order.
-	got, _ = a.railsSources(t.Context(), id, peers, a.log.WithField("t", "plain"))
+	got, _ = a.railsSources(t.Context(), id, peers, nil, a.log.WithField("t", "plain"))
 	if strings.Join(got, ",") != "node-plain" {
 		t.Errorf("sources %v, want node-plain", got)
 	}
@@ -1659,7 +1659,7 @@ func TestRailsSources_BusyNodeStaysLastWithTenantRanking(t *testing.T) {
 	a.config.Rails.MaxSources = 2
 	ctx := withRailsPod(t.Context(), nicWorker("decode", "receiver-node", 4, corev1.PodRunning))
 	peers := []peerInfo{{NodeName: "node-busy", AgentURL: has}, {NodeName: "node-plain", AgentURL: has}}
-	got, _ := a.railsSources(ctx, id, peers, a.log.WithField("t", "busy"))
+	got, _ := a.railsSources(ctx, id, peers, nil, a.log.WithField("t", "busy"))
 	if strings.Join(got, ",") != "node-plain" {
 		t.Errorf("sources %v, want node-plain only", got)
 	}

@@ -256,3 +256,32 @@ func TestFetchOverRails_ResourceModeUsesARunningServePod(t *testing.T) {
 		t.Errorf("jobs %v, want one fetch from node-A's serve pod", jobs)
 	}
 }
+
+// With one source allowed, a node that lists the checkpoint but whose NICs
+// workers hold does not take the source slot: the next node that lists it
+// and has a NIC free serves the fetch.
+func TestFetchOverRails_NoFreeNICsSourceDoesNotTakeTheSlot(t *testing.T) {
+	peerURL, id, _ := newPeerAgent(t)
+	c := newRailsCluster(t,
+		nicNode("receiver-node", 4), nicNode("node-A", 4), nicNode("node-B", 4),
+		nicWorker("decode", "node-A", 4, corev1.PodRunning))
+	a, dir := railsAgent(t, "", c)
+	a.config.Rails = resourceRailsConfig()
+	a.config.Rails.MaxSources = 1
+	local := filepath.Join(dir, id)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c.fetchFn = func([]string) { _ = os.WriteFile(filepath.Join(local, "inventory.img"), []byte("inv"), 0o600) }
+	peers := []peerInfo{{NodeName: "node-A", AgentURL: peerURL}, {NodeName: "node-B", AgentURL: peerURL}}
+	if err := a.fetchOverRails(t.Context(), id, local, peers); err != nil {
+		t.Fatalf("fetch: %v; want it served by node-B", err)
+	}
+	got := c.createdNames()
+	if !slices.Contains(got, railsServePodName("node-B")) || slices.Contains(got, railsServePodName("node-A")) {
+		t.Errorf("created %v, want a serve pod on node-B and none on node-A", got)
+	}
+	if jobs := c.jobArgs(); len(jobs) != 1 {
+		t.Errorf("jobs %v, want one fetch", jobs)
+	}
+}
