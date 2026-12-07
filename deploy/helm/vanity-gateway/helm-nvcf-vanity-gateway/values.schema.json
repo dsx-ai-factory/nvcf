@@ -160,10 +160,24 @@
                   "$ref": "#/definitions/openAIRoutes"
                 },
                 "anthropicMessages": {
-                  "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "typesafeSystemOne": {
-                  "$ref": "#/definitions/openAIDecisionRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIDecisionRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "vanity": {
                   "$ref": "#/definitions/vanityRoutes"
@@ -559,6 +573,31 @@
           }
         }
       },
+      "allOf": [
+        {
+          "$comment": "The gateway replaces the function ID anywhere in the response, so overrideName needs an LLM model with a UUID functionID.",
+          "if": {
+            "properties": {
+              "overrideName": {
+                "minLength": 1
+              }
+            },
+            "required": [
+              "overrideName"
+            ]
+          },
+          "then": {
+            "properties": {
+              "functionID": {
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+              }
+            },
+            "required": [
+              "functionType"
+            ]
+          }
+        }
+      ],
       "additionalProperties": true
     },
     "openAIMultipartModelRoute": {
@@ -880,6 +919,17 @@
             }
           }
         ]
+      }
+    },
+    "routesWithoutOverrideName": {
+      "description": "Only openai sections hide the function ID in responses, so overrideName must be empty.",
+      "type": "object",
+      "additionalProperties": {
+        "properties": {
+          "overrideName": {
+            "maxLength": 0
+          }
+        }
       }
     },
     "openAINonStickyLLMModelRoute": {
