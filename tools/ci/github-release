@@ -33,11 +33,17 @@ RELEASE_RULES = [
 ]
 # The angular preset's header pattern has no `!`, so `feat(x)!: y` fails to
 # parse and releases nothing. Accept the marker and record it as a breaking
-# note, which is what the `breaking` rule above matches.
+# note, which is what the `breaking` rule above matches. Conventional Commits
+# also allows the hyphenated footer token, which the preset does not list.
+BREAKING_FOOTER_TOKENS = ["BREAKING CHANGE", "BREAKING-CHANGE"]
 COMMIT_PARSER_OPTS = {
     "headerPattern": r"^(\w*)(?:\((.*)\))?!?: (.*)$",
     "breakingHeaderPattern": r"^(\w*)(?:\((.*)\))?!: (.*)$",
+    "noteKeywords": BREAKING_FOOTER_TOKENS,
 }
+BREAKING_FOOTER_PATTERN = re.compile(
+    rf"^(?:{'|'.join(BREAKING_FOOTER_TOKENS)}):", flags=re.MULTILINE
+)
 VERSION_PLACEHOLDER = "${version}"
 UPSTREAM_VERSION_PLACEHOLDER = "${upstream_version}"
 INITIAL_RELEASE_VERSION = "0.1.0"
@@ -1560,20 +1566,20 @@ def semantic_release_changes(root, service, candidate):
 RELEASE_LEVEL_RANK = {None: 0, "patch": 1, "minor": 2, "major": 3}
 
 
-def release_level(subject):
-    """The release level of a commit subject under RELEASE_RULES.
+def release_level(subject, body=""):
+    """The release level of a commit under RELEASE_RULES.
 
     Returns None, "patch", "minor" or "major". Derived from RELEASE_RULES so it
     applies exactly the rules semantic-release is configured with: `feat` is a
     minor, `fix` and `perf` are patches, the other declared types release
-    nothing, and a `!` breaking marker is always a major. A subject that is not a
-    Conventional Commit releases nothing, the same as it would inside a service
-    directory.
+    nothing, and a `!` breaking marker or a `BREAKING CHANGE:` footer in `body`
+    is always a major. A subject that is not a Conventional Commit releases
+    nothing, the same as it would inside a service directory.
     """
     match = COMMIT_SUBJECT_PATTERN.match(subject)
     if not match:
         return None
-    if match.group("breaking"):
+    if match.group("breaking") or BREAKING_FOOTER_PATTERN.search(body):
         return "major"
     by_type = {rule["type"]: rule["release"] for rule in RELEASE_RULES if "type" in rule}
     return by_type.get(match.group("type").lower()) or None
@@ -1647,17 +1653,18 @@ def owned_paths_release_level(root, service, owned, since_tag, end="HEAD"):
         path = entry.get("path")
         if not path:
             raise SystemExit(f"{service['id']}: owned release path entry is missing a path")
+        # Bodies span lines, so records are separated by a control character.
         raw = run(
-            ["git", "log", "--format=%h %s", f"{since_tag}..{end}", "--", path],
+            ["git", "log", "--format=%x1e%h %s%n%b", f"{since_tag}..{end}", "--", path],
             cwd=root,
             capture=True,
         )
-        for line in raw.splitlines():
-            commit = line.strip()
-            if not commit:
+        for record in raw.split("\x1e"):
+            header, _, body = record.strip().partition("\n")
+            if not header:
                 continue
-            sha, _, subject = commit.partition(" ")
-            commit_level = release_level(subject)
+            sha, _, subject = header.partition(" ")
+            commit_level = release_level(subject, body)
             if commit_level is None and entry.get("packaged"):
                 commit_level = "patch"
             if commit_level is None:

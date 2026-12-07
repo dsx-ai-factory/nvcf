@@ -3473,6 +3473,10 @@ class MultiPathReleaseTest(unittest.TestCase):
         self.assertIsNone(level("docs: explain"))
         self.assertEqual(level("fix(nvca)!: break a thing"), "major")
         self.assertEqual(level("feat!: break a thing"), "major")
+        self.assertEqual(level("feat: a thing", "Body.\n\nBREAKING CHANGE: it breaks"), "major")
+        self.assertEqual(level("fix: a thing", "BREAKING-CHANGE: it breaks"), "major")
+        # The token only counts as a footer at the start of a line.
+        self.assertEqual(level("feat: a thing", "No BREAKING CHANGE: here"), "minor")
         # Not a Conventional Commit, so it releases nothing, the same as it
         # would inside a service directory.
         self.assertIsNone(level("Merge branch 'main' into topic"))
@@ -3505,6 +3509,25 @@ class MultiPathReleaseTest(unittest.TestCase):
             )
             self.assertEqual(level, "patch")
             self.assertEqual(len(reasons), 1)
+
+    def test_owned_path_breaking_footer_releases_a_major(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.init_multi_path_repo(root)
+            self.touch(
+                root,
+                f"{self.CHART_PATH}/values.yaml",
+                "feat(chart): change storage\n\nMoves keys.\n\nBREAKING CHANGE: drops the old table",
+            )
+            # A later multi-line commit must not bleed into the one above.
+            self.touch(root, f"{self.CHART_PATH}/values.yaml", "fix(chart): tidy\n\nSecond paragraph.")
+            level, reasons = self.github_release.owned_paths_release_level(
+                root, self.nvca_service(), self.owned(root),
+                "src/compute-plane-services/nvca/v3.12.1",
+            )
+            self.assertEqual(level, "major")
+            self.assertEqual(len(reasons), 2)
+            self.assertTrue(any(r.endswith("major: feat(chart): change storage") for r in reasons), reasons)
 
     def test_unpackaged_path_gets_no_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
