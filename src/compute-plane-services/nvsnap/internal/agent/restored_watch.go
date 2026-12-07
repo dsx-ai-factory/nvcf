@@ -192,12 +192,16 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		c.disposeFailedRestored(ctx, pod, ref, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": ref.checkpoint}))
 		return
 	}
-	if down, err := c.restoreWindingDown(ctx, pod, ref.group); err != nil || down {
-		c.a.log.WithError(err).WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group, "cause": cause.Error()}).
-			Info("CRIU restore: the restore is being taken down (a pod of it or its namespace is being deleted) or cannot be read; no failure is recorded")
-		return
-	}
+	// The GPUs first: a pod deleted after a GPU fault (an eviction) still
+	// has its fault named and kept off the capture's count.
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
+	if onFaultyGPU(cause) == nil {
+		if down, err := c.restoreWindingDown(ctx, pod, ref.group); err != nil || down {
+			c.a.log.WithError(err).WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group, "cause": cause.Error()}).
+				Info("CRIU restore: the restore is being taken down (a pod of it or its namespace is being deleted) or cannot be read; no failure is recorded")
+			return
+		}
+	}
 	if strings.HasPrefix(ref.group, nscapture.RecordKeyPrefix) {
 		c.endNamespaceRestore(ctx, pod, ref.group, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group}))
 		return

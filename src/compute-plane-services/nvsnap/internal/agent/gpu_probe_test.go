@@ -484,3 +484,26 @@ func TestLinkGPUDevices(t *testing.T) {
 		t.Errorf("made %v from a root without the driver's nodes", made)
 	}
 }
+
+// A rank that died on a faulty GPU while a peer of it is being deleted
+// (an eviction after the fault): the GPU is still probed and the fault
+// recorded, not a failure against the capture.
+func TestFailRestored_GPUFaultProbedWhileTakenDown(t *testing.T) {
+	ctx := context.Background()
+	c, kc, leader := verifyFixture(t, time.Now(), time.Now())
+	peer, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	peer.DeletionTimestamp = &now
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, peer, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	leader = onGPUs(c, leader, "ctr1", "GPU-a")
+	stubProbe(t, map[string]string{"GPU-a": "init CUDA_ERROR_UNKNOWN"})
+	c.failRestored(ctx, leader, restoredRef{container: "engine", group: "k1"}, errors.New("the engine died"))
+	if d := groupRecord(t, kc); d[groupGPUFaultsKey] != "1" || d["state"] == criuGroupStateRestoreFailed {
+		t.Errorf("record = %v, want the GPU fault recorded and the capture kept", d)
+	}
+}
