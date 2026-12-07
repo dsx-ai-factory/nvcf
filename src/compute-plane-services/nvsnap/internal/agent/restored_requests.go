@@ -85,6 +85,13 @@ const (
 // container's ports; a probe of another host, an HTTPS probe or a port
 // that does not resolve is left out.
 func apiPorts(p *corev1.Pod) []int {
+	ports, _ := apiPortsProbed(p)
+	return ports
+}
+
+// apiPortsProbed is apiPorts, and how many of them, first, a probe names
+// (the rest are only declared).
+func apiPortsProbed(p *corev1.Pod) ([]int, int) {
 	var out []int
 	seen := map[int]bool{}
 	add := func(port int) {
@@ -130,6 +137,7 @@ func apiPorts(p *corev1.Pod) []int {
 		}
 	}
 	stripped("tcp")
+	probed := len(out)
 	for i := range p.Spec.Containers {
 		for _, cp := range p.Spec.Containers[i].Ports {
 			if cp.Protocol == "" || cp.Protocol == corev1.ProtocolTCP {
@@ -137,7 +145,7 @@ func apiPorts(p *corev1.Pod) []int {
 			}
 		}
 	}
-	return out
+	return out, probed
 }
 
 // edgeVerdict is what one edge pod showed.
@@ -209,11 +217,11 @@ type edgeClient func(p *corev1.Pod) (*http.Client, func())
 // restored tells the pods the restore made. The clients of the pods that
 // served stay open for more batches; the caller releases them
 // (servingCheck.release).
-func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, batch int, restored func(*corev1.Pod) bool) servingCheck {
+func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, batch int, restored func(*corev1.Pod) bool, known bool) servingCheck {
 	out := servingCheck{readyOn: map[string][]string{}}
 	for _, p := range edge {
 		hc, release := clients(p)
-		v, why, use, n := checkEdgePod(ctx, hc, p, batch, restored != nil && restored(p))
+		v, why, use, n := checkEdgePod(ctx, hc, p, batch, restored != nil && restored(p), known)
 		out.requests += n
 		switch v {
 		case edgeServed:
@@ -243,9 +251,12 @@ func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, b
 // checkEdgePod finds the port pod p serves the OpenAI-compatible API on
 // and sends the batch through it. It returns the completions it sent. A
 // connection refused or reset is a failure from a pod the restore made
-// (restored), and busy from one it did not (a frontend restarting).
-func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int, restored bool) (edgeVerdict, string, edgeUse, int) {
-	ports := apiPorts(p)
+// (restored), and busy from one it did not (a frontend restarting). With
+// the edge unknown (known false: every restored pod is asked), one on a
+// port no probe names is no API there: a side channel the pod declares,
+// not an HTTP API.
+func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int, restored, known bool) (edgeVerdict, string, edgeUse, int) {
+	ports, probed := apiPortsProbed(p)
 	if len(ports) == 0 {
 		return edgeNoAPI, "", edgeUse{}, 0
 	}
@@ -254,12 +265,17 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 		return edgeFailed, fmt.Sprintf("edge pod %s has no pod IP", p.Name), edgeUse{}, 0
 	}
 	var empty, auth, failed, busy string
-	for _, port := range ports {
+	for i, port := range ports {
 		base := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
 		models, v, why := listModels(ctx, hc, base)
 		if v == edgeDown {
-			if v = edgeBusy; restored {
+			switch {
+			case !known && i >= probed:
+				v = edgeNoAPI
+			case restored:
 				v = edgeFailed
+			default:
+				v = edgeBusy
 			}
 		}
 		switch v {
@@ -304,8 +320,8 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 
 // listModels reads GET /v1/models at base: the model IDs (edgeServed,
 // maybe none, with the body quoted in why). Only a definite HTTP answer
-// says the port speaks no API (edgeNoAPI): 404 or 405, a body that is not
-// a model list, or a reply that is not HTTP. 401 or 403 is edgeAuth. 429,
+// says the port speaks no API (edgeNoAPI): 400, 404, 405 or 501, a body
+// that is not a model list, or a reply that is not HTTP. 401 or 403 is edgeAuth. 429,
 // 503 or no answer within the timeout is edgeBusy (a hung server does not
 // pass as one without an API); a connection refused or reset is edgeDown;
 // any other answer is edgeFailed.
@@ -329,7 +345,9 @@ func listModels(ctx context.Context, hc *http.Client, base string) ([]string, ed
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, verifyBodyMax))
 	_ = resp.Body.Close()
 	switch {
-	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed ||
+		resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusNotImplemented:
+		// No route for the path, or a server that does not implement it.
 		return nil, edgeNoAPI, ""
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, edgeAuth, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))

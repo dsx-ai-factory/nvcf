@@ -295,7 +295,7 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 		if !ask.reask {
 			before = c.sampleEngines(ctx, gpuPods)
 		}
-		r := checkServing(ctx, clients, edge, batch, func(p *corev1.Pod) bool { return slices.Contains(uids, p.UID) })
+		r := checkServing(ctx, clients, edge, batch, func(p *corev1.Pod) bool { return slices.Contains(uids, p.UID) }, known)
 		fields := logrus.Fields{"attempt": attempt, "edge": len(edge), "edgeKnown": known, "batch": batch, "requests": r.requests}
 		if ctx.Err() != nil {
 			r.release()

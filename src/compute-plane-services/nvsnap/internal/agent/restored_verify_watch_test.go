@@ -481,7 +481,7 @@ func TestCheckEdgePod_RealFrontendFixture(t *testing.T) {
 			// the frontend's probes would give.
 			q.Spec.Containers[0], q.Spec.Containers[1] = q.Spec.Containers[1], q.Spec.Containers[0]
 		}
-		v, why, use, n := checkEdgePod(context.Background(), hc, q, 2, false)
+		v, why, use, n := checkEdgePod(context.Background(), hc, q, 2, false, true)
 		if v != edgeServed || n != 2 || use.base != "http://127.0.0.1:8000" {
 			t.Errorf("order %v: verdict %v (%s), base %q, %d sent; want served through 8000", order, v, why, use.base, n)
 		}
@@ -678,4 +678,88 @@ func TestConsiderVerify_DefiniteFailuresStillFail(t *testing.T) {
 			t.Fatalf("record = %v, want a failed restore", d)
 		}
 	})
+}
+
+// Minor 1. GET /v1/models answering 400 or 501 is a port without the API,
+// like 404 or 405: verified by readiness, not failed.
+func TestConsiderVerify_Models400And501AreNoAPI(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusNotImplemented} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/health" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				http.Error(w, "unsupported", code)
+			})
+			c, kc, leader := verifyWith(t, h, time.Now().Add(-restoredReadyHeldFor-time.Minute))
+			considerOnce(c, leader, 10*time.Second)
+			if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
+				t.Fatalf("record = %v, want it verified by readiness", d)
+			}
+			if by := verifiedBy(c); by != readinessNoAPI {
+				t.Errorf("verified by %q, want %s", by, readinessNoAPI)
+			}
+		})
+	}
+}
+
+// resetListener accepts connections and resets each at once.
+func resetListener(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			_ = conn.Close()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// declareOnly makes the fixture's restored pods serve nothing on a probe
+// port, only declare port.
+func declareOnly(t *testing.T, kc *fake.Clientset, port int, probe bool) {
+	t.Helper()
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		p, _ := kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
+		e := &p.Spec.Containers[1]
+		e.ReadinessProbe = nil
+		e.Ports = []corev1.ContainerPort{{ContainerPort: int32(port)}}
+		if probe {
+			e.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt32(int32(port))}}}
+		}
+		if _, err := kc.CoreV1().Pods("fn").Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Minor 1. With the edge unknown every restored pod is asked; one that
+// resets the connection on a port it only declares (no probe names it:
+// a side channel, not an HTTP API) has no API there, and is verified by
+// readiness. On a probe's port the reset fails the restore.
+func TestConsiderVerify_ResetOnADeclaredPortIsNoAPI(t *testing.T) {
+	for _, probe := range []bool{false, true} {
+		c, kc, leader := verifyWith(t, serving(oneModel), time.Now().Add(-restoredReadyHeldFor-time.Minute))
+		declareOnly(t, kc, resetListener(t), probe)
+		considerOnce(c, leader, 10*time.Second)
+		d := groupRecord(t, kc)
+		switch {
+		case !probe && (d["state"] != criuGroupStateComplete || verifiedBy(c) != readinessNoAPI):
+			t.Errorf("declared port: record = %v, verified by %q; want readiness-only", d, verifiedBy(c))
+		case probe && d["state"] != criuGroupStateRestoreFailed:
+			t.Errorf("probe port: record = %v, want a failed restore", d)
+		}
+	}
 }

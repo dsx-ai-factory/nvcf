@@ -412,10 +412,12 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   number. The models path is the protocol's `/v1/models`; an engine's own
   setting that moves it (Dynamo's `DYN_HTTP_SVC_MODELS_PATH`) is not read, as
   nvsnap reads no engine's knobs.
-- **No API** is decided only on a definite HTTP answer: 404 or 405, a body
-  that is not a model list, or a reply that is not HTTP. A port that accepts
-  and never answers is busy, not one without an API; one that refuses or
-  resets is not serving.
+- **No API** is decided only on a definite HTTP answer: 400, 404, 405 or
+  501, a body that is not a model list, or a reply that is not HTTP. A port
+  that accepts and never answers is busy, not one without an API; one that
+  refuses or resets is not serving, except, with the edge unknown (every
+  restored pod asked), on a port the pod only declares and no probe names:
+  a side channel, not an HTTP API.
 - **From:** the edge pod's own network namespace when it runs on the
   deciding agent's node; else the namespace's NVCF worker pod on that node
   (the platform's own client of the edge); else a pod the restore made on
