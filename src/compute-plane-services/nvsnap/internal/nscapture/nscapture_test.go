@@ -554,6 +554,30 @@ func TestOrderedStartExcusesReplacements(t *testing.T) {
 	}
 }
 
+// A member created at or after nvsnap last deleted members of the
+// namespace replaces a deleted pod: a StatefulSet recreates it only once
+// the old pod is gone, after the rest are Ready. One created before that
+// deletion, or with none recorded, still counts.
+func TestOrderedStartExcusesMembersAfterDeletion(t *testing.T) {
+	c := DefaultConfig()
+	pods := shapes[0].pods("sr-a", "1") // etcd Ready at +10s
+	for i := range pods {
+		if pods[i].Name != "etcd-0" {
+			created(t0.Add(20 * time.Second))(&pods[i])
+		}
+	}
+	p, err := c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(5*time.Second))
+	if err != nil || p.OrderedStart {
+		t.Fatalf("created after the deletion: ordered %v %s (%v)", p != nil && p.OrderedStart, p.OrderedStartDetail, err)
+	}
+	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, time.Time{}); !p.OrderedStart {
+		t.Fatal("no deletion recorded excused the late members")
+	}
+	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(30*time.Second)); !p.OrderedStart {
+		t.Fatal("a deletion after the late members were created excused them")
+	}
+}
+
 // R8-H5: a container function's GPU pod carries the worker sidecar, which
 // the platform rule matches. A pod with a GPU container is never excluded:
 // excluding is about freezing, and the sidecar is frozen with its pod.

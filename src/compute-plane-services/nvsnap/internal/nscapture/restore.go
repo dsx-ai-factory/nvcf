@@ -161,10 +161,17 @@ func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec R
 	if err != nil {
 		return
 	}
+	marked := false
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key {
 			continue
+		}
+		if !marked {
+			// Before the first delete: what replaces them is created after
+			// (Sessions.MembersDeleted).
+			_ = d.Sessions.MembersDeleted(context.WithoutCancel(ctx), ns, rec.Key)
+			marked = true
 		}
 		_ = d.Engine.Delete(context.WithoutCancel(ctx), p)
 	}

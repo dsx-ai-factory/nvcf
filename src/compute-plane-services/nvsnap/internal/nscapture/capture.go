@@ -99,8 +99,13 @@ type CaptureEngine interface {
 	ServiceAddrs(ctx context.Context, plan *Plan) string
 	// ResetSession opens namespace ns's restore session for record key.
 	ResetSession(ctx context.Context, ns, key string) error
-	// DeleteMembers deletes the members' pods, each bound to its UID.
-	DeleteMembers(ctx context.Context, pods []*corev1.Pod)
+	// DeleteMembers deletes the members' pods of record key's capture,
+	// each bound to its UID, first recording the deletion on their
+	// namespace's session (Sessions.MembersDeleted).
+	DeleteMembers(ctx context.Context, key string, pods []*corev1.Pod)
+	// MembersDeletedAt is when nvsnap last deleted members of namespace
+	// ns (Session.MembersDeletedAt); zero for never.
+	MembersDeletedAt(ctx context.Context, ns string) (time.Time, error)
 	// ReleaseEdge lets the edge pods serve.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
 	// MarkCapturing marks the held edge pods as being captured, so that
@@ -208,7 +213,11 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
 	}
-	plan, err := c.Config.Plan(ns, nsLabels, pods, svcs)
+	deleted, err := c.Engine.MembersDeletedAt(ctx, ns)
+	if err != nil {
+		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace's restore session: " + err.Error()}
+	}
+	plan, err := c.Config.PlanAfter(ns, nsLabels, pods, svcs, deleted)
 	_, function := c.Config.Scope(nsLabels)
 	if function && (err == nil || errors.Is(err, ErrNotQualified)) {
 		// Nothing is decided while the namespace comes up: a GPU pod not
@@ -347,7 +356,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		if stopped {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.
-			c.Engine.DeleteMembers(context.WithoutCancel(ctx), plan.Pods())
+			c.Engine.DeleteMembers(context.WithoutCancel(ctx), key, plan.Pods())
 		} else {
 			c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", f.Error())
 		}
@@ -357,6 +366,16 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
 		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode,
 		UnusedVolumes: unusedVolumes(results)}
+	var ordered *Refusal
+	if plan.OrderedStart {
+		// Never restored, so never verified: committed failed, a terminal
+		// state, not verifying, which only a verify restore (or its
+		// namespace's removal) ends, and which would block the
+		// configuration's every later capture. A failed capture is tried
+		// again only under another node bundle (and within its attempts).
+		rec.State, rec.SourceNamespace = StateFailed, ""
+		ordered = refuse(ReasonOrderedStart, "captured, no restore offered: %s", plan.OrderedStartDetail)
+	}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}
@@ -370,7 +389,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		rec.Bundles = append(rec.Bundles, results[i].Bundle)
 		rec.GPU = append(rec.GPU, m.GPU)
 	}
-	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, nil)
+	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, ordered)
 	if err == nil && written && !plan.OrderedStart {
 		// Before the delete: the replacements are admitted against it.
 		err = c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key)
@@ -378,7 +397,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// Dumped without leave-running, the members are stopped for good:
 	// deleted, their replacements restore from the capture (or, with no
 	// session or an ordered start, start cold).
-	c.Engine.DeleteMembers(context.WithoutCancel(ctx), plan.Pods())
+	c.Engine.DeleteMembers(context.WithoutCancel(ctx), key, plan.Pods())
 	switch {
 	case err != nil:
 		res.Outcome, res.Detail = CaptureFailed, "captured, but not recorded: "+err.Error()

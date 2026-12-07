@@ -415,3 +415,37 @@ func TestSessionResetAndMark(t *testing.T) {
 		t.Fatal("no session")
 	}
 }
+
+// MembersDeleted keeps an open session as it is, adding when the members
+// were deleted; a namespace with none gets one, cold, so its replacements
+// start cold.
+func TestSessionMembersDeleted(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.s.MembersDeleted(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || !s.MembersDeletedAt.Equal(b.now) {
+		t.Fatalf("open session: %+v", s)
+	}
+	if err := b.s.MembersDeleted(ctx, "sr-b", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := b.s.Get(ctx, "sr-b")
+	if s == nil || s.State != SessionCold || s.Record != b.rec.Key || !s.MembersDeletedAt.Equal(b.now) {
+		t.Fatalf("no session: %+v", s)
+	}
+	if a, _ := b.s.Admit(ctx, submitted(shapes[0].pods("sr-b", "1")[0], "sr-b"), b.rec, nil); a.Restore {
+		t.Fatal("a replacement of members deleted with no session open was admitted to restore")
+	}
+	// A reset (the next capture) starts the session afresh.
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() {
+		t.Fatalf("reset kept the deletion: %+v", s)
+	}
+}

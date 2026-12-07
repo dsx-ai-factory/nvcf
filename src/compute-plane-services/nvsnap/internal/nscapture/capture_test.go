@@ -174,14 +174,79 @@ func TestCaptureOrderedStartIsCaptureOnly(t *testing.T) {
 	if res.Outcome != CaptureCaptured || !strings.Contains(res.Detail, "ordered-start") {
 		t.Fatalf("%+v", res)
 	}
-	if !b.eng.records[res.Key].OrderedStart || len(b.eng.resets) != 0 {
-		t.Fatalf("record %+v resets %v", b.eng.records[res.Key], b.eng.resets)
+	// Committed failed, a terminal state: never left verifying, which
+	// only a verify restore ends, and none is offered.
+	rec := b.eng.records[res.Key]
+	if !rec.OrderedStart || rec.State != StateFailed || rec.SourceNamespace != "" || len(b.eng.resets) != 0 {
+		t.Fatalf("record %+v resets %v", rec, b.eng.resets)
 	}
-	if s, _ := b.sessions.Get(context.Background(), "sr-a"); s != nil {
+	if len(b.eng.failures) != 1 || b.eng.failures[0].Reason != ReasonOrderedStart {
+		t.Fatalf("failures %v", b.eng.failures)
+	}
+	// No restore session is opened: the deletion leaves one cold, so the
+	// replacements start cold, and it says when the members were deleted.
+	if s, _ := b.sessions.Get(context.Background(), "sr-a"); s == nil || s.State != SessionCold || !s.MembersDeletedAt.Equal(b.now) {
 		t.Fatalf("session %+v", s)
 	}
 	if len(b.eng.deleted) != 3 {
 		t.Fatalf("deleted %v", b.eng.deleted)
+	}
+}
+
+// recreate puts back the shape's pods as their controllers recreate them
+// after nvsnap deleted them at at: etcd (a Deployment's pod would be the
+// same) at once and Ready 5s later; the StatefulSet's workers only once
+// their old pods have terminated, 15s on, after etcd became Ready.
+func recreate(b *captureBed, sh shape, ns string, at time.Time) {
+	pods := onNode(sh.pods(ns, "1"), "node-a")
+	for i := range pods {
+		p := &pods[i]
+		p.UID = p.UID + "-2"
+		if p.Name == "etcd-0" {
+			created(at.Add(time.Second))(p)
+			warmSince(at.Add(5*time.Second), true)(p)
+			continue
+		}
+		created(at.Add(15 * time.Second))(p)
+		warmSince(at.Add(3*time.Minute), true)(p)
+	}
+	b.eng.mu.Lock()
+	b.eng.pods = pods
+	b.eng.mu.Unlock()
+}
+
+// ct4, an SGLang disaggregated instance: its StatefulSet members, deleted
+// by nvsnap, came back seconds after its etcd and NATS were Ready, and
+// the next capture read that as an ordered start. A member created after
+// nvsnap's own deletion of the namespace's members replaces a deleted
+// pod: no ordered start.
+func TestCaptureAfterOwnDeletionIsNoOrderedStart(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured || b.eng.records[res.Key].OrderedStart {
+		t.Fatalf("first capture %+v", res)
+	}
+	deletedAt := b.now
+	recreate(b, shapes[0], "sr-a", deletedAt)
+	b.now = deletedAt.Add(time.Hour)
+	res = b.cap.Attempt(context.Background(), "sr-a")
+	rec := b.eng.records[res.Key]
+	if res.Outcome != CaptureCaptured || strings.Contains(res.Detail, "ordered-start") || rec.OrderedStart || rec.State != StateVerifying {
+		t.Fatalf("second capture %+v record %+v", res, rec)
+	}
+	if len(b.eng.resets) != 2 {
+		t.Fatalf("resets %v", b.eng.resets)
+	}
+
+	// Negative: the same pod set with no deletion by nvsnap before it is
+	// an ordered start, committed failed.
+	n := newCaptureBed(t, shapes[0], "sr-a")
+	recreate(n, shapes[0], "sr-a", t0)
+	n.now = t0.Add(time.Hour)
+	res = n.cap.Attempt(context.Background(), "sr-a")
+	rec = n.eng.records[res.Key]
+	if res.Outcome != CaptureCaptured || !strings.Contains(res.Detail, "ordered-start") || !rec.OrderedStart || rec.State != StateFailed {
+		t.Fatalf("no deletion: %+v record %+v", res, rec)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -79,6 +80,13 @@ var ErrNotQualified = errors.New("the namespace is not a function namespace with
 // restore into a slot; it returns ErrNotQualified for one it does not
 // apply to.
 func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, svcs []corev1.Service) (*Plan, error) {
+	return c.PlanAfter(ns, nsLabels, pods, svcs, time.Time{})
+}
+
+// PlanAfter is Plan for a namespace whose members nvsnap last deleted at
+// deleted (Session.MembersDeletedAt; zero for never): a member created at
+// or after it replaces a deleted pod (replacements).
+func (c Config) PlanAfter(ns string, nsLabels map[string]string, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time) (*Plan, error) {
 	ms := c.Members(pods)
 	scope, ok := c.Qualifies(nsLabels, ms)
 	if !ok {
@@ -113,7 +121,7 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 	}
 	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), pods, svcs)
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
-	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods))
+	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods, deleted))
 	for _, m := range p.Members {
 		if w := NamesNamespace(m.Pod, ns); w != "" {
 			p.NamesNamespace = m.Pod.Name + "/" + w
@@ -178,15 +186,31 @@ func DescribeSlots(slots []Slot) string {
 	return fmt.Sprintf("[%s]", strings.Join(parts, " "))
 }
 
-// replacements returns the members created to replace an earlier pod of
-// the same slot that the namespace still shows: one that failed or was
-// evicted, or is being deleted, created before the member. Each such pod
-// explains one member. A predecessor already gone (deleted; a StatefulSet
-// deletes it before it creates the replacement under the same name)
-// leaves no evidence, and its replacement still counts as an ordered
-// start.
-func (c Config) replacements(members []Member, pods []corev1.Pod) map[*corev1.Pod]bool {
+// replacements returns the members created to replace an earlier pod:
+//
+//   - every member created at or after deleted, when nvsnap last deleted
+//     members of the namespace (a capture's, or a cold restore's
+//     placeholders). Their controllers recreate them as each sees its pod
+//     gone: a Deployment at once, a StatefulSet only once the old pod has
+//     terminated, under the same name, so seconds after the rest are
+//     Ready. That lag is nvsnap's deletion, not the controller waiting
+//     for another member. An ordered start is read from a namespace's
+//     first pod set, before nvsnap deleted any of it, and its capture's
+//     record keeps it.
+//   - a member of the same slot as a pod the namespace still shows, one
+//     that failed or was evicted, or is being deleted, created before the
+//     member. Each such pod explains one member. A predecessor deleted by
+//     anything else and already gone leaves no evidence, and its
+//     replacement still counts as an ordered start.
+func (c Config) replacements(members []Member, pods []corev1.Pod, deleted time.Time) map[*corev1.Pod]bool {
 	out := map[*corev1.Pod]bool{}
+	if !deleted.IsZero() {
+		for _, m := range members {
+			if !m.Pod.CreationTimestamp.IsZero() && !m.Pod.CreationTimestamp.Time.Before(deleted) {
+				out[m.Pod] = true
+			}
+		}
+	}
 	for i := range pods {
 		q := &pods[i]
 		if !Terminal(q) && q.DeletionTimestamp == nil {

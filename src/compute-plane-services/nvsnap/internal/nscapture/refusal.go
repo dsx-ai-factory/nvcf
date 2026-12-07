@@ -43,6 +43,10 @@ const (
 	// ReasonRecordBusy: another capture of the same function version is
 	// writing the record.
 	ReasonRecordBusy = "record-busy"
+	// ReasonOrderedStart: a member was created only after another became
+	// Ready (OrderedStart). Not a refusal of the attempt: the namespace is
+	// captured, and its record committed failed with it, never restored.
+	ReasonOrderedStart = "ordered-start"
 )
 
 var reasonClass = map[string]Class{
@@ -59,6 +63,7 @@ var reasonClass = map[string]Class{
 
 	ReasonAgentsUnsettled: Transient,
 	ReasonRecordBusy:      Transient,
+	ReasonOrderedStart:    Structural,
 }
 
 // waits are the transient reasons that clear on their own while the

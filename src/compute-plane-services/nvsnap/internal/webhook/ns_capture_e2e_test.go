@@ -81,7 +81,17 @@ func (e *e2eEngine) ServiceAddrs(context.Context, *nscapture.Plan) string { retu
 func (e *e2eEngine) ResetSession(ctx context.Context, ns, key string) error {
 	return e.b.m.NamespaceCapture.Sessions.Reset(ctx, ns, key)
 }
-func (e *e2eEngine) DeleteMembers(_ context.Context, pods []*corev1.Pod) {
+func (e *e2eEngine) MembersDeletedAt(ctx context.Context, ns string) (time.Time, error) {
+	sess, err := e.b.m.NamespaceCapture.Sessions.Get(ctx, ns)
+	if err != nil || sess == nil {
+		return time.Time{}, err
+	}
+	return sess.MembersDeletedAt, nil
+}
+func (e *e2eEngine) DeleteMembers(ctx context.Context, key string, pods []*corev1.Pod) {
+	if len(pods) > 0 {
+		_ = e.b.m.NamespaceCapture.Sessions.MembersDeleted(ctx, pods[0].Namespace, key)
+	}
 	e.b.mu.Lock()
 	defer e.b.mu.Unlock()
 	e.deleted += len(pods)
