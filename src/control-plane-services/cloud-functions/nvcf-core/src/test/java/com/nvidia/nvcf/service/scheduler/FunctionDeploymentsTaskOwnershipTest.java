@@ -17,18 +17,19 @@
 package com.nvidia.nvcf.service.scheduler;
 
 import static com.nvidia.nvcf.persistence.function.entity.FunctionStatus.ACTIVE;
+import static com.nvidia.nvcf.persistence.function.entity.FunctionStatus.ERROR;
+import static com.nvidia.nvcf.persistence.function.entity.FunctionStatus.INACTIVE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
-import com.datastax.oss.driver.api.core.CqlSession;
-import com.datastax.oss.driver.api.core.cql.BoundStatement;
-import com.datastax.oss.driver.api.core.cql.PreparedStatement;
 import com.nvidia.nvcf.configuration.scheduler.FunctionDeploymentsTaskProperties;
+import com.nvidia.nvcf.persistence.function.FunctionsDeploymentRepository;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentKey;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
@@ -47,6 +48,7 @@ import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -80,7 +82,7 @@ class FunctionDeploymentsTaskOwnershipTest {
     private FunctionDeploymentService functionDeploymentService;
 
     @Mock
-    private CqlSession session;
+    private FunctionsDeploymentRepository deploymentRepository;
 
     private final List<FunctionDeploymentsTask> tasks = new ArrayList<>();
 
@@ -114,7 +116,9 @@ class FunctionDeploymentsTaskOwnershipTest {
     void shouldPassCurrentRegionToReconciliation() {
         var currentRegion = "us-west-2";
         var function = mock(FunctionEntity.class);
-        var deploymentContext = mock(FunctionDeploymentContext.class);
+        var deployment = deployment(UUID.randomUUID());
+        deployment.setShardId(42);
+        var deploymentContext = new FunctionDeploymentContext(deployment, List.of());
         var span = mock(Span.class);
         when(function.getFunctionStatus()).thenReturn(ACTIVE);
 
@@ -122,69 +126,115 @@ class FunctionDeploymentsTaskOwnershipTest {
 
         verify(functionDeploymentReconciliationService)
                 .reconcile(function, deploymentContext, currentRegion);
+        verify(deploymentRepository, never()).save(any(FunctionDeploymentEntity.class));
     }
 
     @Test
-    void shouldPopulateOnlyMissingShards() {
-        var missing = deployment(UUID.randomUUID());
-        var populated = deployment(UUID.randomUUID());
-        populated.setShardId(42);
-        var update = mock(PreparedStatement.class);
-        var bound = mock(BoundStatement.class);
-        var versionId = missing.getKey().getFunctionVersionId();
-        when(session.prepare("UPDATE functions_deployment_v2 SET shard_id = ? "
-                + "WHERE function_version_id = ?"))
-                .thenReturn(update);
-        when(update.bind(FunctionDeploymentEntity.shardId(versionId), versionId))
-                .thenReturn(bound);
+    void shouldPopulateMissingShardBeforeReconciliation() {
+        var deployment = deployment(UUID.randomUUID());
+        var context = new FunctionDeploymentContext(deployment, List.of());
+        var function = mock(FunctionEntity.class);
+        var span = mock(Span.class);
+        var versionId = deployment.getKey().getFunctionVersionId();
+        when(function.getFunctionStatus()).thenReturn(ACTIVE);
+        when(deploymentRepository.save(any(FunctionDeploymentEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
 
         var task = task("us-east-1");
-        task.populateMissingShards(List.of(missing, populated));
-        task.populateMissingShards(List.of(missing, populated));
+        task.handleFunctionDeployment(function, context, span);
 
-        assertThat(missing.getShardId()).isEqualTo(FunctionDeploymentEntity.shardId(versionId));
-        assertThat(populated.getShardId()).isEqualTo(42);
-        verify(session).execute(bound);
+        var updated = ArgumentCaptor.forClass(FunctionDeploymentContext.class);
+        verify(functionDeploymentReconciliationService)
+                .reconcile(eq(function), updated.capture(), eq("us-east-1"));
+        assertThat(updated.getValue().deployment().getShardId())
+                .isEqualTo(FunctionDeploymentEntity.shardId(versionId));
+        assertThat(updated.getValue().deployment()).isNotSameAs(deployment);
+        assertThat(deployment.getShardId()).isNull();
+        assertThat(updated.getValue().gpuSpecs()).isSameAs(context.gpuSpecs());
+        var saved = ArgumentCaptor.forClass(FunctionDeploymentEntity.class);
+        verify(deploymentRepository).save(saved.capture());
+        assertThat(saved.getValue()).isEqualTo(updated.getValue().deployment());
+        assertThat(saved.getValue().getKey()).isEqualTo(deployment.getKey());
+        assertThat(saved.getValue().getDeploymentId()).isEqualTo(deployment.getDeploymentId());
+        assertThat(saved.getValue().getFunctionId()).isEqualTo(deployment.getFunctionId());
+        assertThat(saved.getValue().getNcaId()).isEqualTo(deployment.getNcaId());
     }
 
     @Test
     void shouldSkipShardPopulationWhenDisabled() {
+        var context = new FunctionDeploymentContext(deployment(UUID.randomUUID()), List.of());
+        var function = mock(FunctionEntity.class);
+        when(function.getFunctionStatus()).thenReturn(ACTIVE);
         var task = task("us-east-1");
         ReflectionTestUtils.setField(task, "deploymentShardBackfillEnabled", false);
 
-        task.populateMissingShards(List.of(deployment(UUID.randomUUID())));
+        task.handleFunctionDeployment(function, context, mock(Span.class));
 
-        verify(session, never()).prepare(any(String.class));
+        verify(deploymentRepository, never()).save(any(FunctionDeploymentEntity.class));
+        verify(functionDeploymentReconciliationService)
+                .reconcile(function, context, "us-east-1");
+        assertThat(context.deployment().getShardId()).isNull();
     }
 
     @Test
-    void shouldContinuePopulatingAfterFailedWrite() {
-        var first = deployment(UUID.randomUUID());
-        var second = deployment(UUID.randomUUID());
-        var update = mock(PreparedStatement.class);
-        var firstBound = mock(BoundStatement.class);
-        var secondBound = mock(BoundStatement.class);
-        when(session.prepare(any(String.class))).thenReturn(update);
-        when(update.bind(FunctionDeploymentEntity.shardId(first.getKey().getFunctionVersionId()),
-                first.getKey().getFunctionVersionId())).thenReturn(firstBound);
-        when(update.bind(FunctionDeploymentEntity.shardId(second.getKey().getFunctionVersionId()),
-                second.getKey().getFunctionVersionId())).thenReturn(secondBound);
-        when(session.execute(firstBound))
+    void shouldPassUpdatedDeploymentToErroredCleanup() {
+        var deployment = deployment(UUID.randomUUID());
+        var function = mock(FunctionEntity.class);
+        when(function.getFunctionStatus()).thenReturn(ERROR);
+        when(deploymentRepository.save(any(FunctionDeploymentEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        task("us-east-1").handleFunctionDeployment(
+                function, new FunctionDeploymentContext(deployment, List.of()), mock(Span.class));
+
+        var updated = ArgumentCaptor.forClass(FunctionDeploymentEntity.class);
+        verify(functionDeploymentService).cleanupErroredDeployment(eq(function), updated.capture());
+        assertThat(updated.getValue().getShardId()).isEqualTo(
+                FunctionDeploymentEntity.shardId(deployment.getKey().getFunctionVersionId()));
+        verify(deploymentRepository).save(updated.getValue());
+    }
+
+    @Test
+    void shouldPassUpdatedContextToInactiveCleanup() {
+        var deployment = deployment(UUID.randomUUID());
+        var function = mock(FunctionEntity.class);
+        when(function.getFunctionStatus()).thenReturn(INACTIVE);
+        when(deploymentRepository.save(any(FunctionDeploymentEntity.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
+
+        task("us-east-1").handleFunctionDeployment(
+                function, new FunctionDeploymentContext(deployment, List.of()), mock(Span.class));
+
+        var updated = ArgumentCaptor.forClass(FunctionDeploymentContext.class);
+        verify(gracefulDeploymentCleanupService).cleanup(eq(function), updated.capture());
+        assertThat(updated.getValue().deployment().getShardId()).isEqualTo(
+                FunctionDeploymentEntity.shardId(deployment.getKey().getFunctionVersionId()));
+        verify(deploymentRepository).save(updated.getValue().deployment());
+    }
+
+    @Test
+    void shouldContinueWithOriginalContextAfterFailedWriteAndRetryNextRun() {
+        var deployment = deployment(UUID.randomUUID());
+        var context = new FunctionDeploymentContext(deployment, List.of());
+        var function = mock(FunctionEntity.class);
+        var versionId = deployment.getKey().getFunctionVersionId();
+        when(function.getFunctionStatus()).thenReturn(ACTIVE);
+        when(deploymentRepository.save(any(FunctionDeploymentEntity.class)))
                 .thenThrow(new IllegalStateException("temporary failure"))
-                .thenReturn(null);
+                .thenAnswer(invocation -> invocation.getArgument(0));
 
         var task = task("us-east-1");
-        task.populateMissingShards(List.of(first, second));
+        task.handleFunctionDeployment(function, context, mock(Span.class));
+        task.handleFunctionDeployment(function, context, mock(Span.class));
 
-        assertThat(first.getShardId()).isNull();
-        assertThat(second.getShardId()).isEqualTo(
-                FunctionDeploymentEntity.shardId(second.getKey().getFunctionVersionId()));
-
-        task.populateMissingShards(List.of(first, second));
-        assertThat(first.getShardId()).isEqualTo(
-                FunctionDeploymentEntity.shardId(first.getKey().getFunctionVersionId()));
-        verify(session, times(2)).execute(firstBound);
-        verify(session).execute(secondBound);
+        var contexts = ArgumentCaptor.forClass(FunctionDeploymentContext.class);
+        verify(functionDeploymentReconciliationService, times(2))
+                .reconcile(eq(function), contexts.capture(), eq("us-east-1"));
+        assertThat(contexts.getAllValues().get(0)).isSameAs(context);
+        assertThat(contexts.getAllValues().get(1).deployment().getShardId())
+                .isEqualTo(FunctionDeploymentEntity.shardId(versionId));
+        assertThat(deployment.getShardId()).isNull();
+        verify(deploymentRepository, times(2)).save(any(FunctionDeploymentEntity.class));
     }
 
     private FunctionDeploymentsTask task(String currentRegion) {
@@ -200,7 +250,7 @@ class FunctionDeploymentsTaskOwnershipTest {
                 functionDeploymentLookupService,
                 tracer,
                 functionDeploymentService,
-                session);
+                deploymentRepository);
         tasks.add(task);
         return task;
     }
