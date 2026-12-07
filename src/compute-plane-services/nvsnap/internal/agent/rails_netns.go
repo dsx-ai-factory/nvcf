@@ -3,7 +3,8 @@
 
 package agent
 
-// Rails over the NICs pods already hold (RailsConfig.PodNICs). On a cluster
+// Rails over the NICs pods already hold (RailsConfig.podNICs: device-plugin
+// NICs and the agent's rails-tools container). On a cluster
 // whose workers take every device-plugin NIC of their node (OCI GB300:
 // nvidia.com/mlnxnics, 4 SR-IOV VFs per node, one per GPU), no rails pod
 // can get a NIC on a node that runs a worker, and the restoring pod holds
@@ -108,7 +109,9 @@ func railsPodFrom(ctx context.Context) *corev1.Pod {
 	return p
 }
 
-func (c RailsConfig) podNICs() bool { return c.PodNICs && c.resourceNICs() && c.ToolsDir != "" }
+// podNICs: copies run over pods' NICs whenever the NICs are a device-plugin
+// resource and the agent has its rails-tools container. There is no switch.
+func (c RailsConfig) podNICs() bool { return c.resourceNICs() && c.ToolsDir != "" }
 
 // railsNIC is an RDMA device of a pod's network namespace and its routable
 // RoCE v2 address there.

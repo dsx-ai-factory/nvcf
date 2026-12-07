@@ -279,10 +279,12 @@ for bad in "--set agent.rails.nicMode=resource" \
     fail "rails values should fail the render: $bad"
   fi
 done
-# Pod NICs: the agent gets the rails secret as a file, the tools directory and the
-# rails-tools container (nvstor-peer image, unprivileged, the node's
-# /dev/infiniband read-only); refused without resource mode or hostPID.
-OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}" --set agent.rails.podNICs=true) \
+# Pod NICs, always on with resource mode (no switch): the agent gets the
+# rails secret as a file, the tools directory and the rails-tools container
+# (nvstor-peer image, unprivileged, the node's /dev/infiniband read-only).
+! grep -rqE '^\s*podNICs:|rails\.podNICs [}|)]|[ (]\.podNICs' "$CHART/values.yaml" "$CHART/templates" \
+  || fail "the chart still has an agent.rails.podNICs switch"
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
   || fail "rails pod NICs do not render"
 echo "$OUT" | python3 -c '
 import sys, yaml
@@ -291,8 +293,8 @@ spec = ds["spec"]["template"]["spec"]
 cs = {c["name"]: c for c in spec["containers"]}
 agent, tools = cs["agent"], cs.get("rails-tools")
 if tools is None: sys.exit("no rails-tools container")
-for f in ["--rails-pod-nics", "--rails-tools-dir=/run/nvsnap-rails"]:
-    if f not in agent["args"]: sys.exit("agent lacks " + f)
+if "--rails-tools-dir=/run/nvsnap-rails" not in agent["args"]: sys.exit("agent lacks --rails-tools-dir")
+if "--rails-pod-nics" in agent["args"]: sys.exit("agent still gets the removed --rails-pod-nics")
 env = {e["name"]: e for e in agent["env"]}
 if "NVSTOR_PEER_SECRET" in env: sys.exit("the rails secret is in the agent environment")
 if "--rails-secret-file=/run/nvsnap-rails-secret/secret" not in agent["args"]: sys.exit("agent lacks --rails-secret-file")
@@ -315,14 +317,17 @@ if m["checkpoints"]["mountPath"] != "/data": sys.exit("checkpoints not at /data"
 ' || fail "rails pod NICs: agent pod spec"
 # Captured first: with pipefail, grep -q closing the pipe early (or a
 # failed render) would make the check pass without looking.
-RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
-  || fail "helm template failed without podNICs"
-if grep -q 'rails-tools' <<<"$RENDER"; then
-  fail "rails-tools rendered without podNICs"
-fi
-for bad in "--set agent.rails.podNICs=true" \
-  "${RES[*]} --set agent.rails.podNICs=true --set agent.hostPID=false" \
-  "${RES[*]} --set agent.rails.podNICs=true --set agent.rails.port=65530"; do
+# Where pods' NICs cannot be used (claim or host mode, or no hostPID), no
+# rails-tools: copies fall back to the rails pods.
+for nope in "" "${RES[*]} --set agent.hostPID=false"; do
+  # shellcheck disable=SC2086 # $nope is a list of flags
+  RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $nope) \
+    || fail "helm template failed: $nope"
+  if grep -q 'rails-tools' <<<"$RENDER"; then
+    fail "rails-tools rendered where pods' NICs cannot be used: ${nope:-claim mode}"
+  fi
+done
+for bad in "${RES[*]} --set agent.rails.port=65530"; do
   # shellcheck disable=SC2086 # $bad is a list of flags
   if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
     fail "rails values should fail the render: $bad"

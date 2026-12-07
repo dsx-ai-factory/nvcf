@@ -127,10 +127,9 @@ spec:
             {{- with .devices }}
             - --rails-devices={{ . }}
             {{- end }}
-            {{- if .podNICs }}
+            {{- if include "nvsnap.rails.podNICs" $ }}
             # Rails over the NICs pods already hold (rails_netns.go), run
             # in the rails-tools container's mount namespace.
-            - --rails-pod-nics
             - --rails-tools-dir=/run/nvsnap-rails
             - --rails-secret-file=/run/nvsnap-rails-secret/secret
             {{- with .podServeMax }}
@@ -282,7 +281,7 @@ spec:
           securityContext:
             privileged: true
           env:
-            {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+            {{- if include "nvsnap.rails.podNICs" . }}
             # The agent's own pod: its rails-tools container is found
             # through the runtime by these, never by a pid file.
             - name: POD_NAME
@@ -407,7 +406,7 @@ spec:
               name: webhook
             {{- end }}
           volumeMounts:
-            {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+            {{- if include "nvsnap.rails.podNICs" . }}
             - name: rails-tools
               mountPath: /run/nvsnap-rails
             # The rails secret, read only when the agent starts nvstor-peer
@@ -524,7 +523,7 @@ spec:
             failureThreshold: 6
           resources:
             {{- toYaml .Values.agent.resources | nindent 12 }}
-        {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+        {{- if include "nvsnap.rails.podNICs" . }}
         # nvstor-peer's binary and libraries, its view of the checkpoints
         # (/data) and the node's RDMA device files, for the copies the
         # agent runs in pods' network namespaces (rails_netns.go): the
@@ -551,7 +550,7 @@ spec:
               readOnly: true
         {{- end }}
       volumes:
-        {{- if and .Values.agent.rails.enabled .Values.agent.rails.podNICs }}
+        {{- if include "nvsnap.rails.podNICs" . }}
         - name: rails-tools
           emptyDir:
             medium: Memory

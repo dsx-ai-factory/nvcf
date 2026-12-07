@@ -11,14 +11,9 @@
 {{-   if lt (int ($nic.count | default 0)) 1 }}
 {{-     fail "agent.rails.nicResource.count must be at least 1" }}
 {{-   end }}
-{{-   if and .Values.agent.rails.podNICs (not .Values.agent.hostPID) }}
-{{-     fail "agent.rails.podNICs needs agent.hostPID: the agent enters pods' network namespaces by their processes" }}
+{{-   if and (include "nvsnap.rails.podNICs" .) (gt (add (int (.Values.agent.rails.port | default 9890)) 15) 65535) }}
+{{-     fail (printf "agent.rails.port %v: over pods' NICs a pod serves on the 16 ports from it (4 checkpoints x 4 rails), which must end at 65535 or below" .Values.agent.rails.port) }}
 {{-   end }}
-{{-   if and .Values.agent.rails.podNICs (gt (add (int (.Values.agent.rails.port | default 9890)) 15) 65535) }}
-{{-     fail (printf "agent.rails.port %v: with podNICs, a pod serves on the 16 ports from it (4 checkpoints x 4 rails), which must end at 65535 or below" .Values.agent.rails.port) }}
-{{-   end }}
-{{- else if .Values.agent.rails.podNICs }}
-{{-   fail "agent.rails.podNICs needs agent.rails.nicMode=resource: it finds the pods that hold NICs by agent.rails.nicResource.name" }}
 {{- else if $nic.name }}
 {{-   fail (printf "agent.rails.nicResource is set but agent.rails.nicMode is %q: device-plugin NICs need nicMode=resource (and take no deviceClass)" $mode) }}
 {{- end }}

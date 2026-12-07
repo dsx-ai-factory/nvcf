@@ -331,15 +331,13 @@ func main() {
 		"Most NICs a rails pod requests with --rails-nic-mode=resource; it takes the node's free ones, at least one.")
 	flag.StringVar(&config.Rails.NICNetwork, "rails-nic-network", "",
 		"Network attachment (namespace/name) named once per NIC in a rails pod's k8s.v1.cni.cncf.io/networks annotation, with --rails-nic-mode=resource.")
-	flag.BoolVar(&config.Rails.PodNICs, "rails-pod-nics", false,
-		"With --rails-nic-mode=resource, copy over the NICs pods already hold: the restoring pod's, and a source pod's of the checkpoint's tenant scope.")
 	flag.StringVar(&config.Rails.SecretFile, "rails-secret-file", "",
-		"File holding the rails secret, for the nvstor-peer processes started in pods' namespaces (--rails-pod-nics).")
+		"File holding the rails secret, for the nvstor-peer processes started in pods' namespaces (with --rails-tools-dir).")
 	flag.IntVar(&config.Rails.PodServeMax, "rails-pod-serve-max", 0, "Most checkpoints one node serves from pods' NICs at once (0: 2).")
 	flag.IntVar(&config.Rails.PodFetchMax, "rails-pod-fetch-max", 0, "Most copies one node runs over pods' NICs at once (0: 2).")
 	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
-		"Directory shared with the agent pod's rails-tools container (nvstor-peer image), with --rails-pod-nics.")
-	// The agent's own pod, for --rails-pod-nics (downward API).
+		"Directory shared with the agent pod's rails-tools container (nvstor-peer image). With --rails-nic-mode=resource, copies run over the NICs pods already hold (the restoring pod's, and a source pod's of the checkpoint's tenant scope) whenever it is set; without it, over the rails pods.")
+	// The agent's own pod, for copies over pods' NICs (downward API).
 	config.Rails.AgentPod = os.Getenv("POD_NAME")
 	config.Rails.AgentPodNamespace = os.Getenv("POD_NAMESPACE")
 	config.Rails.AgentPodUID = os.Getenv("POD_UID")

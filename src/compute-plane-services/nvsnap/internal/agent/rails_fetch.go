@@ -118,14 +118,14 @@ type RailsConfig struct {
 	// k8s.v1.cni.cncf.io/networks annotation names it once per NIC
 	// requested. Empty: no annotation.
 	NICNetwork string
-	// PodNICs (with RailsNICsResource) copies over the NICs pods already
-	// hold: the restoring pod's, and those of a pod of the checkpoint's
-	// tenant scope on a source node (rails_netns.go). ToolsDir is the
-	// directory shared with the agent pod's rails-tools container.
+	// ToolsDir is the directory shared with the agent pod's rails-tools
+	// container. With RailsNICsResource and ToolsDir set, copies always
+	// run over the NICs pods already hold first: the restoring pod's, and
+	// those of a pod of the checkpoint's tenant scope on a source node
+	// (rails_netns.go); without such a source, over the rails pods.
 	// AgentPod, AgentPodNamespace and AgentPodUID name the agent's own pod
 	// (downward API), whose rails-tools container is found through the
 	// runtime.
-	PodNICs                                  bool
 	ToolsDir                                 string
 	AgentPod, AgentPodNamespace, AgentPodUID string
 	// SecretFile holds the rails secret (the mounted Secret), read for the
@@ -242,10 +242,10 @@ func (c RailsConfig) Validate() error {
 	if c.resourceNICs() != (c.NICResource != "") {
 		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
 	}
-	if c.PodNICs && (!c.resourceNICs() || c.ToolsDir == "" || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "" || c.SecretFile == "") {
+	if c.ToolsDir != "" && (!c.resourceNICs() || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "" || c.SecretFile == "") {
 		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory, a secret file and the agent's pod name, namespace and UID", RailsNICsResource)
 	}
-	if last := c.port() + railsPodServeRails*railsPodServeSlots - 1; c.PodNICs && last > 65535 {
+	if last := c.port() + railsPodServeRails*railsPodServeSlots - 1; c.podNICs() && last > 65535 {
 		// Each of a pod's railsPodServeSlots servers takes
 		// railsPodServeRails ports from Port (railsPodServePort).
 		return fmt.Errorf("rails: port %d: pod NICs serve on ports up to %d, past 65535", c.port(), last)

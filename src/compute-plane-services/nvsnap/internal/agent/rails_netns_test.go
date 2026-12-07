@@ -41,7 +41,6 @@ import (
 
 func podNICsRailsConfig(t *testing.T) RailsConfig {
 	cfg := resourceRailsConfig()
-	cfg.PodNICs = true
 	cfg.ToolsDir = t.TempDir()
 	cfg.AgentPod, cfg.AgentPodNamespace, cfg.AgentPodUID = "nvsnap-agent-x", "nvsnap-system", "agent-uid"
 	cfg.SecretFile = "/run/nvsnap-rails-secret/secret"
@@ -697,11 +696,15 @@ func TestRailsPodNICsValidate(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("pod NICs: %v", err)
 	}
-	noDir := cfg
-	noDir.ToolsDir = ""
+	// A tools directory means copies over pods' NICs: they need the
+	// resource mode, the secret and the agent's own pod.
 	claim := testRailsConfig()
-	claim.PodNICs, claim.ToolsDir = true, "/run/nvsnap-rails"
-	for name, c := range map[string]RailsConfig{"no tools dir": noDir, "claim mode": claim} {
+	claim.ToolsDir = "/run/nvsnap-rails"
+	noSecret := cfg
+	noSecret.SecretFile = ""
+	noPod := cfg
+	noPod.AgentPodUID = ""
+	for name, c := range map[string]RailsConfig{"claim mode": claim, "no secret": noSecret, "no agent pod": noPod} {
 		if c.Validate() == nil {
 			t.Errorf("%s validated", name)
 		}
@@ -1105,7 +1108,7 @@ func TestRailsConfig_PodServePortsFit(t *testing.T) {
 	if err := cfg.Validate(); err == nil {
 		t.Errorf("port %d: the last slot's ports pass 65535, validated", cfg.Port)
 	}
-	cfg.PodNICs = false
+	cfg.ToolsDir = "" // no rails-tools container: no copies over pods' NICs
 	if err := cfg.Validate(); err != nil {
 		t.Errorf("port %d without pod NICs: %v", cfg.Port, err)
 	}

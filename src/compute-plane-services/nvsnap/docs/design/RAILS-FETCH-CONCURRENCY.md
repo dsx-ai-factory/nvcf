@@ -109,7 +109,7 @@ the node already runs a rails pod. Section 2.3 removes this limit.
 
 ### 2.3 The NICs pods already hold
 
-With `agent.rails.podNICs: true` (and `nicMode=resource`), a copy uses NICs that pods already hold
+With `nicMode=resource` (and `agent.hostPID`), a copy always uses NICs that pods already hold first; there is no switch
 (`internal/agent/rails_netns.go`):
 
 - **Destination.** The restorer admits a placeholder for its checkpoint (`restore_trust.go`: a capture of the
