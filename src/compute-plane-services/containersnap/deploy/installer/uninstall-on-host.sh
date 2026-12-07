@@ -107,7 +107,7 @@ drain_containersnap_snapshots() {
         warn "[0/7] containersnapd not active; skipping snapshot drain."
         warn "      Orphan refs may remain in containerd meta.db. Future containersnap"
         warn "      installs will hit the startup self-fence until"
-        warn "      coupled-wipe per OPERATIONAL.md §4.3 is performed."
+        warn "      the coupled wipe in docs/operate/troubleshoot.md is performed."
         return 0
     fi
 

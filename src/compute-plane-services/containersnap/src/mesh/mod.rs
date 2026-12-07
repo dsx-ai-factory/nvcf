@@ -15,7 +15,7 @@
 
 //! Mesh discovery — DB-less peer discovery via HRW + gossip.
 //!
-//! See `docs/discovery-without-db.md` for the algorithm and
+//! See `docs/ARCHITECTURE.md` §6 for the algorithm and
 //! its trade-offs. In one line: each chain-id deterministically maps
 //! to k=3 "tracker" nodes via rendezvous hashing; advertisements PUT
 //! to those trackers, lookups GET from them, and a tiny gossip layer

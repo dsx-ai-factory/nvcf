@@ -98,7 +98,7 @@ COPY deploy/update_containerd_config.py      /opt/containersnap/update_container
 COPY deploy/installer/install-on-host.sh     /opt/containersnap/install-on-host.sh
 COPY deploy/installer/uninstall-on-host.sh   /opt/containersnap/uninstall-on-host.sh
 COPY deploy/installer/entrypoint.sh          /opt/containersnap/entrypoint.sh
-# CRI-O mode install kit (run by hand on a CRI-O node; see deploy/CRIO-SETUP.md).
+# CRI-O mode install kit (run by hand on a CRI-O node; see docs/operate/crio.md).
 # crio-install.sh finds containersnapd and mkfs.erofs in ../bin.
 COPY deploy/crio-install.sh                  /opt/containersnap/crio/crio-install.sh
 COPY deploy/crio-rollback.sh                 /opt/containersnap/crio/crio-rollback.sh

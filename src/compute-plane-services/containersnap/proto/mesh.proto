@@ -14,7 +14,7 @@
 // limitations under the License.
 
 // Wire format for the mesh discovery backend. See
-// docs/discovery-without-db.md for the algorithm: rendezvous
+// docs/ARCHITECTURE.md §6 for the algorithm: rendezvous
 // hashing (HRW) to deterministically route chain advertisements to a
 // small (k=3) set of "tracker" nodes, plus random-pair gossip to keep
 // every node's membership view current.
@@ -79,7 +79,7 @@ message AdvertiseReq {
   // upstream — others should wait on me, not race to fetch separately."
   // Defaults to LIVE when absent (backward compatible with v1 clients).
   // The PENDING state is the containersnap primitive that prevents
-  // cold-start unpack stampedes; see docs/discovery-without-db.md.
+  // cold-start unpack stampedes; see docs/ARCHITECTURE.md §6.
   AdvertisementState state = 4;
 }
 

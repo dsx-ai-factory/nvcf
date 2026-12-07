@@ -16,7 +16,7 @@ Installs a privileged DaemonSet on every node. The initContainer:
 5. Starts `containersnapd` as a systemd service.
 
 This chart is for containerd. For CRI-O, see
-[deploy/CRIO-SETUP.md](../../CRIO-SETUP.md).
+[docs/operate/crio.md](../../../docs/operate/crio.md).
 
 The actual `containersnapd` runs as a **host systemd service**, not as the
 DaemonSet pod's main process. This avoids the chicken-and-egg of "the
@@ -34,8 +34,8 @@ helm install containersnap ./deploy/helm/containersnap \
 
 ## Configure discovery
 
-Pick **exactly one** discovery backend. Without one, every node is a
-"source" — they serve erofs but never adopt from peers.
+Pick **exactly one** discovery backend. Without one, nodes serve erofs
+images but never adopt from peers.
 
 ### etcd v3
 
@@ -63,18 +63,10 @@ discovery:
 No external service. Each node runs a gossip server; nodes share
 membership by gossip and use HRW hashing to pick k=3 trackers per chain.
 Seeds only need to get a node to one live peer; from there it learns about
-everyone else. See [docs/discovery-without-db.md](../../../docs/discovery-without-db.md).
+everyone else. See [ARCHITECTURE.md §6](../../../docs/ARCHITECTURE.md#6-discovery).
 
 Pick a few stable nodes' IPs as seeds. The seeds don't need to stay
 reachable; after a node joins, they are ordinary members.
-
-### HTTP registry (built-in, small clusters)
-
-```yaml
-discovery:
-  registry:
-    url: http://containersnap-registry.containersnap.svc:9881
-```
 
 ### Static peer (testing)
 
@@ -95,7 +87,7 @@ erofsCacheCapBytes: 107374182400   # 100 GiB (default)
 
 containersnapd also skips building an erofs image that would leave less
 than 1 GiB or 5% free on the disk (`--disk-min-free-bytes`,
-`--disk-min-free-pct`; see [OPERATIONAL.md](../../../OPERATIONAL.md) §9.5a).
+`--disk-min-free-pct`; see [ARCHITECTURE.md §4](../../../docs/ARCHITECTURE.md#4-erofs-images)).
 
 ## Enable BitTorrent swarming (large clusters)
 
@@ -154,4 +146,4 @@ In revert mode the installer drains containersnap snapshots from
 containerd, stops containersnapd, restores `/etc/containerd/config.toml` from
 its `.bak`, restarts containerd, and removes the binary and state. Images
 pulled through containersnap are pulled again under overlayfs. See
-[OPERATIONAL.md](../../../OPERATIONAL.md) §4.4.
+[docs/operate/containerd.md](../../../docs/operate/containerd.md#remove-with-helm).

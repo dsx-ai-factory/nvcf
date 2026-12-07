@@ -55,5 +55,5 @@ warning and skips the config revert (manual cleanup needed there — but
 this should never happen if the install ran cleanly).
 
 Reinstalling on a node where a previous install was abandoned mid-way
-is now detected and refused with a clear diagnostic. See OPERATIONAL.md
-§4.5 for the failure-mode details.
+is now detected and refused with a clear diagnostic. See
+docs/operate/troubleshoot.md for the failure modes.

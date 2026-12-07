@@ -233,7 +233,7 @@ if [ -n "$existing_data_root" ] && [ "$existing_data_root" != "$requested_data_r
         warn "Silently switching --data-root would orphan the redb at the old"
         warn "path while containerd's meta.db still references chains containersnap"
         warn "no longer knows about. New pod extracts would fail cluster-wide"
-        warn "with 'parent does not exist' errors. See OPERATIONAL.md."
+        warn "with 'parent does not exist' errors. See docs/operate/troubleshoot.md."
         warn ""
         warn "To migrate the data root safely:"
         warn "  1. helm upgrade containersnap chart -n containersnap --reuse-values --set mode=revert"

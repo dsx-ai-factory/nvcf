@@ -250,7 +250,7 @@ pub fn log_drift(check: &DriftCheck, marker_path: &Path) {
                  current data_root={} current redb empty. Refusing new \
                  Prepare RPCs until operator reconciles. To proceed: \
                  verify containerd's meta.db is also clean (or wipe it \
-                 per docs/operations.md#data-root-migration), then \
+                 per docs/operate/troubleshoot.md#coupled-wipe), then \
                  export CONTAINERSNAP_ACK_DRIFT=1 and restart containersnapd. \
                  Marker at {}.",
                 previous_root,

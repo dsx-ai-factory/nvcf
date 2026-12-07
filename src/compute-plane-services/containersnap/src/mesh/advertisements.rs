@@ -43,7 +43,7 @@ pub struct Advertiser {
 /// middle of fetching it (Pending). Lookups distinguish the two:
 /// Live entries are fetch destinations; Pending entries tell a
 /// would-be puller to wait instead of starting its own fetch. See
-/// docs/discovery-without-db.md.
+/// docs/ARCHITECTURE.md §6.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdvertisementState {
     Live,

@@ -65,7 +65,7 @@ enum DbBackend {
     Etcd,
     /// Mesh — DB-less peer discovery via HRW + SWIM gossip. No external
     /// service. Membership bootstrapped from `--seed-peer`. See
-    /// docs/discovery-without-db.md.
+    /// docs/ARCHITECTURE.md §6.
     Mesh,
 }
 

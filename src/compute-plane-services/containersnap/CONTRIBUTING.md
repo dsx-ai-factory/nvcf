@@ -51,7 +51,7 @@ as described in [SECURITY.md](SECURITY.md).
 4. **Keep it small and focused.** One feature or one fix per pull request.
 5. **Run the checks** in [AGENTS.md](AGENTS.md#checks) before pushing.
 6. **Add tests** for the new behaviour, success and error paths.
-7. **Update the documentation** (README, OPERATIONAL.md, flag help) when
+7. **Update the documentation** (`docs/`, flag help; see [docs/AGENTS.md](docs/AGENTS.md)) when
    behaviour changes.
 8. **Commit messages explain why**, not only what.
 

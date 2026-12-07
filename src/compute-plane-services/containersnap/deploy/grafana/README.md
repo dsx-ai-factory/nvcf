@@ -16,7 +16,7 @@ across four sections:
 4. **Resilience** — reconcile-heals rate, on-disk erofs cache size.
 
 The panels and queries mirror the metric groups documented in
-[OPERATIONAL.md](../../OPERATIONAL.md) §9. If you change one, update the other.
+[docs/operate/observe.md](../../docs/operate/observe.md). If you change one, update the other.
 
 ## Import
 
@@ -42,30 +42,8 @@ curl -X POST \
 
 ## Prometheus scrape
 
-The dashboard expects containersnap metrics scraped from each containersnapd
-instance at `<node>:9880/metrics`. A minimal scrape config:
+containersnapd runs on the host and serves `/metrics` on each node at port
+9880 (`httpPort`). The scrape configuration is in
+[docs/operate/observe.md](../../docs/operate/observe.md#scrape).
 
-```yaml
-scrape_configs:
-  - job_name: containersnap
-    scrape_interval: 30s
-    kubernetes_sd_configs:
-      - role: pod
-    relabel_configs:
-      - source_labels: [__meta_kubernetes_pod_label_app]
-        action: keep
-        regex: containersnap
-      - source_labels: [__address__]
-        action: replace
-        regex: '(.+):.*'
-        replacement: '$1:9880'
-        target_label: __address__
-```
-
-## Alerts
-
-[OPERATIONAL.md](../../OPERATIONAL.md) §9.6 has four conservative alert rules
-(p2p-failure-rate, gossip-supervisor-restart, no-p2p-on-follower,
-wait-timeouts-high). They're separate from the dashboard so you can
-put them through your usual review process; copy them into your
-Prometheus rules or Alertmanager config.
+No alert rules ship with containersnap.

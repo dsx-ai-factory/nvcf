@@ -20,7 +20,7 @@
 //! lived here previously but produced files that mounted but failed at
 //! read time (`inline data across blocks @ nid N` → kernel EUCLEAN). It
 //! was removed in favor of the upstream mkfs.erofs which has been
-//! battle-tested. See OPERATIONAL.md §3.2 for the `-Enoinline_data`
+//! battle-tested. See docs/ARCHITECTURE.md §4 for the `-Enoinline_data`
 //! requirement.
 
 use anyhow::{Context, Result};

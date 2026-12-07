@@ -16,7 +16,7 @@
 
 # bench-vllm.sh — End-to-end P2P benchmark for a container image.
 #
-# Follows the BENCHMARK.md protocol:
+# Protocol (record its output under docs/results/; see docs/BENCHMARKS.md):
 #   1. Wipe image + containersnap state on source and follower (fresh baseline)
 #   2. Schedule baseline pod on source (the peer) — registry pull
 #   3. Poll source's chain-index until it stops growing (erofs builds done)

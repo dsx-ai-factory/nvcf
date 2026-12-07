@@ -27,8 +27,8 @@ exist because this directory is published as open source.
   names, personal paths or addresses, or names of people or teams. Describe
   a deployment by what it is ("an 8-node GKE cluster"), never by where it
   ran. Cite only files that are in this tree.
-- **Benchmarks** live in BENCHMARK.md, with the setup needed to reproduce
-  them. Other documents and comments state behaviour, not figures from a
+- **Benchmarks** live in docs/BENCHMARKS.md, with their records under
+  docs/results/. Other documents and comments state behaviour, not figures from a
   run.
 - **Synthetic test data.** Addresses in tests and examples come from
   `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24` or private ranges with

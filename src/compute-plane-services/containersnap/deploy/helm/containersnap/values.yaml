@@ -52,10 +52,12 @@ imagePullSecrets: []
 #   discovery.mesh.seedPeers      — DB-less mesh (HRW + gossip). No external
 #                                   service. Bootstrap with a few static
 #                                   peers; gossip takes over from there.
-#                                   See docs/discovery-without-db.md.
-#   discovery.registry.url        — built-in HTTP registry (~50 nodes)
+#                                   See docs/ARCHITECTURE.md §6.
+#   discovery.registry.url        — client for an external HTTP registry
+#                                   server; this repository ships none
+#                                   (docs/ARCHITECTURE.md §6).
 #   discovery.peer                — single static peer (testing)
-# If none are set, every node is a "source" (serves erofs but never adopts).
+# If none are set, nodes serve erofs images but never adopt from peers.
 discovery:
   db:
     backend: etcd
@@ -77,7 +79,7 @@ discovery:
     # listeners together.
     port: 9881
   registry:
-    url: ""        # e.g. http://containersnap-registry.containersnap.svc:9881
+    url: ""        # an external registry server; none ships with containersnap
   peer: ""         # e.g. 10.0.0.10
 
 # --- Containersnap configuration ------------------------------------------

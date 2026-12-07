@@ -5,7 +5,8 @@
 # row in bazel.yml builds containersnapd and runs its unit tests; this
 # workflow adds rustfmt, clippy and the Cargo tests, the dependency license
 # policy, the NOTICE and publication-hygiene checks, the deploy scripts' own
-# tests, and the Helm chart.
+# tests, the Helm chart, and the documentation's links, tables of contents
+# and figures.
 
 name: containersnap
 
@@ -129,3 +130,21 @@ jobs:
 
       - name: Chart render assertions
         run: bash deploy/helm/containersnap/test/render-asserts.sh
+
+  docs:
+    name: docs links, contents and figures
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Links, anchors and doc paths
+        run: python3 src/compute-plane-services/containersnap/scripts/docs/check-doc-links.py
+
+      - name: Tables of contents
+        run: python3 src/compute-plane-services/containersnap/scripts/docs/docs-toc.py --check
+
+      - name: Figures match their scripts
+        run: python3 src/compute-plane-services/containersnap/docs/figures/scripts/check.py

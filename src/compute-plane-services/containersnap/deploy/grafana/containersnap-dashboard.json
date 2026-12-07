@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Operator dashboard for the containersnap P2P snapshotter. Mirrors the metric groups documented in OPERATIONAL.md §9.",
+  "description": "Operator dashboard for the containersnap P2P snapshotter. Mirrors the metric groups documented in docs/operate/observe.md.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -25,9 +25,9 @@
       "icon": "external link",
       "tags": [],
       "targetBlank": true,
-      "title": "OPERATIONAL.md §9",
+      "title": "docs/operate/observe.md",
       "type": "link",
-      "url": "https://github.com/dsx-ai-factory/nvcf/blob/main/src/compute-plane-services/containersnap/OPERATIONAL.md#9-metrics--observability"
+      "url": "https://github.com/dsx-ai-factory/nvcf/blob/main/src/compute-plane-services/containersnap/docs/operate/observe.md"
     }
   ],
   "panels": [
@@ -267,7 +267,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "Gossip activity",
-      "description": "Sync RPCs per second + supervisor restarts. Restart spikes are bugs — see OPERATIONAL.md §9.4.",
+      "description": "Sync RPCs per second + supervisor restarts. Restart spikes are bugs — see docs/operate/observe.md.",
       "gridPos": {"h": 7, "w": 12, "x": 12, "y": 25},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
