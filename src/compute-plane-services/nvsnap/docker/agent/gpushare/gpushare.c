@@ -4810,30 +4810,88 @@ void *dlsym(void *handle, const char *name)
  * made it, and NCCL gets the system's verbs ("quiesce" refuses, as
  * without this). Takes no state lock (mu) and makes no driver call. */
 typedef void *(*dlopen_fn)(const char *, int);
-static dlopen_fn real_dlopen_fn;
+static dlopen_fn glibc_dlopen_fn, next_dlopen_fn;
 
-static dlopen_fn real_dlopen(void)
+/* glibc's dlopen, for this library's own loads and lookups: a dlopen
+ * interposer after this library does not see them. */
+static dlopen_fn glibc_dlopen(void)
 {
-    dlopen_fn f = __atomic_load_n(&real_dlopen_fn, __ATOMIC_ACQUIRE);
+    dlopen_fn f = __atomic_load_n(&glibc_dlopen_fn, __ATOMIC_ACQUIRE);
     if (f) return f;
     f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
     dlsym_fn d = f ? NULL : real_dlsym();
     if (d) f = (dlopen_fn)d(RTLD_NEXT, "dlopen");
-    if (f) __atomic_store_n(&real_dlopen_fn, f, __ATOMIC_RELEASE);
+    if (f) __atomic_store_n(&glibc_dlopen_fn, f, __ATOMIC_RELEASE);
     return f;
 }
 
-/* Whether the code at addr is in an object that defines ncclGetVersion
- * itself (not only through a library it links). */
-static int nccl_code(const void *addr)
+/* The next dlopen after this library, for the calls it hands on: looked up
+ * unversioned, as the program's own call was bound, so a preload after this
+ * one that hooks dlopen without a version still gets every call (dlvsym's
+ * GLIBC_2.34 skips such a definition and goes straight to glibc's).
+ * noinline: dlopen below must make no indirect call but its tail call. */
+static __attribute__((noinline)) dlopen_fn next_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&next_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    dlsym_fn d = real_dlsym();
+    f = d ? (dlopen_fn)d(RTLD_NEXT, "dlopen") : NULL;
+    if (!f) f = glibc_dlopen();
+    if (f) __atomic_store_n(&next_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* A dlopen handle for the object with the code at addr, if that object
+ * defines ncclGetVersion itself (not only through a library it links);
+ * NULL otherwise. Release it with dlclose. The handle comes from dlopen
+ * (RTLD_NOLOAD; the main program's from dlopen(NULL)), never the object's
+ * link_map: ld.so builds no search list for one it loaded at startup
+ * (DT_NEEDED), and dlsym on that link_map crashes. */
+static void *nccl_object(const void *addr)
 {
     Dl_info ci, si;
     struct link_map *lm = NULL;
-    if (!dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return 0;
-    void *s = real_dlsym()(lm, "ncclGetVersion");
-    return s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase;
+    dlopen_fn g = glibc_dlopen();
+    if (!g || !dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return NULL;
+    void *h = g(lm->l_name && *lm->l_name ? lm->l_name : NULL, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return NULL;
+    void *s = real_dlsym()(h, "ncclGetVersion");
+    if (s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase) return h;
+    dlclose(h);
+    return NULL;
+}
+
+/* The library name as the object h would load it: from h's own search path
+ * first (DT_RPATH, LD_LIBRARY_PATH, DT_RUNPATH, in the order ld.so searches
+ * them; dlinfo lists them), then from the cache and the system directories,
+ * as any caller. A plain dlopen here searches this library's path and can
+ * load another copy: the distro's verbs over NCCL's private one. */
+static void *load_as(void *h, const char *name)
+{
+    dlopen_fn g = glibc_dlopen();
+    if (!g) return NULL;
+    Dl_serinfo sz;
+    if (!strchr(name, '/') && !dlinfo(h, RTLD_DI_SERINFOSIZE, &sz) && sz.dls_size >= sizeof(Dl_serinfo)) {
+        Dl_serinfo *si = malloc(sz.dls_size);
+        if (si) {
+            si->dls_size = sz.dls_size;
+            si->dls_cnt = sz.dls_cnt;
+            if (!dlinfo(h, RTLD_DI_SERINFO, si))
+                for (unsigned i = 0; i < si->dls_cnt; i++) {
+                    char p[4096];
+                    if (si->dls_serpath[i].dls_flags & LA_SER_DEFAULT) continue;  /* after the cache */
+                    if (snprintf(p, sizeof(p), "%s/%s", si->dls_serpath[i].dls_name, name) >= (int)sizeof(p) ||
+                        access(p, F_OK))
+                        continue;
+                    void *r = g(p, RTLD_NOW | RTLD_LOCAL);
+                    if (r) { free(si); return r; }  /* else on, as ld.so skips a file it cannot load */
+                }
+            free(si);
+        }
+    }
+    return g(name, RTLD_NOW | RTLD_LOCAL);
 }
 
 /* libnvsnap_ibv for NCCL's dlopen of the system's verbs (file, mode), from
@@ -4846,21 +4904,39 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
     /* A path only (the webhook sets one): a bare name would be searched
      * from this library's RUNPATH, not NCCL's, and could load another file. */
     const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
-    if (!base || strcmp(base + 1, "libnvsnap_ibv.so") || !nccl_code(caller)) return NULL;
-    dlopen_fn next = real_dlopen();
-    if (!next) return NULL;
-    /* libnvsnap_ibv loads the real verbs from its own search path (no
-     * RUNPATH; nvsnap_ibv.c load_real), which may miss a copy only NCCL's
-     * RUNPATH finds. Load them from the same path first: kept for
-     * libnvsnap_ibv when it loads, released when it does not, so NCCL's own
-     * call then finds what it would have (a loaded soname is matched
-     * before any RUNPATH is searched). */
+    if (!base || strcmp(base + 1, "libnvsnap_ibv.so")) return NULL;
+    void *nccl = nccl_object(caller);
+    dlopen_fn next = next_dlopen(), g = glibc_dlopen();
+    if (!nccl || !next || !g) {
+        if (nccl) dlclose(nccl);
+        return NULL;
+    }
+    /* libnvsnap_ibv loads the real verbs by name from its own search path
+     * (no RUNPATH; nvsnap_ibv.c load_real). Load the copy NCCL would have
+     * loaded first: a loaded soname is matched before any path is searched,
+     * so libnvsnap_ibv gets it; kept for libnvsnap_ibv when it loads,
+     * released when it does not, so NCCL's own call then finds what it
+     * would have. */
     const char *real = getenv("NVSNAP_IBV_REAL_LIB");
     if (!real || !*real) real = "libibverbs.so.1";
-    void *backend = next(real, RTLD_NOW | RTLD_LOCAL);
+    void *backend = load_as(nccl, real);
+    const char *err = backend ? NULL : dlerror();
     if (!backend) {
         logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
-              dlerror());
+              err ? err : "?");
+        dlclose(nccl);
+        return NULL;
+    }
+    dlclose(nccl);
+    /* What libnvsnap_ibv's own dlopen of that name will get (its search
+     * path is this library's): if not the copy NCCL's path found, it would
+     * wrap other verbs than NCCL would have used. */
+    void *same = g(real, RTLD_LAZY | RTLD_NOLOAD);
+    if (same) dlclose(same);
+    if (same != backend) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs NCCL's search path finds (%s); NCCL keeps the "
+              "system's verbs", file, lib, real);
+        dlclose(backend);
         return NULL;
     }
     void *h = next(lib, mode);
@@ -4882,5 +4958,5 @@ void *dlopen(const char *file, int mode)
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
-    return real_dlopen()(file, mode);
+    return next_dlopen()(file, mode);
 }

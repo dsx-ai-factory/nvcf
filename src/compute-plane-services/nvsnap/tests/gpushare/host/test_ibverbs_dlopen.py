@@ -30,7 +30,11 @@ loads its verbs as NCCL 2.29 does and opens a device. The test checks that
     verbs, which libnvsnap_ibv could not load, and a redirect that fails
     leaves no verbs loaded for NCCL's own call to find instead;
   * every other dlopen still searches its caller's RUNPATH (the library
-    hands the call on as a tail call).
+    hands the call on as a tail call);
+  * callers ld.so loaded at startup (DT_NEEDED), NCCL or not, run on;
+  * libnvsnap_ibv wraps the verbs NCCL would have loaded (a private copy
+    in NCCL's RUNPATH over the distro's);
+  * a preload after this library that hooks dlopen still sees every call.
 
 Run: python3 -I tests/gpushare/host/test_ibverbs_dlopen.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -184,6 +188,40 @@ int main(int argc, char **argv)
 }
 """
 
+# Startup-linked (DT_NEEDED) callers: ld.so loads them, not dlopen.
+LINKED = r"""
+#include <stdio.h>
+#ifdef WITH_NCCL
+void nccl_init(void);
+#endif
+void other_init(void);
+int main(void)
+{
+#ifdef WITH_NCCL
+    nccl_init();
+#endif
+    other_init();
+    fflush(stdout);
+    return 0;
+}
+"""
+
+# A later preload hooking the unversioned dlopen, as many tracers do.
+HOOK = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+static int n;
+void *dlopen(const char *file, int mode)
+{
+    static void *(*next)(const char *, int);
+    if (!next) next = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    n++;
+    return next(file, mode);
+}
+__attribute__((destructor)) static void fini(void) { printf("hook_calls=%d\n", n); fflush(stdout); }
+"""
+
 # The library's own quiesce check, in process: its dlopen exported (the
 # dynamic list) so the fake NCCL's call reaches it, as when preloaded.
 PROBE = r"""
@@ -250,6 +288,20 @@ class IbverbsDlopen(unittest.TestCase):
         cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "sys"), "-o",
            os.path.join(t, "rpnccl", "libnccl.so.2"), os.path.join(t, "nccl.c"), "-ldl")
         cc(*so, "-o", os.path.join(t, "libother.so"), write("other.c", OTHER), "-ldl")
+        # NCCL with a private verbs copy only its RUNPATH finds; the
+        # distro's (ld.so.cache) is found by everyone else.
+        os.mkdir(os.path.join(t, "priv"))
+        cc(*so, "-DFAKE_NAME=\"private\"", "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" +
+           os.path.join(t, "system.map"), "-o", os.path.join(t, "priv", "libibverbs.so.1"), os.path.join(t, "system.c"))
+        os.symlink("libibverbs.so.1", os.path.join(t, "priv", "libibverbs.so"))
+        os.mkdir(os.path.join(t, "privnccl"))
+        cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "priv"), "-o",
+           os.path.join(t, "privnccl", "libnccl.so.2"), os.path.join(t, "nccl.c"), "-ldl")
+        write("linked.c", LINKED)
+        cc("-DWITH_NCCL", "-o", os.path.join(t, "linked_nccl"), os.path.join(t, "linked.c"),
+           os.path.join(t, "libnccl.so.2"), os.path.join(t, "libother.so"))
+        cc("-o", os.path.join(t, "linked_other"), os.path.join(t, "linked.c"), os.path.join(t, "libother.so"))
+        cc(*so, "-o", os.path.join(t, "libhook.so"), write("hook.c", HOOK), "-ldl")
         cc(*so, "-o", os.path.join(t, "rp", "libdep.so"), write("dep.c", "int dep;\n"))
         cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "rp"), "-o", os.path.join(t, "librunpath.so"),
            write("runpath.c", RUNPATH), "-ldl")
@@ -357,6 +409,38 @@ class IbverbsDlopen(unittest.TestCase):
         self.assertEqual((out["nccl"], out["opened"]), ("system", "1"),
                          "NCCL got the verbs loaded for a redirect that failed: %s %s" % (out, err))
         self.assertIn("cannot load %s" % os.path.join(t, "gone", "libnvsnap_ibv.so"), err)
+
+    def test_startup_linked_callers(self):
+        # ld.so loaded these (DT_NEEDED): asking whether one is NCCL must
+        # not crash it, NCCL or not.
+        for exe, want in (("linked_other", {"other": "system"}),
+                          ("linked_nccl", {"other": "system", "nccl": "nvsnap", "opened": "1", "real": "system"})):
+            out, err = self.run_prog([os.path.join(self.tmp, exe)], self.ours, True)
+            self.assertEqual({k: out.get(k) for k in want}, want, "%s: %s %s" % (exe, out, err))
+
+    def test_redirect_loads_the_verbs_nccl_would_have(self):
+        # NCCL's RUNPATH has a private copy; the distro's comes from the
+        # cache. Without nvsnap NCCL gets the private one; libnvsnap_ibv must
+        # wrap that one, not the distro's.
+        t = self.tmp
+        argv = [os.path.join(t, "app"), os.path.join(t, "privnccl", "libnccl.so.2"),
+                os.path.join(t, "libother.so"), os.path.join(t, "librunpath.so")]
+        base, _ = self.run_prog(argv, None, False, LD_LIBRARY_PATH=t)
+        self.assertEqual((base["nccl"], base["opened"]), ("private", "1"), base)
+        out, err = self.run_prog(argv, self.ours, True, LD_LIBRARY_PATH=t)
+        self.assertEqual((out["nccl"], out["opened"], out["real"]), ("nvsnap", "1", "private"),
+                         "the redirect wrapped other verbs than NCCL would have loaded: %s %s" % (out, err))
+
+    def test_later_dlopen_interposers_still_see_every_call(self):
+        # A preload after this library hooking dlopen sees the same calls
+        # as without it (redirection unset, and enabled).
+        hook = os.path.join(self.tmp, "libhook.so")
+        gs = os.path.join(self.tmp, "libnvsnap_gpushare.so")
+        base, _ = self.app(None, preload=False, LD_PRELOAD=hook)
+        self.assertGreater(int(base["hook_calls"]), 0, base)
+        out, err = self.app(None, preload=False, LD_PRELOAD=gs + ":" + hook)
+        self.assertEqual(out["hook_calls"], base["hook_calls"], "a later dlopen hook lost calls: %s %s" % (out, err))
+        self.assertEqual((out["nccl"], out["other"], out["runpath"]), ("system", "system", "found"), out)
 
     def test_other_users_of_verbs_keep_the_systems(self):
         out, _ = self.app(self.ours)
