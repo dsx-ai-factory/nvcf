@@ -180,6 +180,22 @@ func EdgeDependency(members, edge []*corev1.Pod, now time.Time, wait time.Durati
 	return "", false
 }
 
+// edgeReadySince is when the last edge pod's containers became ready;
+// zero when one is not ready.
+func edgeReadySince(edge []*corev1.Pod) time.Time {
+	var latest time.Time
+	for _, e := range edge {
+		since, notReady := containersReadySince(e)
+		if notReady {
+			return time.Time{}
+		}
+		if since.After(latest) {
+			latest = since
+		}
+	}
+	return latest
+}
+
 // containersReadySince is when p's containers became ready; notReady
 // when they are not.
 func containersReadySince(p *corev1.Pod) (since time.Time, notReady bool) {

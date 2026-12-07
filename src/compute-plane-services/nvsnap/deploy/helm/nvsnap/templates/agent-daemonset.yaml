@@ -217,6 +217,9 @@ spec:
             {{- with .restoreWait }}
             - --namespace-capture-restore-wait={{ . }}
             {{- end }}
+            {{- with .transientWait }}
+            - --namespace-capture-transient-wait={{ . }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.webhook.enabled }}

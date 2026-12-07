@@ -36,6 +36,7 @@ resource name of each controller kind's `/scale`.
 - [Records](#records)
 - [Configuration](#configuration)
 - [Refusals](#refusals)
+  - [Waiting out a refusal](#waiting-out-a-refusal)
 - [Open questions](#open-questions)
 <!-- /toc -->
 
@@ -69,7 +70,11 @@ resource name of each controller kind's `/scale`.
    The restore is decided once per namespace.
 6. **Do no harm.** A namespace nvsnap cannot restore safely is refused
    before anything stops; the refusal is classed transient (the next pod
-   set retries) or structural (recorded for the configuration).
+   set retries) or structural (recorded for the configuration). The
+   capture happens once, at first warm, so a transient refusal that
+   clears on its own does not release the namespace: it stays held and is
+   decided again, for at most `transientWait`
+   ([Waiting out a refusal](#waiting-out-a-refusal)).
 
 ## Membership
 
@@ -197,9 +202,15 @@ resource name of each controller kind's `/scale`.
   namespace's labels cannot be read, the pod is admitted plainly: neither
   held nor restored.
 - The hold is released when the capture is decided either way, when a
-  non-edge member has not started `edgeDependencyWait` after the edge was
-  ready (`edge-dependency`: it waits on the edge), and at the v1 hold
-  limit.
+  non-edge member has still not started `transientWait` after the edge was
+  ready (`edge-dependency`, reported from `edgeDependencyWait` on; see
+  [Waiting out a refusal](#waiting-out-a-refusal)), and at the v1 hold
+  limit. Right before the record is claimed, the edge pods are marked as
+  being captured (the v1 `holdForCapture`), so their hold lasts the
+  capture's timeout from then: a capture that starts late, after a wait,
+  is never released into service mid-dump. An edge pod already serving at
+  that point refuses the capture in the edge fallback (`edge-not-held`);
+  with every worker held it does not matter.
 
 ## Sequence
 
@@ -321,6 +332,7 @@ aliases (`serviceAddrs`) are kept for the restore.
 | `agent.namespaceCapture.indexLabelKeys` | the four above | Pod labels that carry a pod's index. |
 | `agent.namespaceCapture.warmFor` | `60s` | Warm time before a capture. |
 | `agent.namespaceCapture.restoreWait` | `10m` | Restore session wait. |
+| `agent.namespaceCapture.transientWait` | `30m` | Longest a held namespace waits out a refusal that clears on its own, from when it could first be captured ([Waiting out a refusal](#waiting-out-a-refusal)). |
 
 With the flag on, the agent's ClusterRole gains `get` on the `/scale`
 subresource and `list` on statefulsets, replicasets, deployments,
@@ -340,8 +352,41 @@ unused; v1 records are untouched by v2.
 | `no-fingerprint` | transient | a member was admitted before v2 was on |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote |
-| `edge-dependency` | transient | a member waits on the held edge |
+| `edge-dependency` | transient | a member has not started while the edge is held |
+| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing |
+| `record-busy` | transient | another capture of the function version is writing the record |
+| `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
+
+### Waiting out a refusal
+
+The capture happens once, at the namespace's first warm, while it is held
+out of service. A transient refusal that clears on its own is therefore
+not final: `agents-unsettled`, `member-changed` (a controller not at its
+replicas yet, a member added or replaced during the attempt),
+`edge-dependency` and `record-busy` leave the namespace held (outcome
+`deferred`), and the next attempt (every 15 s, and on pod events) decides
+again. The wait is bounded by `transientWait` (30 m), counted from when
+the namespace could first have been captured: every member warm for
+`warmFor`, or, for `edge-dependency`, the edge's containers ready. Both
+are read from the pods' status, so an agent restart (an agent rollout is
+itself one of these causes) neither resets nor extends the bound. Past
+it, the refusal is final: the edge and the worker holds are released and
+the namespace serves cold. A record that is no longer being written ends
+the wait at once (skipped, or captured if the other capture failed).
+
+Every other refusal releases at once, as before: structural ones,
+`edge-not-held` (traffic already reaches the edge), `preflight` (what the
+v1 preflight finds does not clear without a new pod set), `not-warm` and
+`capture-failed`.
+
+Each attempt logs one line with its outcome, class and reason; a
+`deferred` line also carries `waitUntil`, the bound. A deferral is logged
+at Info when its reason changes, at Debug when it repeats.
+
+If the deciding agent is gone, the holds still end: a worker hold lapses
+`HoldLease` (5 m) after the last renewal, and is renewed only until its
+pod is `HoldLimit` (2 h) old; the edge hold expires at the v1 hold limit.
 
 Structural refusals are keyed on the record key, the node bundle version,
 the shim flags (`gpushareIBV`, `nixlPause`) and the agent's build, so a

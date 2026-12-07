@@ -211,11 +211,16 @@ func TestCaptureSkippedWhenTheRecordBlocks(t *testing.T) {
 	if res.Outcome != CaptureSkipped || len(b.eng.released) != 1 || len(b.eng.checkpoints) != 0 {
 		t.Fatalf("%+v", res)
 	}
+	// Another capture holding the record past the bound (TransientWait
+	// after warm): refused and released (TestCaptureWaitsOutABusyRecord).
 	b = newCaptureBed(t, shapes[0], "sr-a")
 	b.eng.notClaimed = true
 	res = b.cap.Attempt(context.Background(), "sr-a")
-	if res.Outcome != CaptureSkipped || len(b.eng.checkpoints) != 0 {
+	if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonRecordBusy || len(b.eng.checkpoints) != 0 || len(b.eng.released) != 1 {
 		t.Fatalf("%+v", res)
+	}
+	if b.eng.marks != 1 || b.eng.unmarks != 1 {
+		t.Fatalf("the edge's capturing mark: marks %d unmarks %d", b.eng.marks, b.eng.unmarks)
 	}
 }
 

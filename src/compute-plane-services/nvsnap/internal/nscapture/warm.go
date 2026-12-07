@@ -68,6 +68,24 @@ func heldWarmSince(p *corev1.Pod, hw *HeldWorker) (since time.Time, why string) 
 	return time.Time{}, fmt.Sprintf("pod %s: containers not ready", p.Name)
 }
 
+// restartedMember names a member any of whose containers restarted: it is
+// never warm (WarmSince), so its pod set is never captured.
+func restartedMember(members []*corev1.Pod) (string, bool) {
+	for _, p := range members {
+		for _, cs := range p.Status.InitContainerStatuses {
+			if cs.RestartCount > 0 {
+				return p.Name, true
+			}
+		}
+		for _, cs := range p.Status.ContainerStatuses {
+			if cs.RestartCount > 0 {
+				return p.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
 // ownContainersReady reports whether every container of p but worker
 // ("" for none) has started and is ready.
 func ownContainersReady(p *corev1.Pod, worker string) bool {

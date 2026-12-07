@@ -308,3 +308,22 @@ func TestNamespaceRestoreEndsOnAContainerRestart(t *testing.T) {
 		t.Errorf("pods left = %v; the session's pods must all go, nothing else", left)
 	}
 }
+
+// Node agents not settled (a rollout in progress) is waited out with the
+// namespace held; a record another capture is writing is busy.
+func TestAgentsUnsettledAndBusyRecordAreWaitedOut(t *testing.T) {
+	r := agentsRefusal(agentsSettledOn([]corev1.Pod{agentPod("a", "n1", "5d5b747bdd", true), agentPod("b", "n2", "7878db479d", true)}, []string{"n1"}))
+	if r.Reason != nscapture.ReasonAgentsUnsettled || !nscapture.Waits(r.Reason) || !strings.Contains(r.Detail, "rollout") {
+		t.Fatalf("%+v", r)
+	}
+	never := func(map[string]string) bool { return false }
+	if why, busy, _ := recordBlocks(map[string]string{"state": criuGroupStateCapturing}, "s", never); why == "" || !busy {
+		t.Fatalf("capturing: %q busy %v", why, busy)
+	}
+	if why, busy, _ := recordBlocks(map[string]string{"state": criuGroupStateVerifying}, "s", never); why == "" || busy {
+		t.Fatalf("verifying: %q busy %v", why, busy)
+	}
+	if why, busy, _ := recordBlocks(map[string]string{nsRefusalClassKey: string(nscapture.Structural), nsRefusedStickyKey: "s", "state": criuGroupStateFailed}, "s", never); why == "" || busy {
+		t.Fatalf("refused: %q busy %v", why, busy)
+	}
+}

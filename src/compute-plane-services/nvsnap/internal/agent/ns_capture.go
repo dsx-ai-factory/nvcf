@@ -58,9 +58,11 @@ type NamespaceCaptureConfig struct {
 	ExcludeSelector string
 	// IndexLabelKeys override the pod labels that carry a pod's index.
 	IndexLabelKeys []string
-	// WarmFor and RestoreWait override nscapture's defaults when set.
-	WarmFor     time.Duration
-	RestoreWait time.Duration
+	// WarmFor, RestoreWait and TransientWait override nscapture's
+	// defaults when set.
+	WarmFor       time.Duration
+	RestoreWait   time.Duration
+	TransientWait time.Duration
 }
 
 // nsConfig is the nscapture configuration of c.
@@ -76,6 +78,9 @@ func (c NamespaceCaptureConfig) nsConfig() nscapture.Config {
 	}
 	if c.RestoreWait > 0 {
 		cfg.RestoreWait = c.RestoreWait
+	}
+	if c.TransientWait > 0 {
+		cfg.TransientWait = c.TransientWait
 	}
 	// The record key's scope is v1's (criu_group_scope.go).
 	cfg.ScopeLabels = append([]string(nil), criuScopeLabels...)
@@ -102,6 +107,9 @@ type nsCapture struct {
 	// seen: "<namespace>/<pod>/<uid>" -> when its worker was first seen
 	// unheld with its inference ready (nscapture.Capturer.Seen).
 	seen sync.Map
+	// deferred: namespace -> the reason its last attempt was deferred for,
+	// so that a deferral is logged at Info once per reason.
+	deferred sync.Map
 }
 
 // seenAt is nscapture.Capturer.Seen over n.seen.
@@ -110,8 +118,10 @@ func (n *nsCapture) seenAt(key string) time.Time {
 	return t.(time.Time)
 }
 
-// forget drops what n.seen holds of namespace ns: it is decided.
+// forget drops what n.seen and n.deferred hold of namespace ns: it is
+// decided.
 func (n *nsCapture) forget(ns string) {
+	n.deferred.Delete(ns)
 	n.seen.Range(func(k, _ any) bool {
 		if strings.HasPrefix(k.(string), ns+"/") {
 			n.seen.Delete(k)
@@ -257,6 +267,18 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 			return d
 		}
 		return nsAttemptEvery
+	case nscapture.CaptureDeferred:
+		// Not decided: the namespace stays held (its worker holds renewed,
+		// its edge held) and the next attempt decides again, until the
+		// bound (RetryAt), past which the refusal is final.
+		fields["waitUntil"] = res.RetryAt.UTC().Format(time.RFC3339)
+		entry := log.WithFields(fields).WithField("detail", res.Detail)
+		if last, ok := n.deferred.Swap(ns, res.Refusal.Reason); !ok || last != res.Refusal.Reason {
+			entry.Info("namespace capture: not captured yet; the namespace stays held and is decided again")
+		} else {
+			entry.Debug("namespace capture: not captured yet; the namespace stays held and is decided again")
+		}
+		return nsAttemptEvery
 	}
 	if res.ReleaseErr != "" {
 		// Decided, but a worker is still held: decide again.
@@ -309,25 +331,31 @@ const (
 	nsRefusalClassKey  = "refusalClass"
 )
 
-func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string, error) {
+func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string, bool, error) {
 	cm, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return "", nil
+		return "", false, nil
 	}
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	d := cm.Data
+	return recordBlocks(cm.Data, sticky, func(d map[string]string) bool { return e.n.c.groupRecaptures(ctx, d) })
+}
+
+// recordBlocks is RecordBlocks over record data d: busy when another
+// capture is writing it (state capturing, not yet stale: recaptures says
+// it may not be taken over), which ends.
+func recordBlocks(d map[string]string, sticky string, recaptures func(map[string]string) bool) (string, bool, error) {
 	if d[nsRefusalClassKey] == string(nscapture.Structural) {
 		if d[nsRefusedStickyKey] == sticky {
-			return "refused for this configuration, bundle, shim flags and agent build: " + d["reason"], nil
+			return "refused for this configuration, bundle, shim flags and agent build: " + d["reason"], false, nil
 		}
-		return "", nil // the bundle, a shim flag or the agent changed: tried again
+		return "", false, nil // the bundle, a shim flag or the agent changed: tried again
 	}
-	if !e.n.c.groupRecaptures(ctx, d) {
-		return "the record is " + d["state"], nil
+	if !recaptures(d) {
+		return "the record is " + d["state"], d["state"] == criuGroupStateCapturing, nil
 	}
-	return "", nil
+	return "", false, nil
 }
 
 // Sticky keys a structural refusal by what decided it: the node bundle
@@ -396,13 +424,20 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 		return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: err.Error()}
 	}
 	if err := a.agentsSettled(ctx, plan.Pods()); err != nil {
-		return &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: err.Error()}
+		return agentsRefusal(err)
 	}
 	b := blocking(a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, e.log))
 	if len(b) == 0 {
 		return nil
 	}
 	return preflightRefusal(b)
+}
+
+// agentsRefusal is the refusal for node agents not settled for a capture
+// (agentsSettled): it clears on its own, a rollout ending, and is waited
+// out with the namespace held (nscapture.Waits).
+func agentsRefusal(err error) *nscapture.Refusal {
+	return &nscapture.Refusal{Reason: nscapture.ReasonAgentsUnsettled, Detail: err.Error()}
 }
 
 // preflightRefusal classes blocking preflight findings: RDMA device files
@@ -585,6 +620,17 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 			}
 		}
 	}
+}
+
+// MarkCapturing marks the held edge pods as being captured
+// (holdForCapture): their hold then lasts the capture's timeout from now.
+func (e *nsEngine) MarkCapturing(ctx context.Context, edge []*corev1.Pod) (string, error) {
+	return e.n.c.holdForCapture(ctx, edge, e.log)
+}
+
+// UnmarkCapturing removes the mark of a capture that did not start.
+func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
+	e.n.c.unholdForCapture(ctx, edge, e.log)
 }
 
 // considerPlaceholder acts on pod, a placeholder of a namespace's restore

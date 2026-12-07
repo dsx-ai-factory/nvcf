@@ -222,7 +222,7 @@ func TestNSStructuralRefusalTriedAgainWhenWhatDecidedItChanges(t *testing.T) {
 	})
 	blocks := func() string {
 		t.Helper()
-		why, err := e.RecordBlocks(context.Background(), key, e.Sticky(key))
+		why, _, err := e.RecordBlocks(context.Background(), key, e.Sticky(key))
 		if err != nil {
 			t.Fatal(err)
 		}

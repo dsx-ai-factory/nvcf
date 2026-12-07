@@ -37,6 +37,12 @@ const (
 	ReasonPreflight     = "preflight"
 	ReasonNotWarm       = "not-warm"
 	ReasonCaptureFailed = "capture-failed"
+	// ReasonAgentsUnsettled: the members' node agents are not settled (a
+	// rollout in progress, one terminating, not Ready or missing).
+	ReasonAgentsUnsettled = "agents-unsettled"
+	// ReasonRecordBusy: another capture of the same function version is
+	// writing the record.
+	ReasonRecordBusy = "record-busy"
 )
 
 var reasonClass = map[string]Class{
@@ -50,7 +56,27 @@ var reasonClass = map[string]Class{
 	ReasonPreflight:     Transient,
 	ReasonNotWarm:       Transient,
 	ReasonCaptureFailed: Transient,
+
+	ReasonAgentsUnsettled: Transient,
+	ReasonRecordBusy:      Transient,
 }
+
+// waits are the transient reasons that clear on their own while the
+// namespace stays held: an agent rollout ends, a member still coming up
+// starts, a controller reaches its replicas, another capture finishes
+// writing the record. Refused for one of them, the namespace is not
+// released: it stays held and is decided again, up to Config.TransientWait
+// (Capturer.refuseOrWait). Every other refusal is final at once: the
+// namespace is released and serves cold.
+var waits = map[string]bool{
+	ReasonAgentsUnsettled: true,
+	ReasonMemberChanged:   true,
+	ReasonEdgeDepends:     true,
+	ReasonRecordBusy:      true,
+}
+
+// Waits reports whether a refusal for reason is waited out (waits).
+func Waits(reason string) bool { return waits[reason] }
 
 // ClassOf is the class of a reason; an unknown reason is transient (it
 // does not shut the configuration out for good).

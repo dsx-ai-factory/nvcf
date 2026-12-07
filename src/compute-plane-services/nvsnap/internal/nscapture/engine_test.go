@@ -29,8 +29,13 @@ type fakeEngine struct {
 	onRead func(n int, pods []corev1.Pod)
 	reads  int
 
-	blocks    string
-	preflight *Refusal
+	blocks string
+	busy   bool
+	// serving: MarkCapturing's answer; marks counts its calls, unmarks
+	// UnmarkCapturing's.
+	serving        string
+	marks, unmarks int
+	preflight      *Refusal
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
@@ -97,15 +102,22 @@ func (e *fakeEngine) Read(_ context.Context, _ string) (map[string]string, []cor
 	return e.nsLabels, pods, e.svcs, nil
 }
 
-func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, error) {
+func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, bool, error) {
 	if e.blocks != "" {
-		return e.blocks, nil
+		return e.blocks, e.busy, nil
 	}
 	if r, ok := e.records[key]; ok && r.State == StateComplete {
-		return "a capture exists", nil
+		return "a capture exists", false, nil
 	}
-	return "", nil
+	return "", false, nil
 }
+
+func (e *fakeEngine) MarkCapturing(context.Context, []*corev1.Pod) (string, error) {
+	e.marks++
+	return e.serving, nil
+}
+
+func (e *fakeEngine) UnmarkCapturing(context.Context, []*corev1.Pod) { e.unmarks++ }
 
 func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.preflight }
 

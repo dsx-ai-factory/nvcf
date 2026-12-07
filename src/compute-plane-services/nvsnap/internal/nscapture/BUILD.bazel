@@ -47,6 +47,7 @@ go_test(
         "restore_test.go",
         "scale_test.go",
         "session_test.go",
+        "transient_test.go",
     ],
     embed = [":nscapture"],
     deps = [

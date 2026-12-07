@@ -49,7 +49,11 @@ func (e *e2eEngine) Read(_ context.Context, ns string) (map[string]string, []cor
 	defer e.b.mu.Unlock()
 	return e.b.labels[ns], append([]corev1.Pod(nil), e.b.live[ns]...), e.b.svcs[ns], nil
 }
-func (e *e2eEngine) RecordBlocks(context.Context, string, string) (string, error)  { return "", nil }
+func (e *e2eEngine) RecordBlocks(context.Context, string, string) (string, bool, error) {
+	return "", false, nil
+}
+func (e *e2eEngine) MarkCapturing(context.Context, []*corev1.Pod) (string, error)  { return "", nil }
+func (e *e2eEngine) UnmarkCapturing(context.Context, []*corev1.Pod)                {}
 func (e *e2eEngine) Preflight(context.Context, *nscapture.Plan) *nscapture.Refusal { return nil }
 func (e *e2eEngine) InboundConns(context.Context, *corev1.Pod) ([]nscapture.Conn, error) {
 	return nil, nil

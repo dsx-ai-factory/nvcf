@@ -37,10 +37,12 @@ type CaptureEngine interface {
 	Read(ctx context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error)
 	// RecordBlocks reports why record key may not be captured now (one
 	// exists and is usable, being captured, out of attempts, or refused
-	// for good under the same sticky key); "" when it may.
-	RecordBlocks(ctx context.Context, key, sticky string) (string, error)
+	// for good under the same sticky key); "" when it may. busy is set
+	// when the reason is another capture writing it, which ends.
+	RecordBlocks(ctx context.Context, key, sticky string) (why string, busy bool, err error)
 	// Preflight returns why the plan's capture would fail before anything
-	// stops: transient (ReasonPreflight) or structural (ReasonTransport).
+	// stops: transient (ReasonPreflight; ReasonAgentsUnsettled, waited
+	// out) or structural (ReasonTransport).
 	Preflight(ctx context.Context, plan *Plan) *Refusal
 	// InboundConns samples an edge pod's TCP connections.
 	InboundConns(ctx context.Context, p *corev1.Pod) ([]Conn, error)
@@ -73,6 +75,13 @@ type CaptureEngine interface {
 	DeleteMembers(ctx context.Context, pods []*corev1.Pod)
 	// ReleaseEdge lets the edge pods serve.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
+	// MarkCapturing marks the held edge pods as being captured, so that
+	// their hold lasts the capture's timeout from now rather than running
+	// out from when they became warm; serving names an edge pod already
+	// released into service. UnmarkCapturing undoes it for a capture that
+	// did not start.
+	MarkCapturing(ctx context.Context, edge []*corev1.Pod) (serving string, err error)
+	UnmarkCapturing(ctx context.Context, edge []*corev1.Pod)
 	// Sticky is the sticky key of record key: the bundle version and shim
 	// flags with it.
 	Sticky(key string) string
@@ -83,10 +92,14 @@ const (
 	CaptureNotApplicable = "not-applicable"
 	CaptureNotLeader     = "not-leader"
 	CaptureWait          = "wait"
-	CaptureSkipped       = "skipped"
-	CaptureRefused       = "refused"
-	CaptureFailed        = "failed"
-	CaptureCaptured      = "captured"
+	// CaptureDeferred: refused for a reason that clears on its own
+	// (Waits); the namespace stays held and is decided again, until
+	// RetryAt, the bound.
+	CaptureDeferred = "deferred"
+	CaptureSkipped  = "skipped"
+	CaptureRefused  = "refused"
+	CaptureFailed   = "failed"
+	CaptureCaptured = "captured"
 )
 
 // CaptureResult is one attempt's outcome.
@@ -94,7 +107,8 @@ type CaptureResult struct {
 	Outcome string
 	Key     string
 	Refusal *Refusal
-	// RetryAt is when a waiting attempt may go on (members warm).
+	// RetryAt is when a waiting attempt may go on (members warm); for a
+	// deferred one, the bound past which the refusal is final.
 	RetryAt time.Time
 	Detail  string
 	Members int
@@ -147,12 +161,12 @@ func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
 }
 
 // Attempt runs one capture attempt of namespace ns. Every decision (any
-// outcome but waiting, or another node's lead) clears the namespace's
-// worker holds: nothing will capture it now.
+// outcome but waiting, deferred, or another node's lead) clears the
+// namespace's worker holds: nothing will capture it now.
 func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	res := c.attempt(ctx, ns)
 	switch res.Outcome {
-	case CaptureWait, CaptureNotLeader:
+	case CaptureWait, CaptureDeferred, CaptureNotLeader:
 	default:
 		if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 			res.ReleaseErr = err.Error()
@@ -199,14 +213,18 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return CaptureResult{Outcome: CaptureNotLeader, Key: key}
 	}
 	res := CaptureResult{Key: key, Members: len(plan.Members)}
-	if why, err := c.Engine.RecordBlocks(ctx, key, c.Engine.Sticky(key)); err != nil {
+	// A record another capture is writing is waited out once the
+	// namespace is warm (refuseOrWait); any other block is final.
+	why, busy, err := c.Engine.RecordBlocks(ctx, key, c.Engine.Sticky(key))
+	if err != nil {
 		res.Outcome, res.Detail = CaptureWait, "cannot read the record: "+err.Error()
 		return res
-	} else if why != "" {
+	} else if why != "" && !busy {
 		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", why)
 		res.Outcome, res.Detail = CaptureSkipped, why
 		return res
 	}
+	recordBusy := why
 	mode, held, why, wait := c.holdMode(ctx, plan, pods)
 	res.HoldMode = mode
 	if mode == HoldModeEdge && why != "" {
@@ -223,26 +241,34 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		res.Outcome, res.Detail = CaptureWait, why
 		return res
 	}
-	if ok, at, why := WarmHeld(plan.Pods(), held, c.now(), c.Config.WarmFor); !ok {
-		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
-			return c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who))
+	ok, warmAt, why := WarmHeld(plan.Pods(), held, c.now(), c.Config.WarmFor)
+	if !ok {
+		if who, restarted := restartedMember(plan.Pods()); restarted {
+			// Never warm again: nothing would capture this pod set.
+			return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNotWarm, "member %s restarted before the capture", who)))
 		}
-		res.Outcome, res.RetryAt, res.Detail = CaptureWait, at, why
+		if who, waits := EdgeDependency(plan.Pods(), plan.Edge, c.now(), c.Config.EdgeDependencyWait); waits {
+			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonEdgeDepends, "member %s has not started while the edge is held", who), edgeReadySince(plan.Edge)))
+		}
+		res.Outcome, res.RetryAt, res.Detail = CaptureWait, warmAt, why
 		return res
 	}
+	// From here, a refusal that clears on its own is waited out from
+	// warmAt, when the namespace could first have been captured.
+	if recordBusy != "" {
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonRecordBusy, "%s", recordBusy), warmAt))
+	}
 	if r := c.Engine.Preflight(ctx, plan); r != nil {
-		return c.refuse(ctx, key, plan.Edge, r)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
 	scale, r := c.readScale(ctx, plan, pods)
 	if r != nil {
-		return c.refuse(ctx, key, plan.Edge, r)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
 	if mode == HoldModeEdge {
 		// Held workers pull nothing: the edge sample is the fallback's.
 		if r := c.edgeHeld(ctx, plan); r != nil {
-			r := c.refuse(ctx, key, plan.Edge, r)
-			r.HoldMode, r.HoldDetail = res.HoldMode, res.HoldDetail
-			return r
+			return c.with(res, c.refuse(ctx, key, plan.Edge, r))
 		}
 	}
 	// The pod set the plan was made of, still: a member added, gone or
@@ -253,22 +279,34 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	if r := c.Config.SameMembers(plan, now); r != nil {
-		return c.refuse(ctx, key, plan.Edge, asRefusal(r))
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, asRefusal(r), warmAt))
 	}
 	if again, r := c.readScale(ctx, plan, now); r != nil {
-		return c.refuse(ctx, key, plan.Edge, r)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
-		return c.refuse(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"))
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"), warmAt))
+	}
+	// The edge's hold runs out from when it became warm; a capture that
+	// starts late (after a wait) must not outlive it, so the hold is
+	// restarted for the capture's timeout from now.
+	serving, err := c.Engine.MarkCapturing(ctx, plan.Edge)
+	if err != nil {
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "mark the edge as being captured: %v", err), warmAt))
+	}
+	if serving != "" && mode == HoldModeEdge {
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonEdgeNotHeld, "edge pod %s already serves", serving)))
 	}
 	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
 	if err != nil {
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()
 		return res
 	}
 	if !claimed {
-		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", "another capture holds the record")
-		res.Outcome, res.Detail = CaptureSkipped, "another capture holds the record"
-		return res
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonRecordBusy, "another capture holds the record"), warmAt))
 	}
 	addrs := c.Engine.ServiceAddrs(ctx, plan)
 	results, stopped, err := c.Engine.Checkpoint(ctx, plan)
@@ -332,6 +370,28 @@ func asRefusal(err error) *Refusal {
 		return r
 	}
 	return refuse(ReasonPreflight, "%v", err)
+}
+
+// with is r, an outcome of an attempt that got as far as res, with res's
+// counts and hold mode.
+func (c *Capturer) with(res, r CaptureResult) CaptureResult {
+	r.Members, r.HoldMode, r.HoldDetail = res.Members, res.HoldMode, res.HoldDetail
+	return r
+}
+
+// refuseOrWait is refuse, but for a refusal that clears on its own
+// (Waits): until since+TransientWait the namespace stays held (deferred)
+// and is decided again; past it, or with since zero, refuse. since is read
+// from the pods, so the bound is the same after an agent restart.
+func (c *Capturer) refuseOrWait(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal, since time.Time) CaptureResult {
+	if Waits(r.Reason) && !since.IsZero() && c.Config.TransientWait > 0 {
+		until := since.Add(c.Config.TransientWait)
+		if c.now().Before(until) {
+			return CaptureResult{Outcome: CaptureDeferred, Key: key, Refusal: r, RetryAt: until, Detail: r.Error()}
+		}
+		r = &Refusal{Reason: r.Reason, Detail: fmt.Sprintf("%s (still so %s after it could first be captured)", r.Detail, c.Config.TransientWait)}
+	}
+	return c.refuse(ctx, key, edge, r)
 }
 
 // refuse ends an attempt before anything stopped: the edge serves, and a

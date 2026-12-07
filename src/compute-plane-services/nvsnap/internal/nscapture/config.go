@@ -47,6 +47,15 @@ type Config struct {
 	// containers ready, while another member has not started: such a
 	// member waits on the edge, and the hold is released.
 	EdgeDependencyWait time.Duration
+	// TransientWait bounds how long a namespace held for its capture stays
+	// held after a refusal that clears on its own (Waits): an agent
+	// rollout, a member still coming up, a record being written. It runs
+	// from when the namespace could first have been captured (every member
+	// warm for WarmFor; for a member not started, from when the edge
+	// became ready), read from the pods, so an agent restart does not
+	// extend it. Past it, the namespace is released and serves cold. Zero
+	// waits for none: every refusal releases at once.
+	TransientWait time.Duration
 }
 
 // ExcludeRules are the pods a namespace runs that are not the function's
@@ -97,6 +106,7 @@ func DefaultConfig() Config {
 		WarmFor:            60 * time.Second,
 		RestoreWait:        10 * time.Minute,
 		EdgeDependencyWait: 5 * time.Minute,
+		TransientWait:      30 * time.Minute,
 	}
 }
 
@@ -130,6 +140,9 @@ func (c Config) Validate() error {
 		if _, err := labels.Parse(c.Exclude.Selector); err != nil {
 			return fmt.Errorf("namespace capture: exclude selector: %w", err)
 		}
+	}
+	if c.TransientWait < 0 {
+		return fmt.Errorf("namespace capture: transient wait %s is negative", c.TransientWait)
 	}
 	for k, v := range c.ScaleResources {
 		if !strings.Contains(k, "/") || v == "" {
