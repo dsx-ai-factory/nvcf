@@ -387,13 +387,20 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   edge source, the restored pods; those without the API are workers behind
   the ones that answered.
 - **When:** at once when the checks hold; no fixed wait.
-- **Fail:** not served 3 min after the last restored pod became Ready
-  (`restoredRequestDeadline`), decided by an attempt that started past it,
-  never by the first one. An agent that comes late keeps asking for at least
+- **Fail:** a definite failure still seen 3 min after the last restored pod
+  became Ready (`restoredRequestDeadline`), decided by an attempt that
+  started past it, never by the first one. Definite: a connection refused or
+  reset by a pod the restore made, an HTTP 5xx other than 503, no model
+  listed, a 200 without text. Busy is never a failure: 429, 503, or no
+  answer within the timeout (a full queue: a v2 restore is asked while NVCF
+  routes customer traffic to it), or a refusal by an edge pod the restore
+  did not make. With only busy outcomes the restore passes on readiness
+  once every pod has held Ready 6 min (reason `busy`); before that nothing
+  is decided. An agent that comes late keeps asking for at least
   1 min after its first attempt answered. A pod not Ready 20 min after its
   restore fails as before (`restoredServeDeadline`). The reason names the
-  edge pod and what it returned: "lists no model", "no answer within", or the
-  HTTP status and up to 200 bytes of the body. The 3 min: a restored engine
+  edge pod and what it returned: "lists no model", or the HTTP status and up
+  to 200 bytes of the body. The 3 min: a restored engine
   is Ready within seconds of its restore, warm and reconnected; 3 min leaves
   room for worker re-registration, a first request's lazy setup and several
   attempts. With 30 s per request the fall-back to a cold start comes about
@@ -407,7 +414,8 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   nvsnap reads no engine's knobs.
 - **No API** is decided only on a definite HTTP answer: 404 or 405, a body
   that is not a model list, or a reply that is not HTTP. A port that accepts
-  and never answers, refuses, or resets is not serving, and fails.
+  and never answers is busy, not one without an API; one that refuses or
+  resets is not serving.
 - **From:** the edge pod's own network namespace when it runs on the
   deciding agent's node; else the namespace's NVCF worker pod on that node
   (the platform's own client of the edge); else a pod the restore made on
@@ -426,6 +434,7 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   | `readiness-only` | speaks no OpenAI-compatible API |
   | `auth` | answers 401 or 403 |
   | `no-generating-model` | lists models that all refuse both completion endpoints as a client error (embedding, reranking) |
+  | `busy` | answered only 429, 503 or past the timeout, every pod Ready |
 
 - **After a pass:** the record names the restore that served
   (`servedRestore`, `servedAt`), so an agent that restarts neither asks it
@@ -439,10 +448,10 @@ pod ([Edge hold](#edge-hold)), the OpenAI-compatible API answers:
   (`probationOver`, `afterProbation`); a pass by readiness has no
   probation. The edge
   is asked again once, 5 min after the pass, as patiently as the verify asks
-  (at least two attempts, 3 min from the re-ask's start, at least 1 min);
-  a restore that still does not serve is failed like any failed restore: its
-  session's pods are deleted and the failure counts against the capture's
-  budget (3).
+  (at least two attempts, 3 min from the re-ask's start, at least 1 min). It
+  measures and logs: by then the namespace serves customer traffic, so a
+  re-ask that finds it not serving deletes nothing and counts nothing. Only
+  an engine's death (the restored-pod watch) ends a restore that served.
 - **Taken down, not failed:** before any failure is recorded, the agent
   re-reads the namespace and the restore's pods. A namespace terminating, or
   a pod of the restore or its session being deleted or gone (a scale-down

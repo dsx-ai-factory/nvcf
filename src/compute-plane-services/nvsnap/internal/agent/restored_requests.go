@@ -148,7 +148,9 @@ const (
 	edgeNoAPI                     // a definite HTTP answer that it speaks no OpenAI-compatible API
 	edgeAuth                      // the API asks for credentials (401, 403)
 	edgeNoGen                     // the API lists models, none of which generates (embedding, reranker)
-	edgeFailed                    // has not served (yet)
+	edgeBusy                      // Ready but saturated: 429, 503, or no answer within the timeout
+	edgeDown                      // the connection refused or reset
+	edgeFailed                    // has not served (yet), definitely: a 5xx but 503, no model listed, no text
 )
 
 // Reasons a restore is verified by readiness alone (the verified
@@ -157,6 +159,10 @@ const (
 	readinessNoAPI = "readiness-only"
 	readinessAuth  = "auth"
 	readinessNoGen = "no-generating-model"
+	// readinessBusy: every attempt that did not serve found the edge busy
+	// (429, 503, a request past its timeout) while its pods stayed Ready.
+	// Under customer load that is a full queue, not a failed restore.
+	readinessBusy = "busy"
 )
 
 // edgeUse is how an edge pod that served is asked again: its base URL, its
@@ -174,7 +180,8 @@ type edgeUse struct {
 type servingCheck struct {
 	served   []edgeUse
 	readyOn  map[string][]string // readiness-only reason -> edge pods
-	failure  string              // the first edge pod that has not served, and why
+	failure  string              // the first edge pod that definitely has not served, and why
+	busy     string              // the first edge pod that was busy, and why
 	requests int                 // completions sent
 }
 
@@ -198,14 +205,15 @@ func verifyBatch(gpuMembers int) int {
 // release.
 type edgeClient func(p *corev1.Pod) (*http.Client, func())
 
-// checkServing sends one attempt's requests through every edge pod. The
-// clients of the pods that served stay open for more batches; the caller
-// releases them (servingCheck.release).
-func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, batch int) servingCheck {
+// checkServing sends one attempt's requests through every edge pod;
+// restored tells the pods the restore made. The clients of the pods that
+// served stay open for more batches; the caller releases them
+// (servingCheck.release).
+func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, batch int, restored func(*corev1.Pod) bool) servingCheck {
 	out := servingCheck{readyOn: map[string][]string{}}
 	for _, p := range edge {
 		hc, release := clients(p)
-		v, why, use, n := checkEdgePod(ctx, hc, p, batch)
+		v, why, use, n := checkEdgePod(ctx, hc, p, batch, restored != nil && restored(p))
 		out.requests += n
 		switch v {
 		case edgeServed:
@@ -218,6 +226,10 @@ func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, b
 			out.readyOn[readinessAuth] = append(out.readyOn[readinessAuth], p.Name)
 		case edgeNoGen:
 			out.readyOn[readinessNoGen] = append(out.readyOn[readinessNoGen], p.Name)
+		case edgeBusy:
+			if out.busy == "" {
+				out.busy = why
+			}
 		case edgeFailed:
 			if out.failure == "" {
 				out.failure = why
@@ -229,8 +241,10 @@ func checkServing(ctx context.Context, clients edgeClient, edge []*corev1.Pod, b
 }
 
 // checkEdgePod finds the port pod p serves the OpenAI-compatible API on
-// and sends the batch through it. It returns the completions it sent.
-func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int) (edgeVerdict, string, edgeUse, int) {
+// and sends the batch through it. It returns the completions it sent. A
+// connection refused or reset is a failure from a pod the restore made
+// (restored), and busy from one it did not (a frontend restarting).
+func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int, restored bool) (edgeVerdict, string, edgeUse, int) {
 	ports := apiPorts(p)
 	if len(ports) == 0 {
 		return edgeNoAPI, "", edgeUse{}, 0
@@ -239,10 +253,15 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 	if ip == "" {
 		return edgeFailed, fmt.Sprintf("edge pod %s has no pod IP", p.Name), edgeUse{}, 0
 	}
-	var empty, auth, failed string
+	var empty, auth, failed, busy string
 	for _, port := range ports {
 		base := "http://" + net.JoinHostPort(ip, strconv.Itoa(port))
 		models, v, why := listModels(ctx, hc, base)
+		if v == edgeDown {
+			if v = edgeBusy; restored {
+				v = edgeFailed
+			}
+		}
 		switch v {
 		case edgeServed:
 			if len(models) > 0 {
@@ -264,6 +283,10 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 			if failed == "" {
 				failed = fmt.Sprintf("edge pod %s (port %d): %s", p.Name, port, why)
 			}
+		case edgeBusy:
+			if busy == "" {
+				busy = fmt.Sprintf("edge pod %s (port %d): %s", p.Name, port, why)
+			}
 		}
 	}
 	switch {
@@ -273,6 +296,8 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 		return edgeAuth, auth, edgeUse{}, 0
 	case failed != "":
 		return edgeFailed, failed, edgeUse{}, 0
+	case busy != "":
+		return edgeBusy, busy, edgeUse{}, 0
 	}
 	return edgeNoAPI, "", edgeUse{}, 0
 }
@@ -280,9 +305,10 @@ func checkEdgePod(ctx context.Context, hc *http.Client, p *corev1.Pod, batch int
 // listModels reads GET /v1/models at base: the model IDs (edgeServed,
 // maybe none, with the body quoted in why). Only a definite HTTP answer
 // says the port speaks no API (edgeNoAPI): 404 or 405, a body that is not
-// a model list, or a reply that is not HTTP. 401 or 403 is edgeAuth.
-// Anything else, a connection refused or reset or a timeout included, is
-// edgeFailed: a hung server must not pass as one without an API.
+// a model list, or a reply that is not HTTP. 401 or 403 is edgeAuth. 429,
+// 503 or no answer within the timeout is edgeBusy (a hung server does not
+// pass as one without an API); a connection refused or reset is edgeDown;
+// any other answer is edgeFailed.
 func listModels(ctx context.Context, hc *http.Client, base string) ([]string, edgeVerdict, string) {
 	ctx, cancel := context.WithTimeout(ctx, verifyModelsTimeout)
 	defer cancel()
@@ -296,9 +322,9 @@ func listModels(ctx context.Context, hc *http.Client, base string) ([]string, ed
 			return nil, edgeNoAPI, ""
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, edgeFailed, fmt.Sprintf("GET /v1/models: no answer within %s", verifyModelsTimeout)
+			return nil, edgeBusy, fmt.Sprintf("GET /v1/models: no answer within %s", verifyModelsTimeout)
 		}
-		return nil, edgeFailed, "GET /v1/models: " + err.Error()
+		return nil, edgeDown, "GET /v1/models: " + err.Error()
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, verifyBodyMax))
 	_ = resp.Body.Close()
@@ -307,6 +333,8 @@ func listModels(ctx context.Context, hc *http.Client, base string) ([]string, ed
 		return nil, edgeNoAPI, ""
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, edgeAuth, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))
+	case busyStatus(resp.StatusCode):
+		return nil, edgeBusy, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))
 	case resp.StatusCode != http.StatusOK:
 		return nil, edgeFailed, fmt.Sprintf("GET /v1/models: HTTP %d: %s", resp.StatusCode, quote(body))
 	}
@@ -334,8 +362,15 @@ const (
 	answerOK     answer = iota // HTTP 200 with generated text
 	answerClient               // 400, 404, 405, 422: the request does not fit this endpoint or model
 	answerAuth                 // 401, 403
-	answerFailed               // 5xx, any other status, no answer in time, or 200 without text
+	answerBusy                 // 429, 503, or no answer within the timeout: a full queue
+	answerFailed               // a 5xx but 503, any other status, a broken connection, or 200 without text
 )
+
+// busyStatus reports an HTTP status that says the server is saturated,
+// not broken: 429 or 503.
+func busyStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+}
 
 // completeBatch sends batch completions through base. Each listed model
 // (up to verifyModelsMax) is first asked once, by chat and, on a client
@@ -343,8 +378,9 @@ const (
 // does not generate (an embedding or reranking model). The rest of the
 // batch goes concurrently, distinct prompts, over the models that
 // generated. It returns edgeServed with how to ask again, edgeNoGen when no
-// listed model generates, edgeAuth, or edgeFailed with why; and the
-// completions it sent.
+// listed model generates, edgeAuth, edgeBusy when only a saturated edge
+// kept it from serving, or edgeFailed with why; and the completions it
+// sent.
 func completeBatch(ctx context.Context, hc *http.Client, base string, models []string, batch int) (edgeUse, edgeVerdict, string, int) {
 	if len(models) > verifyModelsMax {
 		models = models[:verifyModelsMax]
@@ -375,7 +411,7 @@ func completeBatch(ctx context.Context, hc *http.Client, base string, models []s
 	}
 	wg.Wait()
 	use := edgeUse{base: base, endpoint: map[string]string{}}
-	auth := ""
+	auth, busy := "", ""
 	for i, f := range firsts {
 		switch f.a {
 		case answerOK:
@@ -383,11 +419,15 @@ func completeBatch(ctx context.Context, hc *http.Client, base string, models []s
 			use.endpoint[models[i]] = f.endpoint
 		case answerFailed:
 			return use, edgeFailed, f.why, len(models)
+		case answerBusy:
+			busy = f.why
 		case answerAuth:
 			auth = f.why
 		}
 	}
 	switch {
+	case busy != "":
+		return use, edgeBusy, busy, len(models)
 	case len(use.models) > 0:
 	case auth != "":
 		return use, edgeAuth, auth, len(models)
@@ -395,16 +435,21 @@ func completeBatch(ctx context.Context, hc *http.Client, base string, models []s
 		return use, edgeNoGen, "", len(models)
 	}
 	n := max(batch-len(use.models), 0)
-	if why := sendBatch(ctx, hc, use, len(models), n); why != "" {
+	if why, busy := sendBatch(ctx, hc, use, len(models), n); why != "" {
+		if busy {
+			return use, edgeBusy, why, len(models) + n
+		}
 		return use, edgeFailed, why, len(models) + n
 	}
 	return use, edgeServed, "", len(models) + n
 }
 
 // sendBatch sends n more completions through use, concurrently, numbered
-// from offset on; "" when each generated text.
-func sendBatch(ctx context.Context, hc *http.Client, use edgeUse, offset, n int) string {
+// from offset on; "" when each generated text, else why, busy when every
+// request that did not was busy (answerBusy).
+func sendBatch(ctx context.Context, hc *http.Client, use edgeUse, offset, n int) (string, bool) {
 	errs := make([]string, n)
+	busy := make([]bool, n)
 	var wg sync.WaitGroup
 	for i := 0; i < n; i++ {
 		wg.Add(1)
@@ -412,23 +457,25 @@ func sendBatch(ctx context.Context, hc *http.Client, use edgeUse, offset, n int)
 			defer wg.Done()
 			m := use.models[i%len(use.models)]
 			if a, why := completeOne(ctx, hc, use.base, use.endpoint[m], m, offset+i); a != answerOK {
-				errs[i] = why
+				errs[i], busy[i] = why, a == answerBusy
 			}
 		}(i)
 	}
 	wg.Wait()
-	failed, first := 0, ""
-	for _, e := range errs {
-		if e != "" {
-			if failed++; first == "" {
-				first = e
-			}
+	failed, first, allBusy := 0, "", true
+	for i, e := range errs {
+		if e == "" {
+			continue
 		}
+		if failed++; first == "" || (allBusy && !busy[i]) {
+			first = e // a definite failure named over a busy one
+		}
+		allBusy = allBusy && busy[i]
 	}
 	if failed > 0 {
-		return fmt.Sprintf("%d of %d requests failed; first: %s", failed, n, first)
+		return fmt.Sprintf("%d of %d requests failed; first: %s", failed, n, first), allBusy
 	}
-	return ""
+	return "", false
 }
 
 // verifyPrompt is request i's prompt. The part that differs comes first,
@@ -456,7 +503,7 @@ func completeOne(ctx context.Context, hc *http.Client, base, endpoint, model str
 	resp, err := hc.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return answerFailed, fmt.Sprintf("POST %s (model %s): no answer within %s", endpoint, model, verifyRequestTimeout)
+			return answerBusy, fmt.Sprintf("POST %s (model %s): no answer within %s", endpoint, model, verifyRequestTimeout)
 		}
 		return answerFailed, fmt.Sprintf("POST %s (model %s): %v", endpoint, model, err)
 	}
@@ -469,6 +516,8 @@ func completeOne(ctx context.Context, hc *http.Client, base, endpoint, model str
 		return answerClient, why
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return answerAuth, why
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return answerBusy, why
 	default:
 		return answerFailed, why
 	}

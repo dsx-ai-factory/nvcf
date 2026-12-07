@@ -110,7 +110,9 @@ func TestConsiderVerify_ShutdownPastDeadlineDecidesNothing(t *testing.T) {
 }
 
 // 3. A frontend that accepts and never answers, on a TCP probe's port, is
-// not one without an API: it fails the restore.
+// not one without an API. Nor is it a failure: a request that times out is
+// the edge busy (a saturated queue), so once every pod has held Ready for
+// restoredReadyHeldFor the restore passes on readiness, counted "busy".
 func TestConsiderVerify_HungFrontendOnTCPProbePortFails(t *testing.T) {
 	old := verifyModelsTimeout
 	verifyModelsTimeout = 100 * time.Millisecond
@@ -133,8 +135,11 @@ func TestConsiderVerify_HungFrontendOnTCPProbePortFails(t *testing.T) {
 		}
 	}
 	considerOnce(c, leader, 10*time.Second)
-	if d := groupRecord(t, kc); d["state"] != criuGroupStateRestoreFailed || !strings.Contains(d["reason"], "no answer within") {
-		t.Errorf("record = %v, want a failed restore: the frontend never answered", d)
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
+		t.Errorf("record = %v, want it verified on readiness: a hung frontend is busy, not failed", d)
+	}
+	if by := verifiedBy(c); by != readinessBusy {
+		t.Errorf("verified by %q, want %s (not %s: it is not an edge without an API)", by, readinessBusy, readinessNoAPI)
 	}
 }
 

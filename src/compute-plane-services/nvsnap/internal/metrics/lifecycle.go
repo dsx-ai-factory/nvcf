@@ -75,7 +75,7 @@ var (
 	// CaptureOutcomes counts captures by method and outcome; reason is the
 	// class of a failure or refusal; for a capture verified without
 	// requests, why its edge could not be asked ("readiness-only", "auth",
-	// "no-generating-model"); "" otherwise.
+	// "no-generating-model", "busy"); "" otherwise.
 	CaptureOutcomes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "capture_outcomes_total",

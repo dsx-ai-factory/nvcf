@@ -10,11 +10,14 @@ package agent
 // restore serves real requests (restored_requests.go): every pod the
 // restore made is Ready, and through every edge pod of the namespace
 // /v1/models lists a model and a batch of completions returns text. It
-// passes as soon as that holds. Its restore fails when that has not held
-// restoredRequestDeadline after every restored pod became Ready (and two
-// attempts have been made), or when a pod is not Ready
-// restoredServeDeadline after its restore. An agent shutting down decides
-// nothing.
+// passes as soon as that holds. Its restore fails only on a definite
+// failure still seen restoredRequestDeadline after every restored pod
+// became Ready (and two attempts have been made), or when a pod is not
+// Ready restoredServeDeadline after its restore. An edge that is busy
+// (429, 503, a request past its timeout: a full queue under customer
+// traffic) while every pod stays Ready never fails it: once the pods have
+// held Ready restoredReadyHeldFor it passes on readiness (busy). An agent
+// shutting down decides nothing.
 //
 // A pass is recorded on the record (groupServedRestoreKey), so an agent
 // that restarts neither asks that restore again nor holds it to
@@ -22,8 +25,7 @@ package agent
 // verifyProbation (a restore of it whose engine surely dies then fails the
 // capture as if it were still being verified, recordFailure), and the
 // edge is asked again once, verifyReaskAfter after the pass, as patiently
-// as the verify asks; a restore that stopped serving then fails like any
-// failed restore, against the capture's failure budget.
+// as the verify asks, to measure and log: it never ends the restore.
 //
 // An edge that cannot be asked is verified by readiness alone, every
 // restored pod Ready for restoredReadyHeldFor, and counted apart (the
@@ -42,6 +44,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,7 +208,7 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			log.WithFields(logrus.Fields{"verifiedBy": v.by, "enginesReached": v.reach.String()}).
 				Info("CRIU restore: the restored pods served; the capture's earlier failed restores are cleared")
 		}
-		c.reaskLater(ctx, pod, ref, key, pinned, v, log)
+		c.reaskLater(ctx, pod, key, pinned, v, log)
 	case !verifying && nsRestore && v.failure != "":
 		// A namespace restore of a verified capture that never served:
 		// its session ends cold; the capture keeps its failure budget
@@ -234,7 +237,7 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		log.WithFields(logrus.Fields{"verifiedBy": v.by, "enginesReached": v.reach.String()}).
 			Info("CRIU restore: the restored pods served; their capture is verified")
 		c.observeVerify(ctx, key, pod, cm.Data, v, log)
-		c.reaskLater(ctx, pod, ref, key, pinned, v, log)
+		c.reaskLater(ctx, pod, key, pinned, v, log)
 		c.afterProbation(ctx, key, pinned, func(ctx context.Context) {
 			if c.pastProbation != nil {
 				c.pastProbation(ctx, key)
@@ -292,7 +295,7 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 		if !ask.reask {
 			before = c.sampleEngines(ctx, gpuPods)
 		}
-		r := checkServing(ctx, clients, edge, batch)
+		r := checkServing(ctx, clients, edge, batch, func(p *corev1.Pod) bool { return slices.Contains(uids, p.UID) })
 		fields := logrus.Fields{"attempt": attempt, "edge": len(edge), "edgeKnown": known, "batch": batch, "requests": r.requests}
 		if ctx.Err() != nil {
 			r.release()
@@ -300,7 +303,7 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 			return serveVerdict{}
 		}
 		switch {
-		case r.failure == "" && len(r.served) > 0 && (len(r.readyOn) == 0 || !known):
+		case r.failure == "" && r.busy == "" && len(r.served) > 0 && (len(r.readyOn) == 0 || !known):
 			// With the edge unknown every restored pod is asked; those that
 			// cannot be asked are workers behind the ones that served.
 			var reach engineReach
@@ -316,7 +319,7 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 			log.WithFields(fields).WithFields(logrus.Fields{"servedBy": strings.Join(by, ","), "enginesReached": reach.String()}).
 				Info("CRIU restore: every edge pod served real requests")
 			return serveVerdict{served: true, by: verifiedByRequests, reach: reach}
-		case r.failure == "":
+		case r.failure == "" && r.busy == "":
 			r.release()
 			closeClients()
 			reason, on := readinessReason(r.readyOn)
@@ -336,15 +339,26 @@ func (c *criuAutoRestorer) restoreServing(ctx context.Context, pod *corev1.Pod, 
 			// attempt does not use up the agent's own time to ask.
 			end = maxTime(maxTime(readyAt, ask.from).Add(restoredRequestDeadline), time.Now().Add(restoredRequestMinTrying))
 		}
-		if attempt >= 2 && !started.Before(end) {
-			if ask.reask {
-				return serveVerdict{failure: fmt.Sprintf("not serving for %s of asking again (%d attempts): %s",
-					time.Since(ask.from).Truncate(time.Second), attempt, r.failure)}
-			}
+		why := r.failure
+		if why == "" {
+			why = r.busy
+		}
+		switch {
+		case attempt < 2 || started.Before(end):
+		case r.failure != "" && ask.reask:
+			return serveVerdict{failure: fmt.Sprintf("not serving for %s of asking again (%d attempts): %s",
+				time.Since(ask.from).Truncate(time.Second), attempt, r.failure)}
+		case r.failure != "":
 			return serveVerdict{failure: fmt.Sprintf("not serving %s after every restored pod became Ready (%d attempts): %s",
 				time.Since(readyAt).Truncate(time.Second), attempt, r.failure)}
+		case time.Since(readyAt) >= restoredReadyHeldFor:
+			// Only busy: a saturated queue under customer traffic, its pods
+			// Ready all along. Not a failed restore; verified by readiness.
+			log.WithFields(fields).WithFields(logrus.Fields{"reason": readinessBusy, "busy": why, "readyFor": restoredReadyHeldFor.String()}).
+				Warn("CRIU restore: the edge stayed busy (429, 503 or requests past their timeout) with every pod Ready; the restore is verified by readiness, not by requests")
+			return serveVerdict{served: true, by: readinessBusy}
 		}
-		log.WithFields(fields).WithField("reason", r.failure).Info("CRIU restore: the restored pods do not serve requests yet; asking again")
+		log.WithFields(fields).WithField("reason", why).Info("CRIU restore: the restored pods do not serve requests yet; asking again")
 		select {
 		case <-ctx.Done():
 			return serveVerdict{}
@@ -423,7 +437,7 @@ func (c *criuAutoRestorer) reachEngines(ctx context.Context, r servingCheck, gpu
 			break
 		}
 		for _, u := range r.served {
-			if why := sendBatch(ctx, u.hc, u, sent, batch); why != "" {
+			if why, _ := sendBatch(ctx, u.hc, u, sent, batch); why != "" {
 				log.WithField("reason", why).Warn("CRIU restore: a batch sent on to reach every engine failed; the restore is asked again later")
 				missing = 0
 			}
@@ -475,10 +489,11 @@ func (c *criuAutoRestorer) sampleEngines(ctx context.Context, pods []*corev1.Pod
 
 // reaskLater asks the edge of a restore that served once more,
 // verifyReaskAfter later, in the background, as patiently as the verify
-// asks (restoreServing). A restore that no longer serves then is failed
-// (failRestored): it counts against the capture's failure budget like any
-// failed restore. Once per restore.
-func (c *criuAutoRestorer) reaskLater(ctx context.Context, pod *corev1.Pod, ref restoredRef, key, pinned string, v serveVerdict, log *logrus.Entry) {
+// asks (restoreServing). It measures and logs: the namespace serves
+// customer traffic by then, and a restore that served is ended only by
+// its engine's death (the restored-pod watch), never by requests. Once
+// per restore.
+func (c *criuAutoRestorer) reaskLater(ctx context.Context, pod *corev1.Pod, key, pinned string, v serveVerdict, log *logrus.Entry) {
 	if v.by != verifiedByRequests {
 		return
 	}
@@ -494,7 +509,8 @@ func (c *criuAutoRestorer) reaskLater(ctx context.Context, pod *corev1.Pod, ref 
 		}
 		why := c.reask(ctx, pod, key, pinned, after, log)
 		if why != "" && ctx.Err() == nil {
-			c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine stopped serving %s after it served: %s", after, why))
+			log.WithFields(logrus.Fields{"after": after.String(), "reason": why}).
+				Warn("CRIU restore: the restored pods stopped serving requests after they served; not acted on (only an engine's death ends a restore that served)")
 		}
 		if c.reasked != nil {
 			c.reasked(key, why)

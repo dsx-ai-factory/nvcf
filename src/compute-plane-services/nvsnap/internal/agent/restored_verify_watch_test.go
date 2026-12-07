@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -117,11 +118,11 @@ func TestReask_BlipIsRiddenOut(t *testing.T) {
 	}
 }
 
-// B1. A restore that stopped serving at the re-ask, past the verify's
-// whole patience, fails like any failed restore: it counts against the
-// capture's budget and does not fail the capture outright, probation or
-// not.
-func TestReask_FailureCountsAgainstTheBudget(t *testing.T) {
+// Major 1. A restore that stops serving at the re-ask, while NVCF routes
+// traffic to it, is measured and logged, never ended: no pod is deleted
+// and nothing counts against the capture. Only an engine's death (the
+// restored-pod watch) ends a restore that served.
+func TestReask_FailureIsLoggedNotActedOn(t *testing.T) {
 	shortReask(t)
 	oldD := restoredRequestDeadline
 	restoredRequestDeadline = 200 * time.Millisecond
@@ -143,15 +144,14 @@ func TestReask_FailureCountsAgainstTheBudget(t *testing.T) {
 		t.Fatalf("record = %v, want it verified and on probation", d)
 	}
 	broken.Store(true)
-	if why := awaitReask(t, done); why == "" {
-		t.Fatal("the re-ask found a restore answering 500 serving")
+	if why := awaitReask(t, done); !strings.Contains(why, "engine gone") {
+		t.Fatalf("re-ask outcome %q, want the failure measured", why)
 	}
-	d := groupRecord(t, kc)
-	if d["state"] != criuGroupStateComplete || d[groupRestoreFailuresKey] != "1" {
-		t.Fatalf("record = %v, want the capture kept with one failed restore counted", d)
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete || d[groupRestoreFailuresKey] != "" {
+		t.Errorf("record = %v, want it untouched by the re-ask", d)
 	}
-	if r := d[groupLastRestoreFailureKey]; !strings.Contains(r, "stopped serving") {
-		t.Errorf("last failure %q, want the re-ask named", r)
+	if left := remainingPods(t, kc); len(left) < 2 {
+		t.Errorf("pods left = %v, want the restored pods kept", left)
 	}
 }
 
@@ -481,7 +481,7 @@ func TestCheckEdgePod_RealFrontendFixture(t *testing.T) {
 			// the frontend's probes would give.
 			q.Spec.Containers[0], q.Spec.Containers[1] = q.Spec.Containers[1], q.Spec.Containers[0]
 		}
-		v, why, use, n := checkEdgePod(context.Background(), hc, q, 2)
+		v, why, use, n := checkEdgePod(context.Background(), hc, q, 2, false)
 		if v != edgeServed || n != 2 || use.base != "http://127.0.0.1:8000" {
 			t.Errorf("order %v: verdict %v (%s), base %q, %d sent; want served through 8000", order, v, why, use.base, n)
 		}
@@ -583,4 +583,99 @@ func TestProbationOver(t *testing.T) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
+}
+
+// Major 1. An edge that is Ready but saturated (a 503 or 429, or a
+// request that waits past its timeout in a full queue) is busy, not
+// failed: once every pod has held Ready for restoredReadyHeldFor the
+// restore passes on readiness, counted "busy".
+func TestConsiderVerify_SaturatedEdgeIsBusyNotFailed(t *testing.T) {
+	oldT := verifyRequestTimeout
+	verifyRequestTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { verifyRequestTimeout = oldT })
+	for _, tc := range []struct {
+		name     string
+		models   int
+		complete func(string, string) (int, string)
+	}{
+		{"completions 503", http.StatusOK, func(string, string) (int, string) { return http.StatusServiceUnavailable, "overloaded" }},
+		{"completions 429", http.StatusOK, func(string, string) (int, string) { return http.StatusTooManyRequests, "rate limited" }},
+		{"completion queued past its timeout", http.StatusOK, func(string, string) (int, string) {
+			time.Sleep(400 * time.Millisecond)
+			return http.StatusOK, chatOK
+		}},
+		{"models 503", http.StatusServiceUnavailable, nil},
+		{"models 429", http.StatusTooManyRequests, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := serving(oneModel)
+			if tc.complete != nil {
+				f.complete = tc.complete
+			}
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/models" && tc.models != http.StatusOK {
+					http.Error(w, "busy", tc.models)
+					return
+				}
+				f.ServeHTTP(w, r)
+			})
+			c, kc, leader := verifyWith(t, h, time.Now().Add(-restoredReadyHeldFor-time.Minute))
+			considerOnce(c, leader, 10*time.Second)
+			if d := groupRecord(t, kc); d["state"] != criuGroupStateComplete {
+				t.Fatalf("record = %v, want it verified on readiness: a busy edge is not a failed restore", d)
+			}
+			if by := verifiedBy(c); by != readinessBusy {
+				t.Errorf("verified by %q, want %s", by, readinessBusy)
+			}
+		})
+	}
+}
+
+// Major 1. Busy before the pods have held Ready long enough decides
+// nothing: no failure at the request deadline.
+func TestConsiderVerify_BusyBeforeTheReadinessHoldDecidesNothing(t *testing.T) {
+	f := serving(oneModel)
+	f.complete = func(string, string) (int, string) { return http.StatusServiceUnavailable, "overloaded" }
+	c, kc, leader := verifyWith(t, f, time.Now().Add(-restoredRequestDeadline-time.Minute))
+	considerOnce(c, leader, time.Second)
+	if d := groupRecord(t, kc); d["state"] != criuGroupStateVerifying {
+		t.Fatalf("record = %v, want it still being verified", d)
+	}
+}
+
+// Major 1. A definite failure still fails: a restored engine refusing the
+// connection, or a 5xx other than 503.
+func TestConsiderVerify_DefiniteFailuresStillFail(t *testing.T) {
+	t.Run("refused by a restored engine", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		_ = l.Close() // nothing listens there now
+		srv := httptest.NewUnstartedServer(serving(oneModel))
+		c, kc, leader := verifyWith(t, srv.Config.Handler, time.Now().Add(-restoredReadyHeldFor-time.Minute))
+		_, port, _ := net.SplitHostPort(addr)
+		pn, _ := strconv.Atoi(port)
+		for _, n := range []string{"kimi-0", "kimi-1"} {
+			p, _ := kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
+			p.Spec.Containers[1].ReadinessProbe.HTTPGet.Port = intstr.FromInt32(int32(pn))
+			if _, err := kc.CoreV1().Pods("fn").Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		considerOnce(c, leader, 10*time.Second)
+		if d := groupRecord(t, kc); d["state"] != criuGroupStateRestoreFailed {
+			t.Fatalf("record = %v, want a failed restore: the restored engine refuses", d)
+		}
+	})
+	t.Run("HTTP 500", func(t *testing.T) {
+		f := serving(oneModel)
+		f.complete = func(string, string) (int, string) { return http.StatusInternalServerError, "engine step failed" }
+		c, kc, leader := verifyWith(t, f, time.Now().Add(-restoredReadyHeldFor-time.Minute))
+		considerOnce(c, leader, 10*time.Second)
+		if d := groupRecord(t, kc); d["state"] != criuGroupStateRestoreFailed {
+			t.Fatalf("record = %v, want a failed restore", d)
+		}
+	})
 }
