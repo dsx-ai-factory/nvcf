@@ -20,7 +20,7 @@ default namespace, `nvsnap-system`.
 - [NvsnapInventoryStale](#nvsnapinventorystale)
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
 - [Group restores that skip setup](#group-restores-that-skip-setup)
-- [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
+- [NCCL over RDMA (`libnvsnap_ibv.so`)](#nccl-over-rdma-libnvsnap_ibvso)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
 - [Node model cache](#node-model-cache)
@@ -166,11 +166,11 @@ then skip the inits that only fill them.
   `nvsnap.io/keep-inits: "true"`. Verification checks that pods stay Ready, not that they serve, so it does not catch
   this.
 
-## NCCL over RDMA (`webhook.gpushareIBV`)
+## NCCL over RDMA (`libnvsnap_ibv.so`)
 
 A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE is refused ("holds RDMA devices").
 
-- **On:** `webhook.gpushareIBV: true`. Pods admitted afterwards get `NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so`, which
+- **Always on** (no switch): pods under the gpushare library get `NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so`, which
   releases NCCL's RDMA state around the capture; NCCL keeps its transport. Not when the container sets
   `NCCL_IBVERBS_LIB` itself or has an `envFrom` that could (the annotation `nvsnap.io/gpushare-ibv: "true"` overrides
   that).

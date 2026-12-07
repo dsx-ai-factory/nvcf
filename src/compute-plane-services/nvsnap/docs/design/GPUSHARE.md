@@ -419,10 +419,9 @@ Limits of the move:
 NCCL opens the node's RDMA devices when it starts, even when every rank is on
 one node, and keeps them, with its queue pairs and memory registrations, until
 the process exits. CRIU cannot dump them, so the capture preflight refuses
-such a pod. Annotated `nvsnap.io/gpushare-ibv: "true"`, or on a cluster whose
-chart sets `webhook.gpushareIBV: true` (every pod under the library unless
-annotated `"false"`), the pod's GPU containers get `NCCL_IBVERBS_LIB` pointed
-at `libnvsnap_ibv.so` from the node bundle. A value the pod sets itself in
+such a pod. So every pod under the library, unless annotated
+`nvsnap.io/gpushare-ibv: "false"`, has its GPU containers get `NCCL_IBVERBS_LIB`
+pointed at `libnvsnap_ibv.so` from the node bundle; there is no cluster switch. A value the pod sets itself in
 `env` wins. So does one an `envFrom` source might set, except over the
 annotation `"true"`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn

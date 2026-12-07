@@ -220,7 +220,7 @@ handles through the agents (`internal/agent/gpushare_fabric.go`).
 
 RDMA devices block a capture (the preflight's `rdma` check), with one
 exception: a process that maps `libnvsnap_ibv.so`, the verbs library the
-webhook gives NCCL (`webhook.gpushareIBV` or `nvsnap.io/gpushare-ibv`),
+webhook gives NCCL in every pod under the library (unless annotated `nvsnap.io/gpushare-ibv: "false"`),
 only warns. That library releases NCCL's RDMA state at `release` and
 creates it again at `load`. At `remap`, `nvsnap_ibv_connect` reconnects
 NCCL's queue pairs with their peers' new numbers. When it has queue pairs

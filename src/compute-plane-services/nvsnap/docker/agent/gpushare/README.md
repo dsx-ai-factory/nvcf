@@ -28,9 +28,8 @@ node bundle:
   whose `LD_PRELOAD` comes from a ConfigMap or Secret reference gets no
   library, and so cannot be checkpointed
   ([`internal/webhook/gpushare.go`](../../../internal/webhook/gpushare.go)).
-- `webhook.gpushareIBV` (default `false`) points NCCL at `libnvsnap_ibv.so`;
-  a pod's `nvsnap.io/gpushare-ibv` annotation (`"true"` or `"false"`)
-  overrides it. The webhook never replaces a `NCCL_IBVERBS_LIB` the container
+- The webhook always points NCCL at `libnvsnap_ibv.so` (no chart switch);
+  a pod annotated `nvsnap.io/gpushare-ibv: "false"` opts out. The webhook never replaces a `NCCL_IBVERBS_LIB` the container
   sets in `env`, and skips a container whose `envFrom` may set it unless the
   annotation is `"true"`.
 

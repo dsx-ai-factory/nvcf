@@ -264,9 +264,6 @@ func main() {
 	flag.BoolVar(&config.Webhook.NIXLPause, "webhook-nixl-pause", false,
 		"Honor the nvsnap.io/nixl-pause pod annotation: a gpushare pod that sets it has its vLLM NIXL KV connector released before a capture and brought back after a restore (docs/design/NIXL-PAUSE.md). Off: the annotation is ignored, and such pods are refused as before.")
 
-	flag.BoolVar(&config.Webhook.GPUShareIBV, "webhook-gpushare-ibv", false,
-		"Point NCCL in every pod under the gpushare library at the bundled verbs library (libnvsnap_ibv.so), so that a workload whose NCCL uses RDMA (IB or RoCE) can be captured; a pod annotated nvsnap.io/gpushare-ibv: \"false\" keeps NCCL's own.")
-
 	flag.StringVar(&config.Webhook.HostBundleRoot, "webhook-host-bundle-root", "",
 		"On-host path the nvsnap-agent DaemonSet stages the restore bundle into (default /var/lib/nvsnap/bundle). Function pods mount {root}/nvsnap + {root}/nvsnap-lib via hostPath.")
 
