@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "first_sight.go",
         "health.go",
+        "identity.go",
         "lifecycle.go",
         "metrics.go",
     ],

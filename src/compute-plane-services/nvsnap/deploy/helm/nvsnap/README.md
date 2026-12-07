@@ -27,7 +27,7 @@ documented in [values.yaml](values.yaml); what the components do is in
 | `ephemeral-container-policy.yaml` | A ValidatingAdmissionPolicy that keeps ephemeral containers off nvsnap volumes | `webhook.enabled` and `webhook.ephemeralContainerPolicy.enabled` |
 | `cachedir-env-configmap.yaml` | The cachedir environment template the webhook reads | `agent.podCacheDir` set |
 | `network-policy-restore-pods.yaml` | Lets restore pods in `agent.l2.restoreNamespaces` reach the server, and the agent under `webhook.restorePrepStrategy: init-container` (see [below](#init-container-restores-in-namespaces-that-deny-egress)) | `webhook.enabled` and that list set |
-| `rails.yaml` | The shared secret of the rails fetch tier, and its RDMA claim template unless `agent.rails.nicMode: host` | `agent.rails.enabled` |
+| `rails.yaml` | The shared secret of the rails fetch tier, and its RDMA claim template when `agent.rails.nicMode: claim` | `agent.rails.enabled` |
 | `grafana-dashboard.yaml` | Overview dashboard ConfigMap from `files/` | `grafana.enabled` |
 | `grafana-dashboard-history.yaml` | History dashboard ConfigMap from `files/` | `agent.metrics.dashboard.enabled` |
 | `post-install-smoke.yaml` | The post-install health probe Job | `postInstallSmoke.enabled` |
