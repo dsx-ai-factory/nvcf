@@ -463,6 +463,16 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		rec.Containers = append(rec.Containers, results[i].Container)
 		rec.Bundles = append(rec.Bundles, results[i].Bundle)
 		rec.GPU = append(rec.GPU, m.GPU)
+		var id map[string]string
+		for _, k := range c.Config.IdentityAnnotations {
+			if v, ok := m.Pod.Annotations[k]; ok {
+				if id == nil {
+					id = map[string]string{}
+				}
+				id[k] = v
+			}
+		}
+		rec.Identity = append(rec.Identity, id)
 	}
 	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, ordered)
 	del := Deletion{Record: key, OrderedStart: plan.OrderedStart}

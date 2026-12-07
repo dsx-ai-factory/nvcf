@@ -61,7 +61,18 @@ type Config struct {
 	// placeholders. A session left restoring past it and RestoreWait (its
 	// driver stopped: an agent restart) ends cold.
 	RestoreTimeout time.Duration
+	// IdentityAnnotations are the pod annotations that make a member's
+	// admission identity, which a container that starts cold in a
+	// restored pod reads (through the downward API) and nvsnap checks:
+	// recorded for each member at capture (Record.Identity), and required
+	// of its placeholder at restore (IdentityDrift).
+	IdentityAnnotations []string
 }
+
+// DefaultIdentityAnnotations are the admission-identity annotations the
+// webhook stamps (webhook.AdmittedConfigAnnotation,
+// webhook.ProcessConfigAnnotation).
+var DefaultIdentityAnnotations = []string{"nvsnap.io/admitted-config", "nvsnap.io/process-config"}
 
 // ExcludeRules are the pods a namespace runs that are not the function's
 // own: the platform's, or opted out. They are never held, frozen,
@@ -113,6 +124,8 @@ func DefaultConfig() Config {
 		EdgeDependencyWait: 5 * time.Minute,
 		TransientWait:      30 * time.Minute,
 		RestoreTimeout:     60 * time.Minute,
+
+		IdentityAnnotations: DefaultIdentityAnnotations,
 	}
 }
 

@@ -6,10 +6,13 @@ package nscapture
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 // SchemaVersion is the record schema namespace capture writes and reads.
@@ -78,6 +81,10 @@ type Record struct {
 	// BoundNamespace is set when a member names its namespace
 	// (NamesNamespace): only that namespace restores from the capture.
 	BoundNamespace string
+	// Identity is, by member, the admission-identity annotations its pod
+	// carried at capture (Config.IdentityAnnotations): what its
+	// placeholder must carry (IdentityDrift).
+	Identity []map[string]string
 	// LeftOut are the members the capture left out (Config.LeaveOut):
 	// not captured; a pod of their controllers starts fresh at restore.
 	LeftOut []LeftOutMember
@@ -101,6 +108,10 @@ func (r Record) Encode(d map[string]string) {
 		put(d, "node."+strconv.Itoa(i), at(r.Nodes, i))
 		put(d, "container."+strconv.Itoa(i), at(r.Containers, i))
 		put(d, "bundle."+strconv.Itoa(i), at(r.Bundles, i))
+		if i < len(r.Identity) && len(r.Identity[i]) > 0 {
+			b, _ := json.Marshal(r.Identity[i])
+			d["identity."+strconv.Itoa(i)] = string(b)
+		}
 		if i < len(r.GPU) && !r.GPU[i] {
 			d["companion."+strconv.Itoa(i)] = "true"
 		}
@@ -177,6 +188,13 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 		r.Containers = append(r.Containers, d["container."+strconv.Itoa(i)])
 		r.Bundles = append(r.Bundles, d["bundle."+strconv.Itoa(i)])
 		r.GPU = append(r.GPU, d["companion."+strconv.Itoa(i)] != "true")
+		var id map[string]string
+		if v := d["identity."+strconv.Itoa(i)]; v != "" {
+			if err := json.Unmarshal([]byte(v), &id); err != nil {
+				return Record{}, true, fmt.Errorf("record %s: identity.%d: %w", key, i, err)
+			}
+		}
+		r.Identity = append(r.Identity, id)
 	}
 	for i := 0; ; i++ {
 		n := strconv.Itoa(i)
@@ -219,4 +237,38 @@ func (r Record) Restorable(ns string) (bool, string) {
 		}
 	}
 	return true, ""
+}
+
+// IdentityDrift says why placeholders (by slot, Placeholders) do not carry
+// their members' admission identity as the capture recorded it, "" when
+// they do. A placeholder that lacks a recorded annotation is drift in any
+// namespace: a container that starts cold in it would not read what the
+// captured one read (a sidecar that sets its registration namespace from
+// one, say), and the restored member would register apart from its
+// instance. In the verify restore (ns is the record's source namespace),
+// a different value is drift too: the same controller recreates the same
+// pod there. Elsewhere a value may differ with the namespace.
+func IdentityDrift(rec Record, ns string, placeholders []*corev1.Pod) string {
+	verify := rec.State == StateVerifying && rec.SourceNamespace == ns
+	for i, p := range placeholders {
+		if i >= len(rec.Identity) || p == nil {
+			continue
+		}
+		keys := make([]string, 0, len(rec.Identity[i]))
+		for k := range rec.Identity[i] {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			want := rec.Identity[i][k]
+			got, ok := p.Annotations[k]
+			switch {
+			case !ok:
+				return fmt.Sprintf("placeholder %s of slot %d lacks %s, which its captured member carried (%q): it would not start as the captured member did", p.Name, i, k, want)
+			case verify && got != want:
+				return fmt.Sprintf("placeholder %s of slot %d has %s=%q, its captured member had %q", p.Name, i, k, got, want)
+			}
+		}
+	}
+	return ""
 }

@@ -180,6 +180,15 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			wait = min(2*wait, maxPoll)
 			continue
 		}
+		// A placeholder without its member's admission identity would
+		// restore into a pod whose cold-started containers read another
+		// one: cold, never restored (nor, in the verify restore, verified).
+		if why := IdentityDrift(rec, ns, ph); why != "" {
+			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, "admission identity drift: "+why); done {
+				return out, detail, err
+			}
+			continue
+		}
 		moved, err := d.Sessions.Mark(ctx, ns, SessionPending, SessionRestoring)
 		if err != nil {
 			return "", "", err
