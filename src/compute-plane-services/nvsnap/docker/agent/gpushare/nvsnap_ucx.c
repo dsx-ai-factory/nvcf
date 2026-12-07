@@ -378,6 +378,85 @@ static const struct ux_blob *ux_rebound(char type, const void *p)
     return NULL;
 }
 
+/* ---- Objects that can hold a handle this library maps. ----------------- */
+
+/* The import audit at "quiesce" looks only at objects that can hold a
+ * handle this library maps: each object that called an intercepted call
+ * with one (or made a context), and the libraries those need, transitively.
+ * A library that imports calls this library does not handle but holds no
+ * handle (HPC-X's libopen-pal under pml=ob1, which lists libucp as needed
+ * and never makes a context) does not refuse. Each holder is kept as the
+ * address span of its loaded segments; a call from outside every loaded
+ * object (generated code), or more holders than the table keeps, makes the
+ * audit look at every loaded object, as before. */
+struct ux_span { uintptr_t lo, hi; };
+static struct ux_span ux_holders[64];
+static int ux_n_holders;        /* entries before it are written; read without a lock */
+static int ux_holders_unknown;  /* audit every loaded object */
+static pthread_mutex_t ux_holder_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* The span of an object's loaded segments. */
+static struct ux_span ux_obj_span(const struct dl_phdr_info *info)
+{
+    struct ux_span sp = { UINTPTR_MAX, 0 };
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type != PT_LOAD) continue;
+        uintptr_t lo = info->dlpi_addr + info->dlpi_phdr[i].p_vaddr, hi = lo + info->dlpi_phdr[i].p_memsz;
+        if (lo < sp.lo) sp.lo = lo;
+        if (hi > sp.hi) sp.hi = hi;
+    }
+    return sp;
+}
+
+struct ux_place { uintptr_t a; struct ux_span sp; int found; };
+
+static int ux_place_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ux_place *p = arg;
+    (void)size;
+    struct ux_span sp = ux_obj_span(info);
+    if (p->a < sp.lo || p->a >= sp.hi) return 0;
+    p->sp = sp;
+    p->found = 1;
+    return 1;
+}
+
+static int ux_known_holder(uintptr_t a)
+{
+    int n = __atomic_load_n(&ux_n_holders, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (a >= ux_holders[i].lo && a < ux_holders[i].hi) return 1;
+    return 0;
+}
+
+/* The object with code at ra (a caller's return address) can hold a handle. */
+static void ux_note_holder(const void *ra)
+{
+    uintptr_t a = (uintptr_t)ra;
+    if (__atomic_load_n(&ux_holders_unknown, __ATOMIC_ACQUIRE) || ux_known_holder(a)) return;
+    struct ux_place p = { a, { 0, 0 }, 0 };
+    dl_iterate_phdr(ux_place_cb, &p);
+    pthread_mutex_lock(&ux_holder_mu);
+    if (!ux_known_holder(a)) {
+        if (!p.found || ux_n_holders == (int)(sizeof(ux_holders) / sizeof(ux_holders[0])))
+            __atomic_store_n(&ux_holders_unknown, 1, __ATOMIC_RELEASE);
+        else {
+            ux_holders[ux_n_holders] = p.sp;
+            __atomic_store_n(&ux_n_holders, ux_n_holders + 1, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_mutex_unlock(&ux_holder_mu);
+}
+
+/* o, noting its caller as a holder when the call names a handle we map.
+ * Wraps ux_take and ux_look in the API functions, so the return address is
+ * the app's. */
+static inline struct ux_obj *ux_held_by(struct ux_obj *o, const void *ra)
+{
+    if (o) ux_note_holder(ra);
+    return o;
+}
+
 /* The record behind an app value, taken out of the table before the call
  * that destroys it goes to UCX: UCX may call back into the app from that
  * call (an endpoint's error handler closing it again), and a nested call
@@ -399,6 +478,7 @@ static struct ux_obj *ux_take(void *app, enum ux_kind kind)
     pthread_mutex_unlock(&ux_mu);
     return o;
 }
+#define ux_take(app, kind) ux_held_by(ux_take(app, kind), __builtin_return_address(0))
 
 /* ux_mu held: the value to give the app for a new object real. */
 static void *ux_app_value(void *real, int *alloc)
@@ -607,6 +687,7 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     o->u.c.major = api_major_version;
     o->u.c.minor = api_minor_version;
     o->u.c.maker = maker;
+    ux_note_holder(__builtin_return_address(0));
     uint64_t fm = params->field_mask;
     o->u.c.unknown_bits = fm & ~ux_ctx_known;
     o->u.c.p.field_mask = fm & ux_ctx_known;
@@ -650,6 +731,7 @@ static struct ux_obj *ux_look(void *app, enum ux_kind ux_kind)
     pthread_mutex_unlock(&ux_mu);
     return o;
 }
+#define ux_look(app, kind) ux_held_by(ux_look(app, kind), __builtin_return_address(0))
 
 #define UREAL(o, app) ((o) ? (o)->real : (void *)(app))
 #define ULIB(o) ((o) ? (o)->lib : ux_lib_for(__builtin_return_address(0)))
@@ -1270,9 +1352,85 @@ API void ucp_request_cancel(ucp_worker_h worker, void *request)
 
 /* ---- Release and rebuild. ---------------------------------------------- */
 
-/* A loaded object importing a ucp_* call outside handled[]: its name in
- * bad, the call in sym. */
-struct ux_audit { char bad[256], sym[96]; };
+/* The objects the audit looks at (see ux_note_holder): each holder, and
+ * what it needs (DT_NEEDED), transitively, matched to loaded objects by
+ * soname or file name. Tables full: every object. */
+struct ux_scope {
+    const void *in[256];  /* dlpi_phdr of each object in scope */
+    int n_in;
+    char *need[512];      /* the needed names of those */
+    int n_need;
+    int all, grew;
+};
+
+/* A dynamic entry's address: glibc has relocated most objects' entries,
+ * not every one (the vDSO's); an address below the load base is not. */
+static const void *ux_dyn_ptr(const struct dl_phdr_info *info, ElfW(Addr) v)
+{
+    return (const void *)(v < info->dlpi_addr ? v + info->dlpi_addr : v);
+}
+
+static const ElfW(Dyn) *ux_dynamic(const struct dl_phdr_info *info)
+{
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) return (const void *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    return NULL;
+}
+
+static int ux_in_scope(const struct ux_scope *sc, const struct dl_phdr_info *info)
+{
+    for (int i = 0; i < sc->n_in; i++)
+        if (sc->in[i] == info->dlpi_phdr) return 1;
+    return 0;
+}
+
+static int ux_scope_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ux_scope *sc = arg;
+    (void)size;
+    if (sc->all || ux_in_scope(sc, info)) return 0;
+    const ElfW(Dyn) *dyn = ux_dynamic(info);
+    const char *strtab = NULL, *soname = NULL;
+    if (dyn)
+        for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++)
+            if (d->d_tag == DT_STRTAB) strtab = ux_dyn_ptr(info, d->d_un.d_ptr);
+    if (dyn && strtab)
+        for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++)
+            if (d->d_tag == DT_SONAME) soname = strtab + d->d_un.d_val;
+    const char *base = strrchr(info->dlpi_name, '/');
+    base = base ? base + 1 : info->dlpi_name;
+    int in = 0;
+    struct ux_span sp = ux_obj_span(info);
+    int nh = __atomic_load_n(&ux_n_holders, __ATOMIC_ACQUIRE);
+    for (int i = 0; !in && i < nh; i++) in = ux_holders[i].lo >= sp.lo && ux_holders[i].lo < sp.hi;
+    for (int i = 0; !in && i < sc->n_need; i++)
+        in = (soname && !strcmp(soname, sc->need[i])) || (base[0] && !strcmp(base, sc->need[i]));
+    if (!in) return 0;
+    if (sc->n_in == (int)(sizeof(sc->in) / sizeof(sc->in[0]))) {
+        sc->all = 1;
+        return 1;
+    }
+    sc->in[sc->n_in++] = info->dlpi_phdr;
+    sc->grew = 1;
+    if (!dyn || !strtab) return 0;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag != DT_NEEDED) continue;
+        const char *nm = strtab + d->d_un.d_val;
+        int have = 0;
+        for (int i = 0; !have && i < sc->n_need; i++) have = !strcmp(sc->need[i], nm);
+        if (have) continue;
+        if (sc->n_need == (int)(sizeof(sc->need) / sizeof(sc->need[0])) || !(sc->need[sc->n_need] = strdup(nm))) {
+            sc->all = 1;
+            return 1;
+        }
+        sc->n_need++;
+    }
+    return 0;
+}
+
+/* A loaded object in scope importing a ucp_* call outside handled[]: its
+ * name in bad, the call in sym. */
+struct ux_audit { const struct ux_scope *sc; char bad[256], sym[96]; };
 
 static int ux_handled_name(const char *s)
 {
@@ -1284,10 +1442,9 @@ static int ux_handled_name(const char *s)
 static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
 {
     struct ux_audit *a = arg;
-    const ElfW(Dyn) *dyn = NULL;
     (void)size;
-    for (int i = 0; i < info->dlpi_phnum; i++)
-        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = (const void *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!a->sc->all && !ux_in_scope(a->sc, info)) return 0;
+    const ElfW(Dyn) *dyn = ux_dynamic(info);
     if (!dyn) return 0;
     const ElfW(Sym) *symtab = NULL;
     const char *strtab = NULL;
@@ -1295,16 +1452,15 @@ static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
     size_t relsz[2] = { 0, 0 }, relent = sizeof(ElfW(Rela));
     int rela = 1;
     for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
-        /* Loaded objects' dynamic entries are already relocated on glibc (absolute). */
         switch (d->d_tag) {
-        case DT_SYMTAB: symtab = (const void *)d->d_un.d_ptr; break;
-        case DT_STRTAB: strtab = (const void *)d->d_un.d_ptr; break;
-        case DT_JMPREL: rel[0] = (const void *)d->d_un.d_ptr; break;
+        case DT_SYMTAB: symtab = ux_dyn_ptr(info, d->d_un.d_ptr); break;
+        case DT_STRTAB: strtab = ux_dyn_ptr(info, d->d_un.d_ptr); break;
+        case DT_JMPREL: rel[0] = ux_dyn_ptr(info, d->d_un.d_ptr); break;
         case DT_PLTRELSZ: relsz[0] = d->d_un.d_val; break;
         case DT_PLTREL: rela = d->d_un.d_val == DT_RELA; break;
-        case DT_RELA: rel[1] = (const void *)d->d_un.d_ptr; break;
+        case DT_RELA: rel[1] = ux_dyn_ptr(info, d->d_un.d_ptr); break;
         case DT_RELASZ: relsz[1] = d->d_un.d_val; break;
-        case DT_REL: rel[1] = (const void *)d->d_un.d_ptr; rela = 0; break;
+        case DT_REL: rel[1] = ux_dyn_ptr(info, d->d_un.d_ptr); rela = 0; break;
         case DT_RELSZ: relsz[1] = d->d_un.d_val; break;
         }
     }
@@ -1324,6 +1480,22 @@ static int ux_audit_cb(struct dl_phdr_info *info, size_t size, void *arg)
             return 1;
         }
     return 0;
+}
+
+/* An object that can hold a handle this library maps imports a ucp_* call
+ * it does not handle: its name in a->bad, the call in a->sym. */
+static void ux_audit_holders(struct ux_audit *a)
+{
+    struct ux_scope sc;  /* 6 KiB, on the control thread's stack */
+    memset(&sc, 0, sizeof(sc));
+    sc.all = __atomic_load_n(&ux_holders_unknown, __ATOMIC_ACQUIRE);
+    do {
+        sc.grew = 0;
+        dl_iterate_phdr(ux_scope_cb, &sc);
+    } while (sc.grew && !sc.all);
+    a->sc = &sc;
+    dl_iterate_phdr(ux_audit_cb, a);
+    for (int i = 0; i < sc.n_need; i++) free(sc.need[i]);
 }
 
 /* ux_mu held: why the objects recorded cannot be released and made again, or
@@ -1543,8 +1715,8 @@ static int ux_refuse(char *reply, size_t n, int *contexts)
     int r = ux_refuse_locked(reply, n, contexts);
     pthread_mutex_unlock(&ux_mu);
     if (r < 0 || !*contexts) return r;
-    struct ux_audit a = { "", "" };
-    dl_iterate_phdr(ux_audit_cb, &a);
+    struct ux_audit a = { NULL, "", "" };
+    ux_audit_holders(&a);
     if (a.sym[0]) {
         snprintf(reply, n, "err UCX cannot be released: %s calls %s, which this library does not handle", a.bad,
                  a.sym);

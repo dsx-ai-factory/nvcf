@@ -646,8 +646,27 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.
 - **Fails closed**, with nothing destroyed and the work going on:
-  - any loaded object imports a `ucp_*` call outside the handled set
-    (`err UCX cannot be released: <object> calls <call> ...`);
+  - an object that can hold a UCX handle the library maps imports a
+    `ucp_*` call outside the handled set (`err UCX cannot be released:
+    <object> calls <call> ...`). The objects checked are each one that made
+    a context or called an intercepted call with a mapped handle, and the
+    libraries those need (`DT_NEEDED`, transitively, matched by soname or
+    file name). Other loaded objects are not checked: HPC-X's
+    `libopen-pal.so.80` imports `ucp_worker_fence`, `ucp_ep_destroy` and
+    other calls outside the set, and needs `libucp.so.0`, even when Open MPI
+    runs `pml=ob1` and makes no context, so beside NIXL it does not refuse.
+    A call from outside every loaded object (generated code), more than 64
+    holders, or a closure over 256 objects or 512 needed names checks every
+    loaded object, as before.
+    Residual risk, not checked: an object outside that set that is handed a
+    handle (a callback argument, a pointer the holder exports, or a library
+    the holder `dlopen`s rather than needs) and passes it only to calls the
+    library does not handle, never to one it intercepts, before `quiesce`.
+    Such a call after a rebuild reaches UCX with an app value the library
+    maps (or a stand-in), not UCX's object. UCX's own dlopen'ed modules
+    (`libuct_ib`, `libucs` modules) import no `ucp_*` calls, so they never
+    refuse. A holder with a large closure (a program that links MPI and
+    calls UCX itself) checks all of it, and refuses as before;
   - memory was mapped with `UCP_MEM_MAP_ALLOCATE` or from an exported
     handle, which cannot be mapped again at its address;
   - a context or worker was made with a `field_mask` bit the library

@@ -39,6 +39,13 @@ worker's control socket. It checks that
     destroyed;
   * memory mapped with ALLOCATE, or a ucp_* import the library does not
     handle, refuses "quiesce" with the reason, with nothing destroyed.
+  * the import check looks only at objects that can hold a handle: a
+    library importing calls the library does not handle (as HPC-X's
+    libopen-pal does) that made no context and was given no handle does not
+    refuse, and NIXL's context is released and rebuilt beside it; the same
+    library refuses, by name, once it made a context, once it calls UCX
+    with a worker the plugin made, or when it is in the plugin's needed
+    closure (two links down).
   * memory a completion callback maps with ALLOCATE during the drain
     refuses "quiesce" too (the checks run again after the drain), and
     "release" then destroys nothing;
@@ -519,6 +526,8 @@ static int make_ctx(char c, ucp_worker_params_t *wp)
     return s;
 }
 
+ucp_worker_h plugin_worker(void) { return w; }  /* as an engine hands its worker to another library */
+
 int plugin(char c, char *out, size_t n)
 {
     int s = 0;
@@ -638,12 +647,19 @@ int main(int argc, char **argv)
     int (*plugin)(char, char *, size_t) = (int (*)(char, char *, size_t))dlsym(pl, "plugin");
     void *u = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
     int *live = (int *)dlsym(u, "stub_live"), *uaf = (int *)dlsym(u, "stub_uaf");
+    /* argv[3]: a library loaded as Open MPI loads libopen-pal (global). */
+    void *by = argc > 3 ? dlopen(argv[3], RTLD_NOW | RTLD_GLOBAL) : NULL;
+    if (argc > 3 && !by) { printf("no library: %s\n", dlerror()); return 1; }
     printf("ready\n");
     fflush(stdout);
     char c, out[64];
-    (void)argc;
     while (scanf(" %c", &c) == 1) {
-        plugin(c, out, sizeof(out));
+        if (c == 'B' || c == 'U') {  /* that library makes a context; or is handed the plugin's worker, and uses it */
+            int (*make)(void) = (int (*)(void))dlsym(by, "opal_make");
+            int (*use)(void *) = (int (*)(void *))dlsym(by, "opal_use");
+            void *(*worker)(void) = (void *(*)(void))dlsym(pl, "plugin_worker");
+            snprintf(out, sizeof(out), "%d", c == 'B' ? make() : use(worker()));
+        } else plugin(c, out, sizeof(out));
         printf("%s live=%d,%d,%d,%d,%d,%d uaf=%d\n", out, live[1], live[2], live[3], live[4], live[5], live[6], *uaf);
         fflush(stdout);
     }
@@ -761,6 +777,71 @@ int main(int argc, char **argv)
 }
 """
 
+# Calls UCX has that the library does not handle, which HPC-X's
+# libopen-pal.so.80 imports (it lists libucp.so.0 as needed) even when Open
+# MPI runs pml=ob1 and never makes a UCX context. In a file of their own
+# (no ucp.h: several are deprecated there), in the stub UCX.
+UCP_OPAL = r"""
+void ucp_context_print_info(void *c, void *f) { (void)c; (void)f; }
+void *ucp_disconnect_nb(void *e) { (void)e; return 0; }
+void ucp_ep_destroy(void *e) { (void)e; }
+void *ucp_ep_flush_nb(void *e, unsigned f, void *cb) { (void)e; (void)f; (void)cb; return 0; }
+void ucp_request_release(void *r) { (void)r; }
+int ucp_worker_fence(void *w) { (void)w; return 0; }
+void *ucp_worker_flush_nb(void *w, unsigned f, void *cb) { (void)w; (void)f; (void)cb; return 0; }
+int ucp_worker_get_address(void *w, void **a, unsigned long *n) { (void)w; (void)a; (void)n; return 0; }
+"""
+
+# A library that imports those calls, as libopen-pal does. opal_make makes
+# a UCX context (as an MPI that did use UCX would); opal_use is handed a
+# worker another object made and uses it (progress, then a fence).
+OPAL = r"""
+#include <string.h>
+void ucp_context_print_info(void *c, void *f);
+void *ucp_disconnect_nb(void *e);
+void ucp_ep_destroy(void *e);
+void *ucp_ep_flush_nb(void *e, unsigned f, void *cb);
+void ucp_request_release(void *r);
+int ucp_worker_fence(void *w);
+void *ucp_worker_flush_nb(void *w, unsigned f, void *cb);
+int ucp_worker_get_address(void *w, void **a, unsigned long *n);
+int ucp_init_version(unsigned a, unsigned b, const void *params, const void *config, void **ctx);
+unsigned ucp_worker_progress(void *w);
+int opal_unused(int k, void *h)  /* never called: only imports */
+{
+    void *a = 0;
+    unsigned long n = 0;
+    switch (k) {
+    case 0: ucp_context_print_info(h, 0); break;
+    case 1: return ucp_disconnect_nb(h) != 0;
+    case 2: ucp_ep_destroy(h); break;
+    case 3: return ucp_ep_flush_nb(h, 0, 0) != 0;
+    case 4: ucp_request_release(h); break;
+    case 5: return ucp_worker_flush_nb(h, 0, 0) != 0;
+    case 6: return ucp_worker_get_address(h, &a, &n);
+    }
+    return 0;
+}
+static void *opal_ctx;
+int opal_make(void)
+{
+    char params[512];  /* a ucp_params_t with field_mask 0, whatever the headers' size */
+    memset(params, 0, sizeof(params));
+    return ucp_init_version(1, 0, params, 0, &opal_ctx);
+}
+int opal_use(void *w)
+{
+    ucp_worker_progress(w);
+    return ucp_worker_fence(w);
+}
+"""
+
+# Needs libopal-x.so and calls nothing in it: what a plugin's own needed
+# library may be (a link to the importer, one step removed).
+MID = r"""
+int mid(void) { return 0; }
+"""
+
 # A plugin that also sends tagged messages: a call the library does not handle.
 PLUGIN_TAG = PLUGIN + r"""
 int tag_send(ucp_ep_h e) { return (int)(intptr_t)ucp_tag_send_nbx(e, buf, 1, 0, NULL); }
@@ -781,15 +862,25 @@ class UcxRelease(unittest.TestCase):
 
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
-        for name, text in (("stub.c", STUB + CUDA_RETAIN), ("ucp.c", UCP), ("plugin.c", PLUGIN), ("plugin-tag.c", PLUGIN_TAG),
-                           ("worker.c", WORKER), ("worker-race.c", WORKER_RACE)):
+        for name, text in (("stub.c", STUB + CUDA_RETAIN), ("ucp.c", UCP), ("ucp-opal.c", UCP_OPAL), ("plugin.c", PLUGIN),
+                           ("plugin-tag.c", PLUGIN_TAG), ("worker.c", WORKER), ("worker-race.c", WORKER_RACE),
+                           ("opal.c", OPAL), ("mid.c", MID)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
-        cc("-shared", "-fPIC", "-Wl,-soname,libucp-x.so", "-o", os.path.join(t, "libucp-x.so"), os.path.join(t, "ucp.c"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libucp-x.so", "-o", os.path.join(t, "libucp-x.so"), os.path.join(t, "ucp.c"),
+           os.path.join(t, "ucp-opal.c"))
+        # Needed entries are kept though nothing in them is called (--no-as-needed), as libopen-pal keeps libucp.
+        cc("-shared", "-fPIC", "-Wl,-soname,libopal-x.so", "-o", os.path.join(t, "libopal-x.so"), os.path.join(t, "opal.c"),
+           "-L" + t, "-Wl,--no-as-needed", "-l:libucp-x.so", "-Wl,-rpath," + t)
+        cc("-shared", "-fPIC", "-Wl,-soname,libmid-x.so", "-o", os.path.join(t, "libmid-x.so"), os.path.join(t, "mid.c"),
+           "-L" + t, "-Wl,--no-as-needed", "-l:libopal-x.so", "-Wl,-rpath," + t)
         for p in ("plugin", "plugin-tag"):
             cc("-shared", "-fPIC", "-o", os.path.join(t, p + ".so"), os.path.join(t, p + ".c"), "-L" + t,
                "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
+        # The plugin with the importer in its needed closure, two steps down (plugin -> libmid -> libopal).
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin-mid.so"), os.path.join(t, "plugin.c"), "-L" + t,
+           "-Wl,--no-as-needed", "-l:libmid-x.so", "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
         cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
         cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
@@ -801,11 +892,12 @@ class UcxRelease(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, plugin="plugin.so", worker="worker"):
+    def start(self, plugin="plugin.so", worker="worker", extra=None):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
                    LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
         self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
-                                   os.path.join(self.tmp, "libucp-x.so")], env=env,
+                                   os.path.join(self.tmp, "libucp-x.so")] +
+                                  ([os.path.join(self.tmp, extra)] if extra else []), env=env,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.w.wait)
         self.addCleanup(self.w.kill)
@@ -1170,10 +1262,10 @@ class UcxRelease(unittest.TestCase):
         self.assertIn("plugin-tag.so calls ucp_tag_send_nbx, which this library does not handle", rep)
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
 
-    def released_and_rebuilt_as_made(self, how):
+    def released_and_rebuilt_as_made(self, how, extra=None):
         """Context made as `how` makes it: released, made again from the same
         parameters and config, and a put and a get work across the rebuild."""
-        self.start()
+        self.start(extra=extra)
         self.assertEqual(self.do(how), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")
         self.cycle()
@@ -1197,6 +1289,47 @@ class UcxRelease(unittest.TestCase):
         # 9), which UCX headers before it do not define: it is kept and given
         # again at its place after name.
         self.released_and_rebuilt_as_made("2")
+
+    def test_an_importer_that_holds_no_ucx_handle_does_not_refuse(self):
+        # As HPC-X's libopen-pal under pml=ob1: it imports calls the library
+        # does not handle but never made a context or was handed a handle.
+        # NIXL's context is released and rebuilt, and works after.
+        self.released_and_rebuilt_as_made("1", extra="libopal-x.so")
+
+    def test_an_importer_that_made_a_context_refuses(self):
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("B"), "0 live=2,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 2)  # nothing destroyed, and it runs on
+        self.assertEqual(self.do("p"), "0 live=2,1,1,1,1,0 uaf=0")
+
+    def test_an_importer_handed_a_worker_that_it_uses_refuses(self):
+        # The plugin made the worker; another library, outside the plugin's
+        # needed closure, is handed it and calls UCX with it.
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # not yet: it holds nothing
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("U"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_importer_in_the_makers_needed_closure_refuses(self):
+        # plugin-mid.so needs libmid-x.so, which needs libopal-x.so: the
+        # plugin can hand its handles to it without calling through the library.
+        self.start("plugin-mid.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_a_context_with_a_field_this_library_does_not_know_refuses(self):
         self.start()
