@@ -2017,9 +2017,9 @@ func TestIsContainerInRestartLoopWorkerRestartScore(t *testing.T) {
 	})
 
 	t.Run("count all restarts applies to the LLM worker in the Helm utils Pod", func(t *testing.T) {
-		pod := newHelmLLMUtilsPod(t, &WorkerRestartScore{Score: 0, RestartCount: 3, RecordedAt: now})
-		timeConfig := (&TimeConfig{CountAllWorkerRestarts: true}).Complete()
-		assert.True(t, IsContainerInRestartLoop(pod, crashLoopingContainer(function.LLMWorkerContainerName, 3), timeConfig))
+		pod := newHelmLLMUtilsPod(t, &WorkerRestartScore{Score: 0, RestartCount: 2, RecordedAt: now})
+		timeConfig := (&TimeConfig{WorkerContainerRestartCountToFailInstance: 2, CountAllWorkerRestarts: true}).Complete()
+		assert.True(t, IsContainerInRestartLoop(pod, crashLoopingContainer(function.LLMWorkerContainerName, 2), timeConfig))
 	})
 }
 
