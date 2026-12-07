@@ -3481,6 +3481,14 @@ class MultiPathReleaseTest(unittest.TestCase):
         # so a non-Conventional subject with a breaking footer is a major too.
         self.assertEqual(level("Remove legacy storage", "BREAKING-CHANGE: removes it"), "major")
         self.assertIsNone(level("Remove legacy storage"))
+        # Same note pattern as conventional-commits-parser, checked against it:
+        # leading whitespace, `*` or `|`, any case, colon optional.
+        for body in ("  BREAKING CHANGE: x", "\tBREAKING-CHANGE: x", "* BREAKING CHANGE: x",
+                     "breaking-change: x", "Breaking change to the API"):
+            self.assertEqual(level("feat: a", body), "major", body)
+        for body in ("BREAKING CHANGES: x", "Breaking changes are listed below",
+                     "No BREAKING CHANGE: here", "BREAKING CHANGE"):
+            self.assertEqual(level("feat: a", body), "minor", body)
         # Not a Conventional Commit, so it releases nothing, the same as it
         # would inside a service directory.
         self.assertIsNone(level("Merge branch 'main' into topic"))
@@ -4001,6 +4009,82 @@ class BreakingChangeReleaseTest(unittest.TestCase):
         for subject, is_breaking in self.SUBJECTS_BY_BREAKING.items():
             if is_breaking:
                 self.assertEqual(self.github_release.release_level(subject), "major", subject)
+
+
+class ReleaseLevelParityTest(unittest.TestCase):
+    """release_level must return what semantic-release returns for the same commit.
+
+    Expected values were recorded from @semantic-release/commit-analyzer 8.0.1
+    and conventional-commits-parser 3.2.4, run with the plugin options
+    write_semantic_release_files generates. When either package or the parser
+    options change, record the expectations again from the real analyzer.
+    """
+
+    CASES = [
+        ("feat: a", "", "minor"),
+        ("feat(x): a", "", "minor"),
+        ("feat(x)!: a", "", "major"),
+        ("feat!: a", "", "major"),
+        ("Feat: a", "", None),
+        ("FEAT(x): a", "", "minor"),
+        ("fix: a", "", "patch"),
+        ("perf: a", "", "patch"),
+        ("docs: a", "", None),
+        ("chore: a", "", None),
+        ("refactor!: a", "", "major"),
+        ("feat:a", "", None),
+        ("feat(x):a", "", None),
+        ("feat: ", "", "minor"),
+        ("feat:", "", None),
+        ("feat(a(b)): c", "", "minor"),
+        ("feat(a)(b): c", "", "minor"),
+        ("feat_2: a", "", None),
+        ("feat2: a", "", None),
+        (": a", "", None),
+        ("(x): a", "", None),
+        ("feat (x): a", "", None),
+        ("feat(x) : a", "", None),
+        ("feat(x)!!: a", "", None),
+        ("Revert \"feat: a\"", "This reverts commit abc123.", "patch"),
+        ("Merge branch 'main' into x", "", None),
+        ("Remove legacy storage", "", None),
+        ("Remove legacy storage", "BREAKING-CHANGE: x", "major"),
+        ("feat: a", "  BREAKING CHANGE: x", "major"),
+        ("feat: a", "* BREAKING CHANGE: x", "major"),
+        ("feat: a", "| BREAKING CHANGE: x", "major"),
+        ("feat: a", "breaking change: x", "major"),
+        ("feat: a", "Breaking change to the API", "major"),
+        ("feat: a", "BREAKING CHANGES: x", "minor"),
+        ("feat: a", "BREAKING CHANGE", "minor"),
+        ("feat: a", "BREAKING CHANGE:", "major"),
+        ("feat: a", "No BREAKING CHANGE: here", "minor"),
+        ("docs: a", "BREAKING CHANGE: x", "major"),
+        ("chore(x): a", "BREAKING-CHANGE: x", "major"),
+        ("fix: a", "Signed-off-by: A <a@b>", "patch"),
+        ("feat(api-keys)!: add (multi-tenant M0) (#3846)", "Signed-off-by: A <a@b>", "major"),
+        ("fix(nv-boot)!: x (#1)", "", "major"),
+        ("feat: a", "DATABASE CHANGE: y", "minor"),
+        ("FEAT: a", "", "minor"),
+        ("FIX(x): a", "", "patch"),
+        ("fEAT: a", "", None),
+        ("Fix: a", "", None),
+        ("Revert \"fix: a\"", "This reverts commit abc123.", "patch"),
+        ("revert: feat: a", "This reverts commit abc123.", "patch"),
+        ("Revert \"feat!: a\"", "This reverts commit abc123.\n\nBREAKING CHANGE: x", "major"),
+        ("Revert \"feat: a\"", "", None),
+        ("fix\u00e9: a", "", None),
+        ("feat(\u00e9): a", "", "minor"),
+        ("perf(x)!: a", "", "major"),
+        ("chore: a", "Breaking-Change: x", "major"),
+        ("feat: a", "\tbreaking change x", "major"),
+        ("feat: a", "foo\n\n  * BREAKING CHANGE: nested", "major"),
+        ("Revert \"docs: a\"", "This reverts commit abc.", "patch"),
+    ]
+
+    def test_matches_semantic_release(self):
+        github_release = load_github_release()
+        for subject, body, expected in self.CASES:
+            self.assertEqual(github_release.release_level(subject, body), expected, (subject, body))
 
 
 if __name__ == "__main__":

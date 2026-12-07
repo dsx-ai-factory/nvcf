@@ -41,9 +41,30 @@ COMMIT_PARSER_OPTS = {
     "breakingHeaderPattern": r"^(\w*)(?:\((.*)\))?!: (.*)$",
     "noteKeywords": BREAKING_FOOTER_TOKENS,
 }
+# release_level reproduces @semantic-release/commit-analyzer 8 over the angular
+# parser so owned paths release exactly what a service directory would. The
+# patterns below are the parser's own: the header patterns above (ASCII `\w`,
+# as in JavaScript), the default note pattern applied per body line, and the
+# angular preset's revert pattern.
+HEADER_PATTERN = re.compile(COMMIT_PARSER_OPTS["headerPattern"], flags=re.ASCII)
+BREAKING_HEADER_PATTERN = re.compile(COMMIT_PARSER_OPTS["breakingHeaderPattern"], flags=re.ASCII)
 BREAKING_FOOTER_PATTERN = re.compile(
-    rf"^(?:{'|'.join(BREAKING_FOOTER_TOKENS)}):", flags=re.MULTILINE
+    rf"^[\s|*]*(?:{'|'.join(BREAKING_FOOTER_TOKENS)})[:\s]+", flags=re.IGNORECASE
 )
+REVERT_PATTERN = re.compile(
+    r'^(?:Revert|revert:)\s"?([\s\S]+?)"?\s*This reverts commit (\w*)\.', flags=re.IGNORECASE
+)
+# commit-analyzer's built-in rules that can match an angular-parsed commit. It
+# consults them only when no RELEASE_RULES entry matched.
+ANALYZER_DEFAULT_RULES = [
+    {"breaking": True, "release": "major"},
+    {"revert": True, "release": "patch"},
+    {"type": "feat", "release": "minor"},
+    {"type": "fix", "release": "patch"},
+    {"type": "perf", "release": "patch"},
+    {"type": "FEAT", "release": "minor"},
+    {"type": "FIX", "release": "patch"},
+]
 VERSION_PLACEHOLDER = "${version}"
 UPSTREAM_VERSION_PLACEHOLDER = "${upstream_version}"
 INITIAL_RELEASE_VERSION = "0.1.0"
@@ -78,8 +99,6 @@ MAX_QUOTED_DEPENDENCY_COMMITS = 20
 # costs an API call, so an unexpectedly wide range is truncated rather than left
 # to fan out. The cap is reported when it is hit.
 MAX_RELEASE_COMMENT_COMMITS = 50
-# Conventional Commit subject prefix, for example "fix(nv-boot)!: subject".
-COMMIT_SUBJECT_PATTERN = re.compile(r"^(?P<type>[a-zA-Z]+)(?:\([^)]*\))?(?P<breaking>!)?:")
 
 
 def bool_env(name, default=False):
@@ -1567,26 +1586,42 @@ RELEASE_LEVEL_RANK = {None: 0, "patch": 1, "minor": 2, "major": 3}
 
 
 def release_level(subject, body=""):
-    """The release level of a commit under RELEASE_RULES.
+    """The release level semantic-release gives a commit under RELEASE_RULES.
 
-    Returns None, "patch", "minor" or "major". Derived from RELEASE_RULES so it
-    applies exactly the rules semantic-release is configured with: `feat` is a
-    minor, `fix` and `perf` are patches, the other declared types release
-    nothing, and a `!` breaking marker or a `BREAKING CHANGE:` footer in `body`
-    is always a major. The footer counts even under a subject that is not a
-    Conventional Commit, because the parser reads notes independently of the
-    header; such a subject otherwise releases nothing, the same as it would
-    inside a service directory.
+    Returns None, "patch", "minor" or "major". Reproduces commit-analyzer with
+    the parser options this tool configures, so an owned path and a service
+    directory release the same level for the same commit: `feat` is a minor,
+    `fix` and `perf` are patches, the other declared types release nothing, and
+    a `!` marker or a breaking footer is a major whatever the type. Types are
+    case-sensitive. A subject that does not parse can still release through a
+    breaking footer or a revert, as it does in semantic-release.
     """
-    if BREAKING_FOOTER_PATTERN.search(body):
-        return "major"
-    match = COMMIT_SUBJECT_PATTERN.match(subject)
-    if not match:
-        return None
-    if match.group("breaking"):
-        return "major"
-    by_type = {rule["type"]: rule["release"] for rule in RELEASE_RULES if "type" in rule}
-    return by_type.get(match.group("type").lower()) or None
+    header = HEADER_PATTERN.match(subject)
+    commit_type = header.group(1) if header else None
+    breaking = bool(BREAKING_HEADER_PATTERN.match(subject)) or any(
+        BREAKING_FOOTER_PATTERN.match(line) for line in body.splitlines()
+    )
+    message = f"{subject}\n\n{body}" if body else subject
+    revert = bool(REVERT_PATTERN.match(message))
+
+    def analyze(rules):
+        level = ...  # Ellipsis: no rule matched, as `undefined` is in the analyzer
+        for rule in rules:
+            if rule.get("breaking") and not breaking:
+                continue
+            if rule.get("revert") and not revert:
+                continue
+            if "type" in rule and rule["type"] != commit_type:
+                continue
+            release = rule["release"] or None
+            if level is ... or RELEASE_LEVEL_RANK[release] > RELEASE_LEVEL_RANK[level]:
+                level = release
+        return level
+
+    level = analyze(RELEASE_RULES)
+    if level is ...:
+        level = analyze(ANALYZER_DEFAULT_RULES)
+    return None if level is ... else level
 
 
 def higher_release_level(left, right):
