@@ -1102,3 +1102,95 @@ func TestAFailedSpoolTaskLogsNoErrorText(t *testing.T) {
 		}
 	}
 }
+
+// With the drain's quiet wait on, the extension's listener stops beside the
+// wait, not after it: a handler still running at SIGTERM is cut off by half
+// the drain timeout, or by the wait's cutoff when that is sooner, and what
+// it queued then is flushed and submitted before Run returns.
+func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
+	cases := map[string]struct {
+		env        map[string]string
+		wantCutBy  time.Duration
+		wantRunFor time.Duration
+	}{
+		// The minimum wait keeps the idle drain waiting for 6 s; the
+		// listener stops by half the drain timeout, 5 s, and cuts the
+		// handler off a grace of 1 s before that.
+		"half the drain timeout, inside a longer wait": {
+			env:        map[string]string{config.EnvDrainTimeout: "10s", config.EnvDrainQuiet: "3s", config.EnvDrainMinWait: "6s"},
+			wantCutBy:  5 * time.Second,
+			wantRunFor: 6 * time.Second,
+		},
+		// The wait's cutoff, one quiet window before the drain timeout,
+		// is at 2 s, before half the drain timeout at 4 s, so the
+		// listener stops by 2 s and cuts the handler off at about 1 s.
+		"the wait's cutoff, before half the drain timeout": {
+			env:       map[string]string{config.EnvDrainTimeout: "8s", config.EnvDrainQuiet: "6s"},
+			wantCutBy: 2 * time.Second,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spool, _ := spoolWith(t)
+			task := &queueTask{dir: spool.Dir}
+			started := make(chan struct{})
+			cutOff := make(chan time.Time, 1)
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				<-r.Context().Done()
+				cutOff <- time.Now()
+				task.add(uploadertest.RequestEnd("late", 1))
+			})
+			fake := backendtest.NewFake()
+			fake.SetCapabilities(backend.Capabilities{
+				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+				Exports:         true,
+				MaxBatchFiles:   16,
+			})
+			exporter := newCapture(t, fake)
+			health, base := listen(t)
+			extra, extraURL := listen(t)
+			env := map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h"}
+			for k, v := range tc.env {
+				env[k] = v
+			}
+			uploader := newUploader(t, spool, exporter, service.Options{
+				Listener: health, ExtraListener: extra,
+				Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+			}, env)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			exited := make(chan struct{})
+			go func() { defer close(exited); done <- uploader.Run(ctx) }()
+			// Stop Run and wait for it even when the test fails before it does.
+			t.Cleanup(func() { cancel(); <-exited })
+			waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+			posted := blockedPost(t, extraURL+"/hook")
+			select {
+			case <-started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the request did not start")
+			}
+			stopped := time.Now()
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run() error = %v", err)
+			}
+			ran := time.Since(stopped)
+			<-posted
+			if cut := (<-cutOff).Sub(stopped); cut > tc.wantCutBy {
+				t.Errorf("handler cut off %v after SIGTERM, want by %v", cut, tc.wantCutBy)
+			}
+			if ran < tc.wantRunFor {
+				t.Errorf("Run returned %v after SIGTERM, want the drain wait to last at least %v", ran, tc.wantRunFor)
+			}
+			if n := task.skipped.Load(); n > 0 {
+				t.Errorf("the final flush ran %d times on an ended context", n)
+			}
+			if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"late"`) }) {
+				t.Errorf("exported %v, want the record the cut-off handler queued", exporter.exported())
+			}
+		})
+	}
+}
