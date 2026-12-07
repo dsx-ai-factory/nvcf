@@ -1001,21 +1001,13 @@ func TestLoneRestore_FailedRestoreRevokes(t *testing.T) {
 		return nil, fmt.Errorf("%w: test", errCheckpointUnavailable)
 	}
 	c.restore(ctx, "shared", "w-new", pod.UID, "ck", "main", idKey, false)
-	deadline := time.Now().Add(3 * time.Second)
-	for f.live(idLease) && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if f.live(idLease) {
-		t.Fatal("the lease of a failed restore was kept")
-	}
-	for time.Now().Before(deadline) {
-		cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
-		if cm.Data[identityHolderKey] == "" {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Error("the claim of a failed restore was kept")
+	// The keeper revokes the lease and releases the claim in its own
+	// goroutine: waited for, not timed (a loaded run took over 3 s).
+	waitUntil(t, "the lease of a failed restore revoked", func() bool { return !f.live(idLease) })
+	waitUntil(t, "the claim of a failed restore released", func() bool {
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
+		return err == nil && cm.Data[identityHolderKey] == ""
+	})
 }
 
 // With the flag off nothing of the identity restore runs on a restore,
