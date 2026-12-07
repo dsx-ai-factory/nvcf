@@ -395,6 +395,53 @@ func TestNSCaptureAdmitsEveryShapeAsPlaceholders(t *testing.T) {
 	}
 }
 
+// Into another namespace than the captured one, admission reads the
+// capture as a restore there does (nscapture.Record.For): a member that
+// depends on its namespace (here the frontend) is admitted to start cold,
+// and every other member is the placeholder of its slot in that view,
+// numbered as the agent's trust check and the restore driver number it.
+func TestNSCaptureCrossNamespacePlaceholderUsesTheView(t *testing.T) {
+	b := newNSBed(t)
+	b.labels["sr-b"] = nsFnLabels
+	rec := recordOf(t, nsShapes[1], "sr-src", b.scale)
+	fe := -1
+	for i, sl := range rec.Slots {
+		if sl.Name == "dsv-0-frontend" {
+			fe = i
+		}
+	}
+	if fe < 0 {
+		t.Fatalf("no frontend slot in %s", nscapture.DescribeSlots(rec.Slots))
+	}
+	rec.DependsOn = make([]string, len(rec.Slots))
+	rec.DependsOn[fe] = "main: POD_NAMESPACE (downward API metadata.namespace)"
+	rec.ColdElsewhere = []nscapture.LeftOutMember{{Pod: "dsv-0-frontend-0", Controller: rec.Slots[fe].ControllerKey(), Why: rec.DependsOn[fe]}}
+	b.records[rec.Key] = rec
+	view, ok, why := rec.For("sr-b")
+	if !ok || len(view.Slots) != len(rec.Slots)-1 {
+		t.Fatalf("view: %v %s %d slots", ok, why, len(view.Slots))
+	}
+	slots := map[int]bool{}
+	for _, p := range nsShapes[1].pods("sr-b", "2") {
+		got := b.admit(t, p)
+		a := got.Annotations
+		if p.GenerateName == "dsv-0-frontend-" {
+			if a[CRIURestoreAnnotation] != "" || a[nscapture.SessionAnnotation] != "" || got.Spec.Containers[0].Command[0] == IdleBin {
+				t.Fatalf("the frontend, which depends on its namespace, was admitted as a placeholder: %v", a)
+			}
+			continue
+		}
+		slot, err := strconv.Atoi(a[nscapture.SlotAnnotation])
+		if err != nil || slot >= len(view.Slots) || a[CRIURestoreAnnotation] != view.Checkpoints[slot] || slots[slot] {
+			t.Fatalf("%s: slot %q restores %q; the view's checkpoints %v", p.GenerateName, a[nscapture.SlotAnnotation], a[CRIURestoreAnnotation], view.Checkpoints)
+		}
+		slots[slot] = true
+	}
+	if len(slots) != len(view.Slots) {
+		t.Fatalf("placeholders for slots %v of %d", slots, len(view.Slots))
+	}
+}
+
 func TestNSCaptureColdCases(t *testing.T) {
 	for name, set := range map[string]func(b *nsBed, rec *nscapture.Record){
 		"a blocked checkpoint": func(b *nsBed, rec *nscapture.Record) { b.blocked = rec.Checkpoints[1] },

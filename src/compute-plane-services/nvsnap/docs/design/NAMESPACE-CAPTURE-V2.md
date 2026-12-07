@@ -479,14 +479,31 @@ aliases (`serviceAddrs`) are kept for the restore.
   depends on its namespace (`nscapture.NamespaceDependence`,
   `dependsOn.<i>`):
 
-  - by name: a literal env value, command or args that names it, after
-    `$(VAR)` references are expanded as the kubelet expands them, with
-    a `metadata.namespace` fieldRef standing for the namespace;
+  - by name: a literal env value, command or args that names it. First
+    `$(VAR)` references are expanded as the kubelet expands them, then
+    shell `$VAR` and `${VAR}` references (a `sh -c` script), with a
+    `metadata.namespace` fieldRef standing for the namespace. A value read
+    from a ConfigMap (`envFrom`, a `configMapKeyRef`, a ConfigMap volume
+    or projected ConfigMap source mounted into the container) names it
+    when its content does: the capture reads those ConfigMaps from the
+    namespace (`Capturer.ReadRef`). An optional reference to a ConfigMap
+    that does not exist supplies nothing;
   - by read: an env `metadata.namespace` fieldRef, or a downward-API
     volume carrying `metadata.namespace` that is mounted into the
     container;
-  - unknown: the dump names no container of the pod, which counts as
-    by name.
+  - unknown, which counts as by name: the dump names no container of the
+    pod; a referenced ConfigMap could not be read, or a required one does
+    not exist; or the container takes a Secret (`envFrom`,
+    `secretKeyRef`, a Secret volume or projected source). The agent has no
+    read access to Secrets, and is not given it for this.
+
+  In the service-account volume (a projected volume with a
+  `serviceAccountToken` source, `kube-api-access-*`, which every pod
+  mounts) the namespace file and the cluster CA bundle
+  (`kube-root-ca.crt`) are neutral. The namespace file is the default
+  namespace of an in-cluster API client, not how a member reaches its
+  peers. Any other source projected into that volume counts. The real-pod fixtures carry it (`webhook/testdata/realpods`), so
+  the tests see what admission sees.
 
   Only the restored container counts. Init containers, native sidecars and
   other containers start again in the placeholder from the new
@@ -507,7 +524,7 @@ aliases (`serviceAddrs`) are kept for the restore.
   | GPU | by read, and its Kubernetes registration was kept | restores. Before the restore, its registration is written again in the new namespace for its placeholder (see below). |
   | GPU | by read, no registration kept | the whole capture is bound to its namespace |
   | GPU | by name, or unknown | the whole capture is bound to its namespace |
-  | no GPU | any | starts cold, with every member of its controller, as a left-out member does. Exception: the capture is bound if a member of that controller holds GPU state, or if another member held a client connection to one (or that could not be read). |
+  | no GPU | any | starts cold, with every member of its controller, as a left-out member does. Exception: the capture is bound if a member of that controller holds GPU state, or if another member holds a client connection to one. |
 
   A kept registration is v1's. The agent reads it while the member
   serves, for a GPU member that is a Kubernetes-discovery Dynamo component
@@ -521,6 +538,22 @@ aliases (`serviceAddrs`) are kept for the restore.
   new namespace runs the same way: those watches are refused (403), and
   the frontend routes by the rewritten registration.
 
+  The verify restore, into the captured namespace, writes the
+  registrations too. The restored worker keeps its instance and does not
+  register again, and the registration its captured pod had was owned by
+  that pod and went with it. A write that fails there (another live pod
+  holds the instance) ends the verify restore cold, and the capture is
+  failed and captured again while attempts remain
+  (`TestNSRestoreFailsWhenTheRegistrationWriteFails`).
+
+  Known limit: a restored Kubernetes-discovery worker still watches its
+  old namespace (the watches are refused there, or see the old
+  namespace's objects). A worker that finds its peers through those
+  watches, such as a disaggregated decode worker that finds the prefill
+  workers, can lose them after a restore into another namespace: decode
+  then runs without prefill. Nothing in the capture tells this apart
+  today; it is open (Q6).
+
   A member that starts cold is admitted as a left-out member is: the
   restore session neither opens nor ends for it, and the other members
   restore into slots renumbered in order. Admission, the restore driver
@@ -528,11 +561,18 @@ aliases (`serviceAddrs`) are kept for the restore.
   so they agree on the slots.
 
   A client connection to a member that starts cold would be left pointing
-  at an address that no longer exists. The capture samples it before the
-  dump: an established connection from a member's port it does not listen
-  on, to one of the cold member's addresses. A connection the cold member
-  opened to a server that restores does not count. That server sees a
-  dead peer, as it would from any client that went away.
+  at an address that no longer exists. The capture samples it after the
+  edge is held (no new request comes in) and before the dump, twice,
+  `EdgeWindow` apart: an established connection from a member's port it
+  does not listen on, to one of the cold member's addresses, present in
+  both samples. Holding the edge stops new requests; the second sample
+  drops a connection a request in flight opened and closed. Either alone
+  leaves a gap: a held edge still has streams finishing, and two samples
+  under traffic still see a fresh per-request dial in both. A connection
+  the cold member opened to a server that restores does not count. That
+  server sees a dead peer, as it would from any client that went away.
+  A sample that fails is a transient refusal: the edge is released, and
+  the namespace is tried again (`agents-unsettled` or `member-changed`).
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
@@ -541,8 +581,10 @@ aliases (`serviceAddrs`) are kept for the restore.
 
   A complete record written before this rule has no `namespace`. It
   restores nowhere (`Record.Restorable`), and its configuration is
-  captured again while it has attempts left (`criuGroupRecaptures`,
-  `nscapture.RecordedUnderOlderRule`).
+  captured again (`criuGroupRecaptures`,
+  `nscapture.RecordedUnderOlderRule`), once even when its attempts are
+  spent: the recapture counts past `criuGroupMaxCaptures` and writes a
+  record under this rule, so it is not captured again on this ground.
 
 ### Admission parity
 
@@ -780,3 +822,7 @@ preflight changed, tries the configuration again.
   The same goes for a GPU member that reads its namespace with no
   registration rewrite to cover it, and for a cold-start candidate that
   another member is a client of.
+- Q6: a restored Kubernetes-discovery worker's watches of its old
+  namespace ([Slots and the restore session](#slots-and-the-restore-session),
+  known limit). A fix redirects them, or binds a capture whose workers
+  find each other through them.

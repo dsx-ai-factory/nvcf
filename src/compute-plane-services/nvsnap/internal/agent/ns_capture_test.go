@@ -221,8 +221,9 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 		t.Fatalf("record %+v ok %v err %v", got, ok, err)
 	}
 	// A2: one recorded under an older rule (no namespace) is captured
-	// again: admission finds none, and holds the namespace for it. Out of
-	// attempts, it is found (and restores nowhere).
+	// again: admission finds none, and holds the namespace for it, also
+	// with its attempts spent (once outside them). Past that one
+	// recapture, it is found (and restores nowhere).
 	cm, _ := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	delete(cm.Data, "namespace")
 	cm.Data["captures"] = "1"
@@ -236,8 +237,15 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	if _, ok, err := adm.Record(ctx, "sr-rec", labels); ok || err != nil {
+		t.Fatalf("an older-rule record with its attempts spent was found, so never captured again: %v %v", ok, err)
+	}
+	cm.Data["captures"] = strconv.Itoa(criuGroupMaxCaptures + 1)
+	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if got, ok, err := adm.Record(ctx, "sr-rec", labels); !ok || err != nil {
-		t.Fatalf("out of attempts: not found: %v %v", ok, err)
+		t.Fatalf("past its one recapture: not found: %v %v", ok, err)
 	} else if ok, _ := got.Restorable("sr-rec"); ok {
 		t.Fatal("an older-rule record restores")
 	}

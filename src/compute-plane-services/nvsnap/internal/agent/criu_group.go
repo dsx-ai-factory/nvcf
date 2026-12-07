@@ -1314,8 +1314,11 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 	case criuGroupStateComplete:
 		// A namespace capture recorded before captures kept their
 		// members' namespace dependence restores nowhere: its
-		// configuration is captured again.
-		return n < criuGroupMaxCaptures && nscapture.RecordedUnderOlderRule(data)
+		// configuration is captured again, once even when its attempts
+		// are spent, or it would start cold for good. The recapture
+		// counts past criuGroupMaxCaptures and records its namespace
+		// dependence, so it is never captured again on this ground.
+		return n <= criuGroupMaxCaptures && nscapture.RecordedUnderOlderRule(data)
 	}
 	return false
 }
