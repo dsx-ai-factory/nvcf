@@ -1,0 +1,59 @@
+containersnap has been installed.
+
+The installer DaemonSet is rolling out across your cluster. On each
+node, the initContainer is:
+  1. Copying containersnapd to /usr/local/bin/
+  2. Writing /etc/systemd/system/containersnapd.service
+  3. Editing /etc/containerd/config.toml (adds proxy_plugins.containersnap)
+  4. Restarting containerd to pick up the proxy plugin
+  5. Starting containersnapd as a host systemd service
+
+Watch the rollout:
+  kubectl -n {{ .Release.Namespace }} rollout status daemonset/{{ include "containersnap.fullname" . }}
+
+Verify on a node (replace <node>):
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/name=containersnap --container install --tail=20
+
+Or via SSH:
+  systemctl is-active containersnapd
+  ctr plugins ls | grep containersnap
+
+Metrics + health (port {{ .Values.httpPort }} on each node's host network):
+  curl http://<node>:{{ .Values.httpPort }}/healthz
+  curl http://<node>:{{ .Values.httpPort }}/metrics
+
+{{- if .Values.discovery.db.url }}
+
+Discovery: {{ upper .Values.discovery.db.backend }} at {{ .Values.discovery.db.url }}
+{{- else if .Values.discovery.registry.url }}
+
+Discovery: HTTP REGISTRY at {{ .Values.discovery.registry.url }}
+{{- else if .Values.discovery.peer }}
+
+Discovery: STATIC PEER {{ .Values.discovery.peer }}
+{{- else }}
+
+Discovery: NONE (every node a source). Set
+.Values.discovery.db.url / .registry.url / .peer to enable
+P2P adoption.
+{{- end }}
+
+Uninstall (the proper way — runs revert on each node before tearing down):
+  helm upgrade {{ .Release.Name }} -n {{ .Release.Namespace }} . \
+      --reuse-values --set mode=revert
+  kubectl -n {{ .Release.Namespace }} rollout status \
+      daemonset/{{ include "containersnap.fullname" . }} --timeout=5m
+  # Verify the revert ran on every node by spot-checking logs:
+  kubectl -n {{ .Release.Namespace }} logs \
+      -l app.kubernetes.io/name=containersnap --container install --tail=5
+  helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+The revert init container is idempotent. It stops + disables containersnapd,
+restores /etc/containerd/config.toml from the .bak the install left, and
+restarts containerd. On any node where it can't find a .bak, it logs a
+warning and skips the config revert (manual cleanup needed there — but
+this should never happen if the install ran cleanly).
+
+Reinstalling on a node where a previous install was abandoned mid-way
+is now detected and refused with a clear diagnostic. See OPERATIONAL.md
+§4.5 for the failure-mode details.

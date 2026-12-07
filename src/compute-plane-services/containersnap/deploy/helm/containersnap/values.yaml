@@ -1,0 +1,180 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default values for containersnap.
+# This file is interpreted as YAML by Helm and rendered into the
+# templates under templates/.
+
+# --- Image -----------------------------------------------------------
+image:
+  # The installer image: contains the containersnapd binary, mkfs.erofs, the
+  # install-on-host script, and the python containerd-config editor.
+  # Used by the DaemonSet's initContainer.
+  # Built by //src/compute-plane-services/containersnap:installer_image;
+  # set this to the registry you push it to.
+  repository: registry.example.com/containersnap-installer
+  tag: ""           # empty → uses Chart.appVersion
+  pullPolicy: IfNotPresent
+
+  # Separate image for the watchdog container. MUST be a DIFFERENT image
+  # from the installer. The race: kubelet pre-pulls the
+  # installer image under the OLD snapshotter (overlayfs) for the init
+  # container; the init swaps containerd's default snapshotter to containersnap;
+  # the watchdog then needs the SAME image under the NEW snapshotter, and
+  # containerd's re-extract path looks up the uncompressed-tar by digest
+  # in content store and misses, producing "content not found" on first
+  # install. registry.k8s.io/pause is the canonical "do nothing forever"
+  # PID-1 image and is small enough that fresh-pull under containersnap is
+  # immediate.
+  watchdog:
+    repository: registry.k8s.io/pause
+    tag: "3.10"
+    pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# --- Discovery -------------------------------------------------------
+# Pick exactly one of:
+#   discovery.db.url              — etcd-backed, for operators who already
+#                                   run etcd.
+#   discovery.mesh.seedPeers      — DB-less mesh (HRW + gossip). No external
+#                                   service. Bootstrap with a few static
+#                                   peers; gossip takes over from there.
+#                                   See docs/discovery-without-db.md.
+#   discovery.registry.url        — built-in HTTP registry (~50 nodes)
+#   discovery.peer                — single static peer (testing)
+# If none are set, every node is a "source" (serves erofs but never adopts).
+discovery:
+  db:
+    backend: etcd
+    # Comma-separated etcd endpoints, e.g.
+    #   etcd-0.etcd.svc:2379,etcd-1.etcd.svc:2379,etcd-2.etcd.svc:2379
+    url: ""
+    # `user:password` if the etcd cluster has auth enabled.
+    token: ""            # plain-text; or use tokenSecretName below
+    tokenSecretName: ""  # opt-in; mounts secret 'token' key as env var instead of plain
+  mesh:
+    # When non-empty, containersnapd runs with --db-backend=mesh. Bootstrap
+    # peers (`host:port` where port is mesh-mode's gRPC port). Once
+    # any one seed responds, gossip takes over; the seeds are no
+    # longer special. Comma-separated for multiple.
+    #   Example: 10.0.0.1:9881,10.0.0.2:9881
+    seedPeers: ""
+    # gRPC port the mesh server listens on. Chosen adjacent to the
+    # HTTP port (9880) so an operator can reason about both
+    # listeners together.
+    port: 9881
+  registry:
+    url: ""        # e.g. http://containersnap-registry.containersnap.svc:9881
+  peer: ""         # e.g. 10.0.0.10
+
+# --- Containersnap configuration ------------------------------------------
+allowRefs: "docker.io/,nvcr.io/"  # comma-separated image-prefix allow-list
+httpPort: 9880
+
+# BitTorrent peer-wire port for erofs swarming on large clusters.
+# 0 (default) = disabled; erofs transfer uses HTTP only. Set to a port
+# (e.g. 9882, adjacent to httpPort/mesh port) to let nodes swarm erofs
+# pieces from ALL peers that hold a chain instead of downloading from
+# one. Every piece is SHA-256-verified on arrival, and any BT failure
+# falls back to the HTTP path automatically — enabling this never
+# blocks adoption. All nodes must use the same value.
+btPort: 0
+
+# Disk cap on /var/lib/containersnap/overlay/erofs/ in bytes.
+# Default: 107374182400 (100 GiB). Holds ~5–10 typical AI inference images
+# (vLLM/SGLang/NGC PyTorch are 10–30 GB each). When the cap is exceeded,
+# containersnapd evicts least-recently-used erofs images.
+# Set to 0 for unbounded (NOT recommended in production — observed to fill
+# modest node disks during sustained benchmarks).
+erofsCacheCapBytes: 107374182400
+
+# When true (default), the installer restarts containerd after editing
+# its config. Set to false on clusters where you want to roll containerd
+# restarts manually (e.g. via a maintenance window).
+restartContainerd: true
+
+# --- Mode -----------------------------------------------------------
+# `install` (default) — installer DS does the install on each scheduled node
+# `revert`             — installer DS undoes the install (stops containersnapd,
+#                        restores /etc/containerd/config.toml from .bak,
+#                        restarts containerd, removes binaries + state)
+#
+# Recovery / uninstall flow:
+#   helm upgrade containersnap chart --reuse-values --set mode=revert
+#   kubectl rollout status ds/containersnap -n containersnap --timeout=5m
+#   helm uninstall containersnap -n containersnap
+#
+# The revert init container script is idempotent — running it on a clean
+# node is a no-op. The install init container detects half-installed
+# state and refuses to proceed, pointing operators at this revert flow.
+mode: install
+
+# --- DaemonSet placement --------------------------------------------
+# By default we run on every node (including control-plane) because
+# containersnap needs to live wherever containerd does. Override here for
+# selective rollouts.
+nodeSelector: {}
+tolerations:
+  # Control-plane taints — containersnap belongs there too.
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+  - key: node-role.kubernetes.io/master
+    operator: Exists
+    effect: NoSchedule
+  # Common GPU taints — H100/A100/L4/etc. node pools usually have one
+  # of these. Including them by default avoids the "DS won't schedule
+  # on GPU nodes" surprise.
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  - key: nvidia.com/mig
+    operator: Exists
+    effect: NoSchedule
+affinity: {}
+
+# --- Resources -------------------------------------------------------
+# The installer init container is one-shot; the watchdog main container
+# is idle. These limits are deliberately small.
+resources:
+  initContainer:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits:   { cpu: 200m, memory: 256Mi }
+  watchdog:
+    requests: { cpu: 10m, memory: 16Mi }
+    limits:   { cpu: 100m, memory: 64Mi }
+
+# --- Priority + scheduling ------------------------------------------
+# Default empty: no priority class. We previously defaulted to
+# `system-node-critical`, but that's a quota-restricted class in many
+# clusters (GKE rejects it in user namespaces unless quota is granted),
+# and on freshly-provisioned clusters this caused our DS to silently
+# never schedule.
+#
+# For production deployments where containersnap should survive node pressure,
+# set this explicitly to a class your cluster admits (e.g.
+# `system-node-critical` for clusters that allow it in non-kube-system).
+priorityClassName: ""
+
+# --- Host paths ------------------------------------------------------
+# These are the directories the initContainer needs hostPath mounts for.
+# Override only if your distro puts these somewhere else.
+hostPaths:
+  bin: /usr/local/bin
+  systemd: /etc/systemd/system
+  containerdConfigDir: /etc/containerd
+  containersnapState: /var/lib/containersnap
+  containersnapRun: /run/containersnap

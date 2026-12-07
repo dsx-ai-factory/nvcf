@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# containersnap checks that the Bazel row does not cover. The containersnap
+# row in bazel.yml builds containersnapd and runs its unit tests; this
+# workflow adds rustfmt, clippy and the Cargo tests, the dependency license
+# policy, the NOTICE and publication-hygiene checks, the deploy scripts' own
+# tests, and the Helm chart.
+
+name: containersnap
+
+on:
+  push:
+    branches: [main, 'release-**', 'release/**']
+    paths: &paths
+      - 'src/compute-plane-services/containersnap/**'
+      - '.github/workflows/containersnap.yml'
+  pull_request:
+    branches: [main, 'release-**', 'release/**']
+    paths: *paths
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: containersnap-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo:
+    name: cargo checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: src/compute-plane-services/containersnap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check Rust diagnostics
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny@0.20.2
+
+      - name: Check dependency licenses, bans and sources
+        run: cargo deny --locked check licenses bans sources
+
+      - name: Check NOTICE is up to date
+        run: python3 scripts/gen-notice.py --check
+
+      - name: Check publication hygiene
+        run: python3 scripts/check-hygiene.py
+
+  deploy:
+    name: deploy scripts and Helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: src/compute-plane-services/containersnap
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: bash -n on every shell script
+        run: |
+          fail=0
+          while IFS= read -r -d '' f; do
+            bash -n "$f" || { echo "FAIL $f"; fail=1; }
+          done < <(find deploy scripts -name '*.sh' -print0)
+          exit $fail
+
+      - name: Installer script unit tests
+        run: |
+          bash deploy/installer/test/test_data_root_migration.sh
+          bash deploy/installer/test/test_drain_parser.sh
+
+      - name: Python syntax
+        run: python3 -m py_compile deploy/*.py scripts/*.py
+
+      - name: CRI-O config editor tests
+        working-directory: src/compute-plane-services/containersnap/deploy
+        run: python3 -m unittest -v test_update_crio_config
+
+      - name: containerd config editor tests
+        run: |
+          python3 -m pip install --user toml==0.10.2
+          bash deploy/test_update_containerd_config.sh
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.0
+
+      - name: helm lint
+        run: helm lint deploy/helm/containersnap
+
+      - name: Validate the rendered manifests
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+              | tar xz -C "$RUNNER_TEMP" kubeconform
+          helm template containersnap deploy/helm/containersnap --namespace containersnap \
+              | "$RUNNER_TEMP/kubeconform" -strict -summary -kubernetes-version 1.31.0 -
+
+      - name: Chart render assertions
+        run: bash deploy/helm/containersnap/test/render-asserts.sh

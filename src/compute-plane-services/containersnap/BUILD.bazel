@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@containersnap_crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "cargo_build_script", "cargo_toml_env_vars")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
+
+# Cargo workspace files, read by label by crate_universe's crate.from_cargo
+# (containersnap_crates in the root MODULE.bazel).
+exports_files(
+    [
+        "Cargo.lock",
+        "Cargo.toml",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# CARGO_PKG_* from Cargo.toml, for clap's --version.
+cargo_toml_env_vars(
+    name = "cargo_env",
+    src = "Cargo.toml",
+)
+
+# Generates the containerd snapshots API, its mount type and the mesh
+# discovery API from proto/ with tonic-build. The hermetic protoc carries no
+# well-known types, so PROTOC_WKT_DIR points build.rs at them; the
+# cargo_build_script runs from _main/src/compute-plane-services/containersnap.
+cargo_build_script(
+    name = "build_script",
+    srcs = ["build.rs"],
+    build_script_env = {
+        "PROTOC": "$(execpath @com_google_protobuf//:protoc)",
+        "PROTOC_WKT_DIR": "../../../../protobuf+/src",
+    },
+    data = glob(["proto/**/*.proto"]) + [
+        "@com_google_protobuf//:well_known_type_protos",
+    ],
+    edition = "2021",
+    tools = ["@com_google_protobuf//:protoc"],
+    deps = all_crate_deps(build = True),
+)
+
+rust_binary(
+    name = "containersnapd",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":cargo_env"],
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//visibility:public"],
+    deps = [":build_script"] + all_crate_deps(normal = True),
+)
+
+rust_test(
+    name = "containersnapd_test",
+    size = "medium",
+    aliases = aliases(normal_dev = True),
+    crate = ":containersnapd",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    rustc_env_files = [":cargo_env"],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = all_crate_deps(normal_dev = True),
+)
