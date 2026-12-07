@@ -71,7 +71,8 @@ type Setup struct {
 	// returns, after its drain when it started, so work the extension
 	// starts with it stops when an attempt fails. A stop request does not
 	// end it; the extension's Spool and Handler are told of shutdown
-	// through their own calls.
+	// through their own calls. So the build must not wait on it: a stop
+	// request would not interrupt that wait.
 	Context context.Context
 	// Config is the loaded uploader configuration.
 	Config config.Config
@@ -89,9 +90,11 @@ func WithSettings(names ...string) Option {
 }
 
 // WithExtension builds the service extension on each startup attempt,
-// after the configuration loads. An error is handled as an invalid
-// setting: logged, counted, and tried again. It must name settings, never
-// their values.
+// after the configuration loads. The build runs before the uploader starts
+// and must return promptly, as a backend's construction does: it checks
+// settings and creates parts, and leaves waiting on a dependency to the
+// parts it returns. An error is handled as an invalid setting: logged,
+// counted, and tried again. It must name settings, never their values.
 func WithExtension(build func(Setup) (service.Extension, error)) Option {
 	return func(o *options) { o.extension = build }
 }

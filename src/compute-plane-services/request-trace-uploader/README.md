@@ -415,8 +415,10 @@ links only the backends it imports. This binary links `debug` and
 
 A distribution can also add a `service.Extension` with
 `runner.WithExtension`, built on every startup attempt with a context that
-ends when that attempt returns, after its drain. This binary adds none. An
-extension can set any of:
+ends when that attempt returns, after its drain. A stop request does not
+end that context, so the build must return promptly and not wait on it,
+as a backend's construction does. This binary adds none. An extension can
+set any of:
 
 - `Media`: a `transform.MediaConfig` whose decider decides each record that
   suppression leaves whole. Media whose exact digest the decision covers,
