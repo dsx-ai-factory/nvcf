@@ -187,11 +187,16 @@ func TestCommitCapture_UnrecordedCaptureIsHarm(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before := harm(t, metrics.HarmSourceReplaced)
+	before, holdsBefore := harm(t, metrics.HarmSourceReplaced), holds(t, metrics.HoldCaptured)
 	data := map[string]string{"state": criuGroupStateVerifying, "startedAt": "t0"}
-	c.commitCapture(ctx, "k1", "t0", data, members, nil, false, func() { t.Error("published") }, c.a.log.WithField("t", 1))
+	// Its members were held: replaced cold, they are harm, not captured holds.
+	starts := holdStarts{members[0].UID: time.Now().Add(-time.Minute), members[1].UID: time.Now()}
+	c.commitCapture(ctx, "k1", "t0", data, members, starts, false, func() { t.Error("published") }, c.a.log.WithField("t", 1))
 	if got := harm(t, metrics.HarmSourceReplaced); got != before+1 {
 		t.Errorf("harm_events_total{kind=source_replaced} = %v, want %v", got, before+1)
+	}
+	if got := holds(t, metrics.HoldCaptured); got != holdsBefore {
+		t.Errorf("an unrecorded capture's pods, replaced cold, counted %v captured holds", got-holdsBefore)
 	}
 }
 

@@ -1127,15 +1127,17 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	if data["state"] != criuGroupStateVerifying {
 		return
 	}
-	// Captured: the members' holds end as their deletes are accepted
-	// (deleteInstance counts each then).
+	// Captured and recorded: the members' holds end as their deletes are
+	// accepted (deleteInstance counts each then).
 	if !written {
 		log.Warn("CRIU group capture: deleting the captured pods unlisted; their replacements start fresh")
 		if !replaceStopped {
 			// Stopped by a dump nothing restores from: replaced cold.
 			metrics.CountHarm(metrics.HarmSourceReplaced)
 		}
-		c.deleteInstance(ctx, "", "", members, starts, log)
+		// Replaced cold, not restored: source_replaced harm, not a
+		// captured hold.
+		c.deleteInstance(ctx, "", "", members, nil, log)
 		return
 	}
 	published()
