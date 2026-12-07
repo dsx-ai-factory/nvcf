@@ -67,14 +67,22 @@ volume, so every step survives a restart.
    looked at.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
-   never submitted again under that id. A job still pending, or whose status
-   cannot be read or is not one the core knows, past the max job age is kept
-   as stranded and polled less often; a job the backend has no record of is
-   kept as stranded at once. A job that failed in a way that may still have
-   landed (class `uncertain`, such as an upload the destination could not
-   confirm) has its work sent again once as a new job, counted in
-   `submits_ambiguous` as a possible duplicate; a second such failure is
-   kept as stranded. A status the core does not know is counted in
+   never submitted again under that id. A job whose status cannot be read or
+   is not one the core knows, past the max job age, is kept as stranded and
+   polled less often; a job the backend has no record of is kept as stranded
+   at once. A job that failed in a way that may still have landed (class
+   `uncertain`, such as an upload the destination could not confirm), or
+   that stayed pending past the pending job limit, has its work sent again
+   once as a new job, counted in `submits_ambiguous` as a possible
+   duplicate. Work sent again this way goes in a job of its own, so a second
+   such failure strands only that work, never a segment sent for the first
+   time with it. Resends are counted per destination, so a resend to one
+   destination never counts against the segment's other destinations. A
+   resend that an older version counted, which kept one count per segment,
+   names no destination and counts against every destination: after an
+   upgrade, a segment sent again to one destination is stranded, not sent
+   again, when a job for another destination fails this way, and an
+   operator can release it. A status the core does not know is counted in
    `job_status_unknown` and polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
@@ -99,7 +107,9 @@ volume, so every step survives a restart.
    the next pass, so no segment is deleted while one is being prepared. The
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
-   segments that are in no batch. Between the two watermarks nothing is
+   segments that are in no batch. A segment that every other destination
+   confirmed while one destination is held is a candidate too: that
+   destination gives it up, and only that destination loses it. Between the two watermarks nothing is
    deleted, so deletion is a backstop for a nearly full spool. A segment in
    a batch that may have been sent, and the active segment, are never
    deleted. Preparing pauses while the spool is above the high watermark,
@@ -108,7 +118,8 @@ volume, so every step survives a restart.
    for a batch; prepared work is still sent. Segments being prepared count
    toward free space. While full batches are sent during a backlog, intake
    waits at that bound for the next batch instead of stopping. Every
-   deletion is counted in `segments_evicted` or `quarantine_evicted`.
+   deletion is counted in `segments_evicted`, `quarantine_evicted` or
+   `segments_given_up`.
    On a small spool the free-space floor is lower: at most half of what
    the high watermark leaves free, 7.5% of the spool at the default 85%, so
    a spool that relief brings back down can prepare again. Below about
@@ -133,7 +144,14 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
+batch is split to find it. With several destinations, each one correlates
+its own faults: when only one destination fails alike on several segments,
+only that destination is held, the others keep sending, and its backlog is
+sent once it recovers; a source is deleted when every destination has
+confirmed it. If the spool fills before then, the held destination gives
+up its oldest segments that the others confirmed, so the others keep
+sending for the whole outage. When every destination is held, or the fault is auth or names
+the whole backend, every submit is held. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
 segments are quarantined in a row, a breaker stops intake and counts
 `quarantine_tripped`. Segments already prepared are still submitted,
 polled and cleaned up. After
@@ -180,6 +198,8 @@ it is logged.
 Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
+- `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
+- `segments_given_up` (`destination`): segments a held destination gave up to free the spool after every other destination confirmed them; they never reach that destination, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
@@ -192,6 +212,45 @@ Rate, errors and duration of the export path:
   Dynamo v1.4.0 event type, or `unknown` for an unparseable line, an older
   release's record, or an event type this build does not know.
 
+- `open_file_age`, seconds: estimated oldest wait across nonempty active
+  files, including each configured prefix and tied highest indices. The
+  first observed modification time is retained across appends. Empty,
+  removed, replaced, truncated, or rolled files reset their observation;
+  no qualifying files reports zero. Only file metadata is inspected.
+  The gauge starts at zero and refreshes with the spool gauges, including
+  the independent 10-second spool check. Failed metadata scans preserve
+  the last value and log a warning. The existing `oldest_pending_age`
+  continues to cover closed segments only, measuring age from each file's
+  last modification time recorded at discovery, not its oldest record.
+
+  This is an estimate: on restart, an existing file's last-write time can
+  understate the age of its oldest record. Nonzero size can include gzip
+  headers or a partial record. Truncation followed by regrowth between
+  checks can be missed. No record timestamp is read.
+
+  Add an `Oldest open-file age (estimate)` seconds panel beside closed
+  pending age. With conventional Prometheus translation, use
+  `max by (backend, pod) (dynamo_request_trace_open_file_age_seconds)`
+  with the dashboard's workload filters. Use max across pods, never sum.
+  An example alert for a segment that stays open too long is greater than
+  900 seconds for 5 minutes; tune it to the expected rollover interval.
+  On rollover, `open_file_age` moves to the new active file, while
+  `oldest_pending_age` measures the closed file from its last modification
+  time. A final append before rollover can make both gauges fall while old
+  records still wait, so this alert does not bound record delivery time.
+  OTLP names the gauge
+  `dynamo.request_trace.open_file_age` with unit `s`; collector naming can
+  vary. Missing telemetry needs a separate alert. This signal observes
+  waiting data and does not upload the active file.
+
+- `oldest_job_age` (`status`), seconds: the age, from its submit, of the
+  oldest job with an id: `submitted` for a job still waiting for an
+  outcome, `stranded` for a job kept for an operator. Each is zero when
+  there is none, and both are set from the first poll at startup. A
+  `submitted` age well past the pending job limit, or any `stranded` age,
+  names a stuck job that `oldest_pending_age` shows only as rising. A
+  stranded job's failed status is not counted again in `uploads` on each
+  poll.
 - `uptime`, seconds: time since the uploader became ready, refreshed on the
   spool check interval. It is absent while startup has not succeeded.
 - `startup_failures` (`reason`): startup attempts that failed and will be
@@ -265,6 +324,35 @@ backend routes every store call through it, as operation `upload`, keeping
 its redirect check and TLS settings. Batch and queue sizes are fixed, so an
 `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
+## Stranded jobs
+
+A stranded job is kept with its segments and polled less often; the
+uploader never sends its work again by itself. Three things show one: a
+WARN line with the whole batch id (the journal file name under
+`batches/`), a rise in `jobs_stranded`, and a nonzero
+`oldest_job_age{status="stranded"}`.
+
+To send a stranded batch's work once more, run the `release-stranded`
+command of the uploader binary in the uploader container. It reads the
+container's configuration, writes a request into the state directory, and
+returns; the running uploader applies it at its next poll, logs each batch
+it releases, and removes the request:
+
+```sh
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded <batch-id>...
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded --all
+```
+
+Use the entrypoint of the image you run. The image built from `cmd/` in
+this module places the binary at `/request-trace-uploader`. Each released
+batch is counted in `submits_ambiguous`, and its segments are sent alone.
+Release only a batch whose records are known not to have landed, or accept
+the duplicates: a stranded job may have landed, and a job that was still
+pending may land later. A batch that is not stranded, such as one already
+released, is left as it is, so repeating a request is safe. A request for
+all stranded batches is fixed to the batches stranded when the uploader
+first applies it, so a batch stranded later is never released by it.
+
 ## Shutdown
 
 After the shutdown drain, spans, metrics and logs are exported once more,
@@ -318,6 +406,14 @@ Optional, with defaults:
   stay unresolved, still pending or with a status that cannot be read or is
   unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
   stranded job is kept and polled less often.
+- `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
+  before it is treated as a job that may have landed: its work is sent again
+  once as a new job, counted in `submits_ambiguous`, and a job whose work was
+  already sent again once is stranded instead. Default `30m`; `0s` turns it
+  off; otherwise from `1m` to `168h` and below the max job age, or startup
+  fails. Unset with a max job age of `30m` or less, it is off. With the limit
+  on, the max job age strands only jobs whose status cannot be read or is
+  unknown. A job that was only slow and lands after the limit is a duplicate.
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`: how many segments quarantined
   in a row stop intake; default `5`, from `1` to `1000`
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_RESUME`: how long intake stays stopped

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# codeql-comment.yml posts the CodeQL summary on a fork pull request. It needs
+# two artifacts from the codeql.yml run: the SARIF results and the pull request
+# number. Pull requests scan only the buildless languages, so a metadata step
+# tied to one matrix language (it once required Go) never runs for them and the
+# comment workflow fails on every fork scan.
+#
+# This checks that codeql.yml uploads the metadata artifact exactly once, from
+# a job without a matrix, under a condition that names no matrix value, and
+# that codeql-comment.yml downloads the artifact by the same name.
+#
+# Usage: test-codeql-fork-metadata [codeql.yml]
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "${script_dir}/../.." && pwd)"
+workflow="${1:-${repo_root}/.github/workflows/codeql.yml}"
+comment="${repo_root}/.github/workflows/codeql-comment.yml"
+artifact="codeql-pr-metadata"
+
+fail() { echo "test-codeql-fork-metadata: $*" >&2; exit 1; }
+
+[ -f "${workflow}" ] || fail "${workflow} not found"
+grep -Eq "^[[:space:]]+name: ${artifact}$" "${comment}" \
+  || fail "codeql-comment.yml no longer downloads ${artifact}; update this test"
+
+# One record per step: job name, whether the job has a matrix, and the step's
+# if: condition, for every step that uploads the metadata artifact.
+uploads="$(awk -v artifact="${artifact}" '
+  function flush() {
+    if (in_step && uploads_artifact) printf "%s\t%s\t%s\n", job, (matrix[job] ? "matrix" : "plain"), cond
+    in_step = 0; uploads_artifact = 0; cond = ""
+  }
+  /^jobs:/ { in_jobs = 1; next }
+  in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+    flush(); job = $1; sub(/:$/, "", job); next
+  }
+  in_jobs && /^    strategy:/ { strategy = 1; next }
+  in_jobs && strategy && /^      matrix:/ { matrix[job] = 1 }
+  in_jobs && /^    [A-Za-z]/ { strategy = 0 }
+  in_jobs && /^      - / { flush(); in_step = 1 }
+  in_step && /^        if:/ { cond = $0 }
+  in_step && $0 ~ ("^          name: " artifact "$") { uploads_artifact = 1 }
+  END { flush() }
+' "${workflow}")"
+
+count="$(printf '%s' "${uploads}" | grep -c . || true)"
+[ "${count}" -eq 1 ] || fail "expected one step uploading ${artifact}, found ${count}"
+
+IFS=$'\t' read -r job kind cond <<<"${uploads}"
+[ "${kind}" = plain ] || fail "${artifact} is uploaded from matrix job '${job}', so it depends on which languages a pull request scans"
+case "${cond}" in
+  *matrix.*) fail "the ${artifact} upload in '${job}' is conditioned on a matrix value: ${cond}" ;;
+esac
+case "${cond}" in
+  *head.repo.full_name*) ;;
+  *) fail "the ${artifact} upload in '${job}' is not limited to fork pull requests: ${cond}" ;;
+esac
+
+echo "test-codeql-fork-metadata: all checks passed"

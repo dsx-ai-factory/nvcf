@@ -326,6 +326,13 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// peerURLCheck replaces peerURLMismatch (peer_verify.go) in tests
+	// whose peers are local test servers. Nil in production.
+	peerURLCheck func(ctx context.Context, nodeName, agentURL string) string
+	// peerKube verifies catalog peers when the agent has no kubeClient
+	// (--rootfs-capture off); built once, on first use (peer_verify.go).
+	peerKube     kubernetes.Interface
+	peerKubeOnce sync.Once
 	// drivers is the cluster's GPU drivers as the agents report them
 	// (driver_gate.go).
 	drivers driverView
@@ -360,6 +367,10 @@ type Agent struct {
 	// railsFetches counts the fetches this node's rails pod runs
 	// (railsFetchStarted).
 	railsFetchMu sync.Mutex
+	// diskNoteMu serializes the disk note's read, compare, write and
+	// removal (record_retire.go): member preflights of one node run at
+	// once.
+	diskNoteMu   sync.Mutex
 	railsFetches int
 	// checkpointing holds the pods being checkpointed (namespace/pod).
 	checkpointing sync.Map

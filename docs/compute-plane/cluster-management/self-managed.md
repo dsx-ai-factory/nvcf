@@ -550,7 +550,7 @@ curl -s -X POST "http://${GATEWAY_ADDR}/v2/nvcf/deployments/functions/${FUNCTION
 # Generate an API key for invocation. See the API scope reference for endpoint-specific scope requirements.
 # Set expiration to 1 day from now (required field)
 EXPIRES_AT=$(date -u -v+1d '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -d '+1 day' '+%Y-%m-%dT%H:%M:%SZ')
-SERVICE_ID="nvidia-cloud-functions-ncp-service-id-aketm"
+SERVICE_ID="cloud-functions"
 
 export API_KEY=$(curl -s -X POST "http://${GATEWAY_ADDR}/v1/keys" \
   -H "Host: api-keys.${GATEWAY_ADDR}" \
@@ -769,8 +769,11 @@ Cleanup Script appendix in the self-hosted troubleshooting guide.
   done
   ```
 
-  If either line does not end in `OK`, force a rollout. The operator rewrites the
-  certificate Secrets and both webhook configurations from one certificate and CA:
+  The operator repairs a mismatch on a periodic sync, which can take up to
+  about 30 minutes, and records a Warning event on the NVCFBackend. To repair
+  it immediately, or if either line still does not end in `OK`, force a
+  rollout. The operator rewrites the certificate Secrets and both webhook
+  configurations from one certificate and CA:
 
   ```bash
   kubectl annotate -n nvca-operator --overwrite --all nvcfbackends \

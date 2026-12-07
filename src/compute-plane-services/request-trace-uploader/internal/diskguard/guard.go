@@ -61,6 +61,10 @@ type Candidate struct {
 	// artifact a prepare is writing. Only Enforce, which runs while nothing
 	// is being prepared, removes it.
 	Busy bool
+	// Partial marks a segment that some destinations already have:
+	// evicting it gives up only the rest, which the caller counts, so it is
+	// not counted as a segment eviction.
+	Partial bool
 }
 
 // QuarantineStore lists and removes quarantined entries. *Quarantine
@@ -110,7 +114,9 @@ type Report struct {
 	AboveWatermark    bool
 	QuarantineEvicted int
 	SegmentsEvicted   int
-	FreedBytes        int64
+	// SegmentsGivenUp counts Partial segments evicted.
+	SegmentsGivenUp int
+	FreedBytes      int64
 }
 
 // Options holds the guard's collaborators. Zero values are safe.
@@ -311,10 +317,11 @@ func (g *Guard) boundQuarantine(now time.Time, total uint64, entries []Candidate
 }
 
 func (g *Guard) logDeleted(report Report) {
-	if report.QuarantineEvicted > 0 || report.SegmentsEvicted > 0 {
+	if report.QuarantineEvicted > 0 || report.SegmentsEvicted > 0 || report.SegmentsGivenUp > 0 {
 		g.logger.Warn("deleted spool data to stay within disk bounds",
 			"quarantine_evicted", report.QuarantineEvicted,
 			"segments_evicted", report.SegmentsEvicted,
+			"segments_given_up", report.SegmentsGivenUp,
 			"freed_bytes", report.FreedBytes)
 	}
 }
@@ -378,11 +385,20 @@ func (g *Guard) relieve(need int64, l load, started volumes, quarantine []Candid
 		if err := g.segments.Evict(s.Key); err != nil {
 			errs = append(errs, fmt.Errorf("evict segment: %w", err))
 			if !errors.Is(err, ErrDeletedNotSynced) {
+				// It may have freed its space before it failed, so the
+				// spool is measured before a newer segment goes.
+				if measure() {
+					return errors.Join(errs...)
+				}
 				continue
 			}
 		}
-		g.counter.Add(CounterSegmentsEvicted, 1)
-		report.SegmentsEvicted++
+		if s.Partial {
+			report.SegmentsGivenUp++
+		} else {
+			g.counter.Add(CounterSegmentsEvicted, 1)
+			report.SegmentsEvicted++
+		}
 		report.FreedBytes += s.Bytes
 		freed += s.Bytes
 	}

@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -297,59 +296,45 @@ func TestLedgerE2ETunnelLossMidStream(t *testing.T) {
 func TestLedgerE2EWebSocketSessionEnd(t *testing.T) {
 	tests := []struct {
 		name       string
-		end        func(ws *websocket.Conn, tunnel net.Conn)
+		end        func(ws *webSocketClient, tunnel net.Conn)
 		cause      string
 		incomplete bool
 	}{
 		{
 			name:       "worker connection drops",
-			end:        func(_ *websocket.Conn, tunnel net.Conn) { _ = tunnel.Close() },
+			end:        func(_ *webSocketClient, tunnel net.Conn) { _ = tunnel.Close() },
 			cause:      metrics.CloseReasonWorkerClosed,
 			incomplete: true,
 		},
 		{
 			name:  "client closes",
-			end:   func(ws *websocket.Conn, _ net.Conn) { _ = ws.Close() },
+			end:   func(ws *webSocketClient, _ net.Conn) { _ = ws.Close() },
 			cause: metrics.CloseReasonClientClosed,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newE2EEnv(t)
-			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
-			worker := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := upgrader.Upgrade(w, r, nil)
-				if err != nil {
-					return
-				}
-				defer conn.Close()
-				for {
-					kind, message, err := conn.ReadMessage()
-					if err != nil || conn.WriteMessage(kind, message) != nil {
-						return
-					}
-				}
-			})}
+			worker := &http.Server{Handler: webSocketEchoServer("")}
 			t.Cleanup(func() { _ = worker.Close() })
-			header := http.Header{}
-			header.Add("Sec-WebSocket-Protocol", "authorization.client-token")
-			header.Add("Sec-WebSocket-Protocol", "function-id."+testFunctionId)
-			dials := make(chan *websocket.Conn, 1)
+			dials := make(chan *webSocketClient, 1)
 			go func() {
-				ws, _, _ := websocket.DefaultDialer.Dial("ws://"+e.addr+"/ws", header)
+				ctx, cancel := context.WithTimeout(context.Background(), e2eWait)
+				defer cancel()
+				ws, _ := dialWebSocket(ctx, e.addr, "/ws", true, "authorization.client-token", "function-id."+testFunctionId)
 				dials <- ws
 			}()
 			requestId, tunnel := e.attachWorkerServing(t, worker.Serve)
-			var ws *websocket.Conn
+			var ws *webSocketClient
 			select {
 			case ws = <-dials:
 			case <-time.After(e2eWait):
 				t.Fatal("the WebSocket dial did not finish")
 			}
 			require.NotNil(t, ws, "the WebSocket dial failed")
-			require.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte("hello")))
-			_, _, err := ws.ReadMessage()
+			echoed, err := ws.roundTrip("hello")
 			require.NoError(t, err)
+			require.Equal(t, "hello", echoed)
 
 			tc.end(ws, tunnel)
 			finished := assertSession(t, e.finish(t), requestId, tc.cause, "/ws")

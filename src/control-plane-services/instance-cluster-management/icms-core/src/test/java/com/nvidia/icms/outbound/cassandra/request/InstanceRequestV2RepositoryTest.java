@@ -17,6 +17,7 @@
 package com.nvidia.icms.outbound.cassandra.request;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -58,6 +59,7 @@ import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
@@ -95,6 +97,91 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
                                                               instanceRequestV2ByDayRepo,
                                                               telemetryEventClient,
                                                               icmsConfigurationProperties);
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_updatesOnlyAcknowledgmentFields() {
+        var request = insertRequestsInDb("conditional-update", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+            row.setInstanceCount(5);
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        // A concurrent update to unrelated fields must survive the stale acknowledgment.
+        request.setInstanceCount(9);
+        instanceRequestV2Repository.update(request);
+
+        assertTrue(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        var stored = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        assertEquals(SpotInstanceRequestState.OPEN, stored.getState());
+        assertEquals(9, stored.getInstanceCount());
+        assertEquals(pending.getStatusCode(), stored.getStatusCode());
+        assertEquals(pending.getStatusMessage(), stored.getStatusMessage());
+        assertEquals(pending.getStatusUpdateTime(), stored.getStatusUpdateTime());
+        assertEquals(true, stored.getCheckBatchwiseInfo());
+        assertEquals(request.getRequest(), stored.getRequest());
+        assertEquals(request.getCreateTimeuuid(), stored.getCreateTimeuuid());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = SpotInstanceRequestState.class,
+            names = {"CLOSED", "CANCELED", "FAILED", "ACTIVE"})
+    void updateStatusIfPendingEvaluation_preservesConcurrentStateChange(
+            SpotInstanceRequestState currentState) {
+        var request = insertRequestsInDb("conditional-state", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        request.setState(currentState);
+        request.setStatusCode(currentState == SpotInstanceRequestState.ACTIVE
+                ? SpotRequestStatusCode.FULFILLED.toString()
+                : SpotRequestStatusCode.REQUEST_TERMINATED_BY_USER.toString());
+        request.setInstanceCount(7);
+        instanceRequestV2Repository.update(request);
+        var before = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        var stored = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+        assertInstanceRequestV2EntityEquals(before, stored);
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_preservesAlreadyAdvancedOpenRequest() {
+        var request = insertRequestsInDb("conditional-status", 1, Instant.now(), "cust", row -> {
+            row.setState(SpotInstanceRequestState.OPEN);
+            row.setStatusCode(SpotRequestStatusCode.PENDING_EVALUATION.toString());
+        }).getFirst();
+        var pending = pendingFulfillmentUpdate(request);
+        request.setStatusCode(SpotRequestStatusCode.PENDING_FULFILLMENT.toString());
+        instanceRequestV2Repository.update(request);
+        var before = instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow();
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        assertInstanceRequestV2EntityEquals(before,
+                instanceRequestV2Repo.findById(request.getRequestId()).orElseThrow());
+    }
+
+    @Test
+    void updateStatusIfPendingEvaluation_doesNotRecreateDeletedRequest() {
+        var pending = pendingFulfillmentUpdate(InstanceRequestV2Entity.builder()
+                .requestId(UUID.randomUUID().toString()).build());
+
+        assertFalse(instanceRequestV2Repository.updateStatusIfPendingEvaluation(pending));
+
+        assertTrue(instanceRequestV2Repo.findById(pending.getRequestId()).isEmpty());
+    }
+
+    private InstanceRequestV2Entity pendingFulfillmentUpdate(InstanceRequestV2Entity request) {
+        return request.toBuilder()
+                .statusCode(SpotRequestStatusCode.PENDING_FULFILLMENT.toString())
+                .statusMessage("Instance request status set to pending-fulfillment")
+                .statusUpdateTime(Instant.now().truncatedTo(ChronoUnit.MILLIS))
+                .checkBatchwiseInfo(true)
+                .build();
     }
 
     @ParameterizedTest
@@ -679,8 +766,9 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     }
 
 
-    @Test
-    void DatabaseCleanupTask_ok()
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void DatabaseCleanupTask_ok(boolean mainTableReadsEnabled)
             throws InterruptedException {
 
         // Arrange
@@ -688,6 +776,8 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
         RequestsByDayCleanupExecutor executor = new RequestsByDayCleanupExecutor(instanceRequestV2Repository, terminateInstanceService, icmsConfigurationProperties);
 
         Mockito.when(icmsConfigurationProperties.isDatabaseCleanupTaskEnabled()).thenReturn(true);
+        Mockito.when(icmsConfigurationProperties.isDatabaseCleanupMainTableReadsEnabled())
+                .thenReturn(mainTableReadsEnabled);
         Mockito.when(icmsConfigurationProperties.getDatabaseCleanupLookupPeriodInDays()).thenReturn(10);
         Mockito.when(icmsConfigurationProperties.getDatabaseRecordsTtlInDays()).thenReturn(3);
         Mockito.when(icmsConfigurationProperties.getDatabaseCleanupLockTtlInSeconds()).thenReturn(15);
@@ -701,6 +791,13 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
         //These records are day that is beyond keep period which is 3 days. All records will be removed by job
         Instant dayExpired =  TimeUtils.getPreviousDate(5);
         List<InstanceRequestV2Entity> newExpiredRecords = insertRequestsInDb("db_cleanup_expired", 2, dayExpired, null, null);
+
+        // A stranded by-day entry has no main record. The new scan must still clear its partition.
+        Instant orphanDay = TimeUtils.getPreviousDate(6);
+        var orphan = new InstanceRequestV2ByDayEntity(
+                new InstanceRequestV2ByDayKey(orphanDay, "db_cleanup_orphan"),
+                TimeUtils.getTimeUuidNow(), false);
+        instanceRequestV2ByDayRepo.update(orphan);
 
         List<InstanceRequestV2Entity> recordsToKeep = insertRequestsInDb("db_cleanup", 2, TimeUtils.getPreviousDate(1), null,null);
 
@@ -724,6 +821,9 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
         requestsByDay = instanceRequestV2Repository.instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(dayExpired, Limit.unlimited());
         assertTrue(requestsByDay.isEmpty()); // this table should not have any records for this day
+
+        assertTrue(instanceRequestV2ByDayRepo
+                .findAllByKeyTruncatedTsByDay(orphanDay, Limit.unlimited()).isEmpty());
 
         requestIds.clear();
         recordsToKeep.forEach(r -> requestIds.add(r.getRequestId()));

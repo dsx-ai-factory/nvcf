@@ -112,6 +112,7 @@ go_test(
         "@com_github_carlmjohnson_versioninfo//:versioninfo",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/version",
         "@com_github_goccy_go_json//:go-json",
+        "@com_github_google_uuid//:uuid",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
