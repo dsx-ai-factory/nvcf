@@ -20,7 +20,9 @@ import static com.nvidia.nvcf.service.apikeys.ApiKeysService.isApiKeyAuth;
 
 import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken;
 import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken.AllowedVersions;
+import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken.WildcardVersions;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
+import jakarta.annotation.Nullable;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -55,7 +57,38 @@ public class FunctionPredicateUtils {
             var versionId = function.getFunctionVersionId();
             var resourceCheck = access.hasResourcesScopedForFunction(id, versionId);
             return resourceCheck && (functionLevelAuthCheck || versionLevelAuthCheck);
-        }).orElseGet(() -> functionLevelAuthCheck || versionLevelAuthCheck);
+        }).orElseGet(() -> {
+            if (authentication instanceof NotaryServiceAuthenticationToken notaryToken
+                    && !notaryAssertionCovers(notaryToken,
+                                              function.getFunctionId(),
+                                              function.getFunctionVersionId())) {
+                log.debug("Notary Service token does not cover authorized function '{}'",
+                          function.getFunctionId());
+                return false;
+            }
+            return functionLevelAuthCheck || versionLevelAuthCheck;
+        });
+    }
+
+    /**
+     * Whether a Notary invocation token names the function version. A null version id asks for
+     * every version, which only a wildcard entry in the token covers.
+     */
+    public static boolean notaryAssertionCovers(
+            NotaryServiceAuthenticationToken notaryToken,
+            @Nullable UUID functionId,
+            @Nullable UUID functionVersionId) {
+        if (functionId == null) {
+            return false;
+        }
+        var allowedVersions = notaryToken.getFunctionIdToFunctionVersions().get(functionId);
+        if (allowedVersions == null) {
+            return false;
+        }
+        if (functionVersionId == null) {
+            return allowedVersions instanceof WildcardVersions;
+        }
+        return allowedVersions.isAllowed(functionVersionId);
     }
 
     public static boolean privateFunctionMatch(

@@ -19,21 +19,32 @@ package com.nvidia.nvcf.service.worker;
 
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvcf.icms.client.IcmsStubService.DescribeInstancesResponse.Instance;
+import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
+import com.nvidia.nvcf.service.function.FunctionDeploymentLookupService;
 import com.nvidia.nvcf.service.function.FunctionLookupService;
 import com.nvidia.nvcf.service.token.client.NotaryClient;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class WorkerNotaryService {
 
     private final NotaryClient notaryClient;
     private final FunctionLookupService functionLookupService;
+    private final FunctionDeploymentLookupService functionDeploymentLookupService;
+
+    // Escape hatch for workers that predate instance binding. Keep it on.
+    @Value("${nvcf.worker.instance-credentials.require-instance-binding:true}")
+    private boolean requireInstanceBinding = true;
 
     public String validateAndIssueInstanceAssertion(
             UUID functionId,
@@ -44,6 +55,22 @@ public class WorkerNotaryService {
         var containsAll = new HashSet<>(instance.getInstanceIps()).containsAll(ipsList);
         if (!containsAll) {
             throw new ForbiddenException("unknown IPs in request");
+        }
+        if (requireInstanceBinding) {
+            if (ipsList.isEmpty()) {
+                throw new ForbiddenException("instance IPs are required");
+            }
+            var deploymentId = functionDeploymentLookupService
+                    .lookupDeploymentByVersionId(functionVersionId)
+                    .map(FunctionDeploymentEntity::getDeploymentId)
+                    .orElse(null);
+            if (deploymentId == null
+                    || !Objects.equals(deploymentId, instance.getDeploymentId())) {
+                log.warn("Instance '{}' is not part of function '{}' version '{}' deployment",
+                         instanceId, functionId, functionVersionId);
+                throw new ForbiddenException(
+                        "instance does not belong to the function version");
+            }
         }
         return notaryClient.issueInstanceCredentialAssertionToken(functionId,
                                                            functionVersionId,
