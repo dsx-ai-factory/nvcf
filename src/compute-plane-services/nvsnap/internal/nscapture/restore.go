@@ -25,6 +25,9 @@ type RestoreEngine interface {
 	// its UID; its controller replaces it, and the replacement is
 	// admitted cold by the session.
 	Delete(ctx context.Context, p *corev1.Pod) error
+	// Restored reports a placeholder its restore was recorded on: it
+	// serves, and is never deleted by the driver.
+	Restored(p *corev1.Pod) bool
 }
 
 // Restore outcomes.
@@ -81,6 +84,23 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			return OutcomeCold, sess.Reason, nil
 		case SessionPending:
 		case SessionRestoring:
+			// A restore that finished but was never marked (its driver
+			// stopped between the two): every slot's placeholder carries
+			// its restore, so the session is restored.
+			pods, err := d.Pods(ctx, ns)
+			if err != nil {
+				return "", "", err
+			}
+			if d.allRestored(pods, rec) {
+				moved, err := d.Sessions.Mark(ctx, ns, SessionRestoring, SessionRestored)
+				if err != nil {
+					return "", "", err
+				}
+				if moved {
+					return OutcomeRestored, "every slot's placeholder was restored; the session is marked now", nil
+				}
+				continue
+			}
 			if why := d.Sessions.ExpiredWhy(sess); why != "" {
 				if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, why); done {
 					return out, detail, err
@@ -186,8 +206,29 @@ func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, from, w
 	return OutcomeCold, why, true, nil
 }
 
-// deletePlaceholders deletes the session's live placeholders; the engine
-// leaves any that were restored.
+// allRestored reports whether every slot of rec has a live placeholder
+// among pods whose restore was recorded (RestoreEngine.Restored).
+func (d *RestoreDriver) allRestored(pods []corev1.Pod, rec Record) bool {
+	done := make([]bool, len(rec.Slots))
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key || !d.Engine.Restored(p) {
+			continue
+		}
+		if n, err := strconv.Atoi(p.Annotations[SlotAnnotation]); err == nil && n >= 0 && n < len(done) {
+			done[n] = true
+		}
+	}
+	for _, ok := range done {
+		if !ok {
+			return false
+		}
+	}
+	return len(done) > 0
+}
+
+// deletePlaceholders deletes the session's live placeholders, never one
+// that was restored.
 func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec Record) {
 	pods, err := d.Pods(context.WithoutCancel(ctx), ns)
 	if err != nil {
@@ -196,7 +237,7 @@ func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec R
 	marked := false
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key {
+		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key || d.Engine.Restored(p) {
 			continue
 		}
 		if !marked {

@@ -864,6 +864,10 @@ func (e *nsRestoreEngine) Running(p *corev1.Pod) bool {
 	return running
 }
 
+func (e *nsRestoreEngine) Restored(p *corev1.Pod) bool {
+	return p.Annotations[webhook.CRIURestoredAnnotation] != ""
+}
+
 func (e *nsRestoreEngine) Delete(ctx context.Context, p *corev1.Pod) error {
 	if p.Annotations[webhook.CRIURestoredAnnotation] != "" {
 		return nil

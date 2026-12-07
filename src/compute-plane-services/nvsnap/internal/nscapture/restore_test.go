@@ -17,6 +17,8 @@ import (
 )
 
 type fakeRestorer struct {
+	// done: pod names whose restore was recorded (Restored).
+	done     map[string]bool
 	mu       sync.Mutex
 	running  func(*corev1.Pod) bool
 	err      error
@@ -41,6 +43,8 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 	f.restored = append(f.restored, names)
 	return f.err
 }
+
+func (f *fakeRestorer) Restored(p *corev1.Pod) bool { return f.done[p.Name] }
 
 func (f *fakeRestorer) Delete(_ context.Context, p *corev1.Pod) error {
 	f.mu.Lock()
@@ -413,5 +417,29 @@ func TestDriveStalePendingViewDoesNotEndARestore(t *testing.T) {
 	s, _ := b.s.Get(context.Background(), "sr-new")
 	if s.State != SessionRestoring || len(eng.deleted) != 0 || out == OutcomeCold {
 		t.Fatalf("B: %s %q %v; session %s, deleted %v: a stale pending view ended a restore", out, detail, err, s.State, eng.deleted)
+	}
+}
+
+// A restore that finished, its placeholders marked restored, but whose
+// session was never marked (its driver stopped in between, or the mark
+// failed): the next driver marks it restored, deletes nothing, and never
+// ends it cold, however late it looks.
+func TestDriveRestoringWithEverySlotRestoredIsRestored(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionRestoring); !moved || err != nil {
+		t.Fatalf("mark %v %v", moved, err)
+	}
+	eng.done = map[string]bool{}
+	for _, p := range *pods {
+		eng.done[p.Name] = true
+	}
+	b.advance(24 * time.Hour)
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeRestored || len(eng.deleted) != 0 {
+		t.Fatalf("%s %s %v deleted %v", out, detail, err, eng.deleted)
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionRestored {
+		t.Fatalf("session %s", s.State)
 	}
 }
