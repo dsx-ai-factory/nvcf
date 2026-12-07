@@ -17,6 +17,7 @@
 package com.nvidia.nvcf.rest.function.invocation;
 
 import static com.nvidia.nvcf.configuration.notary.NotaryAuthManagerConfiguration.VALIDITY;
+import static com.nvidia.nvcf.service.apikeys.ApiKeysService.isApiKeyAuth;
 import static com.nvidia.nvcf.service.function.FunctionPredicateUtils.authorizedFunctionMatch;
 import static com.nvidia.nvcf.service.function.FunctionPredicateUtils.privateFunctionMatch;
 import static java.lang.String.format;
@@ -30,10 +31,12 @@ import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationToke
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
 import com.nvidia.nvcf.rest.function.management.dto.FunctionStatusEnum;
 import com.nvidia.nvcf.rest.function.management.dto.VisibilityEnum;
+import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.ApiKeyFunctionAccess;
 import com.nvidia.nvcf.service.function.FunctionManagementService;
 import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationService;
 import com.nvidia.nvcf.service.token.client.NotaryClient;
 import jakarta.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -100,9 +103,45 @@ public class FunctionInvocationFacade {
             MultiFunctionsInvocationTokenRequest invocationTokenRequest,
             String ncaId,
             Authentication authentication) {
-        // Don't validate if ncaId is authorized to invoke the function for linear scaling NVCF-5015
-        var token = notaryClient.issueFunctionInvocationAssertionToken(invocationTokenRequest, ncaId);
+        var request = isApiKeyAuth(authentication)
+                .map(access -> MultiFunctionsInvocationTokenRequest.builder()
+                        .functions(scopeToApiKey(invocationTokenRequest.functions(), access,
+                                                 ncaId, authentication))
+                        .clientId(invocationTokenRequest.clientId())
+                        .build())
+                .orElse(invocationTokenRequest);
+        var token = notaryClient.issueFunctionInvocationAssertionToken(request, ncaId);
         return new InvocationTokenResponse(token, (int) VALIDITY.toSeconds());
+    }
+
+    // Functions in the key's resource list are checked in memory; only the rest need a lookup.
+    private List<BasicFunctionDto> scopeToApiKey(
+            List<BasicFunctionDto> functions,
+            ApiKeyFunctionAccess access,
+            String ncaId,
+            Authentication authentication) {
+        if (access.privateFunctionsAllowed() && access.azpFunctionsAllowed()) {
+            return functions;
+        }
+        var scoped = new ArrayList<BasicFunctionDto>();
+        for (var function : functions) {
+            var functionId = function.functionId();
+            var versionId = function.functionVersionId();
+            if (access.hasResourcesScopedForFunction(functionId, versionId)) {
+                scoped.add(function);
+                continue;
+            }
+            var contexts = functionInvocationValidationService.lookupAndValidateAccess(
+                    authentication, ncaId, functionId, versionId);
+            if (versionId != null || !access.allowedVersions().containsKey(functionId)) {
+                scoped.add(function);
+                continue;
+            }
+            contexts.forEach(context -> scoped.add(function.toBuilder()
+                    .functionVersionId(context.targetFunction().getFunctionVersionId())
+                    .build()));
+        }
+        return scoped;
     }
 
     public void validateAccess(

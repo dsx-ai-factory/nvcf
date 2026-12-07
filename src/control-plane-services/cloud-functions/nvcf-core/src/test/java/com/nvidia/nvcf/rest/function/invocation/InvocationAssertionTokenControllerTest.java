@@ -24,6 +24,7 @@ import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_NCA_ID;
+import static com.nvidia.nvcf.util.TestConstants.TEST_OWNER_ID;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_1;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_VERSION_ID_3;
@@ -35,21 +36,30 @@ import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenResponse;
 import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
+import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.Resource;
 import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
+import com.nvidia.nvcf.util.MockApiKeysServer;
 import com.nvidia.nvcf.util.MockNotaryServer;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.RequestEntity;
+import org.springframework.http.ResponseEntity;
 
 class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest {
+
+    private static final String API_KEY = "nvapi-stg-some-key";
+    private static final UUID OTHER_FUNCTION_ID = UUID.randomUUID();
+    private static final UUID OTHER_VERSION_ID = UUID.randomUUID();
 
     @Value("${nvcf.notary.base-url}")
     private String notaryBaseUrl;
@@ -362,6 +372,67 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         assertThat(function.functionVersionId()).isNull();
         assertThat(assertions.ncaId()).isEqualTo(TEST_NCA_ID);
         assertThat(assertions.clientId()).isEqualTo("test_client_id");
+    }
+
+    @Test
+    void apiKeyCannotIssueBulkTokenForFunctionOutsideItsResources() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
+
+        var response = issueBulkToken(new BasicFunctionDto(OTHER_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void apiKeyIssuesBulkTokenForFunctionInItsResources() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/*"));
+
+        var response = issueBulkToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+    }
+
+    @Test
+    void versionScopedApiKeyBulkTokenIsPinnedToAllowedVersions() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    private static void setApiKeyResources(Resource... resources) {
+        MockApiKeysServer.setResponse(TEST_NCA_ID, TEST_OWNER_ID, List.of(resources),
+                                      List.of(SCOPE_INVOKE_FUNCTION));
+    }
+
+    private ResponseEntity<InvocationTokenResponse> issueBulkToken(BasicFunctionDto... functions) {
+        var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions")
+                .header("Authorization", "Bearer " + API_KEY)
+                .body(MultiFunctionsInvocationTokenRequest.builder()
+                              .functions(List.of(functions))
+                              .clientId("test_client_id")
+                              .build());
+        return testRestTemplate.exchange(requestEntity, InvocationTokenResponse.class);
+    }
+
+    @SneakyThrows
+    private List<BasicFunctionDto> intendedFunctions(
+            ResponseEntity<InvocationTokenResponse> response) {
+        assertThat(response.getBody()).isNotNull();
+        var claims = JWTParser.parse(response.getBody().accessToken()).getJWTClaimsSet();
+        return jsonMapper.convertValue(claims.getClaim("assertion"), InvocationAssertion.class)
+                .intendedFunctions();
     }
 
 }
