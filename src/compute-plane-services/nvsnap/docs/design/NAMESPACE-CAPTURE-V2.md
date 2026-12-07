@@ -313,8 +313,10 @@ aliases (`serviceAddrs`) are kept for the restore.
      capture) that ends cold fails the capture (`restore-failed`,
      `coldVerifyFailed`): the next warm instance captures again while the
      configuration has capture attempts left (3), and never past them.
-     Placeholders run every init: no volume is skipped. A dump shows only
-     the files open at that instant, and a worker that loaded its model
+     Placeholders run every init that writes a data volume a container
+     (or a kept init) reads; as in v1, an init that writes nothing read
+     (a wait, a check) runs the helper's skip in its place. No volume is
+     taken for unused: a dump shows only the files open at that instant, and a worker that loaded its model
      and closed the files reads the volume again later (a lazily loaded
      adapter, a tokenizer reload), so a volume with no file open at the
      dump is not unused. A placeholder that already runs a GPU process (a

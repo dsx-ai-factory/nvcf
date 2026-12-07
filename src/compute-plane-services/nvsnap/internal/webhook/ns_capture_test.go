@@ -605,9 +605,10 @@ func initSkipped(p *corev1.Pod, name string) bool {
 // A dump shows only the files open at that instant. A worker that loaded
 // its base model and closed the files had nothing open in the model
 // volume, yet it reads the volume again later (a lazily loaded adapter, a
-// tokenizer reload). So a namespace placeholder runs every init, the one
-// downloading the model too, even for a record whose capture found the
-// volume unused: a restored worker never finds its volume empty.
+// tokenizer reload). So a namespace placeholder runs every init that
+// writes a volume a container reads, the one downloading the model too,
+// even for a record whose capture found the volume unused: a restored
+// worker never finds its volume empty.
 func TestNSPlaceholderRunsEveryInitEvenWithNoFileOpenAtDump(t *testing.T) {
 	b := newNSBed(t)
 	b.labels["sr-b"] = nsFnLabels

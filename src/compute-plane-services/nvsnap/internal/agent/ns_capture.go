@@ -556,9 +556,10 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	if len(res.Members) != len(plan.Members) {
 		return nil, stopped, fmt.Errorf("%d checkpoints for %d members", len(res.Members), len(plan.Members))
 	}
-	// No setup is skipped on restore (no unused volumes): a dump shows
-	// only the files open at that instant, not the ones a worker opens
-	// later from a volume it mounts.
+	// No volume is taken for unused on restore: a dump shows only the
+	// files open at that instant, not the ones a worker opens later from
+	// a volume it mounts. Its placeholders run every init that writes a
+	// volume a container reads.
 	out := make([]nscapture.MemberResult, len(res.Members))
 	for i, m := range res.Members {
 		if m.Result == nil || m.Result.CheckpointID == "" {

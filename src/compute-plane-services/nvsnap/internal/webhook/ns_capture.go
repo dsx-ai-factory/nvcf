@@ -256,10 +256,11 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	if i < len(rec.Bundles) && rec.Bundles[i] != "" {
 		man.SourcePodMeta[BundleMeta] = rec.Bundles[i]
 	}
-	// The placeholder runs every init: no volume of a namespace's pods is
-	// skipped. A dump shows only the files open at that instant; a worker
-	// that loaded its model and closed the files reads the volume again
-	// later (a lazily loaded adapter), and would find it empty.
+	// The placeholder runs every init that writes a volume a container
+	// reads (placeholderInitPatches); no volume is taken for unused. A
+	// dump shows only the files open at that instant; a worker that loaded
+	// its model and closed the files reads the volume again later (a
+	// lazily loaded adapter), and would find it empty.
 	cp, err := m.criuPlaceholderPatches(pod, rec.Checkpoints[i], man, len(rec.Checkpoints) > 1)
 	if err != nil {
 		return nil, err
