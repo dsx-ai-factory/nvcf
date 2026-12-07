@@ -1054,13 +1054,15 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=${BDD_LLM_UNDEPLOY_FUNCTION_ID} -o jsonpath='{.items[*].status.conditions[?(@.type=="Ready")].status}'
         """
 
+      # Each stream sends 18 "bdd-undeploy-chunk " chunks 500ms apart, so it
+      # lasts about 8.5s; the sample reads only x_load_tester_* controls.
       # The load runs 15s, then scales the deployment to one instance. It keeps
       # streaming until a single Ready pod is left, which happens only after
       # the removed pod finished its drain, and 10s more. The action and the
       # until command are the visible operator commands.
       When I successfully run command:
         """
-        python3 ${REPO_ROOT}/tests/bdd/scripts/llm-stream-load.py --url http://llm.localhost:8080/v1/chat/completions --body '{"model":"${BDD_LLM_UNDEPLOY_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-undeploy-under-load"}],"stream":true,"ttft_ms":0,"inter_token_delay_ms":500,"repeat_count":1}' --expect-content 128-byte --state-file ${HOME}/.nvcf-cli.nvcf-cli-local.state --concurrency 4 --warmup 15 --action "${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml function deploy update --function-id ${BDD_LLM_UNDEPLOY_FUNCTION_ID} --version-id ${BDD_LLM_UNDEPLOY_VERSION_ID} --gpu H100 --instance-type NCP.GPU.H100_1x --min-instances 1 --max-instances 1" --until "kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=${BDD_LLM_UNDEPLOY_FUNCTION_ID} -o jsonpath='{.items[*].status.conditions[?(@.type==\"Ready\")].status}'" --until-output True --until-timeout 300 --tail 10
+        python3 ${REPO_ROOT}/tests/bdd/scripts/llm-stream-load.py --url http://llm.localhost:8080/v1/chat/completions --body '{"model":"${BDD_LLM_UNDEPLOY_FUNCTION_ID}/openai-compatible-sample","messages":[{"role":"user","content":"bdd-undeploy-under-load"}],"stream":true,"x_load_tester_chunk":"bdd-undeploy-chunk ","x_load_tester_itl_ms":500,"x_load_tester_output_chunks":18}' --expect-content bdd-undeploy-chunk --state-file ${HOME}/.nvcf-cli.nvcf-cli-local.state --concurrency 4 --warmup 15 --action "${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml function deploy update --function-id ${BDD_LLM_UNDEPLOY_FUNCTION_ID} --version-id ${BDD_LLM_UNDEPLOY_VERSION_ID} --gpu H100 --instance-type NCP.GPU.H100_1x --min-instances 1 --max-instances 1" --until "kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=${BDD_LLM_UNDEPLOY_FUNCTION_ID} -o jsonpath='{.items[*].status.conditions[?(@.type==\"Ready\")].status}'" --until-output True --until-timeout 300 --tail 10
         """
       Then the command output should contain "llm stream load passed"
 

@@ -45,9 +45,9 @@ func llmUndeployUnderLoadResults(loadPassed bool) func(string) (harness.Result, 
 		case command == llmUndeployReadyCommand:
 			return harness.Result{Stdout: "True True"}, true
 		case strings.HasPrefix(command, llmUndeployLoadScript) && loadPassed:
-			return harness.Result{Stdout: "llm stream load passed: 40 responses, 0 incomplete, 12 overlapped the removal\n"}, true
+			return harness.Result{Stdout: "llm stream load passed: 40 responses, 0 incomplete, 0 unfinished, 12 overlapped the removal\n"}, true
 		case strings.HasPrefix(command, llmUndeployLoadScript):
-			return harness.Result{ExitCode: 1, Stderr: "llm stream load failed: 40 responses, 3 incomplete, 12 overlapped the removal\n"}, true
+			return harness.Result{ExitCode: 1, Stderr: "llm stream load failed: 40 responses, 3 incomplete, 0 unfinished, 12 overlapped the removal\n"}, true
 		}
 		return harness.Result{}, false
 	}
@@ -113,9 +113,13 @@ func TestLLMUndeployUnderLoadScenarioRemovesOneOfTwoInstances(t *testing.T) {
 	}
 	if !commandRanThatContainsAll(runner.runs, llmUndeployLoadScript,
 		"--body '{\"model\":\"function-1/openai-compatible-sample\"", `"stream":true`,
+		`"x_load_tester_itl_ms":500`, `"x_load_tester_output_chunks":18`, "--expect-content bdd-undeploy-chunk ",
 		"function deploy update --function-id function-1 --version-id version-1 --gpu H100 --instance-type NCP.GPU.H100_1x --min-instances 1 --max-instances 1",
 		"--selector function-id=function-1", "--until-output True") {
 		t.Fatal("load did not remove one instance of the selected function through deploy update")
+	}
+	if commandRanThatContains(runner.runs, `"inter_token_delay_ms"`) || commandRanThatContains(runner.runs, "--expect-content 128-byte") {
+		t.Fatal("load body uses controls or content the openai-compatible sample does not implement")
 	}
 	if !commandRanThatContains(runner.runs, "function delete --deployment-only") {
 		t.Fatal("function deployment cleanup was never invoked")
