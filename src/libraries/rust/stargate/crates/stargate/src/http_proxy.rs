@@ -54,7 +54,9 @@ use request::{
 pub use retry::ProxyRetryConfig;
 use retry::{ReplayableRequestBody, retry_budget_deadline};
 use run::{PreparedProxyRequest, ProxyRequestRun};
-use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
+use trace::{
+    RequestTraceFields, proxy_openai_request_span, record_request_admission, record_request_to_span,
+};
 use unread_body::track_unread_body;
 use upstream::prepare_forwarded_headers;
 
@@ -329,6 +331,8 @@ fn prepare_proxy_request(
             .routing_expressions_total(&algorithm.to_string(), outcome.as_str())
             .inc();
     }
+
+    record_request_admission(&request_inputs.request_id, target, &lb_resolution);
 
     Ok(PreparedProxyRequest {
         request_inputs,

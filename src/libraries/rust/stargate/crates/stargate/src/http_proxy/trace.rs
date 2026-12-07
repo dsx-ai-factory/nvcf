@@ -18,9 +18,12 @@ use tracing::{Span, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::load_balancer::{
-    ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PulsarRendezvousWeight,
+    ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig,
+    LoadBalancerAlgorithmResolution, PulsarRendezvousWeight,
 };
-use crate::routing_state::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
+use crate::routing_state::{
+    RoutedClusterSnapshot, RoutedInferenceServerSnapshot, RoutingTargetKey,
+};
 use crate::telemetry::parent_context_from_headers;
 
 macro_rules! record_fields {
@@ -82,6 +85,24 @@ pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
     );
     let _ = span.set_parent(parent_context_from_headers(headers));
     span
+}
+
+/// Request admission diagnostics can be enabled independently of the trace exporter.
+pub(super) fn record_request_admission(
+    request_id: &str,
+    target: &RoutingTargetKey,
+    resolution: &LoadBalancerAlgorithmResolution,
+) {
+    tracing::debug!(
+        target: "stargate_request_admission",
+        parent: None,
+        request_id = %request_id,
+        routing_key = target.routing_key.as_deref().unwrap_or(""),
+        model_id = %target.model_id,
+        expression = resolution.requested_algorithm.as_deref().unwrap_or(""),
+        effective = %resolution.definition.effective_config(),
+        "routing request admitted"
+    );
 }
 
 pub(super) struct RequestTraceFields<'a> {
@@ -268,6 +289,48 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn request_admission_can_be_logged_without_a_trace_exporter() {
+        use super::record_request_admission;
+        use crate::load_balancer::{LoadBalancerConfig, LoadBalancerRouter};
+        use crate::routing_state::RoutingTargetKey;
+        use tracing_subscriber::EnvFilter;
+
+        let router = LoadBalancerRouter::from_config(&LoadBalancerConfig::permissive_default())
+            .expect("valid default router config");
+        let resolution = router
+            .resolve_algorithm_override("model", None)
+            .expect("default model is supported");
+        let target = RoutingTargetKey::new(Some("function".to_string()), "model");
+
+        for (filter, expected) in [
+            ("info", false),
+            ("info,stargate_request_admission=debug", true),
+        ] {
+            let logs = CapturedLogs::default();
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_env_filter(EnvFilter::new(filter))
+                .with_writer(move || writer.clone())
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                record_request_admission("req-42", &target, &resolution);
+            });
+
+            let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(output.contains("routing request admitted"), expected);
+            if expected {
+                assert!(output.contains("request_id=req-42"));
+                assert!(output.contains("routing_key=\"function\""));
+                assert!(output.contains("model_id=model"));
+                assert!(output.contains("effective="));
+            }
         }
     }
 
