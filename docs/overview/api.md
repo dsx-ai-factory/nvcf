@@ -61,7 +61,7 @@ nvcf-cli init
 nvcf-cli api-key generate
 ```
 
-The two commands are handled by these services:
+With the default bootstrap route, the two commands are handled by these services:
 
 ```mermaid
 sequenceDiagram
@@ -93,9 +93,16 @@ Admin Issuer Proxy Service type is `ClusterIP` (the default) and no other
 ingress exposes it; a `LoadBalancer` or `NodePort` Service makes it reachable
 from outside the cluster. Admin Issuer
 Proxy does not authenticate callers, so anyone who can reach it can
-obtain an admin-scoped token. Put authentication in front of both the gateway
-route and any directly exposed Service. See [Gateway Routing](../self-managed/gateway-routing.md) and
-[Disabling Admin Issuer Proxy](../self-managed/control-plane-operations.md#disabling-admin-issuer-proxy).
+obtain an admin-scoped token. Require both authentication and authorization on
+the gateway route and any directly exposed Service, allowing only callers
+permitted to obtain admin tokens. See [Gateway Routing](../self-managed/gateway-routing.md).
+
+`nvcf-cli init` sends no bearer or basic credentials in its default bootstrap
+request. If your gateway requires either, that request fails before a token
+is issued. Instead, obtain an NVCF-compatible admin token from your identity
+provider and set `NVCF_TOKEN`; see
+[Disabling Admin Issuer Proxy](../self-managed/control-plane-operations.md#disabling-admin-issuer-proxy)
+for that workflow.
 
 `nvcf-cli init` calls the API Keys admin endpoint and mints the JWT used as
 `NVCF_TOKEN`. The CLI saves the token in `~/.nvcf-cli.state` for the default

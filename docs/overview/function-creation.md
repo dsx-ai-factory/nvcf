@@ -29,10 +29,11 @@ Creating a function records it and checks that the artifacts it references
 validation is disabled for that registry. By default, a validation error
 rejects creation. In log-only mode, handled exceptions (not found,
 unauthorized, forbidden, bad request, or rate limited) stop validation, skip
-the remaining checks, and allow creation to continue. Credential-lookup
-exceptions are wrapped as bad-request errors before this handling.
-Exceptions outside those handled types still propagate. Creation does not
-start any instances.
+the remaining checks, and allow creation to continue. Exceptions from the
+preliminary registry-credential check, and `IllegalStateException` or
+`IllegalArgumentException` from an individual artifact check, are wrapped as
+bad-request errors before this handling. Only exceptions still outside the
+handled types after wrapping propagate. Creation does not start any instances.
 
 ```mermaid
 sequenceDiagram
@@ -47,10 +48,11 @@ sequenceDiagram
     C->>GW: POST /v2/nvcf/functions (Host: api.{domain})
     GW->>API: HTTPRoute nvcf-api
     opt registry credential not in the 5-minute cache
-        API->>ESS: get registry credential
+        API->>ESS: get registry credential (NVCF API service token)
         opt JWKS not cached
-            ESS->>OB: get JWKS (validates the caller token)
+            ESS->>OB: get JWKS
         end
+        ESS->>ESS: validate NVCF API service token
         ESS->>DB: read encrypted secret
         ESS->>ESS: decrypt with cached encryption key
         ESS-->>API: registry credential
@@ -61,14 +63,17 @@ sequenceDiagram
     end
     Note over API,REG: validation errors reject creation unless handled in log-only mode, which logs the error, skips remaining credential and artifact checks, and continues creation
     API->>DB: store function and version (INACTIVE)
-    API-->>C: functionId, versionId, status INACTIVE
+    API-->>C: {"function": {"id": "...", "versionId": "...", "status": "INACTIVE"}}
 ```
 
 When a deployment requests instances, NVCF API asks SIS for them. SIS
 publishes a creation message to the registered GPU cluster, and the NVIDIA
 Cluster Agent (NVCA) starts the function pod. If every deployment
-specification has `minInstances` set to 0, no instances start until the
-autoscaler adds them.
+specification has `minInstances` set to 0, no instances are requested initially.
+An available Function Autoscaler can add instances when needed. The `compute`
+and `disabled` self-managed observability profiles do not install it, so a
+zero-minimum deployment can remain ACTIVE without instances. See
+[Function Autoscaler setup](../self-managed/autoscaling/index.md#self-hosted-deployment).
 
 ```mermaid
 sequenceDiagram
@@ -84,13 +89,14 @@ sequenceDiagram
 
     C->>GW: POST /v2/nvcf/deployments/functions/{functionId}/versions/{versionId}
     GW->>API: HTTPRoute nvcf-api
+    Note over API: with Reval enabled for the account, Helm validation can reject before artifact checks regardless of log-only mode or zero minimums, including missing credentials when validation is enabled for that registry
     opt artifact validation enabled for the registry
         API->>REG: check each referenced artifact
     end
-    Note over API,REG: same rule as creation, but when validation is enabled for the registry, a missing credential still fails a deployment that requests instances
+    Note over API,REG: artifact checks use creation's log-only rule, but instance requests still reject missing registry credentials when validation is enabled for that registry
     alt every deployment specification has minInstances 0
         API->>DB: store deployment (ACTIVE)
-        Note over API: the autoscaler deploys instances when needed
+        Note over API: an available Function Autoscaler can deploy instances when needed
     else at least one specification has minInstances greater than 0
         API->>SIS: POST /v1/si?Action=RequestInstances
         SIS->>DB: read cluster info
