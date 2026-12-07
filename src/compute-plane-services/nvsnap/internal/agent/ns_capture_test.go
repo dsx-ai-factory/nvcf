@@ -467,7 +467,7 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 	gated := func(name, reason string) *corev1.Pod {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sr-a", UID: types.UID("u-" + name)},
-			Spec: corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}},
+			Spec:   corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}},
 			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: reason}}}}
 	}
 	capt, await := gated("capt", capturehold.CapturingReason), gated("await", capturehold.AwaitingReason)
