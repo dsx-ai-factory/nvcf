@@ -91,6 +91,10 @@ const (
 	SpoolFreeBytes    = "spool_free_bytes"
 	PendingBytes      = "pending_bytes"
 	OldestPendingAge  = "oldest_pending_age"
+	// OldestJobAge is the age, from its submit, of the oldest job with an
+	// id by status: "submitted" for a job still waiting for an outcome, and
+	// "stranded" for one kept for an operator. Zero when there is none.
+	OldestJobAge = "oldest_job_age"
 	// OpenFileAge estimates the oldest wait in nonempty active files from
 	// their first observed modification time, retained across appends.
 	OpenFileAge   = "open_file_age"
@@ -222,6 +226,9 @@ var QuarantineReasons = []string{
 
 // The catalog keeps its own copies, so an exported value list changed later
 // cannot change it either.
+// JobAgeStatuses are the status values of OldestJobAge.
+var JobAgeStatuses = []string{"submitted", "stranded"}
+
 var catalog = cloneAll([]Instrument{
 	{Name: Uploads, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
 	{Name: UploadDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"}, Values: outcome, Buckets: secondsBuckets},
@@ -251,6 +258,8 @@ var catalog = cloneAll([]Instrument{
 	{Name: SpoolFreeBytes, Kind: Gauge, Unit: "By"},
 	{Name: PendingBytes, Kind: Gauge, Unit: "By"},
 	{Name: OldestPendingAge, Kind: Gauge, Unit: "s"},
+	{Name: OldestJobAge, Kind: Gauge, Unit: "s", Labels: []string{"status"},
+		Values: map[string][]string{"status": JobAgeStatuses}},
 	{Name: OpenFileAge, Kind: Gauge, Unit: "s"},
 	{Name: BatchSegments, Kind: Histogram, Unit: "1", Buckets: countBuckets},
 	{Name: BatchBytes, Kind: Histogram, Unit: "By", Buckets: bytesBuckets},

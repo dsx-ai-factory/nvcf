@@ -12,7 +12,16 @@ if [ "$#" -gt 0 ]; then
   check_only=1
 fi
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# tool_root supplies the scripts and Go tools that run; repo_root supplies the
+# docs content and Git history. They are the same checkout unless
+# DOCS_PREVIEW_SOURCE names another one, which lets a privileged preview job run
+# the default branch's tooling over a pull request's content without running
+# any script from that pull request.
+tool_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo_root="$tool_root"
+if [ -n "${DOCS_PREVIEW_SOURCE:-}" ]; then
+  repo_root="$(cd "$DOCS_PREVIEW_SOURCE" && pwd)"
+fi
 cd "$repo_root"
 
 require_cmd() {
@@ -52,25 +61,43 @@ fi
 preview_workspace="$(mktemp -d)"
 git clone --quiet --shared --no-checkout "$repo_root" "$preview_workspace/source"
 git -C "$preview_workspace/source" remote set-url origin "$(git remote get-url origin)"
-cp -R docs fern "$preview_workspace/source/"
+# The docs tree may come from a pull request. Copy it with links kept as
+# links, then check every link in the copy: each must resolve, through any
+# chain of links, to a regular file or directory inside the copied docs/ or
+# fern/ tree. A link that leaves it or
+# dangles stops the preview. Links found through a directory link are in the
+# copy too, so they are checked as well.
+cp -RP docs fern "$preview_workspace/source/"
+workspace_real="$(cd "$preview_workspace/source" && pwd -P)"
+while IFS= read -r -d '' link; do
+  target="$(realpath "$link" 2>/dev/null || true)"
+  case "$target" in
+    "$workspace_real"/docs/*|"$workspace_real"/fern/*)
+      if [ -f "$target" ] || [ -d "$target" ]; then
+        continue
+      fi ;;
+  esac
+  echo "Symlink ${link#"$workspace_real"/} does not resolve to a file or directory inside docs/ or fern/; refusing to preview." >&2
+  exit 1
+done < <(find "$workspace_real/docs" "$workspace_real/fern" -type l -print0)
 if [ -n "${DOCS_PREVIEW_CONFIG:-}" ]; then
   cp "$DOCS_PREVIEW_CONFIG" "$preview_workspace/source/fern/docs.yml"
 else
   require_cmd go
-  go run -C "$repo_root/tools/docs-version-sync" . edition preview --repo "$preview_workspace/source"
+  go run -C "$tool_root/tools/docs-version-sync" . edition preview --repo "$preview_workspace/source"
 fi
 # Maintained refs are always materialized from the approved registry commits.
 if [ -f "$preview_workspace/source/fern/editions.yml" ]; then
   require_cmd go
-  docs_mode="$(go run -C "$repo_root/tools/docs-version-sync" . umbrella docs-mode --repo "$preview_workspace/source")"
+  docs_mode="$(go run -C "$tool_root/tools/docs-version-sync" . umbrella docs-mode --repo "$preview_workspace/source")"
   case "$docs_mode" in
     umbrella|legacy) ;;
     *) echo "Unknown docs mode: $docs_mode" >&2; exit 1 ;;
   esac
   if [[ "$docs_mode" == umbrella ]]; then
     mkdir -p "$preview_workspace/source/tools/ci"
-    cp "$repo_root/tools/ci/run-fern" "$preview_workspace/source/tools/ci/run-fern"
-    go run -C "$repo_root/tools/docs-version-sync" . umbrella docs-stage \
+    cp "$tool_root/tools/ci/run-fern" "$preview_workspace/source/tools/ci/run-fern"
+    go run -C "$tool_root/tools/docs-version-sync" . umbrella docs-stage \
       --repo "$preview_workspace/source" --out "$preview_workspace/approved"
     cd "$preview_workspace/approved"
   else
@@ -81,7 +108,7 @@ else
 fi
 
 if [ "$check_only" -eq 1 ]; then
-  "$repo_root/tools/ci/run-fern" check
+  "$tool_root/tools/ci/run-fern" check
   exit 0
 fi
 
@@ -98,7 +125,7 @@ if [ -z "${preview_id}" ]; then
   preview_id="${project_name}-mr-${mr_iid}"
 fi
 
-"$repo_root/tools/ci/run-fern" generate --docs --preview --id "${preview_id}" --force --strict-broken-links 2>&1 | tee "$preview_log"
+"$tool_root/tools/ci/run-fern" generate --docs --preview --id "${preview_id}" --force --strict-broken-links 2>&1 | tee "$preview_log"
 preview_url="$(grep -oE -m1 '(https://[^[:space:]]+-preview-[^[:space:]]+)' "$preview_log" | sed 's/[[:space:]()]$//' || true)"
 echo "Preview URL: ${preview_url}"
 

@@ -456,6 +456,7 @@ func (a *Agent) fetchCheckpointSources(ctx context.Context, checkpointID string)
 	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
 		return nil, fmt.Errorf("decode sources: %w", err)
 	}
+	s.Peers = a.verifiedPeers(ctx, s.Peers)
 	return &s, nil
 }
 
