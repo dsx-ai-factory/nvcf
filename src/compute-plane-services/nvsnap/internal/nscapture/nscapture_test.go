@@ -424,12 +424,12 @@ func TestActiveInbound(t *testing.T) {
 		{Local: "10.0.0.2:40000", Remote: "10.9.9.7:443", Inbound: false, BytesReceived: 5000}, // outbound
 		{Local: "127.0.0.1:8000", Remote: "127.0.0.1:5000", Inbound: true, BytesReceived: 50},  // loopback
 	}
-	got := ActiveInbound(before, after, members, nil)
+	got, _ := ActiveInbound(before, after, members, nil)
 	if len(got) != 1 || got[0].Remote != "10.9.9.9:5555" {
 		t.Fatalf("active inbound %v", got)
 	}
 	queued := []Conn{{Local: "10.0.0.2:8000", Remote: "10.9.9.8:5555", Inbound: true, BytesReceived: 100, RecvQ: 12}}
-	if len(ActiveInbound(before, queued, members, nil)) != 1 {
+	if got, _ := ActiveInbound(before, queued, members, nil); len(got) != 1 {
 		t.Fatal("unread data is traffic")
 	}
 }

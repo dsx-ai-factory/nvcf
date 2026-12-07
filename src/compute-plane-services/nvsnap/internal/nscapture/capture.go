@@ -517,7 +517,8 @@ func (c *Capturer) readScale(ctx context.Context, plan *Plan, pods []corev1.Pod)
 // edgeHeld samples every edge pod's inbound connections twice, a window
 // apart: data from a non-member means traffic reaches the edge, and a
 // capture would freeze requests in flight (edge-not-held). A kubelet
-// probe is not traffic (ActiveInbound). An edge pod's node agent that
+// probe is not traffic (ActiveInbound); a connection taken for one is
+// sampled a third time and must be closed by then. An edge pod's node agent that
 // cannot be reached is agents-unsettled, waited out; any other failure to
 // read the connections fails closed (edge-not-held).
 func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
@@ -542,13 +543,38 @@ func (c *Capturer) edgeHeld(ctx context.Context, plan *Plan) *Refusal {
 	if err := c.sleep(ctx, window); err != nil {
 		return refuse(ReasonEdgeNotHeld, "%v", err)
 	}
+	probes := make([][]Conn, len(plan.Edge))
+	anyProbe := false
 	for i, p := range plan.Edge {
 		after, err := c.Engine.InboundConns(ctx, p)
 		if err != nil {
 			return unreadable(p, err)
 		}
-		if active := ActiveInbound(before[i], after, plan.Addrs, ProbePorts(p)); len(active) > 0 {
+		active, pr := ActiveInbound(before[i], after, plan.Addrs, ProbePorts(p))
+		if len(active) > 0 {
 			return refuse(ReasonEdgeNotHeld, "pod %s receives traffic from outside the namespace: %s", p.Name, DescribeConns(active))
+		}
+		probes[i] = pr
+		anyProbe = anyProbe || len(pr) > 0
+	}
+	if !anyProbe {
+		return nil
+	}
+	// A probe connection is closed once answered; one still open a window
+	// later is a request from the node (a hostNetwork proxy), traffic.
+	if err := c.sleep(ctx, window); err != nil {
+		return refuse(ReasonEdgeNotHeld, "%v", err)
+	}
+	for i, p := range plan.Edge {
+		if len(probes[i]) == 0 {
+			continue
+		}
+		now, err := c.Engine.InboundConns(ctx, p)
+		if err != nil {
+			return unreadable(p, err)
+		}
+		if open := StillOpen(probes[i], now); len(open) > 0 {
+			return refuse(ReasonEdgeNotHeld, "pod %s: a connection from its node on a probe port is still open a window later, not a probe: %s", p.Name, DescribeConns(open))
 		}
 	}
 	return nil

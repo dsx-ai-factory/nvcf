@@ -355,28 +355,40 @@ func ProbePorts(p *corev1.Pod) map[int]bool {
 	return out
 }
 
+// maxProbeRequest is the most a kubelet probe sends on its connection: an
+// HTTP GET with the kubelet's headers and the probe's own, a gRPC health
+// check, or nothing (a TCP probe). A connection that received more is a
+// request, not a probe.
+const maxProbeRequest = 4 << 10
+
 // ActiveInbound returns the inbound connections from peers that are not
 // members that carried data between two samples, or hold unread data: the
 // edge is serving, so the routing gate did not keep traffic out (rev 9,
 // R7-1). The capture aborts (edge-not-held); it would freeze requests in
-// flight. Loopback peers are the pod's own. A connection that is new in
-// the second sample, from an address of the pod's own node, to one of its
-// probe ports (probePorts) is the kubelet probing it, not traffic: the
-// kubelet opens a fresh connection for every probe. A node address is not
-// the kubelet's alone (a hostNetwork process on the node, or a NodePort
-// client masqueraded to it, has one too, and a pod often probes the port
-// it serves on), so a node-address connection already open at the first
-// sample, or on any other port, is traffic.
-func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[int]bool) []Conn {
+// flight. Loopback peers are the pod's own.
+//
+// probes are the connections that may be the kubelet probing the pod:
+// new in the second sample (the kubelet opens a fresh connection for
+// every probe), from an address of the pod's own node, to one of its
+// probe ports (probePorts), with nothing left unread and no more than a
+// probe request received (maxProbeRequest). They are not in active; the
+// caller samples once more and counts any still open as traffic
+// (StillOpen): the kubelet closes a probe connection once answered. A
+// node address is not the kubelet's alone (a hostNetwork proxy on the
+// node, or a NodePort client masqueraded to it, has one too, and a pod
+// often serves on the port it is probed on), so a node-address connection
+// already open at the first sample, on any other port, holding unread
+// data, carrying more than a probe, or still open a window later, is
+// traffic.
+func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[int]bool) (active, probes []Conn) {
 	member := map[string]bool{}
 	for _, ip := range memberAddrs {
 		member[ip] = true
 	}
 	prev := map[string]uint64{}
 	for _, c := range before {
-		prev[c.Local+"|"+c.Remote] = c.BytesReceived
+		prev[connKey(c)] = c.BytesReceived
 	}
-	var out []Conn
 	for _, c := range after {
 		if !c.Inbound {
 			continue
@@ -391,16 +403,35 @@ func ActiveInbound(before, after []Conn, memberAddrs []string, probePorts map[in
 		if member[host] {
 			continue
 		}
-		was, seen := prev[c.Local+"|"+c.Remote]
-		if c.FromNode && !seen && probePorts[localPort(c)] {
+		was, seen := prev[connKey(c)]
+		if c.FromNode && !seen && probePorts[localPort(c)] && c.RecvQ == 0 && c.BytesReceived <= maxProbeRequest {
+			probes = append(probes, c)
 			continue
 		}
 		if c.RecvQ > 0 || (seen && c.BytesReceived > was) || (!seen && c.BytesReceived > 0) {
+			active = append(active, c)
+		}
+	}
+	return active, probes
+}
+
+// StillOpen returns the connections of probes that are still open in
+// sample now.
+func StillOpen(probes, now []Conn) []Conn {
+	open := map[string]bool{}
+	for _, c := range now {
+		open[connKey(c)] = true
+	}
+	var out []Conn
+	for _, c := range probes {
+		if open[connKey(c)] {
 			out = append(out, c)
 		}
 	}
 	return out
 }
+
+func connKey(c Conn) string { return c.Local + "|" + c.Remote }
 
 // localPort is c's local port; 0 when it cannot be read.
 func localPort(c Conn) int {

@@ -130,3 +130,29 @@ func TestCaptureEdgeHeldOpenNodeConnOnProbePortAborts(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 }
+
+// A host-network proxy on the node (its peer is a node address) opens a
+// new connection to a port that serves both inference and the readiness
+// probe. It is not a probe when it holds unread data, carries more than a
+// probe request, or is still open a window later (the kubelet closes a
+// probe connection once answered): traffic, the capture aborts.
+func TestCaptureEdgeNodeProxyOnSharedProbePortAborts(t *testing.T) {
+	const local, remote = "10.0.0.2:8001", "10.0.28.9:51000"
+	for name, samples := range map[string][][]Conn{
+		"unread request bytes": {nil, {{Local: local, Remote: remote, Inbound: true, BytesReceived: 63 << 10, RecvQ: 63 << 10, FromNode: true}}},
+		"more than a probe":    {nil, {{Local: local, Remote: remote, Inbound: true, BytesReceived: 63 << 10, FromNode: true}}},
+		"still open a window later": {nil,
+			{{Local: local, Remote: remote, Inbound: true, BytesReceived: 300, FromNode: true}},
+			{{Local: local, Remote: remote, Inbound: true, BytesReceived: 300, FromNode: true}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[0], "sr-a")
+			edge := probedEdge(t, b)
+			b.eng.inbound[edge] = samples
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureRefused || res.Refusal.Reason != ReasonEdgeNotHeld || len(b.eng.checkpoints) != 0 {
+				t.Fatalf("a node proxy's request on a shared probe port was taken for a probe: %+v", res)
+			}
+		})
+	}
+}
