@@ -3477,6 +3477,10 @@ class MultiPathReleaseTest(unittest.TestCase):
         self.assertEqual(level("fix: a thing", "BREAKING-CHANGE: it breaks"), "major")
         # The token only counts as a footer at the start of a line.
         self.assertEqual(level("feat: a thing", "No BREAKING CHANGE: here"), "minor")
+        # semantic-release keeps a footer note when the header does not parse,
+        # so a non-Conventional subject with a breaking footer is a major too.
+        self.assertEqual(level("Remove legacy storage", "BREAKING-CHANGE: removes it"), "major")
+        self.assertIsNone(level("Remove legacy storage"))
         # Not a Conventional Commit, so it releases nothing, the same as it
         # would inside a service directory.
         self.assertIsNone(level("Merge branch 'main' into topic"))

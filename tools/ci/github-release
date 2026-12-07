@@ -1573,13 +1573,17 @@ def release_level(subject, body=""):
     applies exactly the rules semantic-release is configured with: `feat` is a
     minor, `fix` and `perf` are patches, the other declared types release
     nothing, and a `!` breaking marker or a `BREAKING CHANGE:` footer in `body`
-    is always a major. A subject that is not a Conventional Commit releases
-    nothing, the same as it would inside a service directory.
+    is always a major. The footer counts even under a subject that is not a
+    Conventional Commit, because the parser reads notes independently of the
+    header; such a subject otherwise releases nothing, the same as it would
+    inside a service directory.
     """
+    if BREAKING_FOOTER_PATTERN.search(body):
+        return "major"
     match = COMMIT_SUBJECT_PATTERN.match(subject)
     if not match:
         return None
-    if match.group("breaking") or BREAKING_FOOTER_PATTERN.search(body):
+    if match.group("breaking"):
         return "major"
     by_type = {rule["type"]: rule["release"] for rule in RELEASE_RULES if "type" in rule}
     return by_type.get(match.group("type").lower()) or None
