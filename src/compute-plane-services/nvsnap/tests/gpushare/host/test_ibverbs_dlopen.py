@@ -27,7 +27,8 @@ loads its verbs as NCCL 2.29 does and opens a device. The test checks that
   * a library that is not NCCL (TensorPipe-like) loading libibverbs.so.1
     keeps the system's;
   * NCCL keeps its own load when only its RUNPATH finds the system's
-    verbs, which libnvsnap_ibv could not load;
+    verbs, which libnvsnap_ibv could not load, and a redirect that fails
+    leaves no verbs loaded for NCCL's own call to find instead;
   * every other dlopen still searches its caller's RUNPATH (the library
     hands the call on as a tail call).
 
@@ -52,8 +53,11 @@ SYSTEM = r"""
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef FAKE_NAME
+#define FAKE_NAME "system"
+#endif
 static int fd = -1;
-const char *fake_name(void) { return "system"; }
+const char *fake_name(void) { return FAKE_NAME; }
 void *ibv_open_device(void *dev)
 {
     char p[512];
@@ -127,7 +131,7 @@ int ncclGetVersion(int *v) { *v = 22907; return 0; }
 void nccl_init(void)
 {
     int mode = RTLD_NOW | (getenv("GLOBAL") ? RTLD_GLOBAL : 0);
-    void *h = dlopen("libibverbs.so", mode);
+    void *h = getenv("ONLY_SO1") ? NULL : dlopen("libibverbs.so", mode);
     if (!h) h = dlopen("libibverbs.so.1", mode);
     if (!h) { printf("nccl=none\n"); return; }
     void *(*open_dev)(void *) = (void *(*)(void *))dlvsym(h, "ibv_open_device", "IBVERBS_1.1");
@@ -232,6 +236,10 @@ class IbverbsDlopen(unittest.TestCase):
         cc(*so, "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" + write("system.map", SYSTEM_MAP),
            "-o", os.path.join(t, "sys", "libibverbs.so.1"), write("system.c", SYSTEM))
         os.symlink("libibverbs.so.1", os.path.join(t, "sys", "libibverbs.so"))
+        # Another system's verbs (same soname), named by path only.
+        os.mkdir(os.path.join(t, "other"))
+        cc(*so, "-DFAKE_NAME=\"other\"", "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" +
+           os.path.join(t, "system.map"), "-o", os.path.join(t, "other", "libibverbs.so.1"), os.path.join(t, "system.c"))
         # A name for the real verbs that only the sys directory has.
         os.symlink("libibverbs.so.1", os.path.join(t, "sys", "libibverbs-test.so.1"))
         cc(*so, "-Wl,-soname,libnvsnap_ibv.so", "-Wl,--version-script=" + write("nvsnap_ibv.map", NVSNAP_IBV_MAP),
@@ -255,6 +263,7 @@ class IbverbsDlopen(unittest.TestCase):
         # The fake system verbs come first, as the system's would.
         cls.env = dict(os.environ, LD_LIBRARY_PATH="%s:%s" % (os.path.join(t, "sys"), t), IBDIR=cls.ib)
         cls.env.pop("NCCL_IBVERBS_LIB", None)
+        cls.env.pop("NVSNAP_IBV_REAL_LIB", None)
         cls.ours = os.path.join(t, "lib", "libnvsnap_ibv.so")
 
     @classmethod
@@ -335,6 +344,19 @@ class IbverbsDlopen(unittest.TestCase):
         self.assertEqual((out["nccl"], out["opened"]), ("system", "1"),
                          "NCCL lost the verbs only its RUNPATH finds: %s %s" % (out, err))
         self.assertIn("cannot load the real verbs", err)
+
+    def test_a_failed_redirect_leaves_no_verbs_loaded(self):
+        # The real verbs load (another copy, by path), the library does not:
+        # NCCL's own call must still find the copy its RUNPATH has, not the
+        # one loaded for the library (a loaded soname matches first).
+        t = self.tmp
+        out, err = self.run_prog([os.path.join(t, "app"), os.path.join(t, "rpnccl", "libnccl.so.2"),
+                                  os.path.join(t, "libother.so"), os.path.join(t, "librunpath.so")],
+                                 os.path.join(t, "gone", "libnvsnap_ibv.so"), True, LD_LIBRARY_PATH=t, ONLY_SO1="1",
+                                 NVSNAP_IBV_REAL_LIB=os.path.join(t, "other", "libibverbs.so.1"))
+        self.assertEqual((out["nccl"], out["opened"]), ("system", "1"),
+                         "NCCL got the verbs loaded for a redirect that failed: %s %s" % (out, err))
+        self.assertIn("cannot load %s" % os.path.join(t, "gone", "libnvsnap_ibv.so"), err)
 
     def test_other_users_of_verbs_keep_the_systems(self):
         out, _ = self.app(self.ours)

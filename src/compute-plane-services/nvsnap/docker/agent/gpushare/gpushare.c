@@ -4851,19 +4851,26 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
     if (!next) return NULL;
     /* libnvsnap_ibv loads the real verbs from its own search path (no
      * RUNPATH; nvsnap_ibv.c load_real), which may miss a copy only NCCL's
-     * RUNPATH finds. Load them from the same path first; NCCL would load
-     * them anyway, so the reference is kept. */
+     * RUNPATH finds. Load them from the same path first: kept for
+     * libnvsnap_ibv when it loads, released when it does not, so NCCL's own
+     * call then finds what it would have (a loaded soname is matched
+     * before any RUNPATH is searched). */
     const char *real = getenv("NVSNAP_IBV_REAL_LIB");
     if (!real || !*real) real = "libibverbs.so.1";
-    if (!next(real, RTLD_NOW | RTLD_LOCAL)) {
+    void *backend = next(real, RTLD_NOW | RTLD_LOCAL);
+    if (!backend) {
         logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
               dlerror());
         return NULL;
     }
     void *h = next(lib, mode);
-    if (h) logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
-    else logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
-    return h;
+    if (h) {
+        logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
+        return h;
+    }
+    logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
+    dlclose(backend);
+    return NULL;
 }
 
 /* glibc's dlopen searches the caller's RUNPATH and namespace, so the call
