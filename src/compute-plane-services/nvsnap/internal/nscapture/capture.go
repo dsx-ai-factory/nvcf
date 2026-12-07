@@ -454,8 +454,13 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}
-	if plan.NamesNamespace != "" {
-		rec.BoundNamespace = ns
+	// Bound when a restored container names the namespace; known only
+	// now, from the container each member's dump saved.
+	for i, m := range plan.Members {
+		if w := NamesNamespace(m.Pod, ns, results[i].Container); w != "" {
+			rec.BoundNamespace, rec.BoundBy = ns, m.Pod.Name+"/"+w
+			break
+		}
 	}
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)

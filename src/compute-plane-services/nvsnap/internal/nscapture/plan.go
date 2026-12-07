@@ -46,9 +46,6 @@ type Plan struct {
 	// became Ready: captured, never restored (OrderedStart).
 	OrderedStart       bool
 	OrderedStartDetail string
-	// NamesNamespace is where a member names its namespace (NamesNamespace),
-	// "" when none does: the capture restores only into this namespace.
-	NamesNamespace string
 	// LeftOut are the namespace's members the capture leaves out
 	// (LeaveOut), not in Members.
 	LeftOut []LeftOutMember
@@ -130,18 +127,11 @@ func (c Config) PlanAfter(ns string, nsLabels map[string]string, pods []corev1.P
 	return p, nil
 }
 
-// derive sets what a plan reads from its members: their addresses, an
-// ordered start, a member that names its namespace.
+// derive sets what a plan reads from its members: their addresses and an
+// ordered start.
 func (c Config) derive(p *Plan, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time) {
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
 	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods, deleted))
-	p.NamesNamespace = ""
-	for _, m := range p.Members {
-		if w := NamesNamespace(m.Pod, p.Namespace); w != "" {
-			p.NamesNamespace = m.Pod.Name + "/" + w
-			break
-		}
-	}
 }
 
 // LeaveOut returns plan without the members that are broken on their own,

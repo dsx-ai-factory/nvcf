@@ -553,11 +553,19 @@ needs every member's node agent, and the agent has no NVML binding.
   `serviceAddrs`), but names are not: a name without the namespace
   (`worker-0.worker`) resolves through the new pod's DNS search path, and
   a name with it (`worker-0.worker.<ns>.svc`, a controller's leader
-  address env) does not resolve in another namespace. When any member's
-  literal env, command or args name its namespace, the record carries
-  `boundNamespace` and is restored only into that namespace; other
-  namespaces start cold (`Record.Restorable`, `nscapture.NamesNamespace`).
-  Env from the downward API is the new pod's and does not bind.
+  address env) does not resolve in another namespace. When a member's
+  restored container names its namespace in a literal env value, command
+  or args, the record carries `boundNamespace` (and `boundBy`, where) and
+  is restored only into that namespace; other namespaces start cold
+  (`Record.Restorable`, `nscapture.NamesNamespace`). Only the restored
+  container counts: init containers and sidecars start again from the new
+  namespace's spec. Env from the downward API is the new pod's and does
+  not bind, and neither does `nscapture.RestoreNeutral` env, the same rule
+  v1 uses: `DYN_PARENT_DGD_K8S_NAMESPACE`, and `GROVE_HEADLESS_SERVICE`
+  outside a multi-pod Grove scaling group. Before this rule, every
+  Dynamo/Grove capture was bound to its namespace (the runtime sidecar's
+  `DYN_NAMESPACE`, Grove's headless service), so no later deployment of the
+  function restored from it.
 
 ### Admission parity
 

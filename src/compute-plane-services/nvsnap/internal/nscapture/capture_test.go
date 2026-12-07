@@ -308,31 +308,65 @@ func TestCapturePreflightRefusals(t *testing.T) {
 // looks up again after a restore) binds the capture to that namespace:
 // Service aliases rewrite addresses, not names, and the old name does not
 // resolve in another namespace. Names without the namespace go through
-// the new pod's search path and are not bound.
+// the new pod's search path and are not bound. Only the restored container
+// counts (a sidecar or init container starts again from the new
+// namespace's spec), and RestoreNeutral env never does: a Dynamo/Grove
+// worker carries its namespace in GROVE_HEADLESS_SERVICE and
+// DYN_PARENT_DGD_K8S_NAMESPACE, and binding on them kept every such
+// capture from restoring into the function's next deployment. A pod of a
+// multi-pod Grove scaling group still binds: its headless service names
+// the leader it joins.
 func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
 	for _, tc := range []struct {
 		name  string
 		set   func(c *corev1.Container)
+		pod   func(p *corev1.Pod)
 		bound bool
 	}{
-		{"env FQDN", func(c *corev1.Container) {
+		{name: "Grove headless service", set: func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-pd-0.sr-a.svc.cluster.local"})
+		}},
+		{name: "Grove headless service of a multi-pod scaling group", set: func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-pd-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "4"})
+		}, bound: true},
+		{name: "Dynamo parent namespace", set: func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "DYN_PARENT_DGD_K8S_NAMESPACE", Value: "sr-a"})
+		}},
+		{name: "native sidecar names it", pod: func(p *corev1.Pod) {
+			p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "runtime", RestartPolicy: &always,
+				Env: []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "sr-a-dsv-pd"}}})
+		}},
+		{name: "init container args name it", pod: func(p *corev1.Pod) {
+			p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "wait", Command: []string{"sh", "-c", "wait-for etcd.sr-a.svc"}})
+		}},
+		{name: "restored container's DYN_NAMESPACE", set: func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "DYN_NAMESPACE", Value: "sr-a-dsv-pd"})
+		}, bound: true},
+		{name: "env FQDN", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "worker-0.worker.sr-a.svc.cluster.local"})
-		}, true},
-		{"args FQDN", func(c *corev1.Container) { c.Args = append(c.Args, "--leader=worker-0.worker.sr-a:29500") }, true},
-		{"short name", func(c *corev1.Container) {
+		}, bound: true},
+		{name: "args FQDN", set: func(c *corev1.Container) { c.Args = append(c.Args, "--leader=worker-0.worker.sr-a:29500") }, bound: true},
+		{name: "short name", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "LEADER_ADDR", Value: "worker-0.worker"})
-		}, false},
-		{"downward API", func(c *corev1.Container) {
+		}},
+		{name: "downward API", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "NS", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}})
-		}, false},
-		{"namespace as part of a word", func(c *corev1.Container) {
+		}},
+		{name: "namespace as part of a word", set: func(c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "X", Value: "usr-ab"})
-		}, false},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newCaptureBed(t, shapes[0], "sr-a")
 			for i := range b.eng.pods {
-				tc.set(&b.eng.pods[i].Spec.Containers[0])
+				if tc.set != nil {
+					tc.set(&b.eng.pods[i].Spec.Containers[0])
+				}
+				if tc.pod != nil {
+					tc.pod(&b.eng.pods[i])
+				}
 				b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec)
 			}
 			res := b.cap.Attempt(context.Background(), "sr-a")
@@ -349,7 +383,7 @@ func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 			d := map[string]string{}
 			rec.Encode(d)
 			back, _, err := DecodeRecord(rec.Key, d)
-			if err != nil || back.BoundNamespace != rec.BoundNamespace {
+			if err != nil || back.BoundNamespace != rec.BoundNamespace || back.BoundBy != rec.BoundBy || (tc.bound && rec.BoundBy == "") {
 				t.Fatalf("round trip %+v %v", back, err)
 			}
 			if ok, why := back.Restorable("sr-a"); !ok {
@@ -365,10 +399,14 @@ func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 func TestNamesNamespace(t *testing.T) {
 	p := newPod("sr-a", "x")
 	p.Spec.InitContainers = []corev1.Container{{Name: "init", Command: []string{"sh", "-c", "wait-for etcd.sr-a.svc"}}}
-	if got := NamesNamespace(p, "sr-a"); got != "init: args" {
+	if got := NamesNamespace(p, "sr-a", "init"); got != "init: args" {
 		t.Fatalf("%q", got)
 	}
-	if got := NamesNamespace(p, ""); got != "" {
+	// Another container's names do not count.
+	if got := NamesNamespace(p, "sr-a", p.Spec.Containers[0].Name); got != "" {
+		t.Fatalf("restored container names nothing: %q", got)
+	}
+	if got := NamesNamespace(p, "", "init"); got != "" {
 		t.Fatalf("no namespace: %q", got)
 	}
 }
