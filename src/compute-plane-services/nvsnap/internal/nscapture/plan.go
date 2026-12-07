@@ -48,6 +48,11 @@ type Plan struct {
 	// NamesNamespace is where a member names its namespace (NamesNamespace),
 	// "" when none does: the capture restores only into this namespace.
 	NamesNamespace string
+	// LeftOut are the namespace's members the capture leaves out
+	// (LeaveOut), not in Members.
+	LeftOut []LeftOutMember
+	// leftOutPods are the left-out members' pods.
+	leftOutPods []*corev1.Pod
 }
 
 // Leader is the member whose node's agent drives the capture.
@@ -120,15 +125,130 @@ func (c Config) PlanAfter(ns string, nsLabels map[string]string, pods []corev1.P
 		return nil, err
 	}
 	p.Edge, p.EdgeKnown = c.Edge(p.Pods(), pods, svcs)
+	c.derive(p, pods, svcs, deleted)
+	return p, nil
+}
+
+// derive sets what a plan reads from its members: their addresses, an
+// ordered start, a member that names its namespace.
+func (c Config) derive(p *Plan, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time) {
 	p.Addrs = MemberAddrs(p.Pods(), pods, svcs)
 	p.OrderedStart, p.OrderedStartDetail = orderedStart(p.Pods(), c.replacements(p.Members, pods, deleted))
+	p.NamesNamespace = ""
 	for _, m := range p.Members {
-		if w := NamesNamespace(m.Pod, ns); w != "" {
+		if w := NamesNamespace(m.Pod, p.Namespace); w != "" {
 			p.NamesNamespace = m.Pod.Name + "/" + w
 			break
 		}
 	}
-	return p, nil
+}
+
+// LeaveOut returns plan without the members that are broken on their own,
+// or plan itself when there are none. A member is left out when, read
+// from its pod alone:
+//
+//   - it requests no GPU (it holds no state the instance is warm in);
+//   - it is not an edge pod (traffic does not enter by it; with the edge
+//     unknown every member is the edge, and none is left out);
+//   - it is crash-looping: Running, a container of it restarted, and it
+//     is not Ready now (a container not running or not ready). A member
+//     that restarted and is Ready again, or one not Ready that never
+//     restarted (it may be coming up, or wait on the held edge), is not;
+//   - every member of its controller is left out too, so the capture's
+//     count of each controller (Controllers, its /scale at restore) and
+//     its slots stay whole.
+//
+// A member left out is not held, dumped or deleted: it runs on as it
+// does, and a restore never waits on it. Its controller's pods are
+// admitted cold at restore (Sessions.Admit), as any pod of a capture with
+// none of that controller's would otherwise end the session cold. The
+// members' connections to it are closed before the dump, as to any pod
+// outside the capture (Addrs). pods, svcs and deleted are what the plan was
+// made from (PlanAfter).
+func (c Config) LeaveOut(plan *Plan, pods []corev1.Pod, svcs []corev1.Service, deleted time.Time) *Plan {
+	edge := map[*corev1.Pod]bool{}
+	for _, e := range plan.Edge {
+		edge[e] = true
+	}
+	why := map[*corev1.Pod]string{}
+	broken := map[string]bool{} // by controller: every member of it is broken
+	for _, m := range plan.Members {
+		k := m.Slot.ControllerKey()
+		w, ok := "", false
+		if !m.GPU && !edge[m.Pod] {
+			w, ok = crashLoop(m.Pod)
+		}
+		if seen, was := broken[k]; was && !seen {
+			continue
+		}
+		broken[k] = ok
+		if ok {
+			why[m.Pod] = w
+		}
+	}
+	out := *plan
+	out.Members, out.Controllers = nil, map[string]int{}
+	out.LeftOut, out.leftOutPods = append([]LeftOutMember(nil), plan.LeftOut...), append([]*corev1.Pod(nil), plan.leftOutPods...)
+	for _, m := range plan.Members {
+		k := m.Slot.ControllerKey()
+		if broken[k] {
+			out.LeftOut = append(out.LeftOut, LeftOutMember{Pod: m.Pod.Name, Controller: k, Why: why[m.Pod]})
+			out.leftOutPods = append(out.leftOutPods, m.Pod)
+			continue
+		}
+		out.Members = append(out.Members, m)
+		out.Controllers[k]++
+	}
+	if len(out.LeftOut) == len(plan.LeftOut) || len(out.Members) == 0 {
+		return plan
+	}
+	c.derive(&out, pods, svcs, deleted)
+	return &out
+}
+
+// crashLoop says why pod p is crash-looping (LeaveOut), ok false when it
+// is not: Running, a container restarted, and not every container running
+// and ready.
+func crashLoop(p *corev1.Pod) (why string, ok bool) {
+	if p.Status.Phase != corev1.PodRunning {
+		return "", false
+	}
+	var restarts int32
+	for _, cs := range p.Status.InitContainerStatuses {
+		restarts += cs.RestartCount
+	}
+	for _, cs := range p.Status.ContainerStatuses {
+		restarts += cs.RestartCount
+	}
+	if restarts == 0 {
+		return "", false
+	}
+	state := ""
+	ready := len(p.Status.ContainerStatuses) >= len(p.Spec.Containers)
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.State.Running != nil && cs.Ready {
+			continue
+		}
+		ready = false
+		if state != "" {
+			continue
+		}
+		switch {
+		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
+			state = cs.State.Waiting.Reason
+		case cs.State.Terminated != nil && cs.State.Terminated.Reason != "":
+			state = cs.State.Terminated.Reason
+		case cs.State.Running != nil:
+			state = "container " + cs.Name + " not ready"
+		}
+	}
+	if ready {
+		return "", false
+	}
+	if state == "" {
+		state = "not ready"
+	}
+	return fmt.Sprintf("member %s is not Ready (%s, %d restarts): left out; it starts fresh", p.Name, state, restarts), true
 }
 
 // uniqueIndexed refuses two members with one indexed slot: a restore
@@ -171,6 +291,19 @@ func Snapshot(pods []*corev1.Pod) string {
 // now is the namespace's pods as read again.
 func (c Config) SameMembers(plan *Plan, now []corev1.Pod) error {
 	ms := c.Members(now)
+	// A member left out runs on, restarting as it does: only that it is
+	// the same pod counts. Replaced, the new pod is a member, and a change.
+	out := map[string]bool{}
+	for _, p := range plan.leftOutPods {
+		out[string(p.UID)] = true
+	}
+	var members []*corev1.Pod
+	for _, p := range ms.Members {
+		if !out[string(p.UID)] {
+			members = append(members, p)
+		}
+	}
+	ms.Members = members
 	if a, b := Snapshot(plan.Pods()), Snapshot(ms.Members); a != b {
 		return refuse(ReasonMemberChanged, "the namespace's members changed during the attempt (%d then, %d now)", len(plan.Members), len(ms.Members))
 	}

@@ -78,6 +78,15 @@ type Record struct {
 	// BoundNamespace is set when a member names its namespace
 	// (NamesNamespace): only that namespace restores from the capture.
 	BoundNamespace string
+	// LeftOut are the members the capture left out (Config.LeaveOut):
+	// not captured; a pod of their controllers starts fresh at restore.
+	LeftOut []LeftOutMember
+}
+
+// LeftOutMember is a member a capture left out: its pod, its controller
+// (Slot.ControllerKey) and why.
+type LeftOutMember struct {
+	Pod, Controller, Why string
 }
 
 // Encode writes the record's fields into d, a record ConfigMap's data.
@@ -113,6 +122,21 @@ func (r Record) Encode(d map[string]string) {
 	if r.GPUShare {
 		d["gpushare"] = "true"
 	}
+	for i, l := range r.LeftOut {
+		n := strconv.Itoa(i)
+		d["leftOut."+n+".pod"], d["leftOut."+n+".controller"], d["leftOut."+n+".why"] = l.Pod, l.Controller, l.Why
+	}
+}
+
+// LeftOutController reports whether controller (Slot.ControllerKey) is
+// one the capture left out (LeftOut), and why.
+func (r Record) LeftOutController(controller string) (why string, ok bool) {
+	for _, l := range r.LeftOut {
+		if l.Controller == controller {
+			return l.Why, true
+		}
+	}
+	return "", false
 }
 
 func put(d map[string]string, k, v string) {
@@ -153,6 +177,14 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 		r.Containers = append(r.Containers, d["container."+strconv.Itoa(i)])
 		r.Bundles = append(r.Bundles, d["bundle."+strconv.Itoa(i)])
 		r.GPU = append(r.GPU, d["companion."+strconv.Itoa(i)] != "true")
+	}
+	for i := 0; ; i++ {
+		n := strconv.Itoa(i)
+		k := d["leftOut."+n+".controller"]
+		if k == "" {
+			break
+		}
+		r.LeftOut = append(r.LeftOut, LeftOutMember{Pod: d["leftOut."+n+".pod"], Controller: k, Why: d["leftOut."+n+".why"]})
 	}
 	for _, f := range SplitList(d["controllers"]) {
 		k, v, ok := strings.Cut(f, "=")

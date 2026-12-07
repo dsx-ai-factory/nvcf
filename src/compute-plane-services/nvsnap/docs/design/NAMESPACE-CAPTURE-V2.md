@@ -105,6 +105,52 @@ resource name of each controller kind's `/scale`.
 - A member no controller owns refuses the capture (`no-controller`,
   structural): its restore deletes it, and nothing would recreate it.
 
+### Left-out members
+
+A member broken on its own does not block the capture. Example: a
+CPU-only telemetry collector in CrashLoopBackOff because of its own config
+error. It will never become Ready, and before this rule it made the whole
+instance `not-warm` for good. Once the leader node is chosen from the
+whole namespace, the attempt leaves a member out when all of these hold
+(`Config.LeaveOut`, read from the pods alone):
+
+- it requests no GPU, so the instance's warm state is not in it;
+- it is not an edge pod. With the edge unknown, every member is the edge
+  and none is left out;
+- it is crash-looping: Running, a container of it restarted, and it is not
+  Ready now (a container not running or not ready);
+- every member of its controller is left out too. The record's count for
+  each controller, and so the `/scale` check and the slots at restore,
+  stay whole.
+
+The rest of the attempt (hold, warm, preflight, edge sample, members
+unchanged, checkpoint, delete) runs on the remaining members. A left-out
+member is not held, dumped or deleted. If it was admitted with the capture
+readiness gate (held as if at the edge), the gate is released. The members' connections to it are
+closed before the dump, as for any pod outside the capture. Its restarts do
+not count as `member-changed`. A new pod in its place does count.
+The record lists each left-out member as `leftOut.<i>.pod`, `.controller`
+and `.why`. The agent's capture log line carries `leftOut`. Example why:
+"member grafana-alloy-... is not Ready (CrashLoopBackOff, 4 restarts):
+left out; it starts fresh".
+
+At restore, a pod of a left-out controller is admitted cold. It does not
+open or end the session, and it holds no slot. Its controller creates it
+cold, as it would without the capture. Placeholders cover the captured
+slots only.
+
+These cases still refuse or wait, as before:
+
+- a GPU member that restarted (`not-warm`);
+- an edge pod that restarted (`not-warm`), or is not Ready (waited for);
+- a member that restarted and is Ready again: the instance restarted
+  under the capture (`not-warm`);
+- one crash-looping pod of a controller whose other pods serve (`not-warm`);
+- a member that is not Ready but never restarted. It may still be coming
+  up, or waiting on the held edge, so it is waited for (`edge-dependency`
+  past the wait). Leaving it out could hide a real not-warm, and would
+  close live connections to a member the others may need.
+
 ## Worker hold
 
 - **Which containers.** The NVCF worker container is the platform rule
@@ -289,7 +335,9 @@ aliases (`serviceAddrs`) are kept for the restore.
   3. Each controller's `/scale` replicas are compared with the record's
      count for it. A mismatch flips the session to `cold`; a controller
      not created yet is pending, not a mismatch.
-  4. A pod that matches no slot flips the session to `cold`.
+  4. A pod that matches no slot flips the session to `cold`. A pod of a
+     controller the capture left out ([Left-out members](#left-out-members))
+     is admitted cold. It does not touch the session.
   5. The agent of every placeholder's node drives, whatever the slot,
      from when a placeholder lands on its node: it waits for every slot to
      be held by a running placeholder, then restores all of them as one
@@ -369,7 +417,8 @@ aliases (`serviceAddrs`) are kept for the restore.
 - Key `ns2-<hash(scope, driver major)>`, one per function version and
   driver. Data carries `schemaVersion: 2`, the slots, checkpoints, nodes,
   containers and bundles by slot, each controller's member count, the edge
-  outcome, `orderedStart` and `boundNamespace`.
+  outcome, `orderedStart`, `boundNamespace`, and the left-out members
+  (`leftOut.<i>.pod`, `.controller`, `.why`).
 - v2 ignores v1 records. This build's v1 code refuses a record with a
   schema version it does not know.
 
@@ -407,7 +456,7 @@ unused; v1 records are untouched by v2.
 | `edge-dependency` | transient | a member has not started while the edge is held |
 | `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
 | `record-busy` | transient | another capture of the function version is writing the record |
-| `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured |
+| `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
 
 ### Waiting out a refusal

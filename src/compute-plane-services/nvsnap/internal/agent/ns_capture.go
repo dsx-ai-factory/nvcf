@@ -254,6 +254,9 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if res.HoldDetail != "" {
 		fields["holdFallback"] = res.HoldDetail
 	}
+	if len(res.LeftOut) > 0 {
+		fields["leftOut"] = strings.Join(res.LeftOut, "; ")
+	}
 	if res.Refusal != nil {
 		fields["reason"], fields["class"] = res.Refusal.Reason, res.Refusal.Class()
 	}

@@ -383,6 +383,13 @@ func cold(format string, args ...any) Admission {
 // cold: one member restored without the others is no restore.
 func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live []corev1.Pod) (Admission, error) {
 	ns := pod.Namespace
+	// A pod of a controller the capture left out starts fresh, as it
+	// would have anyway; the session is neither opened nor ended for it.
+	if slot, err := s.Config.SlotOfSubmitted(pod); err == nil {
+		if why, ok := rec.LeftOutController(slot.ControllerKey()); ok {
+			return cold("pod %s: its controller %s was left out of the capture (%s)", podName(pod), slot.ControllerKey(), why), nil
+		}
+	}
 	sess, err := s.Begin(ctx, ns, rec.Key)
 	if err != nil {
 		return cold("cannot read or create the namespace's restore session: %v", err), err

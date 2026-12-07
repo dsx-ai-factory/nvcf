@@ -125,6 +125,9 @@ type CaptureResult struct {
 	// back to the edge.
 	HoldMode   string
 	HoldDetail string
+	// LeftOut says, for each member the attempt left out of the capture
+	// (Config.LeaveOut), why.
+	LeftOut []string
 	// ReleaseErr is set when the worker holds of a decided namespace
 	// could not all be cleared: the decision is to be made again.
 	ReleaseErr string
@@ -269,7 +272,22 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if plan.Leader().Spec.NodeName != c.Node {
 		return CaptureResult{Outcome: CaptureNotLeader, Key: key}
 	}
+	// The leader is the whole namespace's, so one node decides whatever
+	// each reads of a broken member. A member broken on its own (no GPU,
+	// not the edge, crash-looping) is left out from here: the rest is
+	// decided, held, checked and captured without it (LeaveOut).
+	plan = c.Config.LeaveOut(plan, pods, svcs, deleted)
 	res := CaptureResult{Key: key, Members: len(plan.Members)}
+	for _, l := range plan.LeftOut {
+		res.LeftOut = append(res.LeftOut, l.Why)
+	}
+	// Nothing holds a member left out: one admitted with the capture
+	// readiness gate (held as if at the edge) is released now.
+	for i, p := range plan.leftOutPods {
+		if capturehold.Held(p) {
+			c.Engine.ReleaseEdge(ctx, []*corev1.Pod{p}, "NotCaptured", plan.LeftOut[i].Why)
+		}
+	}
 	// A record another capture is writing is waited out once the
 	// namespace is warm (refuseOrWait); any other block is final.
 	why, busy, err := c.Engine.RecordBlocks(ctx, key, c.Engine.Sticky(key))
@@ -386,7 +404,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
-		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode}
+		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut}
 	var ordered *Refusal
 	if plan.OrderedStart {
 		// Never restored, so never verified: committed failed, a terminal
@@ -461,7 +479,7 @@ func asRefusal(err error) *Refusal {
 // with is r, an outcome of an attempt that got as far as res, with res's
 // counts and hold mode.
 func (c *Capturer) with(res, r CaptureResult) CaptureResult {
-	r.Members, r.HoldMode, r.HoldDetail = res.Members, res.HoldMode, res.HoldDetail
+	r.Members, r.HoldMode, r.HoldDetail, r.LeftOut = res.Members, res.HoldMode, res.HoldDetail, res.LeftOut
 	return r
 }
 
