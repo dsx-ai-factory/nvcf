@@ -107,7 +107,8 @@ volume, so every step survives a restart.
    An extension's listener stops taking requests at SIGTERM. It stops, and
    its last spool flush runs, while the uploader waits for the spool to go
    quiet, and before the final pass, so the final pass reads what it
-   wrote. What is left stays in the journal for the next start. The log line `drain stopped waiting for the spool to go quiet`
+   wrote. The final pass waits for that flush, so a slow flush takes from
+   its time. What is left stays in the journal for the next start. The log line `drain stopped waiting for the spool to go quiet`
    says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
    in progress used up the drain timeout.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
