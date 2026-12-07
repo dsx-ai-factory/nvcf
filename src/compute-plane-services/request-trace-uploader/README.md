@@ -455,7 +455,12 @@ extension can set any of:
   after the spool lock is held and flushed on their own interval and once
   at shutdown. A periodic flush still running when the listener stops is
   cut off, so the last flush keeps its time; a task should keep what a
-  cut-off flush did not write. A failed sweep or flush is logged by the
+  cut-off flush did not write. A task that implements
+  `service.FinalFlusher` gets `FinalFlush` in place of that last flush,
+  and nothing after it, so it knows no flush follows. What it still holds
+  then, such as after a failed final write, or takes later from a handler
+  that outlived the listener, is not written, and the task should count
+  it in its own metric. A failed sweep or flush is logged by the
   error's type and any system error it wraps, never its text. Each side
   prefix is a family of complete files, shipped and evicted like closed
   segments.

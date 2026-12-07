@@ -85,12 +85,24 @@ type SpoolTask interface {
 	// Flush writes what is pending. Calls never overlap. A periodic call
 	// still running when the extension's listener stops has its context
 	// ended, so it should keep what it did not write for the next call. The
-	// last one comes after that and before the drain's final intake,
-	// without waiting for a backend call in progress; none comes after the
-	// spool is released.
+	// last one, which is FinalFlush when the task implements FinalFlusher,
+	// comes after that and before the drain's final intake, without
+	// waiting for a backend call in progress; none comes after the spool is
+	// released.
 	Flush(ctx context.Context) error
 	// FlushInterval is the time between Flush calls. It must be positive.
 	FlushInterval() time.Duration
+}
+
+// FinalFlusher is a hook a SpoolTask may implement to learn which flush is
+// its last. When it does, FinalFlush runs once in place of the last Flush,
+// on the same terms, and the uploader calls nothing on the task after it.
+// Nothing the task holds after FinalFlush returns is written: what a failed
+// or cut-off final flush kept, and what a handler that outlived the
+// listener's stop adds later. The task should count those itself, once
+// each. A task without the hook gets a last Flush instead.
+type FinalFlusher interface {
+	FinalFlush(ctx context.Context) error
 }
 
 // checkExtension refuses an extension the uploader cannot run. Errors name
@@ -341,9 +353,9 @@ const handlerGrace = time.Second
 // stopExtension stops the extension's listener, letting its requests
 // finish within stopCtx, then ends the flush loop, cutting off a periodic
 // flush still running, and flushes its spool task once more within
-// flushCtx. It runs apart from the pipeline's
-// join, so a backend call in progress does not hold it back, and the
-// returned channel closes when it is done.
+// flushCtx, through FinalFlush when the task has it. It runs apart from
+// the pipeline's join, so a backend call in progress does not hold it
+// back, and the returned channel closes when it is done.
 func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), endFlushLoop func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
@@ -351,10 +363,23 @@ func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra fu
 		stopExtra(stopCtx)
 		endFlushLoop()
 		if u.ext.Spool != nil {
-			_ = u.flushSpool(flushCtx)
+			u.finalFlushSpool(flushCtx)
 		}
 	}()
 	return done
+}
+
+// finalFlushSpool runs the extension's last flush, logged as flushSpool
+// logs a periodic one.
+func (u *Uploader) finalFlushSpool(ctx context.Context) {
+	final, ok := u.ext.Spool.(FinalFlusher)
+	if !ok {
+		_ = u.flushSpool(ctx)
+		return
+	}
+	if err := final.FinalFlush(ctx); err != nil && ctx.Err() == nil {
+		slog.Warn("flush extension spool files", spoolErrorAttrs(err)...)
+	}
 }
 
 // sweepSpool runs the extension's sweep once the spool is held.

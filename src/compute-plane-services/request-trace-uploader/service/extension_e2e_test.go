@@ -1194,3 +1194,152 @@ func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
 		})
 	}
 }
+
+// finalTask is a queueTask that learns which flush is its last. From the
+// final flush on it takes nothing more: a record a handler adds then, and
+// any it still holds after that flush, it counts as lost, once each.
+type finalTask struct {
+	queueTask
+	failFinal    bool
+	closed       bool
+	lost         atomic.Int32
+	finals       atomic.Int32
+	afterFinal   atomic.Int32
+	finalBeforeD atomic.Bool
+	returned     atomic.Bool
+}
+
+var _ service.FinalFlusher = (*finalTask)(nil)
+
+func (f *finalTask) add(line string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		f.lost.Add(1)
+		return
+	}
+	f.pending = append(f.pending, line)
+}
+
+func (f *finalTask) Flush(ctx context.Context) error {
+	f.mu.Lock()
+	if f.closed {
+		f.afterFinal.Add(1)
+	}
+	f.mu.Unlock()
+	return f.queueTask.Flush(ctx)
+}
+
+func (f *finalTask) FinalFlush(ctx context.Context) error {
+	f.finals.Add(1)
+	f.finalBeforeD.Store(!f.returned.Load())
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	var err error
+	if f.failFinal {
+		err = errors.New("final write failed")
+	} else {
+		err = f.queueTask.Flush(ctx)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lost.Add(int32(len(f.pending)))
+	f.pending = nil
+	return err
+}
+
+// A spool task that implements the final-flush hook gets it once, in place
+// of the last flush, while Run still holds the spool, and no flush after
+// it. Each record a handler queued is then either exported or counted lost
+// by the task, never both and never neither: one queued after the final
+// flush began, by a handler that overstayed its grace, and every record a
+// failed final flush still held.
+func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
+	cases := map[string]struct {
+		failFinal    bool
+		wantExported []string
+		wantLost     int32
+	}{
+		"a handler that overstays its grace": {wantExported: []string{"early"}, wantLost: 1},
+		"a final flush that fails":           {failFinal: true, wantLost: 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spool, _ := spoolWith(t)
+			task := &finalTask{queueTask: queueTask{dir: spool.Dir}, failFinal: tc.failFinal}
+			started := make(chan struct{})
+			handled := make(chan struct{})
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+				defer close(handled)
+				close(started)
+				<-r.Context().Done()
+				task.add(uploadertest.RequestEnd("early", 1))
+				time.Sleep(1500 * time.Millisecond)
+				task.add(uploadertest.RequestEnd("overstayed", 2))
+			})
+			fake := backendtest.NewFake()
+			fake.SetCapabilities(backend.Capabilities{
+				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+				Exports:         true,
+				MaxBatchFiles:   16,
+			})
+			exporter := newCapture(t, fake)
+			health, base := listen(t)
+			extra, extraURL := listen(t)
+			uploader := newUploader(t, spool, exporter, service.Options{
+				Listener: health, ExtraListener: extra,
+				Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+			}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "2s"})
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			exited := make(chan struct{})
+			go func() { defer close(exited); done <- uploader.Run(ctx) }()
+			// Stop Run and wait for it even when the test fails before it does.
+			t.Cleanup(func() { cancel(); <-exited })
+			waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+			posted := blockedPost(t, extraURL+"/hook")
+			select {
+			case <-started:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the request did not start")
+			}
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run() error = %v", err)
+			}
+			task.returned.Store(true)
+			<-posted
+			select {
+			case <-handled:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the handler did not return")
+			}
+			if n := task.finals.Load(); n != 1 {
+				t.Fatalf("final flush ran %d times, want 1", n)
+			}
+			if !task.finalBeforeD.Load() {
+				t.Error("the final flush ran after Run returned, want it while the spool is held")
+			}
+			if n := task.afterFinal.Load(); n > 0 {
+				t.Errorf("%d flushes ran after the final flush, want none", n)
+			}
+			var exported []string
+			for _, id := range []string{"early", "overstayed"} {
+				if slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"`+id+`"`) }) {
+					exported = append(exported, id)
+				}
+			}
+			if !slices.Equal(exported, tc.wantExported) {
+				t.Errorf("exported %v, want %v", exported, tc.wantExported)
+			}
+			if got := task.lost.Load(); got != tc.wantLost {
+				t.Errorf("task counted %d records lost, want %d", got, tc.wantLost)
+			}
+			if total := int32(len(exported)) + task.lost.Load(); total != 2 {
+				t.Errorf("exported %d and lost %d of 2 queued records, want each counted once", len(exported), task.lost.Load())
+			}
+		})
+	}
+}
