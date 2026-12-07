@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -332,12 +333,21 @@ const (
 )
 
 func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string, bool, error) {
-	cm, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
+	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
+	}
+	// A capture whose verify restore ended cold is failed first
+	// (resolveColdVerify), whichever path ended it: else it stays
+	// verifying, and its namespace is never captured again.
+	if ns := cm.Data["sourceNamespace"]; cm.Data["state"] == criuGroupStateVerifying && ns != "" && e.n.resolveColdVerify(ctx, key, ns, e.log) {
+		if cm, err = cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err != nil {
+			return "", false, err
+		}
 	}
 	return recordBlocks(cm.Data, sticky, func(d map[string]string) bool { return e.n.c.groupRecaptures(ctx, d) })
 }
@@ -513,7 +523,7 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	reqs := make([]CheckpointRequest, len(plan.Members))
 	for i, m := range plan.Members {
 		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
-			CaptureID: capture, Companion: !m.GPU, VolumeUse: true, KeepPeers: plan.Addrs}
+			CaptureID: capture, Companion: !m.GPU, VolumeUse: true, LargeReadOnlyEmptyDirs: true, KeepPeers: plan.Addrs}
 	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
 	defer cancel()
@@ -522,15 +532,90 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	if err != nil {
 		return nil, stopped, err
 	}
+	if len(res.Members) != len(plan.Members) {
+		return nil, stopped, fmt.Errorf("%d checkpoints for %d members", len(res.Members), len(plan.Members))
+	}
 	out := make([]nscapture.MemberResult, len(res.Members))
+	results := make([]*CheckpointResult, len(res.Members))
 	for i, m := range res.Members {
 		if m.Result == nil || m.Result.CheckpointID == "" {
 			return nil, stopped, fmt.Errorf("member %s/%s returned no checkpoint", m.Namespace, m.PodName)
 		}
+		results[i] = m.Result
 		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: reqs[i].ContainerName,
 			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
 	}
+	containers := make([]string, len(reqs))
+	for i := range reqs {
+		containers[i] = reqs[i].ContainerName
+	}
+	unused, why := nsUnusedVolumes(plan.Pods(), containers, results)
+	if len(unused) == 0 {
+		e.log.WithField("reason", why).Info("namespace capture: its restores run all their setup")
+	} else {
+		e.log.WithField("volumes", unused).Info("namespace capture: no dumped process uses these volumes; its placeholders skip the setup that fills only them")
+	}
+	for i := range out {
+		out[i].UnusedVolumes = unused
+	}
 	return out, stopped, nil
+}
+
+// nsUnusedVolumes decides, from every member's dump, the emptyDir volumes
+// a namespace's placeholders skip filling: v1's decision
+// (webhook.GroupUnusedVolumes) over every member, the emptyDirs too large
+// to copy including those a member mounts read-only (LargeReadOnlyEmptyDirs),
+// such as a model an init downloads for a frontend to read. pods,
+// containers and results are by member. None, and why, when any member's
+// use is unknown or some member would still fill one.
+func nsUnusedVolumes(pods []*corev1.Pod, containers []string, results []*CheckpointResult) ([]string, string) {
+	uses := make([]webhook.MemberVolumeUse, len(results))
+	for i, r := range results {
+		u := webhook.MemberVolumeUse{Pod: pods[i], Container: containers[i],
+			Large: webhook.VolumesAt(pods[i], containers[i], r.LargeEmptyDirs)}
+		if r.UsedMounts != nil {
+			u.Used = webhook.VolumesAt(pods[i], containers[i], *r.UsedMounts)
+		}
+		uses[i] = u
+	}
+	unused, why := webhook.GroupUnusedVolumes(uses)
+	// v1's decision pools volumes by name across members, which were
+	// ranks of one template. A namespace's members are different pods: a
+	// volume is skipped only when every member whose checkpointed
+	// container mounts it measured it large, so a small read-only volume
+	// of the same name in another pod (merged CA certificates, read again
+	// after the restore) keeps its setup.
+	var out []string
+	for _, v := range unused {
+		ok := true
+		for _, u := range uses {
+			if mounts(u.Pod, u.Container, v) && !slices.Contains(u.Large, v) {
+				ok, why = false, "member "+u.Pod.Namespace+"/"+u.Pod.Name+" mounts "+v+" but did not measure it large"
+			}
+		}
+		if ok {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil, why
+	}
+	return out, ""
+}
+
+// mounts reports whether container of pod mounts volume v, by any path.
+func mounts(pod *corev1.Pod, container, v string) bool {
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name != container {
+			continue
+		}
+		for _, vm := range pod.Spec.Containers[i].VolumeMounts {
+			if vm.Name == v {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // nsKeptKeys are the record keys a commit keeps from the claim.
@@ -645,6 +730,9 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	if err != nil {
 		return
 	}
+	if sess != nil && sess.Record == key && sess.State == nscapture.SessionCold {
+		n.resolveColdVerify(ctx, key, pod.Namespace, n.a.log.WithFields(logrus.Fields{"namespace": pod.Namespace, "record": key}))
+	}
 	if sess == nil || sess.Record != key || sess.State == nscapture.SessionCold {
 		if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
 			n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key}).
@@ -655,7 +743,10 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	if pod.Annotations[nscapture.SlotAnnotation] != "0" || sess.State != nscapture.SessionPending {
 		return
 	}
-	if _, _, running := criuRestoreTarget(pod); !running {
+	// Driven from as soon as slot 0's placeholder is on this node, not
+	// once it runs: the driver watches every placeholder advance, ends a
+	// wait that no longer advances, and says what it waits on.
+	if pod.Spec.NodeName == "" || (n.a.config.NodeName != "" && pod.Spec.NodeName != n.a.config.NodeName) {
 		return
 	}
 	if _, busy := n.driving.LoadOrStore(pod.UID, struct{}{}); busy {
@@ -685,6 +776,14 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 				return nil, err
 			}
 			return l.Items, nil
+		},
+		Report: func(waiting string, advanced bool) {
+			e := log.WithFields(logrus.Fields{"waitingOn": waiting, "advanced": advanced})
+			if waiting == "" {
+				e.Info("namespace restore: every placeholder runs")
+				return
+			}
+			e.Info("namespace restore: waiting for the placeholders")
 		}}
 	t0 := time.Now()
 	out, detail, err := d.Drive(ctx, leader.Namespace, rec)
@@ -697,7 +796,57 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		log.WithFields(fields).Info("namespace restore: restored")
 	case out == nscapture.OutcomeCold:
 		log.WithFields(fields).Warn("namespace restore: the namespace starts cold")
+		n.resolveColdVerify(ctx, key, leader.Namespace, log)
 	}
+}
+
+// resolveColdVerify fails the capture of record key being verified in
+// namespace ns once ns's restore session for it has ended cold
+// (coldVerifyFailed). It reports whether this call failed it.
+func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *logrus.Entry) bool {
+	ctx = context.WithoutCancel(ctx)
+	sess, err := n.sessions.Get(ctx, ns)
+	if err != nil || sess == nil {
+		return false
+	}
+	failed := false
+	var captures string
+	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		failed = coldVerifyFailed(d, key, sess)
+		captures = d["captures"]
+		return failed
+	}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.WithError(err).Warn("namespace restore: cannot fail the capture whose verify restore ended cold; trying again")
+		}
+		return false
+	}
+	if failed {
+		log.WithFields(logrus.Fields{"reason": sess.Reason, "captures": captures, "maxCaptures": criuGroupMaxCaptures}).
+			Warn("namespace restore: the verify restore ended cold; the capture failed, and a later warm instance captures again while attempts remain")
+	}
+	return failed
+}
+
+// coldVerifyFailed marks v2 record d of key restore-failed when its verify
+// restore, in its own namespace, ended cold (sess): through recordFailure,
+// as any failed restore of a capture being verified. The configuration is
+// then captured again by its next warm instance while it has attempts left
+// (criuGroupRecaptures), and never past criuGroupMaxCaptures, so a restore
+// that always ends cold cannot loop. Only a session of this capture
+// counts: one opened at or after the record's claim; a cold session left
+// from an earlier capture of the namespace, not reset yet, says nothing of
+// this one.
+func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) bool {
+	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateVerifying || sess == nil ||
+		sess.State != nscapture.SessionCold || sess.Record != key || d["sourceNamespace"] == "" || sess.Namespace != d["sourceNamespace"] {
+		return false
+	}
+	started, err := time.Parse(time.RFC3339, d["startedAt"])
+	if err != nil || sess.CreatedAt.Before(started) {
+		return false
+	}
+	return recordFailure(d, d["checkpoint.0"], true, fmt.Errorf("its verify restore ended cold: %s", sess.Reason))
 }
 
 // nsRestoreEngine is nscapture.RestoreEngine over the agent.

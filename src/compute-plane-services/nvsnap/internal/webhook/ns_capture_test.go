@@ -565,3 +565,86 @@ func TestNSWorkerHoldNeverOnRestore(t *testing.T) {
 		})
 	}
 }
+
+// withModelDownload gives p the setup of a pod that downloads its model
+// into an emptyDir its main container reads: download-ngc-model fills only
+// ngc-models; write-config fills config, which main reads, and, when
+// alsoModels, drops a file into ngc-models too.
+func withModelDownload(alsoModels bool) func(*corev1.Pod) *corev1.Pod {
+	return func(p *corev1.Pod) *corev1.Pod {
+		p = p.DeepCopy()
+		p.Spec.Volumes = append(p.Spec.Volumes,
+			corev1.Volume{Name: "ngc-models", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			corev1.Volume{Name: "config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		cfg := corev1.Container{Name: "write-config", Image: "registry.example/ngc:1", Command: []string{"configure"},
+			VolumeMounts: []corev1.VolumeMount{{Name: "config", MountPath: "/config/app"}}}
+		if alsoModels {
+			cfg.VolumeMounts = append(cfg.VolumeMounts, corev1.VolumeMount{Name: "ngc-models", MountPath: "/config/models"})
+		}
+		p.Spec.InitContainers = append(p.Spec.InitContainers,
+			corev1.Container{Name: "download-ngc-model", Image: "registry.example/ngc:1", Command: []string{"download"},
+				VolumeMounts: []corev1.VolumeMount{{Name: "ngc-models", MountPath: "/config/models"}}}, cfg)
+		p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: "ngc-models", MountPath: "/config/models", ReadOnly: true},
+			corev1.VolumeMount{Name: "config", MountPath: "/config/app"})
+		return p
+	}
+}
+
+func initSkipped(p *corev1.Pod, name string) bool {
+	for _, c := range p.Spec.InitContainers {
+		if c.Name == name {
+			return len(c.Command) > 1 && c.Command[0] == HelperBin && c.Command[1] == "skip"
+		}
+	}
+	return false
+}
+
+// A namespace capture whose dumps used none of a volume (the model an
+// init downloads into an emptyDir) restores into placeholders that skip
+// the init filling only it: every placeholder runs in seconds instead of
+// downloading the model again, past the restore's wait. v1's rule decides
+// what is skippable: an init that also fills a volume a container reads
+// still runs, and, as it may read the unused volume, so does the init that
+// fills it (the negative check). A capture that found every volume used
+// skips nothing.
+func TestNSPlaceholderSkipsInitsFillingOnlyUnusedVolumes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unused     []string
+		alsoModels bool
+		skip       bool
+	}{
+		{"unused model volume", []string{"ngc-models"}, false, true},
+		{"an init that fills it and a used volume", []string{"ngc-models"}, true, false},
+		{"every volume used", nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newNSBed(t)
+			b.labels["sr-b"] = nsFnLabels
+			setup := withModelDownload(tc.alsoModels)
+			rec := recordOf(t, nsShapes[1], "sr-src", b.scale, setup)
+			rec.UnusedVolumes = tc.unused
+			b.records[rec.Key] = rec
+			for _, p := range nsShapes[1].pods("sr-b", "2") {
+				got := b.admit(t, setup(p))
+				if got.Annotations[nscapture.SessionAnnotation] != rec.Key {
+					t.Fatalf("%s not a placeholder: %v", got.Name, got.Annotations)
+				}
+				if initSkipped(got, "download-ngc-model") != tc.skip {
+					t.Errorf("%s: download-ngc-model skipped=%v, want %v", got.Name, !tc.skip, tc.skip)
+				}
+				if initSkipped(got, "write-config") {
+					t.Errorf("%s: write-config skipped, but it fills config, which main reads", got.Name)
+				}
+				want := ""
+				if tc.skip {
+					want = "download-ngc-model"
+				}
+				if got.Annotations[SkippedInitsAnnotation] != want {
+					t.Errorf("%s: skipped-inits annotation %q, want %q", got.Name, got.Annotations[SkippedInitsAnnotation], want)
+				}
+			}
+		})
+	}
+}

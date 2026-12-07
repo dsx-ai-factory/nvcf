@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -237,9 +238,10 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 }
 
 // nsPlaceholderPatches are the patches of the placeholder of slot i: the
-// v1 placeholder, annotated with its record, session and slot; a GPU
-// member also gets the model landing and process configuration its
-// captured pod had.
+// v1 placeholder, annotated with its record, session and slot, skipping
+// the setup that fills only the capture's unused volumes; a GPU member
+// also gets the model landing and process configuration its captured pod
+// had.
 func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, i int) ([]PatchOp, error) {
 	gpu := i < len(rec.GPU) && rec.GPU[i]
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
@@ -254,6 +256,13 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	}
 	if i < len(rec.Bundles) && rec.Bundles[i] != "" {
 		man.SourcePodMeta[BundleMeta] = rec.Bundles[i]
+	}
+	if len(rec.UnusedVolumes) > 0 {
+		// The placeholder skips the inits that fill only these
+		// (unusedForPlaceholder, v1's rule): a failed restore deletes the
+		// placeholders, and their replacements start cold, running every
+		// init.
+		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(rec.UnusedVolumes, ",")
 	}
 	cp, err := m.criuPlaceholderPatches(pod, rec.Checkpoints[i], man, len(rec.Checkpoints) > 1)
 	if err != nil {

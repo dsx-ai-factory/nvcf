@@ -29,6 +29,34 @@ type MemberResult struct {
 	CheckpointID string
 	Container    string
 	Bundle       string
+	// UnusedVolumes are the emptyDir volumes the namespace's placeholders
+	// may skip filling, decided once for the whole namespace from every
+	// member's dump (Record.UnusedVolumes); the same on every member. The
+	// record keeps only the volumes every member names.
+	UnusedVolumes []string
+}
+
+// unusedVolumes are the volumes every result names (MemberResult.
+// UnusedVolumes): none when any names none.
+func unusedVolumes(results []MemberResult) []string {
+	if len(results) == 0 {
+		return nil
+	}
+	var out []string
+	for _, v := range results[0].UnusedVolumes {
+		all := true
+		for _, r := range results[1:] {
+			found := false
+			for _, w := range r.UnusedVolumes {
+				found = found || w == v
+			}
+			all = all && found
+		}
+		if all {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // CaptureEngine is what the capture needs from the agent.
@@ -327,7 +355,8 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
-		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode}
+		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode,
+		UnusedVolumes: unusedVolumes(results)}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}

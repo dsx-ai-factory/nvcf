@@ -18,12 +18,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
 )
 
 // pathlessFileTypes are the descriptor kinds of a dump's files.img that
@@ -138,4 +143,84 @@ func usedMounts(filesJSON, mountsJSON []byte) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// readOnlyEmptyDirs are the mountpoints of the kubelet emptyDir volumes
+// among mis that the container mounts read-only: the capture never copies
+// those (classifyMount), whatever their size.
+func readOnlyEmptyDirs(mis []mountinfo.MountInfo) []string {
+	var out []string
+	for _, mi := range mis {
+		if isEmptyDirMount(mi.Root) && !virtualFsTypes[mi.FsType] && !mountIsRW(mi.Opts) {
+			out = append(out, path.Clean(mi.MountPoint))
+		}
+	}
+	return out
+}
+
+// largeReadOnlyEmptyDirs are the read-only emptyDirs of container pid
+// (readOnlyEmptyDirs) holding more than limit bytes: typically a model an
+// init downloaded for the container to read. One that cannot be read or
+// measured is left out, so its setup runs as before.
+func largeReadOnlyEmptyDirs(pid int, limit int64, log *logrus.Entry) []string {
+	mis, err := mountinfo.ParseMountinfo(mountinfo.ProcMountinfoPath(pid))
+	if err != nil {
+		log.WithError(err).Warn("Cannot read the container's mounts; its read-only emptyDirs count as small")
+		return nil
+	}
+	var out []string
+	for _, mp := range readOnlyEmptyDirs(mis) {
+		over, n, err := emptyDirOverBounded(pid, mp, limit, readOnlyWalkMaxFiles)
+		if err != nil {
+			log.WithError(err).WithField("mp", mp).Warn("Cannot measure a read-only emptyDir; it counts as small")
+			continue
+		}
+		if over {
+			log.WithFields(logrus.Fields{"mp": mp, "bytes": n, "limit": limit}).Info("Read-only emptyDir over the copy limit")
+			out = append(out, mp)
+		}
+	}
+	return out
+}
+
+// readOnlyWalkMaxFiles bounds the files a read-only emptyDir's measure
+// visits before its member's dump: past it, the volume counts as small
+// (its setup runs), and the dump is not held back by a tree of many small
+// files. A model is a few hundred files.
+const readOnlyWalkMaxFiles = 100000
+
+// emptyDirOverBounded is emptyDirOver visiting at most maxFiles regular
+// files: past them it reports not over.
+func emptyDirOverBounded(pid int, mp string, limit int64, maxFiles int) (over bool, total int64, err error) {
+	d, err := openWorkloadDir("/proc", pid, mp)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = d.Close() }()
+	return treeBytesOverBounded(d.root.FS(), limit, maxFiles)
+}
+
+func treeBytesOverBounded(fsys fs.FS, limit int64, maxFiles int) (over bool, total int64, err error) {
+	files := 0
+	err = fs.WalkDir(fsys, ".", func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if files++; files > maxFiles {
+			return fs.SkipAll
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		total += info.Size()
+		if total > limit {
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return total > limit, total, err
 }

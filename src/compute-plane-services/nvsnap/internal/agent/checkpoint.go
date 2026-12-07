@@ -379,6 +379,11 @@ type CheckpointRequest struct {
 	// (CheckpointResult.UsedMounts), for a group capture's decision on the
 	// setup its placeholders skip (webhook/unused_volumes.go).
 	VolumeUse bool `json:"volumeUse,omitempty"`
+	// LargeReadOnlyEmptyDirs also names, in LargeEmptyDirs, the emptyDirs
+	// the container mounts read-only (never copied, whatever their size)
+	// that are over the copy limit: a model an init downloads for the
+	// container to read. Namespace capture asks for it.
+	LargeReadOnlyEmptyDirs bool `json:"largeReadOnlyEmptyDirs,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -683,6 +688,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		"sourceMounts": len(sourceMountPoints),
 	})
 	log.Info("Found container")
+	// Measured before the dump, outside the freeze: the container cannot
+	// change what it mounts read-only.
+	var largeReadOnly []string
+	if req.LargeReadOnlyEmptyDirs {
+		largeReadOnly = largeReadOnlyEmptyDirs(int(containerInfo.PID), ReplayEmptyDirMaxBytes(), log)
+	}
 
 	// Pre-flight: classify the inference backend and refuse CRIU when
 	// the workload uses Riva or Triton. cuda-checkpoint does not
@@ -1143,14 +1154,14 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		Timestamp:      time.Now(),
 		Hash:           catalog.Hash,
 		CatalogInfo:    &catalog,
-		LargeEmptyDirs: largeEmptyDirs,
+		LargeEmptyDirs: append(largeEmptyDirs, largeReadOnly...),
 	}
 	if req.VolumeUse {
 		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {
 			log.WithError(uerr).Warn("Cannot tell which mounts the dumped processes use; the group's restores run all their setup")
 		} else {
 			result.UsedMounts = &used
-			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": largeEmptyDirs}).Info("Mounts the dumped processes use")
+			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": result.LargeEmptyDirs}).Info("Mounts the dumped processes use")
 		}
 	}
 

@@ -6,12 +6,14 @@ package nscapture
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type fakeRestorer struct {
@@ -113,7 +115,7 @@ func TestDriveWaitIsBounded(t *testing.T) {
 		t.Fatalf("restored %v deleted %v: the claimed placeholders are deleted, none restored", eng.restored, eng.deleted)
 	}
 	s, _ := b.s.Get(context.Background(), "sr-new")
-	if s.State != SessionCold || !strings.Contains(s.Reason, "within") {
+	if s.State != SessionCold || !strings.Contains(s.Reason, "no placeholder advanced") || !strings.Contains(s.Reason, ": no placeholder") {
 		t.Fatalf("session %+v", s)
 	}
 	// The decision is stored: a replacement is admitted cold, no loop.
@@ -143,5 +145,219 @@ func TestDriveDoubledSlotGoesCold(t *testing.T) {
 	*pods = append(*pods, *dup)
 	if out, _, _ := d.Drive(context.Background(), "sr-new", b.rec); out != OutcomeCold || len(eng.restored) != 0 {
 		t.Fatalf("%s %v", out, eng.restored)
+	}
+}
+
+// slowBed is a namespace whose placeholders all run but slot 2's, which
+// goes through its inits under the test's control.
+type slowBed struct {
+	*sessionBed
+	mu      sync.Mutex
+	pods    []corev1.Pod
+	reports []string
+	out     chan [2]string
+}
+
+func newSlowBed(t *testing.T) *slowBed {
+	b := &slowBed{sessionBed: newSessionBed(t, shapes[0]), out: make(chan [2]string, 1)}
+	admitAll(t, b.sessionBed, "sr-new", &b.pods)
+	for i := range b.pods {
+		b.pods[i].Spec.NodeName = "node-a"
+		b.pods[i].UID = types.UID("uid-" + strconv.Itoa(i))
+	}
+	slow := &b.pods[2]
+	slow.Spec.InitContainers = []corev1.Container{{Name: "fetch-config"}, {Name: "download-ngc-model"}}
+	b.setInits(0, corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, corev1.ContainerState{})
+	return b
+}
+
+// setInits sets slot 2's init states; an empty state is not started.
+func (b *slowBed) setInits(restarts int32, states ...corev1.ContainerState) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	slow := &b.pods[2]
+	slow.Status.InitContainerStatuses = nil
+	for i, st := range states {
+		if st == (corev1.ContainerState{}) {
+			continue
+		}
+		slow.Status.InitContainerStatuses = append(slow.Status.InitContainerStatuses,
+			corev1.ContainerStatus{Name: slow.Spec.InitContainers[i].Name, State: st, RestartCount: restarts})
+	}
+}
+
+func (b *slowBed) drive(t *testing.T, ctx context.Context) {
+	slowName := b.pods[2].Name
+	d := &RestoreDriver{Sessions: b.s, Engine: &fakeRestorer{running: func(p *corev1.Pod) bool { return p.Name != slowName }},
+		Poll: time.Millisecond, ReportEvery: time.Minute,
+		Pods: func(context.Context, string) ([]corev1.Pod, error) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			out := make([]corev1.Pod, len(b.pods))
+			for i := range b.pods {
+				out[i] = *b.pods[i].DeepCopy()
+			}
+			return out, nil
+		},
+		Report: func(waiting string, _ bool) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.reports = append(b.reports, waiting)
+		}}
+	go func() {
+		out, detail, _ := d.Drive(ctx, "sr-new", b.rec)
+		b.out <- [2]string{out, detail}
+	}()
+}
+
+// waitProgress waits until the driver has recorded progress at the bed's
+// current time.
+func (b *slowBed) waitProgress(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s, _ := b.s.Get(context.Background(), "sr-new"); s != nil && s.ProgressAt.Equal(b.clock()) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("the driver never recorded the placeholder's progress")
+}
+
+func (b *slowBed) stillWaiting(t *testing.T) {
+	t.Helper()
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case r := <-b.out:
+		t.Fatalf("ended %v while a placeholder advances", r)
+	default:
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionPending {
+		t.Fatalf("session %+v", s)
+	}
+}
+
+func (b *slowBed) ended(t *testing.T) [2]string {
+	t.Helper()
+	select {
+	case r := <-b.out:
+		return r
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait never ended")
+	}
+	return [2]string{}
+}
+
+var (
+	initRunning = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	initDone    = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}
+	initFailed  = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}
+	initBackoff = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+)
+
+// A placeholder still in its own setup (a long model download) does not
+// run the restore's wait out while it advances or its init runs: the wait
+// counts from its last step, not from the session's creation. Once
+// nothing advances or runs for RestoreWait (the download failed), the
+// session goes cold, saying what it waited on.
+func TestDriveWaitsWhileAPlaceholderAdvances(t *testing.T) {
+	b := newSlowBed(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.drive(t, ctx)
+	wait := b.s.Config.RestoreWait
+	b.stillWaiting(t)
+
+	b.advance(time.Minute)
+	b.setInits(0, initDone, initRunning) // the download starts
+	b.waitProgress(t)
+	// The download runs for 1.5*RestoreWait, past RestoreWait from the
+	// session's creation and from its own start.
+	for i := 0; i < 3; i++ {
+		b.advance(wait / 2)
+		b.waitProgress(t)
+		b.stillWaiting(t)
+	}
+
+	b.setInits(1, initDone, initBackoff) // it failed and backs off
+	time.Sleep(20 * time.Millisecond)
+	b.advance(wait + time.Second)
+	r := b.ended(t)
+	if r[0] != OutcomeCold || !strings.Contains(r[1], "no placeholder advanced") ||
+		!strings.Contains(r[1], "pod "+b.pods[2].Name+": init download-ngc-model (2 of 2) waiting (CrashLoopBackOff)") {
+		t.Fatalf("%v", r)
+	}
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if s.State != SessionCold || !strings.Contains(s.Reason, "download-ngc-model") {
+		t.Fatalf("session %+v", s)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.reports) < 2 || !strings.Contains(b.reports[0], "init fetch-config (1 of 2) running") {
+		t.Fatalf("reports %q", b.reports)
+	}
+}
+
+// An init that fails and restarts does not advance: the wait runs out.
+func TestDriveCrashLoopDoesNotAdvance(t *testing.T) {
+	b := newSlowBed(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.drive(t, ctx)
+	wait := b.s.Config.RestoreWait
+	b.stillWaiting(t)
+	for i, st := range []corev1.ContainerState{initFailed, initBackoff, initRunning, initFailed} {
+		b.setInits(int32(i+1), st, corev1.ContainerState{})
+		time.Sleep(10 * time.Millisecond)
+		b.advance(wait / 4)
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.advance(time.Second)
+
+	if r := b.ended(t); r[0] != OutcomeCold || !strings.Contains(r[1], "fetch-config (1 of 2) exited 1") {
+		t.Fatalf("%v", r)
+	}
+}
+
+// However it advances, the wait ends at RestoreLimit.
+func TestDriveWaitHasALimit(t *testing.T) {
+	b := newSlowBed(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.drive(t, ctx)
+	wait, limit := b.s.Config.RestoreWait, b.s.Config.RestoreLimit()
+	if limit != b.s.Config.TransientWait || limit <= wait {
+		t.Fatalf("limit %s", limit)
+	}
+	b.stillWaiting(t)
+	for i := 0; time.Duration(i+1)*(wait-time.Minute) <= limit; i++ {
+		b.advance(wait - time.Minute)
+		b.mu.Lock()
+		b.pods[2].UID = types.UID("uid-new-" + strconv.Itoa(i)) // a new placeholder each time
+		b.mu.Unlock()
+		b.waitProgress(t)
+		b.stillWaiting(t)
+	}
+	b.advance(wait - time.Minute)
+	if r := b.ended(t); r[0] != OutcomeCold || !strings.Contains(r[1], "its limit") {
+		t.Fatalf("%v", r)
+	}
+}
+
+// A driver that starts late (slot 0's placeholder scheduled last) or
+// again (an agent restart) did not see the steps before it: its first look
+// counts as one, so it does not end at once a wait that was advancing.
+func TestDriveFreshDriverCountsItsFirstLook(t *testing.T) {
+	b := newSlowBed(t)
+	b.advance(b.s.Config.RestoreWait + time.Minute) // nobody drove meanwhile
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.setInits(1, initFailed, corev1.ContainerState{}) // not busy: only the first look holds it
+	b.drive(t, ctx)
+	b.waitProgress(t)
+	b.stillWaiting(t)
+	b.advance(b.s.Config.RestoreWait + time.Second)
+	if r := b.ended(t); r[0] != OutcomeCold {
+		t.Fatalf("%v", r)
 	}
 }

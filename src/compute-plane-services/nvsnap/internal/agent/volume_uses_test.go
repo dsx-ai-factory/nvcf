@@ -7,13 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
 )
 
 // The shape crit gives a multi-node vLLM worker's dump: the model
@@ -177,5 +181,78 @@ func TestRecordUnusedVolumes(t *testing.T) {
 	recordUnusedVolumes(d, members, 2, nil, r, log)
 	if _, ok := d[groupUnusedVolumesKey]; ok {
 		t.Errorf("recorded with the model in use: %v", d)
+	}
+}
+
+// frontendPod is a CPU member that downloads the model into an emptyDir
+// its main container mounts read-only (the GLM vLLM frontend).
+func frontendPod() *corev1.Pod {
+	p := volumeUsePod("frontend-0")
+	p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	p.Spec.Containers[0].VolumeMounts[0].ReadOnly = true
+	return p
+}
+
+// A namespace capture skips the model download of every placeholder when
+// no member's dump used the model volume, the frontend's read-only mount
+// included; it skips nothing when any member used it, any member's use is
+// unknown, or the volume is small (a read-only emptyDir such as merged CA
+// certificates, read again by a new connection after the restore).
+func TestNSUnusedVolumes(t *testing.T) {
+	used := []string{"/", "/dev/shm"}
+	withModel := []string{"/", "/config/models"}
+	large := []string{"/config/models"}
+	pods := []*corev1.Pod{volumeUsePod("w0"), volumeUsePod("w1"), frontendPod()}
+	ctrs := []string{"main", "main", "main"}
+	for _, tc := range []struct {
+		name    string
+		results []*CheckpointResult
+		want    []string
+	}{
+		{"no member used it", []*CheckpointResult{{UsedMounts: &used, LargeEmptyDirs: large}, {UsedMounts: &used, LargeEmptyDirs: large}, {UsedMounts: &used, LargeEmptyDirs: large}}, []string{"ngc-models"}},
+		// The same name in different pods: the workers' copy is small (a
+		// read-only volume read again after the restore keeps its setup).
+		{"only one member measured it large", []*CheckpointResult{{UsedMounts: &used}, {UsedMounts: &used}, {UsedMounts: &used, LargeEmptyDirs: large}}, nil},
+		{"a worker used it", []*CheckpointResult{{UsedMounts: &withModel, LargeEmptyDirs: large}, {UsedMounts: &used, LargeEmptyDirs: large}, {UsedMounts: &used, LargeEmptyDirs: large}}, nil},
+		{"the frontend's use is unknown", []*CheckpointResult{{UsedMounts: &used, LargeEmptyDirs: large}, {UsedMounts: &used, LargeEmptyDirs: large}, {LargeEmptyDirs: large}}, nil},
+		{"small", []*CheckpointResult{{UsedMounts: &used}, {UsedMounts: &used}, {UsedMounts: &used}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, why := nsUnusedVolumes(pods, ctrs, tc.results)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("unused %v (%s), want %v", got, why, tc.want)
+			}
+		})
+	}
+}
+
+// Only kubelet emptyDirs the container sees read-only are measured: a
+// writable one is copied into the checkpoint (or measured there), and a
+// read-only volume of another kind is no setup's.
+func TestReadOnlyEmptyDirs(t *testing.T) {
+	ed := "/var/lib/kubelet/pods/u/volumes/kubernetes.io~empty-dir/"
+	got := readOnlyEmptyDirs([]mountinfo.MountInfo{
+		{Root: ed + "ngc-models", MountPoint: "/config/models/", FsType: "xfs", Opts: "ro,relatime"},
+		{Root: ed + "scratch", MountPoint: "/scratch", FsType: "xfs", Opts: "rw,relatime"},
+		{Root: "/var/lib/kubelet/pods/u/volumes/kubernetes.io~configmap/cfg", MountPoint: "/etc/cfg", FsType: "xfs", Opts: "ro"},
+		{Root: "/", MountPoint: "/", FsType: "overlay", Opts: "ro"},
+	})
+	if !reflect.DeepEqual(got, []string{"/config/models"}) {
+		t.Fatalf("%v", got)
+	}
+}
+
+// The read-only measure stops at a bound on files and then counts the
+// volume small: its setup runs, and the dump is not held back.
+func TestTreeBytesOverBounded(t *testing.T) {
+	fsys := fstest.MapFS{}
+	for i := 0; i < 10; i++ {
+		fsys["f"+strconv.Itoa(i)] = &fstest.MapFile{Data: make([]byte, 10)}
+	}
+	if over, _, err := treeBytesOverBounded(fsys, 50, 100); !over || err != nil {
+		t.Fatalf("over %v %v", over, err)
+	}
+	if over, _, err := treeBytesOverBounded(fsys, 50, 3); over || err != nil {
+		t.Fatalf("bounded: over %v %v", over, err)
 	}
 }

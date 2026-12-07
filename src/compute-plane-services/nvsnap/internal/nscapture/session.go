@@ -13,7 +13,10 @@ package nscapture
 // admitted as that slot's placeholder; anything that does not fit (a pod
 // with no free matching slot, a controller whose /scale differs from the
 // capture's count, the wait running out, a failed restore) flips the
-// session to cold, once. A cold session admits every later pod cold, and
+// session to cold, once. The wait runs out only when no placeholder has
+// advanced (been scheduled, started or finished an init, got its restore
+// container running) for RestoreWait, or past RestoreLimit in all: a
+// placeholder's own cold setup is not time lost. A cold session admits every later pod cold, and
 // the agents delete the placeholders it had admitted, whose replacements
 // start cold. Nothing loops: the session is never pending again.
 
@@ -71,6 +74,11 @@ type Session struct {
 	CreatedAt time.Time
 	// Claims are the slots claimed at admission, by index, with when.
 	Claims map[int]time.Time
+	// ProgressAt is when the restore driver last saw a placeholder
+	// advance (Progress); zero for never.
+	ProgressAt time.Time
+	// Waiting is what the restore was last seen waiting on.
+	Waiting string
 }
 
 func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
@@ -79,7 +87,11 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("session %s: createdAt %q", cm.Name, d["createdAt"])
 	}
-	s := &Session{Namespace: d["namespace"], Record: d["record"], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{}}
+	s := &Session{Namespace: d["namespace"], Record: d["record"], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{},
+		Waiting: d["waiting"]}
+	if t, err := time.Parse(time.RFC3339Nano, d["progressAt"]); err == nil {
+		s.ProgressAt = t
+	}
 	for k, v := range d {
 		if !strings.HasPrefix(k, "claim.") {
 			continue
@@ -272,8 +284,8 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		}
 		return cold("%s", why), nil
 	}
-	if s.now().Sub(sess.CreatedAt) > s.Config.RestoreWait {
-		return flip(fmt.Sprintf("the restore session has waited %s for every member", s.Config.RestoreWait))
+	if why := s.ExpiredWhy(sess); why != "" {
+		return flip(withWaiting(why, sess.Waiting))
 	}
 	slot, err := s.Config.SlotOfSubmitted(pod)
 	if err != nil {
@@ -411,9 +423,59 @@ func Placeholders(pods []corev1.Pod, rec Record, running func(*corev1.Pod) bool)
 	return bySlot, "", nil
 }
 
-// Expired reports a pending session past its wait.
+// Expired reports a pending session past its wait (ExpiredWhy).
 func (s *Sessions) Expired(sess *Session) bool {
-	return sess.State == SessionPending && s.now().Sub(sess.CreatedAt) > s.Config.RestoreWait
+	return s.ExpiredWhy(sess) != ""
+}
+
+// ExpiredWhy says why a pending session is past its wait, "" when it is
+// not: no placeholder has advanced for RestoreWait since the session was
+// created, a slot was last claimed, or the driver last saw progress; or
+// the session is older than RestoreLimit, however it advances.
+func (s *Sessions) ExpiredWhy(sess *Session) string {
+	if sess.State != SessionPending {
+		return ""
+	}
+	now := s.now()
+	if limit := s.Config.RestoreLimit(); now.Sub(sess.CreatedAt) > limit {
+		return fmt.Sprintf("the restore session has waited %s for every member, its limit", limit)
+	}
+	last := sess.CreatedAt
+	for _, t := range sess.Claims {
+		if t.After(last) {
+			last = t
+		}
+	}
+	if sess.ProgressAt.After(last) {
+		last = sess.ProgressAt
+	}
+	if idle := now.Sub(last); idle > s.Config.RestoreWait {
+		return fmt.Sprintf("no placeholder advanced for %s (limit %s)", idle.Round(time.Second), s.Config.RestoreWait)
+	}
+	return ""
+}
+
+// withWaiting is why, with what the restore was waiting on, if known.
+func withWaiting(why, waiting string) string {
+	if waiting == "" {
+		return why
+	}
+	return why + "; waiting on: " + waiting
+}
+
+// Progress records on namespace ns's pending session for record what its
+// restore waits on, and, when advanced, that a placeholder advanced now.
+func (s *Sessions) Progress(ctx context.Context, ns, record, waiting string, advanced bool) error {
+	return s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		if d["state"] != SessionPending || d["record"] != record {
+			return false, nil
+		}
+		d["waiting"] = truncate(waiting, 2048)
+		if advanced {
+			d["progressAt"] = s.now().UTC().Format(time.RFC3339Nano)
+		}
+		return true, nil
+	})
 }
 
 // ScaleResourceGVR is the resource a /scale read goes to.

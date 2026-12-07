@@ -40,9 +40,12 @@ type fakeEngine struct {
 	inbound map[string][][]Conn
 	sampled map[string]int
 
-	notClaimed  bool
-	ckErr       error
-	ckStopped   bool
+	notClaimed bool
+	ckErr      error
+	ckStopped  bool
+	// unused: by member pod name, the MemberResult.UnusedVolumes its
+	// checkpoint reports.
+	unused      map[string][]string
 	checkpoints [][]string
 	keepPeers   [][]string
 
@@ -149,7 +152,8 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 	}
 	out := make([]MemberResult, len(plan.Members))
 	for i, m := range plan.Members {
-		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: m.Pod.Spec.Containers[0].Name, Bundle: "b1"}
+		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: m.Pod.Spec.Containers[0].Name, Bundle: "b1",
+			UnusedVolumes: e.unused[m.Pod.Name]}
 	}
 	return out, false, nil
 }

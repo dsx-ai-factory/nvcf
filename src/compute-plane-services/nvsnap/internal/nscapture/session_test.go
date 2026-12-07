@@ -311,7 +311,7 @@ func TestSessionColdCases(t *testing.T) {
 		t.Fatal(a.Reason)
 	}
 	b.advance(b.s.Config.RestoreWait + time.Second)
-	if a, _ := b.s.Admit(ctx, submitted(pods[1], "sr-late"), b.rec, nil); a.Restore || !strings.Contains(a.Reason, "waited") {
+	if a, _ := b.s.Admit(ctx, submitted(pods[1], "sr-late"), b.rec, nil); a.Restore || !strings.Contains(a.Reason, "no placeholder advanced") {
 		t.Fatalf("expired: %+v", a)
 	}
 

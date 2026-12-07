@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -325,5 +326,76 @@ func TestAgentsUnsettledAndBusyRecordAreWaitedOut(t *testing.T) {
 	}
 	if why, busy, _ := recordBlocks(map[string]string{nsRefusalClassKey: string(nscapture.Structural), nsRefusedStickyKey: "s", "state": criuGroupStateFailed}, "s", never); why == "" || busy {
 		t.Fatalf("refused: %q busy %v", why, busy)
+	}
+}
+
+// A verify restore that ends cold (here: its wait ran out) fails the
+// capture, so the namespace's next warm instance captures it again rather
+// than finding it "verifying" for good; the attempts bound the retries, and
+// a cold session older than the capture says nothing of it.
+func TestColdVerifyFailsTheCapture(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		captures   string
+		staleCold  bool
+		wantState  string
+		wantBlocks bool
+	}{
+		{"attempts left: captured again", "1", false, criuGroupStateRestoreFailed, false},
+		{"out of attempts: no loop", strconv.Itoa(criuGroupMaxCaptures), false, criuGroupStateRestoreFailed, true},
+		{"a cold session older than the capture", "1", true, criuGroupStateVerifying, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := lifecycleAgent(t, "GB300-cold-verify")
+			cfg := nscapture.DefaultConfig()
+			n := &nsCapture{a: c.a, c: c, cfg: cfg,
+				sessions: &nscapture.Sessions{Client: c.a.kubeClient, Namespace: c.a.criuFailedNamespace(), Config: cfg}}
+			key := nscapture.RecordKey("fv-1", 0)
+			if _, err := c.a.kubeClient.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-a"}}, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.staleCold {
+				if err := n.sessions.Reset(ctx, "sr-a", key); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := n.sessions.FlipCold(ctx, "sr-a", "an earlier capture's restore"); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(1100 * time.Millisecond) // the record's startedAt has a second's precision
+			}
+			d := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
+				"sourceNamespace": "sr-a", "size": "1", "checkpoint.0": "ck-0", "slot.0": "x", "captures": tc.captures,
+				"startedAt": time.Now().UTC().Format(time.RFC3339)}
+			if _, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key)}, Data: d}, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.staleCold {
+				// The capture opens the session after its record; the
+				// restore's wait runs out.
+				if err := n.sessions.Reset(ctx, "sr-a", key); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := n.sessions.FlipCold(ctx, "sr-a", "no placeholder advanced for 10m0s; waiting on: slot 4 pod frontend-0: init download-ngc-model (1 of 1) running"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			e := &nsEngine{n: n, log: quietEntry(), containers: map[string]string{}}
+			why, busy, err := e.RecordBlocks(ctx, key, "sticky")
+			if err != nil || busy || (why != "") != tc.wantBlocks {
+				t.Fatalf("blocks %q busy %v err %v, want blocked %v", why, busy, err, tc.wantBlocks)
+			}
+			cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cm.Data["state"] != tc.wantState {
+				t.Fatalf("state %q, want %q: %v", cm.Data["state"], tc.wantState, cm.Data)
+			}
+			if tc.wantState == criuGroupStateRestoreFailed && !strings.Contains(cm.Data["reason"], "download-ngc-model") {
+				t.Fatalf("reason %q", cm.Data["reason"])
+			}
+		})
 	}
 }

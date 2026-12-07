@@ -145,15 +145,16 @@ agent:
     # match wins. Empty: the built-in list.
     indexLabelKeys: []
     # How long every member must have been ready before the capture
-    # (empty: 60s), and how long a restore waits for every slot's pod
-    # before the namespace starts cold (empty: 10m).
+    # (empty: 60s), and how long a restore waits, with no placeholder
+    # advancing, for every slot's pod before the namespace starts cold
+    # (empty: 10m; transientWait bounds the whole wait).
     warmFor: ""
     restoreWait: ""
     # How long a namespace held for its capture stays held after a refusal
     # that clears on its own (an agent rollout in progress, a member still
     # coming up, a record being written), counted from when it could first
     # be captured; past it the namespace is released and serves cold
-    # (empty: 30m).
+    # (empty: 30m). Also the longest a restore waits for its placeholders.
     transientWait: ""
 
   # Namespace label naming the tenant a namespace belongs to: a label your

@@ -263,12 +263,31 @@ aliases (`serviceAddrs`) are kept for the restore.
      count for it. A mismatch flips the session to `cold`; a controller
      not created yet is pending, not a mismatch.
   4. A pod that matches no slot flips the session to `cold`.
-  5. The leader (the placeholder of slot 0) waits up to `restoreWait`
-     (10 min) for every slot to be held by a running placeholder, then
-     restores all of them as one group. Timeout or a failed restore flips
-     the session to `cold` once; claimed placeholders are deleted and
-     their replacements start cold. The decision is stored on the session,
-     so it never loops. A placeholder that already runs a GPU process (a
+  5. The leader (the placeholder of slot 0) drives from when its
+     placeholder lands on its node: it waits for every slot to be held by a
+     running placeholder, then restores all of them as one group. The wait
+     ends only when no placeholder has advanced (been scheduled, started or
+     finished an init, got its restore container running) for
+     `restoreWait` (10 min), or after `transientWait` (30 min) in all: a
+     placeholder still in its own setup is not time lost. An init that
+     runs without restarting keeps the wait open; one that fails and
+     restarts does not advance. A driver's first look counts as a step (it
+     did not see what came before). The leader logs what it waits on
+     (pod, init or container, phase) at each step and every minute, and
+     the cold reason names it. Timeout or a failed restore flips the
+     session to `cold` once; claimed placeholders are deleted and their
+     replacements start cold. The decision is stored on the session, so it
+     never loops.
+     A verify restore (the captured namespace restoring from its own
+     capture) that ends cold fails the capture (`restore-failed`,
+     `coldVerifyFailed`): the next warm instance captures again while the
+     configuration has capture attempts left (3), and never past them.
+     Placeholders skip the inits that fill only volumes no dumped process
+     of any member used (v1's rule, `GroupUnusedVolumes`; emptyDirs a
+     member mounts read-only count by size too, such as a model a frontend
+     reads, and a volume counts only when every member that mounts it
+     measured it large): a failed restore deletes the placeholders and
+     their replacements run every init. A placeholder that already runs a GPU process (a
      CUDA sidecar sharing its pid namespace) refuses the restore, and the
      restore fails: unlike v1, an all-refused group is never read as
      already restored (`nsRestoreRequest`, `refusedIsFailure`).
@@ -331,7 +350,7 @@ aliases (`serviceAddrs`) are kept for the restore.
 | `agent.namespaceCapture.excludeSelector` | `""` | Extra pods to exclude, by label selector. |
 | `agent.namespaceCapture.indexLabelKeys` | the four above | Pod labels that carry a pod's index. |
 | `agent.namespaceCapture.warmFor` | `60s` | Warm time before a capture. |
-| `agent.namespaceCapture.restoreWait` | `10m` | Restore session wait. |
+| `agent.namespaceCapture.restoreWait` | `10m` | How long a restore session waits with no placeholder advancing; `transientWait` bounds the whole wait. |
 | `agent.namespaceCapture.transientWait` | `30m` | Longest a held namespace waits out a refusal that clears on its own, from when it could first be captured ([Waiting out a refusal](#waiting-out-a-refusal)). |
 
 With the flag on, the agent's ClusterRole gains `get` on the `/scale`

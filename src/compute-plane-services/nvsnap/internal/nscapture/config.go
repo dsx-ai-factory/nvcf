@@ -40,8 +40,9 @@ type Config struct {
 	// WarmFor is how long every member must have been warm before a
 	// capture starts.
 	WarmFor time.Duration
-	// RestoreWait bounds how long a restore session waits for every slot
-	// to be claimed by a running placeholder.
+	// RestoreWait bounds how long a restore session waits, with no
+	// placeholder advancing, for every slot to be held by a running
+	// placeholder. RestoreLimit bounds the whole wait.
 	RestoreWait time.Duration
 	// EdgeDependencyWait is how long the edge may be held, its own
 	// containers ready, while another member has not started: such a
@@ -178,4 +179,11 @@ func SplitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// RestoreLimit bounds a restore session's whole wait, however its
+// placeholders advance: TransientWait, or RestoreWait when that is
+// longer.
+func (c Config) RestoreLimit() time.Duration {
+	return max(c.TransientWait, c.RestoreWait)
 }

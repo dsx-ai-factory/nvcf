@@ -343,9 +343,9 @@ func main() {
 	flag.DurationVar(&config.NamespaceCapture.WarmFor, "namespace-capture-warm-for", 0,
 		"How long every member must have been ready before its namespace is captured (0: 60s).")
 	flag.DurationVar(&config.NamespaceCapture.RestoreWait, "namespace-capture-restore-wait", 0,
-		"How long a restore waits for every slot's pod before the namespace starts cold (0: 10m).")
+		"How long a restore waits, with no placeholder advancing, for every slot's pod before the namespace starts cold (0: 10m). The transient wait bounds the whole wait.")
 	flag.DurationVar(&config.NamespaceCapture.TransientWait, "namespace-capture-transient-wait", 0,
-		"How long a namespace held for its capture stays held after a refusal that clears on its own (an agent rollout, a member still coming up, a record being written), counted from when it could first be captured; past it the namespace is released and serves cold (0: 30m).")
+		"How long a namespace held for its capture stays held after a refusal that clears on its own (an agent rollout, a member still coming up, a record being written), counted from when it could first be captured; past it the namespace is released and serves cold (0: 30m). Also the longest a restore waits for its placeholders.")
 
 	flag.Parse()
 	config.NamespaceCapture.IndexLabelKeys = nscapture.SplitList(*nsIndexLabels)
