@@ -773,9 +773,9 @@ static struct vgid *gid_at_index(struct vctx *c, int port, int index)
     return NULL;
 }
 
-/* The peer table entry for an address an app gave (omu held): the one
- * whose old address it is. One that is also another entry's new address
- * cannot be told apart (it may already be current): none. */
+/* The peer table entry for an address handle's recorded address (omu
+ * held): the one whose old address it is. One that is also another entry's
+ * new address cannot be told apart: none, and "connect" refuses. */
 static int ah_peer(const struct ibv_ah_attr *a)
 {
     int i = a->is_global ? rport_find(&a->grh.dgid, 0) : rport_find(NULL, a->dlid);
@@ -811,15 +811,10 @@ EXPORT struct ibv_ah *ibv_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr)
     struct vah *h = calloc(1, sizeof(*h));
     if (!h) { errno = ENOMEM; return NULL; }
     enter();
-    /* After a restore the app may still use a peer's address from before
-     * it: translated as "connect" translates a queue pair's, in the same
-     * call that creates it. An address the exchange does not know, or one
-     * that may already be current, goes as given. */
-    struct ibv_ah_attr a = *attr;
-    pthread_mutex_lock(&omu);
-    if (__atomic_load_n(&translated, __ATOMIC_SEQ_CST) && ah_attr_now(p->c, attr, &a)) a = *attr;
-    pthread_mutex_unlock(&omu);
-    struct ibv_ah *r = R.create_ah(p->real, &a);
+    /* As given, as ibv_modify_qp takes a queue pair's address: only what
+     * existed at the capture is translated ("connect"). An address the app
+     * kept from before a restore is not (see map_gid). */
+    struct ibv_ah *r = R.create_ah(p->real, attr);
     if (r) {
         h->pd = p; h->real = r; h->attr = *attr;
         h->v.context = pd->context; h->v.pd = pd; h->v.handle = r->handle;

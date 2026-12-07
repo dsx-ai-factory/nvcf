@@ -16,7 +16,8 @@ handle to it, as a peer's address. The test checks that
     restore and a connect through the exchange file, the app's pointer
     stays the same while the real handle is made again on the new
     protection domain, with the peer's new GID and LID; one the app makes
-    after the restore with the old address is translated too;
+    after the restore is used as given (the old address is not translated,
+    as for queue pairs);
   * NCCL's calls stay held while an address handle waits for "connect";
   * an address handle using a GID entry the app never read through the
     library is refused at the fence (quiesce), named, before anything stops;
@@ -239,8 +240,8 @@ class IbvAh(unittest.TestCase):
         for k in ("same_ptr", "new_real", "real_live", "dgid_new", "dlid_new", "real_pd_new"):
             self.assertEqual(out[k], "1", "%s: %s" % (k, out))
         self.assertEqual((out["held_after_connect"], out["sgid"]), ("0", "3"), out)
-        self.assertEqual((out["late_translated"], out["late_dlid"]), ("1", "1"),
-                         "an address handle made after the restore kept the peer's old address: %s" % out)
+        self.assertEqual((out["late_translated"], out["late_dlid"]), ("0", "0"),
+                         "an address handle made after the restore was silently redirected: %s" % out)
         self.assertEqual((out["destroy"], out["tracked_end"]), ("0,0", "0"), out)
 
     def test_unmatchable_gid_entry_is_refused_at_quiesce(self):

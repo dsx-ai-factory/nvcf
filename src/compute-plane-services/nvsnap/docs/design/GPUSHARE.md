@@ -509,7 +509,8 @@ re-created protection domain, with its peer's new GID and LID from the
 exchange (the peer's `ibvp` row) and the local entry the restore picked.
 NCCL's calls stay held until it is back; an exchange without the peer's
 row fails the remap, naming the address handle. One the app makes after a
-restore with a peer's old address is translated the same way. A destroy
+restore is used as given, as a queue pair's connect is: its address is
+not translated. A destroy
 the provider refuses keeps the handle tracked.
 
 Every rank NCCL connects must be suspended and restored together, which the
