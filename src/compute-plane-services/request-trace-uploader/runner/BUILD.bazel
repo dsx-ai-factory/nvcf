@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "runner",
     srcs = [
+        "command.go",
         "logging.go",
         "runner.go",
     ],
@@ -27,6 +28,7 @@ alias(
 go_test(
     name = "runner_test",
     srcs = [
+        "command_test.go",
         "logging_test.go",
         "runner_test.go",
         "startup_metrics_test.go",
