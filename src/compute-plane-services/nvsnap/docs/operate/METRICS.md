@@ -115,7 +115,7 @@ still held until a scrape has read the zero, as below. A value outside the set i
 outside it counts as `other`). Per agent: 3 harm, 3 refusal and 3 × 26 hold series (23 finite buckets, `+Inf`,
 `_sum`, `_count`), 84 in all. `nvsnap_group_records` is not seeded: 9 series, on the leader only, after its first
 successful scan. Their
-alerts are in `files/prometheus-rules-health.yaml`, off by default (`agent.metrics.prometheusRule.healthAlerts`).
+alerts are in `files/prometheus-rules-health.yaml`, rendered as the PrometheusRule `nvsnap-health`.
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet
 node is most of them. So the agent creates each series at zero and holds its first observations until every regular scraper has scraped
@@ -173,7 +173,6 @@ agent:
       enabled: auto
       namespace: monitoring
       labels: {release: prometheus-agent}
-      healthAlerts: false     # true: also PrometheusRule nvsnap-health (files/prometheus-rules-health.yaml)
     dashboard:
       enabled: true           # ConfigMap labelled grafana_dashboard: "1"
 ```

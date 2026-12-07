@@ -18,7 +18,7 @@ const (
 )
 
 // alertRulesFiles are the rule files the chart renders: the alerts, and
-// the health alerts (agent.metrics.prometheusRule.healthAlerts).
+// the health alerts (PrometheusRule nvsnap-health).
 var alertRulesFiles = []string{
 	"../../deploy/helm/nvsnap/files/prometheus-rules.yaml",
 	"../../deploy/helm/nvsnap/files/prometheus-rules-health.yaml",

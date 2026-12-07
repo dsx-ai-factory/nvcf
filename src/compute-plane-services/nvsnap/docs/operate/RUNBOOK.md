@@ -1,8 +1,8 @@
 # Runbook
 
 What to do when an NvSnap alert fires. Every alert in `deploy/helm/nvsnap/files/prometheus-rules.yaml` is severity
-`info`. The health alerts (`NvsnapHarm` to `NvsnapRecordsMissing`, in `files/prometheus-rules-health.yaml`) render only
-with `agent.metrics.prometheusRule.healthAlerts: true` (default `false`), and carry the placeholder severity
+`info`. The health alerts (`NvsnapHarm` to `NvsnapRecordsMissing`, in `files/prometheus-rules-health.yaml`) render with
+them, as the PrometheusRule `nvsnap-health`, and carry the placeholder severity
 `<SRE: severity>` until NVCF SRE sets their severity and routing. The series are in [METRICS.md](METRICS.md). Commands
 assume the chart's default namespace, `nvsnap-system`.
 
@@ -181,8 +181,8 @@ the pod or group record; [follow that capture](#following-one-capture-or-restore
 ## NvsnapHarmMetricMissing
 
 **Means:** agents are scraped (`up{job="nvsnap-agent"} == 1`) but none exports `nvsnap_harm_events_total`, which an
-agent exports at zero from its start. The agents run a bundle that predates it, or the health alerts were turned on
-before the agents were upgraded. `NvsnapHarm` cannot fire meanwhile.
+agent exports at zero from its start. The agents run a bundle that predates it, for example while the chart is upgraded
+before the agents. `NvsnapHarm` cannot fire meanwhile.
 
 **Check:** the bundle the agents serve: `nvsnap_build_info`. On a bundle with the series,
 `curl -s <agent>:<port>/metrics | grep nvsnap_harm_events_total` lists one series per kind.

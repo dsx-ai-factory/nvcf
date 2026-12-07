@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # NvSnap health alerts: harm to workloads, captures that stopped happening,
-# and missing data. templates/prometheus-rules-health.yaml renders them as
-# their own PrometheusRule, only with
-# agent.metrics.prometheusRule.healthAlerts (default false);
+# and missing data. templates/prometheus-rules.yaml renders them as their
+# own PrometheusRule, nvsnap-health, wherever it renders nvsnap;
 # prometheus-rules.test.yaml unit-tests them with prometheus-rules.yaml
 # (files/test-rules.sh runs promtool). Each alert's runbook entry is
 # docs/operate/RUNBOOK.md#<alert name, lower case>.
@@ -12,7 +11,7 @@
 # <SRE: severity> and <SRE: routing label> are placeholders, not values:
 # which of these page, at what severity and through which routing label is
 # NVCF SRE's decision, after a week's back-test gives each alert an expected
-# fire count. Until then the PrometheusRule stays off.
+# fire count.
 #
 # The series they read are created at zero for every label value when the
 # agent starts (internal/metrics/health.go), so increase() counts the first

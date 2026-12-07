@@ -5,7 +5,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# The NvSnap alerts (files/prometheus-rules.yaml and, with healthAlerts,
+# The NvSnap alerts (files/prometheus-rules.yaml and the health alerts in
 # files/prometheus-rules-health.yaml, both unit-tested by
 # files/prometheus-rules.test.yaml) for the cluster's Prometheus, which
 # selects rules by the labels below. Runbook: docs/operate/RUNBOOK.md.
@@ -24,9 +24,8 @@ metadata:
     {{- end }}
 spec:
   {{- .Files.Get "files/prometheus-rules.yaml" | nindent 2 }}
-{{- /* The health alerts (files/prometheus-rules-health.yaml), off by
-default: their severity and routing are NVCF SRE's to set first. */}}
-{{- if eq (toString $pr.healthAlerts) "true" }}
+{{- /* The health alerts (files/prometheus-rules-health.yaml), as their
+own PrometheusRule beside nvsnap. */}}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -40,5 +39,4 @@ metadata:
     {{- end }}
 spec:
   {{- .Files.Get "files/prometheus-rules-health.yaml" | nindent 2 }}
-{{- end }}
 {{- end }}
