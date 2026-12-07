@@ -485,6 +485,27 @@ tests:
         summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
         description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
         runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
+- name: a CRIU capture series with one sample, gone stale, does not keep NvsnapNoCapture24h quiet
+  interval: 1m
+  input_series:
+  - series: nvsnap_pod_ready_seconds_count{job="nvsnap-agent",pod="nvsnap-agent-a",method="cold",gpu="GB300",ranks="1"}
+    values: 0+1x200
+  - series: nvsnap_capture_outcomes_total{job="nvsnap-agent",pod="nvsnap-agent-b",method="criu",outcome="captured",reason="",gpu="GB300",ranks="1"}
+    values: '1'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: NvsnapNoCapture24h
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: NvsnapNoCapture24h
+    exp_alerts:
+    - exp_labels:
+        severity: '<SRE: severity>'
+        service: nvsnap
+      exp_annotations:
+        summary: 'GPU pods started cold, but NvSnap made no CRIU capture in 24 hours.'
+        description: 'Pods admitted by NvSnap started cold in the last 24 hours, and no CRIU capture was captured or verified: every capture was refused, failed or not tried.'
+        runbook_url: https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/nvsnap/docs/operate/RUNBOOK.md#nvsnapnocapture24h
 - name: an inventory leader without nvsnap_group_records fires NvsnapRecordsMissing
   interval: 1m
   input_series:

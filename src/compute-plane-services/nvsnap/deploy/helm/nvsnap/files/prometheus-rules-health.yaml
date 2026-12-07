@@ -71,18 +71,22 @@ groups:
   - name: nvsnap.coverage
     rules:
       # Cold GPU pods started, yet no CRIU capture was made or verified in
-      # 24 hours, including when the capture counter had no such series at
-      # all in that time. absent_over_time, not absent: a capture counted
-      # by an agent that has since restarted (its series gone stale) still
-      # counts. Refusals, failures and cachedir captures are not captures.
+      # 24 hours. Only a positive increase counts as a capture: an empty
+      # increase (no such series in the window, or a series with a single
+      # sample there) reads as zero. A capture counted by an agent that has
+      # since restarted (its series gone stale) still counts while two of
+      # its samples are in the window. Refusals, failures and cachedir
+      # captures are not captures.
       - alert: NvsnapNoCapture24h
         expr: |-
           (sum(increase(nvsnap_pod_ready_seconds_count{method="cold"}[24h])) > 0)
           and on()
           (
-            (sum(increase(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h])) == 0)
-            or on()
-            absent_over_time(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h])
+            (
+              sum(increase(nvsnap_capture_outcomes_total{method="criu",outcome=~"captured|verified"}[24h]))
+              or on()
+              vector(0)
+            ) == 0
           )
         for: 30m
         labels:
