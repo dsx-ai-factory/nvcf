@@ -27,8 +27,10 @@ all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 # relocates; it then hooks our entries another way. GCC 8 and later.
 GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
-libnvsnap_gpushare.so: gpushare.c gpushare.h
-	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -o $@ gpushare.c -ldl -lpthread
+# nvsnap_ibv_users.c is part of gpushare.c (included), and needs the verbs
+# headers for the layout of a device context.
+libnvsnap_gpushare.so: gpushare.c gpushare.h nvsnap_ibv_users.c
+	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -I$(IBV_INC) -o $@ gpushare.c -ldl -lpthread
 
 # Only NCCL loads it (dlopen, local): its verbs symbols, at the versions
 # NCCL asks for, never reach the process's other users of verbs.

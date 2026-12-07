@@ -549,9 +549,29 @@ where NCCL reads it. For each GID a queue pair uses (only those), `load`
 uses the entry at the index NCCL used if it still matches, otherwise the
 first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process (UCX, NIXL) are not
-covered: their devices still fail the dump, which rolls the workload back,
-unless they release them first. ModelExpress (`mx-pause`) and vLLM's NIXL
+would not connect). An NCCL net plugin (an object exporting
+`ncclNetPlugin_v*`, `ncclCollNetPlugin_v*` or `ncclGinPlugin_v*`) that links
+libibverbs is covered too: when NCCL looks up its entry with `dlsym`,
+before calling its init, gpushare points the plugin's libibverbs
+relocations (GOT entries and function addresses in data) at libnvsnap_ibv's
+functions, so its devices open and close with NCCL's. A plugin that imports
+a verbs function libnvsnap_ibv does not provide (`nvsnap_ibv.map`, at that
+version), or anything from another library that links libibverbs (a
+provider's direct verbs such as `mlx5dv_*`, which device-initiated GIN
+needs, or librdmacm), is left on the system's verbs, as is every plugin
+when `NCCL_IBVERBS_LIB` does not name libnvsnap_ibv.so; gpushare logs why
+(`docker/agent/gpushare/nvsnap_ibv_users.c`). `quiesce` refuses RDMA left
+outside libnvsnap_ibv naming the objects that opened it, for example
+`err 8 RDMA device file(s) open, 0 mapped, outside NCCL's verbs library
+(8 opened by /opt/hpcx/nccl_spectrum-x_plugin/lib/libnccl-net.so, an NCCL
+net plugin left on the system's verbs: it imports ...)`: gpushare defines
+`ibv_open_device` and `ibv_close_device` ahead of libibverbs, records the
+caller of each, and passes the call on to the libibverbs the caller's own
+dependencies find. A context opened through a pointer from `dlsym` is not
+seen and is counted as "by an opener this library did not see". Other users
+of verbs in the process (UCX, NIXL) are not covered: their devices still
+fail the dump, which rolls the workload back, unless they release them
+first. ModelExpress (`mx-pause`) and vLLM's NIXL
 KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names

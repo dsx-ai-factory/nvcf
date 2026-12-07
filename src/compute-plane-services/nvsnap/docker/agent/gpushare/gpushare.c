@@ -1349,15 +1349,26 @@ static int ibv_devices(void)
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
-enum { RDMA_MAX_OWN = 64 };
 
-/* NCCL's files (nvsnap_ibv_fds) in own; 0 when there are none, or more
- * than fit (cannot tell: count them all). */
-static int nccl_rdma_fds(int *own)
+/* NCCL's files (nvsnap_ibv_fds) in *own (malloc'd; the caller frees it),
+ * as many as there are: two per device NCCL and the plugins on
+ * libnvsnap_ibv opened, tens of NICs and more. 0 when there are none, or
+ * when the list kept growing while it was read (cannot tell: count them
+ * all). */
+static int nccl_rdma_fds(int **own)
 {
+    *own = NULL;
     if (ibv_devices() <= 0 || !ibv.fds) return 0;
-    int n = ibv.fds(own, RDMA_MAX_OWN);
-    return n < 0 || n > RDMA_MAX_OWN ? 0 : n;
+    for (int cap = 64, tries = 0; tries < 4; tries++) {
+        int *a = malloc(cap * sizeof(int));
+        if (!a) return 0;
+        int n = ibv.fds(a, cap);
+        if (n <= 0) { free(a); return 0; }
+        if (n <= cap) { *own = a; return n; }
+        free(a);
+        cap = 2 * n;
+    }
+    return 0;
 }
 
 /* rdma_files with the files in own[n_own] left out. -1 (errno set) when
@@ -1366,13 +1377,14 @@ static int nccl_rdma_fds(int *own)
  * counts then prove nothing. */
 static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
 {
-    enum { MAX_OWN = RDMA_MAX_OWN };
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
     int n_devs = 0;
-    char devs[MAX_OWN][128], p[300], l[256];
+    char (*devs)[128] = NULL, p[300], l[256];
     *open = *mapped = 0;
+    /* NCCL's devices: no more than its files. */
+    if (n_own > 0 && !(devs = malloc(n_own * sizeof(*devs)))) return -1;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
-    if (!d) return -1;
+    if (!d) { free(devs); return -1; }
     errno = 0;
     for (struct dirent *e; (e = readdir(d)); errno = 0) {
         if (e->d_name[0] == '.') continue;  /* "." and ".." */
@@ -1383,6 +1395,7 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
         if (k <= 0) {
             int err = k < 0 ? errno : EIO;
             closedir(d);
+            free(devs);
             errno = err;
             return -1;
         }
@@ -1395,13 +1408,13 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
         if (!dev) continue;
         int seen = (size_t)k >= sizeof(devs[0]);  /* too long to keep: its mappings count */
         for (int i = 0; !seen && i < n_devs; i++) seen = !strcmp(devs[i], l);
-        if (!seen && n_devs < MAX_OWN) memcpy(devs[n_devs++], l, k + 1);
+        if (!seen && n_devs < n_own) memcpy(devs[n_devs++], l, k + 1);
     }
     int e = errno;
     closedir(d);
-    if (e) { errno = e; return -1; }
+    if (e) { free(devs); errno = e; return -1; }
     FILE *f = fopen(GPUSHARE_PROC_SELF "/maps", "re");
-    if (!f) return -1;
+    if (!f) { free(devs); return -1; }
     while (fgets(p, sizeof(p), f)) {
         char *s = strstr(p, " " GPUSHARE_RDMA_DIR);
         if (!s) continue;
@@ -1412,21 +1425,26 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     }
     int bad = ferror(f);
     fclose(f);
+    free(devs);
     return bad ? (errno = EIO, -1) : 0;
 }
 
 /* -1 (errno set) when the scan could not finish: see rdma_scan. */
 static int rdma_files(int *open, int *mapped, int nccl)
 {
-    int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
-    int n = nccl ? nccl_rdma_fds(own) : 0;
-    if (rdma_scan(open, mapped, own, n) < 0) return -1;
+    int *own = NULL, *again = NULL;
+    int n = nccl ? nccl_rdma_fds(&own) : 0, r = rdma_scan(open, mapped, own, n);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
-    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
-        return rdma_scan(open, mapped, own, 0);
-    return 0;
+    if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
+        r = rdma_scan(open, mapped, own, 0);
+    free(own);
+    free(again);
+    return r;
 }
+
+/* Who holds RDMA files outside libnvsnap_ibv (nvsnap_ibv_users.c). */
+static void rdma_owners(char *out, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
@@ -1498,9 +1516,12 @@ static void do_quiesce(char *reply, size_t n)
     if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
-    else if (!reply[0] && (ro || rm))
-        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library: CRIU "
-                 "cannot dump them", ro, rm);
+    else if (!reply[0] && (ro || rm)) {
+        char who[1024];
+        rdma_owners(who, sizeof(who));
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library%s%s%s: CRIU "
+                 "cannot dump them", ro, rm, who[0] ? " (" : "", who, who[0] ? ")" : "");
+    }
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
@@ -2660,9 +2681,10 @@ static const char nixl_py[] =
     "        d, own, devs, n, m = '" GPUSHARE_RDMA_DIR "', set(), set(), 0, 0\n"
     "        def nccl_fds():\n"
     "            try:\n"
-    "                a = (ctypes.c_int * 64)()\n"
-    "                k = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds(a, 64)\n"
-    "                return list(a[:k]) if 0 <= k <= 64 else []\n"
+    "                f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
+    "                a = (ctypes.c_int * (2 * max(f(None, 0), 32)))()\n"
+    "                k = f(a, len(a))\n"
+    "                return list(a[:k]) if 0 <= k <= len(a) else []\n"
     "            except (OSError, AttributeError):\n"
     "                return []\n"
     "        first = nccl_fds() if skip else []\n"
@@ -4768,6 +4790,10 @@ EXPORT(CUresult, cuCtxEnablePeerAccess, w_peer_on, (CUcontext c, unsigned f), (c
 EXPORT(CUresult, cuCtxDisablePeerAccess, w_peer_off, (CUcontext c), (c))
 EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, cuuint64_t f, CUdriverProcAddressQueryResult *q), (s, p, v, f, q))
 
+/* NCCL net plugins (nvsnap_ibv_users.c). */
+static int net_plugin_name(const char *s);
+static void net_plugin_seen(const void *sym);
+
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
  * caller's, not ours. A library after this one asking for the next
@@ -4782,8 +4808,19 @@ void *dlsym(void *handle, const char *name)
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
+    /* NCCL looking up a net plugin's entry, before it calls the plugin's
+     * init: the plugin's verbs go to libnvsnap_ibv (nvsnap_ibv_users.c). */
+    if (handle != RTLD_NEXT && name[0] == 'n' && name[1] == 'c' && net_plugin_name(name)) {
+        void *s = real_dlsym(handle, name);
+        if (s) net_plugin_seen(s);
+        return s;
+    }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
     return real_dlsym(handle, name);
 }
+
+/* RDMA openers, and NCCL net plugins on libnvsnap_ibv (one translation
+ * unit with this file). */
+#include "nvsnap_ibv_users.c"
