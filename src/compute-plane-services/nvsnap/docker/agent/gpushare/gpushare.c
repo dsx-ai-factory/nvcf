@@ -67,24 +67,27 @@ static void logf_(const char *fmt, ...)
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
 static void *(*real_dlsym)(void *, const char *);
-/* The one guard for init_real_dlsym: every caller waits for it to finish. */
-static pthread_once_t real_dlsym_once = PTHREAD_ONCE_INIT;
 
-/* glibc's dlsym (ours is exported over it). Each attempt goes to a local
- * and only the one found is stored, so no thread ever reads a NULL that a
- * later attempt replaces (glibc before 2.34 has no GLIBC_2.34 dlsym). */
+/* glibc's dlsym (ours is exported over it), set before any caller uses
+ * real_dlsym. No lock and no pthread_once: a caller that waited on another
+ * thread's lookup could deadlock, since dlvsym takes the loader lock, which
+ * a constructor calling our dlsym already holds. Racing callers each look
+ * it up and store the same address. Each attempt goes to a local, so no
+ * thread ever reads a NULL that a later attempt replaces (glibc before
+ * 2.34 has no GLIBC_2.34 dlsym). */
 static void init_real_dlsym(void)
 {
+    if (__atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE)) return;
     void *(*f)(void *, const char *) = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
     if (!f) f = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");  /* x86_64 */
     if (!f) f = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");   /* aarch64 */
-    __atomic_store_n(&real_dlsym, f, __ATOMIC_RELEASE);
+    if (f) __atomic_store_n(&real_dlsym, f, __ATOMIC_RELEASE);
 }
 
 static void *cuda_sym(const char *name)
 {
     static void *lib;
-    pthread_once(&real_dlsym_once, init_real_dlsym);
+    init_real_dlsym();
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY);
     return lib ? real_dlsym(lib, name) : NULL;
@@ -177,7 +180,7 @@ int ioctl(int fd, unsigned long req, ...)
     va_end(ap);
     if (fd == -1 && import_ev >= 0 && ((req >> 8) & 0xff) == 'F') fd = import_ev;
     if (!real_ioctl) {
-        pthread_once(&real_dlsym_once, init_real_dlsym);
+        init_real_dlsym();
         real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym(RTLD_NEXT, "ioctl");
     }
     int r = real_ioctl(fd, req, arg);
@@ -244,7 +247,7 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
 {
     static int (*real)(struct pollfd *, nfds_t, int);
     if (!real) {
-        pthread_once(&real_dlsym_once, init_real_dlsym);
+        init_real_dlsym();
         real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym(RTLD_NEXT, "poll");
     }
     int s = stand_in(fds, n), r = real(fds, n, timeout);
@@ -256,7 +259,7 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
 {
     static int (*real)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
     if (!real) {
-        pthread_once(&real_dlsym_once, init_real_dlsym);
+        init_real_dlsym();
         real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym(RTLD_NEXT, "ppoll");
     }
     int s = stand_in(fds, n), r = real(fds, n, ts, mask);
@@ -1310,7 +1313,7 @@ static void ibv_unfence(void)
 static int ibv_devices(void)
 {
     if (!ibv.count) {
-        pthread_once(&real_dlsym_once, init_real_dlsym);  /* a pause can come first */
+        init_real_dlsym();  /* a pause can come first */
         void *h = dlopen("libnvsnap_ibv.so", RTLD_NOW | RTLD_NOLOAD);
         if (!h) return 0;
         *(void **)&ibv.fence = real_dlsym(h, "nvsnap_ibv_fence");
@@ -3102,7 +3105,7 @@ static void *ucx_sym(const char *stem, const char *name)
 {
     struct ucx_find f = { stem, "" };
     void *h, *p;
-    pthread_once(&real_dlsym_once, init_real_dlsym);
+    init_real_dlsym();
     if (!dl_iterate_phdr(ucx_find_cb, &f) || !(h = dlopen(f.path, RTLD_LAZY | RTLD_NOLOAD))) return NULL;
     p = real_dlsym(h, name);
     dlclose(h);
@@ -4777,7 +4780,7 @@ EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, c
  * and an interposer after this library wants the driver's. */
 void *dlsym(void *handle, const char *name)
 {
-    pthread_once(&real_dlsym_once, init_real_dlsym);
+    init_real_dlsym();
     if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') {
         void *real = real_dlsym(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
@@ -4820,7 +4823,7 @@ static dlopen_fn real_dlopen(void)
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
     if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
     if (!f) {
-        pthread_once(&real_dlsym_once, init_real_dlsym);
+        init_real_dlsym();
         f = (dlopen_fn)real_dlsym(RTLD_NEXT, "dlopen");
     }
     if (f) __atomic_store_n(&real_dlopen_fn, f, __ATOMIC_RELEASE);
@@ -4833,7 +4836,7 @@ static int nccl_code(const void *addr)
 {
     Dl_info ci, si;
     struct link_map *lm = NULL;
-    pthread_once(&real_dlsym_once, init_real_dlsym);
+    init_real_dlsym();
     if (!dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return 0;
     void *s = real_dlsym(lm, "ncclGetVersion");
     return s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase;
