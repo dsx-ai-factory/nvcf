@@ -162,6 +162,7 @@ type ModelFunctionDetails struct {
 	EOL                            time.Time             `json:"eol,omitempty"`            // RFC3339 timestamp (full ISO 8601)
 	OfflineMessage                 string                `json:"offlineMessage,omitempty"` // non-empty = endpoint is offline
 	TooManyRequestsMessage         string                `json:"tooManyRequestsMessage"`
+	OverloadAs429                  bool                  `json:"overloadAs429,omitempty"` // LLM chat completions: capacity overload becomes 429 with Retry-After
 	Shadows                        []ShadowConfig        `json:"shadows,omitempty" yaml:"shadows,omitempty"`
 	ShadowModelName                string                `json:"shadowModelName,omitempty" yaml:"shadowModelName,omitempty"`
 	ShadowModelNames               []string              `json:"shadowModelNames,omitempty" yaml:"shadowModelNames,omitempty"`
@@ -381,6 +382,7 @@ type PathFunctionDetails struct {
 	ShadowFunctionVersionID string                 `json:"shadowFunctionVersionID,omitempty"`
 	ShadowPercentage        *int                   `json:"shadowPercentage,omitempty"` // unsupported on vanity routes; rejected during validation
 	ShadowSamplingMethod    ShadowSamplingMethod   `json:"shadowSamplingMethod,omitempty"`
+	OverloadAs429           bool                   `json:"overloadAs429,omitempty"` // unsupported on vanity routes; rejected during validation
 	sessionTimeoutPresent   bool
 	modelInfoFieldsPresent  bool
 }
@@ -686,6 +688,9 @@ func validateModelSection(sectionName string, entries map[string]ModelFunctionDe
 
 	for modelKey, entry := range entries {
 		location := sectionName + "." + modelKey
+		if entry.OverloadAs429 && (sectionName != "openai.chatCompletions" || !entry.TargetsLLMGateway()) {
+			return fmt.Errorf("%s: overloadAs429 is only supported for functionType %q in openai.chatCompletions", location, FunctionTypeLLM)
+		}
 		if entry.SessionTimeout < 0 {
 			return fmt.Errorf("%s: sessionTimeout must be greater than or equal to 0", location)
 		}
@@ -926,6 +931,9 @@ func (c *GatewayConfig) validateVanityConfig() error {
 			location := "vanity." + vanityName + ".paths." + pathKey
 			if path.modelInfoFieldsPresent {
 				return fmt.Errorf("%s: modelInfoFields is unsupported for vanity routes", location)
+			}
+			if path.OverloadAs429 {
+				return fmt.Errorf("%s: overloadAs429 is unsupported for vanity routes", location)
 			}
 			if path.sessionTimeoutPresent || path.SessionTimeout != nil {
 				return fmt.Errorf("%s: sessionTimeout is unsupported for vanity routes", location)

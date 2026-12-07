@@ -2079,3 +2079,29 @@ func TestDecisionSectionsRejectTooManyRequestsMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestOverloadAs429OnlyOnLLMChatCompletions(t *testing.T) {
+	entry := llmModel()
+	entry.OverloadAs429 = true
+	require.NoError(t, llmModelConfig("chatCompletions", entry).Validate())
+	for _, section := range []string{"responses", "embeddings", "anthropicMessages", "decisions", "typesafeSystemOne"} {
+		t.Run(section, func(t *testing.T) {
+			require.ErrorContains(t, llmModelConfig(section, entry).Validate(), "overloadAs429 is only supported")
+		})
+	}
+	t.Run("not LLM", func(t *testing.T) {
+		entry := entry
+		entry.FunctionType = FunctionTypeDefault
+		require.ErrorContains(t, llmModelConfig("chatCompletions", entry).Validate(), "overloadAs429 is only supported")
+	})
+	t.Run("vanity path", func(t *testing.T) {
+		cfg := &GatewayConfig{}
+		cfg.Vanity = map[string]VanityEntry{
+			"example": {
+				Host:  "ai.example.com",
+				Paths: map[string]PathFunctionDetails{"sample": {Path: "/v1/example/infer", FunctionID: "func-id", OverloadAs429: true}},
+			},
+		}
+		require.ErrorContains(t, cfg.Validate(), "overloadAs429 is unsupported for vanity routes")
+	})
+}

@@ -183,6 +183,11 @@
                   "$ref": "#/definitions/vanityRoutes"
                 }
               },
+              "patternProperties": {
+                "^(anthropicMessages|typesafeSystemOne)$": {
+                  "$ref": "#/definitions/noOverloadAs429Routes"
+                }
+              },
               "additionalProperties": true
             }
           },
@@ -461,6 +466,11 @@
           "$ref": "#/definitions/openAIMultipartEndpointRoutes"
         }
       },
+      "patternProperties": {
+        "^(responses|completions|embeddings|decisions|imageGenerations|imageEdits|imageVariations)$": {
+          "$ref": "#/definitions/noOverloadAs429Routes"
+        }
+      },
       "additionalProperties": {
         "$ref": "#/definitions/openAIEndpointRoutes"
       }
@@ -512,6 +522,9 @@
         },
         "overrideName": {
           "type": "string"
+        },
+        "overloadAs429": {
+          "type": "boolean"
         },
         "shadowModelName": {
           "type": "string"
@@ -835,6 +848,11 @@
         "path",
         "functionID"
       ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/noOverloadAs429"
+        }
+      ],
       "additionalProperties": true
     },
     "openAILLMModelRoute": {
@@ -892,6 +910,9 @@
                 }
               }
             }
+          },
+          "else": {
+            "$ref": "#/definitions/noOverloadAs429"
           }
         }
       ]
@@ -928,6 +949,19 @@
           "^(?i)overridename$": {
             "maxLength": 0
           }
+        }
+      }
+    },
+    "noOverloadAs429Routes": {
+      "$comment": "The gateway takes overloadAs429 only on functionType LLM entries in openai.chatCompletions.",
+      "additionalProperties": {
+        "$ref": "#/definitions/noOverloadAs429"
+      }
+    },
+    "noOverloadAs429": {
+      "patternProperties": {
+        "^(?i)overloadas429$": {
+          "const": false
         }
       }
     },
