@@ -4787,3 +4787,86 @@ void *dlsym(void *handle, const char *name)
 #endif
     return real_dlsym(handle, name);
 }
+
+/* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
+ * NCCL reads NCCL_IBVERBS_LIB from 2.30.7 (src/misc/ibvsymbols.cc); an
+ * older one dlopens "libibverbs.so", then "libibverbs.so.1", and its RDMA
+ * devices stay outside libnvsnap_ibv, so "quiesce" refuses the capture.
+ * With the variable naming libnvsnap_ibv.so (the webhook's
+ * webhook.gpushareIBV), NCCL's own dlopen of either name gets that
+ * library, as a newer NCCL would load it.
+ *
+ * Only NCCL's: the dlopen comes from code in an object that defines
+ * ncclGetVersion. libnvsnap_ibv exports only the verbs NCCL looks up, at
+ * the versions NCCL asks for (nvsnap_ibv.map); another user (PyTorch's
+ * TensorPipe looks up ibv_create_srq) would lose its RDMA, and the
+ * library's own dlopen of the real verbs would get itself back. Only a
+ * local load: a global one would hand its verbs to every library loaded
+ * after it (UCX). A library that links libibverbs (DT_NEEDED: UCX's
+ * libuct_ib, an NCCL net plugin) is loaded by ld.so, not by dlopen, and
+ * keeps the real verbs; its devices are its own files.
+ *
+ * Fails open: when the library cannot be loaded, the call goes on as NCCL
+ * made it, and NCCL gets the system's verbs ("quiesce" refuses, as
+ * without this). Takes no state lock (mu) and makes no driver call. */
+typedef void *(*dlopen_fn)(const char *, int);
+static dlopen_fn real_dlopen_fn;
+
+static dlopen_fn real_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&real_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
+    if (!f) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, init_real_dlsym);
+        f = (dlopen_fn)real_dlsym(RTLD_NEXT, "dlopen");
+    }
+    if (f) __atomic_store_n(&real_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* Whether the code at addr is in an object that defines ncclGetVersion
+ * itself (not only through a library it links). */
+static int nccl_code(const void *addr)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    Dl_info ci, si;
+    struct link_map *lm = NULL;
+    pthread_once(&once, init_real_dlsym);
+    if (!dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return 0;
+    void *s = real_dlsym(lm, "ncclGetVersion");
+    return s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase;
+}
+
+/* libnvsnap_ibv for NCCL's dlopen of the system's verbs (file, mode), from
+ * code at caller; NULL to leave the call as it was. */
+static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, const void *caller)
+{
+    if (!file || (strcmp(file, "libibverbs.so") && strcmp(file, "libibverbs.so.1")) ||
+        (mode & (RTLD_NOLOAD | RTLD_GLOBAL)))
+        return NULL;
+    const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
+    base = base ? base + 1 : lib;
+    if (!base || strcmp(base, "libnvsnap_ibv.so") || !nccl_code(caller)) return NULL;
+    dlopen_fn next = real_dlopen();
+    void *h = next ? next(lib, mode) : NULL;
+    if (h) logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
+    else logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib,
+               next ? dlerror() : "no dlopen");
+    return h;
+}
+
+/* glibc's dlopen searches the caller's RUNPATH and namespace, so the call
+ * it is left to is a tail call (as dlsym above): the caller's, not ours. */
+void *dlopen(const char *file, int mode)
+{
+    void *h = ibv_redirect(file, mode, __builtin_return_address(0));
+    if (h) return h;
+#if __has_attribute(musttail)
+    __attribute__((musttail))
+#endif
+    return real_dlopen()(file, mode);
+}
