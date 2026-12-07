@@ -24,6 +24,6 @@ control-socket timeouts, the verbs library or NIXL pause and resume.
 ## Key files
 
 Each `test_*.py` runs on its own; its docstring states the behaviour it
-checks. `test_ibv.py`, `test_nixl_host.py`, `test_rdma_nccl.py` and
-`test_ucx_routes.py` import helpers from sibling tests in this directory,
+checks. `test_ibv.py`, `test_ibverbs_dlopen.py`, `test_nixl_host.py`,
+`test_rdma_nccl.py` and `test_ucx_routes.py` import helpers from sibling tests in this directory,
 so they do not run if copied out alone.

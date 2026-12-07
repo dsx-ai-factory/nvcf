@@ -117,8 +117,27 @@ spec:
             - --rails-fetch-memory={{ .fetch.memory }}
             - --rails-keep-free-percent={{ .keepFreePercent }}
             - --rails-nic-mode={{ .nicMode | default "claim" }}
+            {{- if eq (.nicMode | default "claim") "resource" }}
+            - --rails-nic-resource={{ .nicResource.name }}
+            - --rails-nic-count={{ .nicResource.count }}
+            {{- with .nicResource.network }}
+            - --rails-nic-network={{ . }}
+            {{- end }}
+            {{- end }}
             {{- with .devices }}
             - --rails-devices={{ . }}
+            {{- end }}
+            {{- if include "nvsnap.rails.podNICs" $ }}
+            # Rails over the NICs pods already hold (rails_netns.go), run
+            # in the rails-tools container's mount namespace.
+            - --rails-tools-dir=/run/nvsnap-rails
+            - --rails-secret-file=/run/nvsnap-rails-secret/secret
+            {{- with .podServeMax }}
+            - --rails-pod-serve-max={{ . }}
+            {{- end }}
+            {{- with .podFetchMax }}
+            - --rails-pod-fetch-max={{ . }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -262,6 +281,22 @@ spec:
           securityContext:
             privileged: true
           env:
+            {{- if include "nvsnap.rails.podNICs" . }}
+            # The agent's own pod: its rails-tools container is found
+            # through the runtime by these, never by a pid file.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            {{- end }}
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
@@ -371,6 +406,15 @@ spec:
               name: webhook
             {{- end }}
           volumeMounts:
+            {{- if include "nvsnap.rails.podNICs" . }}
+            - name: rails-tools
+              mountPath: /run/nvsnap-rails
+            # The rails secret, read only when the agent starts nvstor-peer
+            # in a pod's network namespace; not in its environment.
+            - name: rails-secret
+              mountPath: /run/nvsnap-rails-secret
+              readOnly: true
+            {{- end }}
             # The node bundle root: the agent reads the current bundle
             # version, fetches a version a restore needs, and removes
             # unused ones (docs/design/VERSIONED-NODE-BUNDLE.md). It mounts
@@ -479,7 +523,50 @@ spec:
             failureThreshold: 6
           resources:
             {{- toYaml .Values.agent.resources | nindent 12 }}
+        {{- if include "nvsnap.rails.podNICs" . }}
+        # nvstor-peer's binary and libraries, its view of the checkpoints
+        # (/data) and the node's RDMA device files, for the copies the
+        # agent runs in pods' network namespaces (rails_netns.go): the
+        # agent enters this container's mount namespace. It only sleeps.
+        # Unprivileged: the device files open only from the agent's
+        # cgroup, never from this container.
+        - name: rails-tools
+          image: {{ .Values.agent.rails.image }}
+          command: ["sleep", "infinity"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - name: rails-tools
+              mountPath: /run/nvsnap-rails
+            - name: checkpoints
+              mountPath: /data
+            - name: rails-dev-infiniband
+              mountPath: /dev/infiniband
+              readOnly: true
+        {{- end }}
       volumes:
+        {{- if include "nvsnap.rails.podNICs" . }}
+        - name: rails-tools
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # DirectoryOrCreate, not Directory: on a selected node without
+        # RDMA devices the agent still starts (an empty directory, no
+        # device to open), and its copies there use the other tiers.
+        - name: rails-dev-infiniband
+          hostPath:
+            path: /dev/infiniband
+            type: DirectoryOrCreate
+        - name: rails-secret
+          secret:
+            secretName: nvsnap-rails
+            defaultMode: 0400
+        {{- end }}
         - name: checkpoints
           hostPath:
             path: {{ .Values.agent.hostPaths.checkpoints }}

@@ -160,10 +160,24 @@
                   "$ref": "#/definitions/openAIRoutes"
                 },
                 "anthropicMessages": {
-                  "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "typesafeSystemOne": {
-                  "$ref": "#/definitions/openAIDecisionRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIDecisionRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "vanity": {
                   "$ref": "#/definitions/vanityRoutes"
@@ -506,6 +520,9 @@
         "tooManyRequestsMessage": {
           "type": "string"
         },
+        "overrideName": {
+          "type": "string"
+        },
         "overloadAs429": {
           "type": "boolean"
         },
@@ -569,6 +586,30 @@
           }
         }
       },
+      "allOf": [
+        {
+          "$comment": "The gateway replaces the function ID anywhere in the response, so overrideName, in any letter case, needs an LLM model with a UUID functionID.",
+          "if": {
+            "not": {
+              "patternProperties": {
+                "^(?i)overridename$": {
+                  "maxLength": 0
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "functionID": {
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+              }
+            },
+            "required": [
+              "functionType"
+            ]
+          }
+        }
+      ],
       "additionalProperties": true
     },
     "openAIMultipartModelRoute": {
@@ -898,6 +939,17 @@
             }
           }
         ]
+      }
+    },
+    "routesWithoutOverrideName": {
+      "description": "Only openai sections hide the function ID in responses, so overrideName, in any letter case, must be empty.",
+      "type": "object",
+      "additionalProperties": {
+        "patternProperties": {
+          "^(?i)overridename$": {
+            "maxLength": 0
+          }
+        }
       }
     },
     "noOverloadAs429Routes": {

@@ -39,7 +39,7 @@ import (
 
 func testRailsConfig() RailsConfig {
 	return RailsConfig{ //nolint:gosec // SecretName names a Secret; no credential here
-		Image:         "registry.example/bedrock-peer@sha256:0123",
+		Image:         "registry.example/nvstor-peer@sha256:0123",
 		Namespace:     "nvsnap-system",
 		ClaimTemplate: "nvsnap-rails",
 		SecretName:    "nvsnap-rails",
@@ -77,7 +77,7 @@ func TestRailsPods_CommonSpec(t *testing.T) {
 		if !slices.Equal(c.SecurityContext.Capabilities.Add, []corev1.Capability{"IPC_LOCK"}) {
 			t.Errorf("%s: capabilities %v, want IPC_LOCK only", pod.Labels[railsLabelComponent], c.SecurityContext.Capabilities.Add)
 		}
-		if ref := c.Env[0].ValueFrom.SecretKeyRef; c.Env[0].Name != "BEDROCK_PEER_SECRET" || ref.Name != "nvsnap-rails" || ref.Key != "secret" {
+		if ref := c.Env[0].ValueFrom.SecretKeyRef; c.Env[0].Name != "NVSTOR_PEER_SECRET" || ref.Name != "nvsnap-rails" || ref.Key != "secret" {
 			t.Errorf("%s: secret env %+v", pod.Labels[railsLabelComponent], c.Env)
 		}
 		if len(pod.OwnerReferences) != 1 || pod.OwnerReferences[0].Name != "nvsnap-agent-x" {
@@ -118,8 +118,8 @@ func TestRailsServePod(t *testing.T) {
 	if c.VolumeMounts[0].ReadOnly {
 		t.Error("the rails pod mounts the checkpoints read-only; its fetches could not land")
 	}
-	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/.rails-jobs") || c.Command[3] != "bedrock-peer" {
-		t.Errorf("command %q, want the jobs loop around bedrock-peer", c.Command)
+	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/.rails-jobs") || c.Command[3] != "nvstor-peer" {
+		t.Errorf("command %q, want the jobs loop around nvstor-peer", c.Command)
 	}
 	if c.ReadinessProbe == nil {
 		t.Error("serve pod has no readiness probe; the fetch would start before it listens")
@@ -236,7 +236,9 @@ func TestParseFetchOutput(t *testing.T) {
 
 func TestRemoveRailsEntries(t *testing.T) {
 	dir := t.TempDir()
-	for _, p := range []string{".bedrock-peer-content", ".bedrock-peer-staging-x/f", "inventory.img", "sub/.bedrock-peer-keep"} {
+	// .bedrock-peer-*: left by a fetch of the tool before its rename.
+	for _, p := range []string{".nvstor-peer-content", ".nvstor-peer-staging-x/f", ".bedrock-peer-staging-y/f", ".bedrock-peer-content",
+		"inventory.img", "sub/.nvstor-peer-keep"} {
 		full := filepath.Join(dir, p)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			t.Fatal(err)
@@ -246,7 +248,8 @@ func TestRemoveRailsEntries(t *testing.T) {
 		}
 	}
 	removeRailsEntries(dir)
-	for p, want := range map[string]bool{".bedrock-peer-content": false, ".bedrock-peer-staging-x": false, "inventory.img": true, "sub/.bedrock-peer-keep": true} {
+	for p, want := range map[string]bool{".nvstor-peer-content": false, ".nvstor-peer-staging-x": false, ".bedrock-peer-staging-y": false,
+		".bedrock-peer-content": false, "inventory.img": true, "sub/.nvstor-peer-keep": true} {
 		_, err := os.Stat(filepath.Join(dir, p))
 		if (err == nil) != want {
 			t.Errorf("%s exists=%v, want %v", p, err == nil, want)
@@ -410,7 +413,7 @@ func railsAgent(t *testing.T, catalogURL string, c *railsCluster) (a *Agent, dir
 	return a, dir
 }
 
-// The happy path: the copy lands in the checkpoint directory, bedrock-peer's
+// The happy path: the copy lands in the checkpoint directory, nvstor-peer's
 // own entries are removed, the fetch pod is deleted and the shared serve
 // pods are left to their nodes' agents, the node registers as a peer, and
 // no HTTP file transfer happens.
@@ -426,7 +429,7 @@ func TestEnsureLocal_RailsSuccess(t *testing.T) {
 	c.fetchFn = func([]string) {
 		local := filepath.Join(dir, id)
 		_ = os.WriteFile(filepath.Join(local, "inventory.img"), []byte("inv"), 0o600)
-		_ = os.WriteFile(filepath.Join(local, ".bedrock-peer-content"), []byte("record"), 0o600)
+		_ = os.WriteFile(filepath.Join(local, ".nvstor-peer-content"), []byte("record"), 0o600)
 	}
 
 	if err := a.EnsureLocal(t.Context(), id); err != nil {
@@ -435,8 +438,8 @@ func TestEnsureLocal_RailsSuccess(t *testing.T) {
 	if !localCheckpointComplete(dir, id) {
 		t.Error("checkpoint not complete after a rails fetch")
 	}
-	if _, err := os.Stat(filepath.Join(dir, id, ".bedrock-peer-content")); err == nil {
-		t.Error("bedrock-peer content record left in the checkpoint")
+	if _, err := os.Stat(filepath.Join(dir, id, ".nvstor-peer-content")); err == nil {
+		t.Error("nvstor-peer content record left in the checkpoint")
 	}
 	if _, err := os.Stat(filepath.Join(dir, id, "pages-1.img")); err == nil {
 		t.Error("an HTTP peer transfer ran after the rails fetch succeeded")
@@ -493,7 +496,7 @@ func TestEnsureLocal_RailsServeNotReadyFallsThrough(t *testing.T) {
 	}
 }
 
-// bedrock-peer fails mid-copy: its partial files are cleared and the HTTP
+// nvstor-peer fails mid-copy: its partial files are cleared and the HTTP
 // peers deliver the whole checkpoint.
 func TestEnsureLocal_RailsFetchFailsFallsThrough(t *testing.T) {
 	peerURL, id, peerTotal := newPeerAgent(t)
@@ -503,7 +506,7 @@ func TestEnsureLocal_RailsFetchFailsFallsThrough(t *testing.T) {
 	a, dir := railsAgent(t, catalogURL, c)
 	c.fetchFn = func([]string) {
 		_ = os.WriteFile(filepath.Join(dir, id, "partial.img"), []byte("half"), 0o600)
-		_ = os.MkdirAll(filepath.Join(dir, id, ".bedrock-peer-staging-1"), 0o700)
+		_ = os.MkdirAll(filepath.Join(dir, id, ".nvstor-peer-staging-1"), 0o700)
 	}
 
 	if err := a.EnsureLocal(t.Context(), id); err != nil {
@@ -519,8 +522,8 @@ func TestEnsureLocal_RailsFetchFailsFallsThrough(t *testing.T) {
 	if got != peerTotal {
 		t.Errorf("checkpoint holds %d bytes, want the peer's %d (partial rails files left?)", got, peerTotal)
 	}
-	if _, err := os.Stat(filepath.Join(dir, id, ".bedrock-peer-staging-1")); err == nil {
-		t.Error("bedrock-peer staging left in the checkpoint")
+	if _, err := os.Stat(filepath.Join(dir, id, ".nvstor-peer-staging-1")); err == nil {
+		t.Error("nvstor-peer staging left in the checkpoint")
 	}
 	if len(c.deletedNames()) != 0 {
 		t.Errorf("deleted %v; a failed fetch leaves the rails pods to their nodes' agents", c.deletedNames())
@@ -605,7 +608,7 @@ func TestFetchOverRails_KeepsStagingOfAFetchThatMayRun(t *testing.T) {
 	})
 	a, dir := railsAgent(t, "", c)
 	local := filepath.Join(dir, id)
-	staging := filepath.Join(local, railsOwnName+"stage")
+	staging := filepath.Join(local, railsOwnNames[0]+"stage")
 	ctx, cancel := context.WithCancel(t.Context())
 	c.fetchFn = func([]string) {
 		_ = os.MkdirAll(staging, 0o755)
