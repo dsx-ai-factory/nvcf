@@ -430,8 +430,8 @@ const overloadAs429Key contextKey = nativeProtocolKey + 1
 
 // rewriteOverloadAs429 turns an upstream 529 into 429 with Retry-After on
 // routes with overloadAs429, so the caller retries elsewhere instead of
-// counting a failure. The body is kept. Every 529 is rewritten, including one
-// from an outage, because the upstream does not say why it sent it.
+// counting a failure. The body is kept. Every 529 is rewritten, because the
+// upstream does not say why it sent it.
 func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
 	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on || resp.StatusCode != statusOverloaded {
 		return
