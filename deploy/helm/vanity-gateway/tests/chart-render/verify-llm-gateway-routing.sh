@@ -217,6 +217,10 @@ assert_renders "an empty overrideName renders on a model without functionType"
 write_values "${ENDPOINT}" chatCompletions "            overrideName: acme/public"
 assert_rejected "missing property 'functionType'" "overrideName is rejected without functionType"
 
+# The gateway reads config keys in any letter case.
+write_values "${ENDPOINT}" chatCompletions "            OverrideName: acme/public"
+assert_rejected "missing property 'functionType'" "OverrideName is rejected without functionType"
+
 write_values "${ENDPOINT}" completions "            overrideName: acme/public"
 assert_rejected "openai/completions/a_model" "overrideName is rejected in completions"
 
@@ -243,6 +247,10 @@ assert_rejected "a_model/functionID" "overrideName is rejected with a non-UUID f
 write_messages_values "${ENDPOINT}" "${MESSAGES_LLM}
           overrideName: acme/public"
 assert_rejected "anthropicMessages/a_model/overrideName" "overrideName is rejected on an LLM Messages model"
+
+write_messages_values "${ENDPOINT}" "${MESSAGES_LLM}
+          OverrideName: acme/public"
+assert_rejected "anthropicMessages/a_model/OverrideName" "OverrideName is rejected on an LLM Messages model"
 
 write_system_one_values "${ENDPOINT}" "${MESSAGES_LLM}
           overrideName: acme/public"

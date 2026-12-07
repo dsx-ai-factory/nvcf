@@ -575,16 +575,15 @@
       },
       "allOf": [
         {
-          "$comment": "The gateway replaces the function ID anywhere in the response, so overrideName needs an LLM model with a UUID functionID.",
+          "$comment": "The gateway replaces the function ID anywhere in the response, so overrideName, in any letter case, needs an LLM model with a UUID functionID.",
           "if": {
-            "properties": {
-              "overrideName": {
-                "minLength": 1
+            "not": {
+              "patternProperties": {
+                "^(?i)overridename$": {
+                  "maxLength": 0
+                }
               }
-            },
-            "required": [
-              "overrideName"
-            ]
+            }
           },
           "then": {
             "properties": {
@@ -922,11 +921,11 @@
       }
     },
     "routesWithoutOverrideName": {
-      "description": "Only openai sections hide the function ID in responses, so overrideName must be empty.",
+      "description": "Only openai sections hide the function ID in responses, so overrideName, in any letter case, must be empty.",
       "type": "object",
       "additionalProperties": {
-        "properties": {
-          "overrideName": {
+        "patternProperties": {
+          "^(?i)overridename$": {
             "maxLength": 0
           }
         }

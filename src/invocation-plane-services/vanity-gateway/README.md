@@ -516,7 +516,8 @@ filtered on its way to the caller:
 - `tooManyRequestsMessage`, appended to a 429, is filtered too.
 - Matching is on the raw bytes: `\uXXXX` escapes are not decoded. Common JSON
   encoders do not escape UUID characters. In a model name, `&`, `<` and `>`
-  match only as `&`, `<` and `>`.
+  match only as `\u0026`, `\u003c` and `\u003e`, the form Go's encoder
+  writes, so `modelName: a&b` sent back as `<id>/a&b` reads `overrideName/a&b`.
 - Streamed events are not delayed. The response has no `Content-Length`,
   `Content-Digest` or `Repr-Digest`, since the body changes.
 - The gateway asks the LLM Gateway for `Accept-Encoding: identity`, so the
