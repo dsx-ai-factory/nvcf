@@ -13,7 +13,7 @@ api_host: "api.localhost"
 invoke_host: "invocation.localhost"
 nvct_host: "tasks.localhost"
 
-api_keys_service_id: "nvidia-cloud-functions-ncp-service-id-aketm"
+api_keys_service_id: "cloud-functions"
 api_keys_issuer_service: "nvcf-api"
 api_keys_owner_id: "svc@nvcf-api.local"
 

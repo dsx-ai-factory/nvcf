@@ -154,7 +154,7 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Content-Type" is "application/json"
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       When I send a "POST" request to "http://api-keys.localhost:8080/v1/keys" with body:
         """
@@ -164,15 +164,15 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
           "authorizations": {
             "policies": [
               {
-                "aud": "nvidia-event-ledger-ncp-service-id-ckozoh6f",
-                "auds": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"],
+                "aud": "event-ledger",
+                "auds": ["event-ledger"],
                 "product": "nv-cloud-functions",
                 "resources": [{"id": "*", "type": "account-functions"}],
                 "scopes": ["fnds:getEvents", "fnds:getStats"]
               }
             ]
           },
-          "audience_service_ids": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"]
+          "audience_service_ids": ["event-ledger"]
         }
         """
       Then the HTTP status should be 200
@@ -180,7 +180,7 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
       # Delete the key when the scenario ends, even if it fails.
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       And I send a "DELETE" request to "http://api-keys.localhost:8080/v1/keys/${BDD_EL_READ_KEY_ID}" at scenario teardown expecting status 204
       Then the HTTP status should be 200
@@ -227,7 +227,7 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Content-Type" is "application/json"
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       When I send a "POST" request to "http://api-keys.localhost:8080/v1/keys" with body:
         """
@@ -237,22 +237,22 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
           "authorizations": {
             "policies": [
               {
-                "aud": "nvidia-event-ledger-ncp-service-id-ckozoh6f",
-                "auds": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"],
+                "aud": "event-ledger",
+                "auds": ["event-ledger"],
                 "product": "nv-cloud-functions",
                 "resources": [{"id": "*", "type": "account-functions"}],
                 "scopes": ["fnds:getEvents", "fnds:getStats"]
               }
             ]
           },
-          "audience_service_ids": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"]
+          "audience_service_ids": ["event-ledger"]
         }
         """
       When I export the HTTP response JSON field "id" to environment variable "BDD_EL_READ_KEY_ID"
       # Delete the key when the scenario ends, even if it fails.
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       And I send a "DELETE" request to "http://api-keys.localhost:8080/v1/keys/${BDD_EL_READ_KEY_ID}" at scenario teardown expecting status 204
       Then the HTTP status should be 200
@@ -286,7 +286,7 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Content-Type" is "application/json"
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       When I send a "POST" request to "http://api-keys.localhost:8080/v1/keys" with body:
         """
@@ -296,22 +296,22 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
           "authorizations": {
             "policies": [
               {
-                "aud": "nvidia-event-ledger-ncp-service-id-ckozoh6f",
-                "auds": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"],
+                "aud": "event-ledger",
+                "auds": ["event-ledger"],
                 "product": "nv-cloud-functions",
                 "resources": [{"id": "*", "type": "account-functions"}],
                 "scopes": ["fnds:createEvent"]
               }
             ]
           },
-          "audience_service_ids": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"]
+          "audience_service_ids": ["event-ledger"]
         }
         """
       When I export the HTTP response JSON field "id" to environment variable "BDD_EL_WRITE_KEY_ID"
       # Delete the key when the scenario ends, even if it fails.
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       And I send a "DELETE" request to "http://api-keys.localhost:8080/v1/keys/${BDD_EL_WRITE_KEY_ID}" at scenario teardown expecting status 204
       Then the HTTP status should be 200
@@ -483,7 +483,7 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Content-Type" is "application/json"
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       When I send a "POST" request to "http://api-keys.localhost:8080/v1/keys" with body:
         """
@@ -493,22 +493,22 @@ Feature: Install a local single-cluster NVCF stack and check the event ledger
           "authorizations": {
             "policies": [
               {
-                "aud": "nvidia-event-ledger-ncp-service-id-ckozoh6f",
-                "auds": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"],
+                "aud": "event-ledger",
+                "auds": ["event-ledger"],
                 "product": "nv-cloud-functions",
                 "resources": [{"id": "*", "type": "account-functions"}],
                 "scopes": ["fnds:getEvents", "fnds:getStats"]
               }
             ]
           },
-          "audience_service_ids": ["nvidia-event-ledger-ncp-service-id-ckozoh6f"]
+          "audience_service_ids": ["event-ledger"]
         }
         """
       When I export the HTTP response JSON field "id" to environment variable "BDD_EL_READ_KEY_ID"
       # Delete the key when the scenario ends, even if it fails.
       Given the HTTP request header "Authorization" is the NVCF CLI admin token with prefix "Bearer "
       And the HTTP request header "Key-Issuer-Service" is "nvcf-api"
-      And the HTTP request header "Key-Issuer-Id" is "nvidia-event-ledger-ncp-service-id-ckozoh6f"
+      And the HTTP request header "Key-Issuer-Id" is "event-ledger"
       And the HTTP request header "Key-Owner-Id" is "svc@nvcf-api.local"
       And I send a "DELETE" request to "http://api-keys.localhost:8080/v1/keys/${BDD_EL_READ_KEY_ID}" at scenario teardown expecting status 204
       Then the HTTP status should be 200

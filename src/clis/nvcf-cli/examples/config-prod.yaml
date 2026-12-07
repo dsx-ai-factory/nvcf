@@ -72,7 +72,7 @@ NVCF_INVOKE_URL: "https://invocation.nvcf.nvidia.com"
 # ================================
 
 # Uncomment and configure if using cluster mode for API key generation
-# API_KEYS_SERVICE_ID: "nvidia-cloud-functions-ncp-service-id-aketm"
+# API_KEYS_SERVICE_ID: "cloud-functions"
 # API_KEYS_SERVICE_URL: "http://api-keys.api-keys.svc.cluster.local:8080"
 # API_KEYS_ADMIN_SERVICE_URL: "http://api-keys-admin.api-keys.svc.cluster.local:8080"
 # API_KEYS_ISSUER_SERVICE: "nvcf-api"

@@ -36,6 +36,12 @@ import (
 	"github.com/spf13/viper"
 )
 
+const (
+	defaultNVCFServiceID        = "cloud-functions"
+	defaultNVCTServiceID        = "cloud-tasks"
+	defaultEventLedgerServiceID = "event-ledger"
+)
+
 // getConfigValueWithDefault reads configuration value with proper priority order:
 // 1. Environment variable (highest priority - explicit user override)
 // 2. Config file via Viper (static configuration)
@@ -363,7 +369,7 @@ func runAPIKeyGenerate(cmd *cobra.Command, args []string) error {
 func generateAPIKey(config *client.Config, description string, expiresAt time.Time, customScopes []string) (string, error) {
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", "nvidia-cloud-functions-ncp-service-id-aketm"),
+		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", defaultNVCFServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       getConfigValueWithDefault("API_KEYS_OWNER_ID", "svc@nvcf-api.local"),
 		JWTToken:      config.Token,
@@ -377,7 +383,7 @@ func generateAPIKey(config *client.Config, description string, expiresAt time.Ti
 func generateNVCTAPIKey(config *client.Config, description string, expiresAt time.Time, customScopes []string) (string, error) {
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:      getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:       getConfigValueWithDefault("api_keys_nvct_service_id", "nvidia-cloud-tasks-ncp-service-id-nvcttasks"),
+		ServiceID:       getConfigValueWithDefault("api_keys_nvct_service_id", defaultNVCTServiceID),
 		IssuerService:   getConfigValueWithDefault("api_keys_nvct_issuer_service", "nvct-api"),
 		OwnerID:         getConfigValueWithDefault("api_keys_nvct_owner_id", "svc@nvct-api.local"),
 		JWTToken:        config.Token,
@@ -395,7 +401,7 @@ func generateNVCTAPIKey(config *client.Config, description string, expiresAt tim
 func generateEventLedgerAPIKey(config *client.Config, description string, expiresAt time.Time, customScopes []string) (string, error) {
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", "nvidia-event-ledger-ncp-service-id-ckozoh6f"),
+		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", defaultEventLedgerServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       getConfigValueWithDefault("API_KEYS_OWNER_ID", "svc@nvcf-api.local"),
 		JWTToken:      config.Token,
@@ -415,7 +421,7 @@ func nvcfAPIKeysConfig(config *client.Config, ownerOverride string) *apikeys.Con
 	}
 	return &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", "nvidia-cloud-functions-ncp-service-id-aketm"),
+		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", defaultNVCFServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       owner,
 		JWTToken:      config.Token,
@@ -435,7 +441,7 @@ func nvctAPIKeysConfig(config *client.Config, ownerOverride string) *apikeys.Con
 	}
 	return &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("api_keys_nvct_service_id", "nvidia-cloud-tasks-ncp-service-id-nvcttasks"),
+		ServiceID:     getConfigValueWithDefault("api_keys_nvct_service_id", defaultNVCTServiceID),
 		IssuerService: getConfigValueWithDefault("api_keys_nvct_issuer_service", "nvct-api"),
 		OwnerID:       owner,
 		JWTToken:      config.Token,
@@ -453,7 +459,7 @@ func eventLedgerAPIKeysConfig(config *client.Config, ownerOverride string) *apik
 	}
 	return &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", "nvidia-event-ledger-ncp-service-id-ckozoh6f"),
+		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", defaultEventLedgerServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       owner,
 		JWTToken:      config.Token,
@@ -490,7 +496,7 @@ func validateAPIKey(config *client.Config, apiKey string) error {
 	ctx := context.Background()
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", "nvidia-cloud-functions-ncp-service-id-aketm"),
+		ServiceID:     getConfigValueWithDefault("API_KEYS_SERVICE_ID", defaultNVCFServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       getConfigValueWithDefault("API_KEYS_OWNER_ID", "svc@nvcf-api.local"),
 		JWTToken:      config.Token,
@@ -513,7 +519,7 @@ func validateNVCTAPIKey(config *client.Config, apiKey string) error {
 	ctx := context.Background()
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("api_keys_nvct_service_id", "nvidia-cloud-tasks-ncp-service-id-nvcttasks"),
+		ServiceID:     getConfigValueWithDefault("api_keys_nvct_service_id", defaultNVCTServiceID),
 		IssuerService: getConfigValueWithDefault("api_keys_nvct_issuer_service", "nvct-api"),
 		OwnerID:       getConfigValueWithDefault("api_keys_nvct_owner_id", "svc@nvct-api.local"),
 		JWTToken:      config.Token,
@@ -537,7 +543,7 @@ func validateEventLedgerAPIKey(config *client.Config, apiKey string) error {
 	ctx := context.Background()
 	apiKeysConfig := &apikeys.Config{
 		ServiceURL:    getConfigValueWithDefault("api_keys_service_url", "https://api-keys.nvcf.nvidia.com"),
-		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", "nvidia-event-ledger-ncp-service-id-ckozoh6f"),
+		ServiceID:     getConfigValueWithDefault("api_keys_event_ledger_service_id", defaultEventLedgerServiceID),
 		IssuerService: getConfigValueWithDefault("API_KEYS_ISSUER_SERVICE", "nvcf-api"),
 		OwnerID:       getConfigValueWithDefault("API_KEYS_OWNER_ID", "svc@nvcf-api.local"),
 		JWTToken:      config.Token,

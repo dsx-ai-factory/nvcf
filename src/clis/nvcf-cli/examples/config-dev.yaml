@@ -55,7 +55,7 @@ NVCF_CLUSTER_ACCOUNT: "nvcf-dev"
 # API Keys Service Configuration (Development)
 # ================================
 
-API_KEYS_SERVICE_ID: "nvidia-cloud-functions-ncp-service-id-aketm"
+API_KEYS_SERVICE_ID: "cloud-functions"
 API_KEYS_SERVICE_URL: "http://api-keys.api-keys.svc.cluster.local:8080"
 # Optional dedicated endpoint for admin token generation (falls back to API_KEYS_SERVICE_URL)
 # API_KEYS_ADMIN_SERVICE_URL: "http://api-keys-admin.api-keys.svc.cluster.local:8080"
