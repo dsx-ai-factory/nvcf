@@ -133,11 +133,13 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 					return "llm-api-gateway.upstream." + upstreamName
 				}),
 			)},
-			// Fail instead of returning the 3xx (http.ErrUseLastResponse):
-			// Proxy relays response headers, so a returned redirect would
-			// hand its Location to the caller. See also do.
+			// Second layer behind rejectRedirectTransport. Fail instead of
+			// returning the 3xx (http.ErrUseLastResponse): Proxy relays
+			// response headers, so a returned redirect would hand its
+			// Location to the caller. net/http always sets req.Response to
+			// the redirect here. See also do.
 			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
-				return redirectStatusError(req.Response)
+				return redirectStatusError(req.Response.StatusCode)
 			},
 		},
 		requestTimeout:          cfg.RequestTimeout,
@@ -164,7 +166,7 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 	}
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 		_ = resp.Body.Close()
-		return nil, redirectStatusError(resp)
+		return nil, redirectStatusError(resp.StatusCode)
 	}
 	return resp, nil
 }
@@ -184,17 +186,14 @@ func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, e
 	}
 	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
 		_ = resp.Body.Close()
-		return nil, redirectStatusError(resp)
+		return nil, redirectStatusError(resp.StatusCode)
 	}
 	return resp, nil
 }
 
 // redirectStatusError reports a redirect by status only, never by Location.
-func redirectStatusError(resp *http.Response) error {
-	if resp == nil {
-		return errStargateRedirect
-	}
-	return fmt.Errorf("%w: status %d", errStargateRedirect, resp.StatusCode)
+func redirectStatusError(status int) error {
+	return fmt.Errorf("%w: status %d", errStargateRedirect, status)
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving

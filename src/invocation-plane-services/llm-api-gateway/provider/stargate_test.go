@@ -1729,3 +1729,118 @@ func TestStargateProviderRedirectErrorsOmitTheLocation(t *testing.T) {
 		})
 	}
 }
+
+// stargateProviderWithoutRedirectTransport returns a provider whose client
+// lacks rejectRedirectTransport, so 3xx responses reach CheckRedirect and the
+// status check in do, the second layer.
+func stargateProviderWithoutRedirectTransport(t *testing.T, stargateURL string) *StargateProvider {
+	t.Helper()
+	provider, err := NewStargateProvider(config.StargateConfig{URL: stargateURL})
+	require.NoError(t, err)
+	wrapped, ok := provider.client.Transport.(rejectRedirectTransport)
+	require.True(t, ok, "the client must wrap its transport in rejectRedirectTransport")
+	provider.client.Transport = wrapped.next
+	return provider
+}
+
+func TestStargateProviderCheckRedirectRefusesRedirectWithoutTransport(t *testing.T) {
+	t.Parallel()
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.Header().Set(headerContentType, contentTypeSSE)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(target.Close)
+	targetURL, err := url.Parse(target.URL)
+	require.NoError(t, err)
+	// Built from parts so no literal user:password@host sits in the source
+	// for a secret scanner to report.
+	location := "http://" + "redirect-user" + ":" + "redirect-secret" + "@" + targetURL.Host +
+		"/elsewhere?token=redirect-token"
+	stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(stargate.Close)
+
+	// Complete sends a replayable body, so net/http would follow the 307
+	// and calls CheckRedirect first.
+	provider := stargateProviderWithoutRedirectTransport(t, stargate.URL)
+	_, err = provider.Complete(context.Background(), &requestctx.RequestContext{RequestID: "req-check-redirect"},
+		&NormalizedRequest{ChatRequest: &models.ChatCompletionRequest{
+			Model: "redirect-model",
+			Messages: &[]models.ChatMessage{
+				{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent("hi")},
+			},
+		}})
+
+	require.ErrorIs(t, err, errStargateRedirect)
+	require.Contains(t, err.Error(), "status 307")
+	// do unwraps the *url.Error, which names the redirect target.
+	var urlErr *url.Error
+	require.False(t, errors.As(err, &urlErr), "the error must not be a *url.Error naming the Location")
+	for _, leaked := range []string{"redirect-user", "redirect-secret", "redirect-token", "/elsewhere"} {
+		require.NotContains(t, err.Error(), leaked)
+	}
+	require.Zero(t, targetHits.Load(), "CheckRedirect must stop the client from following the redirect")
+}
+
+func TestStargateProviderDoRejectsRedirectStatusWithoutTransport(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status   int
+		location string
+		method   string
+		body     io.ReadCloser
+	}{
+		// net/http returns a 307 unfollowed when the body cannot be replayed.
+		"307 with a body that cannot be replayed": {
+			status:   http.StatusTemporaryRedirect,
+			location: "/elsewhere",
+			method:   http.MethodPost,
+			body:     io.NopCloser(strings.NewReader(`{"input":"hi"}`)),
+		},
+		// net/http returns any 3xx without a Location unfollowed.
+		"302 without Location": {
+			status: http.StatusFound,
+			method: http.MethodGet,
+		},
+		"304": {
+			status: http.StatusNotModified,
+			method: http.MethodGet,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var stargateHits atomic.Int32
+			stargate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stargateHits.Add(1) > 1 {
+					t.Errorf("unexpected follow-up request to %s", r.URL.Path)
+				}
+				if tc.location != "" {
+					w.Header().Set("Location", tc.location)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(stargate.Close)
+
+			provider := stargateProviderWithoutRedirectTransport(t, stargate.URL)
+			response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{}, &ProxyRequest{
+				Method: tc.method,
+				Path:   "/v1/embeddings",
+				Body:   tc.body,
+			})
+			if response != nil {
+				_ = response.Body.Close()
+			}
+			require.ErrorIs(t, err, errStargateRedirect)
+			require.Contains(t, err.Error(), fmt.Sprintf("status %d", tc.status))
+			require.Nil(t, response, "Proxy must not relay a 3xx to the caller")
+			require.Equal(t, int32(1), stargateHits.Load())
+		})
+	}
+}
