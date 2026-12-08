@@ -1429,5 +1429,12 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 		// without a capture, held for it.
 		return nscapture.Record{}, false, nil
 	}
+	if n.c.boundToEndedNamespace(ctx, cm.Data) {
+		// Bound to a namespace that has ended, and captured again by this
+		// build (boundToEndedNamespace): admitted as a namespace without a
+		// capture, held for it, so the recapture never freezes a
+		// namespace that already serves.
+		return nscapture.Record{}, false, nil
+	}
 	return rec, true, nil
 }

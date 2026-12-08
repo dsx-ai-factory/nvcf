@@ -1359,7 +1359,32 @@ func (c *criuAutoRestorer) groupRecaptures(ctx context.Context, data map[string]
 	if criuGroupRecaptures(data, time.Now(), c.a.currentBundle()) {
 		return true
 	}
+	if c.boundToEndedNamespace(ctx, data) {
+		return true
+	}
 	return c.verifyEnded(ctx, data) && criuGroupRecaptures(abandoned(data), time.Now(), c.a.currentBundle())
+}
+
+// boundToEndedNamespace reports a complete namespace capture bound to its
+// namespace (it restores only there) whose namespace has ended, recorded
+// by another agent build than this one. Nothing restores from it again:
+// every deployment runs in a new namespace. Under this build's rules the
+// configuration may no longer bind, so it is captured again, once per
+// agent build (the recapture records this build), within the older-rule
+// budget. A capture this build bound stays: capturing again would bind
+// again. Admission reads such a record as none (nsCapture.record), so the
+// new namespace is held for the capture like any namespace without one.
+func (c *criuAutoRestorer) boundToEndedNamespace(ctx context.Context, d map[string]string) bool {
+	bound := d["boundNamespace"]
+	// An unknown build on either side (a node whose bundle is not staged)
+	// is no other build: it would read every record as another's.
+	cur, rec := c.a.currentBundle(), d[groupAgentBundleKey]
+	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateComplete || bound == "" ||
+		cur == "" || rec == "" || rec == cur || !captureBudgetLeft(d, true) {
+		return false
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	return c.namespaceEnded(ctx, bound, started)
 }
 
 // goneOrDeleting reports a namespace read as ns, err that does not exist

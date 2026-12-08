@@ -454,3 +454,39 @@ func TestAbandonedVerify_StaleReadKeepsANewerVerify(t *testing.T) {
 		t.Fatalf("a stale read abandoned the newer verification: %v", d)
 	}
 }
+
+// A capture bound to a namespace that has ended, recorded by another
+// build, is captured again (boundToEndedNamespace). Admission must read it
+// as no capture, so the new namespace is held for that capture: otherwise
+// the namespace is admitted serving (nothing held) and the recapture
+// freezes a namespace NVCF already routes to. A capture this build bound
+// stays a capture: admitted without a hold, and its capture is not
+// attempted again.
+func TestBoundCaptureOfAnEndedNamespace_AdmissionHolds(t *testing.T) {
+	b := newAbandonBed(t, "GB300-bound-admit")
+	ctx := context.Background()
+	key := b.key()
+	started := time.Now().Add(-30 * time.Minute)
+	b.namespace(t, "sr-new", time.Now())
+	bound := func(bundle string) {
+		b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone",
+			"boundNamespace": "sr-gone", "captures": "1", "startedAt": rfc(started), groupAgentBundleKey: bundle})
+	}
+	labels := map[string]string{"function-version-id": b.fv}
+
+	bound("v-older")
+	if _, found, err := b.n.record(ctx, "sr-new", labels); found || err != nil {
+		t.Errorf("admission reads a bound capture of an ended namespace, to be captured again, as a capture (found %v, err %v): the new namespace would serve unheld", found, err)
+	}
+	if why, _, err := b.e.RecordBlocks(ctx, key, "sticky"); why != "" || err != nil {
+		t.Errorf("its capture is refused: %q, %v", why, err)
+	}
+
+	bound(b.c.a.currentBundle())
+	if _, found, err := b.n.record(ctx, "sr-new", labels); !found || err != nil {
+		t.Errorf("a capture this build bound is no longer read as a capture (found %v, err %v)", found, err)
+	}
+	if why, _, _ := b.e.RecordBlocks(ctx, key, "sticky"); why == "" {
+		t.Error("a capture this build bound is captured again: it would bind again")
+	}
+}
