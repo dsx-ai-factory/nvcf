@@ -117,3 +117,35 @@ func TestOlderRuleNamespaceRecordIsCapturedAgain(t *testing.T) {
 		t.Fatal("a complete v1 record is captured again")
 	}
 }
+
+// A namespace capture the earlier timing rule failed as an ordered start
+// (a pod replaced late read as one) is captured again once, under the
+// same bundle and even with its attempts spent; not past that one, and
+// not when the spec rule refused it (a refusal class).
+func TestTimingRuleOrderedStartIsCapturedAgainOnce(t *testing.T) {
+	rec := func(captures int, extra map[string]string) map[string]string {
+		d := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateFailed,
+			"captures": fmt.Sprint(captures), "orderedStart": "true", groupAgentBundleKey: "b",
+			"reason": "ordered-start: captured, no restore offered: pod d-1 was created after pod p-0 became Ready"}
+		for k, v := range extra {
+			d[k] = v
+		}
+		return d
+	}
+	now := time.Now()
+	if !criuGroupRecaptures(rec(1, nil), now, "b") {
+		t.Fatal("a timing-rule ordered start is not captured again under the same bundle")
+	}
+	if !criuGroupRecaptures(rec(criuGroupMaxCaptures, nil), now, "b") {
+		t.Fatal("a timing-rule ordered start whose attempts are spent is stuck")
+	}
+	if criuGroupRecaptures(rec(criuGroupMaxCaptures+1, nil), now, "b") {
+		t.Fatal("captured again past its one recapture outside the attempts")
+	}
+	if criuGroupRecaptures(rec(1, map[string]string{nsRefusalClassKey: string(nscapture.Structural)}), now, "b") {
+		t.Fatal("a spec-rule ordered-start refusal is captured again")
+	}
+	if criuGroupRecaptures(rec(1, map[string]string{"orderedStart": ""}), now, "b") {
+		t.Fatal("any failed capture is captured again under the same bundle")
+	}
+}

@@ -58,6 +58,12 @@ type RestoreDriver struct {
 	// otherwise.
 	Report      func(waiting string, advanced bool)
 	ReportEvery time.Duration
+	// Unfilled, when set, is told once per session, by the driver that
+	// ended it cold, that not every slot got a running placeholder within
+	// the session's wait (ExpiredWhy): a placeholder that never came,
+	// whatever kept it away (a controller that never creates it, a pod
+	// that never schedules).
+	Unfilled func(ctx context.Context, ns string, rec Record, why string)
 }
 
 // Drive runs namespace ns's restore from rec. It is run by the agent of
@@ -162,6 +168,9 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		}
 		if why := d.Sessions.ExpiredWhy(sess); why != "" {
 			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, "not every slot had a running placeholder: "+withWaiting(why, on)); done {
+				if err == nil && out == OutcomeCold && d.Unfilled != nil {
+					d.Unfilled(context.WithoutCancel(ctx), ns, rec, detail)
+				}
 				return out, detail, err
 			}
 			continue

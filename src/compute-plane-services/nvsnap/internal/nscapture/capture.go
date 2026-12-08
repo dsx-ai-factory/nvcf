@@ -86,6 +86,12 @@ type CaptureEngine interface {
 	// first recording the deletion d on their namespace's session
 	// (Sessions.MembersDeleted).
 	DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod)
+	// EndCapture ends record key, claimed at started, restore-failed with
+	// why when it is still this capture's and capturing or verifying: no
+	// restore will verify it, and a verifying record with no session
+	// would block the configuration's later captures. It is captured
+	// again within its attempts. A failure is logged.
+	EndCapture(ctx context.Context, key, started, why string)
 	// ReleaseEdge lets the edge pods serve; never one marked as being
 	// captured (MarkCapturing), read fresh: its capture unmarks it first.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
@@ -501,9 +507,13 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, failure)
 	var notRestored string
+	// endRecord: the record may stand verifying (a commit that failed
+	// after its write landed, or one with no session), which nothing
+	// else would end.
+	endRecord := false
 	switch {
 	case err != nil:
-		notRestored = "the capture could not be recorded: " + err.Error()
+		notRestored, endRecord = "the capture could not be recorded: "+err.Error(), true
 	case !written:
 		notRestored = "another capture took the record over"
 	case failure != nil:
@@ -511,10 +521,13 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	default:
 		// Before the delete: the replacements are admitted against it.
 		if err := c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key); err != nil {
-			notRestored = "the capture could not open the restore session: " + err.Error()
+			notRestored, endRecord = "the capture could not open the restore session: "+err.Error(), true
 		}
 	}
 	if notRestored != "" {
+		if endRecord {
+			c.Engine.EndCapture(context.WithoutCancel(ctx), key, started, notRestored)
+		}
 		return c.captureNotRestored(ctx, res, plan, notRestored)
 	}
 	// Dumped without leave-running, the members are stopped for good:

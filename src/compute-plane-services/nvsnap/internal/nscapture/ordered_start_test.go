@@ -223,17 +223,31 @@ func TestCaptureOrderedStartRefusedBeforeTheFreeze(t *testing.T) {
 
 // A capture found not to be restored only once its members were dumped
 // does not delete them: the edge is released, and their controllers do
-// not replace them.
+// not replace them. A record it leaves verifying with no session (the
+// session could not open, or the commit failed after its write landed)
+// is ended restore-failed, so it blocks no later capture; one it never
+// wrote, or another capture's, is left alone.
+//
+// "not restorable by its own namespace" drives the Record.Restorable
+// guard: the agent's Checkpoint refuses an empty checkpoint ID before
+// this point, so no production path reaches it today. The guard keeps a
+// future reason Restorable gains from deleting members for a record
+// nothing restores.
 func TestCaptureNotRestoredAfterTheDumpDeletesNoMember(t *testing.T) {
-	for name, set := range map[string]func(e *fakeEngine){
-		"the record cannot be written":      func(e *fakeEngine) { e.commitErr = errors.New("conflict") },
-		"another capture took the record":   func(e *fakeEngine) { e.notWritten = true },
-		"the restore session cannot open":   func(e *fakeEngine) { e.resetErr = errors.New("boom") },
-		"a member's dump has no checkpoint": func(e *fakeEngine) { e.noCheckpoint = map[string]bool{"worker-1": true} },
+	for _, tc := range []struct {
+		name  string
+		set   func(e *fakeEngine)
+		state string // the record's state after the attempt; "" for none
+	}{
+		{"the record cannot be written", func(e *fakeEngine) { e.commitErr = errors.New("conflict") }, ""},
+		{"the commit failed after its write landed", func(e *fakeEngine) { e.commitErr, e.commitLanded = errors.New("timeout"), true }, StateRestoreFailed},
+		{"another capture took the record", func(e *fakeEngine) { e.notWritten = true }, ""},
+		{"the restore session cannot open", func(e *fakeEngine) { e.resetErr = errors.New("boom") }, StateRestoreFailed},
+		{"not restorable by its own namespace", func(e *fakeEngine) { e.noCheckpoint = map[string]bool{"worker-1": true} }, StateFailed},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			b := newCaptureBed(t, shapes[0], "sr-a")
-			set(b.eng)
+			tc.set(b.eng)
 			res := b.cap.Attempt(context.Background(), "sr-a")
 			if res.Outcome != CaptureFailed || len(b.eng.checkpoints) != 1 {
 				t.Fatalf("%+v", res)
@@ -243,6 +257,9 @@ func TestCaptureNotRestoredAfterTheDumpDeletesNoMember(t *testing.T) {
 			}
 			if b.eng.unmarks == 0 || len(b.eng.released) == 0 {
 				t.Fatalf("the edge was not released: unmarks %d released %v", b.eng.unmarks, b.eng.released)
+			}
+			if rec, ok := b.eng.records[res.Key]; rec.State != tc.state || ok != (tc.state != "") {
+				t.Fatalf("record state %q (present %v), want %q", rec.State, ok, tc.state)
 			}
 		})
 	}

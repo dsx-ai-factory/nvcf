@@ -644,6 +644,26 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 	return written, err
 }
 
+func (e *nsEngine) EndCapture(ctx context.Context, key, started, why string) {
+	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		return endCapture(d, started, why)
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		e.log.WithError(err).WithField("record", key).Error("namespace capture: cannot end a capture that will not be restored; its record may block later captures")
+	}
+}
+
+// endCapture ends record d restore-failed with why when it is still the
+// capture claimed at started and capturing or verifying. A record of
+// another capture is left as it is.
+func endCapture(d map[string]string, started, why string) bool {
+	if d["startedAt"] != started || (d["state"] != criuGroupStateCapturing && d["state"] != criuGroupStateVerifying) {
+		return false
+	}
+	d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(why, groupReasonMax)
+	return true
+}
+
 func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nscapture.Refusal) error {
 	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
 	data := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateFailed,
@@ -877,6 +897,9 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 			}
 			return l.Items, nil
 		},
+		Unfilled: func(ctx context.Context, ns string, rec nscapture.Record, why string) {
+			n.unfilledElsewhere(ctx, key, ns, rec, why, log)
+		},
 		Report: func(waiting string, advanced bool) {
 			e := log.WithFields(logrus.Fields{"waitingOn": waiting, "advanced": advanced})
 			if waiting == "" {
@@ -897,6 +920,32 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		log.WithFields(fields).Warn("namespace restore: the namespace starts cold")
 		n.resolveColdVerify(ctx, key, leader.Namespace, log)
 	}
+}
+
+// unfilledElsewhere counts against record key a restore into namespace
+// ns, not the one captured (rec.Namespace), that ended cold because not
+// every slot got a running placeholder within its wait (why). A
+// controller there that is created, or creates its pod, only once another
+// pod is Ready (an ordered start the spec does not show) never fills its
+// slot, and each scale-up would wait RestoreWait before starting cold.
+// Counted as a failed restore (recordFailure), the capture is
+// restore-failed after criuGroupMaxRestoreFailures such restores in a
+// row, and its configuration is captured again within its attempts, never
+// past them. A restore into the captured namespace is the verify
+// restore's (resolveColdVerify), or one whose controllers already exist.
+func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec nscapture.Record, why string, log *logrus.Entry) {
+	if ns == rec.Namespace || rec.Namespace == "" {
+		return
+	}
+	cause := fmt.Errorf("a restore into namespace %s ended cold: %s", ns, why)
+	err := n.c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
+		return d["state"] == criuGroupStateComplete && recordFailure(d, d["checkpoint.0"], true, cause)
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		log.WithError(err).Warn("namespace restore: cannot count a restore that ended cold against the capture")
+		return
+	}
+	log.WithError(cause).Warn("namespace restore: counted against the capture; it is captured again after repeated failures")
 }
 
 // resolveColdVerify fails the capture of record key being verified in

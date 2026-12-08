@@ -60,6 +60,9 @@ type fakeEngine struct {
 	// taken over; resetErr fails ResetSession; noCheckpoint: pod names
 	// whose dump returns no checkpoint ID.
 	commitErr    error
+	commitLanded bool
+	// ended: the reasons EndCapture ended a record with.
+	ended        []string
 	notWritten   bool
 	resetErr     error
 	noCheckpoint map[string]bool
@@ -230,6 +233,9 @@ func (e *fakeEngine) CommitRecord(_ context.Context, key, started string, rec Re
 		return false, errors.New("not the claim")
 	}
 	if e.commitErr != nil {
+		if e.commitLanded {
+			e.records[key] = rec
+		}
 		return false, e.commitErr
 	}
 	if e.notWritten {
@@ -240,6 +246,16 @@ func (e *fakeEngine) CommitRecord(_ context.Context, key, started string, rec Re
 	}
 	e.records[key] = rec
 	return true, nil
+}
+
+func (e *fakeEngine) EndCapture(_ context.Context, key, started, why string) {
+	r, ok := e.records[key]
+	if started != "started-1" || !ok || (r.State != StateVerifying && r.State != StateCapturing) {
+		return
+	}
+	r.State = StateRestoreFailed
+	e.records[key] = r
+	e.ended = append(e.ended, why)
 }
 
 func (e *fakeEngine) RecordRefusal(_ context.Context, _, _ string, r *Refusal) error {

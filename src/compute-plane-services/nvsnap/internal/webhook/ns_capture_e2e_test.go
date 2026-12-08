@@ -74,6 +74,7 @@ func (e *e2eEngine) CommitRecord(_ context.Context, key, _ string, rec nscapture
 	e.b.records[key] = rec
 	return true, nil
 }
+func (e *e2eEngine) EndCapture(context.Context, string, string, string) {}
 func (e *e2eEngine) RecordRefusal(context.Context, string, string, *nscapture.Refusal) error {
 	return nil
 }

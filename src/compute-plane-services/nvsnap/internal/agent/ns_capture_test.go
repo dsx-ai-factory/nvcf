@@ -502,3 +502,93 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 		}
 	}
 }
+
+// A restore into another namespace that ends cold because a slot never got
+// a running placeholder (a controller there that waits for another pod's
+// readiness never creates it) is counted against the capture: after
+// criuGroupMaxRestoreFailures of them the capture is restore-failed, so
+// scale-ups stop waiting RestoreWait for a placeholder that never comes.
+// Counted once per session, and never for the captured namespace.
+func TestUnfilledRestoreElsewhereCountsAgainstTheCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name, ns  string
+		wantState string
+	}{
+		{"another namespace", "sr-new", criuGroupStateRestoreFailed},
+		{"the captured namespace", "sr-cap", criuGroupStateComplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tc.ns, Labels: map[string]string{"function-version-id": "fv-u"}}})
+			a := newTestAgent(t, t.TempDir())
+			a.kubeClient = kc
+			a.config.NodeName = "node-1"
+			n := a.namespaceCapture()
+			n.sessions.Config.RestoreWait = time.Nanosecond
+			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-u"})
+			key := nscapture.RecordKey(scope, 0)
+			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
+				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"},
+					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "1"}},
+				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
+			d := map[string]string{}
+			rec.Encode(d)
+			cms := kc.CoreV1().ConfigMaps(a.criuFailedNamespace())
+			if _, err := cms.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Name: criuGroupConfigMapName(key), Namespace: a.criuFailedNamespace()}, Data: d}, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			leader := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w-1", Namespace: tc.ns}}
+			state := func() map[string]string {
+				cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return cm.Data
+			}
+			for i := 0; i < criuGroupMaxRestoreFailures; i++ {
+				if err := n.sessions.Reset(ctx, tc.ns, key); err != nil {
+					t.Fatal(err)
+				}
+				n.drive(ctx, leader, key)
+				if s, _ := n.sessions.Get(ctx, tc.ns); s == nil || s.State != nscapture.SessionCold {
+					t.Fatalf("restore %d: session %+v", i, s)
+				}
+				if i == 0 {
+					before := state()[groupRestoreFailuresKey]
+					// Another driver finding the session cold counts nothing.
+					n.drive(ctx, leader, key)
+					if got := state()[groupRestoreFailuresKey]; got != before {
+						t.Fatalf("counted twice: %q then %q", before, got)
+					}
+				}
+			}
+			if got := state(); got["state"] != tc.wantState {
+				t.Fatalf("state %q, want %q: %v", got["state"], tc.wantState, got)
+			}
+		})
+	}
+}
+
+// endCapture ends only this capture's record (its claim), capturing or
+// verifying, restore-failed: captured again within its attempts.
+func TestEndCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, started string
+		ended                bool
+	}{
+		{"verifying, this claim", criuGroupStateVerifying, "s1", true},
+		{"capturing, this claim", criuGroupStateCapturing, "s1", true},
+		{"another claim", criuGroupStateVerifying, "s0", false},
+		{"complete", criuGroupStateComplete, "s1", false},
+		{"failed", criuGroupStateFailed, "s1", false},
+	} {
+		d := map[string]string{"state": tc.state, "startedAt": tc.started, "captures": "1"}
+		if got := endCapture(d, "s1", "no session"); got != tc.ended {
+			t.Errorf("%s: ended %v", tc.name, got)
+		}
+		if tc.ended && (d["state"] != criuGroupStateRestoreFailed || d["reason"] != "no session" || !criuGroupRecaptures(d, time.Now(), "b")) {
+			t.Errorf("%s: %v", tc.name, d)
+		}
+	}
+}

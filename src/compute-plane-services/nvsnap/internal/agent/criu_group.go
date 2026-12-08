@@ -1301,6 +1301,16 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 	n, _ := strconv.Atoi(data["captures"])
 	switch data["state"] {
 	case criuGroupStateFailed, criuGroupStateGPUShareFailed:
+		// A namespace capture failed as an ordered start under the
+		// earlier timing rule (pod creation times; a pod replaced late
+		// read as one) is captured again once, even with its attempts
+		// spent: the spec rule decides it now, before any freeze. The
+		// recapture replaces the record, which then carries no
+		// orderedStart key, so it is never recaptured on this ground
+		// again.
+		if n <= criuGroupMaxCaptures && orderedStartUnderTimingRule(data) {
+			return true
+		}
 		return n < criuGroupMaxCaptures && data[groupAgentBundleKey] != bundle
 	case criuGroupStateRestoreFailed:
 		return n < criuGroupMaxCaptures
@@ -1321,6 +1331,15 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		return n <= criuGroupMaxCaptures && nscapture.RecordedUnderOlderRule(data)
 	}
 	return false
+}
+
+// orderedStartUnderTimingRule reports v2 record data d that the timing
+// rule failed as an ordered start: committed failed with the record's
+// orderedStart key, which only that rule wrote. A refusal under the spec
+// rule (RecordRefusal) carries a refusal class and is not one.
+func orderedStartUnderTimingRule(d map[string]string) bool {
+	return d[nscapture.SchemaVersionKey] == nscapture.SchemaVersion && d["state"] == criuGroupStateFailed &&
+		d["orderedStart"] == "true" && d[nsRefusalClassKey] == ""
 }
 
 // groupRecaptures is criuGroupRecaptures with the one fact the record

@@ -399,13 +399,19 @@ Known misses:
   is Ready, by any other means (a custom operator, a Helm hook, a Job). At
   the verify restore its controllers already exist and create their pods
   at once. A restore into a new namespace waits for a placeholder that
-  never comes and ends cold after `restoreWait` (10 min).
+  never comes and ends cold after `restoreWait` (10 min). Such a restore
+  counts against the capture as a failed restore (`unfilledElsewhere`):
+  after 3 in a row the capture is `restore-failed`, and the configuration
+  is captured again within its attempts, never past them.
 - A Grove clique that starts after another (`startsAfter`) is not
   ordered: Grove creates its pods together and holds them in an init
   container that waits, and a placeholder skips an init that writes
   nothing read.
 - An `OrderedReady` StatefulSet whose application would start fine in any
   order is refused all the same: it serves cold, never wrongly restored.
+- A capture the earlier timing rule failed as an ordered start (its
+  record carries `orderedStart`) is captured again once, under the same
+  bundle and outside its attempts, and decided by the spec rule.
 
 ### No harm after the dump
 
@@ -419,7 +425,11 @@ another capture took it over, the record is not restorable by its own
 namespace, or the session cannot be opened) no member is deleted: the
 edge is unmarked and released, and each kubelet restarts the dumped
 containers in place, cold, on the nodes they ran on
-(`Capturer.captureNotRestored`). A checkpoint that fails after it stopped
+(`Capturer.captureNotRestored`). A record those paths may leave
+`verifying` with no session (the session could not open, or the commit
+failed after its write landed) is ended `restore-failed` under the same
+claim (`EndCapture`), so it does not block the configuration's later
+captures. A checkpoint that fails after it stopped
 the members still deletes them: some may be frozen, never resumed, and
 cannot serve again.
 
