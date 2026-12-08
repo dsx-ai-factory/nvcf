@@ -55,7 +55,7 @@ pub mod trigger;
 
 use crate::cache::ErofsCache;
 use crate::chainindex::ChainIndex;
-use crate::discovery::{Discovery, PeerInfo};
+use crate::discovery::{Advertiser, Discovery, PeerInfo};
 use crate::disk_pressure::DiskPressureConfig;
 use crate::erofs_budget::{self, erofs_on_disk};
 use crate::metrics::{BuildStop, CrioLookup, Metrics};
@@ -105,6 +105,8 @@ struct Ctx {
     erofs_dir: PathBuf,
     store: RoStore,
     discovery: Arc<dyn Discovery>,
+    /// Re-sends what this node serves, independent of build passes.
+    advertiser: Arc<Advertiser>,
     metrics: Arc<Metrics>,
     erofs_cache: Arc<ErofsCache>,
     /// Images CRI-O holds here, by image key.
@@ -155,6 +157,7 @@ pub async fn run(
         build_stop: Mutex::new(None),
         erofs_dir,
         store,
+        advertiser: Advertiser::spawn(discovery.clone()),
         discovery,
         metrics,
         erofs_cache,
@@ -546,11 +549,7 @@ async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
     let mut keys: Vec<String> = chains.into_iter().collect();
     keys.extend(images.keys().cloned());
     *ctx.local_images.lock().unwrap() = images;
-    if !keys.is_empty() {
-        if let Err(e) = ctx.discovery.register_chains(&keys).await {
-            warn!("crio: discovery register_chains: {}", e);
-        }
-    }
+    ctx.advertiser.set(keys);
 
     let c = ctx.clone();
     let held = build::held_chains(&scan);

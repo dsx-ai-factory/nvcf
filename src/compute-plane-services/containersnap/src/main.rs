@@ -474,7 +474,7 @@ async fn run_containerd_mode(
         },
         cap: args.erofs_cache_cap_bytes,
     };
-    let bg_discovery = discovery.clone();
+    let advertiser = discovery::Advertiser::spawn(discovery.clone());
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         let mut tick = 0u64;
@@ -535,20 +535,17 @@ async fn run_containerd_mode(
                 }
             }
 
-            // Publish every chain we can serve to the discovery DB so peers
-            // can find us. Idempotent (PUT-with-lease); safe to call every
-            // tick. Only chains with an erofs image on disk are served.
-            let served_ids: Vec<String> = bg_chain_index
-                .list_chains()
-                .into_iter()
-                .filter(|c| c.erofs)
-                .map(|c| c.id)
-                .collect();
-            if !served_ids.is_empty() {
-                if let Err(e) = bg_discovery.register_chains(&served_ids).await {
-                    warn!("discovery register_chains: {}", e);
-                }
-            }
+            // Advertise every chain we can serve (those with an erofs image
+            // on disk). The advertiser re-sends the set on its own schedule,
+            // so a long build pass does not let it lapse.
+            advertiser.set(
+                bg_chain_index
+                    .list_chains()
+                    .into_iter()
+                    .filter(|c| c.erofs)
+                    .map(|c| c.id)
+                    .collect(),
+            );
 
             startup::check_mount_health(&bg_data_root);
 

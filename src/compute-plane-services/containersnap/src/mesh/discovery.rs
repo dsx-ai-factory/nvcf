@@ -50,10 +50,9 @@ pub const REPLICATION_K: usize = 3;
 /// TTL the advertiser asks each tracker to hold the entry for.
 /// Should be a comfortable multiple of the heartbeat interval so
 /// transient packet loss between a single refresh and the next
-/// doesn't cause a chain to disappear from peer lists. The
-/// discovery trait's `heartbeat()` is called by the snapshotter on
-/// a 10s cadence (alongside etcd lease keepalive), and
-/// we want at least 3 missed beats before expiry.
+/// doesn't cause a chain to disappear from peer lists.
+/// `crate::discovery::Advertiser` re-sends every
+/// `ADVERTISE_INTERVAL` (15 s): three rounds per TTL.
 pub const ADVERTISEMENT_TTL: Duration = Duration::from_secs(45);
 
 /// Per-RPC deadline. Generous enough for a healthy LAN RTT (1ms)
@@ -413,10 +412,8 @@ impl Discovery for MeshDiscovery {
 
     async fn heartbeat(&self) -> Result<()> {
         // No-op for mesh: there's no central lease to renew.
-        // The snapshotter's outer 10s tick that historically
-        // refreshed etcd leases now does the analogous
-        // job via `register_chains(all_local_chains)` — each
-        // tracker's TTL gets bumped per re-advertisement.
+        // `crate::discovery::Advertiser` re-sends every served
+        // chain every 15 s, which bumps each tracker's TTL.
         Ok(())
     }
 }

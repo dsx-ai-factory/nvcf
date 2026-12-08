@@ -754,6 +754,62 @@ impl Discovery for EtcdDiscovery {
     }
 }
 
+/// How often [`Advertiser`] re-sends this node's advertisements: three
+/// times per mesh advertisement TTL (45 s), so one lost round does not drop
+/// a chain from peers' views.
+pub const ADVERTISE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Keeps this node's advertisements fresh, on its own schedule.
+///
+/// The build loops used to advertise only after each erofs build pass, and
+/// mkfs.erofs can take tens of seconds per large layer: a long pass let
+/// the advertisements lapse, and peers stopped finding this node. A build
+/// loop now hands its latest set to [`Advertiser::set`]; a separate task
+/// sends it at once and then every [`ADVERTISE_INTERVAL`], whatever the
+/// build loop is doing.
+pub struct Advertiser {
+    keys: std::sync::Mutex<Vec<String>>,
+    changed: tokio::sync::Notify,
+}
+
+impl Advertiser {
+    /// Start the advertising task.
+    pub fn spawn(discovery: Arc<dyn Discovery>) -> Arc<Self> {
+        Self::spawn_every(discovery, ADVERTISE_INTERVAL)
+    }
+
+    fn spawn_every(discovery: Arc<dyn Discovery>, every: std::time::Duration) -> Arc<Self> {
+        let me = Arc::new(Advertiser {
+            keys: std::sync::Mutex::new(Vec::new()),
+            changed: tokio::sync::Notify::new(),
+        });
+        let task = me.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {},
+                    _ = task.changed.notified() => {},
+                }
+                let keys = task.keys.lock().unwrap().clone();
+                if !keys.is_empty() {
+                    if let Err(e) = discovery.register_chains(&keys).await {
+                        tracing::warn!("discovery register_chains: {}", e);
+                    }
+                }
+            }
+        });
+        me
+    }
+
+    /// Replace the set to advertise, and advertise it now.
+    pub fn set(&self, keys: Vec<String>) {
+        *self.keys.lock().unwrap() = keys;
+        self.changed.notify_one();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,5 +981,67 @@ mod tests {
         let nodes = g.get("sha256:abc").expect("chain should still exist");
         assert_eq!(nodes.len(), 1);
         assert!(nodes.contains_key("10.0.0.3"));
+    }
+
+    /// Counts register_chains calls; everything else is a no-op.
+    #[derive(Default)]
+    struct Counting(std::sync::Mutex<Vec<Vec<String>>>);
+
+    #[async_trait::async_trait]
+    impl Discovery for Counting {
+        async fn register_chain(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn unregister_chain(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn register_chains(&self, ids: &[String]) -> Result<()> {
+            self.0.lock().unwrap().push(ids.to_vec());
+            Ok(())
+        }
+        async fn find_peers(&self, _: &str) -> Result<Vec<PeerInfo>> {
+            Ok(vec![])
+        }
+        async fn update_load(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        async fn heartbeat(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // The interval is shortened to 50 ms; the logic is the same at 15 s.
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn advertiser_refreshes_while_no_new_set_arrives() {
+        // A build pass that runs long hands over no new set; the
+        // advertisements must still be re-sent every interval.
+        let d = Arc::new(Counting::default());
+        let adv = Advertiser::spawn_every(d.clone(), EVERY);
+        adv.set(vec!["sha256:a".into()]);
+        tokio::time::sleep(EVERY * 10).await;
+        let calls = d.0.lock().unwrap().clone();
+        assert!(
+            calls.len() >= 5,
+            "only {} rounds in 10 intervals",
+            calls.len()
+        );
+        assert!(calls.iter().all(|c| c == &vec!["sha256:a".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn advertiser_sends_a_new_set_at_once_and_nothing_when_empty() {
+        let d = Arc::new(Counting::default());
+        let adv = Advertiser::spawn_every(d.clone(), std::time::Duration::from_secs(3600));
+        tokio::time::sleep(EVERY * 4).await;
+        assert!(d.0.lock().unwrap().is_empty(), "advertised an empty set");
+        adv.set(vec!["sha256:b".into()]);
+        tokio::time::sleep(EVERY).await;
+        // Sent on set(), not on the hour-long interval.
+        assert_eq!(
+            d.0.lock().unwrap().last(),
+            Some(&vec!["sha256:b".to_string()])
+        );
     }
 }
