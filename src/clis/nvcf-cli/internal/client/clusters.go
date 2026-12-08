@@ -56,7 +56,7 @@ type UpdateClusterJWKSRequest struct {
 
 const (
 	errFailedToSendRequest = "failed to send request: %w"
-	errICMSAPI              = "ICMS API error %d: %s"
+	errICMSAPI             = "ICMS API error %d: %s"
 )
 
 // RegisterCluster registers a new cluster with ICMS
@@ -126,8 +126,7 @@ type ICMSCluster struct {
 }
 
 // ListClusters lists clusters for an account via the ICMS endpoint
-// GET /v1/accounts/{ncaId}/clusters. This uses cluster-management auth,
-// unlike the NVCF API's ListClusterGroups which requires NVCF API auth.
+// GET /v1/accounts/{ncaId}/clusters. This uses cluster-management auth.
 func (c *Client) ListClusters(ctx context.Context, sisURL, ncaID string) ([]ICMSCluster, error) {
 	endpoint := fmt.Sprintf("/v1/accounts/%s/clusters", url.PathEscape(ncaID))
 
@@ -178,7 +177,53 @@ func (c *Client) DeleteCluster(ctx context.Context, sisURL, ncaID, clusterID str
 	return nil
 }
 
+// ListClusterGroups lists the account's cluster groups and their GPUs via the
+// ICMS endpoint GET /v1/si/accounts/{ncaId}/clusterGroups. bearer is sent as
+// the credential: an API key issued for the ICMS audience, or an admin token,
+// each with the cluster_listing scope. It is set on the request so the
+// client's own token selection cannot replace it with a function API key,
+// which ICMS rejects.
+func (c *Client) ListClusterGroups(ctx context.Context, sisURL, ncaID, bearer string) (*ClusterGroupsResponse, error) {
+	endpoint := fmt.Sprintf("/v1/si/accounts/%s/clusterGroups", url.PathEscape(ncaID))
+
+	req, err := c.newICMSRequest(ctx, http.MethodGet, sisURL, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf(errFailedToSendRequest, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response body: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf(errICMSAPI, resp.StatusCode, string(body))
+	}
+
+	var result ClusterGroupsResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("failed to decode response: %w (body: %s)", err, string(body))
+	}
+
+	return &result, nil
+}
+
 func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Response, error) {
+	req, err := c.newICMSRequest(ctx, method, sisURL, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	return c.httpClient.Do(req)
+}
+
+func (c *Client) newICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Request, error) {
 	var reqBody io.Reader
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
@@ -211,5 +256,5 @@ func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint s
 		req.Host = c.config.ICMSHost
 	}
 
-	return c.httpClient.Do(req)
+	return req, nil
 }

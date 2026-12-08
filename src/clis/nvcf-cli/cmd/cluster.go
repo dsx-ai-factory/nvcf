@@ -19,9 +19,12 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/logging"
 
 	"github.com/spf13/cobra"
 )
@@ -42,67 +45,111 @@ var clusterListCmd = &cobra.Command{
 	Use:          "list",
 	Short:        "List cluster groups",
 	SilenceUsage: true,
-	Long:         `List available cluster groups and their GPU resources.`,
-	RunE:         runClusterList,
+	Long: `List available cluster groups and their GPU resources from ICMS.
+
+The command calls ICMS GET /v1/si/accounts/{ncaId}/clusterGroups. It uses an
+ICMS API key when one is saved or set in NVCF_ICMS_API_KEY, and otherwise the
+admin token from "nvcf-cli init". A function API key is never sent to ICMS.
+
+Examples:
+  # List with the admin token
+  nvcf-cli init
+  nvcf-cli cluster list
+
+  # List with an ICMS API key
+  nvcf-cli api-key generate --for icms
+  nvcf-cli cluster list`,
+	RunE: runClusterList,
 }
 
 func init() {
 	// Cluster commands
 	rootCmd.AddCommand(clusterCmd)
 	clusterCmd.AddCommand(clusterListCmd)
+	clusterListCmd.Flags().String(clusterFlagNcaID, "nvcf-default", "NCA/tenant ID")
+	addClusterICMSURLFlags(clusterListCmd)
 	initClusterRegistrationCmds()
 	initClusterAgentCmds()
 }
 
+// clusterListCredential picks the credential ICMS accepts for cluster-group
+// listing: an ICMS-audience API key, then the admin token. A function API key
+// is never used because ICMS rejects keys issued for another audience.
+func clusterListCredential(config *client.Config) (bearer, source string, err error) {
+	if config.ICMSAPIKey != "" {
+		return config.ICMSAPIKey, "ICMS API key", nil
+	}
+	if config.Token != "" {
+		return config.Token, "admin token", nil
+	}
+	return "", "", fmt.Errorf("no credential for ICMS cluster listing: run 'nvcf-cli api-key generate --for icms' or 'nvcf-cli init'")
+}
+
 func runClusterList(cmd *cobra.Command, args []string) error {
-	config, err := client.LoadConfig()
+	ncaID, _ := cmd.Flags().GetString(clusterFlagNcaID)
+
+	config, err := client.LoadConfigWithoutAuth()
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		return fmt.Errorf(errFailedToLoadConfig, err)
+	}
+	bearer, source, err := clusterListCredential(config)
+	if err != nil {
+		return err
+	}
+	// An ICMS key alone sets no NVCF credential, and the client needs an auth
+	// type. The request carries its own credential either way.
+	if config.AuthType == "" {
+		config.AuthType = client.AuthTypeBearer
 	}
 
 	c, err := client.NewClient(config)
 	if err != nil {
-		return fmt.Errorf("failed to create client: %w", err)
+		return fmt.Errorf(errFailedToCreateClient, err)
 	}
 	defer c.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), config.DefaultTimeout)
 	defer cancel()
 
-	fmt.Println("Listing cluster groups...")
-	result, err := c.ListClusterGroups(ctx)
+	icmsURL := getICMSURL(cmd, config)
+	if config.Debug {
+		logging.Debug("Listing cluster groups from %s for account %s using the %s", icmsURL, ncaID, source)
+	}
+	result, err := c.ListClusterGroups(ctx, icmsURL, ncaID, bearer)
 	if err != nil {
-		return fmt.Errorf("failed to list cluster groups: %w", err)
+		return fmt.Errorf("failed to list cluster groups with the %s: %w", source, err)
 	}
 
+	if jsonOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
+	}
+
+	out := cmd.OutOrStdout()
 	if len(result.ClusterGroups) == 0 {
-		fmt.Println("No cluster groups found.")
+		fmt.Fprintln(out, "No cluster groups found.")
 		return nil
 	}
 
-	fmt.Printf("Found %d cluster groups:\n\n", len(result.ClusterGroups))
+	fmt.Fprintf(out, "Found %d cluster groups:\n\n", len(result.ClusterGroups))
 	for _, group := range result.ClusterGroups {
-		fmt.Printf("ID: %s\n", group.ID)
+		fmt.Fprintf(out, "ID: %s\n", group.ID)
 		if group.Name != "" {
-			fmt.Printf("Name: %s\n", group.Name)
+			fmt.Fprintf(out, "Name: %s\n", group.Name)
 		}
 		if group.NCAID != "" {
-			fmt.Printf("NCA ID: %s\n", group.NCAID)
+			fmt.Fprintf(out, "NCA ID: %s\n", group.NCAID)
 		}
 		if len(group.GPUs) > 0 {
-			fmt.Printf("Available GPUs: ")
-			for i, gpu := range group.GPUs {
-				if i > 0 {
-					fmt.Print(", ")
-				}
-				fmt.Print(gpu.Name)
+			names := make([]string, 0, len(group.GPUs))
+			for _, gpu := range group.GPUs {
+				names = append(names, gpu.Name)
 			}
-			fmt.Println()
+			fmt.Fprintf(out, "Available GPUs: %s\n", strings.Join(names, ", "))
 		}
 		if len(group.Clusters) > 0 {
-			fmt.Printf("Clusters: %d\n", len(group.Clusters))
+			fmt.Fprintf(out, "Clusters: %d\n", len(group.Clusters))
 		}
-		fmt.Println("---")
+		fmt.Fprintln(out, "---")
 	}
 
 	return nil

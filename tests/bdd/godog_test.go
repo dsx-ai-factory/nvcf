@@ -728,8 +728,8 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	decisionRoutes.attach(runner, suite.Config.RepoRoot)
 	requestBody := newVanityRequestBodyFake("", vanityShadow)
 	requestBody.attach(runner)
-	clusterGroups := &clusterGroupsHTTPFake{next: &icmsKeyHTTPFake{next: requestBody}, runner: runner}
-	suite.HTTP = clusterGroups
+	functionKeyProbe := &functionKeyHTTPFake{next: &icmsKeyHTTPFake{next: requestBody}, runner: runner}
+	suite.HTTP = functionKeyProbe
 	sc := steps.NewScenarioContext(suite)
 	featurePath := mustResolveFeaturePath(t, "single-cluster-helmfile.feature")
 	var out strings.Builder
@@ -784,7 +784,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		"--health-protocol GRPC --health-uri / --health-port 8001") {
 		t.Fatal("gRPC sample function was not configured with a gRPC health endpoint")
 	}
-	assertAPIKeyScenariosWiring(t, suite.Runner.(*fakeRunner).runs, clusterGroups)
+	assertAPIKeyScenariosWiring(t, suite.Runner.(*fakeRunner).runs, functionKeyProbe)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"function create --name bdd-helm-function",
 		"--helm-chart https://charts.example.test/inference-test.tgz",
@@ -4969,7 +4969,7 @@ func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 // assertAPIKeyScenariosWiring checks sample function keys, cluster-groups keys,
 // and init key retention. The second init must precede the list request,
 // and commands that print secrets must discard stdout.
-func assertAPIKeyScenariosWiring(t *testing.T, runs []string, clusterGroups *clusterGroupsHTTPFake) {
+func assertAPIKeyScenariosWiring(t *testing.T, runs []string, functionKeyProbe *functionKeyHTTPFake) {
 	t.Helper()
 	if !commandRanThatContainsAll(runs,
 		"api-key generate --for function",
@@ -4984,14 +4984,14 @@ func assertAPIKeyScenariosWiring(t *testing.T, runs []string, clusterGroups *clu
 	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-init-keeps-api-keys") {
 		t.Fatal("init key retention scenario did not generate its function API key")
 	}
-	if !clusterGroups.called {
-		t.Fatal("init key retention scenario did not list cluster groups with the saved function API key")
+	if !functionKeyProbe.called {
+		t.Fatal("init key retention scenario did not list functions with the saved function API key")
 	}
-	if !initRanAfter(clusterGroups.runsBeforeCall, "--description bdd-init-keeps-api-keys", "/usr/bin/nvcf-cli") {
-		t.Fatal("init key retention scenario must run init after generating its key and before listing cluster groups")
+	if !initRanAfter(functionKeyProbe.runsBeforeCall, "--description bdd-init-keeps-api-keys", "/usr/bin/nvcf-cli") {
+		t.Fatal("init key retention scenario must run init after generating its key and before listing functions")
 	}
-	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-cluster-groups", "--scopes list_cluster_groups") {
-		t.Fatal("cluster groups scenario did not generate its scoped function API key")
+	if !commandRanThatContainsAll(runs, "api-key generate --for icms", "--description bdd-cluster-groups") {
+		t.Fatal("cluster groups scenario did not generate its ICMS API key")
 	}
 	// init prints the admin token and api-key generate prints the key, so
 	// every such command must drop stdout to keep secrets out of the logs.
@@ -5003,18 +5003,18 @@ func assertAPIKeyScenariosWiring(t *testing.T, runs []string, clusterGroups *clu
 	}
 }
 
-// clusterGroupsHTTPFake answers the cluster group list for the seeded
-// function API key and passes every other request to next. It records the
-// commands that ran before the list request so the test can check ordering.
-type clusterGroupsHTTPFake struct {
+// functionKeyHTTPFake answers the function list for the seeded function API
+// key and passes every other request to next. It records the commands that ran
+// before the list request so the test can check ordering.
+type functionKeyHTTPFake struct {
 	next           harness.HTTPClient
 	runner         *fakeRunner
 	called         bool
 	runsBeforeCall []string
 }
 
-func (f *clusterGroupsHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
-	if method != http.MethodGet || rawURL != "http://api.localhost:8080/v2/nvcf/clusterGroups" {
+func (f *functionKeyHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if method != http.MethodGet || rawURL != "http://api.localhost:8080/v2/nvcf/functions" {
 		return f.next.Do(ctx, method, rawURL, headers, body)
 	}
 	if headers["Authorization"] != "Bearer wiring-function-api-key" {
@@ -5022,7 +5022,7 @@ func (f *clusterGroupsHTTPFake) Do(ctx context.Context, method, rawURL string, h
 	}
 	f.called = true
 	f.runsBeforeCall = append([]string(nil), f.runner.runs...)
-	return harness.HTTPResponse{Status: http.StatusOK, Body: `{"clusterGroups":[]}`}, nil
+	return harness.HTTPResponse{Status: http.StatusOK, Body: `{"functions":[]}`}, nil
 }
 
 // initRanAfter reports whether cli ran init, with the same --config, after the

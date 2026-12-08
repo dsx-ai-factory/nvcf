@@ -90,6 +90,10 @@ var defaultEventLedgerScopes = []string{
 	"fnds:getEvents",
 }
 
+var defaultICMSScopes = []string{
+	"cluster_listing",
+}
+
 // DefaultScopes returns the scopes used when an NVCF function API key is
 // generated without an explicit --scopes value.
 func DefaultScopes() []string {
@@ -106,6 +110,12 @@ func DefaultNVCTScopes() []string {
 // API key is generated without an explicit --scopes value.
 func DefaultEventLedgerScopes() []string {
 	return append([]string(nil), defaultEventLedgerScopes...)
+}
+
+// DefaultICMSScopes returns the scopes used when an ICMS API key is generated
+// without an explicit --scopes value.
+func DefaultICMSScopes() []string {
+	return append([]string(nil), defaultICMSScopes...)
 }
 
 // NewClient creates a new API Keys service client

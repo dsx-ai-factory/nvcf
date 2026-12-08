@@ -425,3 +425,72 @@ func TestDeleteCluster(t *testing.T) {
 		assert.NotEmpty(t, receivedHost)
 	})
 }
+
+func TestListClusterGroups(t *testing.T) {
+	const body = `{"clusterGroups":[{"id":"cg-1","name":"ncp-local","ncaId":"nca/one","gpus":[{"name":"H100"}],"clusters":[{"id":"cl-1","name":"ncp-local"}]}]}`
+
+	// The CLI's auth transports pick an NVCF credential per request. The ICMS
+	// call must keep the credential it was given, so a function API key is
+	// never sent to ICMS in its place.
+	for _, tc := range []struct {
+		name      string
+		transport func(base http.RoundTripper) http.RoundTripper
+	}{
+		{"no auth transport", func(base http.RoundTripper) http.RoundTripper { return base }},
+		{"multi-token transport", func(base http.RoundTripper) http.RoundTripper {
+			return newMultiTokenTransport("nvapi-function-key", "admin-token", base)
+		}},
+		{"single bearer transport", func(base http.RoundTripper) http.RoundTripper {
+			return &BearerTokenTransport{Token: "nvapi-function-key", Base: base}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/v1/si/accounts/nca%2Fone/clusterGroups", r.URL.EscapedPath())
+				assert.Equal(t, "Bearer nvapi-icms-key", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Accept"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+
+			c := newTestClient(&http.Client{Transport: tc.transport(server.Client().Transport)})
+			got, err := c.ListClusterGroups(context.Background(), server.URL, "nca/one", "nvapi-icms-key")
+			require.NoError(t, err)
+			require.Len(t, got.ClusterGroups, 1)
+			group := got.ClusterGroups[0]
+			assert.Equal(t, "cg-1", group.ID)
+			assert.Equal(t, "ncp-local", group.Name)
+			assert.Equal(t, []GPU{{Name: "H100"}}, group.GPUs)
+			assert.Equal(t, []Cluster{{ID: "cl-1", Name: "ncp-local"}}, group.Clusters)
+		})
+	}
+
+	t.Run("returns the ICMS status and body on error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"Access Denied"}`))
+		}))
+		defer server.Close()
+
+		c := newTestClient(server.Client())
+		got, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "admin-token")
+		assert.Nil(t, got)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ICMS API error 403")
+		assert.Contains(t, err.Error(), "Access Denied")
+	})
+
+	t.Run("reports malformed JSON", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`not-json`))
+		}))
+		defer server.Close()
+
+		c := newTestClient(server.Client())
+		_, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "admin-token")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to decode response")
+	})
+}

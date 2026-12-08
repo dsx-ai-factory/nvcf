@@ -101,6 +101,7 @@ nvcf-cli self-hosted uninstall --no-apply --compute-plane --cluster-name=ncp-loc
 |---|---|---|
 | `NVCF_TOKEN` | Admin JWT | `function create` / `deploy` / `update` / `delete`, cluster management (`cluster register`/`list-registered`/`rotate`/`delete`, `self-hosted` ops). Required for admin commands; preferred for the rest. |
 | `NVCF_API_KEY` | `nvapi-...` API key | `function invoke` / `list` / `get`, queue details. Falls back to `NVCF_TOKEN` when unset. |
+| `NVCF_ICMS_API_KEY` | `nvapi-...` ICMS-audience key | `cluster list`. From `api-key generate --for icms`. Falls back to `NVCF_TOKEN` when unset. |
 
 Token generation flow:
 
