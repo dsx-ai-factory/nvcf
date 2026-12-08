@@ -27,7 +27,10 @@ import (
 	"sync/atomic"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	cmnotel "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/otel"
 	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	otelattr "go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -43,6 +46,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
+	nvcaopotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/otel"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
@@ -61,7 +65,9 @@ const maxListedWorkloads = 3
 // The check repeats the agent's dynamic GPU discovery from the rendered agent
 // configuration and the current nodes. agentEnvOverrides are the environment
 // overrides the agent Deployment applies. When it cannot evaluate the
-// configuration the way the agent would, it allows the rollout.
+// configuration the way the agent would, it allows the rollout. The exception
+// is a pod list that fails for good: the check then runs on the nodes alone,
+// without the DaemonSet storage the agent subtracts.
 func (bc *BackendK8sCache) validateInfraOverheadForActiveInstances(
 	ctx context.Context,
 	agentEnvOverrides map[string]string,
@@ -171,8 +177,12 @@ func (bc *BackendK8sCache) instanceTypesRemovedByOverhead(
 		log.WithError(err).Warn("Skipping the instance type overhead check: normalize the cluster provider")
 		return nil, nil
 	}
-	nodes, err := bc.clients.K8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{
-		LabelSelector: nodefeatures.NodeLabelSelector(fetcher),
+	var nodes *corev1.NodeList
+	err = bc.listForOverheadCheck(ctx, cfg, "ListNodes", func(ctx context.Context) (err error) {
+		nodes, err = bc.clients.K8s.CoreV1().Nodes().List(ctx, metav1.ListOptions{
+			LabelSelector: nodefeatures.NodeLabelSelector(fetcher),
+		})
+		return err
 	})
 	if err != nil {
 		return nil, skipOrRetryOverheadCheck(ctx, "list nodes", err)
@@ -200,8 +210,16 @@ func (bc *BackendK8sCache) instanceTypesRemovedByOverhead(
 	}
 	// The agent subtracts DaemonSet pod storage from its instance types under this flag.
 	if fetcher.IsFeatureFlagEnabled(featureflag.InfraResourceOverhead) {
-		if opts.PodLister, err = bc.listPodsForOverheadCheck(ctx); err != nil {
-			return nil, skipOrRetryOverheadCheck(ctx, "list pods", err)
+		podLister, listErr := bc.listPodsForOverheadCheck(ctx, cfg)
+		switch {
+		case listErr == nil:
+			opts.PodLister = podLister
+		case k8sutil.IsTransientK8sError(listErr):
+			return nil, skipOrRetryOverheadCheck(ctx, "list pods", listErr)
+		default:
+			// Retrying cannot fix this error. The nodes are known, so the check goes on
+			// without the DaemonSet storage and still rejects what the nodes alone show.
+			log.WithError(listErr).Warn("Checking the instance type overhead without DaemonSet storage: list pods")
 		}
 	}
 	nfc := nodefeatures.NewDynamicClient(nil, listersv1.NewNodeLister(indexer), provider, opts)
@@ -218,8 +236,15 @@ func (bc *BackendK8sCache) instanceTypesRemovedByOverhead(
 // listPodsForOverheadCheck lists the pods of the cluster once and returns a
 // lister over them, the operator's stand-in for the agent's cluster-wide pod
 // informer. Discovery reads the DaemonSet pods bound to the GPU nodes from it.
-func (bc *BackendK8sCache) listPodsForOverheadCheck(ctx context.Context) (listersv1.PodLister, error) {
-	pods, err := bc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+func (bc *BackendK8sCache) listPodsForOverheadCheck(
+	ctx context.Context,
+	cfg nvcaconfig.Config,
+) (listersv1.PodLister, error) {
+	var pods *corev1.PodList
+	err := bc.listForOverheadCheck(ctx, cfg, "ListPods", func(ctx context.Context) (err error) {
+		pods, err = bc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +256,24 @@ func (bc *BackendK8sCache) listPodsForOverheadCheck(ctx context.Context) (lister
 		}
 	}
 	return listersv1.NewPodLister(indexer), nil
+}
+
+// listForOverheadCheck runs list, one Kubernetes list call of the check, in a
+// child span, so a trace shows the latency and the failure of the call apart
+// from the rest of the sync. The span names the cluster of cfg and records the
+// error of list. It carries nothing of the listed objects.
+func (bc *BackendK8sCache) listForOverheadCheck(
+	ctx context.Context,
+	cfg nvcaconfig.Config,
+	name string,
+	list func(ctx context.Context) error,
+) error {
+	return cmnotel.InvokeWithSpan(ctx, bc.tracer, "nvca-operator.BackendK8sCache.OverheadCheck."+name, list,
+		oteltrace.WithSpanKind(oteltrace.SpanKindClient),
+		oteltrace.WithAttributes(
+			otelattr.String(nvcaopotel.NVCAClusterNameAttributeKey, cfg.Cluster.Name),
+			otelattr.String(nvcaopotel.NVCAClusterGroupAttributeKey, cfg.Cluster.GroupName),
+		))
 }
 
 // activeWorkloadsByInstanceType returns, for each instance type with instances

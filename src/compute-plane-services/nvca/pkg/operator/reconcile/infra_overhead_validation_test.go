@@ -29,6 +29,10 @@ import (
 	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -244,7 +248,7 @@ func TestValidateInfraOverheadForActiveInstances(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := newTestContext()
-			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+			bc := &BackendK8sCache{tracer: nvcaopotel.NewTracer(), clients: &kubeclients.KubeClients{
 				K8s:           fakek8sclient.NewSimpleClientset(overheadTestGPUNode("gpu-node-1")),
 				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme(), overheadTestObjects(t, tt.requests...)...),
 			}}
@@ -289,7 +293,7 @@ func TestValidateInfraOverheadForActiveInstances_ListErrors(t *testing.T) {
 			dynamicClient := fakedynamic.NewSimpleDynamicClient(newTestScheme())
 			dynamicClient.PrependReactor("list", "icmsrequests",
 				func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tt.listErr })
-			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+			bc := &BackendK8sCache{tracer: nvcaopotel.NewTracer(), clients: &kubeclients.KubeClients{
 				K8s:           fakek8sclient.NewSimpleClientset(overheadTestGPUNode("gpu-node-1")),
 				DynamicClient: dynamicClient,
 			}}
@@ -668,7 +672,7 @@ func TestValidateInfraOverheadForActiveInstances_DaemonSetStorage(t *testing.T) 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := newTestContext()
-			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+			bc := &BackendK8sCache{tracer: nvcaopotel.NewTracer(), clients: &kubeclients.KubeClients{
 				K8s:           fakek8sclient.NewSimpleClientset(tt.objects...),
 				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme(), overheadTestObjects(t, active)...),
 			}}
@@ -687,26 +691,40 @@ func TestValidateInfraOverheadForActiveInstances_DaemonSetStorage(t *testing.T) 
 	}
 }
 
-// A failed pod list decides the result of the check. The overhead alone uses up
-// the node's storage, so a check that went on without the pods would reject the
-// rollout, and neither case passes unless the pod list error is what decides.
+// A pod list that fails with a transient error retries the check. Any other
+// failure leaves the check without the DaemonSet storage, as it was before the
+// agent subtracted it: a conflict that the nodes alone establish still rejects
+// the rollout, and a rollout that the nodes allow goes on.
 func TestValidateInfraOverheadForActiveInstances_PodListErrors(t *testing.T) {
-	cfg := overheadTestStorageConfig("100Gi", featureflag.EnforceContainerFunctionResourceLimits.Key)
+	enforce := featureflag.EnforceContainerFunctionResourceLimits.Key
 	podsGR := corev1.Resource("pods")
+	forbidden := k8serrors.NewForbidden(podsGR, "", fmt.Errorf("denied"))
 
 	tests := []struct {
 		name      string
+		storage   string
 		listErr   error
 		wantRetry bool
+		wantError []string
 	}{
 		{
 			name:      "transient errors retry the check",
+			storage:   "100Gi",
 			listErr:   k8serrors.NewServerTimeout(podsGR, "list", 1),
 			wantRetry: true,
 		},
 		{
-			name:    "other errors allow the rollout",
-			listErr: k8serrors.NewForbidden(podsGR, "", fmt.Errorf("denied")),
+			name:    "other errors keep a conflict that the nodes alone establish",
+			storage: "100Gi",
+			listErr: forbidden,
+			wantError: []string{
+				"NCP.GPU.A100_1x (ephemeral-storage 100Gi before overhead; active instances: function fn-sr-1 version v1 (1))",
+			},
+		},
+		{
+			name:    "other errors allow a rollout that the nodes alone allow",
+			storage: "10Gi",
+			listErr: forbidden,
 		},
 	}
 
@@ -716,21 +734,106 @@ func TestValidateInfraOverheadForActiveInstances_PodListErrors(t *testing.T) {
 			k8sClient := fakek8sclient.NewSimpleClientset(overheadTestGPUNode("gpu-node-1"))
 			k8sClient.PrependReactor("list", "pods",
 				func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tt.listErr })
-			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+			bc := &BackendK8sCache{tracer: nvcaopotel.NewTracer(), clients: &kubeclients.KubeClients{
 				K8s: k8sClient,
 				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme(), overheadTestObjects(t,
 					overheadTestICMSRequest("sr-1", overheadTestInstanceType, nvcav2beta1.ICMSRequestStatusCompleted,
 						string(nvcatypes.ICMSInstanceRunning)))...),
 			}}
 
-			err := bc.validateInfraOverheadForActiveInstances(ctx, nil, overheadTestAgentConfigCM(t, cfg))
-			if !tt.wantRetry {
+			err := bc.validateInfraOverheadForActiveInstances(ctx, nil,
+				overheadTestAgentConfigCM(t, overheadTestStorageConfig(tt.storage, enforce)))
+			switch {
+			case tt.wantRetry:
+				require.Error(t, err)
+				assert.False(t, isInvalidAgentConfigError(err))
+				assert.True(t, k8serrors.IsServerTimeout(err))
+				assert.ErrorContains(t, err, "list pods")
+			case len(tt.wantError) != 0:
+				require.Error(t, err)
+				assert.True(t, isInvalidAgentConfigError(err))
+				for _, want := range tt.wantError {
+					assert.ErrorContains(t, err, want)
+				}
+			default:
 				require.NoError(t, err)
-				return
 			}
-			require.Error(t, err)
-			assert.False(t, isInvalidAgentConfigError(err))
-			assert.ErrorContains(t, err, "list pods")
+		})
+	}
+}
+
+// The node list and the pod list of the check each run in a child span of the
+// sync, so a trace shows their latency and their failure apart from the rest
+// of the rollout. The spans name the cluster and carry nothing of what they list.
+func TestValidateInfraOverheadForActiveInstances_ListSpans(t *testing.T) {
+	const (
+		nodeSpan = "nvca-operator.BackendK8sCache.OverheadCheck.ListNodes"
+		podSpan  = "nvca-operator.BackendK8sCache.OverheadCheck.ListPods"
+	)
+	cfg := overheadTestStorageConfig("10Gi", featureflag.EnforceContainerFunctionResourceLimits.Key)
+	cfg.Cluster.Name = "test-cluster"
+	cfg.Cluster.GroupName = "test-group"
+	podsGR := corev1.Resource("pods")
+
+	tests := []struct {
+		name       string
+		podListErr error
+		wantStatus otelcodes.Code
+	}{
+		{name: "both lists succeed", wantStatus: otelcodes.Ok},
+		{
+			name:       "a failed pod list is recorded on its span",
+			podListErr: k8serrors.NewForbidden(podsGR, "", fmt.Errorf("denied")),
+			wantStatus: otelcodes.Error,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			tracer := provider.Tracer("test")
+			k8sClient := fakek8sclient.NewSimpleClientset(
+				overheadTestGPUNode("gpu-node-1"), overheadTestDaemonSetPod("ds-secret-name", "gpu-node-1", "10Gi"))
+			if tt.podListErr != nil {
+				k8sClient.PrependReactor("list", "pods",
+					func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tt.podListErr })
+			}
+			bc := &BackendK8sCache{tracer: tracer, clients: &kubeclients.KubeClients{
+				K8s:           k8sClient,
+				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme()),
+			}}
+
+			ctx, parent := tracer.Start(newTestContext(), "sync")
+			require.NoError(t, bc.validateInfraOverheadForActiveInstances(ctx, nil, overheadTestAgentConfigCM(t, cfg)))
+			parent.End()
+
+			spans := map[string]sdktrace.ReadOnlySpan{}
+			for _, span := range recorder.Ended() {
+				spans[span.Name()] = span
+			}
+			require.Contains(t, spans, nodeSpan)
+			require.Contains(t, spans, podSpan)
+			assert.Equal(t, otelcodes.Ok, spans[nodeSpan].Status().Code)
+			assert.Equal(t, tt.wantStatus, spans[podSpan].Status().Code)
+			if tt.podListErr != nil {
+				assert.Contains(t, spans[podSpan].Status().Description, "denied")
+			}
+			for _, name := range []string{nodeSpan, podSpan} {
+				span := spans[name]
+				assert.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID(), name)
+				assert.Equal(t, oteltrace.SpanKindClient, span.SpanKind(), name)
+				attrs := map[string]string{}
+				for _, kv := range span.Attributes() {
+					attrs[string(kv.Key)] = kv.Value.Emit()
+				}
+				assert.Equal(t, "test-cluster", attrs[nvcaopotel.NVCAClusterNameAttributeKey], name)
+				assert.Equal(t, "test-group", attrs[nvcaopotel.NVCAClusterGroupAttributeKey], name)
+				for key, value := range attrs {
+					assert.NotContains(t, value, "ds-secret-name", "%s attribute %s", name, key)
+					assert.NotContains(t, value, "gpu-node-1", "%s attribute %s", name, key)
+				}
+			}
 		})
 	}
 }
