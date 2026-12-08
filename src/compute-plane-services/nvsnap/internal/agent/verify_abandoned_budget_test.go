@@ -860,3 +860,110 @@ func TestOlderRuleRecapture_ExpiredHoldsEndTheHolds(t *testing.T) {
 		})
 	}
 }
+
+// In worker hold mode the edge's gate expiring is not the end of the
+// capture: the workers stay held (renewed up to nsWorkerHoldLimit), and a
+// slow cold start can still be decided and captured. So the gate's
+// expiry does not count toward spending the rule recapture while a worker
+// hold is live; the worker hold lapsing undecided does, once per
+// namespace. An unstamped lapse never counts.
+func TestOlderRuleRecapture_WorkerModeCountsTheLapseNotTheGate(t *testing.T) {
+	b := newAbandonBed(t, "GB300-worker-lapse")
+	ctx := context.Background()
+	key := b.key()
+	b.c.a.nsCapture = b.n
+	b.c.a.nsCaptureOnce.Do(func() {})
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
+	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
+	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0"
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	pods := b.c.a.kubeClient.CoreV1()
+	// A held worker-mode edge: its gate past captureHoldLimit, its worker
+	// hold live (renewed), stamped when stamp.
+	worker := func(ns, stamp string) {
+		b.namespace(t, ns, time.Now())
+		b.n.next.Store(ns, time.Now().Add(time.Hour)) // no attempt runs
+		p := held(stsRank("engine-0", "0", "1", types.UID("sts-"+ns), false), time.Now().Add(-captureHoldLimit-time.Minute))
+		p.Namespace, p.UID = ns, types.UID(ns+"-engine-0")
+		p.CreationTimestamp = metav1.NewTime(time.Now().Add(-captureHoldLimit - 10*time.Minute))
+		p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i-" + ns}}
+		p.Annotations[nscapture.HoldAnnotation] = nscapture.FormatHold(time.Now().Add(nscapture.HoldLease))
+		if stamp != "" {
+			p.Annotations[nscapture.HeldForRuleAnnotation] = stamp
+		}
+		createPods(t, b.c.a.kubeClient, p)
+	}
+	consider := func(ns string) {
+		cur, err := pods.Pods(ns).Get(ctx, "engine-0", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.c.considerNamespace(ctx, cur)
+	}
+	// lapse makes ns's worker hold lapse undecided: past nsWorkerHoldLimit,
+	// its deadline passed and nothing cleared it.
+	lapse := func(ns string) {
+		cur, err := pods.Pods(ns).Get(ctx, "engine-0", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur.CreationTimestamp = metav1.NewTime(time.Now().Add(-nsWorkerHoldLimit - time.Minute))
+		cur.Annotations[nscapture.HoldAnnotation] = nscapture.FormatHold(time.Now().Add(-time.Minute))
+		if _, err := pods.Pods(ns).Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counted := func() string { return b.get(t, key)[nscapture.RuleRecaptureRefusalsKey] }
+
+	for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
+		ns := "sr-w" + strconv.Itoa(i)
+		worker(ns, nscapture.RecordRule)
+		consider(ns)
+		if cur, _ := pods.Pods(ns).Get(ctx, "engine-0", metav1.GetOptions{}); !capturehold.Settled(cur) {
+			t.Fatalf("%s: the expired gate was not released", ns)
+		}
+		if c := counted(); c != "" {
+			t.Fatalf("%s: the edge gate's expiry counted with its worker hold live: %q", ns, c)
+		}
+	}
+	if !nscapture.RuleRecaptureDue(b.get(t, key)) {
+		t.Fatal("gate expiries with live worker holds spent the recapture")
+	}
+
+	// An unstamped worker hold lapsing never counts.
+	worker("sr-u", "")
+	lapse("sr-u")
+	consider("sr-u")
+	if c := counted(); c != "" {
+		t.Fatalf("an unstamped lapse counted: %q", c)
+	}
+
+	// The stamped worker holds lapse undecided: each namespace counts
+	// once, however often it is seen, and the last spends it.
+	for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
+		ns := "sr-w" + strconv.Itoa(i)
+		lapse(ns)
+		consider(ns)
+		consider(ns)
+		if i < nscapture.MaxRuleRecaptureRefusals-1 && !strings.HasSuffix(counted(), ns) {
+			t.Fatalf("%s: its lapsed worker hold did not count: %q", ns, counted())
+		}
+	}
+	d := b.get(t, key)
+	if nscapture.RuleRecaptureDue(d) || d["state"] != criuGroupStateComplete {
+		t.Fatalf("three lapsed stamped worker holds did not spend the recapture: %v", d)
+	}
+	ev := ""
+	for e := event(b.c.a.events.(*k8sevents.FakeRecorder)); e != ""; e = event(b.c.a.events.(*k8sevents.FakeRecorder)) {
+		if strings.Contains(e, eventRuleRecaptureSpent) {
+			ev = e
+		}
+	}
+	if ev == "" {
+		t.Fatal("no spent event")
+	}
+}

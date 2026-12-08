@@ -112,6 +112,9 @@ type nsCapture struct {
 	// deferred: namespace -> the reason its last attempt was deferred for,
 	// so that a deferral is logged at Info once per reason.
 	deferred sync.Map
+	// lapsed: pod UID -> its lapsed worker hold was counted toward
+	// spending a rule recapture (considerWorkerHoldLapse).
+	lapsed sync.Map
 }
 
 // seenAt is nscapture.Capturer.Seen over n.seen.
@@ -182,9 +185,11 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 		return false
 	}
 	if pod.DeletionTimestamp != nil {
+		n.lapsed.Delete(pod.UID)
 		return true
 	}
 	n.renewWorkerHold(ctx, pod)
+	n.considerWorkerHoldLapse(ctx, pod)
 	if n.cfg.Exclude.Excluded(pod) {
 		// A platform worker pod (a Helm function's utils) is not captured,
 		// but the attempt it triggers decides its hold too.
@@ -203,39 +208,100 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 // longer than any capture takes. The capture releases the edge it decides
 // on; this covers a capture that never decides (its leader's agent gone).
 // A pod admission held for a due rule recapture (stamped for the current
-// RecordRule) gets no refusal then, so its expiry counts as a transient
-// one (expiredRuleRecaptureHold): otherwise, when no instance is decided,
-// the recapture stays due and every scale-up waits out the hold limit.
+// RecordRule) gets no refusal then, so in edge hold mode its expiry counts
+// as a transient one (countExpiredHold): otherwise, when no instance is
+// decided, the recapture stays due and every scale-up waits out the hold
+// limit. In worker hold mode the gate's expiry is not the capture's end
+// (the workers stay held and it may still be decided), so the worker
+// hold lapsing counts instead (considerWorkerHoldLapse).
 func (n *nsCapture) considerHold(ctx context.Context, pod *corev1.Pod) {
 	if capturehold.Held(pod) && holdExpired(pod) {
 		n.c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
-		n.expiredRuleRecaptureHold(ctx, pod)
+		if nscapture.AdmissionOf(pod.Namespace, []corev1.Pod{*pod}).HeldForRule != nscapture.RecordRule {
+			return
+		}
+		live, err := n.workerHoldLive(ctx, pod.Namespace)
+		if err != nil {
+			n.a.log.WithError(err).WithField("namespace", pod.Namespace).Warn("namespace capture: cannot read whether the namespace's workers are held; its expired edge hold is not counted toward spending the rule recapture")
+			return
+		}
+		if !live {
+			n.countExpiredHold(ctx, pod, "held longer than any capture takes")
+		}
 	}
 }
 
-// expiredRuleRecaptureHold counts pod's expired hold toward spending its
-// record's rule recapture when admission stamped it for the current
-// RecordRule (nsEngine.RefusedBeforeClaim: each namespace once, the
-// spent metric and event). The record is the one admission read: the
-// namespace's scope under the cluster's driver, which is ambiguous with
-// several driver majors (admission holds nothing for a recapture then).
-func (n *nsCapture) expiredRuleRecaptureHold(ctx context.Context, pod *corev1.Pod) {
-	a := nscapture.AdmissionOf(pod.Namespace, []corev1.Pod{*pod})
-	if a.HeldForRule != nscapture.RecordRule {
+// workerHoldLive reports whether a live pod of namespace ns carries a
+// worker hold not past its deadline: the namespace is in worker hold mode
+// and may still be decided (an edge-mode fallback clears the worker holds).
+func (n *nsCapture) workerHoldLive(ctx context.Context, ns string) (bool, error) {
+	pods, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	now := time.Now()
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp != nil || nscapture.Terminal(p) {
+			continue
+		}
+		if dl, ok := nscapture.HoldDeadline(p); ok && now.Before(dl) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// considerWorkerHoldLapse counts pod's worker hold toward spending its
+// record's rule recapture when it lapsed undecided (countExpiredHold):
+// past nsWorkerHoldLimit, so no longer renewed, its deadline passed, and
+// no decision cleared it. Each pod is counted once by this agent (lapsed);
+// the record counts each namespace once.
+func (n *nsCapture) considerWorkerHoldLapse(ctx context.Context, pod *corev1.Pod) {
+	if _, ok := pod.Annotations[nscapture.HoldAnnotation]; !ok || time.Since(pod.CreationTimestamp.Time) <= nsWorkerHoldLimit {
 		return
 	}
+	if dl, ok := nscapture.HoldDeadline(pod); ok && time.Now().Before(dl) {
+		return
+	}
+	if nscapture.AdmissionOf(pod.Namespace, []corev1.Pod{*pod}).HeldForRule != nscapture.RecordRule {
+		return
+	}
+	if _, done := n.lapsed.LoadOrStore(pod.UID, struct{}{}); done {
+		return
+	}
+	if !n.countExpiredHold(ctx, pod, "its worker hold lapsed undecided") {
+		n.lapsed.Delete(pod.UID) // tried again on the pod's next event
+	}
+}
+
+// countExpiredHold counts pod's expired hold, pod stamped for the current
+// RecordRule, as a transient refusal of its namespace toward spending its
+// record's rule recapture (nsEngine.RefusedBeforeClaim: each namespace
+// once, the spent metric and event). The record is the one admission
+// read: the namespace's scope under the cluster's driver, which is
+// ambiguous with several driver majors (admission holds nothing for a
+// recapture then). It reports whether it is done: false to try again.
+func (n *nsCapture) countExpiredHold(ctx context.Context, pod *corev1.Pod, detail string) bool {
+	log := n.a.log.WithField("namespace", pod.Namespace)
 	labels, err := n.a.namespaceLabels(ctx, pod.Namespace)
+	if err != nil {
+		log.WithError(err).Warn("namespace capture: cannot read the namespace's labels; its expired hold is not counted toward spending the rule recapture")
+		return false
+	}
 	scope, ok := n.cfg.Scope(labels)
 	drivers := n.a.clusterDriver(ctx)
-	if err != nil || !ok || len(drivers.Majors) > 1 {
-		return
+	if !ok || len(drivers.Majors) > 1 {
+		return true
 	}
-	log := n.a.log.WithField("namespace", pod.Namespace)
 	e := &nsEngine{n: n, log: log, containers: map[string]string{}}
-	r := &nscapture.Refusal{Reason: nscapture.ReasonHoldExpired, Detail: "held longer than any capture takes"}
+	r := &nscapture.Refusal{Reason: nscapture.ReasonHoldExpired, Detail: detail}
+	a := nscapture.AdmissionOf(pod.Namespace, []corev1.Pod{*pod})
 	if err := e.RefusedBeforeClaim(ctx, nscapture.RecordKey(scope, drivers.Major()), a, r); err != nil {
-		log.WithError(err).Warn("namespace capture: cannot count an expired hold toward spending the rule recapture; this namespace goes uncounted")
+		log.WithError(err).Warn("namespace capture: cannot count an expired hold toward spending the rule recapture")
+		return false
 	}
+	return true
 }
 
 // attemptEvery bounds how often one namespace is read for an attempt.
