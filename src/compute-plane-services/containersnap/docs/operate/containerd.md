@@ -67,7 +67,8 @@ need them; running containers keep their snapshots.
 
 The installer logs which it found: `containerd runs with containersnap`,
 or `install staged: containerd uses containersnap from its next start`.
-On a node:
+`containersnap_containerd_switch_pending` is 1 on a node that has not
+switched yet ([observe.md](observe.md#has-the-node-switched)). On a node:
 
 ```bash
 ctr plugins ls | grep containersnap        # listed, "ok": in effect

@@ -11,6 +11,7 @@ cluster. Every name below is exported by `src/metrics.rs`.
 **Contents**
 
 - [Scrape](#scrape)
+- [Has the node switched?](#has-the-node-switched)
 - [Is it adopting?](#is-it-adopting)
 - [Is wait-or-pull engaging?](#is-wait-or-pull-engaging)
 - [Is mesh discovery healthy?](#is-mesh-discovery-healthy)
@@ -41,6 +42,22 @@ helm upgrade containersnap deploy/helm/containersnap -n containersnap --reuse-va
 Targets have `job="containersnapd"` and `instance` set to the node name.
 Without the operator, scrape every node's address at port 9880 with a
 `kubernetes_sd_configs` role `node` job.
+
+## Has the node switched?
+
+Install and revert take effect when containerd next starts
+([containerd.md](containerd.md#when-it-takes-effect)).
+
+| Metric | Meaning |
+|---|---|
+| `containersnap_containerd_switch_pending` | 1: installed, and containerd has not started with containersnap yet. |
+| `containersnap_containerd_revert_pending` | 1: reverted, and containerd has not started without containersnap yet. |
+
+Nodes still waiting for a containerd start:
+
+```promql
+sum(containersnap_containerd_switch_pending)
+```
 
 ## Is it adopting?
 

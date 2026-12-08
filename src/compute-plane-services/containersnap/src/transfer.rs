@@ -156,6 +156,10 @@ fn collect_gauges(
         chain_index_entries: chain_count,
         erofs_files,
         erofs_bytes,
+        containerd_switch_pending: std::path::Path::new(crate::metrics::CONTAINERD_SWITCH_MARKER)
+            .exists() as u64,
+        containerd_revert_pending: std::path::Path::new(crate::metrics::CONTAINERD_REVERT_MARKER)
+            .exists() as u64,
     }
 }
 

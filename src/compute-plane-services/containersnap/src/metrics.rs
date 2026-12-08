@@ -1035,6 +1035,20 @@ impl Metrics {
             "Total bytes of .erofs files on disk.",
             gauges.erofs_bytes,
         );
+        line(
+            &mut out,
+            "containersnap_containerd_switch_pending",
+            "gauge",
+            "1 while containerd has not yet started with containersnap since install; it switches at its next start (reboot, upgrade).",
+            gauges.containerd_switch_pending,
+        );
+        line(
+            &mut out,
+            "containersnap_containerd_revert_pending",
+            "gauge",
+            "1 while a revert waits for containerd's next start to drop containersnap.",
+            gauges.containerd_revert_pending,
+        );
 
         // Mesh gauges. Frozen at zero until the gossip loop runs;
         // last-known values are preserved across a mesh shutdown.
@@ -1213,7 +1227,17 @@ pub struct Gauges {
     pub chain_index_entries: u64,
     pub erofs_files: u64,
     pub erofs_bytes: u64,
+    /// 1 while /etc/containerd/containersnap-drop-pending exists: installed,
+    /// waiting for containerd's next start to switch to containersnap.
+    pub containerd_switch_pending: u64,
+    /// 1 while /etc/containerd/containersnap-revert-pending exists: reverted,
+    /// waiting for containerd's next start to drop containersnap.
+    pub containerd_revert_pending: u64,
 }
+
+/// Where the installer's markers live (deploy/installer/containersnap-activate.sh).
+pub const CONTAINERD_SWITCH_MARKER: &str = "/etc/containerd/containersnap-drop-pending";
+pub const CONTAINERD_REVERT_MARKER: &str = "/etc/containerd/containersnap-revert-pending";
 
 fn line(out: &mut String, name: &str, kind: &str, help: &str, value: u64) {
     use std::fmt::Write;
@@ -1258,6 +1282,8 @@ mod tests {
             chain_index_entries: 27,
             erofs_files: 27,
             erofs_bytes: 1_234_567_890,
+            containerd_switch_pending: 1,
+            containerd_revert_pending: 0,
         };
 
         let out = m.render(&gauges);
@@ -1304,6 +1330,9 @@ mod tests {
             "containersnap_chain_index_entries",
             "containersnap_erofs_files",
             "containersnap_erofs_bytes",
+            "containersnap_containerd_switch_pending",
+            "containersnap_containerd_revert_pending",
+            "containersnap_mesh_evicted_total",
         ] {
             assert!(
                 out.contains(&format!("# TYPE {} ", name)),
@@ -1328,6 +1357,8 @@ mod tests {
         assert!(out.contains("containersnap_p2p_bytes_in_total 1024\n"));
         assert!(out.contains("containersnap_reconcile_heals_total 3\n"));
         assert!(out.contains("containersnap_erofs_bytes 1234567890\n"));
+        assert!(out.contains("containersnap_containerd_switch_pending 1\n"));
+        assert!(out.contains("containersnap_containerd_revert_pending 0\n"));
         assert!(out.contains("containersnap_mesh_gossip_ticks_total 1\n"));
         assert!(out.contains("containersnap_mesh_marked_dead_total 2\n"));
         assert!(out.contains("containersnap_mesh_members_alive 4\n"));
