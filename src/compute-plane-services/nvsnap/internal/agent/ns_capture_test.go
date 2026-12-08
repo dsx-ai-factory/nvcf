@@ -754,3 +754,40 @@ func TestNamespaceCaptureOlderRuleFingerprintsAreCapturedAgain(t *testing.T) {
 		t.Fatalf("the current-rule capture is not found: %v %v", ok, err)
 	}
 }
+
+// A verify restore whose capture's slots carry fingerprints of an older
+// rule (its pods admitted by an agent of another build) ends cold because
+// no slot can match, which says nothing of the capture: it is abandoned
+// and its attempt given back, so even a last attempt is captured again.
+// A capture of the current rule whose verify restore ends cold fails, as
+// before.
+func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
+	started := time.Now().Add(-time.Hour)
+	verifying := func(fp string) map[string]string {
+		return map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
+			"sourceNamespace": "sr-a", "namespace": "sr-a", "startedAt": started.UTC().Format(time.RFC3339),
+			"captures": strconv.Itoa(criuGroupMaxCaptures), "size": "1", "slot.0": "apps/StatefulSet/w/" + fp + "/0",
+			"checkpoint.0": "ck-0", "node.0": "n0"}
+	}
+	sess := &nscapture.Session{Namespace: "sr-a", Record: "k", State: nscapture.SessionCold, CreatedAt: time.Now(),
+		Reason: "pod w-0: no slot of the capture matches apps/StatefulSet/w/n1-0a/0"}
+
+	d := verifying("01b2b0956e538ebe")
+	if !coldVerifyFailed(d, "k", sess) {
+		t.Fatal("the record is left verifying")
+	}
+	if d["state"] != criuGroupStateAbandoned || !strings.Contains(d["reason"], "older rule") {
+		t.Fatalf("state %s reason %q: want abandoned for the older rule", d["state"], d["reason"])
+	}
+	if !captureBudgetLeft(d, false) || !criuGroupRecaptures(d, time.Now(), "any") {
+		t.Fatalf("its last attempt was spent: %v", d)
+	}
+
+	d = verifying(nscapture.FingerprintRule + "-0a")
+	if !coldVerifyFailed(d, "k", sess) || d["state"] != criuGroupStateRestoreFailed || d[groupAbandonedCapturesKey] != "" {
+		t.Fatalf("a current-rule capture's cold verify: %v", d)
+	}
+	if criuGroupRecaptures(d, time.Now(), "any") {
+		t.Fatal("a failed last attempt is captured again")
+	}
+}

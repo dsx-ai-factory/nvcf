@@ -189,12 +189,16 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns, started s
 // abandonReason is the reason recorded for the abandoned capture d of
 // namespace ns: what happens to its configuration next.
 func abandonReason(ns string, d map[string]string) string {
-	next := "the configuration's next deployment captures it again"
+	return fmt.Sprintf("abandoned: namespace %s ended before a restore of this capture served; %s", ns, abandonNext(d))
+}
+
+// abandonNext says what follows an abandoned capture of record d.
+func abandonNext(d map[string]string) string {
 	if !captureBudgetLeft(d, false) {
-		next = fmt.Sprintf("the configuration is out of capture attempts (%d failed or %d abandoned) and starts cold until this record is retired, %d days after its last use",
+		return fmt.Sprintf("the configuration is out of capture attempts (%d failed or %d abandoned) and starts cold until this record is retired, %d days after its last use",
 			criuGroupMaxCaptures, criuGroupMaxAbandoned, int(idleRecordAge/(24*time.Hour)))
 	}
-	return fmt.Sprintf("abandoned: namespace %s ended before a restore of this capture served; %s", ns, next)
+	return "the configuration's next deployment captures it again"
 }
 
 // observeAbandoned records a capture abandoned before its verification:

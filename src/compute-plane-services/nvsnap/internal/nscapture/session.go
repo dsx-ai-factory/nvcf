@@ -501,7 +501,18 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		}
 	}
 	if len(candidates) == 0 {
-		return flip(fmt.Sprintf("pod %s: no slot of the capture matches %s", podName(pod), slot))
+		why := fmt.Sprintf("pod %s: no slot of the capture matches %s", podName(pod), slot)
+		if rec.HasOlderRuleSlot() {
+			// Admission reads such a capture as none while it may be
+			// captured again (the agent's record lookup): one served here
+			// is out of recapture attempts, or is being verified.
+			next := "its recapture budget is spent, so it is not captured again until the record is retired"
+			if rec.State == StateVerifying {
+				next = "its verification ends here, and it is captured again"
+			}
+			why += fmt.Sprintf(": the capture was recorded under an older slot fingerprint rule (now %s), which no pod admitted now matches; %s", FingerprintRule, next)
+		}
+		return flip(why)
 	}
 	held := heldSlots(live, rec.Key)
 	claimed := -1

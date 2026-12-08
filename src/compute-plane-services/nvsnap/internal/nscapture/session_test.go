@@ -531,3 +531,38 @@ func TestRestoringSessionBound(t *testing.T) {
 		t.Fatal("no decision time, created 71 min ago: not expired")
 	}
 }
+
+// A capture recorded under an older slot fingerprint rule matches no pod
+// admitted now. Admission is served one only when it is not captured
+// again: the cold reason says so, not only that no slot matches.
+func TestAdmitSaysWhenTheCaptureIsOfAnOlderFingerprintRule(t *testing.T) {
+	for _, tc := range []struct{ state, want string }{
+		{StateComplete, "its recapture budget is spent"},
+		{StateVerifying, "its verification ends here"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			b := newSessionBed(t, shapes[0])
+			b.rec.State = tc.state
+			for i := range b.rec.Slots {
+				b.rec.Slots[i].Fingerprint = strings.TrimPrefix(b.rec.Slots[i].Fingerprint, FingerprintRule+"-")
+			}
+			a, err := b.s.Admit(context.Background(), submitted(shapes[0].pods("sr-new", "9")[0], "sr-new"), b.rec, nil)
+			if err != nil || a.Restore {
+				t.Fatalf("%+v %v", a, err)
+			}
+			if !strings.Contains(a.Reason, "no slot of the capture matches") || !strings.Contains(a.Reason, "older slot fingerprint rule") || !strings.Contains(a.Reason, tc.want) {
+				t.Fatalf("reason %q", a.Reason)
+			}
+			if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionCold || s.Reason != a.Reason {
+				t.Fatalf("session %+v", s)
+			}
+		})
+	}
+	// A capture of the current rule that matches no pod says only that.
+	b := newSessionBed(t, shapes[0])
+	p := submitted(shapes[0].pods("sr-new", "9")[0], "sr-new")
+	p.Spec.Containers[0].Image = "registry.example/engine:9.9"
+	if a, _ := b.s.Admit(context.Background(), p, b.rec, nil); a.Restore || strings.Contains(a.Reason, "older") || !strings.Contains(a.Reason, "no slot") {
+		t.Fatalf("%+v", a)
+	}
+}

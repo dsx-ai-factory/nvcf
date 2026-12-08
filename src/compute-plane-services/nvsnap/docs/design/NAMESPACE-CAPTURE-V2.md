@@ -460,7 +460,11 @@ cannot serve again.
     `RecordedUnderOlderRule`: admission reads it as no capture and holds
     the namespace, and its next warm instance captures it again, once,
     also with its attempts spent. Nothing is counted against the capture
-    meanwhile;
+    meanwhile. A capture being verified whose slots are of an older rule
+    (its pods stamped by another build) cannot fill a slot: its cold
+    verify is abandoned, its attempt given back, not failed. A complete
+    one served to admission (its recapture budget spent) ends each new
+    namespace cold with a reason that names the older rule;
   - the index from the first configured label the pod carries
     (`apps.kubernetes.io/pod-index`, `statefulset.kubernetes.io/pod-name`,
     `grove.io/podclique-pod-index`,

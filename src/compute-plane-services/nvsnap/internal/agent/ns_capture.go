@@ -1062,10 +1062,10 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 		return false
 	}
 	failed := false
-	var captures string
+	var captures, state string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		failed = coldVerifyFailed(d, key, sess)
-		captures = d["captures"]
+		captures, state = d["captures"], d["state"]
 		return failed
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -1073,7 +1073,11 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 		}
 		return false
 	}
-	if failed {
+	switch {
+	case failed && state == criuGroupStateAbandoned:
+		log.WithFields(logrus.Fields{"reason": sess.Reason, "captures": captures, "fingerprintRule": nscapture.FingerprintRule}).
+			Warn("namespace restore: the verify restore of a capture recorded under an older slot fingerprint rule ended cold; the capture is abandoned, its attempt given back, and a later warm instance captures again")
+	case failed:
 		log.WithFields(logrus.Fields{"reason": sess.Reason, "captures": captures, "maxCaptures": criuGroupMaxCaptures}).
 			Warn("namespace restore: the verify restore ended cold; the capture failed, and a later warm instance captures again while attempts remain")
 	}
@@ -1097,6 +1101,18 @@ func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) 
 	started, err := time.Parse(time.RFC3339, d["startedAt"])
 	if err != nil || sess.CreatedAt.Before(started) {
 		return false
+	}
+	if nscapture.OlderRuleSlots(d) {
+		// Its members were stamped under an older fingerprint rule (an
+		// agent of another build admitted them), which no pod admitted
+		// now matches: its verify restore could not fill a slot, and says
+		// nothing of the capture. Abandoned, as a verification whose
+		// namespace ended is: the attempt is given back, and the
+		// configuration is captured again.
+		abandonData(d, d["sourceNamespace"], time.Now())
+		d["reason"] = fmt.Sprintf("abandoned: its slots carry fingerprints of an older rule (now %s), which its verify restore could not match (%s); %s",
+			nscapture.FingerprintRule, sess.Reason, abandonNext(d))
+		return true
 	}
 	return recordFailure(d, d["checkpoint.0"], true, fmt.Errorf("its verify restore ended cold: %s", sess.Reason))
 }

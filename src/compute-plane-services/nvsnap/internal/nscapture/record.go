@@ -189,12 +189,30 @@ func RecordedUnderOlderRule(d map[string]string) bool {
 	if d[SchemaVersionKey] != SchemaVersion || d["state"] != StateComplete {
 		return false
 	}
-	if d["namespace"] == "" {
-		return true
+	return d["namespace"] == "" || OlderRuleSlots(d)
+}
+
+// OlderRuleSlots reports v2 record data d with a slot whose fingerprint is
+// of an older rule (FingerprintRule): no pod admitted now matches it, so
+// nothing restores into that slot, whatever the record's state.
+func OlderRuleSlots(d map[string]string) bool {
+	if d[SchemaVersionKey] != SchemaVersion {
+		return false
 	}
 	n, _ := strconv.Atoi(d["size"])
 	for i := range n {
 		if s, err := ParseSlot(d["slot."+strconv.Itoa(i)]); err == nil && !CurrentFingerprint(s.Fingerprint) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasOlderRuleSlot reports a record with a slot fingerprint of an older
+// rule (OlderRuleSlots).
+func (r Record) HasOlderRuleSlot() bool {
+	for _, s := range r.Slots {
+		if !CurrentFingerprint(s.Fingerprint) {
 			return true
 		}
 	}
