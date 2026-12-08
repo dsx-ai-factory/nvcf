@@ -479,7 +479,28 @@ cannot serve again.
      the cold reason names it. Timeout or a failed restore flips the
      session to `cold` once; claimed placeholders are deleted and their
      replacements start cold. The decision is stored on the session, so it
-     never loops. A driver that finds its record gone (NotFound) or
+     never loops. One failure replaces instead, as in v1
+     (`replaceColliding`): a placeholder that got the address another
+     member had at capture (`addressCollision`, common in a verify
+     restore, where every pod is recreated at once). Nothing has been
+     restored then. The engine returns `nscapture.ReplacePlaceholders`
+     naming those placeholders; the driver that started the restore (the
+     session's `restorer`) moves the session back to `pending`, clears
+     their slots' claims, counts the replacement on the session
+     (`replacements`), records their UIDs (`replacing`), and only then
+     deletes them, so their replacements are admitted as placeholders of
+     the same slots and the restore is tried again. The engine first
+     deletes the registrations that attempt wrote for them. No driver
+     starts a restore while a pod in `replacing` is live: it deletes it
+     again (a failed delete, or a driver that stopped before its delete)
+     and waits, and `BeginRestore` refuses a driver whose view of
+     `replacing` is stale. The group restore is bound to the
+     placeholders' UIDs and refuses a target being deleted. Past
+     `MaxReplacements` (3) the session ends cold, its reason naming the
+     collision and the count. A replacement request naming a pod that is
+     not one of the restore's placeholders ends cold. `transientWait`
+     still bounds the session from its creation; a session that ends cold
+     that way after replacing keeps the last collision in its reason. A driver that finds its record gone (NotFound) or
      undecodable ends only a `pending` session cold. A restore that has
      already started is left to its driver, unless it is past its bound
      (`ExpiredWhy`: its driver stopped), which is ended cold too. A transient error reading the

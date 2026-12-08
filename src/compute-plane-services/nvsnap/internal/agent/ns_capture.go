@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -993,6 +994,13 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 			}
 			return l.Items, nil
 		},
+		Replaced: func(ns string, pods []string, n int, why error) {
+			log.WithError(why).WithFields(logrus.Fields{"replace": pods, "replacements": n, "maxReplacements": nscapture.MaxReplacements}).
+				Warn("namespace restore: placeholders cannot be restored into where they are; replacing them before restoring")
+		},
+		Warn: func(what string, err error) {
+			log.WithError(err).Warn("namespace restore: " + what)
+		},
 		Unfilled: func(ctx context.Context, ns string, rec nscapture.Record, why string) {
 			n.unfilledElsewhere(ctx, key, ns, rec, why, log)
 		},
@@ -1122,7 +1130,7 @@ func nsRestoreRequest(rec nscapture.Record, ph []*corev1.Pod) GroupRestoreReques
 	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1, group: groupPart{Size: rec.GroupSize, Ranks: rec.GroupRanks}, refusedIsFailure: true}
 	for i, p := range ph {
 		req.Members[i] = GroupRestoreMember{CheckpointID: p.Annotations[webhook.CRIURestoreAnnotation], PlaceholderNamespace: p.Namespace,
-			PlaceholderPodName: p.Name, PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}
+			PlaceholderPodName: p.Name, PlaceholderUID: string(p.UID), PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}
 	}
 	return req
 }
@@ -1156,6 +1164,22 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	defer cancel()
 	t0 := time.Now()
 	if _, err := a.groupRestore(rctx, req, e.log); err != nil {
+		// Placeholders that got addresses other members had at capture:
+		// nothing was restored; the driver replaces them, as a v1 group
+		// restore does (replaceColliding).
+		if ac := new(addressCollision); errors.As(err, &ac) {
+			// The registrations this attempt wrote for them go first:
+			// a replacement of the same name could not write its own.
+			for _, p := range ph {
+				if slices.Contains(ac.Pods, p.Namespace+"/"+p.Name) {
+					if derr := a.deleteRegistrations(context.WithoutCancel(ctx), p.Namespace, p.UID); derr != nil {
+						e.log.WithError(derr).WithField("placeholder", p.Name).
+							Warn("namespace restore: cannot delete the registrations of a placeholder being replaced; its replacement's restore may fail")
+					}
+				}
+			}
+			return &nscapture.ReplacePlaceholders{Pods: ac.Pods, Cause: err}
+		}
 		return err
 	}
 	uids := make([]string, 0, len(ph))

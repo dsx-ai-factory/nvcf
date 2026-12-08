@@ -5,7 +5,11 @@ package nscapture
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,7 +23,10 @@ type RestoreEngine interface {
 	// Running reports a placeholder ready to be restored into.
 	Running(p *corev1.Pod) bool
 	// Restore restores every placeholder from its slot's checkpoint, as
-	// one group; an error leaves none of them serving.
+	// one group; an error leaves none of them serving. A
+	// *ReplacePlaceholders error says the restore did not start because
+	// of where some placeholders are: they are replaced, and the restore
+	// tried again in their replacements.
 	Restore(ctx context.Context, rec Record, placeholders []*corev1.Pod) error
 	// Delete deletes a placeholder that will not be restored, bound to
 	// its UID; its controller replaces it, and the replacement is
@@ -29,6 +36,30 @@ type RestoreEngine interface {
 	// serves, and is never deleted by the driver.
 	Restored(p *corev1.Pod) bool
 }
+
+// ReplacePlaceholders is a restore that did not start because some of its
+// placeholders cannot be restored into where they are (a placeholder got
+// the address another member had at capture); nothing was restored. Pods
+// (namespace/name) are the placeholders to replace: their controllers'
+// replacements get other places, and the restore is tried again in them.
+type ReplacePlaceholders struct {
+	Pods  []string
+	Cause error
+}
+
+func (e *ReplacePlaceholders) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return "placeholders " + strings.Join(e.Pods, ", ") + " must be replaced"
+}
+
+func (e *ReplacePlaceholders) Unwrap() error { return e.Cause }
+
+// MaxReplacements bounds how many times a namespace's restore replaces
+// placeholders (ReplacePlaceholders); past it, the namespace starts cold.
+// The same bound as a v1 group restore's replacements.
+const MaxReplacements = 3
 
 // Restore outcomes.
 const (
@@ -58,6 +89,13 @@ type RestoreDriver struct {
 	// otherwise.
 	Report      func(waiting string, advanced bool)
 	ReportEvery time.Duration
+	// Replaced, when set, is told that the restore replaced pods, the
+	// placeholders it could not start in (ReplacePlaceholders), for the
+	// n-th time in the session.
+	Replaced func(ns string, pods []string, n int, why error)
+	// Warn, when set, is told of a step that failed and is tried again
+	// (deleting a placeholder being replaced).
+	Warn func(what string, err error)
 	// Unfilled, when set, is told once per session, by the driver that
 	// ended it cold, that not every slot got a running placeholder within
 	// the session's wait (ExpiredWhy): a placeholder that never came,
@@ -167,12 +205,31 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 		}
 		if why := d.Sessions.ExpiredWhy(sess); why != "" {
-			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, "not every slot had a running placeholder: "+withWaiting(why, on)); done {
+			why = "not every slot had a running placeholder: " + withWaiting(why, on)
+			if sess.Replacements > 0 {
+				why += fmt.Sprintf("; the restore had replaced placeholders %d times, last: %s", sess.Replacements, sess.ReplacedWhy)
+			}
+			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, why); done {
 				if err == nil && out == OutcomeCold && d.Unfilled != nil {
 					d.Unfilled(context.WithoutCancel(ctx), ns, rec, detail)
 				}
 				return out, detail, err
 			}
+			continue
+		}
+		// Placeholders being replaced that are still live (their driver
+		// stopped before it deleted them, or a delete failed): deleted
+		// again, and nothing restores until they are gone.
+		if live := liveReplacing(pods, sess.Replacing); len(live) > 0 {
+			for _, p := range live {
+				if err := d.Engine.Delete(context.WithoutCancel(ctx), p); err != nil {
+					d.warn("cannot delete placeholder "+p.Name+", being replaced; trying again", err)
+				}
+			}
+			if err := d.sleep(ctx, wait); err != nil {
+				return "", "", err
+			}
+			wait = min(2*wait, maxPoll)
 			continue
 		}
 		ph, waiting, perr := Placeholders(pods, rec, d.Engine.Running)
@@ -198,7 +255,8 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 			continue
 		}
-		moved, err := d.Sessions.Mark(ctx, ns, SessionPending, SessionRestoring)
+		restorer := newRestorer()
+		moved, err := d.Sessions.BeginRestore(ctx, ns, restorer, sess.Replacing)
 		if err != nil {
 			return "", "", err
 		}
@@ -206,6 +264,14 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			continue // decided meanwhile: read it again
 		}
 		if rerr := d.Engine.Restore(ctx, rec, ph); rerr != nil {
+			var rp *ReplacePlaceholders
+			if errors.As(rerr, &rp) {
+				if out, detail, done, err := d.replace(ctx, ns, rec, restorer, ph, rp); done {
+					return out, detail, err
+				}
+				wait = poll
+				continue
+			}
 			if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, "the restore failed: "+rerr.Error()); done {
 				return out, detail, err
 			}
@@ -244,6 +310,86 @@ func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, from, w
 	}
 	d.deletePlaceholders(ctx, ns, rec)
 	return OutcomeCold, why, true, nil
+}
+
+// replace handles a restore of placeholders ph that did not start (rp):
+// it moves the session back to pending (Sessions.Replace) and deletes the
+// placeholders rp names, bound to their UIDs, so their controllers'
+// replacements are admitted as placeholders of the same slots; nothing has
+// been restored. The session is pending before the deletes: a replacement
+// admitted while it is restoring would start cold. Past MaxReplacements,
+// or when rp names a pod that is not one of ph, the session ends cold.
+// done is false when the session is read again (replaced, or moved on).
+func (d *RestoreDriver) replace(ctx context.Context, ns string, rec Record, restorer string, ph []*corev1.Pod, rp *ReplacePlaceholders) (outcome, detail string, done bool, err error) {
+	named := make(map[string]bool, len(rp.Pods))
+	for _, n := range rp.Pods {
+		named[n] = true
+	}
+	var victims []*corev1.Pod
+	var slots []int
+	var uids []string
+	for i, p := range ph {
+		if named[p.Namespace+"/"+p.Name] {
+			victims, slots, uids = append(victims, p), append(slots, i), append(uids, string(p.UID))
+		}
+	}
+	if len(victims) == 0 || len(victims) != len(named) {
+		return d.cold(ctx, ns, rec, SessionRestoring, fmt.Sprintf("the restore failed: %s; it names pods to replace that are not all its placeholders (%s)", rp.Error(), strings.Join(rp.Pods, ", ")))
+	}
+	bg := context.WithoutCancel(ctx)
+	n, moved, err := d.Sessions.Replace(bg, ns, rec.Key, restorer, slots, uids, rp.Error(), MaxReplacements)
+	if err != nil {
+		return "", "", true, err
+	}
+	if !moved {
+		if n > MaxReplacements {
+			return d.cold(ctx, ns, rec, SessionRestoring, fmt.Sprintf("the restore failed: %s; replaced placeholders %d times, the limit", rp.Error(), n-1))
+		}
+		return "", "", false, nil // the session moved on: read it again
+	}
+	if d.Replaced != nil {
+		d.Replaced(ns, rp.Pods, n, rp)
+	}
+	// Before the first delete: what replaces them is created after
+	// (Sessions.MembersDeleted).
+	_ = d.Sessions.MembersDeleted(bg, ns, Deletion{Record: rec.Key})
+	for _, p := range victims {
+		// One that fails is deleted again before the next restore
+		// (Session.Replacing).
+		if err := d.Engine.Delete(bg, p); err != nil {
+			d.warn("cannot delete placeholder "+p.Name+", being replaced; trying again", err)
+		}
+	}
+	return "", "", false, nil
+}
+
+func (d *RestoreDriver) warn(what string, err error) {
+	if d.Warn != nil {
+		d.Warn(what, err)
+	}
+}
+
+// liveReplacing are the pods among pods whose UID is one of uids and that
+// are not being deleted or ended.
+func liveReplacing(pods []corev1.Pod, uids []string) []*corev1.Pod {
+	if len(uids) == 0 {
+		return nil
+	}
+	var out []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp == nil && !Terminal(p) && p.UID != "" && slices.Contains(uids, string(p.UID)) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// newRestorer names one driver's attempt to restore (Sessions.BeginRestore).
+func newRestorer() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // allRestored reports whether every slot of rec has a live placeholder

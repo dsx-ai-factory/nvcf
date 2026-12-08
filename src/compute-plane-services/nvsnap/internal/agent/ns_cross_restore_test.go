@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -530,5 +531,147 @@ func TestRealDynamoSidecarWorkersKeepNoRegistration(t *testing.T) {
 		if err := (&Agent{}).writeNamespaceRegistrations(ctx, rec, []*corev1.Pod{realPod(t, name, "b")}); err != nil {
 			t.Fatalf("%s: the restore does not proceed: %v", name, err)
 		}
+	}
+}
+
+// collisionBed is the verify restore of b's capture into a, with every
+// placeholder running on a node whose agent (a harness) serves the
+// checkpoints' metadata; the worker's placeholder has workerIP, and the
+// etcd member had 10.0.0.5 at capture.
+func (b *crossBed) collisionBed(t *testing.T, workerIP string) (nscapture.Record, []*corev1.Pod, *groupRestoreHarness) {
+	t.Helper()
+	ctx := context.Background()
+	rec := b.rec
+	rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+	b.put(t, rec)
+	view, ok, why := rec.For("a")
+	if !ok {
+		t.Fatal(why)
+	}
+	g := func(i int, companion bool) *GPUShareGroupInfo {
+		return &GPUShareGroupInfo{Session: "s", Index: i, Size: 3, Companion: companion}
+	}
+	h := newGroupRestoreHarness(t, map[string]*CheckpointMetadata{
+		"ck-fe":   {SourcePodIP: "10.0.0.4", GPUShareGroup: g(0, true)},
+		"ck-etcd": {SourcePodIP: "10.0.0.5", GPUShareGroup: g(1, true)},
+		"ck-w":    {SourcePodIP: "10.0.0.6", GPUShareGroup: g(2, false)},
+	})
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(h.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.a.config.ListenAddr = ":" + port
+	if _, err := b.kc.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-x"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ips := map[string]string{"ck-fe": "10.1.0.4", "ck-etcd": "10.1.0.5", "ck-w": workerIP}
+	var ph []*corev1.Pod
+	for i, id := range view.Checkpoints {
+		p := b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
+		p.Spec.NodeName, p.Status.PodIP = "node-x", ips[id]
+		if _, err := b.kc.CoreV1().Pods("a").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		ph = append(ph, p)
+	}
+	return view, ph, h
+}
+
+// A placeholder that got the address another member had at capture fails
+// the namespace's group restore before anything is restored; the engine
+// says so as nscapture.ReplacePlaceholders, naming only that placeholder,
+// so the driver replaces it rather than end the namespace cold.
+func TestNSRestoreAddressCollisionAsksForReplacement(t *testing.T) {
+	b := newCrossBed(t)
+	view, ph, h := b.collisionBed(t, "10.0.0.5")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	var rp *nscapture.ReplacePlaceholders
+	if !errors.As(err, &rp) || strings.Join(rp.Pods, ",") != "a/ph-ck-w" {
+		t.Fatalf("restore: %v (%T); want a replacement of a/ph-ck-w", err, err)
+	}
+	if ac := new(addressCollision); !errors.As(err, &ac) {
+		t.Fatalf("the collision is not kept as the cause: %v", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Fatalf("%d member restores started before the collision was found", len(h.requests))
+	}
+}
+
+// Any other failure of the group restore is not a replacement: the driver
+// ends the namespace cold, as before.
+func TestNSRestoreOtherFailureIsNoReplacement(t *testing.T) {
+	b := newCrossBed(t)
+	view, ph, h := b.collisionBed(t, "10.1.0.6")
+	delete(h.ckpts, "ck-fe") // its node cannot fetch the checkpoint
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	var rp *nscapture.ReplacePlaceholders
+	if err == nil || errors.As(err, &rp) || !strings.Contains(err.Error(), "ck-fe") {
+		t.Fatalf("restore: %v; want a failure of ck-fe that is no replacement", err)
+	}
+}
+
+// The registrations the attempt wrote for a placeholder it replaces go
+// before the replacement comes: a replacement of the same name could not
+// write its own over another pod's.
+func TestNSRestoreCollisionDeletesTheReplacedRegistrations(t *testing.T) {
+	b := newCrossBed(t)
+	view, ph, _ := b.collisionBed(t, "10.0.0.5")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	var rp *nscapture.ReplacePlaceholders
+	if !errors.As(err, &rp) {
+		t.Fatalf("restore: %v", err)
+	}
+	if _, gerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{}); !apierrors.IsNotFound(gerr) {
+		t.Fatalf("the replaced placeholder's registration is left: %v", gerr)
+	}
+}
+
+// A namespace restore is bound to the placeholders' UIDs: a placeholder
+// replaced under the same name, or being deleted, since the driver listed
+// it is refused before any member restores.
+func TestNSRestoreRefusesAReplacedOrTerminatingPlaceholder(t *testing.T) {
+	for _, tc := range []string{"replaced", "terminating"} {
+		t.Run(tc, func(t *testing.T) {
+			b := newCrossBed(t)
+			view, ph, h := b.collisionBed(t, "10.1.0.6")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cur, err := b.kc.CoreV1().Pods("a").Get(ctx, "ph-ck-etcd", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "being deleted"
+			if tc == "replaced" {
+				cur.UID, want = "a/ph-ck-etcd-2", "was replaced"
+			} else {
+				now := metav1.Now()
+				cur.DeletionTimestamp = &now
+			}
+			if _, err := b.kc.CoreV1().Pods("a").Update(ctx, cur, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+			err = (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("restore: %v; want %q", err, want)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if len(h.requests) != 0 {
+				t.Fatalf("%d member restores started", len(h.requests))
+			}
+		})
 	}
 }

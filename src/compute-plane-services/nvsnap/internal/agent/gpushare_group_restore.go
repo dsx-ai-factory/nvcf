@@ -578,6 +578,10 @@ func (a *Agent) awaitTargetPods(ctx context.Context, members []GroupRestoreMembe
 				return nil, nil, fmt.Errorf("target pod %s/%s was replaced since the restore was set up for it (uid %s, not %s)",
 					m.PlaceholderNamespace, m.PlaceholderPodName, pod.UID, m.PlaceholderUID)
 			}
+			// A pod being deleted (replaced) is restored into by no one.
+			if pod.DeletionTimestamp != nil {
+				return nil, nil, fmt.Errorf("target pod %s/%s is being deleted", m.PlaceholderNamespace, m.PlaceholderPodName)
+			}
 			if pod.Status.PodIP == "" || pod.Spec.NodeName == "" {
 				missing = m.PlaceholderNamespace + "/" + m.PlaceholderPodName
 				continue

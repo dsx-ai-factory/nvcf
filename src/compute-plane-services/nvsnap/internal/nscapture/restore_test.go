@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,12 +20,24 @@ import (
 
 type fakeRestorer struct {
 	// done: pod names whose restore was recorded (Restored).
-	done     map[string]bool
-	mu       sync.Mutex
-	running  func(*corev1.Pod) bool
-	err      error
+	done    map[string]bool
+	mu      sync.Mutex
+	running func(*corev1.Pod) bool
+	err     error
+	// errs, while any are left, are returned by the next restores, in
+	// order, before err.
+	errs     []error
 	restored [][]string
-	deleted  []string
+	// restoredUIDs are the placeholders' UIDs of each restore.
+	restoredUIDs [][]types.UID
+	deleted      []string
+	// onDelete, when set, is called after a delete (outside the lock):
+	// the test's controller replacing the pod.
+	onDelete func(p *corev1.Pod)
+	// deleteErrs, while any are left, fail the next deletes, in order
+	// (nil: the delete succeeds); deleteErr fails every later one.
+	deleteErrs []error
+	deleteErr  error
 }
 
 func (f *fakeRestorer) Running(p *corev1.Pod) bool {
@@ -38,10 +51,18 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var names []string
+	var uids []types.UID
 	for _, p := range ph {
 		names = append(names, p.Name)
+		uids = append(uids, p.UID)
 	}
 	f.restored = append(f.restored, names)
+	f.restoredUIDs = append(f.restoredUIDs, uids)
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		return err
+	}
 	return f.err
 }
 
@@ -49,9 +70,26 @@ func (f *fakeRestorer) Restored(p *corev1.Pod) bool { return f.done[p.Name] }
 
 func (f *fakeRestorer) Delete(_ context.Context, p *corev1.Pod) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.deleted = append(f.deleted, p.Name)
+	hook := f.onDelete
+	err := f.deleteErr
+	if len(f.deleteErrs) > 0 {
+		err, f.deleteErrs = f.deleteErrs[0], f.deleteErrs[1:]
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if hook != nil {
+		hook(p)
+	}
 	return nil
+}
+
+func (f *fakeRestorer) counts() (restores, deletes int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.restored), len(f.deleted)
 }
 
 func driverBed(t *testing.T) (*sessionBed, *RestoreDriver, *fakeRestorer, *[]corev1.Pod) {
@@ -139,6 +177,291 @@ func TestDriveFailedRestoreGoesColdOnce(t *testing.T) {
 	}
 	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionCold {
 		t.Fatalf("session %s", s.State)
+	}
+}
+
+// collisionBed is a namespace whose placeholders all run, with a
+// controller that replaces a deleted placeholder at once: the
+// replacement, with a new UID, is admitted through the session, as the
+// webhook admits it.
+func collisionBed(t *testing.T) (*sessionBed, *RestoreDriver, *fakeRestorer, *[]corev1.Pod) {
+	t.Helper()
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	for i := range *pods {
+		(*pods)[i].UID = types.UID(fmt.Sprintf("uid-%s-0", (*pods)[i].Name))
+	}
+	gen := 0
+	eng.onDelete = func(p *corev1.Pod) {
+		var live []corev1.Pod
+		for _, q := range *pods {
+			if q.UID != p.UID {
+				live = append(live, q)
+			}
+		}
+		*pods = live
+		for _, tmpl := range shapes[0].pods("sr-new", "9") {
+			if tmpl.Name != p.Name {
+				continue
+			}
+			sub := submitted(tmpl, "sr-new")
+			a, err := b.s.Admit(context.Background(), sub, b.rec, *pods)
+			if err != nil || !a.Restore {
+				// A replacement of a placeholder the driver deleted on
+				// replacing it is admitted to restore; one deleted on
+				// ending the session cold starts cold.
+				if sess, _ := b.s.Get(context.Background(), "sr-new"); sess == nil || sess.State != SessionCold {
+					t.Errorf("replacement of %s admitted cold: %+v %v", p.Name, a, err)
+				}
+				return
+			}
+			gen++
+			q := admitted(sub, b.rec.Key, a.Slot, tmpl.Name)
+			q.UID = types.UID(fmt.Sprintf("uid-%s-%d", tmpl.Name, gen))
+			*pods = append(*pods, q)
+		}
+	}
+	return b, d, eng, pods
+}
+
+func collision(pods ...string) error {
+	return &ReplacePlaceholders{Pods: pods, Cause: fmt.Errorf("target pods %s got addresses other pods of the instance had at capture", strings.Join(pods, ", "))}
+}
+
+// A restore that could not start in some placeholders (an address
+// collision) replaces only those, waits for their replacements, and
+// restores into them: it does not end cold.
+func TestDriveReplacesCollidingPlaceholdersThenRestores(t *testing.T) {
+	b, d, eng, _ := collisionBed(t)
+	var replaced []int
+	d.Replaced = func(_ string, _ []string, n int, _ error) { replaced = append(replaced, n) }
+	eng.errs = []error{fmt.Errorf("group restore: %w", collision("sr-new/worker-1"))}
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeRestored {
+		t.Fatalf("outcome %s %q %v", out, detail, err)
+	}
+	if len(eng.deleted) != 1 || eng.deleted[0] != "worker-1" {
+		t.Fatalf("deleted %v: only the colliding placeholder is replaced", eng.deleted)
+	}
+	if len(eng.restoredUIDs) != 2 {
+		t.Fatalf("restores %v", eng.restored)
+	}
+	for _, u := range eng.restoredUIDs[1] {
+		if u == "uid-worker-1-0" {
+			t.Fatalf("second restore %v used the replaced placeholder", eng.restoredUIDs[1])
+		}
+	}
+	if !slices.Contains(eng.restoredUIDs[1], "uid-worker-1-1") || !slices.Contains(eng.restoredUIDs[1], "uid-worker-0-0") {
+		t.Fatalf("second restore %v: the replacement and the kept placeholders", eng.restoredUIDs[1])
+	}
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if s.State != SessionRestored || s.Replacements != 1 || s.MembersDeletedAt.IsZero() {
+		t.Fatalf("session %+v", s)
+	}
+	if !slices.Equal(replaced, []int{1}) {
+		t.Fatalf("Replaced told %v", replaced)
+	}
+}
+
+// Past MaxReplacements the namespace starts cold, with the collision and
+// the count in its reason.
+func TestDriveReplacementsAreBounded(t *testing.T) {
+	b, d, eng, _ := collisionBed(t)
+	for range MaxReplacements + 1 {
+		eng.errs = append(eng.errs, collision("sr-new/worker-1"))
+	}
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeCold {
+		t.Fatalf("outcome %s %q %v", out, detail, err)
+	}
+	if len(eng.restored) != MaxReplacements+1 {
+		t.Fatalf("restores %d, want %d", len(eng.restored), MaxReplacements+1)
+	}
+	want := fmt.Sprintf("replaced placeholders %d times", MaxReplacements)
+	if !strings.Contains(detail, "got addresses other pods of the instance had at capture") || !strings.Contains(detail, want) {
+		t.Fatalf("detail %q: wants the collision and %q", detail, want)
+	}
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if s.State != SessionCold || s.Reason != detail || s.Replacements != MaxReplacements {
+		t.Fatalf("session %+v", s)
+	}
+	// MaxReplacements replacements of worker-1, then every placeholder
+	// deleted cold.
+	if n := len(eng.deleted); n != MaxReplacements+shapes[0].members {
+		t.Fatalf("deleted %v", eng.deleted)
+	}
+}
+
+// A ReplacePlaceholders that names a pod the restore was not given is not
+// trusted: the namespace starts cold, nothing is replaced.
+func TestDriveReplacementOfAnUnknownPodGoesCold(t *testing.T) {
+	b, d, eng, _ := collisionBed(t)
+	eng.errs = []error{collision("sr-new/worker-1", "sr-new/not-a-placeholder")}
+	out, detail, _ := d.Drive(context.Background(), "sr-new", b.rec)
+	if out != OutcomeCold || len(eng.restored) != 1 || !strings.Contains(detail, "not all its placeholders") {
+		t.Fatalf("outcome %s %q restores %d", out, detail, len(eng.restored))
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionCold || s.Replacements != 0 {
+		t.Fatalf("session %+v", s)
+	}
+}
+
+// Only the driver that started the restore moves its session back to
+// pending.
+func TestSessionReplaceIsTheRestorersOnly(t *testing.T) {
+	b, _, _, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	ctx := context.Background()
+	if n, moved, err := b.s.Replace(ctx, "sr-new", b.rec.Key, "a", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); err != nil || moved || n != 0 {
+		t.Fatalf("pending session replaced: %d %v %v", n, moved, err)
+	}
+	if ok, err := b.s.BeginRestore(ctx, "sr-new", "a", nil); !ok || err != nil {
+		t.Fatalf("begin %v %v", ok, err)
+	}
+	if _, moved, _ := b.s.Replace(ctx, "sr-new", b.rec.Key, "b", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); moved {
+		t.Fatal("another driver moved the restore back to pending")
+	}
+	if _, moved, _ := b.s.Replace(ctx, "sr-new", "other-record", "a", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); moved {
+		t.Fatal("moved back for another record")
+	}
+	n, moved, err := b.s.Replace(ctx, "sr-new", b.rec.Key, "a", []int{1}, []string{"uid-1"}, "collision", MaxReplacements)
+	if err != nil || !moved || n != 1 {
+		t.Fatalf("replace %d %v %v", n, moved, err)
+	}
+	s, _ := b.s.Get(ctx, "sr-new")
+	if s.State != SessionPending || s.Restorer != "" || s.Replacements != 1 || !slices.Equal(s.Replacing, []string{"uid-1"}) || s.ReplacedWhy != "collision" {
+		t.Fatalf("session %+v", s)
+	}
+	// A driver whose view of the session predates the Replace (no pods
+	// being replaced) does not start a restore; one that saw them does,
+	// and clears them.
+	if ok, _ := b.s.BeginRestore(ctx, "sr-new", "c", nil); ok {
+		t.Fatal("a stale view started a restore into the pods being replaced")
+	}
+	defer func() {
+		if ok, _ := b.s.BeginRestore(ctx, "sr-new", "c", []string{"uid-1"}); !ok {
+			t.Error("the restore did not start once the replaced pods were seen gone")
+		}
+		if s, _ := b.s.Get(ctx, "sr-new"); len(s.Replacing) != 0 {
+			t.Errorf("replacing kept: %v", s.Replacing)
+		}
+	}()
+	if _, claimed := s.Claims[1]; claimed {
+		t.Fatalf("slot 1 still claimed: %v", s.Claims)
+	}
+	if _, claimed := s.Claims[0]; !claimed {
+		t.Fatalf("slot 0's claim was cleared: %v", s.Claims)
+	}
+	// A second replace by the same driver, now pending, does nothing.
+	if _, moved, _ := b.s.Replace(ctx, "sr-new", b.rec.Key, "a", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); moved {
+		t.Fatal("replaced twice")
+	}
+}
+
+// A driver that finds the session pending while a placeholder being
+// replaced is still a live pod (the replacing driver stopped before its
+// delete, or the delete failed) deletes it again and does not restore:
+// a restore would take that pod, and its replacement would be admitted
+// cold into a restoring session.
+func TestDriveDoesNotRestoreWhileAReplacedPlaceholderLives(t *testing.T) {
+	b, d, eng, pods := collisionBed(t)
+	ctx := context.Background()
+	if ok, err := b.s.BeginRestore(ctx, "sr-new", "gone-driver", nil); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	victim := (*pods)[1]
+	if _, moved, err := b.s.Replace(ctx, "sr-new", b.rec.Key, "gone-driver", []int{1}, []string{string(victim.UID)}, "collision", MaxReplacements); !moved || err != nil {
+		t.Fatal(moved, err)
+	}
+	eng.deleteErr = errors.New("the API server refused")
+	var warned []string
+	var mu sync.Mutex
+	d.Warn = func(what string, _ error) { mu.Lock(); warned = append(warned, what); mu.Unlock() }
+	dctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); _, _, _ = d.Drive(dctx, "sr-new", b.rec) }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, n := eng.counts(); n >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("the live placeholder being replaced was not deleted again")
+		}
+	}
+	cancel()
+	<-done
+	if r, _ := eng.counts(); r != 0 {
+		t.Fatalf("%d restores started while a placeholder being replaced lived", r)
+	}
+	if s, _ := b.s.Get(ctx, "sr-new"); s.State != SessionPending {
+		t.Fatalf("session %+v", s)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(warned) == 0 || !strings.Contains(warned[0], "worker-1") {
+		t.Fatalf("failed delete not reported: %v", warned)
+	}
+	for _, n := range eng.deleted {
+		if n != victim.Name {
+			t.Fatalf("deleted %v: only the placeholder being replaced", eng.deleted)
+		}
+	}
+}
+
+// A delete of a colliding placeholder that fails is tried again on the
+// next pass; once it is gone, its replacement is restored into.
+func TestDriveRetriesAFailedReplacementDelete(t *testing.T) {
+	b, d, eng, _ := collisionBed(t)
+	eng.errs = []error{collision("sr-new/worker-1")}
+	eng.deleteErrs = []error{errors.New("the API server refused")}
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeRestored {
+		t.Fatalf("outcome %s %q %v", out, detail, err)
+	}
+	if !slices.Equal(eng.deleted, []string{"worker-1", "worker-1"}) || len(eng.restored) != 2 {
+		t.Fatalf("deleted %v restores %d", eng.deleted, len(eng.restored))
+	}
+	if !slices.Contains(eng.restoredUIDs[1], "uid-worker-1-1") {
+		t.Fatalf("second restore %v", eng.restoredUIDs[1])
+	}
+}
+
+// A session that replaced placeholders and then waits out its limit ends
+// cold with the last replacement's cause in its reason.
+func TestDriveColdAfterReplacingKeepsTheCollision(t *testing.T) {
+	b, d, eng, pods := collisionBed(t)
+	eng.errs = []error{collision("sr-new/worker-1")}
+	eng.onDelete = func(p *corev1.Pod) { // the replacement never comes
+		var live []corev1.Pod
+		for _, q := range *pods {
+			if q.UID != p.UID {
+				live = append(live, q)
+			}
+		}
+		*pods = live
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := make(chan string)
+	go func() { _, detail, _ := d.Drive(ctx, "sr-new", b.rec); res <- detail }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, n := eng.counts(); n >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no replacement")
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	b.advance(b.s.Config.RestoreLimit() + time.Second)
+	select {
+	case detail := <-res:
+		if !strings.Contains(detail, "replaced placeholders 1 times") || !strings.Contains(detail, "got addresses other pods") {
+			t.Fatalf("reason %q", detail)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session never ended")
 	}
 }
 

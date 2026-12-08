@@ -18,7 +18,10 @@ package nscapture
 // container running) for RestoreWait, or past RestoreLimit in all: a
 // placeholder's own cold setup is not time lost. A cold session admits every later pod cold, and
 // the agents delete the placeholders it had admitted, whose replacements
-// start cold. Nothing loops: the session is never pending again.
+// start cold. Nothing loops: a session goes back from restoring to pending
+// only when its restore could not start in some placeholders and replaces
+// them (Replace), at most MaxReplacements times; it is never pending again
+// once decided.
 
 import (
 	"context"
@@ -87,6 +90,18 @@ type Session struct {
 	// namespace since the session was reset (MembersDeleted); zero for
 	// never.
 	MembersDeletedAt time.Time
+	// Restorer names the driver that moved the session to restoring
+	// (BeginRestore); only it may move the session back (Replace).
+	Restorer string
+	// Replacements counts the times the session's restore replaced
+	// placeholders it could not start in (Replace).
+	Replacements int
+	// Replacing are the UIDs of the placeholders the last Replace
+	// replaces: no restore starts while one of them is a live pod
+	// (BeginRestore clears them).
+	Replacing []string
+	// ReplacedWhy is why the last Replace replaced placeholders.
+	ReplacedWhy string
 }
 
 func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
@@ -96,7 +111,12 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 		return nil, fmt.Errorf("session %s: createdAt %q", cm.Name, d["createdAt"])
 	}
 	s := &Session{Namespace: d["namespace"], Record: d["record"], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{},
-		Waiting: d["waiting"]}
+		Waiting: d["waiting"], Restorer: d[restorerKey]}
+	s.Replacements, _ = strconv.Atoi(d[replacementsKey])
+	if v := d[replacingKey]; v != "" {
+		s.Replacing = strings.Split(v, ",")
+	}
+	s.ReplacedWhy = d[replacedWhyKey]
 	if t, err := time.Parse(time.RFC3339Nano, d["progressAt"]); err == nil {
 		s.ProgressAt = t
 	}
@@ -314,6 +334,10 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 // Mark moves namespace ns's session from one state to another; false when
 // it was not in from (another agent decided first).
 func (s *Sessions) Mark(ctx context.Context, ns, from, to string) (bool, error) {
+	return s.mark(ctx, ns, from, to, nil)
+}
+
+func (s *Sessions) mark(ctx context.Context, ns, from, to string, also func(d map[string]string)) (bool, error) {
 	moved := false
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		moved = false
@@ -321,10 +345,83 @@ func (s *Sessions) Mark(ctx context.Context, ns, from, to string) (bool, error) 
 			return false, nil
 		}
 		d["state"], d["decidedAt"] = to, s.now().UTC().Format(time.RFC3339Nano)
+		if also != nil {
+			also(d)
+		}
 		moved = true
 		return true, nil
 	})
 	return moved, err
+}
+
+// Session keys of a restore's driver and its replacements.
+const (
+	restorerKey     = "restorer"
+	replacementsKey = "replacements"
+	replacingKey    = "replacing"
+	replacedWhyKey  = "replacedWhy"
+)
+
+// BeginRestore moves namespace ns's pending session to restoring for the
+// driver named restorer, unique to this attempt; false when it was not
+// pending (another driver started first, or the session was decided), or
+// when the placeholders being replaced are not replacing, the ones the
+// caller saw on the session (Session.Replacing) and found gone: a driver
+// that read the session before a Replace does not start a restore into
+// the pods it replaces. It clears them.
+func (s *Sessions) BeginRestore(ctx context.Context, ns, restorer string, replacing []string) (bool, error) {
+	moved := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		moved = false
+		if d["state"] != SessionPending || d[replacingKey] != strings.Join(replacing, ",") {
+			return false, nil
+		}
+		d["state"], d["decidedAt"], d[restorerKey] = SessionRestoring, s.now().UTC().Format(time.RFC3339Nano), restorer
+		delete(d, replacingKey)
+		moved = true
+		return true, nil
+	})
+	return moved, err
+}
+
+// Replace moves namespace ns's restoring session for record back to
+// pending, so that the placeholders of slots (pod UIDs uids), which its
+// restore could not start in (why) and which the caller deletes next, are
+// awaited again; no restore starts while one of them is a live pod
+// (Session.Replacing, BeginRestore). Only for
+// restorer, the driver that moved it to restoring (BeginRestore), and
+// only while the session has replaced placeholders fewer than max times.
+// The slots' claims are cleared (each replacement claims its slot again
+// at admission, within ClaimTTL of the claim it replaces), and the pending
+// wait starts afresh (progress now); RestoreLimit still bounds the session
+// from its creation. n counts the replacements with this one; moved is
+// false when the session is not restoring for restorer, and when n is
+// past max, where the session is left as it is for the caller to end cold.
+func (s *Sessions) Replace(ctx context.Context, ns, record, restorer string, slots []int, uids []string, why string, max int) (n int, moved bool, err error) {
+	err = s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		n, moved = 0, false
+		if d["state"] != SessionRestoring || d["record"] != record || restorer == "" || d[restorerKey] != restorer {
+			return false, nil
+		}
+		n, _ = strconv.Atoi(d[replacementsKey])
+		n++
+		if n > max {
+			return false, nil
+		}
+		at := s.now().UTC().Format(time.RFC3339Nano)
+		d["state"], d["decidedAt"], d["progressAt"], d[replacementsKey] = SessionPending, at, at, strconv.Itoa(n)
+		delete(d, restorerKey)
+		d[replacingKey], d[replacedWhyKey] = strings.Join(uids, ","), truncate(why, 2048)
+		for _, i := range slots {
+			delete(d, "claim."+strconv.Itoa(i))
+		}
+		moved = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return 0, false, nil
+	}
+	return n, moved, err
 }
 
 // truncate bounds s to n bytes, cut at a rune boundary.
