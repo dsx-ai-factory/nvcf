@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
@@ -70,7 +71,8 @@ func newClientWithAuth(
 		nats.Name(fmt.Sprintf("nvca-queue-client/%s", clusterID)),
 	}
 	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
-	opts = append(opts, connectionLifecycleOptions(log)...)
+	auth := &authFailureTracker{window: authFailureWindow, gap: authFailureGap}
+	opts = append(opts, connectionLifecycleOptions(log, auth)...)
 
 	nc, err := connectWithRetry(ctx, log, defaultConnectRetryPolicy, natsURLOrDefault(natsURL), opts)
 	if err != nil {
@@ -87,23 +89,52 @@ func newClientWithAuth(
 		clusterID: clusterID,
 		nc:        nc,
 		js:        js,
+		auth:      auth,
 		consumers: map[string]jetstream.Consumer{},
 	}, nil
 }
 
+// authFailureWindow is how long NATS can keep rejecting the client's
+// credentials before the client reports itself not live. An auth-callout
+// restart or a token rotation race clears up within it. Reconnects continue
+// either way; the kubelet restarts the agent if the rejections persist.
+var authFailureWindow = time.Minute
+
+// authFailureGap restarts the window when no auth failure has been seen for
+// this long, so rejections at either end of a long transport outage do not
+// add up. It is longer than one reconnect round through the server pool.
+const authFailureGap = 30 * time.Second
+
 // connectionLifecycleOptions keeps an established connection reconnecting
 // through outages of any length and logs each transition. Without
 // MaxReconnects(-1), nats.go closes the connection for good after 60 failed
-// attempts, about two minutes for a single server.
-func connectionLifecycleOptions(log *logrus.Entry) []nats.Option {
+// reconnect rounds.
+func connectionLifecycleOptions(log *logrus.Entry, tracker *authFailureTracker) []nats.Option {
 	return []nats.Option{
 		nats.MaxReconnects(-1),
+		// By default nats.go closes the connection when one server returns the
+		// same auth error twice in a row. Bound auth failures by time instead.
+		nats.IgnoreAuthErrorAbort(),
+		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
+			if !isAuthError(err) {
+				return
+			}
+			failures, elapsed, newlyExceeded := tracker.record(time.Now())
+			fields := logrus.Fields{"authFailures": failures, "since": elapsed.Round(time.Second).String()}
+			if newlyExceeded {
+				log.WithError(err).WithFields(fields).Error(
+					"NATS has rejected credentials for too long; the agent liveness check now fails")
+				return
+			}
+			log.WithError(err).WithFields(fields).Warn("NATS rejected credentials while reconnecting; retrying")
+		}),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			if err != nil {
 				log.WithError(err).Warn("Disconnected from NATS; reconnecting")
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
+			tracker.reset()
 			log.WithField("server", nc.ConnectedUrlRedacted()).Info("Reconnected to NATS")
 		}),
 		nats.ClosedHandler(func(nc *nats.Conn) {
@@ -114,6 +145,65 @@ func connectionLifecycleOptions(log *logrus.Entry) []nats.Option {
 			log.Info("NATS connection closed")
 		}),
 	}
+}
+
+// authFailureTracker measures how long reconnect attempts have been rejected
+// for auth reasons since the last successful connect.
+type authFailureTracker struct {
+	window time.Duration
+	gap    time.Duration
+
+	mu       sync.Mutex
+	first    time.Time
+	last     time.Time
+	failures int
+	exceeded bool
+}
+
+// record notes one auth failure at now. It returns the failure count, the time
+// since the first failure, and whether this call is the one that ran out the
+// window.
+func (t *authFailureTracker) record(now time.Time) (int, time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.failures > 0 && t.gap > 0 && now.Sub(t.last) > t.gap {
+		t.failures, t.exceeded = 0, false
+	}
+	if t.failures == 0 {
+		t.first = now
+	}
+	t.failures++
+	t.last = now
+	elapsed := now.Sub(t.first)
+	newlyExceeded := !t.exceeded && elapsed >= t.window
+	if newlyExceeded {
+		t.exceeded = true
+	}
+	return t.failures, elapsed, newlyExceeded
+}
+
+// windowExceeded reports whether auth failures have outlasted the window and
+// are still recent. Without a new auth failure for the gap, for example during
+// a transport-only outage after the auth service recovers, the window counts
+// as stale.
+func (t *authFailureTracker) windowExceeded(now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.exceeded && (t.gap <= 0 || now.Sub(t.last) <= t.gap)
+}
+
+func (t *authFailureTracker) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.failures, t.exceeded = 0, false
+	t.first, t.last = time.Time{}, time.Time{}
+}
+
+func isAuthError(err error) bool {
+	return errors.Is(err, nats.ErrAuthorization) ||
+		errors.Is(err, nats.ErrAuthExpired) ||
+		errors.Is(err, nats.ErrAuthRevoked) ||
+		errors.Is(err, nats.ErrAccountAuthExpired)
 }
 
 // connectWithRetry calls nats.Connect until it succeeds, the context ends, the
@@ -188,10 +278,15 @@ func isPermanentConnectError(err error) bool {
 }
 
 // StatusOK reports whether the NATS connection can still recover. It is false
-// only once nats.go has closed the connection for good; a connection that is
-// reconnecting still reports true.
+// once nats.go has closed the connection for good, or while the client is
+// disconnected after NATS has rejected its credentials for longer than the
+// auth failure window. A connection that is reconnecting through an outage
+// still reports true.
 func (c *client) StatusOK() bool {
-	return !c.nc.IsClosed()
+	if c.nc.IsClosed() {
+		return false
+	}
+	return c.auth == nil || !c.auth.windowExceeded(time.Now()) || c.nc.IsConnected()
 }
 
 // Name identifies the NATS connection in the agent liveness probe.

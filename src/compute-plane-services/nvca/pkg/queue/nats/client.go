@@ -58,8 +58,9 @@ type storedMessage struct {
 type client struct {
 	clusterID string
 
-	nc *nats.Conn
-	js jetstream.JetStream
+	nc   *nats.Conn
+	js   jetstream.JetStream
+	auth *authFailureTracker
 
 	consumersMu sync.Mutex
 	consumers   map[string]jetstream.Consumer

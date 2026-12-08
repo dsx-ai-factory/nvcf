@@ -275,3 +275,157 @@ func TestClientReconnectsIndefinitelyAndReportsLiveness(t *testing.T) {
 	cl.nc.Close()
 	require.False(t, cl.StatusOK(), "a closed connection is not live")
 }
+
+func TestAuthFailureTracker(t *testing.T) {
+	tr := &authFailureTracker{window: time.Minute, gap: 30 * time.Second}
+	start := time.Now()
+
+	n, elapsed, newly := tr.record(start)
+	require.Equal(t, 1, n)
+	require.Zero(t, elapsed)
+	require.False(t, newly)
+
+	for i := 1; i <= 5; i++ {
+		_, _, newly = tr.record(start.Add(time.Duration(i) * 10 * time.Second))
+		require.False(t, newly)
+	}
+	require.False(t, tr.windowExceeded(start.Add(50*time.Second)))
+
+	n, elapsed, newly = tr.record(start.Add(time.Minute))
+	require.Equal(t, 7, n)
+	require.Equal(t, time.Minute, elapsed)
+	require.True(t, newly)
+	require.True(t, tr.windowExceeded(start.Add(time.Minute)))
+
+	_, _, newly = tr.record(start.Add(61 * time.Second))
+	require.False(t, newly, "only the first call past the window reports it")
+	require.True(t, tr.windowExceeded(start.Add(61*time.Second)))
+
+	// A transport-only outage with no new auth failures makes it stale.
+	require.True(t, tr.windowExceeded(start.Add(91*time.Second)))
+	require.False(t, tr.windowExceeded(start.Add(92*time.Second)))
+
+	tr.reset()
+	require.False(t, tr.windowExceeded(start.Add(61*time.Second)))
+	n, elapsed, _ = tr.record(start.Add(2 * time.Minute))
+	require.Equal(t, 1, n)
+	require.Zero(t, elapsed)
+}
+
+func TestAuthFailureTrackerGapRestartsWindow(t *testing.T) {
+	tr := &authFailureTracker{window: time.Minute, gap: 30 * time.Second}
+	start := time.Now()
+
+	// One rejection, a long transport outage with no auth failures, then
+	// one more rejection: the two are not one minute of rejections.
+	tr.record(start)
+	n, elapsed, newly := tr.record(start.Add(90 * time.Second))
+	require.Equal(t, 1, n)
+	require.Zero(t, elapsed)
+	require.False(t, newly)
+	require.False(t, tr.windowExceeded(start.Add(90*time.Second)))
+
+	// A gap also clears an exceeded window.
+	for i := 1; i <= 7; i++ {
+		tr.record(start.Add(90*time.Second + time.Duration(i)*10*time.Second))
+	}
+	require.True(t, tr.windowExceeded(start.Add(160*time.Second)))
+	tr.record(start.Add(10 * time.Minute))
+	require.False(t, tr.windowExceeded(start.Add(10*time.Minute)))
+}
+
+func TestIsAuthError(t *testing.T) {
+	require.True(t, isAuthError(nats.ErrAuthorization))
+	require.True(t, isAuthError(fmt.Errorf("wrapped: %w", nats.ErrAuthExpired)))
+	require.True(t, isAuthError(nats.ErrAuthRevoked))
+	require.True(t, isAuthError(nats.ErrAccountAuthExpired))
+	require.False(t, isAuthError(nats.ErrNoServers))
+	require.False(t, isAuthError(errors.New("nats: maximum connections exceeded")))
+}
+
+// runReloadableNkeyServer starts a server that accepts the given nkey users and
+// returns a function that reloads it with a new user list.
+func runReloadableNkeyServer(t *testing.T, users ...string) (*server.Server, func(users ...string)) {
+	t.Helper()
+	opts := natstest.DefaultTestOptions
+	opts.Port = -1
+	opts.Nkeys = nkeyUsers(users)
+	srv := natstest.RunServer(&opts)
+	t.Cleanup(srv.Shutdown)
+	reload := func(users ...string) {
+		next := opts
+		next.Nkeys = nkeyUsers(users)
+		require.NoError(t, srv.ReloadOptions(&next))
+	}
+	return srv, reload
+}
+
+func nkeyUsers(pubKeys []string) []*server.NkeyUser {
+	out := make([]*server.NkeyUser, 0, len(pubKeys))
+	for _, k := range pubKeys {
+		out = append(out, &server.NkeyUser{Nkey: k})
+	}
+	return out
+}
+
+func connectWithLifecycle(t *testing.T, url string, seed []byte, authWindow time.Duration) *client {
+	t.Helper()
+	authOpt, err := newNkeyAuthOption(string(seed))
+	require.NoError(t, err)
+	tracker := &authFailureTracker{window: authWindow, gap: authFailureGap}
+	opts := append([]nats.Option{authOpt}, connectionLifecycleOptions(testLogEntry(), tracker)...)
+	opts = append(opts, nats.ReconnectWait(20*time.Millisecond), nats.ReconnectJitter(0, 0))
+	nc, err := nats.Connect(url, opts...)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	return &client{nc: nc, auth: tracker}
+}
+
+func TestReconnectRidesOutShortAuthRejection(t *testing.T) {
+	seed, pubKey := newUserSeed(t)
+	ctlSeed, ctlPubKey := newUserSeed(t)
+	srv, reload := runReloadableNkeyServer(t, pubKey, ctlPubKey)
+
+	cl := connectWithLifecycle(t, srv.ClientURL(), seed, 10*time.Second)
+	nc := cl.nc
+
+	// Control: nats.go's default closes after the same auth error twice.
+	ctlAuth, err := newNkeyAuthOption(string(ctlSeed))
+	require.NoError(t, err)
+	ctl, err := nats.Connect(srv.ClientURL(), ctlAuth, nats.MaxReconnects(-1),
+		nats.ReconnectWait(20*time.Millisecond), nats.ReconnectJitter(0, 0))
+	require.NoError(t, err)
+	t.Cleanup(ctl.Close)
+
+	_, otherPubKey := newUserSeed(t)
+	reload(otherPubKey)
+	require.Eventually(t, ctl.IsClosed, 5*time.Second, 10*time.Millisecond, "default client should give up")
+	time.Sleep(500 * time.Millisecond)
+	require.False(t, nc.IsClosed(), "auth failures inside the window must not close the connection")
+	require.True(t, cl.StatusOK())
+
+	reload(pubKey)
+	require.Eventually(t, nc.IsConnected, 5*time.Second, 10*time.Millisecond)
+	require.False(t, nc.IsClosed())
+}
+
+func TestLivenessFailsAfterPersistentAuthRejection(t *testing.T) {
+	seed, pubKey := newUserSeed(t)
+	srv, reload := runReloadableNkeyServer(t, pubKey)
+
+	cl := connectWithLifecycle(t, srv.ClientURL(), seed, 300*time.Millisecond)
+	require.True(t, cl.StatusOK())
+
+	_, otherPubKey := newUserSeed(t)
+	start := time.Now()
+	reload(otherPubKey)
+	require.Eventually(t, func() bool { return !cl.StatusOK() }, 5*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	require.False(t, cl.nc.IsClosed(), "the client keeps reconnecting; liveness drives the restart")
+
+	// If the credential is accepted again before the kubelet acts, the
+	// client recovers and liveness clears.
+	reload(pubKey)
+	require.Eventually(t, cl.nc.IsConnected, 5*time.Second, 10*time.Millisecond)
+	require.True(t, cl.StatusOK())
+}

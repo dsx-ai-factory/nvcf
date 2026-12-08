@@ -210,9 +210,9 @@ servers, such as the control-plane Gateway endpoint that registration writes.
 NVCA does not fail over to other NATS servers at startup. If the first
 connection fails, for example because every server is at its connection limit,
 NVCA retries for up to 5 minutes before it exits and Kubernetes restarts it.
-Once connected, NVCA keeps reconnecting through NATS outages. If the connection
-closes for good, for example after repeated authorization failures, the agent
-liveness probe fails and Kubernetes restarts the agent.
+Once connected, NVCA keeps reconnecting through NATS outages. If NATS rejects
+its credentials for more than a minute, the agent liveness probe fails, and
+Kubernetes restarts the agent unless NVCA reconnects first.
 
 The `template`, `install`, and `apply` targets copy this file into `out/` before
 running Helmfile.
