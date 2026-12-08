@@ -140,6 +140,13 @@ go_test(
     ],
 )
 
+# Real pod fixtures read by internal/agent's namespace capture tests.
+filegroup(
+    name = "realpods",
+    srcs = glob(["testdata/realpods/*.json"]),
+    visibility = ["//src/compute-plane-services/nvsnap/internal/agent:__pkg__"],
+)
+
 # Sources read by internal/agent's TestAgentRBACCoversItsClientCalls.
 filegroup(
     name = "go_srcs",

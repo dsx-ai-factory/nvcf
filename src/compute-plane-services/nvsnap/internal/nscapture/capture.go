@@ -472,9 +472,29 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err == nil && len(results) != len(plan.Members) {
 		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
 	}
-	if err != nil {
-		f := refuse(ReasonCaptureFailed, "%v", err)
-		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+	var f *Refusal
+	switch {
+	case err != nil:
+		f = refuse(ReasonCaptureFailed, "%v", err)
+	default:
+		// The references read before the hold are the container the
+		// preflight said the dump saves; a dump of another one was not
+		// judged on what it reads: tried again, not bound on a
+		// reference "not read".
+		for i, m := range plan.Members {
+			if m.Container != "" && results[i].Container != m.Container {
+				f = refuse(ReasonMemberChanged, "pod %s: the dump saved container %q, not %q whose references were read", m.Pod.Name, results[i].Container, m.Container)
+				break
+			}
+		}
+	}
+	if f != nil {
+		if f.Reason == ReasonCaptureFailed {
+			_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+		}
+		// Otherwise (member-changed) nothing is committed: the record is
+		// left capturing, and a later attempt takes it over once its
+		// capture is past its time, within the configuration's attempts.
 		if stopped {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.

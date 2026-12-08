@@ -820,6 +820,11 @@ func transientAPIError(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
+// nsRegistrationsDeadline bounds the list of a namespace's
+// DynamoWorkerMetadata a capture keeps its workers' registrations from,
+// as nscapture.Capturer.RefDeadline bounds its reference reads.
+var nsRegistrationsDeadline = 10 * time.Second
+
 // memberRegistrations reads, for a namespace capture and before anything
 // is held or claimed, the Kubernetes registration of every GPU member
 // that registers through Kubernetes (kubeDiscoveryRank), by member: a
@@ -832,7 +837,7 @@ func transientAPIError(err error) bool {
 // list failed, it has not registered yet) is transient.
 func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) ([]string, *nscapture.Refusal) {
 	out := make([]string, len(plan.Members))
-	total := 0
+	var ranks []int
 	for i, m := range plan.Members {
 		if !m.GPU || !kubeDiscoveryRank(m.Pod) {
 			continue
@@ -840,7 +845,29 @@ func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) (
 		if err := readyOnlyOnceRestored(m.Pod); err != nil {
 			return nil, &nscapture.Refusal{Reason: nscapture.ReasonNoRegistration, Detail: fmt.Sprintf("pod %s: %v", m.Pod.Name, err)}
 		}
-		r, err := a.registrationsOf(ctx, m.Pod)
+		ranks = append(ranks, i)
+	}
+	if len(ranks) == 0 {
+		return out, nil
+	}
+	if a.dynClient == nil {
+		return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: "no client for custom resources to read the members' Kubernetes registrations"}
+	}
+	// One list for the namespace, within nsRegistrationsDeadline: the
+	// edge is not held yet, but the attempt must not hang on the API.
+	lctx, cancel := context.WithTimeout(ctx, nsRegistrationsDeadline)
+	defer cancel()
+	list, err := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(plan.Namespace).List(lctx, metav1.ListOptions{})
+	if err == nil && lctx.Err() != nil {
+		err = fmt.Errorf("past %s: %w", nsRegistrationsDeadline, lctx.Err())
+	}
+	if err != nil {
+		return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("the members' Kubernetes registrations cannot be read now: list DynamoWorkerMetadata in %s: %v", plan.Namespace, err)}
+	}
+	total := 0
+	for _, i := range ranks {
+		m := plan.Members[i]
+		r, err := registrationsIn(m.Pod, list.Items)
 		if err != nil {
 			return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("pod %s: its Kubernetes registration cannot be read now: %v", m.Pod.Name, err)}
 		}

@@ -821,3 +821,30 @@ func TestRegistrationsAreReadBeforeTheHold(t *testing.T) {
 		t.Fatalf("%+v registrations %q", res, rec.Registrations)
 	}
 }
+
+// Item 2 (final review): references are read for the container the
+// preflight said the dump saves. A dump of another container was not
+// judged on what it reads: the attempt is refused, transient
+// (member-changed), and nothing is committed, rather than bound on a
+// reference "not read".
+func TestDumpOfAnotherContainerIsTriedAgain(t *testing.T) {
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	p := podNamed(b, "dsv-0-prefill")
+	p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "other", Env: []corev1.EnvVar{cmKeyRef("X", "plain", "x", false)}})
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == "main" {
+			cs.Name = "other"
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, cs)
+			break
+		}
+	}
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	b.cap.ReadRef = readTestRefs
+	b.eng.preflightContainers = map[string]string{p.Name: "main"}
+	b.eng.dumped = map[string]string{p.Name: "other"}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome == CaptureCaptured || res.Refusal == nil || res.Refusal.Reason != ReasonMemberChanged || res.Refusal.Class() != Transient ||
+		len(b.eng.records) != 0 || !strings.Contains(res.Detail, `the dump saved container "other", not "main"`) {
+		t.Fatalf("%+v records %v", res, b.eng.records)
+	}
+}

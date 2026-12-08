@@ -548,7 +548,9 @@ aliases (`serviceAddrs`) are kept for the restore.
   serves, before the edge is held or the record claimed
   (`Capturer.Registrations`, `memberRegistrations`), for every GPU member
   that is a Kubernetes-discovery Dynamo component (`kube_discovery.go`
-  `registrationsOf`). One that cannot be read now (the list failed, the
+  `registrationsOf`), from one list of the namespace's
+  DynamoWorkerMetadata within `nsRegistrationsDeadline` (10 s). One that
+  cannot be read now (the list failed or ran past the deadline, the
   worker has not registered yet) is a transient refusal. One that can
   never be kept is `no-registration`, structural: a container-mode worker
   without a readiness probe (`readyOnlyOnceRestored`), or registrations
@@ -574,6 +576,25 @@ aliases (`serviceAddrs`) are kept for the restore.
   holds the instance) ends the verify restore cold, and the capture is
   failed and captured again while attempts remain
   (`TestNSRestoreFailsWhenTheRegistrationWriteFails`).
+
+  Sidecar-registered workers. On the real DeepSeek and canary workers
+  the Dynamo env (`DYN_DISCOVERY_BACKEND=kubernetes`) is not on the GPU
+  container but on the native `runtime` sidecar, a restartable init
+  container. The worker classification (`kubeDiscoveryRank`,
+  `readyOnlyOnceRestored`, `webhook.dynamoComponent`) reads only regular
+  containers, so for this shape no registration is kept, none is
+  required at restore, and the backstop does not fire. The dump saves the
+  GPU container; the sidecar starts cold in the placeholder, from the
+  new namespace's spec, and registers the worker itself. This shape
+  therefore relies on the sidecar registering again, which the
+  cross-namespace canary run is to prove before the classification
+  changes (`TestRealDynamoSidecarWorkersKeepNoRegistration` pins it).
+
+  The references are read for the container the preflight says the dump
+  saves (`Member.Container`). A dump that saved another container is
+  refused (`member-changed`) and nothing is committed: the record is left
+  capturing, and a later attempt takes it over once that capture is past
+  its time, within the configuration's attempts.
 
   Known limit: a restored Kubernetes-discovery worker still watches its
   old namespace (the watches are refused there, or see the old

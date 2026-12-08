@@ -442,3 +442,93 @@ func TestReadMemberRef(t *testing.T) {
 		}
 	}
 }
+
+// Item 1 (final review): the namespace's registrations are listed once,
+// whatever the number of workers, and within nsRegistrationsDeadline;
+// past it the attempt is refused, transient.
+func TestMemberRegistrationsListOnceWithinADeadline(t *testing.T) {
+	ctx := context.Background()
+	rank := func(name, uid, ip string) *corev1.Pod {
+		p := kubeRank("a", name, uid, ip, "kubernetes")
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}
+		return p
+	}
+	plan := &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{
+		{Pod: rank("w-0", "u-0", "10.0.0.1"), GPU: true}, {Pod: rank("w-1", "u-1", "10.0.0.2"), GPU: true}}}
+	dyn := fakeDyn(workerCR("a", "w-0", "w-0", "u-0", true, workerSpec("10.0.0.1")), workerCR("a", "w-1", "w-1", "u-1", true, workerSpec("10.0.0.2")))
+	lists := 0
+	dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lists++
+		return false, nil, nil
+	})
+	regs, r := (&Agent{dynClient: dyn}).memberRegistrations(ctx, plan)
+	if r != nil || regs[0] == "" || regs[1] == "" || lists != 1 {
+		t.Fatalf("%q %+v, %d lists", regs, r, lists)
+	}
+	defer func(d time.Duration) { nsRegistrationsDeadline = d }(nsRegistrationsDeadline)
+	nsRegistrationsDeadline = 20 * time.Millisecond
+	slow := fakeDyn()
+	slow.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(100 * time.Millisecond)
+		return false, nil, nil
+	})
+	if _, r := (&Agent{dynClient: slow}).memberRegistrations(ctx, plan); r == nil || r.Class() != nscapture.Transient || !strings.Contains(r.Detail, "past") {
+		t.Fatalf("past the deadline: %+v", r)
+	}
+}
+
+// realPod is a real pod fixture of the webhook's tests, in namespace ns.
+func realPod(t *testing.T, name, ns string) *corev1.Pod {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "webhook", "testdata", "realpods", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p corev1.Pod
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Namespace, p.Name, p.UID = ns, name, types.UID(ns+"/"+name)
+	p.Status.PodIP = "10.0.0.7"
+	return &p
+}
+
+// Item 3 (final review), pinned as it is: on the real DeepSeek workers the
+// Dynamo env (DYN_DISCOVERY_BACKEND=kubernetes) is on the native "runtime"
+// sidecar, a restartable init container, not on the GPU container. Such a
+// pod is not read as a Kubernetes-discovery worker: no registration is
+// kept, none is required at restore (the restore proceeds), and the
+// container the capture dumps is the GPU container, never the sidecar,
+// which starts cold in the placeholder and registers again. Changing the
+// classification must change this test (NAMESPACE-CAPTURE-V2.md).
+func TestRealDynamoSidecarWorkersKeepNoRegistration(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"prefill", "decode-leader"} {
+		p := realPod(t, name, "a")
+		sidecar := false
+		for _, c := range p.Spec.InitContainers {
+			if c.Name == "runtime" && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				for _, e := range c.Env {
+					sidecar = sidecar || (e.Name == "DYN_DISCOVERY_BACKEND" && e.Value == "kubernetes")
+				}
+			}
+		}
+		if !sidecar {
+			t.Fatalf("%s: the fixture no longer has the Kubernetes-discovery runtime sidecar", name)
+		}
+		if kubeDiscoveryRank(p) {
+			t.Fatalf("%s: now read as a Kubernetes-discovery worker: the classification changed", name)
+		}
+		if got := gpuContainer(p); got != "main" {
+			t.Fatalf("%s: the dumped container is %q, not the GPU container", name, got)
+		}
+		regs, r := (&Agent{}).memberRegistrations(ctx, &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{{Pod: p, GPU: true}}})
+		if r != nil || regs[0] != "" {
+			t.Fatalf("%s: %q %+v", name, regs, r)
+		}
+		rec := nscapture.Record{GPU: []bool{true}, Registrations: []string{""}}
+		if err := (&Agent{}).writeNamespaceRegistrations(ctx, rec, []*corev1.Pod{realPod(t, name, "b")}); err != nil {
+			t.Fatalf("%s: the restore does not proceed: %v", name, err)
+		}
+	}
+}
