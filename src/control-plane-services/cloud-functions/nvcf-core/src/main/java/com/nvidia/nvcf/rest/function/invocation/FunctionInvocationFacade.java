@@ -100,24 +100,24 @@ public class FunctionInvocationFacade {
                 .functionId(functionId)
                 .functionVersionId(versionId)
                 .build();
-        return issueToken(List.of(function), request.clientId(), ncaId, authentication);
+        return issueToken(ncaId, request.clientId(), List.of(function), authentication);
     }
 
     public InvocationTokenResponse issueMultiFunctionsInvocationToken(
             MultiFunctionsInvocationTokenRequest invocationTokenRequest,
             String ncaId,
             Authentication authentication) {
-        return issueToken(invocationTokenRequest.functions(), invocationTokenRequest.clientId(),
-                          ncaId, authentication);
+        return issueToken(ncaId, invocationTokenRequest.clientId(),
+                          invocationTokenRequest.functions(), authentication);
     }
 
     private InvocationTokenResponse issueToken(
-            List<BasicFunctionDto> functions,
-            String clientId,
             String ncaId,
+            String clientId,
+            List<BasicFunctionDto> functions,
             Authentication authentication) {
         var request = MultiFunctionsInvocationTokenRequest.builder()
-                .functions(scopeToCaller(functions, ncaId, authentication))
+                .functions(scopeToCaller(ncaId, functions, authentication))
                 .clientId(clientId)
                 .build();
         var token = notaryClient.issueFunctionInvocationAssertionToken(request, ncaId);
@@ -125,15 +125,15 @@ public class FunctionInvocationFacade {
     }
 
     private List<BasicFunctionDto> scopeToCaller(
-            List<BasicFunctionDto> functions,
             String ncaId,
+            List<BasicFunctionDto> functions,
             Authentication authentication) {
         if (authentication instanceof NotaryServiceAuthenticationToken notaryToken) {
             requireInAssertion(functions, notaryToken.getFunctionIdToFunctionVersions());
             return functions;
         }
         return isApiKeyAuth(authentication)
-                .map(access -> scopeToApiKey(functions, access, ncaId, authentication))
+                .map(access -> scopeToApiKey(ncaId, functions, access, authentication))
                 .orElse(functions);
     }
 
@@ -157,9 +157,9 @@ public class FunctionInvocationFacade {
 
     // Functions in the key's resource list are checked in memory; only the rest need a lookup.
     private List<BasicFunctionDto> scopeToApiKey(
+            String ncaId,
             List<BasicFunctionDto> functions,
             ApiKeyFunctionAccess access,
-            String ncaId,
             Authentication authentication) {
         if (access.privateFunctionsAllowed() && access.azpFunctionsAllowed()) {
             return functions;
