@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -45,7 +46,7 @@ func TestKillRestoredTree(t *testing.T) {
 	writeStatPPID(t, proc, 23, 20, 203) // the front process
 	writeStatPPID(t, proc, 30, 10, 300) // a sidecar's task: not the tree's
 	var killed []int
-	kill := func(pid int) error { killed = append(killed, pid); return nil }
+	kill := func(pid int, _ uint64) error { killed = append(killed, pid); return nil }
 	n, err := killRestoredTree(proc, 20, 200, kill)
 	slices.Sort(killed)
 	if err != nil || n != 4 || !slices.Equal(killed, []int{20, 21, 22, 23}) {
@@ -196,5 +197,52 @@ func TestRestoreClockInputHandler_BadID(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("id %q: %d, want 400", id, rec.Code)
 		}
+	}
+}
+
+// The tree a failed rank kills is the one its GPU resume saw: a root whose
+// pid another process holds by then is left alone, as are its children.
+func TestRestoredTreeKill_ReusedRootLeftAlone(t *testing.T) {
+	proc := t.TempDir()
+	writeStatPPID(t, proc, 20, 1, 999) // pid 20 is now a later process
+	writeStatPPID(t, proc, 21, 20, 1000)
+	root, start := 20, uint64(200) // what the GPU resume recorded
+	var killed []int
+	tree := restoredTree{procBase: proc, rootPID: &root, rootStart: &start,
+		signal: func(pid int, _ uint64) error { killed = append(killed, pid); return nil }}
+	if n, err := tree.kill(quietFabricLog()); err == nil || n != 0 || len(killed) != 0 {
+		t.Errorf("killed %v (%d, %v), want none", killed, n, err)
+	}
+	writeStatPPID(t, proc, 20, 1, 200)
+	writeStatPPID(t, proc, 21, 20, 201)
+	if n, err := tree.kill(quietFabricLog()); err != nil || n != 2 {
+		t.Errorf("the recorded tree: killed %v (%d, %v), want 20 and 21", killed, n, err)
+	}
+}
+
+// pidfdKill signals a process only while it is the one whose start time
+// was read: a pid taken by another process since is left alone.
+func TestPidfdKill(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	pid := cmd.Process.Pid
+	start, err := procStartTime("/proc", pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pidfdKill("/proc", pid, start+1); err == nil {
+		t.Error("signalled a process of another start time")
+	}
+	if st, _ := readProcStat("/proc", pid); st.state == 'Z' || st.state == 'X' {
+		t.Fatal("the process with the other start time was killed")
+	}
+	if err := pidfdKill("/proc", pid, start); err != nil {
+		t.Fatalf("pidfdKill: %v", err)
+	}
+	if werr := cmd.Wait(); werr == nil || !strings.Contains(werr.Error(), "killed") {
+		t.Errorf("wait: %v, want killed", werr)
 	}
 }

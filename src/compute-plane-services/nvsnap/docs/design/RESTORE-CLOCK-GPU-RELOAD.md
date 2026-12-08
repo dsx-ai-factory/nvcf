@@ -142,10 +142,13 @@ locked until the unlock. The agent bounds what that costs:
   the rank's restore at once, naming the exit; the driver then aborts the other pods instead of waiting
   for an unlock that would find the tree gone. A verdict already written wins, and the exit is reported
   beside it.
-- A GPU rank whose restore fails after CRIU (an abort, no unlock in time, the agent's context ending, the
-  tree exiting, the network unlock or the connector resume failing) has its restored tree killed: the root
-  and every descendant. Left alone, it would sit locked with its GPU launches held until the driver
-  deleted the pod.
+- A GPU rank whose restore fails after CRIU (leading the instance's addresses, reading the dumped
+  clock, the GPU resume, an abort, no unlock in time, the agent's context ending, the tree exiting, the
+  network unlock or the connector resume failing) kills its restored tree: the root its GPU resume
+  entered and every descendant, each signalled through a pidfd only while it is still the process whose
+  start time was read. Its GPU memory and engine processes are then gone rather than frozen. The pod does
+  not fail at once: its idle program keeps the container running, and the pod ends when the driver
+  deletes it or at the session's restore timeout.
 
 The other restored tasks (`timens-resume-pids`, without the GPU processes) still run right after the GPU
 resume. Keeping them stopped through the hold was tried and dropped: a GPU process writing to a pipe
@@ -214,7 +217,8 @@ resume. That is a change to the tool's protocol, not made here.
   rank whose tail fails, or whose wait is cancelled, kills its restored tree, and only that tree
   (`TestRestoreSession_WatchDuringTheHold`, `TestAwaitOpenRestored_WatchesTheTree`,
   `TestGroupRestore_ExitDuringTheHoldAbortsTheGroup`, `TestRestoreTail_Order`,
-  `TestRestoreTail_CancelledWaitKillsTheTree`, `TestKillRestoredTree`).
+  `TestRestoreTail_CancelledWaitKillsTheTree`, `TestRestoreTail_NoKillFailsWithoutPanic`,
+  `TestKillRestoredTree`, `TestRestoredTreeKill_ReusedRootLeftAlone`, `TestPidfdKill`).
 - **Agent, inputs:** a span or estimate past 15 minutes is 15 minutes, never a wrapped duration; an
   invalid rank input fails the group; the driver waits at most 30 s for a rank's input
   (`TestRankClockInput_NoOverflow`, `TestFetchRestoreClockInput_Timeout`,

@@ -33,6 +33,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
@@ -292,11 +294,12 @@ func restoredTreeWatch(procBase string, gpu bool, pid *int, start *uint64) func(
 	}
 }
 
-// killRestoredTree SIGKILLs (kill) the restored tree whose root is host pid
-// root, started at start: the root and every descendant, found by their
-// parents. A root whose start time is not start (its pid now another
-// process's) is not touched. It returns how many it killed.
-func killRestoredTree(procBase string, root int, start uint64, kill func(int) error) (int, error) {
+// killRestoredTree SIGKILLs (signal) the restored tree whose root is host
+// pid root, started at start: the root and every descendant, found by
+// their parents, each with its own start time for signal to check. A root
+// whose start time is not start (its pid now another process's) is not
+// touched. It returns how many it killed.
+func killRestoredTree(procBase string, root int, start uint64, signal func(pid int, start uint64) error) (int, error) {
 	if root <= 0 {
 		return 0, errors.New("no restored root to kill")
 	}
@@ -305,39 +308,69 @@ func killRestoredTree(procBase string, root int, start uint64, kill func(int) er
 		return 0, fmt.Errorf("the restored root, host pid %d: %w", root, err)
 	}
 	if st.start != start {
-		return 0, fmt.Errorf("host pid %d is no longer the restored root", root)
+		return 0, fmt.Errorf("host pid %d is no longer the restored root (started at %d, not %d); leaving it alone", root, st.start, start)
 	}
 	ents, err := os.ReadDir(procBase)
 	if err != nil {
 		return 0, err
 	}
-	children := map[int][]int{}
+	type proc struct {
+		pid   int
+		start uint64
+	}
+	children := map[int][]proc{}
 	for _, e := range ents {
 		pid, aerr := strconv.Atoi(e.Name())
 		if aerr != nil {
 			continue
 		}
 		if s, serr := readProcStat(procBase, pid); serr == nil {
-			children[s.ppid] = append(children[s.ppid], pid)
+			children[s.ppid] = append(children[s.ppid], proc{pid, s.start})
 		}
 	}
-	tree, seen := []int{root}, map[int]bool{root: true}
+	tree, seen := []proc{{root, start}}, map[int]bool{root: true}
 	for i := 0; i < len(tree); i++ {
-		for _, c := range children[tree[i]] {
-			if !seen[c] {
-				seen[c] = true
+		for _, c := range children[tree[i].pid] {
+			if !seen[c.pid] {
+				seen[c.pid] = true
 				tree = append(tree, c)
 			}
 		}
 	}
 	n := 0
 	var errs []error
-	for _, pid := range tree {
-		if kerr := kill(pid); kerr != nil && !errors.Is(kerr, syscall.ESRCH) {
-			errs = append(errs, fmt.Errorf("kill %d: %w", pid, kerr))
+	for _, p := range tree {
+		if kerr := signal(p.pid, p.start); kerr != nil && !errors.Is(kerr, syscall.ESRCH) {
+			errs = append(errs, fmt.Errorf("kill %d: %w", p.pid, kerr))
 			continue
 		}
 		n++
 	}
 	return n, errors.Join(errs...)
+}
+
+// pidfdKill SIGKILLs host pid pid only while it is the process that
+// started at start: it opens a pidfd for it, checks the start time, and
+// signals through the pidfd, so a pid freed and taken by another process
+// in between is not signalled. Without pidfds (ENOSYS) it checks the start
+// time and signals the pid.
+func pidfdKill(procBase string, pid int, start uint64) error {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil && !errors.Is(err, unix.ENOSYS) {
+		return err
+	}
+	if err == nil {
+		defer func() { _ = unix.Close(fd) }()
+	}
+	st, serr := readProcStat(procBase, pid)
+	if serr != nil {
+		return serr
+	}
+	if st.start != start {
+		return fmt.Errorf("host pid %d started at %d, not %d: another process; not signalled", pid, st.start, start)
+	}
+	if err != nil {
+		return syscall.Kill(pid, syscall.SIGKILL)
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
 }
