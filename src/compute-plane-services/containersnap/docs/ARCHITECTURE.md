@@ -277,8 +277,11 @@ containersnapd exits.
 
 `src/mesh/`, gRPC service `ContainersnapMesh` (`proto/mesh.proto`) on
 `--mesh-port` (9881). Every node holds the full membership list, learned by
-gossip from `--seed-peer`; after a node has synced once, its seeds are
-ordinary members. For each chain, rendezvous hashing (HRW) over the live
+gossip from `--seed-peer`. Each node sends its own row, freshly stamped, in
+every `Sync`, so liveness spreads with gossip. A node also gossips with a
+Dead member or a seed one round in ten, and every round when no member is
+live, so a node cut off from every peer for longer than 15 s joins again
+when the network returns. For each chain, rendezvous hashing (HRW) over the live
 members picks the same 3 trackers on every node; `register_chains` sends
 `Advertise` to them and `find_peers` sends `Lookup` to them in parallel and
 merges the answers. Nothing is persisted; after a restart, gossip and the
@@ -288,6 +291,8 @@ next advertisement refill both tables.
 |---|---|---|
 | Gossip | one `Sync` with a random member every 1 s | `src/mesh/gossip.rs` |
 | Member marked Dead | not seen for 15 s | `src/mesh/gossip.rs` |
+| Dead member removed | 10 min after it was last seen | `DEFAULT_EVICT_AFTER` |
+| Gossip to a Dead member or seed | one round in 10; every round when no member is live | `PROBE_EVERY` |
 | Trackers per chain | 3 (all members when fewer) | `REPLICATION_K` |
 | Live advertisement TTL | 45 s | `ADVERTISEMENT_TTL` |
 | Pending advertisement TTL | 300 s | `PENDING_ADVERTISEMENT_TTL` |

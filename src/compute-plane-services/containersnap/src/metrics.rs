@@ -241,6 +241,7 @@ pub struct Metrics {
     mesh_advertise_rpc_out: AtomicU64,
     mesh_lookup_rpc_out: AtomicU64,
     mesh_marked_dead: AtomicU64,
+    mesh_evicted: AtomicU64,
     mesh_gossip_restarts: AtomicU64,
 
     // Mesh gauges. Periodic samples written by the gossip tick. Frozen
@@ -385,6 +386,7 @@ impl Metrics {
             mesh_advertise_rpc_out: AtomicU64::new(0),
             mesh_lookup_rpc_out: AtomicU64::new(0),
             mesh_marked_dead: AtomicU64::new(0),
+            mesh_evicted: AtomicU64::new(0),
             mesh_gossip_restarts: AtomicU64::new(0),
             mesh_members_alive: AtomicU64::new(0),
             mesh_members_suspect: AtomicU64::new(0),
@@ -608,6 +610,11 @@ impl Metrics {
             self.mesh_marked_dead.fetch_add(n, Ordering::Relaxed);
         }
     }
+    pub fn add_mesh_evicted(&self, n: u64) {
+        if n > 0 {
+            self.mesh_evicted.fetch_add(n, Ordering::Relaxed);
+        }
+    }
     pub fn inc_mesh_gossip_restart(&self) {
         self.mesh_gossip_restarts.fetch_add(1, Ordering::Relaxed);
     }
@@ -680,6 +687,7 @@ impl Metrics {
             mesh_advertise_rpc_out: self.mesh_advertise_rpc_out.load(Ordering::Relaxed),
             mesh_lookup_rpc_out: self.mesh_lookup_rpc_out.load(Ordering::Relaxed),
             mesh_marked_dead: self.mesh_marked_dead.load(Ordering::Relaxed),
+            mesh_evicted: self.mesh_evicted.load(Ordering::Relaxed),
             mesh_gossip_restarts: self.mesh_gossip_restarts.load(Ordering::Relaxed),
             mesh_members_alive: self.mesh_members_alive.load(Ordering::Relaxed),
             mesh_members_suspect: self.mesh_members_suspect.load(Ordering::Relaxed),
@@ -978,6 +986,13 @@ impl Metrics {
         );
         line(
             &mut out,
+            "containersnap_mesh_evicted_total",
+            "counter",
+            "Mesh: Dead members removed from the table after DEFAULT_EVICT_AFTER.",
+            s.mesh_evicted,
+        );
+        line(
+            &mut out,
             "containersnap_mesh_gossip_restarts_total",
             "counter",
             "Mesh: gossip loop restarted by the supervisor (panic recovery). Sustained motion indicates a crash loop.",
@@ -1178,6 +1193,7 @@ struct Snapshot {
     mesh_advertise_rpc_out: u64,
     mesh_lookup_rpc_out: u64,
     mesh_marked_dead: u64,
+    mesh_evicted: u64,
     mesh_gossip_restarts: u64,
     mesh_members_alive: u64,
     mesh_members_suspect: u64,

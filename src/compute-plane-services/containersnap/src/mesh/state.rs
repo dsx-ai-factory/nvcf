@@ -79,6 +79,9 @@ pub struct MeshState {
     pub me: Arc<SelfIdentity>,
     pub members: Arc<RwLock<Membership>>,
     pub ads: Arc<Mutex<Advertisements>>,
+    /// The --seed-peer addresses. Gossip probes them, as it does Dead
+    /// members, so a node that lost every peer can join again.
+    pub seeds: Arc<Vec<(IpAddr, u16)>>,
     /// Optional process-wide metrics sink. `None` keeps tests and any
     /// non-containersnapd use of MeshState free of a metrics dependency;
     /// production wires this from `main.rs`.
@@ -103,8 +106,15 @@ impl MeshState {
             me,
             members: Arc::new(RwLock::new(members)),
             ads: Arc::new(Mutex::new(Advertisements::new())),
+            seeds: Arc::new(Vec::new()),
             metrics: None,
         }
+    }
+
+    /// Set the seed peers gossip probes (see `seeds`).
+    pub fn with_seeds(mut self, seeds: Vec<(IpAddr, u16)>) -> Self {
+        self.seeds = Arc::new(seeds);
+        self
     }
 
     /// Attach a process-wide metrics sink so server/gossip/discovery

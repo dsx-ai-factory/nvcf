@@ -1139,3 +1139,165 @@ async fn register_chains_is_not_serialised_behind_a_slow_tracker() {
         "40 chains took {took:?} against one silent tracker"
     );
 }
+
+fn dead_member(addr: &str, seen_ago: Duration) -> MemberInfo {
+    MemberInfo {
+        addr: ip(addr),
+        port: 9881,
+        incarnation: 1,
+        state: MemberState::Dead,
+        last_seen: std::time::SystemTime::now() - seen_ago,
+    }
+}
+
+#[test]
+fn evict_dead_removes_only_long_dead_members() {
+    let mut m = membership_of(&["10.0.0.1", "10.0.0.2"]);
+    m.upsert(
+        nid("10.0.0.3"),
+        dead_member("10.0.0.3", Duration::from_secs(700)),
+    );
+    m.upsert(
+        nid("10.0.0.4"),
+        dead_member("10.0.0.4", Duration::from_secs(30)),
+    );
+    let removed = m.evict_dead(&nid("10.0.0.1"), Duration::from_secs(600));
+    assert_eq!(removed, 1);
+    assert!(m.get(&nid("10.0.0.3")).is_none(), "long-dead member stays");
+    assert!(
+        m.get(&nid("10.0.0.4")).is_some(),
+        "recently dead member removed"
+    );
+    assert!(m.get(&nid("10.0.0.2")).is_some(), "alive member removed");
+}
+
+#[test]
+fn evict_dead_never_removes_self() {
+    let mut m = Membership::new();
+    m.upsert(
+        nid("10.0.0.1"),
+        dead_member("10.0.0.1", Duration::from_secs(3600)),
+    );
+    assert_eq!(m.evict_dead(&nid("10.0.0.1"), Duration::from_secs(600)), 0);
+    assert!(m.get(&nid("10.0.0.1")).is_some());
+}
+
+#[test]
+fn mark_stale_dead_refreshes_our_own_row() {
+    // Our row is our heartbeat in every Sync: it must not age.
+    let mut m = Membership::new();
+    let mut me = MemberInfo::alive(ip("10.0.0.1"), 9881, 1);
+    me.last_seen = std::time::SystemTime::now() - Duration::from_secs(3600);
+    m.upsert(nid("10.0.0.1"), me);
+    m.mark_stale_dead(&nid("10.0.0.1"), Duration::from_secs(15));
+    let age = std::time::SystemTime::now()
+        .duration_since(m.get(&nid("10.0.0.1")).unwrap().last_seen)
+        .unwrap();
+    assert!(age < Duration::from_secs(1), "own row is {age:?} old");
+}
+
+#[test]
+fn merge_does_not_resurrect_a_stale_or_dead_unknown_member() {
+    let mut m = Membership::new();
+    // The sender last saw it 20 s ago: past the 15 s Dead threshold.
+    merge_member(
+        &mut m,
+        &self_nid(),
+        mk_proto_entry("10.0.0.7", "10.0.0.7", 9881, 1, ProtoState::Alive, 20_000),
+    );
+    // The sender holds it Dead.
+    merge_member(
+        &mut m,
+        &self_nid(),
+        mk_proto_entry("10.0.0.8", "10.0.0.8", 9881, 1, ProtoState::Dead, 0),
+    );
+    // Fresh and alive: inserted.
+    merge_member(
+        &mut m,
+        &self_nid(),
+        mk_proto_entry("10.0.0.9", "10.0.0.9", 9881, 1, ProtoState::Alive, 500),
+    );
+    assert!(m.get(&nid("10.0.0.7")).is_none());
+    assert!(m.get(&nid("10.0.0.8")).is_none());
+    assert!(m.get(&nid("10.0.0.9")).is_some());
+}
+
+#[test]
+fn pick_peer_probes_dead_members_and_seeds() {
+    use super::gossip::pick_peer;
+    let me = ip("10.0.0.1");
+    let state = MeshState::new(SelfIdentity::new(me, 9881, 9880))
+        .with_seeds(vec![(ip("10.0.0.5"), 9881), (me, 9881)]);
+    // Only a Dead member and a seed: every round goes to one of them.
+    state.members.write().unwrap().upsert(
+        nid("10.0.0.3"),
+        dead_member("10.0.0.3", Duration::from_secs(30)),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..200 {
+        seen.insert(pick_peer(&state, false).unwrap().node_id);
+    }
+    assert_eq!(
+        seen,
+        [nid("10.0.0.3"), nid("10.0.0.5")].into_iter().collect(),
+        "self must never be picked"
+    );
+
+    // With a live member: ordinary rounds go to it, probe rounds do not.
+    state
+        .members
+        .write()
+        .unwrap()
+        .upsert(nid("10.0.0.2"), MemberInfo::alive(ip("10.0.0.2"), 9881, 1));
+    for _ in 0..50 {
+        assert_eq!(pick_peer(&state, false).unwrap().node_id, nid("10.0.0.2"));
+        assert_ne!(pick_peer(&state, true).unwrap().node_id, nid("10.0.0.2"));
+    }
+}
+
+#[tokio::test]
+async fn nodes_that_marked_each_other_dead_rejoin() {
+    // A network blip of more than the Dead threshold: each node holds the
+    // other Dead. Before, neither gossiped with a Dead member again, and
+    // they stayed apart until containersnapd restarted.
+    let (a, b) = (ip("127.0.0.21"), ip("127.0.0.22"));
+    let sa = MeshState::new(SelfIdentity::new(a, 0, 19921));
+    let sb = MeshState::new(SelfIdentity::new(b, 0, 19922));
+    let pa = spawn_mesh_node(sa.clone(), "127.0.0.21").await;
+    let pb = spawn_mesh_node(sb.clone(), "127.0.0.22").await;
+    let mut dead_b = dead_member("127.0.0.22", Duration::from_secs(30));
+    dead_b.port = pb;
+    let mut dead_a = dead_member("127.0.0.21", Duration::from_secs(30));
+    dead_a.port = pa;
+    {
+        let mut g = sa.members.write().unwrap();
+        g.upsert(NodeId::from_addr(a), MemberInfo::alive(a, pa, 1));
+        g.upsert(NodeId::from_addr(b), dead_b);
+    }
+    {
+        let mut g = sb.members.write().unwrap();
+        g.upsert(NodeId::from_addr(b), MemberInfo::alive(b, pb, 1));
+        g.upsert(NodeId::from_addr(a), dead_a);
+    }
+
+    gossip::gossip_tick(&sb).await.expect("b reaches a");
+
+    let state_of = |s: &MeshState, id: IpAddr| {
+        s.members
+            .read()
+            .unwrap()
+            .get(&NodeId::from_addr(id))
+            .unwrap()
+            .state
+    };
+    assert_eq!(
+        state_of(&sb, a),
+        MemberState::Alive,
+        "b revives a after reaching it"
+    );
+    assert_eq!(
+        state_of(&sa, b),
+        MemberState::Alive,
+        "a revives b from b's own fresh row"
+    );
+}

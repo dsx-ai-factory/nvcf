@@ -145,7 +145,6 @@ impl Membership {
 
     /// Remove a member by id. No-op if absent. Bumps epoch if a
     /// member was actually removed.
-    #[allow(dead_code)] // wired in future Dead-eviction PR; kept for that caller
     pub fn remove(&mut self, id: &NodeId) -> Option<MemberInfo> {
         let removed = self.members.remove(id);
         if removed.is_some() {
@@ -154,18 +153,19 @@ impl Membership {
         removed
     }
 
-    /// Mark members not seen for at least `expiry` as Dead. `self_id`
-    /// is excluded from the sweep — we can't be Dead from our own
-    /// perspective, and gossip never bumps self.last_seen (the loop
-    /// only bumps the target it just synced with, which is never
-    /// self). Without this guard a node would mark its own row Dead
-    /// 15s after startup and then send "I'm dead" claims outward.
+    /// Mark members not seen for at least `expiry` as Dead, and refresh
+    /// our own row: a node always sees itself now, so the row it sends
+    /// in each Sync is its heartbeat. Without that refresh our row's
+    /// last_seen stayed at startup, liveness spread only by direct
+    /// contact, and peers could mark a live node Dead.
     /// Returns the count of state transitions for metrics.
     pub fn mark_stale_dead(&mut self, self_id: &NodeId, expiry: Duration) -> usize {
         let now = SystemTime::now();
         let mut transitioned = 0usize;
         for (id, info) in self.members.iter_mut() {
             if id == self_id {
+                info.last_seen = now;
+                info.state = MemberState::Alive;
                 continue;
             }
             if info.state == MemberState::Dead {
@@ -181,6 +181,27 @@ impl Membership {
             self.epoch = self.epoch.wrapping_add(1);
         }
         transitioned
+    }
+
+    /// Remove members Dead and not seen for at least `older_than`. Our own
+    /// row is never removed. Without this the table kept every node that
+    /// ever left the cluster. Returns the count removed.
+    pub fn evict_dead(&mut self, self_id: &NodeId, older_than: Duration) -> usize {
+        let now = SystemTime::now();
+        let gone: Vec<NodeId> = self
+            .members
+            .iter()
+            .filter(|(id, info)| {
+                *id != self_id
+                    && info.state == MemberState::Dead
+                    && now.duration_since(info.last_seen).unwrap_or(Duration::ZERO) >= older_than
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone {
+            self.remove(id);
+        }
+        gone.len()
     }
 
     /// Count members bucketed by state — (alive, suspect, dead).

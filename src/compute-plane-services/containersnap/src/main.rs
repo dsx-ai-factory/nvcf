@@ -769,6 +769,7 @@ async fn build_discovery(
         // After any one succeeds, gossip takes over and seeds become
         // ordinary members. We don't block startup on bootstrap —
         // a tick of the gossip loop will retry.
+        let mut seed_addrs: Vec<(std::net::IpAddr, u16)> = Vec::new();
         if let Some(ref seeds) = args.seed_peer {
             let mut count = 0usize;
             for s in seeds.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -809,6 +810,7 @@ async fn build_discovery(
                     info!("  --seed-peer entry `{}` is self; skipping inject", s);
                     continue;
                 }
+                seed_addrs.push((addr, port));
                 let info_ = mesh::membership::MemberInfo::alive(addr, port, 0);
                 if let Ok(mut m) = state.members.write() {
                     m.upsert(id, info_);
@@ -817,6 +819,7 @@ async fn build_discovery(
             }
             info!("  discovery:    seeded {} mesh peer(s)", count);
         }
+        let state = state.with_seeds(seed_addrs);
 
         // Spawn the gRPC server on `mesh_port`. Same listener for
         // both the server-handler and outbound client; the client

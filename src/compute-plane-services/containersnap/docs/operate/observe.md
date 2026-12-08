@@ -90,12 +90,13 @@ Mesh discovery only ([ARCHITECTURE.md §2](../ARCHITECTURE.md#wait-or-pull)).
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them. Alive is the cluster size minus one once gossip has converged. Dead members are never removed, so `_dead` counts every node that ever left; no alert uses it. |
+| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them. Alive is the cluster size minus one once gossip has converged. A Dead member is removed 10 m after it was last seen. |
 | `containersnap_mesh_membership_epoch` | This node's membership incarnation. |
 | `containersnap_mesh_gossip_ticks_total` | Gossip rounds; about one per second. |
 | `containersnap_mesh_gossip_errors_total` | Failed `Sync` calls. A steady rate means an unreachable member. |
 | `containersnap_mesh_gossip_restarts_total` | The gossip loop panicked and was restarted. Any increase is a bug. |
 | `containersnap_mesh_marked_dead_total` | Members marked Dead. |
+| `containersnap_mesh_evicted_total` | Dead members removed from the table. |
 | `containersnap_mesh_advertisement_chains`, `_entries` | Chains, and advertisements, this node holds as a tracker. |
 | `containersnap_mesh_{advertise,lookup}_rpc_{in,out}_total`, `containersnap_mesh_sync_rpc_in_total` | Mesh RPCs. |
 

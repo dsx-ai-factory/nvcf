@@ -50,6 +50,19 @@ pub const DEFAULT_GOSSIP_INTERVAL: Duration = Duration::from_secs(1);
 /// removals.
 pub const DEFAULT_DEAD_THRESHOLD: Duration = Duration::from_secs(15);
 
+/// A Dead member is removed this long after it was last seen, so the
+/// table does not keep every node that ever left. Long enough for the
+/// Dead state to reach every node first.
+pub const DEFAULT_EVICT_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// One gossip round in this many goes to a Dead member or a seed peer
+/// instead of a live member (every round, when no member is live). Without
+/// these probes a node that lost every peer for DEFAULT_DEAD_THRESHOLD (a
+/// network blip) never gossiped again: it skipped its Dead peers, they
+/// skipped it, and it stayed out of the mesh until containersnapd
+/// restarted.
+pub const PROBE_EVERY: u64 = 10;
+
 /// Initial restart backoff. Doubles each restart up to MAX_RESTART_BACKOFF.
 const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 /// Ceiling on the supervisor's backoff between gossip-loop restarts.
@@ -124,12 +137,14 @@ async fn gossip_loop(state: MeshState) {
     // Skip the first tick that fires immediately — first sync
     // would race with bootstrap establishment.
     interval.tick().await;
+    let mut round: u64 = 0;
     loop {
         interval.tick().await;
+        round = round.wrapping_add(1);
         if let Some(m) = state.metrics.as_ref() {
             m.inc_mesh_gossip_tick();
         }
-        if let Err(e) = gossip_tick(&state).await {
+        if let Err(e) = gossip_round(&state, round.is_multiple_of(PROBE_EVERY)).await {
             if let Some(m) = state.metrics.as_ref() {
                 m.inc_mesh_gossip_error();
             }
@@ -147,6 +162,19 @@ async fn gossip_loop(state: MeshState) {
                 m.add_mesh_marked_dead(evicted as u64);
             }
             warn!("gossip: marked {} stale members Dead", evicted);
+        }
+        let removed = match state.members.write() {
+            Ok(mut m) => m.evict_dead(&state.me.node_id, DEFAULT_EVICT_AFTER),
+            Err(_) => 0,
+        };
+        if removed > 0 {
+            if let Some(m) = state.metrics.as_ref() {
+                m.add_mesh_evicted(removed as u64);
+            }
+            warn!(
+                "gossip: removed {} members Dead for {:?}",
+                removed, DEFAULT_EVICT_AFTER
+            );
         }
         // Refresh mesh gauges so /metrics shows current cluster
         // shape. Cheap (two read locks + six atomic stores) and
@@ -191,8 +219,14 @@ pub(crate) fn sample_mesh_gauges(state: &MeshState) {
 /// RPC_TIMEOUT shape.
 pub(crate) const GOSSIP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
+#[cfg(test)]
 pub(crate) async fn gossip_tick(state: &MeshState) -> Result<(), anyhow::Error> {
-    let target = pick_random_peer(state)?;
+    gossip_round(state, false).await
+}
+
+/// One round with a peer from pick_peer (`probe`: a Dead member or seed).
+pub(crate) async fn gossip_round(state: &MeshState, probe: bool) -> Result<(), anyhow::Error> {
+    let target = pick_peer(state, probe)?;
     let endpoint = format!("http://{}:{}", target.addr, target.port);
     let mut client = tokio::time::timeout(
         GOSSIP_RPC_TIMEOUT,
@@ -216,6 +250,12 @@ pub(crate) async fn gossip_tick(state: &MeshState) -> Result<(), anyhow::Error> 
     .into_inner();
 
     let self_id = state.me.node_id.clone();
+    // The target's own incarnation, for reviving or adding it below.
+    let target_incarnation = resp
+        .members
+        .iter()
+        .find(|e| e.node_id == target.node_id.as_str())
+        .map(|e| e.incarnation);
     // Per-member lock cycling: same correctness as one big write
     // (any individual merge is independent), but a concurrent
     // find_peers / gossip_tick / Sync handler can interleave
@@ -230,21 +270,21 @@ pub(crate) async fn gossip_tick(state: &MeshState) -> Result<(), anyhow::Error> 
             .map_err(|_| anyhow::anyhow!("members lock poisoned"))?;
         merge_member(&mut members, &self_id, incoming);
     }
-    // Bump the target's last_seen since we just heard from them
-    // successfully — the merge above might or might not have done
-    // it depending on what their last_seen_ms_ago field said.
+    // We just heard from the target directly: it is Alive, whatever our
+    // table said (Dead included), and a seed not yet in the table joins it.
     let mut members = state
         .members
         .write()
         .map_err(|_| anyhow::anyhow!("members lock poisoned"))?;
-    if let Some(info) = members.get(&target.node_id).cloned() {
-        let mut bumped = info;
-        bumped.last_seen = SystemTime::now();
-        if bumped.state == MemberState::Suspect {
-            bumped.state = MemberState::Alive;
-        }
-        members.upsert(target.node_id, bumped);
+    let mut info = members.get(&target.node_id).cloned().unwrap_or_else(|| {
+        MemberInfo::alive(target.addr, target.port, target_incarnation.unwrap_or(0))
+    });
+    info.last_seen = SystemTime::now();
+    info.state = MemberState::Alive;
+    if let Some(inc) = target_incarnation {
+        info.incarnation = info.incarnation.max(inc);
     }
+    members.upsert(target.node_id, info);
     Ok(())
 }
 
@@ -268,24 +308,42 @@ fn snapshot_request(state: &MeshState) -> Result<(Vec<MemberEntry>, u64), anyhow
 /// pin the only-self case in an infinite retry loop. If the cluster
 /// is just us (fresh bootstrap), returns an error and the caller
 /// silently skips this tick.
-struct GossipTarget {
-    node_id: NodeId,
-    addr: IpAddr,
-    port: u16,
+pub(crate) struct GossipTarget {
+    pub(crate) node_id: NodeId,
+    pub(crate) addr: IpAddr,
+    pub(crate) port: u16,
 }
 
-fn pick_random_peer(state: &MeshState) -> Result<GossipTarget, anyhow::Error> {
+/// A random live member; with `probe`, or when no member is live, a
+/// random Dead member or seed peer instead (PROBE_EVERY).
+pub(crate) fn pick_peer(state: &MeshState, probe: bool) -> Result<GossipTarget, anyhow::Error> {
     let members = state
         .members
         .read()
         .map_err(|_| anyhow::anyhow!("members lock poisoned"))?;
     let me = &state.me.node_id;
-    let candidates: Vec<(NodeId, IpAddr, u16)> = members
+    let live: Vec<(NodeId, IpAddr, u16)> = members
         .iter()
         .filter(|(id, info)| *id != me && info.state != MemberState::Dead)
         .map(|(id, info)| (id.clone(), info.addr, info.port))
         .collect();
-    let choice = candidates
+    let mut fallback: Vec<(NodeId, IpAddr, u16)> = members
+        .iter()
+        .filter(|(id, info)| *id != me && info.state == MemberState::Dead)
+        .map(|(id, info)| (id.clone(), info.addr, info.port))
+        .collect();
+    for (addr, port) in state.seeds.iter() {
+        let id = NodeId::from_addr(*addr);
+        if &id != me && !live.iter().chain(fallback.iter()).any(|(i, _, _)| *i == id) {
+            fallback.push((id, *addr, *port));
+        }
+    }
+    let pool = if live.is_empty() || (probe && !fallback.is_empty()) {
+        &fallback
+    } else {
+        &live
+    };
+    let choice = pool
         .choose(&mut rand::thread_rng())
         .ok_or_else(|| anyhow::anyhow!("no non-self peers to gossip with"))?
         .clone();
@@ -357,8 +415,16 @@ pub fn merge_member(members: &mut Membership, self_id: &NodeId, incoming: Member
     };
 
     match members.get(&id) {
-        // Rule 2: unknown → insert.
-        None => members.upsert(id, new_info),
+        // Rule 2: unknown → insert, unless the sender itself has not
+        // seen it for DEFAULT_DEAD_THRESHOLD or holds it Dead: a member we
+        // evicted must not come back from a peer's stale row.
+        None => {
+            let stale = now.duration_since(implied_seen).unwrap_or(Duration::ZERO)
+                >= DEFAULT_DEAD_THRESHOLD;
+            if new_info.state != MemberState::Dead && !stale {
+                members.upsert(id, new_info);
+            }
+        }
         Some(existing) => {
             // Rule 3: higher incarnation wins outright.
             if new_info.incarnation > existing.incarnation {
