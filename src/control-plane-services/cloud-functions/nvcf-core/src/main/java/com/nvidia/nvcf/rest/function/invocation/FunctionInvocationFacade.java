@@ -172,16 +172,25 @@ public class FunctionInvocationFacade {
                 scoped.add(function);
                 continue;
             }
-            var contexts = functionInvocationValidationService.lookupAndValidateAccess(
+            functionInvocationValidationService.lookupAndValidateAccess(
                     authentication, ncaId, functionId, versionId);
-            if (versionId != null || !access.allowedVersions().containsKey(functionId)) {
+            if (versionId != null) {
                 scoped.add(function);
                 continue;
             }
-            var versions = new LinkedHashSet<>(
-                    access.allowedVersions().get(functionId).getAllowedVersions());
-            contexts.forEach(context -> versions.add(
-                    context.targetFunction().getFunctionVersionId()));
+            var invocable = functionInvocationValidationService.lookupInvocableVersions(
+                    ncaId, functionId, authentication);
+            if (access.privateFunctionsAllowed()
+                    && invocable.stream().anyMatch(entity -> ncaId.equals(entity.getNcaId()))) {
+                scoped.add(function);
+                continue;
+            }
+            var versions = new LinkedHashSet<UUID>();
+            var keyVersions = access.allowedVersions().get(functionId);
+            if (keyVersions != null) {
+                versions.addAll(keyVersions.getAllowedVersions());
+            }
+            invocable.forEach(entity -> versions.add(entity.getFunctionVersionId()));
             versions.forEach(version -> scoped.add(
                     function.toBuilder().functionVersionId(version).build()));
         }

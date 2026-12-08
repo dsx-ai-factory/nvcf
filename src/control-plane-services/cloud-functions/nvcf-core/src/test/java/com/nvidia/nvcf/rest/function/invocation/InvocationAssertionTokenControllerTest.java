@@ -67,6 +67,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     private static final String API_KEY = "nvapi-stg-some-key";
     private static final UUID OTHER_FUNCTION_ID = UUID.randomUUID();
     private static final UUID OTHER_VERSION_ID = UUID.randomUUID();
+    private static final UUID PUBLIC_VERSION_ID = UUID.randomUUID();
 
     @Value("${nvcf.notary.base-url}")
     private String notaryBaseUrl;
@@ -434,6 +435,26 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     }
 
     @Test
+    void versionlessTokenOutsideKeyCannotInvokePrivateVersion() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", OTHER_FUNCTION_ID + "/*"));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+        assertInvocationDenied(API_KEY, TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        assertInvocationDenied(response.getBody().accessToken(), TEST_FUNCTION_ID,
+                               TEST_VERSION_ID_1);
+    }
+
+    @Test
     void assertionTokenCannotIssueTokenForAnotherFunction() {
         createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
         setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
@@ -492,10 +513,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
                                    TEST_VERSION_ID_1.toString());
 
         assertThat(allowed.getFunctionId()).isEqualTo(TEST_FUNCTION_ID.toString());
-        assertThatThrownBy(() -> functionAuth(token, OTHER_FUNCTION_ID.toString(),
-                                              OTHER_VERSION_ID.toString()))
-                .isInstanceOfSatisfying(StatusRuntimeException.class, e ->
-                        assertThat(e.getStatus().getCode()).isEqualTo(Code.PERMISSION_DENIED));
+        assertInvocationDenied(token, OTHER_FUNCTION_ID, OTHER_VERSION_ID);
     }
 
     @Test
@@ -510,6 +528,12 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(intendedFunctions(response))
                 .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    private void assertInvocationDenied(String bearer, UUID functionId, UUID versionId) {
+        assertThatThrownBy(() -> functionAuth(bearer, functionId.toString(), versionId.toString()))
+                .isInstanceOfSatisfying(StatusRuntimeException.class, e ->
+                        assertThat(e.getStatus().getCode()).isEqualTo(Code.PERMISSION_DENIED));
     }
 
     private static void setApiKeyResources(Resource... resources) {

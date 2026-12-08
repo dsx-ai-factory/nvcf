@@ -143,6 +143,8 @@ class FunctionInvocationFacadeTokenScopeTest {
         when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
                                                        isNull()))
                 .thenReturn(List.of(context(FUNCTION_A, publicVersion)));
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_A, auth))
+                .thenReturn(List.of(function(FUNCTION_A, publicVersion, "public-owner")));
 
         facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
 
@@ -152,16 +154,53 @@ class FunctionInvocationFacadeTokenScopeTest {
     }
 
     @Test
-    void functionAllowedByWildcardIsSignedAsRequested() {
+    void ownFunctionAllowedByAccountWildcardIsSignedAsRequested() {
         var request = request(new BasicFunctionDto(FUNCTION_B, null));
         var auth = apiKey(Map.of(FUNCTION_A, "*"), true, false);
+        var version = UUID.randomUUID();
         when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
                                                        isNull()))
-                .thenReturn(List.of(context(FUNCTION_B, UUID.randomUUID())));
+                .thenReturn(List.of(context(FUNCTION_B, version)));
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
+                .thenReturn(List.of(function(FUNCTION_B, version, NCA_ID)));
 
         facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
 
         assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_B, null));
+    }
+
+    @Test
+    void versionlessRequestOutsideKeyIsPinnedToInvocableVersions() {
+        var request = request(new BasicFunctionDto(FUNCTION_B, null));
+        var auth = apiKey(Map.of(FUNCTION_A, "*"), false, false);
+        var publicVersion = UUID.randomUUID();
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
+                                                       isNull()))
+                .thenReturn(List.of(context(FUNCTION_B, publicVersion)));
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
+                .thenReturn(List.of(function(FUNCTION_B, publicVersion, NCA_ID)));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions())
+                .containsExactly(new BasicFunctionDto(FUNCTION_B, publicVersion));
+    }
+
+    @Test
+    void accountWildcardKeyIsPinnedForSharedFunction() {
+        var request = request(new BasicFunctionDto(FUNCTION_B, null));
+        var auth = apiKey(Map.of(), true, false);
+        var publicVersion = UUID.randomUUID();
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
+                                                       isNull()))
+                .thenReturn(List.of(context(FUNCTION_B, publicVersion)));
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
+                .thenReturn(List.of(function(FUNCTION_B, publicVersion, "other-nca")));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions())
+                .containsExactly(new BasicFunctionDto(FUNCTION_B, publicVersion));
     }
 
     @Test
@@ -244,15 +283,19 @@ class FunctionInvocationFacadeTokenScopeTest {
     }
 
     private static FunctionContext context(UUID functionId, UUID versionId) {
-        return new FunctionContext("subject", NCA_ID, FunctionEntity.builder()
+        return new FunctionContext("subject", NCA_ID, function(functionId, versionId, NCA_ID));
+    }
+
+    private static FunctionEntity function(UUID functionId, UUID versionId, String ownerNcaId) {
+        return FunctionEntity.builder()
                 .functionId(functionId)
                 .functionName("function")
                 .functionStatus(FunctionStatus.ACTIVE)
                 .inferenceUrl("/")
                 .apiBodyFormat(ApiBodyFormat.CUSTOM)
                 .functionVersionId(versionId)
-                .ncaId(NCA_ID)
-                .build());
+                .ncaId(ownerNcaId)
+                .build();
     }
 
     private static Authentication apiKey(Map<UUID, String> scopedFunctions,
