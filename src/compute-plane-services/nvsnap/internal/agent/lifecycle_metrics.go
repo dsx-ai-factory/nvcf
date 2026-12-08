@@ -50,6 +50,10 @@ const (
 	// eventTeardownDeadline: a restored rank's pod was killed before every
 	// rank of its restore had exited (teardown_barrier.go).
 	eventTeardownDeadline = "NvsnapTeardownDeadline"
+	// eventRuleRecaptureSpent: the recapture of an older-rule record was
+	// refused in the namespaces admission held for it, and spent: the
+	// configuration starts cold until its record is retired.
+	eventRuleRecaptureSpent = "NvsnapRuleRecaptureSpent"
 )
 
 // podEvent records an event on pod; nothing without a kube client.

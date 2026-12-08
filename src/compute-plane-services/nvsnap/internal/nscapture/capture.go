@@ -148,6 +148,10 @@ type CaptureResult struct {
 	// ReleaseErr is set when the worker holds of a decided namespace
 	// could not all be cleared: the decision is to be made again.
 	ReleaseErr string
+	// RuleRecaptureErr is set when a refusal could not be counted toward
+	// spending a due rule recapture (RuleRecaptureRefusals): the next
+	// refusal of a held namespace counts it.
+	RuleRecaptureErr string
 	// stopped: the attempt stopped the members (dumped them); they are
 	// deleted, not released into service.
 	stopped bool
@@ -272,6 +276,21 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
 	}
+	res := c.decide(ctx, ns, nsLabels, pods, svcs)
+	// Every refusal comes before the claim (refuse): the engine is told
+	// how admission let the namespace in, so that only a namespace held
+	// for a due rule recapture spends it (RuleRecaptureRefusals).
+	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && res.Outcome == CaptureRefused && res.Key != "" && res.Refusal != nil {
+		if err := rr.RefusedBeforeClaim(ctx, res.Key, AdmissionOf(ns, pods), res.Refusal); err != nil {
+			res.RuleRecaptureErr = err.Error()
+		}
+	}
+	return res
+}
+
+// decide is attempt's decision on namespace ns, read as nsLabels, pods and
+// svcs.
+func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]string, pods []corev1.Pod, svcs []corev1.Service) CaptureResult {
 	plan, err := c.Config.Plan(ns, nsLabels, pods, svcs)
 	_, function := c.Config.Scope(nsLabels)
 	if function && (err == nil || errors.Is(err, ErrNotQualified)) {
@@ -1080,13 +1099,68 @@ func (c *Capturer) refuseOrWait(ctx context.Context, key string, edge []*corev1.
 	return c.refuse(ctx, key, edge, r)
 }
 
-// RuleRecaptureRefusals is a CaptureEngine that is told of every refusal
-// before the claim, of either class: a capture whose record is due its
-// rule recapture (RuleRecaptureDue) holds its namespace at admission, and
-// a refusal must spend that recapture, or bring it nearer to spent, so
-// the holds end (the agent's nsEngine).
+// RuleRecaptureRefusals is a CaptureEngine that is told of every refusal,
+// all of them before the claim, of either class, with how admission let
+// the refused namespace in (a): a capture whose record is due its rule
+// recapture (RuleRecaptureDue) holds new namespaces at admission, and the
+// refusal of one it held must spend that recapture, or bring it nearer to
+// spent, so the holds end (SpendRuleRecapture; the agent's nsEngine).
 type RuleRecaptureRefusals interface {
-	RefusedBeforeClaim(ctx context.Context, key string, r *Refusal) error
+	RefusedBeforeClaim(ctx context.Context, key string, a NamespaceAdmission, r *Refusal) error
+}
+
+// NamespaceAdmission is how admission let a namespace in, read from its
+// live pods (AdmissionOf).
+type NamespaceAdmission struct {
+	Namespace string
+	// Held: a live pod carries a hold admission puts only on a pod of a
+	// namespace it found no usable capture for: the capture readiness
+	// gate, or the worker hold (its annotation, or its volume, which stays
+	// after the hold is released). A namespace admitted while its capture
+	// was usable carries neither, whatever it is refused for later.
+	Held bool
+	// Since is the creation of the namespace's first live pod: when
+	// admission first let the namespace in; zero when no pod is live.
+	Since time.Time
+	// Pod is a held pod: where an event about the namespace goes.
+	Pod *corev1.Pod
+}
+
+// AdmissionOf reads how admission let namespace ns, with pods, in.
+func AdmissionOf(ns string, pods []corev1.Pod) NamespaceAdmission {
+	a := NamespaceAdmission{Namespace: ns}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || Terminal(p) {
+			continue
+		}
+		if t := p.CreationTimestamp.Time; !t.IsZero() && (a.Since.IsZero() || t.Before(a.Since)) {
+			a.Since = t
+		}
+		if admissionHeld(p) {
+			a.Held = true
+			if a.Pod == nil {
+				a.Pod = p
+			}
+		}
+	}
+	return a
+}
+
+// admissionHeld reports pod p admitted with a hold (NamespaceAdmission.Held).
+func admissionHeld(p *corev1.Pod) bool {
+	if capturehold.HasGate(p) {
+		return true
+	}
+	if _, ok := p.Annotations[HoldAnnotation]; ok {
+		return true
+	}
+	for _, v := range p.Spec.Volumes {
+		if v.Name == HoldVolume {
+			return true
+		}
+	}
+	return false
 }
 
 // refuse ends an attempt before anything stopped: the edge serves, and a
@@ -1094,9 +1168,6 @@ type RuleRecaptureRefusals interface {
 func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal) CaptureResult {
 	if r.Class() == Structural && key != "" {
 		_ = c.Engine.RecordRefusal(ctx, key, c.Engine.Sticky(key), r)
-	}
-	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && key != "" {
-		_ = rr.RefusedBeforeClaim(ctx, key, r)
 	}
 	c.Engine.ReleaseEdge(ctx, edge, "NotCaptured", r.Error())
 	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}

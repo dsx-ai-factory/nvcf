@@ -465,17 +465,37 @@ cannot serve again.
     `ruleRecapture`), within the abandoned-capture limit. A recapture
     that fails falls back to the attempt budget, and the record keeps
     `ruleRecapture`, so it cannot loop. While it is due, every new
-    namespace is held for it; a capture refused before its claim spends
-    it, so the holds end: a structural refusal at once (the next attempt
-    would be refused the same way), transient ones after
-    `MaxRuleRecaptureRefusals` (3), counted per rule
-    (`ruleRecaptureRefusals`). Spent, the record is served and restores
-    nowhere, saying why. Two limits: a rule recapture that stops while
-    capturing, past the attempt budget, is never taken over (that needs
-    attempts left), so the configuration starts cold until its record is
-    retired; and during a rollout an agent of an older build, which
-    knows no `ruleRecapture`, can take such a record over and drop the
-    key, so it is due once more on the new build (once per rollout). Nothing is counted against the
+    namespace is held for it; the refusals before the claim of the
+    namespaces held for it spend it, so the holds end
+    (`SpendRuleRecapture`). Only a namespace admission held for the
+    recapture counts: a live pod with the capture readiness gate or a
+    worker hold (its annotation, or its volume, kept after the release),
+    its first pod created no earlier than the first refusal that found the
+    record due (`ruleRecaptureSince`, which that refusal writes and is
+    not counted for). The namespaces already serving when the rollout
+    makes the record due carry no hold, or were held for the capture the
+    record is of, and are refused (`edge-not-held`, a member restarted)
+    each time an agent decides them again; they never count. Of the held
+    namespaces, a structural refusal spends the recapture at once (the
+    next attempt would be refused the same way); transient ones count
+    each namespace once, however often it is refused, and the
+    `MaxRuleRecaptureRefusals`-th (3) namespace spends it
+    (`ruleRecaptureRefusals`, the namespaces, per rule).
+    `agents-unsettled` (an agent rollout, already bounded per namespace
+    by the transient wait) and `record-busy` (another capture holds the
+    record: the recapture itself, whose claim ends its being due) never
+    count. A namespace held in the second before the first refusal can
+    go uncounted: at most one more held scale-up. Spent, the record is
+    served and restores nowhere, saying why: the configuration is cold
+    until its record is retired, said by a warning, a
+    `NvsnapRuleRecaptureSpent` event on the held pod and
+    `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. Two
+    limits: a rule recapture that stops while capturing, past the attempt
+    budget, is never taken over (that needs attempts left), so the
+    configuration starts cold until its record is retired; and during a
+    rollout an agent of an older build, which knows no `ruleRecapture`,
+    can take such a record over and drop the key, so it is due once more
+    on the new build (once per rollout). Nothing is counted against the
     capture meanwhile. A capture being verified whose slots are of an
     older rule (its pods stamped by another build) cannot fill a slot:
     when its verify ends cold for that reason, it is abandoned and its

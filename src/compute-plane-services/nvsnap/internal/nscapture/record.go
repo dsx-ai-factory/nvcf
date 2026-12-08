@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -202,41 +204,92 @@ const RecordRule = "namespace+" + FingerprintRule
 // rule (RuleRecaptureDue).
 const RuleRecaptureKey = "ruleRecapture"
 
-// RuleRecaptureRefusalsKey counts, as "<RecordRule>=<n>", the transient
-// refusals before the claim of a capture whose record was due its rule
-// recapture (SpendRuleRecapture).
+// RuleRecaptureRefusalsKey records, as "<RecordRule>=<ns>,<ns>...", the
+// namespaces admission held for a due rule recapture that were refused
+// before the claim (SpendRuleRecapture): each counted once, at most
+// MaxRuleRecaptureRefusals of them.
 const RuleRecaptureRefusalsKey = "ruleRecaptureRefusals"
 
-// RuleRecaptureRefusedKey is why the rule recapture was last refused.
+// RuleRecaptureRefusedKey is the namespace and why the rule recapture was
+// last refused, of those counted.
 const RuleRecaptureRefusedKey = "ruleRecaptureRefused"
 
-// MaxRuleRecaptureRefusals bounds the transient refusals of a rule
-// recapture: each one held a namespace at admission (a scale-up made to
-// wait) and captured nothing.
+// RuleRecaptureSinceKey is, as "<RecordRule>@<RFC3339>", when the first
+// refusal found the record due its rule recapture: a namespace admitted
+// before it was not held for that recapture (SpendRuleRecapture).
+const RuleRecaptureSinceKey = "ruleRecaptureSince"
+
+// MaxRuleRecaptureRefusals bounds the held namespaces whose transient
+// refusals spend a rule recapture: each was a scale-up made to wait at
+// admission that captured nothing.
 const MaxRuleRecaptureRefusals = 3
 
+// ruleRecaptureUncounted are the transient refusals that never count
+// toward spending a rule recapture: agents-unsettled is an agent rollout
+// or restart, already bounded per namespace by Config.TransientWait, and
+// says nothing of the capture; record-busy is another capture holding the
+// record, which is the recapture itself (its claim ends the recapture's
+// being due) or ends.
+var ruleRecaptureUncounted = map[string]bool{ReasonAgentsUnsettled: true, ReasonRecordBusy: true}
+
 // SpendRuleRecapture records on v2 record data d, due its rule recapture
-// (RuleRecaptureDue), a capture refused before its claim (r, structural
-// or not): a structural refusal spends the recapture at once (the next
-// attempt would be refused the same way); a transient one counts, and the
-// MaxRuleRecaptureRefusals-th spends it. Spent, the record is served to
-// admission (and restores nowhere, saying so), and no namespace is held
-// for it again under this rule. It reports whether d changed.
-func SpendRuleRecapture(d map[string]string, r *Refusal) bool {
+// (RuleRecaptureDue), refusal r before the claim of namespace a at now.
+// Only a namespace admission held for the recapture counts: one admitted
+// with a hold (a.Held), its first pod created no earlier than the first
+// refusal found the record due (RuleRecaptureSinceKey, written by that
+// refusal, which so never counts itself). A namespace that serves without
+// a hold, or was held before the recapture was due (for the capture the
+// record is of), never counts, whatever it is refused for and however
+// often. Of those, a structural refusal spends the recapture at once (the
+// next attempt would be refused the same way); a transient one counts its
+// namespace once, however often it is refused (member restarts, an agent
+// restart forgetting a decision), and the MaxRuleRecaptureRefusals-th
+// namespace spends it; ruleRecaptureUncounted never count. Spent, the
+// record is served to admission (and restores nowhere, saying so), and no
+// namespace is held for it again under this rule. It reports whether d
+// changed.
+func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal, now time.Time) bool {
 	if !RuleRecaptureDue(d) {
 		return false
 	}
-	d[RuleRecaptureRefusedKey] = truncate(r.Error(), 2048)
-	n := 0
-	if rule, v, ok := strings.Cut(d[RuleRecaptureRefusalsKey], "="); ok && rule == RecordRule {
-		n, _ = strconv.Atoi(v)
+	changed := false
+	since, ok := ruleRecaptureSince(d)
+	if !ok {
+		since = now.UTC().Truncate(time.Second)
+		d[RuleRecaptureSinceKey] = RecordRule + "@" + since.Format(time.RFC3339)
+		changed = true
 	}
-	n++
-	d[RuleRecaptureRefusalsKey] = RecordRule + "=" + strconv.Itoa(n)
-	if r.Class() == Structural || n >= MaxRuleRecaptureRefusals {
-		d[RuleRecaptureKey] = RecordRule
+	if !a.Held || a.Since.IsZero() || a.Since.Before(since) || ruleRecaptureUncounted[r.Reason] {
+		return changed
 	}
-	return true
+	var held []string
+	if rule, v, ok := strings.Cut(d[RuleRecaptureRefusalsKey], "="); ok && rule == RecordRule && v != "" {
+		held = strings.Split(v, ",")
+	}
+	if !slices.Contains(held, a.Namespace) {
+		held = append(held, a.Namespace)
+	}
+	set := func(k, v string) {
+		if d[k] != v {
+			d[k], changed = v, true
+		}
+	}
+	set(RuleRecaptureRefusalsKey, RecordRule+"="+strings.Join(held, ","))
+	set(RuleRecaptureRefusedKey, truncate(a.Namespace+": "+r.Error(), 2048))
+	if r.Class() == Structural || len(held) >= MaxRuleRecaptureRefusals {
+		set(RuleRecaptureKey, RecordRule)
+	}
+	return changed
+}
+
+// ruleRecaptureSince is RuleRecaptureSinceKey of d for the current rule.
+func ruleRecaptureSince(d map[string]string) (time.Time, bool) {
+	rule, v, ok := strings.Cut(d[RuleRecaptureSinceKey], "@")
+	if !ok || rule != RecordRule {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	return t, err == nil
 }
 
 // RuleRecaptureDue reports v2 record data d of an older rule

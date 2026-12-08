@@ -77,6 +77,7 @@ percentiles there.
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
 | `nvsnap_namespace_capture_hold_mode_total` | `mode`, `outcome` | Decided namespace capture attempts (v2) by how invocations were kept away: `worker` (every NVCF worker held) or `edge` (the edge hold fallback); see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md#worker-hold) |
+| `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
 

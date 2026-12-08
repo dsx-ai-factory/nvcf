@@ -263,6 +263,11 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	if res.Refusal != nil {
 		fields["reason"], fields["class"] = res.Refusal.Reason, res.Refusal.Class()
 	}
+	if res.RuleRecaptureErr != "" {
+		// Not counted toward spending a due rule recapture: the next
+		// refusal of a namespace held for it is.
+		log.WithFields(fields).WithField("error", res.RuleRecaptureErr).Warn("namespace capture: cannot record the refusal on the record's rule recapture")
+	}
 	switch res.Outcome {
 	case nscapture.CaptureNotApplicable, nscapture.CaptureNotLeader:
 		return nsDecidedRecheck
@@ -674,22 +679,29 @@ func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nsc
 }
 
 // RefusedBeforeClaim spends, or counts toward spending, the rule
-// recapture of record key when it is due (nscapture.SpendRuleRecapture):
-// otherwise every new namespace of the configuration is held at admission
-// for a capture that is refused each time.
-func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, r *nscapture.Refusal) error {
+// recapture of record key when it is due and admission held namespace a
+// for it (nscapture.SpendRuleRecapture): otherwise every new namespace of
+// the configuration is held at admission for a capture that is refused
+// each time. Spent, the configuration is cold (its older-rule capture
+// restores nowhere) until its record is retired: said by a warning, an
+// event on the held pod and nvsnap_namespace_capture_rule_recapture_spent_total.
+func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, a nscapture.NamespaceAdmission, r *nscapture.Refusal) error {
 	spent := false
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		changed := nscapture.SpendRuleRecapture(d, r)
-		spent = changed && d[nscapture.RuleRecaptureKey] == nscapture.RecordRule
+		due := nscapture.RuleRecaptureDue(d)
+		changed := nscapture.SpendRuleRecapture(d, a, r, time.Now())
+		spent = due && !nscapture.RuleRecaptureDue(d)
 		return changed
 	})
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
 	if err == nil && spent {
-		e.log.WithFields(logrus.Fields{"record": key, "rule": nscapture.RecordRule, "reason": r.Error()}).
-			Warn("namespace capture: the recapture for the current rule was refused; it is spent, and the configuration's older-rule capture is served (it restores nowhere) instead of holding new namespaces")
+		metrics.CountRuleRecaptureSpent(string(r.Class()))
+		e.log.WithFields(logrus.Fields{"record": key, "rule": nscapture.RecordRule, "heldNamespace": a.Namespace, "reason": r.Error(), "class": r.Class()}).
+			Warn("namespace capture: the recapture for the current rule was refused in namespaces admission held for it; it is spent, and the configuration's older-rule capture is served (it restores nowhere: cold until the record is retired) instead of holding new namespaces")
+		e.n.a.podEvent(a.Pod, true, eventRuleRecaptureSpent,
+			"nvsnap: the recapture of this configuration for the current rule was refused (%s); it is spent, and new instances start cold until the capture record is retired", r.Error())
 	}
 	return err
 }

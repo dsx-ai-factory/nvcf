@@ -22,6 +22,7 @@ default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
+  - [Rule recapture spent](#rule-recapture-spent)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
 
@@ -194,6 +195,15 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
+
+### Rule recapture spent
+
+A build that changes the slot or namespace-dependence rule captures each older-rule namespace record once more, holding
+new namespaces of the configuration for it. When the namespaces held for it are refused (one structural refusal, or 3
+held namespaces with transient ones), the recapture is spent: warning `the recapture for the current rule was refused`,
+event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
+configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
+and why; once the cause is fixed, delete the record to capture the configuration again.
 
 A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
 final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not

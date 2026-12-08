@@ -305,6 +305,17 @@ var (
 		Name:      "namespace_capture_hold_mode_total",
 		Help:      "Decided namespace capture attempts by hold mode (worker, edge) and outcome.",
 	}, []string{"mode", "outcome"})
+
+	// NamespaceCaptureRuleRecaptureSpent counts the rule recaptures of
+	// older-rule namespace records spent by refusals of the namespaces
+	// admission held for them, by the refusal's class (structural,
+	// transient): each leaves its configuration cold until its record is
+	// retired.
+	NamespaceCaptureRuleRecaptureSpent = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_rule_recapture_spent_total",
+		Help:      "Rule recaptures of older-rule namespace records spent by refusals, by class (structural, transient); the configuration is cold until its record is retired.",
+	}, []string{"class"})
 )
 
 var lifecycleCollectors = []prometheus.Collector{
@@ -314,6 +325,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
 	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired, NamespaceCaptureHoldModes,
+	NamespaceCaptureRuleRecaptureSpent,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -564,6 +576,12 @@ func CountModelCacheOp(op, result string) {
 // first sight.
 func CountRecordRetired(reason string) {
 	count("records_retired", RecordsRetired, reason)
+}
+
+// CountRuleRecaptureSpent counts a rule recapture spent by a refusal of
+// class, held on first sight.
+func CountRuleRecaptureSpent(class string) {
+	count("namespace_capture_rule_recapture_spent", NamespaceCaptureRuleRecaptureSpent, class)
 }
 
 // AddModelCacheBytes adds the n bytes op wrote, held on first sight.
