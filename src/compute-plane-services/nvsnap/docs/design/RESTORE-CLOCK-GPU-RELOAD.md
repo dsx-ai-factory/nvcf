@@ -218,7 +218,8 @@ resume. That is a change to the tool's protocol, not made here.
   (`TestRestoreSession_WatchDuringTheHold`, `TestAwaitOpenRestored_WatchesTheTree`,
   `TestGroupRestore_ExitDuringTheHoldAbortsTheGroup`, `TestRestoreTail_Order`,
   `TestRestoreTail_CancelledWaitKillsTheTree`, `TestRestoreTail_NoKillFailsWithoutPanic`,
-  `TestKillRestoredTree`, `TestRestoredTreeKill_ReusedRootLeftAlone`, `TestPidfdKill`).
+  `TestRestoreTail_PrepareFailsKillsTheTreeCRIURestored`, `TestKillRestoredTree`,
+  `TestRestoredTreeKill_ReusedRootLeftAlone`, `TestPidfdKill`).
 - **Agent, inputs:** a span or estimate past 15 minutes is 15 minutes, never a wrapped duration; an
   invalid rank input fails the group; the driver waits at most 30 s for a rank's input
   (`TestRankClockInput_NoOverflow`, `TestFetchRestoreClockInput_Timeout`,

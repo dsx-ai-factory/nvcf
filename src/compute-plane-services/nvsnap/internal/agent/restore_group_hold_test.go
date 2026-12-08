@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -244,5 +245,70 @@ func TestPidfdKill(t *testing.T) {
 	}
 	if werr := cmd.Wait(); werr == nil || !strings.Contains(werr.Error(), "killed") {
 		t.Errorf("wait: %v, want killed", werr)
+	}
+}
+
+// writeFakeProcess writes a /proc/<pid> under procBase: its stat (parent
+// ppid, start time start), its status (PPid, NSpid) and its pid namespace
+// link (ns).
+func writeFakeProcess(t *testing.T, procBase string, pid, ppid int, start uint64, nspid string, ns string) {
+	t.Helper()
+	writeStatPPID(t, procBase, pid, ppid, start)
+	dir := filepath.Join(procBase, strconv.Itoa(pid))
+	status := fmt.Sprintf("Name:\tp%d\nPPid:\t%d\nNSpid:\t%s\n", pid, ppid, nspid)
+	if err := os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ns, filepath.Join(dir, "ns", "pid")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A group rank whose tail fails before its GPU resume recorded the root
+// (the instance's addresses or the dumped clock, in prepare) kills the
+// tree CRIU restored, found from the placeholder: the nested pid
+// namespace's init, or the subtree's root in the placeholder's own.
+func TestRestoreTail_PrepareFailsKillsTheTreeCRIURestored(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		capture pidNSCapture
+		write   func(t *testing.T, proc string)
+	}{
+		{"nested pid namespace", pidNSCapture{}, func(t *testing.T, proc string) {
+			writeFakeProcess(t, proc, 10, 1, 100, "10 1", "pid:[100]")     // the placeholder
+			writeFakeProcess(t, proc, 20, 10, 200, "20 50 1", "pid:[200]") // the restored init
+			writeFakeProcess(t, proc, 21, 20, 201, "21 51 2", "pid:[200]") // its child
+			writeFakeProcess(t, proc, 30, 10, 300, "30 52", "pid:[100]")   // the placeholder's other task
+		}},
+		{"subtree", pidNSCapture{Subtree: true, RootNSPID: 7}, func(t *testing.T, proc string) {
+			writeFakeProcess(t, proc, 10, 1, 100, "10 1", "pid:[100]")   // the placeholder
+			writeFakeProcess(t, proc, 20, 10, 200, "20 7", "pid:[100]")  // the restored root
+			writeFakeProcess(t, proc, 21, 20, 201, "21 8", "pid:[100]")  // its child
+			writeFakeProcess(t, proc, 30, 10, 300, "30 52", "pid:[100]") // the placeholder's other task
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			proc := t.TempDir()
+			c.write(t, proc)
+			root, start := 0, uint64(0) // the GPU resume never ran
+			var killed []int
+			tail := newRestoreTail(restoreTail{
+				group: true, gpu: true, netUnlock: true,
+				prepare: func() error {
+					return errors.New("criu-v2: read the dumped clock the restored tasks resume at: crit decode: exit status 1")
+				},
+			}, restoredTree{procBase: proc, hostPID: 10, capture: c.capture, rootPID: &root, rootStart: &start,
+				signal: func(pid int, _ uint64) error { killed = append(killed, pid); return nil }}, quietFabricLog())
+			if err := tail.run(); err == nil || !strings.Contains(err.Error(), "dumped clock") {
+				t.Errorf("err = %v, want prepare's", err)
+			}
+			slices.Sort(killed)
+			if !slices.Equal(killed, []int{20, 21}) {
+				t.Errorf("killed %v, want the restored tree 20 and 21", killed)
+			}
+		})
 	}
 }
