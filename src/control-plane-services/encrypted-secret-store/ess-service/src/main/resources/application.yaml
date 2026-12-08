@@ -210,9 +210,10 @@ ess:
     # Allow JWKS URLs that resolve to loopback. Local development only.
     allow-loopback-jwks: false
     # Provider-reserved ranges (CIDR) that JWKS URLs may not resolve to. IPv4
-    # ranges also match IPv4-mapped and NAT64 IPv6 forms. Unspecified,
-    # link-local (including 169.254.169.254) and loopback addresses are always
-    # blocked. Setting this list replaces the default, so keep the entries you need;
+    # ranges also match IPv4-mapped and NAT64 IPv6 forms. Unspecified and
+    # link-local (including 169.254.169.254) addresses are always blocked.
+    # Loopback is blocked unless allow-loopback-jwks is true and no range here
+    # covers it. Setting this list replaces the default, so keep the entries you need;
     # an empty list blocks no provider ranges and logs a warning at startup. Write
     # IPv4 ranges in IPv4 notation, not as IPv4-mapped IPv6.
     blocked-jwks-ranges:

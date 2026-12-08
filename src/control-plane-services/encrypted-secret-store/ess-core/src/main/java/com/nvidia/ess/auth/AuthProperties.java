@@ -52,8 +52,9 @@ public class AuthProperties {
     /**
      * Provider-reserved address ranges (CIDR, IPv4 or IPv6) that JWKS URLs must not resolve to,
      * such as cloud instance metadata endpoints. IPv4 ranges also match IPv4-mapped,
-     * IPv4-compatible and NAT64 IPv6 addresses. Unspecified, link-local and loopback addresses
-     * are always blocked, whatever this list holds. Setting this list replaces the default; an
+     * IPv4-compatible and NAT64 IPv6 addresses. Unspecified and link-local addresses are always
+     * blocked, whatever this list holds. Loopback is blocked by default; {@code allowLoopbackJwks}
+     * permits it unless a range in this list covers it. Setting this list replaces the default; an
      * empty list blocks no provider ranges, and ESS logs a warning at startup. Write IPv4 ranges
      * in IPv4 notation: IPv4-mapped and IPv4-compatible IPv6 entries are rejected.
      */
