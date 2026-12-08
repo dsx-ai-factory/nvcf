@@ -402,7 +402,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}
 	// Health binds first, so an extension address that overlaps it fails
 	// as an extension listener does, never health.
-	admitExtra, stopExtra := u.serveExtra(ctx)
+	admitExtra, stopGated, stopExtra := u.serveExtra(ctx)
 	server := newHTTPServer(u.cfg.HealthAddr, u.Handler())
 	serveErr := make(chan error, 1)
 	go func() {
@@ -424,8 +424,16 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}()
 	// Deferred after the release, so it runs before it: on every return
 	// the extension's requests end, within a bound, while the spool is held.
+	// Its ungated paths are served until then. After a drain the bound is
+	// what is left of the drain timeout, so the pod's grace period still
+	// covers Run.
+	var stopBy time.Time
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
+		if !stopBy.IsZero() && stopBy.Before(deadline) {
+			deadline = stopBy
+		}
+		stopCtx, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
 		stopExtra(stopCtx)
 	}()
@@ -528,7 +536,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 		defer cancel()
 		listenerCtx, stopListener := context.WithTimeout(flushCtx, 5*time.Second/2)
 		defer stopListener()
-		extDone := u.stopExtension(listenerCtx, flushCtx, stopExtra, endFlushLoop)
+		extDone := u.stopExtension(listenerCtx, flushCtx, stopGated, endFlushLoop)
 		scanLoop.Wait()
 		restLoops.Wait()
 		<-extDone
@@ -538,6 +546,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	u.health.SetReady(false)
 	u.draining.Store(true)
 	drainBegan := time.Now()
+	stopBy = drainBegan.Add(u.cfg.DrainTimeout)
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
 	// A cancel, as in the wait, so a create cut off here is interrupted.
@@ -549,10 +558,10 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// finish and its last flush lands before the final intake, so what they
 	// wrote is read. The listener stops by half the drain timeout, and no
 	// later than the wait's cutoff, so the flush and the final pass keep
-	// the rest.
+	// the rest. Its ungated paths stay served until Run returns.
 	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
 	defer stopListener()
-	extDone := u.stopExtension(listenerCtx, work, stopExtra, endFlushLoop)
+	extDone := u.stopExtension(listenerCtx, work, stopGated, endFlushLoop)
 	scanLoop.Wait()
 	u.awaitQuiet(work, drainBegan)
 	stopRestWork()

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -49,7 +50,8 @@ type Extension struct {
 	// the life of Run. Its handler is reached only while the spool is held
 	// and the uploader is not stopping: a request that arrives before the
 	// spool is open, or after the stop request, gets 503, and the listener
-	// closes soon after the stop request. So when Spool is set, a Flush
+	// closes soon after the stop request, unless UngatedPaths keeps it
+	// serving those paths. So when Spool is set, a Flush
 	// call follows every request the handler takes; whether that write
 	// succeeds is the task's. At the stop request it stops
 	// taking requests and lets those in flight finish within the first half
@@ -67,6 +69,22 @@ type Extension struct {
 	// and the uploader runs without it. Set both or neither.
 	Addr    string
 	Handler http.Handler
+	// UngatedPaths name request paths, matched exactly against the URL
+	// path, that the listener serves apart from the rules above, for a
+	// callback that must stay reachable while the uploader starts and
+	// drains. A request on one reaches the handler from the start of Run
+	// until Run returns, whether or not the spool is held or the stop
+	// request has come, and is not waited for before the final flush. One
+	// still running when Run returns is cut off, its context ending and its
+	// connection closing, within what is left of the drain timeout, or
+	// within 5 s when Run returns without a drain. Nothing flushes what
+	// such a handler takes, so it must not write to the spool or hand
+	// anything to Spool. Its requests are counted, traced and guarded
+	// against panics as the others are. With ungated paths, a request on
+	// another path still running at the listener's deadline above has its
+	// connection closed, as when the listener closes. Each path starts
+	// with "/", none repeats, and they need Handler.
+	UngatedPaths []string
 	// Spool writes side files to the spool for intake to read.
 	Spool SpoolTask
 	// SidePrefixes name the families of the files Spool writes. Each must
@@ -116,6 +134,15 @@ func checkExtension(cfg config.Config, ext Extension) error {
 		return fmt.Errorf("the extension listener address must differ from %s", config.EnvHealthAddr)
 	case ext.Spool != nil && ext.Spool.FlushInterval() <= 0:
 		return errors.New("the extension spool flush interval must be positive")
+	case len(ext.UngatedPaths) > 0 && ext.Handler == nil:
+		return errors.New("extension ungated paths need a handler")
+	}
+	seen := make(map[string]bool, len(ext.UngatedPaths))
+	for _, path := range ext.UngatedPaths {
+		if !strings.HasPrefix(path, "/") || seen[path] {
+			return errors.New("each extension ungated path must start with / and appear once")
+		}
+		seen[path] = true
 	}
 	if len(ext.SidePrefixes) > 0 {
 		if err := segment.ValidatePrefixes(append(cfg.Prefixes(), ext.SidePrefixes...)); err != nil {
@@ -125,15 +152,18 @@ func checkExtension(cfg config.Config, ext Extension) error {
 	return nil
 }
 
-// serveExtra starts the extension's listener, if it has one. It answers
-// 503 until admit is called, and again once stopReq ends or stop begins.
-// It returns admit, which does nothing after either, and the function
-// that stops the listener: it refuses new requests at once and waits,
-// within ctx, for those in flight. A listener that cannot serve is logged
-// and counted.
-func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(context.Context)) {
+// serveExtra starts the extension's listener, if it has one. On a gated
+// path it answers 503 until admit is called, and again once stopReq ends
+// or a stop begins; an ungated path is served until stop. It returns
+// admit, which does nothing after either; stopGated, which refuses new
+// gated requests at once and waits, within ctx, for those in flight; and
+// stop, which does the same for every request and closes the listener.
+// With no ungated paths the two stops are one. A listener that cannot
+// serve is logged and counted.
+func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stopGated, stop func(context.Context)) {
+	noStop := func(context.Context) {}
 	if u.ext.Handler == nil {
-		return func() {}, func(context.Context) {}
+		return func() {}, noStop, noStop
 	}
 	listener := u.extraLn
 	if listener == nil {
@@ -141,10 +171,18 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 		if listener, err = net.Listen("tcp", u.ext.Addr); err != nil {
 			u.metrics.Add(telemetry.ExtraListenerFailures, 1, nil)
 			slog.Error("listen for the extension; running without it", "error", err)
-			return func() {}, func(context.Context) {}
+			return func() {}, noStop, noStop
 		}
 	}
 	gate := &requestGate{stop: stopReq}
+	ungated := make(map[string]bool, len(u.ext.UngatedPaths))
+	for _, path := range u.ext.UngatedPaths {
+		ungated[path] = true
+	}
+	// cutGated ends the gated requests still running at their deadline and
+	// closes their connections, while the listener keeps serving the
+	// ungated paths. It is used only when there are ungated paths.
+	gatedBase, cutGated := context.WithCancel(context.Background())
 	// closed is set when the listener's stop deadline passes, just before
 	// the server closes the connections of requests still running. A
 	// handler that returns without writing from then on is counted as an
@@ -167,6 +205,7 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			trace.WithAttributes(attribute.String("backend", u.name)))
 		r = r.WithContext(ctx)
 		status := &statusWriter{ResponseWriter: w}
+		gated := !ungated[r.URL.Path]
 		defer func() {
 			// A handler that panics, or returns cut off before it wrote
 			// anything, sends no response: count it as an error and let
@@ -190,20 +229,54 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			if status.hijacked {
 				return
 			}
-			class := status.class(closed.Load())
+			class := status.class(closed.Load() || (gated && len(ungated) > 0 && gatedBase.Err() != nil))
 			span.SetAttributes(attrStatus(class))
 			if class == "error" || class == "5xx" {
 				span.SetStatus(codes.Error, class)
 			}
 			u.recordExtraRequest(class, time.Since(started))
 		}()
+		if !gated {
+			handler.ServeHTTP(status, r)
+			return
+		}
 		if !gate.enter() {
 			http.Error(status, "not accepting requests", http.StatusServiceUnavailable)
 			return
 		}
 		defer gate.leave()
+		if len(ungated) > 0 {
+			// The listener outlives this request's deadline, so cutting
+			// it off closes its connection and ends its context here, as
+			// closing the listener would. The connection closes first, so
+			// a handler that returns as soon as its context ends sends
+			// nothing, and the request does not end while a cutoff is under
+			// way, so the server never reuses a connection about to close.
+			conn, _ := r.Context().Value(extraConnKey{}).(net.Conn)
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			cutDone := make(chan struct{})
+			stopCut := context.AfterFunc(gatedBase, func() {
+				defer close(cutDone)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				cancel()
+			})
+			defer func() {
+				if !stopCut() {
+					<-cutDone
+				}
+			}()
+			r = r.WithContext(ctx)
+		}
 		handler.ServeHTTP(status, r)
 	}))
+	if len(ungated) > 0 {
+		server.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, extraConnKey{}, conn)
+		}
+	}
 	// Every request's context derives from base, so cutting requests off
 	// ends their contexts whether or not a handler has read its body.
 	base, cutOff := context.WithCancel(context.Background())
@@ -216,10 +289,13 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 	}()
 	// The stop runs once, on whichever goroutine calls it first.
 	var stopped atomic.Bool
-	return gate.open, func(ctx context.Context) {
+	stop = func(ctx context.Context) {
 		if !stopped.CompareAndSwap(false, true) {
 			return
 		}
+		// Every request is cut off here, so the gated ones' own cutoff is
+		// no longer needed.
+		defer cutGated()
 		gate.closeAndWait(0)
 		// Requests still running at the cutoff are cut off, which ends
 		// their contexts, and their handlers get a short grace to return.
@@ -250,7 +326,41 @@ func (u *Uploader) serveExtra(stopReq context.Context) (admit func(), stop func(
 			slog.Warn("extension handlers still running at shutdown", "handlers_still_running", running)
 		}
 	}
+	if len(ungated) == 0 {
+		return gate.open, stop, stop
+	}
+	var gatedStopped atomic.Bool
+	stopGated = func(ctx context.Context) {
+		if !gatedStopped.CompareAndSwap(false, true) {
+			return
+		}
+		// As stop does, but the listener keeps serving the ungated paths:
+		// wait for the gated requests alone, and cut off those still
+		// running a grace before ctx's deadline, out of ctx.
+		grace := handlerGrace
+		waitCtx := ctx
+		if deadline, ok := ctx.Deadline(); ok {
+			grace = min(grace, time.Until(deadline)/2)
+			var cancel context.CancelFunc
+			waitCtx, cancel = context.WithDeadline(ctx, deadline.Add(-grace))
+			defer cancel()
+		}
+		for gate.closeAndWait(0) > 0 {
+			select {
+			case <-waitCtx.Done():
+				cutGated()
+				slog.Warn("extension requests cut short at shutdown", "handlers_still_running", gate.closeAndWait(grace))
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+	return gate.open, stopGated, stop
 }
+
+// extraConnKey carries a request's connection on the extension's listener
+// when it has ungated paths, so a gated request can be cut off alone.
+type extraConnKey struct{}
 
 // boundedType names a value's type for a log line: a named type, or a
 // pointer to one, by name, and any other type only by its kind. A type
@@ -351,17 +461,17 @@ func (w *statusWriter) class(closed bool) string {
 // handlerGrace is how long a cut-off extension handler has to return.
 const handlerGrace = time.Second
 
-// stopExtension stops the extension's listener, letting its requests
-// finish within stopCtx, then ends the flush loop, cutting off a periodic
-// flush still running, and flushes its spool task once more within
+// stopExtension stops the extension's gated requests, letting those in
+// flight finish within stopCtx, then ends the flush loop, cutting off a
+// periodic flush still running, and flushes its spool task once more within
 // flushCtx, through FinalFlush when the task has it. It runs apart from
 // the pipeline's join, so a backend call in progress does not hold it
 // back, and the returned channel closes when it is done.
-func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopExtra func(context.Context), endFlushLoop func()) <-chan struct{} {
+func (u *Uploader) stopExtension(stopCtx, flushCtx context.Context, stopGated func(context.Context), endFlushLoop func()) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		stopExtra(stopCtx)
+		stopGated(stopCtx)
 		endFlushLoop()
 		if u.ext.Spool != nil {
 			u.finalFlushSpool(flushCtx)
