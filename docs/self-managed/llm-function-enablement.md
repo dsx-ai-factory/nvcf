@@ -72,9 +72,9 @@ drains. The chart's pods get no pause, and the chart needs no changes. `pylon`
 gets the same `PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS`, and the worker pod the same
 termination grace period, as a container-based worker pod. With BYOO, the
 collector and log-forwarder sidecars in the worker pod wait for the pause, so
-the chart's telemetry from requests served during the drain is still sent, and
-the chart is removed one pause after the instance removal starts. For the
-removal order, refer to
+the chart's telemetry from requests served during the drain is still sent. The
+chart is removed once the worker pod has stopped, no earlier than one pause
+after the instance removal starts. For the removal order, refer to
 [Instance removal](../overview/helm-functions.md#instance-removal).
 
 A new worker registers with `llm-request-router` at a fixed 100 input tokens
