@@ -109,6 +109,14 @@ type Record struct {
 	// LeftOut are the members the capture left out (Config.LeaveOut):
 	// not captured; a pod of their controllers starts fresh at restore.
 	LeftOut []LeftOutMember
+	// GroupSize is the number of members the capture dumped, when For
+	// left some of them out of a restore into another namespace (0: the
+	// record's slots are all of them). Not stored.
+	GroupSize int
+	// GroupRanks is, with GroupSize, how many of the members the capture
+	// dumped hold GPU state: the restore of part of the group checks that
+	// it restores every one of them. Not stored.
+	GroupRanks int
 }
 
 // LeftOutMember is a member a capture left out: its pod, its controller
@@ -313,6 +321,12 @@ func (r Record) For(ns string) (Record, bool, string) {
 		cold[l.Controller] = true
 	}
 	v := r
+	v.GroupSize, v.GroupRanks = len(r.Slots), 0
+	for i := range r.Slots {
+		if i < len(r.GPU) && r.GPU[i] {
+			v.GroupRanks++
+		}
+	}
 	v.Slots, v.Checkpoints, v.Nodes, v.Containers, v.GPU, v.Bundles = nil, nil, nil, nil, nil, nil
 	v.Identity, v.DependsOn, v.Registrations, v.ColdElsewhere = nil, nil, nil, nil
 	v.LeftOut = append([]LeftOutMember(nil), r.LeftOut...)

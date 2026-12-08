@@ -66,6 +66,11 @@ type GroupRestoreRequest struct {
 	// Namespace capture sets 1 (a namespace of one pod). Not part of the
 	// HTTP request.
 	minMembers int
+	// group is the group checkpoint the members are part of, when some of
+	// its members are not restored (zero: all are). Namespace capture sets
+	// it for a restore into another namespace. Not part of the HTTP
+	// request.
+	group groupPart
 	// refusedIsFailure fails the restore when every member refused it as
 	// already running a GPU process. Namespace capture sets it: a GPU
 	// process in the placeholder's pid namespace (a CUDA sidecar) is no
@@ -101,20 +106,43 @@ type groupRestoreEntry struct {
 	Group        *GPUShareGroupInfo
 }
 
+// groupPart is the group checkpoint a restore of part of it is from: its
+// size and how many of its members hold GPU state. The zero value restores
+// every member.
+type groupPart struct {
+	Size, Ranks int
+}
+
 // planGroupRestore checks that the checkpoints form one complete instance
 // and that each maps to exactly one new pod, and returns the address map
 // every pod restores with ("OLD=NEW,...", in the instance's index order).
 func planGroupRestore(entries []groupRestoreEntry) (string, error) {
-	return planGroupRestoreMin(entries, 2)
+	return planGroupRestoreMin(entries, 2, groupPart{})
 }
 
 // planGroupRestoreMin is planGroupRestore for a group of at least min
-// members.
-func planGroupRestoreMin(entries []groupRestoreEntry, min int) (string, error) {
+// members, of group checkpoint part (zero: every member is restored). A
+// namespace restore into another namespace leaves out the members that
+// start cold there (nscapture.Record.For): they hold no GPU state, and the
+// rest restore with their own indices. Only such members may be missing:
+// part of a group restores every one of its part.Ranks GPU ranks.
+func planGroupRestoreMin(entries []groupRestoreEntry, min int, part groupPart) (string, error) {
 	if len(entries) < max(min, 1) {
 		return "", fmt.Errorf("a group restore needs at least %d members", max(min, 1))
 	}
 	session := ""
+	size := part.Size
+	if size == 0 {
+		size = len(entries)
+	}
+	if size < len(entries) {
+		return "", fmt.Errorf("the request restores %d pods of a group of %d", len(entries), size)
+	}
+	partial := size > len(entries)
+	if partial && part.Ranks < 1 {
+		return "", fmt.Errorf("the request restores %d pods of a group of %d without its GPU rank count", len(entries), size)
+	}
+	ranks := 0
 	seenIndex := make(map[int]string, len(entries))
 	seenOld := make(map[string]string, len(entries))
 	seenNew := make(map[string]string, len(entries))
@@ -128,8 +156,8 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int) (string, error) {
 		if e.Group.Session != session {
 			return "", fmt.Errorf("%s: from group checkpoint %s, the others from %s", e.Name, e.Group.Session, session)
 		}
-		if e.Group.Size != len(entries) {
-			return "", fmt.Errorf("%s: the instance had %d pods, the request restores %d", e.Name, e.Group.Size, len(entries))
+		if e.Group.Size != size {
+			return "", fmt.Errorf("%s: the instance had %d pods, the request restores %d of %d", e.Name, e.Group.Size, len(entries), size)
 		}
 		if e.Group.Index < 0 || e.Group.Index >= e.Group.Size {
 			return "", fmt.Errorf("%s: index %d out of range", e.Name, e.Group.Index)
@@ -138,6 +166,9 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int) (string, error) {
 			return "", fmt.Errorf("%s and %s are the same pod (index %d) of the instance", other, e.Name, e.Group.Index)
 		}
 		seenIndex[e.Group.Index] = e.Name
+		if !e.Group.Companion {
+			ranks++
+		}
 		oldIP, newIP := net.ParseIP(e.OldIP), net.ParseIP(e.NewIP)
 		if oldIP == nil {
 			return "", fmt.Errorf("%s: no valid source pod IP in the checkpoint (%q)", e.Name, e.OldIP)
@@ -155,6 +186,9 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int) (string, error) {
 			return "", fmt.Errorf("%s and %s have the same target IP %s", other, e.Name, newIP)
 		}
 		seenOld[oldIP.String()], seenNew[newIP.String()] = e.Name, e.Name
+	}
+	if partial && ranks != part.Ranks {
+		return "", fmt.Errorf("the request restores %d of the group's %d GPU ranks: only members without GPU state may be left out", ranks, part.Ranks)
 	}
 	var collide []string
 	for _, e := range entries {
@@ -255,7 +289,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if err := errors.Join(fetchErrs...); err != nil {
 		return nil, err
 	}
-	addrMap, err := planGroupRestoreMin(entries, minMembers)
+	addrMap, err := planGroupRestoreMin(entries, minMembers, req.group)
 	if err != nil {
 		return nil, err
 	}

@@ -1087,7 +1087,7 @@ func (e *nsRestoreEngine) Delete(ctx context.Context, p *corev1.Pod) error {
 // member that refuses because its pod already runs a GPU process fails the
 // restore (refusedIsFailure).
 func nsRestoreRequest(rec nscapture.Record, ph []*corev1.Pod) GroupRestoreRequest {
-	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1, refusedIsFailure: true}
+	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, len(ph)), KeepFailedPods: true, ServiceAddrs: rec.ServiceAddrs, minMembers: 1, group: groupPart{Size: rec.GroupSize, Ranks: rec.GroupRanks}, refusedIsFailure: true}
 	for i, p := range ph {
 		req.Members[i] = GroupRestoreMember{CheckpointID: p.Annotations[webhook.CRIURestoreAnnotation], PlaceholderNamespace: p.Namespace,
 			PlaceholderPodName: p.Name, PlaceholderContainerName: p.Annotations[webhook.CRIURestoreContainerAnnotation], ReservePIDs: true}

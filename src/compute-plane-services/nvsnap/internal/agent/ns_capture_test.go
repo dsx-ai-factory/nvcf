@@ -87,10 +87,10 @@ func TestGroupMinimumMembers(t *testing.T) {
 	if _, err := planGroupRestore(one); err == nil || !strings.Contains(err.Error(), "at least 2") {
 		t.Fatalf("v1 floor: %v", err)
 	}
-	if got, err := planGroupRestoreMin(one, 1); err != nil || got != "10.0.0.1=10.1.0.1" {
+	if got, err := planGroupRestoreMin(one, 1, groupPart{}); err != nil || got != "10.0.0.1=10.1.0.1" {
 		t.Fatalf("one member: %q %v", got, err)
 	}
-	if _, err := planGroupRestoreMin(nil, 0); err == nil {
+	if _, err := planGroupRestoreMin(nil, 0, groupPart{}); err == nil {
 		t.Fatal("no member accepted")
 	}
 	a := &Agent{}
@@ -500,6 +500,75 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 		if capturehold.Settled(p) != want {
 			t.Errorf("%s released=%v, want %v", name, capturehold.Settled(p), want)
 		}
+	}
+}
+
+// A restore into another namespace leaves out the members that start cold
+// there (a frontend reading its namespace): the remaining members of the
+// group checkpoint restore with their own indices. Before, such a restore
+// failed "the instance had 4 pods, the request restores 3" and the
+// namespace started cold.
+func TestNamespaceRestoreElsewhereOfPartOfTheGroup(t *testing.T) {
+	g := func(i int) *GPUShareGroupInfo { return &GPUShareGroupInfo{Session: "s1", Index: i, Size: 4} }
+	part := []groupRestoreEntry{
+		{Name: "decode", OldIP: "10.0.0.2", NewIP: "10.1.0.2", Group: g(1)},
+		{Name: "prefilla", OldIP: "10.0.0.3", NewIP: "10.1.0.3", Group: g(2)},
+		{Name: "prefillb", OldIP: "10.0.0.4", NewIP: "10.1.0.4", Group: g(3)},
+	}
+	if _, err := planGroupRestoreMin(part, 1, groupPart{}); err == nil {
+		t.Fatal("without the group size, part of a group must not restore")
+	}
+	got, err := planGroupRestoreMin(part, 1, groupPart{Size: 4, Ranks: 3})
+	if err != nil || got != "10.0.0.2=10.1.0.2,10.0.0.3=10.1.0.3,10.0.0.4=10.1.0.4" {
+		t.Fatalf("plan = %q, %v", got, err)
+	}
+	if _, err := planGroupRestoreMin(part, 1, groupPart{Size: 2, Ranks: 3}); err == nil {
+		t.Error("more members than the group size must not restore")
+	}
+	if _, err := planGroupRestoreMin(part, 1, groupPart{Size: 5, Ranks: 3}); err == nil {
+		t.Error("a group size other than the checkpoints' must not restore")
+	}
+	ph := []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "p0", Namespace: "ns", Annotations: map[string]string{webhook.CRIURestoreAnnotation: "ck"}}}}
+	if req := nsRestoreRequest(nscapture.Record{GroupSize: 4, GroupRanks: 3}, ph); req.group != (groupPart{Size: 4, Ranks: 3}) {
+		t.Fatalf("request group %+v, want the record's size 4 and 3 GPU ranks", req.group)
+	}
+	if req := nsRestoreRequest(nscapture.Record{}, ph); req.group != (groupPart{}) {
+		t.Fatalf("own namespace: group %+v, want zero (every member)", req.group)
+	}
+}
+
+// Part of a group restores only when every GPU rank of it does: a member
+// left out must hold no GPU state. A restore with fewer GPU ranks than
+// the capture dumped would resume an engine missing a rank.
+func TestPartOfAGroupRestoresEveryGPURank(t *testing.T) {
+	g := func(i int, companion bool) *GPUShareGroupInfo {
+		return &GPUShareGroupInfo{Session: "s1", Index: i, Size: 4, Companion: companion}
+	}
+	frontend := groupRestoreEntry{Name: "frontend", OldIP: "10.0.0.1", NewIP: "10.1.0.1", Group: g(0, true)}
+	decode := groupRestoreEntry{Name: "decode", OldIP: "10.0.0.2", NewIP: "10.1.0.2", Group: g(1, false)}
+	prefilla := groupRestoreEntry{Name: "prefilla", OldIP: "10.0.0.3", NewIP: "10.1.0.3", Group: g(2, false)}
+	prefillb := groupRestoreEntry{Name: "prefillb", OldIP: "10.0.0.4", NewIP: "10.1.0.4", Group: g(3, false)}
+	// The frontend (no GPU state) left out: the three ranks restore.
+	if _, err := planGroupRestoreMin([]groupRestoreEntry{decode, prefilla, prefillb}, 1, groupPart{Size: 4, Ranks: 3}); err != nil {
+		t.Fatalf("every rank restored: %v", err)
+	}
+	for name, part := range map[string][]groupRestoreEntry{
+		"a GPU rank left out, the frontend restored": {frontend, decode, prefilla},
+		"a GPU rank and the frontend left out":       {decode, prefilla},
+	} {
+		_, err := planGroupRestoreMin(part, 1, groupPart{Size: 4, Ranks: 3})
+		if err == nil || !strings.Contains(err.Error(), "GPU ranks") {
+			t.Errorf("%s: %v, want refused for the missing GPU rank", name, err)
+		}
+	}
+	// A partial restore without the GPU rank count fails closed.
+	if _, err := planGroupRestoreMin([]groupRestoreEntry{decode, prefilla, prefillb}, 1, groupPart{Size: 4}); err == nil {
+		t.Error("part of a group restored without its GPU rank count")
+	}
+	// Into the captured namespace (zero part) nothing changes: every
+	// member, companions included, restores.
+	if _, err := planGroupRestoreMin([]groupRestoreEntry{frontend, decode, prefilla, prefillb}, 1, groupPart{}); err != nil {
+		t.Fatalf("whole group: %v", err)
 	}
 }
 

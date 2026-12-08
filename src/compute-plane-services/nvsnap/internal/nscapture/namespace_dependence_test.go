@@ -549,6 +549,16 @@ func TestRestoreElsewhereStartsDependentMembersCold(t *testing.T) {
 	if !ok || len(view.Slots) != 2 {
 		t.Fatalf("%v %s %s", ok, why, DescribeSlots(view.Slots))
 	}
+	// The group checkpoint was of every member: its restore checks the
+	// members restored against that size, not the slots restored.
+	if view.GroupSize != 3 {
+		t.Fatalf("group size %d, want the 3 members the capture dumped", view.GroupSize)
+	}
+	// ... and checks that it restores every GPU rank of it: only the
+	// members without GPU state start cold.
+	if view.GroupRanks != 2 {
+		t.Fatalf("group ranks %d, want the 2 GPU workers the capture dumped", view.GroupRanks)
+	}
 	for _, p := range shapes[0].pods("sr-new", "9") {
 		sub := submitted(p, "sr-new")
 		a, err := b.s.Admit(context.Background(), sub, view, *pods)
@@ -575,7 +585,7 @@ func TestRestoreElsewhereStartsDependentMembersCold(t *testing.T) {
 		t.Fatalf("restored %v", eng.restored)
 	}
 	// Into the captured namespace, every member restores.
-	if own, ok, _ := b.rec.For("sr-src"); !ok || len(own.Slots) != 3 {
+	if own, ok, _ := b.rec.For("sr-src"); !ok || len(own.Slots) != 3 || own.GroupSize != 0 || own.GroupRanks != 0 {
 		t.Fatalf("own namespace %s", DescribeSlots(own.Slots))
 	}
 }

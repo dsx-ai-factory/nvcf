@@ -295,6 +295,57 @@ func TestGroupRestore_CompanionsRestoreAfterTheRanksResume(t *testing.T) {
 	}
 }
 
+// A namespace restore into another namespace restores part of the group
+// checkpoint (nsRestoreRequest's group): the frontend that starts cold
+// there is left out, every GPU rank and the etcd restore. A member left
+// out that held GPU state refuses the restore before any member starts.
+func TestGroupRestore_PartOfTheGroup(t *testing.T) {
+	ckpts := map[string]*CheckpointMetadata{
+		// Index 0, the frontend, starts cold: no checkpoint is restored.
+		"c1": {SourcePodIP: "10.0.0.2", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 1, Size: 4}},
+		"c2": {SourcePodIP: "10.0.0.3", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 2, Size: 4}},
+		"e":  {SourcePodIP: "10.0.0.5", GPUShareGroup: &GPUShareGroupInfo{Session: "sp", Index: 3, Size: 4, Companion: true}},
+	}
+	member := func(ckpt, pod string) GroupRestoreMember {
+		return GroupRestoreMember{CheckpointID: ckpt, PlaceholderNamespace: "llm", PlaceholderPodName: pod}
+	}
+	t.Run("every GPU rank", func(t *testing.T) {
+		h := newGroupRestoreHarness(t, ckpts)
+		groupRestoreCluster(t, h, map[string]string{"new-1": "10.1.0.11", "new-2": "10.1.0.12", "etcd": "10.1.0.15"})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		req := GroupRestoreRequest{minMembers: 1, group: groupPart{Size: 4, Ranks: 2},
+			Members: []GroupRestoreMember{member("c1", "new-1"), member("c2", "new-2"), member("e", "etcd")}}
+		res, err := h.a.groupRestore(ctx, req, quietFabricLog())
+		if err != nil {
+			t.Fatalf("group restore: %v", err)
+		}
+		if want := "10.0.0.2=10.1.0.11,10.0.0.3=10.1.0.12,10.0.0.5=10.1.0.15"; res.InetAddrMap != want {
+			t.Errorf("map = %q, want %q", res.InetAddrMap, want)
+		}
+		if !res.Fabric.Unlocked || !res.Fabric.Exchanged || res.Fabric.Handles != 2 {
+			t.Errorf("fabric = %+v, want unlocked and the two ranks' handles exchanged", res.Fabric)
+		}
+	})
+	t.Run("a GPU rank left out", func(t *testing.T) {
+		h := newGroupRestoreHarness(t, ckpts)
+		groupRestoreCluster(t, h, map[string]string{"new-1": "10.1.0.11", "etcd": "10.1.0.15"})
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		req := GroupRestoreRequest{minMembers: 1, KeepFailedPods: true, group: groupPart{Size: 4, Ranks: 2},
+			Members: []GroupRestoreMember{member("c1", "new-1"), member("e", "etcd")}}
+		_, err := h.a.groupRestore(ctx, req, quietFabricLog())
+		if err == nil || !strings.Contains(err.Error(), "1 of the group's 2 GPU ranks") {
+			t.Fatalf("restore with a GPU rank left out: %v, want refused", err)
+		}
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if len(h.requests) != 0 {
+			t.Errorf("%d restores started before the plan was checked", len(h.requests))
+		}
+	})
+}
+
 // A GPU rank that fails leaves the companions unrestored.
 func TestGroupRestore_FailedRankSkipsCompanions(t *testing.T) {
 	ckpts := map[string]*CheckpointMetadata{
