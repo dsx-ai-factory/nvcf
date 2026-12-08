@@ -848,3 +848,34 @@ func TestDumpOfAnotherContainerIsTriedAgain(t *testing.T) {
 		t.Fatalf("%+v records %v", res, b.eng.records)
 	}
 }
+
+// A dump that saved another container than the preflight judged is not
+// used; the dump itself succeeded and stopped the members. Nothing
+// restores them, so none is deleted: do no harm.
+func TestDumpOfAnotherContainerDeletesNoMember(t *testing.T) {
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	p := podNamed(b, "dsv-0-prefill")
+	p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "other", Env: []corev1.EnvVar{cmKeyRef("X", "plain", "x", false)}})
+	for _, cs := range p.Status.ContainerStatuses {
+		if cs.Name == "main" {
+			cs.Name = "other"
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, cs)
+			break
+		}
+	}
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	b.cap.ReadRef = readTestRefs
+	b.eng.preflightContainers = map[string]string{p.Name: "main"}
+	b.eng.dumped = map[string]string{p.Name: "other"}
+	b.eng.ckStoppedOK = true
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome == CaptureCaptured || res.Refusal == nil || res.Refusal.Reason != ReasonMemberChanged {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.deleted) != 0 {
+		t.Fatalf("members deleted with no restore of them: %v", b.eng.deleted)
+	}
+	if len(b.eng.released) == 0 {
+		t.Fatalf("edge not released into service: %+v", res)
+	}
+}

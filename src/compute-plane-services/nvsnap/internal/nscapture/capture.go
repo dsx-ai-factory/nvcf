@@ -511,6 +511,15 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		// Otherwise (member-changed) nothing is committed: the record is
 		// left capturing, and a later attempt takes it over once its
 		// capture is past its time, within the configuration's attempts.
+		if f.Reason != ReasonCaptureFailed {
+			// The dump succeeded; only this capture is not used.
+			// Members are deleted only for a restore of them: their
+			// containers restart in place, cold, as for any capture
+			// that is not restored.
+			res = c.captureNotRestored(ctx, res, plan, f.Error())
+			res.Refusal = f
+			return res
+		}
 		if stopped {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.

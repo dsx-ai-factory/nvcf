@@ -90,7 +90,10 @@ type fakeEngine struct {
 	sessions *Sessions
 	resets   []string
 	deleted  []string
-	released []string
+	// ckStoppedOK: a successful Checkpoint reports the members stopped,
+	// as the real engine does after a dump without leave-running.
+	ckStoppedOK bool
+	released    []string
 
 	// workers: pod name -> the worker state file, absent when not
 	// written; workerErr fails every read.
@@ -252,7 +255,7 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 		}
 		out[i] = MemberResult{CheckpointID: id, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name]}
 	}
-	return out, false, nil
+	return out, e.ckStoppedOK, nil
 }
 
 func (e *fakeEngine) CommitRecord(_ context.Context, key, started string, rec Record, failure *Refusal) (bool, error) {
