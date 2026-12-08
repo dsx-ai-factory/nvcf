@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,8 +47,15 @@ func testRefs(kind, name string) (map[string]string, bool, error) {
 		return map[string]string{"x": "y"}, true, nil
 	case "broken":
 		return nil, false, errors.New("forbidden")
+	case "kube-root-ca.crt":
+		return map[string]string{"ca.crt": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}, true, nil
 	}
 	return nil, false, nil
+}
+
+// readTestRefs is testRefs as a Capturer reads it.
+func readTestRefs(_ context.Context, _, kind, name string) (map[string]string, bool, error) {
+	return testRefs(kind, name)
 }
 
 func cmKeyRef(env, cm, key string, optional bool) corev1.EnvVar {
@@ -159,6 +167,21 @@ func TestNamespaceDependence(t *testing.T) {
 			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
 				corev1.VolumeMount{Name: "kube-api-access-x1", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount", ReadOnly: true})
 		}, why: "main: volume kube-api-access-x1 (ConfigMap names key etcd)", byName: true},
+		// Only the shape Kubernetes mounts is neutral: a projected
+		// volume of one's own with a token and the namespace file counts.
+		{name: "a token volume of its own shape", pod: func(p *corev1.Pod) {
+			v := serviceAccountVolume()
+			v.Name = "bound-token"
+			p.Spec.Volumes = append(p.Spec.Volumes, v)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "bound-token", MountPath: "/var/run/token"})
+		}, why: "main: volume bound-token (downward API metadata.namespace)"},
+		{name: "a kube-api-access volume with a namespace file of more fields", pod: func(p *corev1.Pod) {
+			v := serviceAccountVolume()
+			v.Projected.Sources[2].DownwardAPI.Items = append(v.Projected.Sources[2].DownwardAPI.Items,
+				corev1.DownwardAPIVolumeFile{Path: "name", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}})
+			p.Spec.Volumes = append(p.Spec.Volumes, v)
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "kube-api-access-x1", MountPath: "/var/run/secrets/kubernetes.io/serviceaccount"})
+		}, why: "main: volume kube-api-access-x1 (downward API metadata.namespace)"},
 		// What a ConfigMap supplies is read; a Secret, or a ConfigMap that
 		// cannot be read, is unknown.
 		{name: "env from a ConfigMap key that names it", pod: func(p *corev1.Pod) {
@@ -296,6 +319,7 @@ func TestRecordUnderAnOlderRule(t *testing.T) {
 func groveDecide(t *testing.T, set func(b *captureBed)) Record {
 	t.Helper()
 	b := newCaptureBed(t, shapes[1], "sr-a")
+	b.cap.ReadRef = readTestRefs
 	if set != nil {
 		set(b)
 	}
@@ -370,6 +394,14 @@ func TestCaptureDecidesEachMemberForAnotherNamespace(t *testing.T) {
 		{name: "frontend another member was a client of", set: all(frontendReads, clientOf(false)), bound: "held a connection to it as its client"},
 		{name: "frontend another member serves", set: all(frontendReads, clientOf(true)), cold: true},
 		{name: "GPU worker reads it, registration kept", set: all(prefillReads, registered), reg: true},
+		// A kept registration is kept whatever the member's dependence:
+		// the verify restore, into its own namespace, writes it too.
+		{name: "GPU worker depends on nothing, registration kept", set: registered, reg: true},
+		{name: "GPU worker reads it and takes a Secret: bound, registration kept", set: all(prefillReads, func(b *captureBed) {
+			p := podNamed(b, "dsv-0-prefill")
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "TOKEN", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s"}, Key: "t"}}})
+		}, registered), bound: "TOKEN from Secret s", reg: true},
 		{name: "GPU worker reads it, no registration", set: prefillReads, bound: "no registration of it was kept"},
 		{name: "GPU worker reads it from a volume, registration kept", set: all(func(b *captureBed) {
 			p := podNamed(b, "dsv-0-prefill")
@@ -380,7 +412,7 @@ func TestCaptureDecidesEachMemberForAnotherNamespace(t *testing.T) {
 		{name: "GPU worker names it: no rewrite covers a name", set: all(func(b *captureBed) {
 			p := podNamed(b, "dsv-0-prefill")
 			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=etcd.sr-a.svc:2379")
-		}, registered), bound: "main: args"},
+		}, registered), bound: "main: args", reg: true},
 		{name: "multi-pod Grove gang stays bound", set: func(b *captureBed) {
 			for _, n := range []string{"dsv-0-decode-q2w8", "dsv-0-decode-z5c1"} {
 				p := podNamed(b, n)
@@ -604,5 +636,58 @@ func TestClientSamplingFailureIsTriedAgain(t *testing.T) {
 		if b.eng.unmarks == 0 {
 			t.Fatal("the edge was left marked as being captured")
 		}
+		// Not claimed: the attempt does not count against the
+		// configuration's captures.
+		if b.eng.claims != 0 {
+			t.Fatalf("claimed %d times", b.eng.claims)
+		}
+	}
+}
+
+// MAJOR 2 (re-review): what the members reference is read before the edge
+// is held or the record claimed. A read that fails (a throttle, a
+// timeout) is a transient refusal, tried again: never a member recorded
+// as depending on its namespace in a way that cannot be told, which
+// would bind the capture for good. An absent ConfigMap is not an error.
+func TestUnreadableReferenceIsTriedAgainNotBound(t *testing.T) {
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	p := podNamed(b, "dsv-0-prefill")
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"), cmKeyRef("X", "broken", "x", false))
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	b.eng.registrations = map[string]string{p.Name: `{"podIP":"10.0.0.1","objects":[]}`}
+	b.cap.ReadRef = readTestRefs
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome == CaptureCaptured || len(b.eng.records) != 0 || res.Refusal == nil || res.Refusal.Class() != Transient ||
+		!strings.Contains(res.Detail, "ConfigMap broken it references cannot be read") {
+		t.Fatalf("%+v records %v", res, b.eng.records)
+	}
+	if b.eng.marks != 0 || b.eng.claims != 0 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("held %d, claimed %d, checkpointed %v before the references were read", b.eng.marks, b.eng.claims, b.eng.checkpoints)
+	}
+}
+
+// MINOR 3 (re-review): one sweep reads the members at once, within
+// SampleDeadline; a sweep past it is a transient refusal, so the edge is
+// not held for a slow agent.
+func TestClientSamplingSweepIsParallelAndBounded(t *testing.T) {
+	b := edgeFrontendBed(t)
+	b.cap.SampleDeadline = 400 * time.Millisecond
+	b.eng.inboundDelay = map[string]time.Duration{}
+	for _, p := range b.eng.pods {
+		b.eng.inboundDelay[p.Name] = 150 * time.Millisecond
+	}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured {
+		t.Fatalf("members read one after another: %+v", res)
+	}
+	b = edgeFrontendBed(t)
+	b.cap.SampleDeadline = 50 * time.Millisecond
+	b.eng.inboundDelay = map[string]time.Duration{podNamed(b, "dsv-0-prefill").Name: time.Minute}
+	t0 := time.Now()
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if time.Since(t0) > 10*time.Second || res.Refusal == nil || res.Refusal.Reason != ReasonAgentsUnsettled || !strings.Contains(res.Detail, "not read within") {
+		t.Fatalf("%+v after %s", res, time.Since(t0))
+	}
+	if b.eng.unmarks == 0 || b.eng.claims != 0 {
+		t.Fatalf("unmarked %d claimed %d", b.eng.unmarks, b.eng.claims)
 	}
 }

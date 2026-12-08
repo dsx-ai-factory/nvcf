@@ -399,17 +399,17 @@ func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 	}
 }
 
-func TestNamesNamespace(t *testing.T) {
+func TestNamespaceDependenceOfTheRestoredContainerOnly(t *testing.T) {
 	p := newPod("sr-a", "x")
 	p.Spec.InitContainers = []corev1.Container{{Name: "init", Command: []string{"sh", "-c", "wait-for etcd.sr-a.svc"}}}
-	if got := NamesNamespace(p, "sr-a", "init"); got != "init: args" {
+	if got := NamespaceDependence(p, "sr-a", "init", nil).Why; got != "init: args" {
 		t.Fatalf("%q", got)
 	}
 	// Another container's names do not count.
-	if got := NamesNamespace(p, "sr-a", p.Spec.Containers[0].Name); got != "" {
+	if got := NamespaceDependence(p, "sr-a", p.Spec.Containers[0].Name, nil).Why; got != "" {
 		t.Fatalf("restored container names nothing: %q", got)
 	}
-	if got := NamesNamespace(p, "", "init"); got != "" {
+	if got := NamespaceDependence(p, "", "init", nil).Why; got != "" {
 		t.Fatalf("no namespace: %q", got)
 	}
 }

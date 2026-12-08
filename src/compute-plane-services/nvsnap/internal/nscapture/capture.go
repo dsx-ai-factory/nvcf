@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -154,6 +155,10 @@ type Capturer struct {
 	Node string
 	// EdgeWindow is the time between the two inbound samples.
 	EdgeWindow time.Duration
+	// SampleDeadline bounds one sweep of the members' connections when
+	// sampling the clients of a member that may start cold elsewhere
+	// (default 10 s); a sweep past it is a transient refusal.
+	SampleDeadline time.Duration
 	// ReadRef reads ConfigMap or Secret name (kind) of namespace ns, what
 	// a member's container references (Refs); nil reads none.
 	ReadRef func(ctx context.Context, ns, kind, name string) (data map[string]string, found bool, err error)
@@ -406,6 +411,13 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"), warmAt))
 	}
+	// What the members reference (ConfigMaps), read before anything is
+	// held or claimed: a read that fails is a refusal tried again, never
+	// a dependence that cannot be told recorded for good.
+	refs, r := c.readRefs(ctx, plan)
+	if r != nil {
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
+	}
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
@@ -420,7 +432,6 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// Which members that may start cold in another namespace another
 	// member is a client of: read with the edge held, while they run.
-	refs := c.refsCache(ctx, ns)
 	clients, r := c.clientsOfDependent(ctx, plan, ns, nowSvcs, refs)
 	if r != nil {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
@@ -557,11 +568,15 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 	for i, m := range members {
 		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container, refs)
 		d := deps[i]
-		reg := ""
+		// A kept registration is written again by every restore, the
+		// verify restore into ns included: the restored worker keeps its
+		// instance and does not register again, and its captured pod's
+		// registration went with that pod. Binding, not dropping it, is
+		// what stops a restore elsewhere.
+		reg := results[i].Registrations
 		switch {
 		case d.Why == "":
-		case m.GPU && !d.ByName && results[i].Registrations != "":
-			reg = results[i].Registrations
+		case m.GPU && !d.ByName && reg != "":
 		case m.GPU && !d.ByName:
 			bind(i, d.Why+"; no registration of it was kept for a restore elsewhere to write again")
 		case m.GPU:
@@ -634,17 +649,39 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 	if window == 0 {
 		window = 2 * time.Second
 	}
+	deadline := c.SampleDeadline
+	if deadline == 0 {
+		deadline = 10 * time.Second
+	}
+	// One sweep reads every member at once, within deadline: the edge
+	// stays held while it runs, so a slow agent must not hold it longer.
 	sample := func() (map[*corev1.Pod][]Conn, *Refusal) {
+		sctx, cancel := context.WithTimeout(ctx, deadline)
+		defer cancel()
+		conns := make([][]Conn, len(plan.Members))
+		errs := make([]error, len(plan.Members))
+		var wg sync.WaitGroup
+		for i, m := range plan.Members {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				conns[i], errs[i] = c.Engine.InboundConns(sctx, m.Pod)
+			}()
+		}
+		wg.Wait()
 		got := map[*corev1.Pod][]Conn{}
-		for _, m := range plan.Members {
-			cs, err := c.Engine.InboundConns(ctx, m.Pod)
-			if err != nil {
-				if errors.Is(err, ErrAgentUnreachable) {
-					return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: %v", m.Pod.Name, err)
-				}
-				return nil, refuse(ReasonMemberChanged, "whether a member is the client of a member that depends on its namespace: pod %s: cannot read its connections: %v", m.Pod.Name, err)
+		for i, m := range plan.Members {
+			err := errs[i]
+			switch {
+			case err == nil:
+				got[m.Pod] = conns[i]
+				continue
+			case errors.Is(err, ErrAgentUnreachable):
+				return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: %v", m.Pod.Name, err)
+			case sctx.Err() != nil && ctx.Err() == nil:
+				return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: its connections were not read within %s: %v", m.Pod.Name, deadline, err)
 			}
-			got[m.Pod] = cs
+			return nil, refuse(ReasonMemberChanged, "whether a member is the client of a member that depends on its namespace: pod %s: cannot read its connections: %v", m.Pod.Name, err)
 		}
 		return got, nil
 	}
@@ -689,28 +726,48 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 	return out, nil
 }
 
-// refsCache reads each ConfigMap or Secret of namespace ns once per
-// attempt through c.ReadRef; nil when there is no ReadRef (every
-// reference is then unknown).
-func (c *Capturer) refsCache(ctx context.Context, ns string) Refs {
+// errSecretNotRead is what a Secret reference reads as: the agent has no
+// access to Secrets, so what one supplies cannot be told.
+var errSecretNotRead = errors.New("the agent does not read Secrets")
+
+// readRefs reads, through c.ReadRef, every ConfigMap that a container of
+// a member of plan references, and returns them as the Refs the
+// namespace dependence is judged with. One that does not exist reads as
+// absent. Any other error is a transient refusal (member-changed): the
+// attempt is tried again rather than a member recorded as depending on
+// the namespace in a way that cannot be told. Secrets are not read; nil
+// ReadRef reads nothing (every reference is then unknown).
+func (c *Capturer) readRefs(ctx context.Context, plan *Plan) (Refs, *Refusal) {
 	if c.ReadRef == nil {
-		return nil
+		return nil, nil
 	}
 	type entry struct {
 		d     map[string]string
 		found bool
-		err   error
 	}
-	seen := map[string]entry{}
-	return func(kind, name string) (map[string]string, bool, error) {
-		k := kind + "/" + name
-		e, ok := seen[k]
-		if !ok {
-			e.d, e.found, e.err = c.ReadRef(ctx, ns, kind, name)
-			seen[k] = e
+	got := map[string]entry{}
+	for _, m := range plan.Members {
+		for _, name := range ReferencedConfigMaps(m.Pod) {
+			if _, done := got[name]; done {
+				continue
+			}
+			d, found, err := c.ReadRef(ctx, plan.Namespace, "ConfigMap", name)
+			if err != nil {
+				return nil, refuse(ReasonMemberChanged, "pod %s: ConfigMap %s it references cannot be read: %v", m.Pod.Name, name, err)
+			}
+			got[name] = entry{d, found}
 		}
-		return e.d, e.found, e.err
 	}
+	return func(kind, name string) (map[string]string, bool, error) {
+		if kind != "ConfigMap" {
+			return nil, false, errSecretNotRead
+		}
+		e, ok := got[name]
+		if !ok {
+			return nil, false, fmt.Errorf("ConfigMap %s was not read before the capture", name)
+		}
+		return e.d, e.found, nil
+	}, nil
 }
 
 // settling are the members of plan that LeaveOut kept but may yet leave

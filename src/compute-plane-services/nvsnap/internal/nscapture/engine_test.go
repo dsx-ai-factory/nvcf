@@ -47,6 +47,12 @@ type fakeEngine struct {
 	inboundErr      error
 	inboundErrFor   map[string]error
 	unmarkedSamples []string
+	// inboundDelay: pod name -> how long its InboundConns takes (or until
+	// its context ends).
+	inboundDelay map[string]time.Duration
+	// claims counts ClaimRecord's calls: a capture attempt counted
+	// against the configuration's budget.
+	claims int
 
 	// registrations: pod name -> the registration its Checkpoint result
 	// carries; dumped: pod name -> the container its dump says it saved
@@ -164,7 +170,17 @@ func (e *fakeEngine) setHold(edge []*corev1.Pod, status corev1.ConditionStatus, 
 
 func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.preflight }
 
-func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, error) {
+func (e *fakeEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]Conn, error) {
+	e.mu.Lock()
+	d := e.inboundDelay[p.Name]
+	e.mu.Unlock()
+	if d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.marks == e.unmarks {
@@ -186,6 +202,9 @@ func (e *fakeEngine) InboundConns(_ context.Context, p *corev1.Pod) ([]Conn, err
 }
 
 func (e *fakeEngine) ClaimRecord(context.Context, string, *Plan) (bool, string, error) {
+	e.mu.Lock()
+	e.claims++
+	e.mu.Unlock()
 	return !e.notClaimed, "started-1", nil
 }
 

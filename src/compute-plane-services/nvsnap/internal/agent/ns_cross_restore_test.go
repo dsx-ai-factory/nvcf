@@ -208,3 +208,35 @@ func TestNSDriveUsesTheView(t *testing.T) {
 		t.Fatalf("session %+v %v: the driver did not restore the view's placeholders", s, err)
 	}
 }
+
+// The verify restore, into the captured namespace, writes the worker's
+// kept registration for its placeholder before it restores: the restored
+// worker keeps its instance and does not register again.
+func TestNSVerifyRestoreWritesTheRegistration(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+	b.put(t, rec)
+	view, ok, why := rec.For("a")
+	if !ok {
+		t.Fatal(why)
+	}
+	var ph []*corev1.Pod
+	for i, id := range view.Checkpoints {
+		ph = append(ph, b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
+	}
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	// No runtime here: the restore itself fails after the write.
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	if err != nil && strings.Contains(err.Error(), "registrations:") {
+		t.Fatal(err)
+	}
+	got, gerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{})
+	if gerr != nil {
+		t.Fatalf("the verify restore did not write the worker's registration: %v", gerr)
+	}
+	if refs := got.GetOwnerReferences(); len(refs) != 1 || refs[0].UID != "a/ph-ck-w" {
+		t.Fatalf("owner %+v", refs)
+	}
+}

@@ -485,25 +485,31 @@ aliases (`serviceAddrs`) are kept for the restore.
     `metadata.namespace` fieldRef standing for the namespace. A value read
     from a ConfigMap (`envFrom`, a `configMapKeyRef`, a ConfigMap volume
     or projected ConfigMap source mounted into the container) names it
-    when its content does: the capture reads those ConfigMaps from the
-    namespace (`Capturer.ReadRef`). An optional reference to a ConfigMap
-    that does not exist supplies nothing;
+    when its content does. The capture reads every ConfigMap a member
+    references (`Capturer.ReadRef`) before it holds the edge or claims
+    the record. A read that fails for any reason but absence (a
+    throttle, a timeout) is a transient refusal (`member-changed`), tried
+    again: it never records a dependence that cannot be told. An
+    optional reference to a ConfigMap that does not exist supplies
+    nothing;
   - by read: an env `metadata.namespace` fieldRef, or a downward-API
     volume carrying `metadata.namespace` that is mounted into the
     container;
   - unknown, which counts as by name: the dump names no container of the
-    pod; a referenced ConfigMap could not be read, or a required one does
-    not exist; or the container takes a Secret (`envFrom`,
+    pod; a required ConfigMap does not exist; or the container takes a
+    Secret (`envFrom`,
     `secretKeyRef`, a Secret volume or projected source). The agent has no
     read access to Secrets, and is not given it for this.
 
-  In the service-account volume (a projected volume with a
-  `serviceAccountToken` source, `kube-api-access-*`, which every pod
-  mounts) the namespace file and the cluster CA bundle
-  (`kube-root-ca.crt`) are neutral. The namespace file is the default
+  The service-account volume Kubernetes mounts into every pod is neutral,
+  in exactly that shape: named `kube-api-access-*`, projecting a
+  service-account token, the `kube-root-ca.crt` CA bundle and a
+  namespace file, and nothing else. The namespace file is the default
   namespace of an in-cluster API client, not how a member reaches its
-  peers. Any other source projected into that volume counts. The real-pod fixtures carry it (`webhook/testdata/realpods`), so
-  the tests see what admission sees.
+  peers. A projected volume of any other shape, a token volume of one's
+  own included, counts as any volume does. The real-pod fixtures carry
+  the service-account volume (`webhook/testdata/realpods`), so the tests
+  see what admission sees.
 
   Only the restored container counts. Init containers, native sidecars and
   other containers start again in the placeholder from the new
@@ -530,7 +536,10 @@ aliases (`serviceAddrs`) are kept for the restore.
   serves, for a GPU member that is a Kubernetes-discovery Dynamo component
   (`kube_discovery.go` `registrationsOf`, with its container-mode
   readiness check). The record keeps it as `kubeRegistrations.<i>`, the
-  key a v1 group record uses. Before the restore, it is written for the
+  key a v1 group record uses, whatever the member's dependence: the
+  verify restore writes it too, and binding (not dropping it) is what
+  keeps a restore elsewhere from using it. Before the restore, it is
+  written for the
   placeholder (`writeRegistrations`): named after the placeholder, owned
   by it, at its address, in its namespace. If it cannot be written, the
   namespace starts cold. A restored worker's own watches still point at
@@ -571,8 +580,20 @@ aliases (`serviceAddrs`) are kept for the restore.
   under traffic still see a fresh per-request dial in both. A connection
   the cold member opened to a server that restores does not count. That
   server sees a dead peer, as it would from any client that went away.
-  A sample that fails is a transient refusal: the edge is released, and
-  the namespace is tried again (`agents-unsettled` or `member-changed`).
+  One sample reads every member at once, within `SampleDeadline` (10 s),
+  so the edge is held for at most two of them and `EdgeWindow`. A sample
+  that fails, or runs past the deadline, is a transient refusal: the edge
+  is released, and the namespace is tried again (`agents-unsettled` or
+  `member-changed`). It comes before the record is claimed, so it does
+  not count against the configuration's capture attempts; the same holds
+  for a ConfigMap that cannot be read.
+
+  Known limit: a client that dials a new connection per request and
+  closes it holds no connection across the two samples while the edge is
+  held, so it is not detected. Its server then starts cold in another
+  namespace while the client restores warm; the client's next dial
+  resolves the server's name in the new namespace (a name without the
+  namespace) or fails as against any server that went away.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
