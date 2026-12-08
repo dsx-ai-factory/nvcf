@@ -82,10 +82,11 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		if _, worker := n.Config.Exclude.WorkerContainer(pod); !worker {
 			return nsAdmission{owned: true}
 		}
-		if _, found, err := m.nsRecord(ctx, pod, labels); err != nil || found {
+		rec, found, err := m.nsRecord(ctx, pod, labels)
+		if err != nil || found {
 			return nsAdmission{owned: true}
 		}
-		return nsAdmission{owned: true, patches: m.nsWorkerHold(pod, mp)}
+		return nsAdmission{owned: true, patches: nsHeldFor(mp, rec, m.nsWorkerHold(pod, mp))}
 	}
 	stamp := mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec, pod.Namespace))
 	rec, found, err := m.nsRecord(ctx, pod, labels)
@@ -100,8 +101,21 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		// A capture exists: it is not captured again, so nothing is held.
 		return nsAdmission{owned: true, patches: stamp}
 	}
-	patches := append(stamp, m.nsEdgeGate(ctx, pod, log)...)
-	return nsAdmission{owned: true, patches: append(patches, m.nsWorkerHold(pod, mp)...)}
+	holds := append(m.nsEdgeGate(ctx, pod, log), m.nsWorkerHold(pod, mp)...)
+	return nsAdmission{owned: true, patches: append(stamp, nsHeldFor(mp, rec, holds)...)}
+}
+
+// nsHeldFor is holds, the patches that hold a pod admitted with no usable
+// record rec, and, when they hold it because the record is due its rule
+// recapture (rec.HeldForRule), the stamp that says so
+// (nscapture.HeldForRuleAnnotation): only a refusal of a namespace stamped
+// so counts toward spending that recapture. A pod not held is not
+// stamped.
+func nsHeldFor(mp *metaPatcher, rec nscapture.Record, holds []PatchOp) []PatchOp {
+	if len(holds) == 0 || rec.HeldForRule == "" {
+		return holds
+	}
+	return append(holds, mp.annotation(nscapture.HeldForRuleAnnotation, rec.HeldForRule)...)
 }
 
 // nsWorkerHold holds pod's NVCF worker container, if it has one, from
@@ -147,8 +161,12 @@ func (m *Mutator) nsRecord(ctx context.Context, pod *corev1.Pod, labels map[stri
 		return nscapture.Record{}, false, nil
 	}
 	rec, ok, err := n.Record(ctx, pod.Namespace, labels)
-	if err != nil || !ok {
+	if err != nil {
 		return nscapture.Record{}, false, err
+	}
+	if !ok {
+		// Why it is held, when for the record's rule recapture.
+		return nscapture.Record{HeldForRule: rec.HeldForRule}, false, nil
 	}
 	switch rec.State {
 	case nscapture.StateComplete, nscapture.StateVerifying:

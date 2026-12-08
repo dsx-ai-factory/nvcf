@@ -680,7 +680,8 @@ func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nsc
 
 // RefusedBeforeClaim spends, or counts toward spending, the rule
 // recapture of record key when it is due and admission held namespace a
-// for it (nscapture.SpendRuleRecapture): otherwise every new namespace of
+// for it (its pods stamped nscapture.HeldForRuleAnnotation;
+// nscapture.SpendRuleRecapture): otherwise every new namespace of
 // the configuration is held at admission for a capture that is refused
 // each time. Spent, the configuration is cold (its older-rule capture
 // restores nowhere) until its record is retired: said by a warning, an
@@ -689,7 +690,7 @@ func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, a nscaptu
 	spent := false
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		due := nscapture.RuleRecaptureDue(d)
-		changed := nscapture.SpendRuleRecapture(d, a, r, time.Now())
+		changed := nscapture.SpendRuleRecapture(d, a, r)
 		spent = due && !nscapture.RuleRecaptureDue(d)
 		return changed
 	})
@@ -1534,8 +1535,14 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 	}
 	if nscapture.RecordedUnderOlderRule(cm.Data) && criuGroupRecaptures(cm.Data, time.Now(), n.a.currentBundle()) {
 		// Restores nowhere and is captured again: admitted as a namespace
-		// without a capture, held for it.
-		return nscapture.Record{}, false, nil
+		// without a capture, held for it. Held for its rule recapture, the
+		// held pods say so (HeldForRule), and only their namespaces'
+		// refusals spend it (nsEngine.RefusedBeforeClaim).
+		var held nscapture.Record
+		if nscapture.RuleRecaptureDue(cm.Data) {
+			held.HeldForRule = nscapture.RecordRule
+		}
+		return held, false, nil
 	}
 	if n.c.boundToEndedNamespace(ctx, cm.Data) {
 		// Bound to a namespace that has ended, and captured again by this

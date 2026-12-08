@@ -24,8 +24,15 @@ const (
 	// HoldVolume, a downward API volume of HoldAnnotation, is mounted at
 	// HoldDir (no subPath, so the kubelet updates the file) as HoldFile.
 	HoldVolume = "nvsnap-hold"
-	HoldDir    = "/var/run/nvsnap/hold"
-	HoldFile   = "hold-invocations"
+	// HeldForRuleAnnotation is the RecordRule a pod was held for, set by
+	// admission with the hold (the capture readiness gate, the worker
+	// hold) when it holds the pod because its record is due its rule
+	// recapture (Record.HeldForRule), and never otherwise: a refusal of
+	// its namespace counts toward spending that recapture
+	// (SpendRuleRecapture).
+	HeldForRuleAnnotation = "nvsnap.io/held-for-rule"
+	HoldDir               = "/var/run/nvsnap/hold"
+	HoldFile              = "hold-invocations"
 	// WorkerStateVolume, an emptyDir, is mounted at WorkerStateDir: the
 	// worker writes WorkerStateFile there, the agent reads it.
 	WorkerStateVolume = "nvsnap-worker"

@@ -467,32 +467,29 @@ cannot serve again.
     `ruleRecapture`, so it cannot loop. While it is due, every new
     namespace is held for it; the refusals before the claim of the
     namespaces held for it spend it, so the holds end
-    (`SpendRuleRecapture`). Only a namespace admission held for the
-    recapture counts: a live pod with the capture readiness gate or a
-    worker hold (its annotation, or its volume, kept after the release),
-    its first pod created no earlier than `ruleRecaptureSince`. The
-    first refusal that finds the record due writes it on the API
-    server's clock, which the pods' creations are on: the earlier of the
-    agent's time and its namespace's newest pod, so a skewed agent clock
-    never holds scale-ups beyond the bound. A namespace serving without
-    a hold was admitted while the record was usable, after the capture
-    it is of, so its first pod raises `ruleRecaptureSince` past every
-    namespace held for that capture. The namespaces already serving when the rollout
-    makes the record due carry no hold, or were held for the capture the
-    record is of, and are refused (`edge-not-held`, a member restarted)
-    each time an agent decides them again; they never count. Of the held
-    namespaces, a structural refusal spends the recapture at once (the
-    next attempt would be refused the same way); transient ones count
-    each namespace once, however often it is refused, and the
+    (`SpendRuleRecapture`). No clock decides which namespaces those
+    are: admission says it. When it holds a pod (the readiness gate, a
+    worker hold) because the record is due its rule recapture, it stamps
+    the pod `nvsnap.io/held-for-rule: <RecordRule>` in the same
+    mutation; it stamps no other hold. Only a refused namespace with a
+    live pod stamped with the current `RecordRule` counts. The
+    namespaces already serving when the rollout makes the record due
+    (no hold), those held for the capture the record is of (held, but
+    no record then, so no stamp), those an older-build webhook or a
+    failed read admitted, and those stamped for an older rule are
+    refused (`edge-not-held`, a member restarted) each time an agent
+    decides them again; they never count. Of the stamped namespaces, a
+    structural refusal spends the recapture at once (the next attempt
+    would be refused the same way); transient ones count each namespace
+    once, however often it is refused, and the
     `MaxRuleRecaptureRefusals`-th (3) namespace spends it
     (`ruleRecaptureRefusals`, the namespaces, per rule).
     `agents-unsettled` (an agent rollout, already bounded per namespace
     by the transient wait) and `record-busy` (another capture holds the
     record: the recapture itself, whose claim ends its being due) never
-    count. A held namespace admitted before the first refusal, or before a
-    namespace serving without a hold that an older-build webhook let in
-    during a rollout, can go uncounted: more held scale-ups, still
-    bounded by 3 counted ones. Spent, the record is
+    count. A namespace held by an older-build webhook during a rollout
+    carries no stamp and goes uncounted: the holds last until 3 stamped
+    namespaces are refused. Spent, the record is
     served and restores nowhere, saying why: the configuration is cold
     until its record is retired, said by a warning, a
     `NvsnapRuleRecaptureSpent` event on the held pod and

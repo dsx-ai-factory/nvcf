@@ -105,6 +105,10 @@ type nsBed struct {
 	svcs    map[string][]corev1.Service
 	scale   nsScale
 	blocked string
+	// heldFor is the rule a namespace without a record is held for
+	// (nscapture.Record.HeldForRule): its record is due its rule
+	// recapture.
+	heldFor string
 }
 
 func newNSBed(t *testing.T) *nsBed {
@@ -131,7 +135,7 @@ func newNSBed(t *testing.T) *nsBed {
 						return r, true, nil
 					}
 				}
-				return nscapture.Record{}, false, nil
+				return nscapture.Record{HeldForRule: b.heldFor}, false, nil
 			},
 			Sessions: &nscapture.Sessions{Client: fake.NewSimpleClientset(), Namespace: "nvsnap-system", Config: cfg, Scale: b.scale},
 			Pods: func(_ context.Context, ns string) ([]corev1.Pod, error) {
@@ -589,6 +593,43 @@ func TestNSWorkerHoldOnAdmission(t *testing.T) {
 	assertWorkerHold(t, b.admit(t, pods[1]), 0, time.Time{})
 	// Not a function namespace: nothing.
 	assertWorkerHold(t, b.admit(t, utilsPod("other")), 0, time.Time{})
+}
+
+// A pod held because its namespace's record is due its rule recapture is
+// stamped with the rule, in the same admission as its hold (the edge's
+// readiness gate, a worker hold): only such a namespace's refusals spend
+// the recapture. A pod not held is not stamped, nor is any pod held for a
+// first capture (no record: nothing says why it is held).
+func TestNSCaptureStampsHoldsForTheRuleRecapture(t *testing.T) {
+	for _, heldFor := range []string{nscapture.RecordRule, ""} {
+		t.Run("held for "+strconv.Quote(heldFor), func(t *testing.T) {
+			b := newNSBed(t)
+			b.heldFor = heldFor
+			b.labels["sr-a"] = nsFnLabels
+			b.svcs["sr-a"] = []corev1.Service{edgeService("sr-a", map[string]string{"app": "frontend"})}
+			pods := nsShapes[1].pods("sr-a", "1")
+			worker := withNSWorker(pods[len(pods)-1])
+			pods[len(pods)-1] = worker
+			seen := map[string]int{}
+			for _, p := range append(pods, utilsPod("sr-a")) {
+				got := b.admit(t, p)
+				_, workerHeld := got.Annotations[nscapture.HoldAnnotation]
+				isHeld := gates(got) > 0 || workerHeld
+				seen[fmt.Sprintf("gate=%v worker=%v", gates(got) > 0, workerHeld)]++
+				stamp, stamped := got.Annotations[nscapture.HeldForRuleAnnotation]
+				if want := isHeld && heldFor != ""; stamped != want || (stamped && stamp != heldFor) {
+					t.Fatalf("%s%s (held %v): stamp %q %v, want %v", got.GenerateName, got.Name, isHeld, stamp, stamped, want)
+				}
+			}
+			// Every kind of pod: held at the edge, held as a worker only
+			// (the utils pod, the worker sidecar's), and not held.
+			for _, k := range []string{"gate=true worker=false", "gate=false worker=true", "gate=false worker=false"} {
+				if seen[k] == 0 {
+					t.Fatalf("no pod %s: %v", k, seen)
+				}
+			}
+		})
+	}
 }
 
 // A namespace with a usable capture is not captured again: placeholders,

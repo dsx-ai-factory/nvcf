@@ -517,23 +517,28 @@ func (e *ruleEngine) RefusedBeforeClaim(_ context.Context, _ string, a Namespace
 }
 
 // Every refusal before the claim, structural or transient, reaches the
-// engine that spends a due rule recapture, with how admission let the
-// namespace in: held (the capture readiness gate, or a worker hold, read
-// from its volume once released) or not, and since when. A namespace that
-// serves without a hold must never spend it.
+// engine that spends a due rule recapture, with the rule admission held
+// the namespace for (HeldForRuleAnnotation on a live pod): none for a
+// namespace serving without a hold or held with no stamp (for the
+// capture the record is of), the stamp's rule otherwise.
 func TestCaptureRefusalsReachTheRuleRecapture(t *testing.T) {
+	stamp := func(rule string) func(b *captureBed) {
+		return func(b *captureBed) {
+			gateAll(b)
+			b.eng.pods[0].Annotations[HeldForRuleAnnotation] = rule
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		r    *Refusal
 		set  func(b *captureBed)
-		held bool
+		rule string
 	}{
-		{"structural, serving unheld", refuse(ReasonTransport, "process 7 holds RDMA devices"), func(*captureBed) {}, false},
-		{"transient, serving unheld", refuse(ReasonPreflight, "an agent is not settled"), func(*captureBed) {}, false},
-		{"transient, gated", refuse(ReasonPreflight, "an agent is not settled"), gateAll, true},
-		{"transient, worker hold released", refuse(ReasonPreflight, "an agent is not settled"), func(b *captureBed) {
-			b.eng.pods[0].Spec.Volumes = append(b.eng.pods[0].Spec.Volumes, corev1.Volume{Name: HoldVolume})
-		}, true},
+		{"structural, serving unheld", refuse(ReasonTransport, "process 7 holds RDMA devices"), func(*captureBed) {}, ""},
+		{"transient, serving unheld", refuse(ReasonPreflight, "an agent is not settled"), func(*captureBed) {}, ""},
+		{"transient, held for the original capture", refuse(ReasonPreflight, "an agent is not settled"), gateAll, ""},
+		{"transient, held for this rule", refuse(ReasonPreflight, "an agent is not settled"), stamp(RecordRule), RecordRule},
+		{"transient, held for an older rule", refuse(ReasonPreflight, "an agent is not settled"), stamp("namespace"), "namespace"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newCaptureBed(t, shapes[0], "sr-a")
@@ -546,20 +551,28 @@ func TestCaptureRefusalsReachTheRuleRecapture(t *testing.T) {
 				t.Fatalf("%+v told %v", res, eng.refused)
 			}
 			a := eng.admissions[0]
-			if a.Namespace != "sr-a" || a.Held != tc.held || !a.Since.Equal(t0) || !a.Latest.Equal(t0) || (a.Pod != nil) != tc.held {
-				t.Fatalf("admission %+v, want held %v since %v", a, tc.held, t0)
+			if a.Namespace != "sr-a" || a.HeldForRule != tc.rule || (a.Pod != nil) != (tc.rule != "") {
+				t.Fatalf("admission %+v, want held for %q", a, tc.rule)
 			}
 		})
 	}
+	// A pod stamped for this rule wins over one stamped for an older one.
+	pods := []corev1.Pod{*newPod("sr-a", "a"), *newPod("sr-a", "b"), *newPod("sr-a", "c")}
+	pods[0].Annotations[HeldForRuleAnnotation] = "namespace"
+	pods[1].Annotations[HeldForRuleAnnotation] = RecordRule
+	if a := AdmissionOf("sr-a", pods); a.HeldForRule != RecordRule || a.Pod.Name != "b" {
+		t.Fatalf("%+v", a)
+	}
 }
 
-// Only a namespace admission held for a due rule recapture counts toward
-// spending it: never one serving without a hold, one held before the first
-// refusal found the record due (for the capture the record is of), or an
-// agents-unsettled or record-busy refusal. A held namespace counts once,
-// however often it is refused; a structural refusal of one spends it at
-// once, and MaxRuleRecaptureRefusals held namespaces spend it. A list of
-// an earlier rule starts over; a record not due is left as it is.
+// Only a namespace admission held for a due rule recapture (stamped with
+// the current RecordRule) counts toward spending it: never one serving
+// without a hold, one held for the capture the record is of (no stamp),
+// one stamped for an older rule, or an agents-unsettled or record-busy
+// refusal. A held namespace counts once, however often it is refused; a
+// structural refusal of one spends it at once, and
+// MaxRuleRecaptureRefusals held namespaces spend it. A list of an earlier
+// rule starts over; a record not due is left as it is.
 func TestSpendRuleRecapture(t *testing.T) {
 	due := func(extra ...string) map[string]string {
 		d := map[string]string{SchemaVersionKey: SchemaVersion, "state": StateComplete, "namespace": "sr-a", "size": "1",
@@ -569,60 +582,50 @@ func TestSpendRuleRecapture(t *testing.T) {
 		}
 		return d
 	}
-	at := t0.Add(time.Hour)
-	stamped := func(extra ...string) map[string]string {
-		return due(append([]string{RuleRecaptureSinceKey, RecordRule + "@" + at.UTC().Format(time.RFC3339)}, extra...)...)
-	}
-	held := func(ns string) NamespaceAdmission {
-		return NamespaceAdmission{Namespace: ns, Held: true, Since: at.Add(time.Minute)}
-	}
+	held := func(ns string) NamespaceAdmission { return NamespaceAdmission{Namespace: ns, HeldForRule: RecordRule} }
 	structural, transient := refuse(ReasonTransport, "rdma"), refuse(ReasonPreflight, "not settled")
-	later := at.Add(time.Hour)
+	edgeServes := refuse(ReasonEdgeNotHeld, "edge pod e already serves")
 
-	// The first refusal while due stamps the record and does not count,
-	// even of a held namespace: it was admitted before the stamp.
+	// Serving unheld, held for the original capture (no stamp), or held
+	// for an older rule: never counted, however many and however often.
 	d := due()
-	if !SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-x", Held: true, Since: at.Add(-time.Second)}, structural, at) ||
-		!RuleRecaptureDue(d) || d[RuleRecaptureSinceKey] != RecordRule+"@"+at.UTC().Format(time.RFC3339) || d[RuleRecaptureRefusalsKey] != "" {
-		t.Fatalf("first refusal: %v", d)
-	}
-
-	// A serving namespace admitted without a hold never counts.
-	d = stamped()
-	for i := 0; i < MaxRuleRecaptureRefusals; i++ {
-		for _, r := range []*Refusal{refuse(ReasonEdgeNotHeld, "edge pod e already serves"), refuse(ReasonNotWarm, "member m restarted"), structural} {
-			if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-s" + strconv.Itoa(i), Since: at.Add(-time.Hour)}, r, later) {
-				t.Fatalf("an unheld namespace changed the record: %v", d)
+	for _, rule := range []string{"", "namespace", "namespace+n0"} {
+		for i := 0; i < 2*MaxRuleRecaptureRefusals; i++ {
+			for _, r := range []*Refusal{edgeServes, refuse(ReasonNotWarm, "member m restarted"), transient, structural} {
+				if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-s" + strconv.Itoa(i), HeldForRule: rule}, r) {
+					t.Fatalf("a namespace held for %q changed the record: %v", rule, d)
+				}
 			}
 		}
-	}
-	// Nor one held before the recapture was due.
-	if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-old", Held: true, Since: at.Add(-time.Hour)}, structural, later) || !RuleRecaptureDue(d) {
-		t.Fatalf("a namespace held before the recapture was due counted: %v", d)
 	}
 	// Nor an agents-unsettled or record-busy refusal.
 	for i, r := range []*Refusal{refuse(ReasonAgentsUnsettled, "rollout"), refuse(ReasonRecordBusy, "claimed")} {
 		for j := 0; j < MaxRuleRecaptureRefusals; j++ {
-			if SpendRuleRecapture(d, held("sr-u"+strconv.Itoa(i)+strconv.Itoa(j)), r, later) {
+			if SpendRuleRecapture(d, held("sr-u"+strconv.Itoa(i)+strconv.Itoa(j)), r) {
 				t.Fatalf("%s counted: %v", r.Reason, d)
 			}
 		}
 	}
+	if !RuleRecaptureDue(d) || len(d) != len(due()) {
+		t.Fatalf("uncounted refusals changed the record: %v", d)
+	}
 
 	// One held namespace refused again and again counts once.
-	d = stamped()
+	d = due()
 	for i := 0; i < MaxRuleRecaptureRefusals+1; i++ {
-		SpendRuleRecapture(d, held("sr-h"), transient, later)
+		SpendRuleRecapture(d, held("sr-h"), transient)
 	}
 	if !RuleRecaptureDue(d) || d[RuleRecaptureRefusalsKey] != RecordRule+"=sr-h" || !strings.Contains(d[RuleRecaptureRefusedKey], "sr-h: preflight") {
 		t.Fatalf("one held namespace refused %d times: %v", MaxRuleRecaptureRefusals+1, d)
 	}
-	// MaxRuleRecaptureRefusals distinct held namespaces spend it.
+	// MaxRuleRecaptureRefusals distinct held namespaces spend it, unheld
+	// refusals between them changing nothing.
 	for i := 1; i < MaxRuleRecaptureRefusals; i++ {
 		if !RuleRecaptureDue(d) {
 			t.Fatalf("spent after %d namespaces: %v", i, d)
 		}
-		if !SpendRuleRecapture(d, held("sr-h"+strconv.Itoa(i)), transient, later) {
+		SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-s" + strconv.Itoa(i)}, edgeServes)
+		if !SpendRuleRecapture(d, held("sr-h"+strconv.Itoa(i)), transient) {
 			t.Fatalf("held namespace %d not counted: %v", i, d)
 		}
 	}
@@ -631,52 +634,20 @@ func TestSpendRuleRecapture(t *testing.T) {
 	}
 
 	// A structural refusal of a held namespace spends it at once.
-	d = stamped()
-	if !SpendRuleRecapture(d, held("sr-h"), structural, later) || RuleRecaptureDue(d) || !strings.Contains(d[RuleRecaptureRefusedKey], "rdma") {
+	d = due()
+	if !SpendRuleRecapture(d, held("sr-h"), structural) || RuleRecaptureDue(d) || !strings.Contains(d[RuleRecaptureRefusedKey], "rdma") {
 		t.Fatalf("structural: %v", d)
 	}
 
-	// An earlier rule's list and stamp start over.
-	d = due(RuleRecaptureRefusalsKey, "namespace=sr-1,sr-2,sr-3", RuleRecaptureSinceKey, "namespace@"+t0.UTC().Format(time.RFC3339))
-	SpendRuleRecapture(d, held("sr-h"), transient, at)
-	SpendRuleRecapture(d, held("sr-h"), transient, later)
+	// An earlier rule's list starts over.
+	d = due(RuleRecaptureRefusalsKey, "namespace=sr-1,sr-2,sr-3")
+	SpendRuleRecapture(d, held("sr-h"), transient)
 	if !RuleRecaptureDue(d) || d[RuleRecaptureRefusalsKey] != RecordRule+"=sr-h" {
 		t.Fatalf("an earlier rule's list spent this rule's recapture: %v", d)
 	}
 
-	// since is the API server's clock, read from the pods: an agent clock
-	// two hours ahead (now) still counts the held namespaces created after
-	// the first refusal, and the third spends the recapture.
-	skew := 2 * time.Hour
-	d = due()
-	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at.Add(-24 * time.Hour), Latest: at.Add(-time.Hour)}, refuse(ReasonEdgeNotHeld, "edge pod e already serves"), at.Add(skew))
-	for i := 0; i < MaxRuleRecaptureRefusals; i++ {
-		SpendRuleRecapture(d, held("sr-skew"+strconv.Itoa(i)), transient, at.Add(time.Duration(i+2)*time.Minute+skew))
-	}
-	if RuleRecaptureDue(d) {
-		t.Fatalf("an agent clock %s ahead: %d held namespaces did not spend it: %v", skew, MaxRuleRecaptureRefusals, d)
-	}
-	// One behind is bounded by the pods too: it never moves since past
-	// a namespace already admitted.
-	d = due()
-	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at.Add(-24 * time.Hour), Latest: at.Add(-time.Hour)}, refuse(ReasonEdgeNotHeld, "edge pod e already serves"), at.Add(-skew))
-	if d[RuleRecaptureSinceKey] != RecordRule+"@"+at.Add(-skew).UTC().Format(time.RFC3339) {
-		t.Fatalf("an agent clock behind: %v", d)
-	}
-
-	// The first refusal of a namespace held for the capture the record is
-	// of (its gate stays on its pods) stamps from its newest pod; the next
-	// refusal of a namespace serving without a hold, admitted after that
-	// capture, raises since past every namespace held for it.
-	d = due()
-	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-pre0", Held: true, Since: t0, Latest: t0}, refuse(ReasonEdgeNotHeld, "e"), later)
-	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at, Latest: at}, refuse(ReasonEdgeNotHeld, "e"), later)
-	if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-pre1", Held: true, Since: t0.Add(time.Minute), Latest: t0.Add(time.Minute)}, structural, later) || !RuleRecaptureDue(d) {
-		t.Fatalf("a namespace held for the capture the record is of counted: %v", d)
-	}
-
 	d = due(RuleRecaptureKey, RecordRule)
-	if SpendRuleRecapture(d, held("sr-h"), structural, later) {
+	if SpendRuleRecapture(d, held("sr-h"), structural) {
 		t.Fatalf("a record not due changed: %v", d)
 	}
 }

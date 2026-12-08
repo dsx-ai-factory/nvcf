@@ -199,8 +199,8 @@ node. `record retirement: the checkpoint disk is still short` means everything l
 ### Rule recapture spent
 
 A build that changes the slot or namespace-dependence rule captures each older-rule namespace record once more, holding
-new namespaces of the configuration for it. When the namespaces held for it are refused (one structural refusal, or 3
-held namespaces with transient ones), the recapture is spent: warning `the recapture for the current rule was refused`,
+new namespaces of the configuration for it; their held pods carry `nvsnap.io/held-for-rule`. When those namespaces are
+refused (one structural refusal, or 3 of them with transient ones), the recapture is spent: warning `the recapture for the current rule was refused`,
 event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
 configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
 and why; once the cause is fixed, delete the record to capture the configuration again.

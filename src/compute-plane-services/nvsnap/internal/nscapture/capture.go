@@ -1113,19 +1113,12 @@ type RuleRecaptureRefusals interface {
 // live pods (AdmissionOf).
 type NamespaceAdmission struct {
 	Namespace string
-	// Held: a live pod carries a hold admission puts only on a pod of a
-	// namespace it found no usable capture for: the capture readiness
-	// gate, or the worker hold (its annotation, or its volume, which stays
-	// after the hold is released). A namespace admitted while its capture
-	// was usable carries neither, whatever it is refused for later.
-	Held bool
-	// Since is the creation of the namespace's first live pod: when
-	// admission first let the namespace in; zero when no pod is live.
-	Since time.Time
-	// Latest is the creation of the namespace's newest live pod; zero
-	// when none is live. Both are the API server's clock.
-	Latest time.Time
-	// Pod is a held pod: where an event about the namespace goes.
+	// HeldForRule is the RecordRule a live pod was stamped with
+	// (HeldForRuleAnnotation): admission held it because its record was
+	// due its rule recapture. The current RecordRule when any pod carries
+	// it; "" when none is stamped.
+	HeldForRule string
+	// Pod is a stamped pod: where an event about the namespace goes.
 	Pod *corev1.Pod
 }
 
@@ -1137,36 +1130,13 @@ func AdmissionOf(ns string, pods []corev1.Pod) NamespaceAdmission {
 		if p.DeletionTimestamp != nil || Terminal(p) {
 			continue
 		}
-		if t := p.CreationTimestamp.Time; !t.IsZero() && (a.Since.IsZero() || t.Before(a.Since)) {
-			a.Since = t
+		v := p.Annotations[HeldForRuleAnnotation]
+		if v == "" || a.HeldForRule == RecordRule {
+			continue
 		}
-		if t := p.CreationTimestamp.Time; t.After(a.Latest) {
-			a.Latest = t
-		}
-		if admissionHeld(p) {
-			a.Held = true
-			if a.Pod == nil {
-				a.Pod = p
-			}
-		}
+		a.HeldForRule, a.Pod = v, p
 	}
 	return a
-}
-
-// admissionHeld reports pod p admitted with a hold (NamespaceAdmission.Held).
-func admissionHeld(p *corev1.Pod) bool {
-	if capturehold.HasGate(p) {
-		return true
-	}
-	if _, ok := p.Annotations[HoldAnnotation]; ok {
-		return true
-	}
-	for _, v := range p.Spec.Volumes {
-		if v.Name == HoldVolume {
-			return true
-		}
-	}
-	return false
 }
 
 // refuse ends an attempt before anything stopped: the edge serves, and a

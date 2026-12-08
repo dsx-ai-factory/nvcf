@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -119,6 +118,11 @@ type Record struct {
 	// dumped hold GPU state: the restore of part of the group checks that
 	// it restores every one of them. Not stored.
 	GroupRanks int
+	// HeldForRule is set, with no usable record (ok false), when
+	// admission holds the namespace because its record is due its rule
+	// recapture (RuleRecaptureDue): the RecordRule the held pods are
+	// stamped with (HeldForRuleAnnotation). Not stored.
+	HeldForRule string
 }
 
 // LeftOutMember is a member a capture left out: its pod, its controller
@@ -214,12 +218,6 @@ const RuleRecaptureRefusalsKey = "ruleRecaptureRefusals"
 // last refused, of those counted.
 const RuleRecaptureRefusedKey = "ruleRecaptureRefused"
 
-// RuleRecaptureSinceKey is, as "<RecordRule>@<RFC3339>" on the API
-// server's clock, when the record was found due its rule recapture: a
-// namespace admitted before it was not held for that recapture
-// (SpendRuleRecapture).
-const RuleRecaptureSinceKey = "ruleRecaptureSince"
-
 // MaxRuleRecaptureRefusals bounds the held namespaces whose transient
 // refusals spend a rule recapture: each was a scale-up made to wait at
 // admission that captured nothing.
@@ -234,52 +232,24 @@ const MaxRuleRecaptureRefusals = 3
 var ruleRecaptureUncounted = map[string]bool{ReasonAgentsUnsettled: true, ReasonRecordBusy: true}
 
 // SpendRuleRecapture records on v2 record data d, due its rule recapture
-// (RuleRecaptureDue), refusal r before the claim of namespace a at now.
-// Only a namespace admission held for the recapture counts: one admitted
-// with a hold (a.Held), its first pod created no earlier than
-// RuleRecaptureSinceKey. The first refusal that finds the record due
-// writes it: the earlier of now and its namespace's newest pod (the API
-// server's clock, which the pods' creations are on); and a namespace
-// serving without a hold, admitted while the record was usable, raises it
-// to its first pod. A namespace that serves without a hold, or was held
-// before the recapture was due (for the capture the record is of), never
-// counts, whatever it is refused for and however often. Of those, a
-// structural refusal spends the recapture at once (the next attempt
-// would be refused the same way); a transient one counts its namespace
-// once, however often it is refused (member restarts, an agent
-// restart forgetting a decision), and the MaxRuleRecaptureRefusals-th
-// namespace spends it; ruleRecaptureUncounted never count. Spent, the
-// record is served to admission (and restores nowhere, saying so), and no
-// namespace is held for it again under this rule. It reports whether d
-// changed.
-func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal, now time.Time) bool {
-	if !RuleRecaptureDue(d) {
+// (RuleRecaptureDue), refusal r before the claim of namespace a. Only a
+// namespace admission held for this recapture counts: a live pod stamped
+// HeldForRuleAnnotation with the current RecordRule (a.HeldForRule),
+// which admission writes only with a hold it makes because the record
+// is due its rule recapture. A namespace serving without a hold, held for
+// the capture the record is of (no record then, so no stamp), held for
+// any other reason, or stamped for an older rule never counts, whatever
+// it is refused for and however often. Of the counted, a structural
+// refusal spends the recapture at once (the next attempt would be refused
+// the same way); a transient one counts its namespace once, however often
+// it is refused (member restarts, an agent restart forgetting a
+// decision), and the MaxRuleRecaptureRefusals-th namespace spends it;
+// ruleRecaptureUncounted never count. Spent, the record is served to
+// admission (and restores nowhere, saying so), and no namespace is held
+// for it again under this rule. It reports whether d changed.
+func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal) bool {
+	if !RuleRecaptureDue(d) || a.HeldForRule != RecordRule || ruleRecaptureUncounted[r.Reason] {
 		return false
-	}
-	changed := false
-	// since is the API server's clock, as the pods' creations it is
-	// compared with: the agent's (now) only bounds it, so an agent clock
-	// ahead never makes the held namespaces look admitted before it (and
-	// held without bound), and one behind only counts them sooner.
-	since, ok := ruleRecaptureSince(d)
-	if !ok {
-		since = now.UTC().Truncate(time.Second)
-		if !a.Latest.IsZero() && a.Latest.Before(since) {
-			since = a.Latest.UTC().Truncate(time.Second)
-		}
-	}
-	// A namespace that serves without a hold was admitted while the
-	// record was usable, so before the recapture was due and after the
-	// capture the record is of: its first pod raises since past every
-	// namespace held for that capture.
-	if !a.Held && a.Since.After(since) {
-		since = a.Since.UTC().Truncate(time.Second)
-	}
-	if v := RecordRule + "@" + since.Format(time.RFC3339); d[RuleRecaptureSinceKey] != v {
-		d[RuleRecaptureSinceKey], changed = v, true
-	}
-	if !a.Held || a.Since.IsZero() || a.Since.Before(since) || ruleRecaptureUncounted[r.Reason] {
-		return changed
 	}
 	var held []string
 	if rule, v, ok := strings.Cut(d[RuleRecaptureRefusalsKey], "="); ok && rule == RecordRule && v != "" {
@@ -288,6 +258,7 @@ func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal, n
 	if !slices.Contains(held, a.Namespace) {
 		held = append(held, a.Namespace)
 	}
+	changed := false
 	set := func(k, v string) {
 		if d[k] != v {
 			d[k], changed = v, true
@@ -299,16 +270,6 @@ func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal, n
 		set(RuleRecaptureKey, RecordRule)
 	}
 	return changed
-}
-
-// ruleRecaptureSince is RuleRecaptureSinceKey of d for the current rule.
-func ruleRecaptureSince(d map[string]string) (time.Time, bool) {
-	rule, v, ok := strings.Cut(d[RuleRecaptureSinceKey], "@")
-	if !ok || rule != RecordRule {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339, v)
-	return t, err == nil
 }
 
 // RuleRecaptureDue reports v2 record data d of an older rule

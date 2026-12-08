@@ -631,16 +631,19 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 }
 
 // A capture of a configuration whose older-rule record is due its rule
-// recapture is refused before the claim. Only the namespaces admission
-// held for the recapture count: on the rollout that makes the record due,
-// the namespaces already serving (admitted without a hold) are refused
-// (edge-not-held, a member restarted) as often as the agents decide them
-// again, and must not spend it; a held namespace counts once, however
-// often it is refused; agents-unsettled never counts. A structural refusal
-// of a held namespace spends it at once, and transient refusals of
-// nscapture.MaxRuleRecaptureRefusals held namespaces spend it: the next
-// namespace is served the record (it restores nowhere and says so)
-// instead of held, and the spending is said by an event.
+// recapture is refused before the claim. Admission says why it holds a
+// namespace: for the recapture (record() reports HeldForRule, which the
+// webhook stamps on the held pods), and only those namespaces count. On
+// the rollout that makes the record due, the namespaces already serving
+// (no hold) and those held for the capture the record is of (a gate, no
+// stamp) are refused as often as the agents decide them again, and must
+// not spend it; nor one stamped for an older rule. A held namespace
+// counts once, however often it is refused; agents-unsettled never
+// counts. A structural refusal of a held namespace spends it at once, and
+// transient refusals of nscapture.MaxRuleRecaptureRefusals held
+// namespaces spend it: the next namespace is served the record (it
+// restores nowhere and says so) instead of held, and the spending is said
+// by an event.
 func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 	edgeServes := &nscapture.Refusal{Reason: nscapture.ReasonEdgeNotHeld, Detail: "edge pod e already serves"}
 	restarted := &nscapture.Refusal{Reason: nscapture.ReasonNotWarm, Detail: "member m restarted before the capture"}
@@ -651,61 +654,55 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 		a nscapture.NamespaceAdmission
 		r *nscapture.Refusal
 	}
-	held := func(ns string) nscapture.NamespaceAdmission {
-		return nscapture.NamespaceAdmission{Namespace: ns, Held: true, Since: time.Now(),
-			Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "edge-0"}}}
+	heldFor := func(ns, rule string) nscapture.NamespaceAdmission {
+		a := nscapture.NamespaceAdmission{Namespace: ns, HeldForRule: rule}
+		if rule != "" {
+			a.Pod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "edge-0"}}
+		}
+		return a
 	}
-	serving := func(ns string) nscapture.NamespaceAdmission {
-		return nscapture.NamespaceAdmission{Namespace: ns, Since: time.Now().Add(-24 * time.Hour)}
+	held := func(ns string) nscapture.NamespaceAdmission { return heldFor(ns, nscapture.RecordRule) }
+	// Admitted with no hold, or held with no stamp (for the capture the
+	// record is of): the same to the count.
+	unstamped := func(ns string) nscapture.NamespaceAdmission { return heldFor(ns, "") }
+	repeat := func(n int, f func(i int) []refusal) []refusal {
+		var out []refusal
+		for i := 0; i < n; i++ {
+			out = append(out, f(i)...)
+		}
+		return out
 	}
 	for _, tc := range []struct {
 		name     string
-		refusals func() []refusal
+		refusals []refusal
 		spent    bool
 	}{
-		{"serving unheld namespaces refused again and again", func() []refusal {
-			var out []refusal
-			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
-				for _, ns := range []string{"sr-s1", "sr-s2", "sr-s3"} {
-					out = append(out, refusal{serving(ns), edgeServes}, refusal{serving(ns), restarted}, refusal{serving(ns), structural})
-				}
-			}
-			return out
-		}, false},
-		{"one held namespace refused after restarts", func() []refusal {
-			var out []refusal
-			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
-				out = append(out, refusal{held("sr-h"), transient})
-			}
-			return out
-		}, false},
-		{"agents-unsettled", func() []refusal {
-			var out []refusal
-			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
-				out = append(out, refusal{held("sr-h" + strconv.Itoa(i)), unsettled})
-			}
-			return out
-		}, false},
-		{"held namespaces, transient", func() []refusal {
-			var out []refusal
-			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
-				out = append(out, refusal{held("sr-h" + strconv.Itoa(i)), transient})
-			}
-			return out
-		}, true},
-		{"held namespace, structural", func() []refusal { return []refusal{{held("sr-h"), structural}} }, true},
-		// The API server's clock 2h behind the agent's: the pods are
-		// created on it, and the first refusal's namespace was admitted an
-		// hour before it.
-		{"agent clock 2h ahead", func() []refusal {
-			out := []refusal{{nscapture.NamespaceAdmission{Namespace: "sr-first", Since: time.Now().Add(-26 * time.Hour), Latest: time.Now().Add(-3 * time.Hour)}, edgeServes}}
-			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
-				a := held("sr-h" + strconv.Itoa(i))
-				a.Since = time.Now().Add(-2*time.Hour + time.Duration(i+1)*time.Minute)
-				out = append(out, refusal{a, transient})
-			}
-			return out
-		}, true},
+		{"held for the original capture, refused again and again", repeat(nscapture.MaxRuleRecaptureRefusals, func(int) []refusal {
+			return []refusal{{unstamped("sr-h1"), edgeServes}, {unstamped("sr-h2"), restarted}, {unstamped("sr-h3"), structural}}
+		}), false},
+		{"serving unheld namespaces refused again and again", repeat(20, func(i int) []refusal {
+			return []refusal{{unstamped("sr-s" + strconv.Itoa(i%4)), edgeServes}, {unstamped("sr-s" + strconv.Itoa(i%4)), transient}}
+		}), false},
+		{"stamped for an older rule", repeat(nscapture.MaxRuleRecaptureRefusals, func(i int) []refusal {
+			return []refusal{{heldFor("sr-o"+strconv.Itoa(i), "namespace"), structural}}
+		}), false},
+		{"one held namespace refused after restarts", repeat(nscapture.MaxRuleRecaptureRefusals, func(int) []refusal {
+			return []refusal{{held("sr-h"), transient}}
+		}), false},
+		{"agents-unsettled", repeat(nscapture.MaxRuleRecaptureRefusals, func(i int) []refusal {
+			return []refusal{{held("sr-h" + strconv.Itoa(i)), unsettled}}
+		}), false},
+		{"held namespaces, transient", repeat(nscapture.MaxRuleRecaptureRefusals, func(i int) []refusal {
+			return []refusal{{held("sr-h" + strconv.Itoa(i)), transient}}
+		}), true},
+		{"held namespace, structural", []refusal{{held("sr-h"), structural}}, true},
+		// Unheld namespaces refused first and between the held ones (older
+		// webhooks, a webhook that could not read the record) take nothing
+		// from the held ones' count.
+		{"held namespaces among many unheld refusals", repeat(nscapture.MaxRuleRecaptureRefusals, func(i int) []refusal {
+			out := repeat(7, func(j int) []refusal { return []refusal{{unstamped("sr-u" + strconv.Itoa(i*7+j)), edgeServes}} })
+			return append(out, refusal{held("sr-h" + strconv.Itoa(i)), transient})
+		}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newAbandonBed(t, "GB300-refused-"+strconv.Itoa(len(tc.name)))
@@ -721,18 +718,11 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 			if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			// The rollout: an agent of this rule decides a namespace that
-			// already serves, and finds the record due.
-			rs := tc.refusals()
-			if rs[0].a.Namespace != "sr-first" {
-				rs = append([]refusal{{serving("sr-first"), edgeServes}}, rs...)
-			}
-			if err := b.e.RefusedBeforeClaim(ctx, key, rs[0].a, rs[0].r); err != nil {
-				t.Fatal(err)
-			}
-			for i, r := range rs[1:] {
-				if _, found, _ := b.n.record(ctx, "sr-new", labels); found {
-					t.Fatalf("refusal %d: not held while its rule recapture is due", i)
+			for i, r := range tc.refusals {
+				// Held for the rule recapture while it is due, and admission
+				// says so (the webhook stamps the held pods with it).
+				if rec, found, _ := b.n.record(ctx, "sr-new", labels); found || rec.HeldForRule != nscapture.RecordRule {
+					t.Fatalf("refusal %d: not held for the rule recapture while it is due: %v %q", i, found, rec.HeldForRule)
 				}
 				if err := b.e.RefusedBeforeClaim(ctx, key, r.a, r.r); err != nil {
 					t.Fatal(err)
@@ -756,5 +746,36 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 				t.Fatalf("spent %v, event %q", tc.spent, ev)
 			}
 		})
+	}
+}
+
+// Admission holds a namespace for the rule recapture (HeldForRule) only
+// while it is due: once it is made (or spent) the record is served, and
+// nothing says the namespace was held for it.
+func TestOlderRuleRecapture_AdmissionSaysWhyItHolds(t *testing.T) {
+	b := newAbandonBed(t, "GB300-held-for")
+	ctx := context.Background()
+	key := b.key()
+	labels := map[string]string{"function-version-id": b.fv}
+	b.namespace(t, "sr-new", time.Now())
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "1",
+		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
+	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
+	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0"
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, found, err := b.n.record(ctx, "sr-new", labels); found || err != nil || rec.HeldForRule != nscapture.RecordRule {
+		t.Fatalf("due: %v %v %q", found, err, rec.HeldForRule)
+	}
+	cm, _ = cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data[nscapture.RuleRecaptureKey] = nscapture.RecordRule
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rec, found, err := b.n.record(ctx, "sr-new", labels)
+	if err != nil || !found || rec.HeldForRule != "" {
+		t.Fatalf("made: %v %v %q", found, err, rec.HeldForRule)
 	}
 }
