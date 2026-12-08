@@ -124,6 +124,12 @@ func (p *OAuthPlugin) validateJWT(tokenString string) (*Claims, error) {
 		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid JWT claims", 401)
 	}
 
+	// The JWT parser applies the same clock leeway to expiration and not-before.
+	if !time.Now().Before(claims.ExpiresAt.Time) {
+		p.logger.Error("JWT validation failed", zap.Error(jwt.ErrTokenExpired))
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid JWT token", 401)
+	}
+
 	p.logger.Info("JWT token validated successfully", zap.String("user_id", claims.Subject), zap.Strings("scopes", claims.Scopes))
 
 	return claims, nil
