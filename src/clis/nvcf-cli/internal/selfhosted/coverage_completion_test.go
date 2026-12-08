@@ -143,6 +143,7 @@ func TestRegistryResolverDoesNotRetryTheSameCredential(t *testing.T) {
 	require.True(t, got.ok)
 	require.Nil(t, got.fallback, "identical Docker and NGC credentials must not become separate attempts")
 	require.Equal(t, "fixture-key", got.cred.pass)
+	require.True(t, strings.HasPrefix(got.cred.source, "docker config"), got.cred.source)
 }
 
 func TestRegistryProbePreservesCancellationAndRefusedRedirect(t *testing.T) {
@@ -252,6 +253,8 @@ func TestValidatorTagCacheReportsBlockedCacheParent(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "cache-file")
 	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
 	t.Setenv("XDG_CACHE_HOME", blocker)
+	t.Setenv("HOME", blocker)
+	t.Setenv("LocalAppData", blocker)
 	var pathError *os.PathError
 	require.ErrorAs(t, writeValidatorTagCache("registry.example.invalid/image:1.0.0", "1.0.1"), &pathError)
 }
@@ -406,12 +409,16 @@ func TestValidatorTagLocalRegistryErrorsAndCacheFailures(t *testing.T) {
 	require.Error(t, err)
 	t.Setenv("HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("LocalAppData", "")
 	_, err = validatorTagCachePath()
 	require.Error(t, err)
 	_, ok := readValidatorTagCache("fixture")
 	require.False(t, ok)
 	require.Error(t, writeValidatorTagCache("fixture", "1.0"))
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	cacheHome := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	t.Setenv("HOME", cacheHome)
+	t.Setenv("LocalAppData", cacheHome)
 	path, err := validatorTagCachePath()
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0700))
@@ -450,6 +457,9 @@ func TestRetryDefaultAndPullSecretRunNameBoundaries(t *testing.T) {
 }
 
 func TestScopeSettlementPreservesTransportAndFallbackFailures(t *testing.T) {
+	previousBackoff := registryRetryBackoff
+	registryRetryBackoff = time.Millisecond
+	t.Cleanup(func() { registryRetryBackoff = previousBackoff })
 	login := registryCredential{user: "login", pass: "fixture-login", source: "docker login"}
 	key := registryCredential{user: "key", pass: "fixture-key", source: "NGC key", ngcKey: true}
 	challenge := `Bearer realm="https://nvcr.io/token",service="fixture"`
@@ -491,7 +501,10 @@ func TestScopeSettlementPreservesTransportAndFallbackFailures(t *testing.T) {
 	}
 }
 func TestValidatorTagResolutionRejectsFailedAndNonVersionTagLists(t *testing.T) {
-	for _, body := range []string{`{"tags":[]}`, `{"tags":["not-a-version"]}`} {
+	previousBackoff := registryRetryBackoff
+	registryRetryBackoff = time.Millisecond
+	t.Cleanup(func() { registryRetryBackoff = previousBackoff })
+	for _, body := range []string{`{"tags":[]}`, `{"tags":["not-a-version"]}`, "transport failure"} {
 		t.Run(body, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -499,6 +512,9 @@ func TestValidatorTagResolutionRejectsFailedAndNonVersionTagLists(t *testing.T) 
 			previous := http.DefaultTransport
 			t.Cleanup(func() { http.DefaultTransport = previous })
 			http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if body == "transport failure" {
+					return nil, errors.New("fixture tag fetch failed")
+				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 			})
 			tag, ok := ResolveLatestValidatorTag(context.Background(), "registry.fixture.invalid/org/validator")

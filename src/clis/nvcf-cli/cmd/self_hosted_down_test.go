@@ -813,7 +813,7 @@ func TestDefaultDownClientsUseOnlyLocalFixtures(t *testing.T) {
 }
 
 func TestDownAllClustersReportsLocalPhaseFailures(t *testing.T) {
-	for _, mode := range []string{"probe", "fallback stack", "fallback names", "fallback destroy", "list", "compute destroy", "unregister", "control stack", "success"} {
+	for _, mode := range []string{"probe", "fallback stack", "fallback invalid glob", "fallback destroy", "list", "compute destroy", "unregister", "control stack", "success"} {
 		t.Run(mode, func(t *testing.T) {
 			resetDownFlags(t)
 			previousProbe, previousFactory := downControlPlaneInstalled, newClusterDeleterForDown
@@ -824,7 +824,7 @@ func TestDownAllClustersReportsLocalPhaseFailures(t *testing.T) {
 			})
 			selfHostedEnv = "local"
 			stack := t.TempDir()
-			if mode == "fallback names" {
+			if mode == "fallback invalid glob" {
 				stack = filepath.Join(stack, "invalid[")
 				require.NoError(t, os.Mkdir(stack, 0o700))
 			}
@@ -842,7 +842,7 @@ func TestDownAllClustersReportsLocalPhaseFailures(t *testing.T) {
 			if mode == "control stack" {
 				selfHostedControlPlaneStack = filepath.Join(stack, "absent")
 			}
-			if mode == "fallback names" {
+			if mode == "fallback invalid glob" {
 				require.NoError(t, os.WriteFile(filepath.Join(stack, "out"), nil, 0o600))
 			} else {
 				require.NoError(t, os.Mkdir(filepath.Join(stack, "out"), 0o700))
@@ -873,7 +873,17 @@ func TestDownAllClustersReportsLocalPhaseFailures(t *testing.T) {
 				require.NoError(t, err)
 				assert.NotEmpty(t, fakeClient.deletedIDs)
 			} else {
-				require.Error(t, err, mode)
+				want := map[string]string{
+					"probe": "check local control-plane releases", "fallback stack": "resolve stack",
+					"fallback invalid glob": "syntax error in pattern", "fallback destroy": "helmfile destroy compute-plane",
+					"list": "list registered clusters", "compute destroy": "helmfile destroy compute-plane",
+					"unregister": "unregister cluster", "control stack": "resolve stack",
+				}[mode]
+				require.NotEmpty(t, want)
+				require.ErrorContains(t, err, want)
+				if mode == "fallback invalid glob" {
+					require.ErrorIs(t, err, filepath.ErrBadPattern)
+				}
 			}
 		})
 	}

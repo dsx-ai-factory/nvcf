@@ -480,6 +480,7 @@ func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
 	for _, row := range cases {
 		t.Run(row.plane+"/"+row.mode, func(t *testing.T) {
 			resetInstallFlags(t)
+			cause := errors.New("fixture " + row.mode + " failed")
 			previousCP, previousCompute := selfHostedControlPlaneStack, selfHostedComputePlaneStack
 			previousFactory, previousIdentity := newClusterClientForSelfHosted, fetchClusterIdentity
 			t.Cleanup(func() {
@@ -501,22 +502,22 @@ func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
 			installControlPlane, installComputePlane = row.plane == "control", row.plane == "compute"
 			if row.mode == "runtime" {
 				resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
-					return "", errors.New("fixture runtime failed")
+					return "", cause
 				}
 			}
 			newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) {
 				if row.mode == "factory" {
-					return nil, errors.New("fixture factory failed")
+					return nil, cause
 				}
 				result := sequencedRegisterResult{resp: &selfhosted.RegisterResponse{ClusterID: "cluster", ClusterGroupID: "group"}}
 				if row.mode == "register" {
-					result = sequencedRegisterResult{err: errors.New("fixture register failed")}
+					result = sequencedRegisterResult{err: cause}
 				}
 				return &sequencedClusterClient{registerResults: []sequencedRegisterResult{result}}, nil
 			}
 			fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
 				if row.mode == "identity" {
-					return "", "", "", errors.New("fixture identity failed")
+					return "", "", "", cause
 				}
 				return "https://issuer.example.test", `{"keys":[]}`, "psat", nil
 			}
@@ -532,7 +533,22 @@ func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
 			var output bytes.Buffer
 			command.SetOut(&output)
 			command.SetErr(&output)
-			require.Error(t, runSelfHostedInstall(command, nil), row.mode)
+			err := runSelfHostedInstall(command, nil)
+			want := map[string]string{"missing stack": "missing helmfile.d", "runtime": "resolving helm runtime", "render": "exit status 7", "factory": "constructing cluster client", "identity": "fetching cluster JWKS", "register": "cluster register"}[row.mode]
+			if row.mode == "output" {
+				want = "writing register-values"
+				if row.plane == "control" {
+					want = "writing control-plane profile"
+				}
+				var pathError *os.PathError
+				require.ErrorAs(t, err, &pathError)
+				require.Equal(t, filepath.Join(stack, "out"), pathError.Path)
+			}
+			require.NotEmpty(t, want)
+			require.ErrorContains(t, err, want)
+			if row.mode == "runtime" || row.mode == "factory" || row.mode == "identity" || row.mode == "register" {
+				require.ErrorIs(t, err, cause)
+			}
 		})
 	}
 }

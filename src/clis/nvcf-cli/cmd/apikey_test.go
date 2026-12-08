@@ -1505,7 +1505,11 @@ func TestAPIKeyMutationConfirmationsAndLocalFailures(t *testing.T) {
 		for _, mode := range []string{"confirm", "decline", "server failure", "json"} {
 			t.Run(action+"/"+mode, func(t *testing.T) {
 				resetApikeyFlags(t)
+				var deletes atomic.Int32
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+					if request.Method == http.MethodDelete {
+						deletes.Add(1)
+					}
 					if mode == "server failure" {
 						w.WriteHeader(http.StatusForbidden)
 						return
@@ -1557,6 +1561,15 @@ func TestAPIKeyMutationConfirmationsAndLocalFailures(t *testing.T) {
 				} else {
 					require.NoError(t, runErr)
 				}
+				wantDeletes := int32(0)
+				if action == "delete" || action == "revoke" {
+					if mode != "decline" {
+						wantDeletes = 1
+					}
+				} else if action == "clear all" && mode != "decline" && mode != "server failure" {
+					wantDeletes = 3
+				}
+				assert.Equal(t, wantDeletes, deletes.Load(), "confirmation must control actual DELETE requests")
 				if mode == "json" {
 					require.True(t, json.Valid([]byte(output)), output)
 				}

@@ -62,7 +62,7 @@ func TestValidatorPublishesRunIdentityBeforeRBACFailure(t *testing.T) {
 	}
 }
 
-func TestValidatorLogRetryStopsAtItsDeadlineAndReportsJobReadFailure(t *testing.T) {
+func TestValidatorLogRetryStopsAtItsDeadline(t *testing.T) {
 	previous := clusterValidatorLogFetchTimeout
 	clusterValidatorLogFetchTimeout = -time.Second
 	t.Cleanup(func() { clusterValidatorLogFetchTimeout = previous })
@@ -74,6 +74,10 @@ func TestValidatorLogRetryStopsAtItsDeadlineAndReportsJobReadFailure(t *testing.
 	require.ErrorIs(t, err, cause)
 	assert.Empty(t, logs)
 	assert.Equal(t, 1, calls)
+}
+
+func TestValidatorJobLookupReportsMissingJob(t *testing.T) {
+	client := fake.NewSimpleClientset()
 	job, err := thisRunsValidatorJob(context.Background(), client, "missing", "fixture", runObjects{})
 	assert.Nil(t, job)
 	require.True(t, apierrors.IsNotFound(err), "%v", err)

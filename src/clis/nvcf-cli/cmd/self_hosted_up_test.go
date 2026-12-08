@@ -2277,12 +2277,18 @@ func TestEnsureNamespace(t *testing.T) {
 func TestComputePlaneHealthWithLocalAPIAndKubectl(t *testing.T) {
 	for _, mode := range []string{"healthy", "backend error", "backend unhealthy", "operator error", "operator pending", "system error", "system pending", "cancelled", "missing cluster"} {
 		t.Run(mode, func(t *testing.T) {
+			var operatorRequests, systemRequests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				operator := strings.Contains(r.URL.Path, "nvca-operator")
+				if operator {
+					operatorRequests.Add(1)
+				} else {
+					systemRequests.Add(1)
+				}
 				if (mode == "operator error" && operator) || (mode == "system error" && !operator) {
 					w.WriteHeader(403)
-					_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`)
+					_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"fixture pod-list denied","code":403}`)
 					return
 				}
 				phase := "Running"
@@ -2305,7 +2311,7 @@ func TestComputePlaneHealthWithLocalAPIAndKubectl(t *testing.T) {
 			}
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0o755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			req := computePlaneHealthRequest{ClusterName: "fixture", KubeContext: "fixture", Timeout: time.Nanosecond}
+			req := computePlaneHealthRequest{ClusterName: "fixture", KubeContext: "fixture", Timeout: 25 * time.Millisecond}
 			ctx := context.Background()
 			if mode == "cancelled" {
 				var cancel context.CancelFunc
@@ -2321,7 +2327,26 @@ func TestComputePlaneHealthWithLocalAPIAndKubectl(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, "healthy", got.BackendHealth)
 			} else {
-				require.Error(t, err)
+				want := map[string]string{
+					"backend error": "fixture-error", "backend unhealthy": "NVCFBackend health is degraded",
+					"operator error":   "list pods in nvca-operator: fixture pod-list denied",
+					"operator pending": "nvca-operator not ready: fixture phase=Pending",
+					"system error":     "list pods in nvca-system: fixture pod-list denied",
+					"system pending":   "nvca-system not ready: fixture phase=Pending",
+					"cancelled":        "context canceled", "missing cluster": "cluster name is required",
+				}[mode]
+				require.NotEmpty(t, want)
+				require.ErrorContains(t, err, want)
+				if mode == "cancelled" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			}
+			if mode != "cancelled" && mode != "missing cluster" {
+				assert.Positive(t, operatorRequests.Load(), "operator fixture must be reached")
+				assert.Positive(t, systemRequests.Load(), "system fixture must be reached")
+			} else {
+				assert.Zero(t, operatorRequests.Load())
+				assert.Zero(t, systemRequests.Load())
 			}
 			if mode == "healthy" {
 				kube, extension, err := buildKubeClientsForWatcher()
@@ -2387,7 +2412,10 @@ func TestLocalClusterRegistrationRecoveryFailures(t *testing.T) {
 			r := &selfHostedUpRun{ctx: context.Background(), sink: sink, started: time.Now()}
 			got, err := r.createClusterRegistration(stack, time.Now())
 			if mode != "success" {
-				require.Error(t, err)
+				want := map[string]string{"factory failure": "fixture factory failed", "identity failure": "fetching cluster JWKS: fixture identity failed", "delete failure": "delete stale cluster registration old-id: fixture delete failed", "name delete failure": "delete existing cluster registration: fixture name delete failed", "invalid old values": "read stale register-values"}[mode]
+				require.NotEmpty(t, want)
+				require.ErrorContains(t, err, want)
+				assert.Zero(t, cc.registerCalls, "a failed prerequisite must prevent registration")
 				return
 			}
 			require.NoError(t, err)
