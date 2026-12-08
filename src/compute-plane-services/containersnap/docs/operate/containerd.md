@@ -52,8 +52,8 @@ helm install containersnap deploy/helm/containersnap \
 Install removes every image reference in containerd's `k8s.io` namespace
 once containersnapd serves, so each image is pulled again, through
 containersnap, the next time a pod needs it; running containers keep
-their snapshots. An installer pod that restarts on an installed node does
-this again.
+their snapshots. An installer pod that restarts on a node already
+installed at the same version leaves images alone.
 
 The chart's values (discovery, allow-list, erofs cap, BitTorrent port) are
 listed in its [README](../../deploy/helm/containersnap/README.md).

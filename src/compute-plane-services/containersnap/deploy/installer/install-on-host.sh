@@ -274,11 +274,13 @@ log "classified state: $state"
 
 case "$state" in
 INSTALLED_SAME_VERSION)
+    # No snapshotter switch happens here, so cached images are left alone:
+    # they were pulled under containersnap. (A node whose containerd went
+    # back to overlayfs is classified for re-apply above, and drops them.)
     log "host already installed at the same version — verifying containersnapd is healthy"
     if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1 \
        && [ -S /host/run/containersnap/snapshotter.sock ]; then
         log "containersnapd active + socket present — install is a no-op"
-        drop_all_cached_images
         exit 0
     fi
     log "containersnapd not active or socket missing — restarting to recover"
@@ -287,7 +289,6 @@ INSTALLED_SAME_VERSION)
     sleep 2
     if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1; then
         log "containersnapd restarted successfully — install no-op complete"
-        drop_all_cached_images
         exit 0
     fi
     die "containersnapd still not active after restart; check journalctl -u containersnapd"
