@@ -17,27 +17,30 @@ cluster. Every name below is exported by `src/metrics.rs`.
 - [Disk and self-heal](#disk-and-self-heal)
 - [CRI-O mode](#cri-o-mode)
 - [Logs](#logs)
+- [Alerts](#alerts)
 - [Dashboard](#dashboard)
 <!-- /toc -->
 
 ## Scrape
 
-containersnapd serves Prometheus text at `http://<node>:9880/metrics`. It
-runs on the host, not in the DaemonSet's pod network, so scrape it at the
-node's address. This configuration scrapes every node; it has not been run
-against a cluster:
+containersnapd serves Prometheus text at `http://<node>:9880/metrics`
+(`httpPort`). It runs on the host; the chart's DaemonSet pod uses the host
+network, so its metrics Service's endpoints are the node addresses.
 
-```yaml
-- job_name: containersnap
-  scrape_interval: 30s
-  kubernetes_sd_configs:
-    - role: node
-  relabel_configs:
-    - source_labels: [__address__]
-      regex: '(.+):\d+'
-      replacement: '$1:9880'
-      target_label: __address__
+Where the Prometheus operator is installed, the chart creates a
+ServiceMonitor and a PrometheusRule (below). A Prometheus picks them up
+only if their labels match its `serviceMonitorSelector` and `ruleSelector`:
+
+```bash
+kubectl get prometheus -A -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.serviceMonitorSelector} {.spec.ruleSelector}{"\n"}{end}'
+helm upgrade containersnap deploy/helm/containersnap -n containersnap --reuse-values \
+  --set metrics.serviceMonitor.labels.release=<value> \
+  --set metrics.prometheusRule.labels.release=<value>
 ```
+
+Targets have `job="containersnapd"` and `instance` set to the node name.
+Without the operator, scrape every node's address at port 9880 with a
+`kubernetes_sd_configs` role `node` job.
 
 ## Is it adopting?
 
@@ -87,7 +90,7 @@ Mesh discovery only ([ARCHITECTURE.md §2](../ARCHITECTURE.md#wait-or-pull)).
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them. Alive is the cluster size minus one once gossip has converged. |
+| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them. Alive is the cluster size minus one once gossip has converged. Dead members are never removed, so `_dead` counts every node that ever left; no alert uses it. |
 | `containersnap_mesh_membership_epoch` | This node's membership incarnation. |
 | `containersnap_mesh_gossip_ticks_total` | Gossip rounds; about one per second. |
 | `containersnap_mesh_gossip_errors_total` | Failed `Sync` calls. A steady rate means an unreachable member. |
@@ -123,7 +126,31 @@ delegation; in CRI-O mode each pull logs one line such as
 `crio: pull registry.example.com/x:1: 5/5 layer(s) ready (Local, 239µs)`.
 Self-heal logs `auto-healed: ...`; a fence logs `STARTUP DRIFT DETECTED`.
 
+## Alerts
+
+The chart's PrometheusRule holds these rules
+(`deploy/helm/containersnap/files/containersnap-alerts.yaml`, unit-tested
+by `test/alerts-test.yaml` with promtool in CI). All are severity
+`warning`; none pages. The thresholds are first guesses, not yet checked
+against a cluster's data.
+
+| Alert | Fires when |
+|---|---|
+| `ContainersnapdDown` | A node's containersnapd has not answered a scrape for 5 m. New pods on that node fail to start. |
+| `ContainersnapMetricsAbsent` | No containersnapd target has been scraped for 15 m: the other alerts cannot fire. |
+| `ContainersnapNodeFenced` | A node is fenced by startup drift and refuses every new pod. |
+| `ContainersnapChecksumMismatch` | A peer served a layer that failed its SHA-256 check in the last 15 m. |
+| `ContainersnapPeerFetchFailing` | More than half of a node's peer fetches (at least 5) failed over 30 m, for 30 m. |
+| `ContainersnapDiskFloor` | Prepare refused a snapshot for disk space in the last 15 m. |
+| `ContainersnapErofsBuildsDeferred` | A node has left erofs builds deferred for 2 h. |
+| `ContainersnapGossipRestarting` | The mesh gossip loop panicked in the last 15 m. |
+
 ## Dashboard
 
-[deploy/grafana/](../../deploy/grafana/README.md) has a Grafana dashboard of
-these metrics.
+`deploy/helm/containersnap/files/containersnap-dashboard.json`: 14 panels
+on peer adoption, wait-or-pull coordination, mesh membership and
+self-heal. With `metrics.dashboard.enabled=true` the chart ships it as a
+ConfigMap labelled for the Grafana dashboard sidecar
+(`metrics.dashboard.labels`, `metrics.dashboard.namespace`); otherwise
+import the file in Grafana. It takes its datasource from a
+`DS_PROMETHEUS` variable.

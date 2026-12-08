@@ -42,10 +42,9 @@ The checks CI runs are listed in [AGENTS.md](AGENTS.md).
 |---|---|
 | `src/` | `containersnapd`: `snapshotter.rs` (containerd mode), `crio/` (CRI-O mode), `mesh/` and `discovery.rs` (discovery), `transfer.rs` and `peerfetch.rs` (transfer), `erofs*.rs` (erofs images) |
 | `proto/` | containerd's Snapshots API and the mesh protocol |
-| `deploy/helm/containersnap/` | Helm chart (containerd) |
+| `deploy/helm/containersnap/` | Helm chart (containerd), with its alert rules and Grafana dashboard |
 | `deploy/installer/` | Installer image: host install and revert scripts |
 | `deploy/*.sh`, `deploy/*.py` | One-node install scripts and the containerd and CRI-O configuration editors |
-| `deploy/grafana/` | Grafana dashboard |
 | `docs/` | Documentation |
 
 ## License

@@ -129,6 +129,15 @@ kubectl -n containersnap logs -l app.kubernetes.io/name=containersnap -c install
 curl http://<node>:9880/metrics
 ```
 
+## Metrics, alerts and dashboard
+
+Where the Prometheus operator is installed the chart creates a
+ServiceMonitor and a PrometheusRule of warning-level alerts. Set
+`metrics.serviceMonitor.labels` and `metrics.prometheusRule.labels` to what
+your Prometheus selects on. `metrics.dashboard.enabled=true` adds the
+Grafana dashboard as a sidecar ConfigMap. See
+[docs/operate/observe.md](../../../docs/operate/observe.md).
+
 ## Uninstall
 
 `helm uninstall` alone removes the DaemonSet but leaves the host-side

@@ -318,6 +318,39 @@ helm template containersnap "$CHART" --namespace containersnap \
 assert_grep 'CONTAINERSNAP_DB_URL' "$TMPDIR_R/etcd.yaml" \
     "CONTAINERSNAP_DB_URL env var present in etcd mode"
 
+# --- metrics: ServiceMonitor, PrometheusRule, dashboard ----------------
+
+scenario "metrics objects where the Prometheus operator is installed"
+helm template containersnap "$CHART" --namespace containersnap \
+    --api-versions monitoring.coreos.com/v1/ServiceMonitor \
+    --api-versions monitoring.coreos.com/v1/PrometheusRule \
+    --set metrics.serviceMonitor.labels.release=prom \
+    --set metrics.prometheusRule.labels.release=prom \
+    --set metrics.dashboard.enabled=true \
+    > "$TMPDIR_R/metrics.yaml"
+assert_grep '^kind: ServiceMonitor$' "$TMPDIR_R/metrics.yaml" "ServiceMonitor rendered"
+assert_grep '^kind: PrometheusRule$' "$TMPDIR_R/metrics.yaml" "PrometheusRule rendered"
+assert_grep '^    release: prom$' "$TMPDIR_R/metrics.yaml" "selector labels passed through"
+assert_grep '^  jobLabel: app.kubernetes.io/component$' "$TMPDIR_R/metrics.yaml" \
+    "job label comes from the Service's component label (the rules use job=containersnapd)"
+assert_grep '^    app.kubernetes.io/component: containersnapd$' "$TMPDIR_R/metrics.yaml" \
+    "metrics Service carries component=containersnapd"
+assert_grep 'summary: "containersnapd on \{\{ \$labels.instance \}\} does not answer"' "$TMPDIR_R/metrics.yaml" \
+    "alert templates reach Prometheus unexpanded by Helm"
+rules=$(grep -c '^ *- alert: ' "$TMPDIR_R/metrics.yaml" || true)
+want=$(grep -c '^ *- alert: ' "$CHART/files/containersnap-alerts.yaml")
+if [ "$rules" = "$want" ]; then green "  PASS  all $want alert rules rendered"; PASS=$((PASS+1));
+else red "  FAIL  $rules alert rules rendered, want $want"; FAIL=$((FAIL+1)); fi
+assert_grep '^  containersnap-dashboard.json: \|-$' "$TMPDIR_R/metrics.yaml" "dashboard ConfigMap rendered"
+assert_grep '^      hostNetwork: true$' "$TMPDIR_R/metrics.yaml" \
+    "pod on the host network, so the Service's endpoints reach the host daemon"
+
+scenario "no Prometheus operator: no CRD objects"
+helm template containersnap "$CHART" --namespace containersnap > "$TMPDIR_R/nocrd.yaml"
+assert_not_grep '^kind: (ServiceMonitor|PrometheusRule)$' "$TMPDIR_R/nocrd.yaml" \
+    "ServiceMonitor and PrometheusRule skipped without their CRDs"
+assert_not_grep 'containersnap-dashboard.json' "$TMPDIR_R/nocrd.yaml" "dashboard off by default"
+
 # --- summary ---------------------------------------------------------
 
 echo

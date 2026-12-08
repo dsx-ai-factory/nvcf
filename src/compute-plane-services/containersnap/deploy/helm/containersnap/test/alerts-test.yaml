@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# promtool unit tests for files/containersnap-alerts.yaml. Run from the chart
+# directory:
+#   promtool test rules test/alerts-test.yaml
+rule_files:
+  - ../files/containersnap-alerts.yaml
+evaluation_interval: 1m
+tests:
+  - name: daemon down fires after 5 m; a healthy node does not
+    interval: 1m
+    input_series:
+      - series: 'up{job="containersnapd", instance="node-a"}'
+        values: '0x10'
+      - series: 'up{job="containersnapd", instance="node-b"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ContainersnapdDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ContainersnapdDown
+        exp_alerts:
+          - exp_labels: {severity: warning, job: containersnapd, instance: node-a}
+            exp_annotations:
+              summary: "containersnapd on node-a does not answer"
+              description: "New pods on this node fail to start while containersnapd is down. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
+      - eval_time: 20m
+        alertname: ContainersnapMetricsAbsent
+        exp_alerts: []
+
+  - name: no target scraped at all
+    interval: 1m
+    input_series:
+      - series: 'unrelated{job="other"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ContainersnapMetricsAbsent
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ContainersnapMetricsAbsent
+        exp_alerts:
+          - exp_labels: {severity: warning, job: containersnapd}
+            exp_annotations:
+              summary: "No containersnapd target is scraped"
+              description: "No Prometheus scrapes containersnapd, so the other containersnap alerts cannot fire. Check the ServiceMonitor's labels against the Prometheus serviceMonitorSelector (metrics.serviceMonitor.labels)."
+
+  - name: fenced node
+    interval: 1m
+    input_series:
+      - series: 'containersnap_startup_drift_detected_total{instance="node-a"}'
+        values: '1x5'
+      - series: 'containersnap_startup_drift_detected_total{instance="node-b"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainersnapNodeFenced
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "containersnapd on node-a is fenced"
+              description: "The node refuses every new pod until the drift is resolved. See docs/operate/troubleshoot.md#a-node-refuses-every-new-pod-startup-drift."
+
+  - name: checksum mismatch fires on one, clears after 15 m
+    interval: 1m
+    input_series:
+      - series: 'containersnap_p2p_checksum_mismatches_total{instance="node-a"}'
+        values: '0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ContainersnapChecksumMismatch
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ContainersnapChecksumMismatch
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "A peer served a corrupt layer to node-a"
+              description: "The download was refused; the layer came from the registry. Look for the peer in `journalctl -u containersnapd` on the node."
+      - eval_time: 20m
+        alertname: ContainersnapChecksumMismatch
+        exp_alerts: []
+
+  - name: peer fetch failing needs a majority and at least 5 attempts
+    interval: 1m
+    input_series:
+      # node-a: 1 attempt a minute, all failing.
+      - series: 'containersnap_p2p_attempts_total{instance="node-a"}'
+        values: '0+1x90'
+      - series: 'containersnap_p2p_failed_total{instance="node-a"}'
+        values: '0+1x90'
+      # node-b: 1 attempt a minute, 1 in 10 failing.
+      - series: 'containersnap_p2p_attempts_total{instance="node-b"}'
+        values: '0+10x90'
+      - series: 'containersnap_p2p_failed_total{instance="node-b"}'
+        values: '0+1x90'
+      # node-c: all failing, but only 2 attempts.
+      - series: 'containersnap_p2p_attempts_total{instance="node-c"}'
+        values: '0 1 2 2x88'
+      - series: 'containersnap_p2p_failed_total{instance="node-c"}'
+        values: '0 1 2 2x88'
+    alert_rule_test:
+      # Pending from about 5 m (5 attempts), firing 30 m later.
+      - eval_time: 30m
+        alertname: ContainersnapPeerFetchFailing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ContainersnapPeerFetchFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "Most peer fetches fail on node-a"
+              description: "100% of peer fetches failed over 30 m; those layers came from the registry. See `P2P FAILED` lines in `journalctl -u containersnapd`."
+
+  - name: disk floor
+    interval: 1m
+    input_series:
+      - series: 'containersnap_prepare_disk_pressure_refused_total{instance="node-a"}'
+        values: '0 0 3 3 3'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainersnapDiskFloor
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "containersnapd on node-a is refusing snapshots for disk space"
+              description: "Free space under the containersnap data root is below the floor. Free disk or lower erofsCacheCapBytes."
+
+  - name: erofs builds deferred for 2 h
+    interval: 1m
+    input_series:
+      - series: 'containersnap_erofs_builds_deferred{instance="node-a", reason="cap"}'
+        values: '4x150'
+      - series: 'containersnap_erofs_builds_deferred{instance="node-a", reason="disk_floor"}'
+        values: '0x150'
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: ContainersnapErofsBuildsDeferred
+        exp_alerts: []
+      - eval_time: 130m
+        alertname: ContainersnapErofsBuildsDeferred
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a, reason: cap}
+            exp_annotations:
+              summary: "node-a has left erofs builds deferred for 2 h (cap)"
+              description: "reason=disk_floor: the disk is near full; reason=cap: erofsCacheCapBytes is reached. The node serves fewer layers to peers."
+
+  - name: gossip restart
+    interval: 1m
+    input_series:
+      - series: 'containersnap_mesh_gossip_restarts_total{instance="node-a"}'
+        values: '0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ContainersnapGossipRestarting
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "Mesh gossip restarted on node-a"
+              description: "The gossip loop panicked and restarted. Look for the panic in `journalctl -u containersnapd`."

@@ -170,6 +170,29 @@ resources:
 # For production deployments where containersnap should survive node pressure,
 # set this explicitly to a class your cluster admits (e.g.
 # `system-node-critical` for clusters that allow it in non-kube-system).
+# Metrics, alerts and dashboard. containersnapd serves Prometheus text at
+# http://<node>:<httpPort>/metrics; see docs/operate/observe.md.
+metrics:
+  serviceMonitor:
+    # Rendered only where the ServiceMonitor CRD exists.
+    enabled: true
+    interval: 30s
+    # Labels your Prometheus's serviceMonitorSelector matches, e.g.
+    #   release: kube-prometheus-stack
+    labels: {}
+  prometheusRule:
+    # Rendered only where the PrometheusRule CRD exists. All rules are
+    # severity warning.
+    enabled: true
+    # Labels your Prometheus's ruleSelector matches.
+    labels: {}
+  dashboard:
+    # A ConfigMap for the Grafana dashboard sidecar.
+    enabled: false
+    namespace: ""   # empty: the release namespace
+    labels:
+      grafana_dashboard: "1"
+
 priorityClassName: ""
 
 # --- Host paths ------------------------------------------------------

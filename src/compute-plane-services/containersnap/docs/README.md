@@ -44,6 +44,5 @@ Every document, what it answers, and its status. New readers start at
 |---|---|
 | [../README.md](../README.md) | The service at a glance; how to build and test it |
 | [../deploy/helm/containersnap/README.md](../deploy/helm/containersnap/README.md) | The Helm chart's values |
-| [../deploy/grafana/README.md](../deploy/grafana/README.md) | The Grafana dashboard |
 | [../SECURITY.md](../SECURITY.md) | How to report a vulnerability; network assumptions |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md), [../AGENTS.md](../AGENTS.md) | How to change the code |

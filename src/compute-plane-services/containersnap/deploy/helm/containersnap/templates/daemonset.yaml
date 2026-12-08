@@ -38,6 +38,10 @@ spec:
       # nsenter into PID 1 + privileged is required to write systemd
       # units and restart containerd from inside the pod.
       hostPID: true
+      # The pod's address is the node's, so the metrics Service's endpoints
+      # reach containersnapd, which runs on the host (templates/service.yaml).
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
