@@ -687,8 +687,11 @@ func TestValidateInfraOverheadForActiveInstances_DaemonSetStorage(t *testing.T) 
 	}
 }
 
+// A failed pod list decides the result of the check. The overhead alone uses up
+// the node's storage, so a check that went on without the pods would reject the
+// rollout, and neither case passes unless the pod list error is what decides.
 func TestValidateInfraOverheadForActiveInstances_PodListErrors(t *testing.T) {
-	cfg := overheadTestStorageConfig("10Gi", featureflag.EnforceContainerFunctionResourceLimits.Key)
+	cfg := overheadTestStorageConfig("100Gi", featureflag.EnforceContainerFunctionResourceLimits.Key)
 	podsGR := corev1.Resource("pods")
 
 	tests := []struct {
