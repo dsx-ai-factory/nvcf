@@ -5,6 +5,7 @@ package retry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -56,7 +57,10 @@ const (
 // Failure is one failed call for one item.
 type Failure struct {
 	// Key identifies the item: a segment id, or a batch id for a batch job.
-	Key   string
+	Key string
+	// Lane is the destination the item was sent to. It matters only after
+	// IsolateLanes; empty means the backend's one destination.
+	Lane  string
 	Stage Stage
 	Fault backend.Fault
 	// JobID reports whether a job id is known for the item.
@@ -85,6 +89,8 @@ type Policy struct {
 	limiter     *Limiter
 	breaker     *Breaker
 	unconfirmed unconfirmedCounts
+	// lanes is set once by IsolateLanes and read-only after.
+	lanes map[string]*lane
 }
 
 // unconfirmedIdle is how long a count is kept with no new unconfirmed
@@ -183,19 +189,35 @@ func (p *Policy) Breaker() *Breaker { return p.breaker }
 func (p *Policy) Failed(now time.Time, caps backend.Capabilities, f Failure) Decision {
 	fault := normalize(f.Fault)
 	auth := fault.Reason == backend.ReasonAuth
+	own := p.lanes[f.Lane]
+	correlator := p.correlator
+	if own != nil {
+		correlator = own.correlator
+	}
+	correlated := false
 	switch {
 	case auth:
 		fault.Scope = backend.ScopeBackend
 	case fault.Scope == backend.ScopeUnknown:
-		fault.Scope = p.correlator.Failure(now, f.Key, fault.Reason, f.Attempts)
+		fault.Scope = correlator.Failure(now, f.Key, fault.Reason, f.Attempts)
+		correlated = true
 	}
-	hold := p.gate.Report(now, fault)
+	if own != nil && correlated {
+		// Only this lane's items failed alike: hold this lane, and the
+		// whole backend once no lane is left sending.
+		own.gate.Report(now, fault)
+		if fault.Scope == backend.ScopeBackend && p.everyLaneHeld(now) {
+			p.gate.Report(now, fault)
+		}
+	} else {
+		p.gate.Report(now, fault)
+	}
 	action := p.action(now, caps, f, fault, auth)
 	if action == ActionQuarantine {
-		p.correlator.Forget(f.Key)
-		p.unconfirmed.forget(f.Key)
+		correlator.Forget(f.Key)
+		p.unconfirmed.forget(f.Lane + "/" + f.Key)
 	}
-	return Decision{Action: action, Scope: fault.Scope, Hold: hold}
+	return Decision{Action: action, Scope: fault.Scope, Hold: p.Held(now, f.Lane)}
 }
 
 func normalize(fault backend.Fault) backend.Fault {
@@ -229,7 +251,7 @@ func (p *Policy) action(now time.Time, caps backend.Capabilities, f Failure, fau
 		// landed: it is sent again a bounded number of times, then its
 		// segment is quarantined. Any other uncertain submit, such as a
 		// timeout during an outage, is sent again with no limit.
-		if fault.Reason == backend.ReasonUploadUnconfirmed && p.unconfirmed.add(now, f.Key) > p.cfg.UnconfirmedResends {
+		if fault.Reason == backend.ReasonUploadUnconfirmed && p.unconfirmed.add(now, f.Lane+"/"+f.Key) > p.cfg.UnconfirmedResends {
 			return ActionQuarantine
 		}
 		return ActionResubmit
@@ -250,27 +272,116 @@ func (p *Policy) action(now time.Time, caps backend.Capabilities, f Failure, fau
 	}
 }
 
-// Succeeded records that the item key reached success at now. It clears an
-// auth failure, resets the hold backoff, ends a run of quarantines, and
-// counts as another item succeeding for correlation.
-func (p *Policy) Succeeded(now time.Time, key string) {
+// Succeeded records that the item key reached success in lane at now. It
+// clears an auth failure, resets the hold backoff of the backend and of the
+// lane, ends a run of quarantines, and counts as another item succeeding for
+// correlation: in the lane's own correlator after IsolateLanes.
+func (p *Policy) Succeeded(now time.Time, name, key string) {
 	p.gate.Succeeded()
-	p.correlator.Success(now, key)
+	if l := p.lanes[name]; l != nil {
+		l.gate.Succeeded()
+		l.correlator.Success(now, key)
+	} else {
+		p.correlator.Success(now, key)
+	}
 	p.breaker.Succeeded()
-	p.unconfirmed.forget(key)
+	p.unconfirmed.forget(name + "/" + key)
 }
 
-// WaitSubmit blocks until one create may start: the create budget allows it
-// and no hold is in effect. A hold that begins during the budget wait sends
-// the caller back to wait it out and spends that budget slot, so creates
-// queued behind a hold resume at the budget's pace instead of together.
-func (p *Policy) WaitSubmit(ctx context.Context) error {
+// lane is the fault state one destination keeps for itself after
+// IsolateLanes: a correlator that sees only its own items and a hold on
+// only its own submits.
+type lane struct {
+	gate       *Gate
+	correlator *Correlator
+}
+
+// IsolateLanes gives each named destination its own correlation and hold,
+// so unknown faults that fail every item in one destination hold only that
+// destination while the others keep sending. When every lane is held, the
+// whole backend is held, as it would be without isolation. Auth faults and
+// faults that name backend scope still hold every lane: the destinations
+// share one endpoint and one credential. Call it once, before the first
+// failure, and only for a backend with more than one destination; without
+// it every lane shares one correlator and one hold.
+func (p *Policy) IsolateLanes(names []string) {
+	if len(names) < 2 {
+		return
+	}
+	p.lanes = make(map[string]*lane, len(names))
+	for _, name := range names {
+		p.lanes[name] = &lane{
+			gate:       NewGate(p.cfg, p.gate.rand),
+			correlator: NewCorrelator(p.cfg.CorrelationWindow, p.cfg.BackendScopeSegments, p.cfg.SegmentScopeFailures),
+		}
+	}
+}
+
+// Held returns the hold on submits to lane at now: the later of the
+// backend's hold and the lane's own, or the zero Hold.
+func (p *Policy) Held(now time.Time, name string) Hold {
+	hold := p.gate.Hold(now)
+	if l := p.lanes[name]; l != nil {
+		if own := l.gate.Hold(now); own.Until.After(hold.Until) {
+			hold = own
+		}
+	}
+	return hold
+}
+
+// LaneHold returns the hold lane keeps for itself at now, apart from the
+// backend's hold, or the zero Hold. It is always the zero Hold without
+// IsolateLanes. A submitter skips a lane under its own hold instead of
+// waiting in WaitSubmit, so the other lanes keep sending.
+func (p *Policy) LaneHold(now time.Time, name string) Hold {
+	if l := p.lanes[name]; l != nil {
+		return l.gate.Hold(now)
+	}
+	return Hold{}
+}
+
+// LaneDown reports whether lane is under a hold of its own at now, or one
+// ended and no item has succeeded in lane since. It is always false without
+// IsolateLanes.
+func (p *Policy) LaneDown(now time.Time, name string) bool {
+	if l := p.lanes[name]; l != nil {
+		return l.gate.Down(now)
+	}
+	return false
+}
+
+// everyLaneHeld reports whether every isolated lane is held at now.
+func (p *Policy) everyLaneHeld(now time.Time) bool {
+	for _, l := range p.lanes {
+		if !l.gate.Hold(now).Active(now) {
+			return false
+		}
+	}
+	return len(p.lanes) > 0
+}
+
+// ErrLaneHeld is returned by WaitSubmit when the create's lane is under a
+// hold of its own. The caller keeps the work for a later round instead of
+// waiting, so the other lanes keep sending.
+var ErrLaneHeld = errors.New("destination held")
+
+// WaitSubmit blocks until one create to lane may start: the create budget
+// allows it and no hold on the backend is in effect. A hold on the backend
+// that begins during the budget wait sends the caller back to wait it out
+// and spends that budget slot, so creates queued behind a hold resume at
+// the budget's pace instead of together. A hold on the lane alone, before
+// or during the budget wait, returns ErrLaneHeld; a slot already taken is
+// spent.
+func (p *Policy) WaitSubmit(ctx context.Context, lane string) error {
 	for {
 		// A done context gets its error before any create is spent, so a
 		// request that is never sent is never counted as one that may have
 		// landed.
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if p.LaneHold(p.gate.now(), lane).Active(p.gate.now()) {
+			return ErrLaneHeld
 		}
 		if err := p.gate.Wait(ctx); err != nil {
 			return err
@@ -279,6 +390,9 @@ func (p *Policy) WaitSubmit(ctx context.Context) error {
 			return err
 		}
 		now := p.gate.now()
+		if p.LaneHold(now, lane).Active(now) {
+			return ErrLaneHeld
+		}
 		if !p.gate.Hold(now).Active(now) {
 			return nil
 		}

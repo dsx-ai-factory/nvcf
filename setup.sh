@@ -14,6 +14,17 @@ error() { echo "[setup] ERROR: $*" >&2; }
 
 check_command() { command -v "$1" >/dev/null 2>&1; }
 
+sha256_of() {
+  if check_command sha256sum; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif check_command shasum; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    error "Neither sha256sum nor shasum found; cannot verify the download"
+    return 1
+  fi
+}
+
 install_bazelisk() {
   if check_command bazel; then
     local current
@@ -27,7 +38,7 @@ install_bazelisk() {
   info "Installing Bazelisk ${BAZELISK_VERSION} to ${INSTALL_DIR}..."
   mkdir -p "$INSTALL_DIR"
 
-  local os arch url
+  local os arch url expected actual tmp
   os="$(uname -s | tr '[:upper:]' '[:lower:]')"
   arch="$(uname -m)"
   case "$arch" in
@@ -35,20 +46,43 @@ install_bazelisk() {
     aarch64|arm64) arch="arm64" ;;
     *) error "Unsupported architecture: $arch"; exit 1 ;;
   esac
+  # SHA-256 of each Bazelisk release binary. Update these together with
+  # BAZELISK_VERSION, from the binaries on the GitHub release page.
+  case "${os}-${arch}" in
+    linux-amd64)  expected="fd8fdff418a1758887520fa42da7e6ae39aefc788cf5e7f7bb8db6934d279fc4" ;;
+    linux-arm64)  expected="4c8d966e40ac2c4efcc7f1a5a5cceef2c0a2f16b957e791fa7a867cce31e8fcb" ;;
+    darwin-amd64) expected="0af019eeb642fa70744419d02aa32df55e6e7a084105d49fb26801a660aa56d3" ;;
+    darwin-arm64) expected="b13dd89c6ecd90944ca3539f5a2c715a18f69b7458878c471a902a8e482ceb4b" ;;
+    *) error "Unsupported platform: ${os}-${arch}"; exit 1 ;;
+  esac
 
   url="https://github.com/bazelbuild/bazelisk/releases/download/v${BAZELISK_VERSION}/bazelisk-${os}-${arch}"
   info "Downloading from ${url}"
 
+  # Download beside the destination and move it into place only after the
+  # checksum matches, so an unverified binary is never installed or run.
+  tmp="$(mktemp "${INSTALL_DIR}/.bazel.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
   if check_command curl; then
-    curl -fSL -o "${INSTALL_DIR}/bazel" "$url"
+    curl -fSL -o "$tmp" "$url"
   elif check_command wget; then
-    wget -q -O "${INSTALL_DIR}/bazel" "$url"
+    wget -q -O "$tmp" "$url"
   else
     error "Neither curl nor wget found"; exit 1
   fi
 
-  chmod +x "${INSTALL_DIR}/bazel"
-  info "Installed bazelisk as ${INSTALL_DIR}/bazel"
+  actual="$(sha256_of "$tmp")"
+  if [ "$actual" != "$expected" ]; then
+    error "Checksum mismatch for ${url}"
+    error "  expected sha256 ${expected}"
+    error "  got      sha256 ${actual}"
+    exit 1
+  fi
+
+  chmod 0755 "$tmp"
+  mv -f "$tmp" "${INSTALL_DIR}/bazel"
+  trap - EXIT
+  info "Installed bazelisk as ${INSTALL_DIR}/bazel (sha256 verified)"
 }
 
 rc_file_for_shell() {

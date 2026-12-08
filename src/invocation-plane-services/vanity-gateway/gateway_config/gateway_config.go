@@ -26,6 +26,8 @@ import (
 	"time"
 
 	rc "ai-api-gateway-service/internal/reloadableconfig"
+
+	"github.com/google/uuid"
 )
 
 type SessionTimeoutSeconds int
@@ -160,6 +162,7 @@ type ModelFunctionDetails struct {
 	EOL                            time.Time             `json:"eol,omitempty"`            // RFC3339 timestamp (full ISO 8601)
 	OfflineMessage                 string                `json:"offlineMessage,omitempty"` // non-empty = endpoint is offline
 	TooManyRequestsMessage         string                `json:"tooManyRequestsMessage"`
+	OverloadAs429                  bool                  `json:"overloadAs429,omitempty"` // LLM chat completions: capacity overload becomes 429 with Retry-After
 	Shadows                        []ShadowConfig        `json:"shadows,omitempty" yaml:"shadows,omitempty"`
 	ShadowModelName                string                `json:"shadowModelName,omitempty" yaml:"shadowModelName,omitempty"`
 	ShadowModelNames               []string              `json:"shadowModelNames,omitempty" yaml:"shadowModelNames,omitempty"`
@@ -168,6 +171,9 @@ type ModelFunctionDetails struct {
 	ShadowCancelOnClientDisconnect bool                  `json:"shadowCancelOnClientDisconnect,omitempty" yaml:"shadowCancelOnClientDisconnect,omitempty"` // cancel shadows on client cancellation or primary proxy failure; default false
 	PromptCacheKeyHeaders          []string              `json:"promptCacheKeyHeaders,omitempty" yaml:"promptCacheKeyHeaders,omitempty"`
 	FunctionType                   FunctionType          `json:"functionType,omitempty"`
+	// OverrideName, when set on an LLM model, replaces the routed
+	// functionID/modelName, and any other function ID, in its responses.
+	OverrideName string `json:"overrideName,omitempty"`
 
 	ModelInfoFields map[string]json.RawMessage `json:"modelInfoFields,omitempty"`
 
@@ -376,6 +382,7 @@ type PathFunctionDetails struct {
 	ShadowFunctionVersionID string                 `json:"shadowFunctionVersionID,omitempty"`
 	ShadowPercentage        *int                   `json:"shadowPercentage,omitempty"` // unsupported on vanity routes; rejected during validation
 	ShadowSamplingMethod    ShadowSamplingMethod   `json:"shadowSamplingMethod,omitempty"`
+	OverloadAs429           bool                   `json:"overloadAs429,omitempty"` // unsupported on vanity routes; rejected during validation
 	sessionTimeoutPresent   bool
 	modelInfoFieldsPresent  bool
 }
@@ -417,6 +424,19 @@ const (
 	FunctionTypeLLM     FunctionType = "LLM"
 )
 
+// ModelDiscoveryFormat shapes the OpenAI /v1/models and /v1/models/{model}
+// responses. The empty value means openai.
+type ModelDiscoveryFormat string
+
+const (
+	// ModelDiscoveryFormatOpenAI keeps the OpenAI keys: object, owned_by,
+	// supported_endpoints and the list's object.
+	ModelDiscoveryFormatOpenAI ModelDiscoveryFormat = "openai"
+	// ModelDiscoveryFormatMinimal leaves each entry with id, created and
+	// modelInfoFields, and the list without object.
+	ModelDiscoveryFormatMinimal ModelDiscoveryFormat = "minimal"
+)
+
 // llmGatewaySections are the native protocol sections the LLM Gateway serves.
 var llmGatewaySections = []string{"chatCompletions", "responses", "embeddings", "anthropicMessages", "decisions", "typesafeSystemOne"}
 
@@ -431,6 +451,8 @@ type V2Config struct {
 		ImageEdits       map[string]ModelFunctionDetails `json:"imageEdits"`
 		ImageVariations  map[string]ModelFunctionDetails `json:"imageVariations"`
 		Decisions        map[string]ModelFunctionDetails `json:"decisions"`
+		// ModelDiscoveryFormat shapes /v1/models and /v1/models/{model}.
+		ModelDiscoveryFormat ModelDiscoveryFormat `json:"modelDiscoveryFormat"`
 	} `json:"openai"`
 	AnthropicMessages map[string]ModelFunctionDetails `json:"anthropicMessages"`
 	TypeSafeSystemOne map[string]ModelFunctionDetails `json:"typesafeSystemOne"`
@@ -617,6 +639,11 @@ func supportsRequestBodySampling(sectionName string) bool {
 }
 
 func (c *GatewayConfig) Validate() error {
+	switch c.OpenAI.ModelDiscoveryFormat {
+	case "", ModelDiscoveryFormatOpenAI, ModelDiscoveryFormatMinimal:
+	default:
+		return fmt.Errorf("openai.modelDiscoveryFormat %q: must be %q or %q", c.OpenAI.ModelDiscoveryFormat, ModelDiscoveryFormatOpenAI, ModelDiscoveryFormatMinimal)
+	}
 	for sectionName, entries := range c.modelSections() {
 		if err := validateModelSection(sectionName, entries); err != nil {
 			return err
@@ -661,6 +688,9 @@ func validateModelSection(sectionName string, entries map[string]ModelFunctionDe
 
 	for modelKey, entry := range entries {
 		location := sectionName + "." + modelKey
+		if entry.OverloadAs429 && (sectionName != "openai.chatCompletions" || !entry.TargetsLLMGateway()) {
+			return fmt.Errorf("%s: overloadAs429 is only supported for functionType %q in openai.chatCompletions", location, FunctionTypeLLM)
+		}
 		if entry.SessionTimeout < 0 {
 			return fmt.Errorf("%s: sessionTimeout must be greater than or equal to 0", location)
 		}
@@ -671,6 +701,9 @@ func validateModelSection(sectionName string, entries map[string]ModelFunctionDe
 			return err
 		}
 		if err := validateFunctionType(location, sectionEndpoint(sectionName), entry); err != nil {
+			return err
+		}
+		if err := validateOverrideName(location, sectionName, entry); err != nil {
 			return err
 		}
 		if err := validatePromptCacheKeyHeaders(location, sectionName, entry.PromptCacheKeyHeaders); err != nil {
@@ -899,6 +932,9 @@ func (c *GatewayConfig) validateVanityConfig() error {
 			if path.modelInfoFieldsPresent {
 				return fmt.Errorf("%s: modelInfoFields is unsupported for vanity routes", location)
 			}
+			if path.OverloadAs429 {
+				return fmt.Errorf("%s: overloadAs429 is unsupported for vanity routes", location)
+			}
 			if path.sessionTimeoutPresent || path.SessionTimeout != nil {
 				return fmt.Errorf("%s: sessionTimeout is unsupported for vanity routes", location)
 			}
@@ -937,6 +973,22 @@ func validateLLMGatewayModel(location string, sectionName string, entry ModelFun
 		if _, ok := llmGatewayReservedCustomHeaderNames[strings.ToLower(name)]; ok {
 			return fmt.Errorf("%s: customHeaders cannot set %q for functionType %q; the LLM Gateway rejects requests carrying it", location, name, FunctionTypeLLM)
 		}
+	}
+	return nil
+}
+
+// validateOverrideName checks a model whose responses show overrideName in
+// place of its function ID. Only LLM models in openai sections are filtered.
+// The ID is replaced anywhere in the body, model output included, so it must
+// be one that text cannot hold by chance.
+func validateOverrideName(location string, sectionName string, entry ModelFunctionDetails) error {
+	switch {
+	case entry.OverrideName == "":
+		return nil
+	case !entry.TargetsLLMGateway() || !strings.HasPrefix(sectionName, "openai."):
+		return fmt.Errorf("%s: overrideName is only supported for functionType %q in openai sections", location, FunctionTypeLLM)
+	case uuid.Validate(entry.FunctionID) != nil:
+		return fmt.Errorf("%s: functionID %q must be a UUID when overrideName is set", location, entry.FunctionID)
 	}
 	return nil
 }

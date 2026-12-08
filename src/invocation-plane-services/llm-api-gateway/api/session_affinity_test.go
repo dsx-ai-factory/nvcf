@@ -93,7 +93,30 @@ func TestApplyResponsesSessionAffinityPrefersPromptCacheKeyOverConversation(t *t
 	}
 }
 
-func TestApplyResponsesSessionAffinityHashesPromptCacheKeyThatLooksLikeAffinityKey(t *testing.T) {
+func TestApplyResponsesSessionAffinityWhitespaceOnlyPromptCacheKeyFallsBackToConversation(t *testing.T) {
+	t.Parallel()
+
+	ctx := newSessionAffinityTestContext()
+	ctx.Request().Header.Set(HeaderMultiTurnSessionID, "header-session")
+	promptCacheKey := "   "
+	conversationID := "conversation-session"
+	request := &openairesponses.CreateRequest{
+		PromptCacheKey: &promptCacheKey,
+		Conversation:   &openairesponses.Conversation{ID: &conversationID},
+	}
+
+	if err := applyResponsesSessionAffinity(ctx, request); err != nil {
+		t.Fatalf("applyResponsesSessionAffinity: %v", err)
+	}
+
+	reqCtx := ctx.RequestContext()
+	if reqCtx.SessionSource != sessionAffinitySourceConv || reqCtx.SessionID != conversationID {
+		t.Fatalf("session = %q from %q, want %q from %q",
+			reqCtx.SessionID, reqCtx.SessionSource, conversationID, sessionAffinitySourceConv)
+	}
+}
+
+func TestApplyResponsesSessionAffinityPassesThroughPromptCacheKeyIssuedByGateway(t *testing.T) {
 	t.Parallel()
 
 	ctx := newSessionAffinityTestContext()
@@ -110,12 +133,8 @@ func TestApplyResponsesSessionAffinityHashesPromptCacheKeyThatLooksLikeAffinityK
 	if reqCtx.SessionID != promptCacheKey {
 		t.Fatalf("SessionID = %q, want %q", reqCtx.SessionID, promptCacheKey)
 	}
-	if reqCtx.CacheAffinityKey == promptCacheKey {
-		t.Fatalf("CacheAffinityKey contains unmodified prompt cache key: %q", reqCtx.CacheAffinityKey)
-	}
-	want := affinityKey(sessionAffinitySourceSession, []byte(promptCacheKey))
-	if reqCtx.CacheAffinityKey != want {
-		t.Fatalf("CacheAffinityKey = %q, want %q", reqCtx.CacheAffinityKey, want)
+	if reqCtx.CacheAffinityKey != promptCacheKey {
+		t.Fatalf("CacheAffinityKey = %q, want %q", reqCtx.CacheAffinityKey, promptCacheKey)
 	}
 }
 
@@ -240,7 +259,7 @@ func TestApplyChatSessionAffinityPrefersPromptCacheKeyOverHeader(t *testing.T) {
 	}
 }
 
-func TestApplyChatSessionAffinityHashesPromptCacheKeyThatLooksLikeAffinityKey(t *testing.T) {
+func TestApplyChatSessionAffinityPassesThroughPromptCacheKeyIssuedByGateway(t *testing.T) {
 	t.Parallel()
 
 	ctx := newSessionAffinityTestContext()
@@ -257,12 +276,8 @@ func TestApplyChatSessionAffinityHashesPromptCacheKeyThatLooksLikeAffinityKey(t 
 	if reqCtx.SessionID != promptCacheKey {
 		t.Fatalf("SessionID = %q, want %q", reqCtx.SessionID, promptCacheKey)
 	}
-	if reqCtx.CacheAffinityKey == promptCacheKey {
-		t.Fatalf("CacheAffinityKey contains unmodified prompt cache key: %q", reqCtx.CacheAffinityKey)
-	}
-	want := affinityKey(sessionAffinitySourceSession, []byte(promptCacheKey))
-	if reqCtx.CacheAffinityKey != want {
-		t.Fatalf("CacheAffinityKey = %q, want %q", reqCtx.CacheAffinityKey, want)
+	if reqCtx.CacheAffinityKey != promptCacheKey {
+		t.Fatalf("CacheAffinityKey = %q, want %q", reqCtx.CacheAffinityKey, promptCacheKey)
 	}
 }
 
@@ -401,4 +416,186 @@ func newSessionAffinityTestContext() *GatewayContext {
 		RoutingKey: "fn-test",
 	})
 	return ctx
+}
+
+// replayAffinity runs one request through an endpoint's session affinity.
+// bodyKey is the body session field and header is x-multi-turn-session-id;
+// an empty string leaves that input out.
+type replayAffinity func(t *testing.T, bodyKey, header, text string) *requestctx.RequestContext
+
+func chatReplayAffinity(t *testing.T, bodyKey, header, text string) *requestctx.RequestContext {
+	t.Helper()
+	ctx := newSessionAffinityTestContext()
+	if header != "" {
+		ctx.Request().Header.Set(HeaderMultiTurnSessionID, header)
+	}
+	request := &models.ChatCompletionRequest{
+		Messages: &[]models.ChatMessage{{Role: models.ChatCompletionRoleUser, Content: models.SingleTextContent(text)}},
+	}
+	if bodyKey != "" {
+		request.PromptCacheKey = &bodyKey
+	}
+	if err := applyChatSessionAffinity(ctx, request); err != nil {
+		t.Fatalf("applyChatSessionAffinity: %v", err)
+	}
+	return ctx.RequestContext()
+}
+
+func responsesReplayAffinity(isConversationID bool) replayAffinity {
+	return func(t *testing.T, bodyKey, header, text string) *requestctx.RequestContext {
+		t.Helper()
+		ctx := newSessionAffinityTestContext()
+		if header != "" {
+			ctx.Request().Header.Set(HeaderMultiTurnSessionID, header)
+		}
+		item := openairesponses.InputItem{Raw: []byte(`{"role":"user","content":"` + text + `"}`)}
+		input := openairesponses.Input{Items: []openairesponses.InputItem{item}}
+		request := &openairesponses.CreateRequest{Input: input}
+		if bodyKey != "" && isConversationID {
+			request.Conversation = &openairesponses.Conversation{ID: &bodyKey}
+		} else if bodyKey != "" {
+			request.PromptCacheKey = &bodyKey
+		}
+		if err := applyResponsesSessionAffinity(ctx, request); err != nil {
+			t.Fatalf("applyResponsesSessionAffinity: %v", err)
+		}
+		return ctx.RequestContext()
+	}
+}
+
+var bodySessionEndpoints = []struct {
+	name  string
+	apply replayAffinity
+}{
+	{"chat prompt_cache_key", chatReplayAffinity},
+	{"responses prompt_cache_key", responsesReplayAffinity(false)},
+	{"responses conversation.id", responsesReplayAffinity(true)},
+}
+
+func TestSessionAffinityReplayKeepsAffinityKey(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name               string
+		firstKey           string // body session field on turn 1; "" lets the gateway return a payload ID
+		isReplayedAsHeader bool   // false: replayed as the body session field
+	}{
+		{"plain key replayed as header", "body-session", true},
+		{"internal space replayed as header", "body session", true},
+		{"generated ID replayed as header", "", true},
+		{"derived-shaped key replayed as header", "mt:v1:payload:" + strings.Repeat("a", 64), true},
+		{"outer-space key replayed as header", " body-session ", true},
+		{"outer tab key replayed as header", "\tbody-session\t", true},
+		{"generated ID replayed as body key", "", false},
+	}
+	for _, endpoint := range bodySessionEndpoints {
+		for _, tc := range cases {
+			t.Run(endpoint.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				first := endpoint.apply(t, tc.firstKey, "", "turn one")
+				// HTTP drops outer whitespace from the returned header.
+				returned := strings.TrimSpace(first.SessionID)
+				var second *requestctx.RequestContext
+				if tc.isReplayedAsHeader {
+					second = endpoint.apply(t, "", returned, "turn two")
+				} else {
+					second = endpoint.apply(t, returned, "", "turn two")
+				}
+				if second.CacheAffinityKey != first.CacheAffinityKey {
+					t.Fatalf("affinity key changed on replay: first %q (%s), replay %q (%s)",
+						first.CacheAffinityKey, first.SessionSource, second.CacheAffinityKey, second.SessionSource)
+				}
+			})
+		}
+	}
+}
+
+func TestSessionAffinityPassesThroughOnlyKeysIssuedByGateway(t *testing.T) {
+	t.Parallel()
+
+	digest := strings.Repeat("a", 64)
+	cases := []struct {
+		name            string
+		value           string
+		isPassedThrough bool
+	}{
+		{"issued payload ID", "mt:v1:payload:" + digest, true},
+		{"issued session hash", "mt:v1:session:" + digest, true},
+		{"other label", "mt:v1:prefix:" + digest, false},
+		{"empty label", "mt:v1::" + digest, false},
+		{"upper-case hex", "mt:v1:payload:" + strings.Repeat("A", 64), false},
+		{"non-ASCII label", "mt:v1:caf\xc3\xa9:" + digest, false},
+		{"short digest", "mt:v1:payload:" + digest[:63], false},
+	}
+	for _, tc := range cases {
+		want := affinityKey(sessionAffinitySourceSession, []byte(tc.value))
+		if tc.isPassedThrough {
+			want = tc.value
+		}
+		t.Run(tc.name+"/header", func(t *testing.T) {
+			t.Parallel()
+			if got := chatReplayAffinity(t, "", tc.value, "turn").CacheAffinityKey; got != want {
+				t.Fatalf("CacheAffinityKey = %q, want %q", got, want)
+			}
+		})
+		t.Run(tc.name+"/body", func(t *testing.T) {
+			t.Parallel()
+			if got := chatReplayAffinity(t, tc.value, "", "turn").CacheAffinityKey; got != want {
+				t.Fatalf("CacheAffinityKey = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestSessionAffinityWhitespaceOnlyBodyValueFallsBackToHeader(t *testing.T) {
+	t.Parallel()
+
+	for _, endpoint := range bodySessionEndpoints {
+		t.Run(endpoint.name, func(t *testing.T) {
+			t.Parallel()
+			reqCtx := endpoint.apply(t, "   ", "header-session", "turn")
+			if reqCtx.SessionSource != sessionAffinitySourceHeader || reqCtx.SessionID != "header-session" {
+				t.Fatalf("session = %q from %q, want header-session from header",
+					reqCtx.SessionID, reqCtx.SessionSource)
+			}
+		})
+	}
+}
+
+func TestApplyChatSessionAffinityTrimsPromptCacheKey(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		promptCacheKey string
+	}{
+		{"outer spaces", " body-session "},
+		{"outer tab and newline", "\tbody-session\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newSessionAffinityTestContext()
+			promptCacheKey := tc.promptCacheKey
+			request := &models.ChatCompletionRequest{PromptCacheKey: &promptCacheKey}
+
+			if err := applyChatSessionAffinity(ctx, request); err != nil {
+				t.Fatalf("applyChatSessionAffinity: %v", err)
+			}
+
+			reqCtx := ctx.RequestContext()
+			if reqCtx.SessionSource != sessionAffinitySourcePrompt || reqCtx.SessionID != "body-session" {
+				t.Fatalf("session = %q from %q, want body-session from prompt_cache_key",
+					reqCtx.SessionID, reqCtx.SessionSource)
+			}
+			want := affinityKey(sessionAffinitySourceSession, []byte("body-session"))
+			if reqCtx.CacheAffinityKey != want {
+				t.Fatalf("CacheAffinityKey = %q, want %q", reqCtx.CacheAffinityKey, want)
+			}
+			// The upstream request body keeps the raw value.
+			if *request.PromptCacheKey != tc.promptCacheKey {
+				t.Fatalf("PromptCacheKey = %q, want raw %q", *request.PromptCacheKey, tc.promptCacheKey)
+			}
+		})
+	}
 }

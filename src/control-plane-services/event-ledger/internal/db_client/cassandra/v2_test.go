@@ -19,6 +19,7 @@ package cassandra
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -202,8 +203,92 @@ func TestBulkUpsertStatsV3(t *testing.T) {
 		assert.Equal(t, original.UTC(), createdAt.UTC().Truncate(time.Millisecond), "created_at should remain from first insert")
 	})
 
+	t.Run("skips an event older than the stored row", func(t *testing.T) {
+		_ = session.Query("TRUNCATE stats_v3").Exec()
+
+		newer := time.Now().Truncate(time.Millisecond)
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, []data_access.EventV3UpsertRecord{
+			{Namespace: "ns-order", Context: "ctx-1", EventName: "pod.ready", Source: "test", Details: []byte(`{}`), Timestamp: newer},
+		}))
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, []data_access.EventV3UpsertRecord{
+			{Namespace: "ns-order", Context: "ctx-1", EventName: "pod.pending", Source: "test", Details: []byte(`{}`), Timestamp: newer.Add(-time.Minute)},
+		}))
+
+		var eventName string
+		err := session.Query(`SELECT event_name FROM stats_v3 WHERE namespace = ? AND context = ?`, "ns-order", "ctx-1").Scan(&eventName)
+		require.NoError(t, err)
+		assert.Equal(t, "pod.ready", eventName, "an older event must not overwrite a newer row")
+	})
+
+	t.Run("writes every context when the batch spans several read chunks", func(t *testing.T) {
+		_ = session.Query("TRUNCATE stats_v3").Exec()
+
+		const total = 2*statsSelectChunkSize + 1
+		original := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+		events := make([]data_access.EventV3UpsertRecord, total)
+		for i := range events {
+			events[i] = data_access.EventV3UpsertRecord{Namespace: "ns-chunks", Context: fmt.Sprintf("ctx-%03d", i),
+				EventName: "pod.pending", Source: "test", Details: []byte(`{}`), Timestamp: original}
+		}
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, events))
+
+		updated := time.Now().Truncate(time.Millisecond)
+		for i := range events {
+			events[i].EventName = "pod.ready"
+			events[i].Timestamp = updated
+		}
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, events))
+
+		iter := session.Query(`SELECT event_name, created_at FROM stats_v3 WHERE namespace = ?`, "ns-chunks").Iter()
+		var eventName string
+		var createdAt time.Time
+		rows := 0
+		for iter.Scan(&eventName, &createdAt) {
+			rows++
+			assert.Equal(t, "pod.ready", eventName)
+			assert.Equal(t, original.UTC(), createdAt.UTC().Truncate(time.Millisecond), "created_at should be kept in every chunk")
+		}
+		require.NoError(t, iter.Close())
+		assert.Equal(t, total, rows)
+	})
+
+	t.Run("leaves other contexts in the namespace untouched", func(t *testing.T) {
+		_ = session.Query("TRUNCATE stats_v3").Exec()
+
+		original := time.Now().Add(-time.Hour).Truncate(time.Millisecond)
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, []data_access.EventV3UpsertRecord{
+			{Namespace: "ns-other", Context: "ctx-1", EventName: "pod.pending", Source: "test", Details: []byte(`{}`), Timestamp: original},
+			{Namespace: "ns-other", Context: "ctx-2", EventName: "pod.pending", Source: "test", Details: []byte(`{}`), Timestamp: original},
+		}))
+		require.NoError(t, handler.BulkUpsertStatsV3(ctx, []data_access.EventV3UpsertRecord{
+			{Namespace: "ns-other", Context: "ctx-1", EventName: "pod.ready", Source: "test", Details: []byte(`{}`), Timestamp: time.Now()},
+		}))
+
+		var eventName string
+		var timestamp time.Time
+		err := session.Query(`SELECT event_name, timestamp FROM stats_v3 WHERE namespace = ? AND context = ?`, "ns-other", "ctx-2").Scan(&eventName, &timestamp)
+		require.NoError(t, err)
+		assert.Equal(t, "pod.pending", eventName)
+		assert.Equal(t, original.UTC(), timestamp.UTC().Truncate(time.Millisecond))
+	})
+
 	t.Run("empty input is a no-op", func(t *testing.T) {
 		err := handler.BulkUpsertStatsV3(ctx, nil)
 		assert.NoError(t, err)
 	})
+}
+
+func TestStatsContextChunks(t *testing.T) {
+	events := func(n int) []data_access.EventV3UpsertRecord {
+		evs := make([]data_access.EventV3UpsertRecord, n)
+		for i := range evs {
+			evs[i].Context = fmt.Sprintf("ctx-%d", i)
+		}
+		return evs
+	}
+
+	assert.Empty(t, statsContextChunks(nil, 3))
+	assert.Equal(t, [][]string{{"ctx-0", "ctx-1"}}, statsContextChunks(events(2), 3))
+	assert.Equal(t, [][]string{{"ctx-0", "ctx-1", "ctx-2"}}, statsContextChunks(events(3), 3))
+	assert.Equal(t, [][]string{{"ctx-0", "ctx-1", "ctx-2"}, {"ctx-3", "ctx-4", "ctx-5"}, {"ctx-6"}}, statsContextChunks(events(7), 3))
 }

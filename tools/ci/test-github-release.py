@@ -3473,6 +3473,22 @@ class MultiPathReleaseTest(unittest.TestCase):
         self.assertIsNone(level("docs: explain"))
         self.assertEqual(level("fix(nvca)!: break a thing"), "major")
         self.assertEqual(level("feat!: break a thing"), "major")
+        self.assertEqual(level("feat: a thing", "Body.\n\nBREAKING CHANGE: it breaks"), "major")
+        self.assertEqual(level("fix: a thing", "BREAKING-CHANGE: it breaks"), "major")
+        # The token only counts as a footer at the start of a line.
+        self.assertEqual(level("feat: a thing", "No BREAKING CHANGE: here"), "minor")
+        # semantic-release keeps a footer note when the header does not parse,
+        # so a non-Conventional subject with a breaking footer is a major too.
+        self.assertEqual(level("Remove legacy storage", "BREAKING-CHANGE: removes it"), "major")
+        self.assertIsNone(level("Remove legacy storage"))
+        # Same note pattern as conventional-commits-parser, checked against it:
+        # leading whitespace, `*` or `|`, any case, colon optional.
+        for body in ("  BREAKING CHANGE: x", "\tBREAKING-CHANGE: x", "* BREAKING CHANGE: x",
+                     "breaking-change: x", "Breaking change to the API"):
+            self.assertEqual(level("feat: a", body), "major", body)
+        for body in ("BREAKING CHANGES: x", "Breaking changes are listed below",
+                     "No BREAKING CHANGE: here", "BREAKING CHANGE"):
+            self.assertEqual(level("feat: a", body), "minor", body)
         # Not a Conventional Commit, so it releases nothing, the same as it
         # would inside a service directory.
         self.assertIsNone(level("Merge branch 'main' into topic"))
@@ -3505,6 +3521,25 @@ class MultiPathReleaseTest(unittest.TestCase):
             )
             self.assertEqual(level, "patch")
             self.assertEqual(len(reasons), 1)
+
+    def test_owned_path_breaking_footer_releases_a_major(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.init_multi_path_repo(root)
+            self.touch(
+                root,
+                f"{self.CHART_PATH}/values.yaml",
+                "feat(chart): change storage\n\nMoves keys.\n\nBREAKING CHANGE: drops the old table",
+            )
+            # A later multi-line commit must not bleed into the one above.
+            self.touch(root, f"{self.CHART_PATH}/values.yaml", "fix(chart): tidy\n\nSecond paragraph.")
+            level, reasons = self.github_release.owned_paths_release_level(
+                root, self.nvca_service(), self.owned(root),
+                "src/compute-plane-services/nvca/v3.12.1",
+            )
+            self.assertEqual(level, "major")
+            self.assertEqual(len(reasons), 2)
+            self.assertTrue(any(r.endswith("major: feat(chart): change storage") for r in reasons), reasons)
 
     def test_unpackaged_path_gets_no_floor(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3909,6 +3944,147 @@ class DecoupledVersionSourceTest(unittest.TestCase):
             self.assertFalse(
                 git_out(root, "tag", "-l", "deploy/helm/nvca-operator/v1.28.6").strip()
             )
+
+
+class BreakingChangeReleaseTest(unittest.TestCase):
+    """A breaking change is a major for semantic-release services.
+
+    The default angular header pattern has no `!`, so `feat(x)!: y` did not
+    parse and released nothing, and the custom `feat` rule capped a
+    `BREAKING CHANGE:` footer at a minor. api-keys shipped a breaking schema
+    change as a patch because of it.
+    """
+
+    SUBJECTS_BY_BREAKING = {
+        "feat(api-keys)!: add account-aware storage": True,
+        "feat!: drop v1 endpoints": True,
+        "fix(nv-boot)!: rename property": True,
+        "feat(api-keys): add account-aware storage": False,
+        "fix: handle empty list": False,
+        "docs: fix links": False,
+    }
+
+    def setUp(self):
+        self.github_release = load_github_release()
+
+    def plugin_options(self, name):
+        service_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, service_dir, ignore_errors=True)
+        self.github_release.write_semantic_release_files(
+            service_dir,
+            "api-keys",
+            "src/control-plane-services/api-keys/v${version}",
+            publish=False,
+            draft=False,
+        )
+        config = json.loads((service_dir / ".releaserc.json").read_text())
+        for plugin in config["plugins"]:
+            if isinstance(plugin, list) and plugin[0] == name:
+                return plugin[1]
+        self.fail(f"{name} is not configured")
+
+    def test_breaking_rule_releases_a_major(self):
+        rules = self.plugin_options("@semantic-release/commit-analyzer")["releaseRules"]
+        self.assertIn({"breaking": True, "release": "major"}, rules)
+
+    def test_analyzer_and_notes_parse_the_breaking_marker(self):
+        for name in ("@semantic-release/commit-analyzer", "@semantic-release/release-notes-generator"):
+            self.assertEqual(
+                self.plugin_options(name)["parserOpts"], self.github_release.COMMIT_PARSER_OPTS, name
+            )
+
+    def test_header_pattern_parses_subjects_with_and_without_the_marker(self):
+        header = re.compile(self.github_release.COMMIT_PARSER_OPTS["headerPattern"])
+        for subject in self.SUBJECTS_BY_BREAKING:
+            match = header.match(subject)
+            self.assertIsNotNone(match, subject)
+            self.assertNotIn("!", match.group(1), subject)
+
+    def test_breaking_header_pattern_matches_only_the_marker(self):
+        breaking = re.compile(self.github_release.COMMIT_PARSER_OPTS["breakingHeaderPattern"])
+        for subject, is_breaking in self.SUBJECTS_BY_BREAKING.items():
+            self.assertEqual(bool(breaking.match(subject)), is_breaking, subject)
+
+    def test_release_level_agrees_for_owned_paths(self):
+        for subject, is_breaking in self.SUBJECTS_BY_BREAKING.items():
+            if is_breaking:
+                self.assertEqual(self.github_release.release_level(subject), "major", subject)
+
+
+class ReleaseLevelParityTest(unittest.TestCase):
+    """release_level must return what semantic-release returns for the same commit.
+
+    Expected values were recorded from @semantic-release/commit-analyzer 8.0.1
+    and conventional-commits-parser 3.2.4, run with the plugin options
+    write_semantic_release_files generates. When either package or the parser
+    options change, record the expectations again from the real analyzer.
+    """
+
+    CASES = [
+        ("feat: a", "", "minor"),
+        ("feat(x): a", "", "minor"),
+        ("feat(x)!: a", "", "major"),
+        ("feat!: a", "", "major"),
+        ("Feat: a", "", None),
+        ("FEAT(x): a", "", "minor"),
+        ("fix: a", "", "patch"),
+        ("perf: a", "", "patch"),
+        ("docs: a", "", None),
+        ("chore: a", "", None),
+        ("refactor!: a", "", "major"),
+        ("feat:a", "", None),
+        ("feat(x):a", "", None),
+        ("feat: ", "", "minor"),
+        ("feat:", "", None),
+        ("feat(a(b)): c", "", "minor"),
+        ("feat(a)(b): c", "", "minor"),
+        ("feat_2: a", "", None),
+        ("feat2: a", "", None),
+        (": a", "", None),
+        ("(x): a", "", None),
+        ("feat (x): a", "", None),
+        ("feat(x) : a", "", None),
+        ("feat(x)!!: a", "", None),
+        ("Revert \"feat: a\"", "This reverts commit abc123.", "patch"),
+        ("Merge branch 'main' into x", "", None),
+        ("Remove legacy storage", "", None),
+        ("Remove legacy storage", "BREAKING-CHANGE: x", "major"),
+        ("feat: a", "  BREAKING CHANGE: x", "major"),
+        ("feat: a", "* BREAKING CHANGE: x", "major"),
+        ("feat: a", "| BREAKING CHANGE: x", "major"),
+        ("feat: a", "breaking change: x", "major"),
+        ("feat: a", "Breaking change to the API", "major"),
+        ("feat: a", "BREAKING CHANGES: x", "minor"),
+        ("feat: a", "BREAKING CHANGE", "minor"),
+        ("feat: a", "BREAKING CHANGE:", "major"),
+        ("feat: a", "No BREAKING CHANGE: here", "minor"),
+        ("docs: a", "BREAKING CHANGE: x", "major"),
+        ("chore(x): a", "BREAKING-CHANGE: x", "major"),
+        ("fix: a", "Signed-off-by: A <a@b>", "patch"),
+        ("feat(api-keys)!: add (multi-tenant M0) (#3846)", "Signed-off-by: A <a@b>", "major"),
+        ("fix(nv-boot)!: x (#1)", "", "major"),
+        ("feat: a", "DATABASE CHANGE: y", "minor"),
+        ("FEAT: a", "", "minor"),
+        ("FIX(x): a", "", "patch"),
+        ("fEAT: a", "", None),
+        ("Fix: a", "", None),
+        ("Revert \"fix: a\"", "This reverts commit abc123.", "patch"),
+        ("revert: feat: a", "This reverts commit abc123.", "patch"),
+        ("Revert \"feat!: a\"", "This reverts commit abc123.\n\nBREAKING CHANGE: x", "major"),
+        ("Revert \"feat: a\"", "", None),
+        ("fix\u00e9: a", "", None),
+        ("feat(\u00e9): a", "", "minor"),
+        ("perf(x)!: a", "", "major"),
+        ("chore: a", "Breaking-Change: x", "major"),
+        ("feat: a", "\tbreaking change x", "major"),
+        ("feat: a", "foo\n\n  * BREAKING CHANGE: nested", "major"),
+        ("Revert \"docs: a\"", "This reverts commit abc.", "patch"),
+    ]
+
+    def test_matches_semantic_release(self):
+        github_release = load_github_release()
+        for subject, body, expected in self.CASES:
+            self.assertEqual(github_release.release_level(subject, body), expected, (subject, body))
 
 
 if __name__ == "__main__":

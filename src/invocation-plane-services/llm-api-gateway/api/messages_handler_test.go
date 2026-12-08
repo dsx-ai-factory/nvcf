@@ -437,6 +437,46 @@ func TestMessagesClaudeSessionStableAcrossTurns(t *testing.T) {
 	require.Equal(t, <-keys, <-keys)
 }
 
+func TestMessagesClaudeSessionKeepsAffinityKeyOnReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		claudeSessionID string // turn 1; "" lets the gateway return a payload ID
+		replayHeader    string
+	}{
+		{"derived-shaped", "mt:v1:payload:" + strings.Repeat("a", 64), HeaderMultiTurnSessionID},
+		{"outer spaces", " claude-session ", HeaderMultiTurnSessionID},
+		{"generated ID replayed as claude-code header", "", "x-claude-code-session-id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := make(chan string, 2)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				keys <- r.Header.Get("X-Cache-Affinity-Key")
+				io.WriteString(w, `{"usage":{"input_tokens":0,"output_tokens":0}}`)
+			}))
+			defer backend.Close()
+			e, _ := messagesTestAPI(t, backend.URL, config.Default(), nil, nil)
+
+			first := messagesHTTPRequest(messagesTestBody)
+			first.Header.Del(HeaderMultiTurnSessionID)
+			if tc.claudeSessionID != "" {
+				first.Header.Set("x-claude-code-session-id", tc.claudeSessionID)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, first)
+			require.Equal(t, 200, rec.Code)
+
+			// HTTP drops outer whitespace from the returned header.
+			second := messagesHTTPRequest(strings.Replace(messagesTestBody, `"Hello"`, `"follow-up"`, 1))
+			second.Header.Del(HeaderMultiTurnSessionID)
+			second.Header.Set(tc.replayHeader, strings.TrimSpace(rec.Header().Get(HeaderMultiTurnSessionID)))
+			rec = httptest.NewRecorder()
+			e.ServeHTTP(rec, second)
+			require.Equal(t, 200, rec.Code)
+			require.Equal(t, <-keys, <-keys)
+		})
+	}
+}
+
 func TestMessagesNativeGatewayErrors(t *testing.T) {
 	e, _ := messagesTestAPI(t, "http://127.0.0.1:1", config.Default(), nil, nil)
 	rec := httptest.NewRecorder()

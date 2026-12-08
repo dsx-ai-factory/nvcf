@@ -53,6 +53,7 @@ The NVCF GRPC Proxy runs the following endpoints:
 - HTTP/3 CONNECT endpoint: `http://localhost:10084/v1/proxy`
 - HTTP/1 CONNECT endpoint: `http://localhost:10086/v1/proxy` (configurable)
 - HTTP/1-2 forwarder: `http://localhost:10081`
+- Liveness probe: `http://localhost:10082/livez`, which fails only when a NATS connection is closed
 
 Its primary purpose is to forward GRPC requests over QUIC/TCP channels established via the CONNECT proxy endpoints.
 

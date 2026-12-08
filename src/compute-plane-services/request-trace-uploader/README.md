@@ -67,14 +67,23 @@ volume, so every step survives a restart.
    looked at.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
-   never submitted again under that id. A job still pending, or whose status
-   cannot be read or is not one the core knows, past the max job age is kept
-   as stranded and polled less often; a job the backend has no record of is
-   kept as stranded at once. A job that failed in a way that may still have
-   landed (class `uncertain`, such as an upload the destination could not
-   confirm) has its work sent again once as a new job, counted in
-   `submits_ambiguous` as a possible duplicate; a second such failure is
-   kept as stranded. A status the core does not know is counted in
+   never submitted again under that id. A job whose status cannot be read or
+   is not one the core knows, or that is still pending while the pending job
+   limit is off, past the max job age, is kept as stranded and polled less
+   often; a job the backend has no record of is kept as stranded
+   at once. A job that failed in a way that may still have landed (class
+   `uncertain`, such as an upload the destination could not confirm), or
+   that stayed pending past the pending job limit, has its work sent again
+   once as a new job, counted in `submits_ambiguous` as a possible
+   duplicate. Work sent again this way goes in a job of its own, so a second
+   such failure strands only that work, never a segment sent for the first
+   time with it. Resends are counted per destination, so a resend to one
+   destination never counts against the segment's other destinations. A
+   resend that an older version counted, which kept one count per segment,
+   names no destination and counts against every destination: after an
+   upgrade, a segment sent again to one destination is stranded, not sent
+   again, when a job for another destination fails this way, and an
+   operator can release it. A status the core does not know is counted in
    `job_status_unknown` and polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
@@ -83,11 +92,25 @@ volume, so every step survives a restart.
    restart under a backend that exports, that source is prepared and sent
    again. A cleanup round reads the spool's highest index once per segment
    family, not once per deletion.
-7. Shutdown: on SIGTERM the uploader lets work in progress finish, scans
-   the spool one last time so a segment that closed after the last scan is
-   not left behind, submits what is prepared, polls once more, and releases
-   the spool, all within the drain timeout. What is left stays in
-   the journal for the next start.
+7. Shutdown: on SIGTERM the uploader turns not ready and lets work in
+   progress finish. The frontend keeps serving, and writing segments, for a
+   while after the pod starts to stop, so the uploader keeps reading and
+   submitting each segment that closes, and sending again what is due,
+   every second, until the minimum wait has passed since SIGTERM and the
+   active segments have not changed for the quiet window. A pause in
+   traffic during the minimum wait does not end it. Polling and the spool
+   check keep their intervals meanwhile. It stops waiting one quiet window
+   before the drain timeout, stops any submit or poll still running then,
+   and starts no new scan after it, keeping that time for the final pass. The final pass scans the
+   spool one last time, submits what is prepared and what is due again,
+   polls once more, and releases the spool, all within the drain timeout.
+   An extension's listener stops taking requests at SIGTERM. It stops, and
+   its last spool flush runs, while the uploader waits for the spool to go
+   quiet, and before the final pass, so the final pass reads what it
+   wrote. The final pass waits for that flush, so a slow flush takes from
+   its time. What is left stays in the journal for the next start. The log line `drain stopped waiting for the spool to go quiet`
+   says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
+   in progress used up the drain timeout.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
    or upload never delays it, the uploader measures the spool, updates the
    spool gauges, and deletes quarantine entries older than 7 days, then the
@@ -99,7 +122,13 @@ volume, so every step survives a restart.
    the next pass, so no segment is deleted while one is being prepared. The
    eviction policy deletes data until the spool is down to the low watermark
    (75% by default): by default quarantine first, then the oldest closed
-   segments that are in no batch. Between the two watermarks nothing is
+   segments that are in no batch. A segment that every other destination
+   confirmed while one destination is held, or since its hold ended with
+   no job in it confirmed, is a candidate too: that destination stops
+   retrying it without a confirmation, and only that destination can miss it.
+   On a backend that is safe to resubmit to, a submit whose outcome was
+   uncertain is only retried, so that destination may already have the
+   segment. Between the two watermarks nothing is
    deleted, so deletion is a backstop for a nearly full spool. A segment in
    a batch that may have been sent, and the active segment, are never
    deleted. Preparing pauses while the spool is above the high watermark,
@@ -108,7 +137,8 @@ volume, so every step survives a restart.
    for a batch; prepared work is still sent. Segments being prepared count
    toward free space. While full batches are sent during a backlog, intake
    waits at that bound for the next batch instead of stopping. Every
-   deletion is counted in `segments_evicted` or `quarantine_evicted`.
+   deletion is counted in `segments_evicted`, `quarantine_evicted` or
+   `segments_given_up`.
    On a small spool the free-space floor is lower: at most half of what
    the high watermark leaves free, 7.5% of the spool at the default 85%, so
    a spool that relief brings back down can prepare again. Below about
@@ -133,7 +163,16 @@ volume, so every step survives a restart.
 
 Faults follow `internal/retry`: auth failures and outages hold every submit
 without moving a segment; a segment fault quarantines that segment after a
-batch is split to find it. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
+batch is split to find it. A call the uploader stopped itself, such as a
+create the shutdown drain cut off, follows the configured retry or
+retention policy but never counts toward a segment's quarantine. With several destinations, each one correlates
+its own faults: when only one destination fails alike on several segments,
+only that destination is held, the others keep sending, and its backlog is
+sent once it recovers; a source is deleted when every destination has
+confirmed it. If the spool fills before then, the held destination gives
+up its oldest segments that the others confirmed, so the others keep
+sending for the whole outage. When every destination is held, or the fault is auth or names
+the whole backend, every submit is held. After `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`
 segments are quarantined in a row, a breaker stops intake and counts
 `quarantine_tripped`. Segments already prepared are still submitted,
 polled and cleaned up. After
@@ -180,6 +219,8 @@ it is logged.
 Rate, errors and duration of the export path:
 
 - `uploads` (`status`): jobs that finished, `success` or `failure`.
+- `records_uploaded` (`dynamo_request_trace_records_uploaded_total`): records counted once per segment when all its destinations have confirmed; includes suppressed stubs and excludes dropped or unreadable lines. Diagnostic or dry-run backends count confirmations just as `uploads_total` does.
+- `segments_given_up` (`destination`): segments a held destination stopped retrying without a confirmation, to free the spool, after every other destination confirmed them; that destination may or may not have them, and their records are not counted in `records_uploaded`. Set to zero per destination at startup for a backend with several destinations.
 - `upload.duration` (`status`), seconds: one backend submit call, `success`
   when it returned a job id and no error.
 - `prepare_duration`, seconds: preparing one segment, from opening the
@@ -192,6 +233,45 @@ Rate, errors and duration of the export path:
   Dynamo v1.4.0 event type, or `unknown` for an unparseable line, an older
   release's record, or an event type this build does not know.
 
+- `open_file_age`, seconds: estimated oldest wait across nonempty active
+  files, including each configured prefix and tied highest indices. The
+  first observed modification time is retained across appends. Empty,
+  removed, replaced, truncated, or rolled files reset their observation;
+  no qualifying files reports zero. Only file metadata is inspected.
+  The gauge starts at zero and refreshes with the spool gauges, including
+  the independent 10-second spool check. Failed metadata scans preserve
+  the last value and log a warning. The existing `oldest_pending_age`
+  continues to cover closed segments only, measuring age from each file's
+  last modification time recorded at discovery, not its oldest record.
+
+  This is an estimate: on restart, an existing file's last-write time can
+  understate the age of its oldest record. Nonzero size can include gzip
+  headers or a partial record. Truncation followed by regrowth between
+  checks can be missed. No record timestamp is read.
+
+  Add an `Oldest open-file age (estimate)` seconds panel beside closed
+  pending age. With conventional Prometheus translation, use
+  `max by (backend, pod) (dynamo_request_trace_open_file_age_seconds)`
+  with the dashboard's workload filters. Use max across pods, never sum.
+  An example alert for a segment that stays open too long is greater than
+  900 seconds for 5 minutes; tune it to the expected rollover interval.
+  On rollover, `open_file_age` moves to the new active file, while
+  `oldest_pending_age` measures the closed file from its last modification
+  time. A final append before rollover can make both gauges fall while old
+  records still wait, so this alert does not bound record delivery time.
+  OTLP names the gauge
+  `dynamo.request_trace.open_file_age` with unit `s`; collector naming can
+  vary. Missing telemetry needs a separate alert. This signal observes
+  waiting data and does not upload the active file.
+
+- `oldest_job_age` (`status`), seconds: the age, from its submit, of the
+  oldest job with an id: `submitted` for a job still waiting for an
+  outcome, `stranded` for a job kept for an operator. Each is zero when
+  there is none, and both are set from the first poll at startup. A
+  `submitted` age well past the pending job limit, or any `stranded` age,
+  names a stuck job that `oldest_pending_age` shows only as rising. A
+  stranded job's failed status is not counted again in `uploads` on each
+  poll.
 - `uptime`, seconds: time since the uploader became ready, refreshed on the
   spool check interval. It is absent while startup has not succeeded.
 - `startup_failures` (`reason`): startup attempts that failed and will be
@@ -207,9 +287,26 @@ Rate, errors and duration of the export path:
   the transport the core hands it (see Traces), by the operation the
   backend names and the status class (`2xx` to `5xx`, or `error` when no
   response came back).
+- `segments_held`: prepares stopped because a linked module's media
+  decision was not ready. The segment stays unread and is prepared again on
+  a later pass; the drain decides without holding. Always zero without an
+  extension.
+- `extra_listener_failures`: times an extension's second HTTP listener
+  could not serve. The uploader keeps running without it.
+- `extra_listener_requests` (`status`) and
+  `extra_listener_request.duration` (`status`), seconds: each request on an
+  extension's second listener by status class (`1xx` to `5xx`, or `error`
+  when the handler panicked, or returned without writing anything once the
+  listener's part of the drain timeout ran out and it began closing its
+  connections), including the `503` a request gets until the uploader
+  holds the spool, while it cannot start, and after SIGTERM until the
+  listener closes. A request whose handler takes over the connection
+  before sending a status, and then returns without a panic, is not
+  counted.
 
-`prepare_duration` and `backend_call.duration` buckets run from 5 ms to 1
-hour; the other durations run from 50 ms to 24 hours. Metrics are pushed
+`prepare_duration`, `backend_call.duration` and
+`extra_listener_request.duration` buckets run from 5 ms to 1 hour; the
+other durations run from 50 ms to 24 hours. Metrics are pushed
 every 60 seconds and once more after the shutdown drain. A failed export
 never blocks an upload or changes readiness.
 
@@ -262,8 +359,42 @@ the function it receives, naming the operation, such as `submit` or
 span, a child of the step that made it, carries the W3C trace context, and
 is counted in `backend_calls` and `backend_call.duration`. The `objectstore`
 backend routes every store call through it, as operation `upload`, keeping
-its redirect check and TLS settings. Batch and queue sizes are fixed, so an
-`OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
+its redirect check and TLS settings. Each request on an extension's
+listener is a `request-trace-uploader.extension_request` server span, a
+child of the sender's W3C trace context, which the handler's request
+context carries; its `status` is the class `extra_listener_requests` uses,
+with the error status for `5xx` and `error`. It keeps only the sender's
+trace and parent ids, not its `tracestate`, and records no panic text. Batch and queue sizes are
+fixed, so an `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
+
+## Stranded jobs
+
+A stranded job is kept with its segments and polled less often; the
+uploader never sends its work again by itself. Three things show one: a
+WARN line with the whole batch id (the journal file name under
+`batches/`), a rise in `jobs_stranded`, and a nonzero
+`oldest_job_age{status="stranded"}`.
+
+To send a stranded batch's work once more, run the `release-stranded`
+command of the uploader binary in the uploader container. It reads the
+container's configuration, writes a request into the state directory, and
+returns; the running uploader applies it at its next poll, logs each batch
+it releases, and removes the request:
+
+```sh
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded <batch-id>...
+kubectl exec <pod> -c <uploader container> -- /usr/bin/request-trace-uploader release-stranded --all
+```
+
+Use the entrypoint of the image you run. The image built from `cmd/` in
+this module places the binary at `/request-trace-uploader`. Each released
+batch is counted in `submits_ambiguous`, and its segments are sent alone.
+Release only a batch whose records are known not to have landed, or accept
+the duplicates: a stranded job may have landed, and a job that was still
+pending may land later. A batch that is not stranded, such as one already
+released, is left as it is, so repeating a request is safe. A request for
+all stranded batches is fixed to the batches stranded when the uploader
+first applies it, so a batch stranded later is never released by it.
 
 ## Shutdown
 
@@ -281,6 +412,81 @@ links only the backends it imports. This binary links `debug` and
 `objectstore`. A distribution that needs another backend imports it in its own
 `main`, starts through `runner`, and reuses the `config`, `backend`, `format`,
 `telemetry`, `telemetry/otlp`, and `service` packages from this module.
+
+A distribution can also add a `service.Extension` with
+`runner.WithExtension`, built on every startup attempt with a context that
+ends when that attempt returns, after its drain. A stop request does not
+end that context, so the build must return promptly and not wait on it,
+as a backend's construction does. This binary adds none. An extension can
+set any of:
+
+- `Media`: a `transform.MediaConfig` whose decider decides each record that
+  suppression leaves whole. Media whose exact digest the decision covers,
+  in an allowed modality, stays inline; audio and video never do. The rest
+  is redacted with a reason. A record with kept media has its own size
+  limit, and a longer one is written with all media redacted, as is one
+  that an extension's attachment takes past the row limit. A decision
+  that is not ready holds its segment (see `segments_held`). A decision's
+  `Done` runs after the journal records the segment as prepared or empty,
+  once per recorded preparation. A segment whose source is still there can
+  be prepared again later, as after a settings or backend change before it
+  was sent, and `Done` runs again then; an effect that must happen once
+  keys on an id from the record, such as the request id.
+- `Addr` and `Handler`: a second HTTP listener. Its handler is reached
+  only while the uploader holds the spool and is not stopping: a request
+  that arrives before the spool is open, while it cannot be opened, or
+  after SIGTERM gets `503`, and the listener closes soon after SIGTERM. So
+  with `Spool` set, a flush follows every request the handler takes. On a
+  normal start that wait is milliseconds; it is longer while another
+  uploader holds the spool lock. At SIGTERM, requests in flight get
+  the first half of the drain timeout, or up to the drain wait's cutoff
+  one quiet window before the drain timeout when that is sooner, while
+  work in progress finishes and the drain waits for the spool to go quiet
+  apart from them; one still running then is cut off and must return
+  promptly: it gets up to a second, less when little of the listener's
+  half is left, and what it adds after that is not flushed. A handler
+  that took its connection over is waited for too, within that half. The
+  final spool flush follows, before the final pass's intake, without
+  waiting for a backend call in progress or for the spool to go quiet. A
+  handler that panics has its connection closed, unless it took the connection over; the uploader logs only the
+  panic's type (its kind for a type with no name), never its value or a
+  stack trace, and logs nothing for `http.ErrAbortHandler`. A `2xx` means a flush will run, not that the
+  data is on disk: a crash before the next flush, or a flush that fails,
+  can lose it.
+- `UngatedPaths`: request paths on that listener, matched exactly, served
+  apart from the rules above, for a callback that must stay reachable
+  while the uploader starts and drains. A request on one reaches the
+  handler from the start of the run until it returns, whether or not the
+  spool is held or SIGTERM has come, and is not waited for before the
+  final flush. One still running at the end is cut off within what is
+  left of the drain timeout, so the pod's grace period still covers the
+  drain timeout plus 5 seconds. Nothing flushes what such a handler takes,
+  so it must not write to the spool. Its requests are counted and traced
+  as the others are. With ungated paths, a request on another path that
+  is still running at the listener's deadline has its connection closed,
+  as when the listener closes. Each path starts with `/` and appears once.
+- `Spool` and `SidePrefixes`: side files written to the spool, swept once
+  after the spool lock is held and flushed on their own interval and once
+  at shutdown. A periodic flush still running when the listener stops is
+  cut off, so the last flush keeps its time; a task should keep what a
+  cut-off flush did not write. A task that implements
+  `service.FinalFlusher` gets `FinalFlush` in place of that last flush,
+  and nothing after it, so it knows no flush follows. What it still holds
+  then, such as after a failed final write, or takes later from a handler
+  that outlived the listener, is not written, and the task should count
+  it in its own metric. A count the task makes before `FinalFlush`
+  returns comes before the final metrics export. A count for a record that arrives
+  later is best effort: that handler can outlive `Run`, so its count can
+  miss the final export, or never be made if the process exits first. A
+  failed sweep or flush is logged by the
+  error's type and any system error it wraps, never its text. Each side
+  prefix is a family of complete files, shipped and evicted like closed
+  segments.
+
+`runner.WithSettings` declares the setting names an extension reads, so
+strict loading accepts them, and `telemetry.Register` adds its metric
+instruments before the catalog is first read, within the same label rules
+and 64 series per instrument.
 
 ## Configuration
 
@@ -314,10 +520,32 @@ Optional, with defaults:
 - `REQUEST_TRACE_UPLOADER_DRAIN_TIMEOUT`: shutdown drain after SIGTERM;
   default `60s`, `0s` for none, at most `1h`. Set it to fit the pod's grace
   period.
+- `REQUEST_TRACE_UPLOADER_DRAIN_QUIET`: how long the active segments must
+  stay unchanged during the shutdown drain before the final pass; default
+  `10s`, or half the drain timeout when that is shorter. A value that is set
+  must be `0s`, which runs the final pass at once, or shorter than the drain
+  timeout.
+- `REQUEST_TRACE_UPLOADER_DRAIN_MIN_WAIT`: how long after SIGTERM the
+  shutdown drain keeps taking segments before a quiet spool may end it;
+  default `0s`. Set it to how long the frontend keeps writing after the pod
+  starts to stop, such as its preStop delay plus its graceful shutdown
+  window. A value above `0s` needs the quiet window above `0s`, and the
+  minimum wait plus the quiet window must fit within the drain timeout, or
+  startup fails.
 - `REQUEST_TRACE_UPLOADER_MAX_JOB_AGE`: how long a job that has an id may
-  stay unresolved, still pending or with a status that cannot be read or is
-  unknown, before it is reported stranded; default `6h`, from `1m` to `168h`. A
-  stranded job is kept and polled less often.
+  stay unresolved, with a status that cannot be read or is unknown, before
+  it is reported stranded; default `6h`, from `1m` to `168h`. A stranded job
+  is kept and polled less often. A job still pending reaches the pending job
+  limit first and is handled there; only with that limit off is a pending
+  job stranded at the max job age.
+- `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
+  before it is treated as a job that may have landed: its work is sent again
+  once as a new job, counted in `submits_ambiguous`, and a job whose work was
+  already sent again once is stranded instead. Default `30m`; `0s` turns it
+  off; otherwise from `1m` to `168h` and below the max job age, or startup
+  fails. Unset with a max job age of `30m` or less, it is off. With the limit
+  on, the max job age strands only jobs whose status cannot be read or is
+  unknown. A job that was only slow and lands after the limit is a duplicate.
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_TRIP`: how many segments quarantined
   in a row stop intake; default `5`, from `1` to `1000`
 - `REQUEST_TRACE_UPLOADER_QUARANTINE_RESUME`: how long intake stays stopped

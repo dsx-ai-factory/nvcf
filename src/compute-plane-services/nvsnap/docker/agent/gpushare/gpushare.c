@@ -66,23 +66,33 @@ static void logf_(const char *fmt, ...)
 
 /* ── Real symbols ─────────────────────────────────────────────────────── */
 
-static void *(*real_dlsym)(void *, const char *);
+typedef void *(*dlsym_fn)(void *, const char *);
+static dlsym_fn real_dlsym_fn;
 
-static void init_real_dlsym(void)
+/* glibc's dlsym (ours is exported over it), read atomically by every
+ * caller. No lock and no pthread_once: a caller that waited on another
+ * thread's lookup could deadlock, since dlvsym takes the loader lock, which
+ * a constructor calling our dlsym already holds. Racing first callers each
+ * look it up and store the same address. Each attempt goes to a local and
+ * only the one found is stored, so no caller ever gets a NULL that a later
+ * attempt replaces (glibc before 2.34 has no GLIBC_2.34 dlsym). */
+static dlsym_fn real_dlsym(void)
 {
-    real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-    if (!real_dlsym) real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");  /* x86_64 */
-    if (!real_dlsym) real_dlsym = dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");   /* aarch64 */
+    dlsym_fn f = __atomic_load_n(&real_dlsym_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (!f) f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");  /* x86_64 */
+    if (!f) f = (dlsym_fn)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");   /* aarch64 */
+    if (f) __atomic_store_n(&real_dlsym_fn, f, __ATOMIC_RELEASE);
+    return f;
 }
 
 static void *cuda_sym(const char *name)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
     static void *lib;
-    pthread_once(&once, init_real_dlsym);
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (!lib) lib = dlopen("libcuda.so.1", RTLD_LAZY);
-    return lib ? real_dlsym(lib, name) : NULL;
+    return lib ? real_dlsym()(lib, name) : NULL;
 }
 
 #define STR_(x) #x
@@ -172,9 +182,7 @@ int ioctl(int fd, unsigned long req, ...)
     va_end(ap);
     if (fd == -1 && import_ev >= 0 && ((req >> 8) & 0xff) == 'F') fd = import_ev;
     if (!real_ioctl) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, init_real_dlsym);
-        real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym(RTLD_NEXT, "ioctl");
+        real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym()(RTLD_NEXT, "ioctl");
     }
     int r = real_ioctl(fd, req, arg);
     if (r || !arg) return r;
@@ -240,9 +248,7 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
 {
     static int (*real)(struct pollfd *, nfds_t, int);
     if (!real) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, init_real_dlsym);
-        real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym(RTLD_NEXT, "poll");
+        real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym()(RTLD_NEXT, "poll");
     }
     int s = stand_in(fds, n), r = real(fds, n, timeout);
     if (s) fds[0].fd = -1;
@@ -253,9 +259,7 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
 {
     static int (*real)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
     if (!real) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, init_real_dlsym);
-        real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym(RTLD_NEXT, "ppoll");
+        real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym()(RTLD_NEXT, "ppoll");
     }
     int s = stand_in(fds, n), r = real(fds, n, ts, mask);
     if (s) fds[0].fd = -1;
@@ -356,8 +360,9 @@ struct lmap {
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
  * holds for a driver handle (see "Handle values"); ret: one from
- * cuMemRetainAllocationHandle, so the app may hold the driver's value too. */
-struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; };
+ * cuMemRetainAllocationHandle, so the app may hold the driver's value too.
+ * loaded: cur_h is already a handle of this "load" (see xdrop_load_all). */
+struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
 
 /* An fd this process exported (dup kept until "release", to identify it).
  * id 0: the handle h was not mapped yet; w_map assigns the id (NCCL exports
@@ -389,6 +394,11 @@ VEC(struct imp, imps);
 VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
+/* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
+ * across unmap and remap: references are not counted, so one stays marked
+ * until cuMemCreate hands out its value for a new allocation (see
+ * xd_eligible). */
+VEC(CUmemGenericAllocationHandle, retained);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -443,15 +453,18 @@ struct mcbind {
     int memh_released;                   /* app released memh: retain from ucva */
     CUdeviceptr ucva;
     int unbound;
+    int loaded;                          /* memh is already a handle of this "load" (see xdrop_load_all) */
 };
 VEC(struct mcobj, mcs);
 VEC(struct mcbind, mcbinds);
 VEC(struct map, mcmaps);  /* .imp: index into mcs */
-/* An allocation the app created and shares (cuMemCreate + export): the
- * driver checkpoint saves it otherwise, and on driver 610 it fails with
- * OUT_OF_MEMORY on some (a 512 MiB FlashInfer MNNVL workspace in a
- * multi-node vLLM worker). "release" saves it like a valloc and frees it;
- * "load" creates it again at the same VA with the same access. Host
+/* An allocation the app created (cuMemCreate + cuMemMap), shared or not:
+ * the driver checkpoint saves it otherwise, into the process's host
+ * memory (TensorRT-LLM's KV cache manager v2 maps its whole KV cache this
+ * way: tens of GB per rank), and on driver 610 it fails with
+ * OUT_OF_MEMORY on some shared ones (a 512 MiB FlashInfer MNNVL workspace
+ * in a multi-node vLLM worker). "release" saves it like a valloc and frees
+ * it; "load" creates it again at the same VA with the same access. Host
  * memory shared this way (NCCL's SHM transport, between GPUs without P2P)
  * too: the driver checkpoints it but cannot restore it (UNKNOWN). */
 struct xdrop {
@@ -1299,24 +1312,22 @@ static void ibv_unfence(void)
 static int ibv_devices(void)
 {
     if (!ibv.count) {
-        static pthread_once_t once = PTHREAD_ONCE_INIT;
-        pthread_once(&once, init_real_dlsym);  /* a pause can come first */
         void *h = dlopen("libnvsnap_ibv.so", RTLD_NOW | RTLD_NOLOAD);
         if (!h) return 0;
-        *(void **)&ibv.fence = real_dlsym(h, "nvsnap_ibv_fence");
-        *(void **)&ibv.suspend = real_dlsym(h, "nvsnap_ibv_suspend");
-        *(void **)&ibv.restore = real_dlsym(h, "nvsnap_ibv_restore");
-        *(void **)&ibv.map = real_dlsym(h, "nvsnap_ibv_map");
-        *(void **)&ibv.connect = real_dlsym(h, "nvsnap_ibv_connect");
-        *(void **)&ibv.open = real_dlsym(h, "nvsnap_ibv_open");
+        *(void **)&ibv.fence = real_dlsym()(h, "nvsnap_ibv_fence");
+        *(void **)&ibv.suspend = real_dlsym()(h, "nvsnap_ibv_suspend");
+        *(void **)&ibv.restore = real_dlsym()(h, "nvsnap_ibv_restore");
+        *(void **)&ibv.map = real_dlsym()(h, "nvsnap_ibv_map");
+        *(void **)&ibv.connect = real_dlsym()(h, "nvsnap_ibv_connect");
+        *(void **)&ibv.open = real_dlsym()(h, "nvsnap_ibv_open");
         if (!ibv.fence || !ibv.suspend || !ibv.restore || !ibv.map || !ibv.connect || !ibv.open) return 0;
         /* Optional: without it, the pause checks count NCCL's files too. */
-        *(void **)&ibv.fds = real_dlsym(h, "nvsnap_ibv_fds");
+        *(void **)&ibv.fds = real_dlsym()(h, "nvsnap_ibv_fds");
         /* Optional: without it, a refused release is not known to have
          * come after the fence (an older library reopens NCCL's calls). */
-        *(void **)&ibv.doomed = real_dlsym(h, "nvsnap_ibv_doomed");
-        *(void **)&ibv.doom_if_fenced = real_dlsym(h, "nvsnap_ibv_doom_if_fenced");
-        *(void **)&ibv.count = real_dlsym(h, "nvsnap_ibv_count");
+        *(void **)&ibv.doomed = real_dlsym()(h, "nvsnap_ibv_doomed");
+        *(void **)&ibv.doom_if_fenced = real_dlsym()(h, "nvsnap_ibv_doom_if_fenced");
+        *(void **)&ibv.count = real_dlsym()(h, "nvsnap_ibv_count");
         if (!ibv.count) return 0;
     }
     return ibv.count();
@@ -1668,12 +1679,14 @@ static void do_release(char *reply, size_t n, const char *args)
     int nx = 0;
     size_t nxb = 0;
     if (r == CUDA_SUCCESS) {
-        what = "save shared allocation";
+        what = "save app allocation";
         r = xdrop_save_all(&nx, &nxb);
         nb += nxb;
     }
-    if (nx) logf_("release: saved and freed %d shared allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
+    if (nx) logf_("release: saved and freed %d allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
     for (int i = 0; i < n_lmaps; i++) lmaps[i].fresh = 0;  /* pre-checkpoint from now on */
+    for (int i = 0; i < n_swaps; i++) swaps[i].loaded = 0;
+    for (int i = 0; i < n_mcbinds; i++) mcbinds[i].loaded = 0;
     if (r == CUDA_SUCCESS) what = "write chunk list";
     if (chunk_list) {  /* durable before the checkpoint is reported done */
         if (fclose(chunk_list) != 0 && r == CUDA_SUCCESS) r = CUDA_ERROR_FILE_NOT_FOUND;
@@ -2170,11 +2183,11 @@ static CUresult replace_alloc(int k)
     CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &p, old);
     if (r != CUDA_SUCCESS) return r;
     if (l->off || p.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
-    CUmemAccessDesc a[MAX_DEV], own = { { CU_MEM_LOCATION_TYPE_DEVICE, p.location.id }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a[MAX_DEV], own = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = p.location.id }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     int na = 0, ndev = 0;
     CU(cuDeviceGetCount, &ndev);
     for (int d = 0; d < ndev && d < MAX_DEV; d++) {
-        CUmemLocation loc = { CU_MEM_LOCATION_TYPE_DEVICE, d };
+        CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
         unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
         if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
             a[na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };
@@ -2215,7 +2228,7 @@ static CUresult replace_alloc(int k)
     int held = 0;
     for (int j = 0; j < n_swaps; j++)
         if (swaps[j].cur_h == old) { swaps[j].cur_h = nh; held |= !swaps[j].ret; }
-    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0 }));
+    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0, 1 }));  /* nh is new: not translated again */
 out:
     pop_ctx(dev);
     return r;
@@ -3090,9 +3103,8 @@ static void *ucx_sym(const char *stem, const char *name)
 {
     struct ucx_find f = { stem, "" };
     void *h, *p;
-    if (!real_dlsym) init_real_dlsym();
     if (!dl_iterate_phdr(ucx_find_cb, &f) || !(h = dlopen(f.path, RTLD_LAZY | RTLD_NOLOAD))) return NULL;
-    p = real_dlsym(h, name);
+    p = real_dlsym()(h, name);
     dlclose(h);
     return p;
 }
@@ -3387,6 +3399,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         }
     }
     pthread_mutex_unlock(&mu);
+    if (r == CUDA_SUCCESS && i < 0 && m < 0) start_ctl();  /* "release" must save it (xdrop) */
     return r;
 }
 
@@ -3490,8 +3503,13 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
+    int k = 0;
+    while (k < n_retained && retained[k] != *h) k++;
+    if (k == n_retained) PUSH(retained, *h);
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1 }));
+    /* Retained between a partial load and its retry: *h is already this
+     * load's (see xdrop_load_all), not to be translated again. */
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -3536,7 +3554,7 @@ static __typeof__(&cuIpcCloseMemHandle) r_ipc_close;
 
 static CUmemAccessDesc rw_on(CUdevice dev)
 {
-    CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     return a;
 }
 
@@ -3558,7 +3576,7 @@ static int valloc_access(CUdevice dev, CUmemAccessDesc *a)
 static CUmemAllocationProp valloc_prop(CUdevice dev)
 {
     CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-        .location = { CU_MEM_LOCATION_TYPE_DEVICE, dev },
+        .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev },
         .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
     return p;
 }
@@ -3810,15 +3828,18 @@ static CUresult valloc_save(struct valloc *v)
         if (!(v->save = malloc(v->size))) return CUDA_ERROR_OUT_OF_MEMORY;
         r = CU(cuMemcpyDtoH_v2, v->save, v->va, v->size);
     }
-    if (r == CUDA_SUCCESS) r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size);
+    int unmapped = 0;
+    if (r == CUDA_SUCCESS && (r = REAL(r_unmap, "cuMemUnmap")(v->va, v->size)) == CUDA_SUCCESS) unmapped = 1;
     if (r == CUDA_SUCCESS && v->h) r = REAL(r_release, "cuMemRelease")(v->h);
-    if (r != CUDA_SUCCESS) {
+    if (r != CUDA_SUCCESS && !unmapped) {
         free(v->save); v->save = NULL;
         free(v->chunks); v->chunks = NULL;
         return r;
     }
+    /* Unmapped: the saved contents are all there is, so keep them for
+     * "load", also when the release failed (its handle then leaks). */
     v->dropped = 1;
-    return CUDA_SUCCESS;
+    return r;
 }
 
 static CUresult valloc_load(struct valloc *v);
@@ -3869,10 +3890,15 @@ static CUresult valloc_load(struct valloc *v)
     return CUDA_SUCCESS;
 }
 
-/* ── Shared allocations of the app (see struct xdrop) ─────────────── */
+/* ── The app's own allocations (see struct xdrop) ─────────────────── */
 
-/* lmaps[k] is an allocation the app created and shares, mapped once from
- * offset 0 (mu held). */
+/* lmaps[k] is an allocation the app created, shared or not, mapped once
+ * from offset 0 (mu held); the driver maps an allocation only whole
+ * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
+ * nobody and has retained a handle of
+ * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
+ * still holds would keep the old memory past "release", and handle
+ * references are not counted here. */
 static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
@@ -3882,8 +3908,10 @@ static int xd_eligible(int k)
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return 1;
-    return 0;
+        if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
+    for (int j = 0; j < n_retained; j++)
+        if (retained[j] == l->h) return 0;
+    return 1;
 }
 
 /* "release": save and free them (mu held). */
@@ -3910,7 +3938,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         CU(cuDeviceGetCount, &ndev);
         x.sv.dev = host ? -1 : x.prop.location.id;
         for (int d = 0; d < ndev && d < MAX_DEV; d++) {
-            CUmemLocation loc = { CU_MEM_LOCATION_TYPE_DEVICE, d };
+            CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
             unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
             if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE) {
                 x.acc[x.na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };
@@ -3941,10 +3969,11 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
-        if (r != CUDA_SUCCESS) break;
-        PUSH(xdrops, x);
+        if (r != CUDA_SUCCESS && !x.sv.dropped) break;
+        PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
         *nb += x.size;
+        if (r != CUDA_SUCCESS) break;
     }
     return r;
 }
@@ -3988,7 +4017,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
-            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
+            /* Copied in with write access; read-only mappings get theirs after. */
+            CUmemAccessDesc rw[MAX_DEV + 1];
+            int ro = 0;
+            for (int a = 0; a < x->na; a++) {
+                rw[a] = x->acc[a];
+                ro |= rw[a].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                rw[a].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            }
+            if (x->na) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, rw, x->na);
             if (r == CUDA_SUCCESS) step = "copy";
             const struct valloc *v = &x->sv;
             if (r == CUDA_SUCCESS && !v->chunks && v->save) r = CU(cuMemcpyHtoD_v2, v->va, v->save, v->size);
@@ -3999,6 +4036,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 if (chunk_get(c, len) != 0) { r = CUDA_ERROR_FILE_NOT_FOUND; break; }
                 r = CU(cuMemcpyHtoD_v2, v->va + o, stage, len);
             }
+            if (r == CUDA_SUCCESS && ro) step = "cuMemSetAccess", r = REAL(r_set_access, "cuMemSetAccess")(x->va, x->size, x->acc, x->na);
         }
         pop_ctx(dev);
         if (r != CUDA_SUCCESS) {
@@ -4033,19 +4071,22 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
     int done = i;  /* xdrops[0..done) are loaded */
     /* The new allocations take the old ones' place (as in replace_alloc).
      * Old handle values are free again and a new handle may reuse one, so
-     * each reference is translated once, from its value before this load. */
+     * each reference is translated once, from its value before the load: a
+     * retry after a partial load skips what that load already moved (loaded),
+     * whose new value may equal a pending entry's old one. */
     for (int j = 0; j < n_mcbinds; j++)
-        for (int k = 0; k < done; k++)
-            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; break; }
+        for (int k = 0; !mcbinds[j].loaded && k < done; k++)
+            if (mcbinds[j].memh == xdrops[k].old) { mcbinds[j].memh = xdrops[k].nh; mcbinds[j].loaded = 1; break; }
     for (int j = 0; j < n_swaps; j++)
-        for (int k = 0; k < done; k++)
+        for (int k = 0; !swaps[j].loaded && k < done; k++)
             if (swaps[j].cur_h == xdrops[k].old) {
                 swaps[j].cur_h = xdrops[k].nh;
+                swaps[j].loaded = 1;
                 if (!swaps[j].ret && !xdrops[k].app_rel) xdrops[k].app_rel = -1;  /* the app's handle */
                 break;
             }
     for (int k = 0; k < done; k++)  /* none yet: the app's handle is the old one */
-        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0 }));
+        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0, 1 }));
     /* Keep what is not loaded yet, for a retry. */
     if (done > 0) {
         memmove(xdrops, xdrops + done, (n_xdrops - done) * sizeof(*xdrops));
@@ -4239,8 +4280,9 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
+    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0 }));
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -4735,14 +4777,186 @@ EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, c
  * and an interposer after this library wants the driver's. */
 void *dlsym(void *handle, const char *name)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, init_real_dlsym);
+    dlsym_fn next = real_dlsym();
     if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') {
-        void *real = real_dlsym(handle, name);
+        void *real = next(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
-    return real_dlsym(handle, name);
+    return next(handle, name);
+}
+
+/* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
+ * NCCL reads NCCL_IBVERBS_LIB from 2.30.7 (src/misc/ibvsymbols.cc); an
+ * older one dlopens "libibverbs.so", then "libibverbs.so.1", and its RDMA
+ * devices stay outside libnvsnap_ibv, so "quiesce" refuses the capture.
+ * With the variable naming libnvsnap_ibv.so (the webhook's
+ * webhook.gpushareIBV), NCCL's own dlopen of either name gets that
+ * library, as a newer NCCL would load it.
+ *
+ * Only NCCL's: the dlopen comes from code in an object that defines
+ * ncclGetVersion. libnvsnap_ibv exports only the verbs NCCL looks up, at
+ * the versions NCCL asks for (nvsnap_ibv.map); another user (PyTorch's
+ * TensorPipe looks up ibv_create_srq) would lose its RDMA, and the
+ * library's own dlopen of the real verbs would get itself back. Only a
+ * local load: a global one would hand its verbs to every library loaded
+ * after it (UCX). A library that links libibverbs (DT_NEEDED: UCX's
+ * libuct_ib, an NCCL net plugin) is loaded by ld.so, not by dlopen, and
+ * keeps the real verbs; its devices are its own files.
+ *
+ * Fails open: when the library cannot be loaded, the call goes on as NCCL
+ * made it, and NCCL gets the system's verbs ("quiesce" refuses, as
+ * without this). Takes no state lock (mu) and makes no driver call. */
+typedef void *(*dlopen_fn)(const char *, int);
+static dlopen_fn glibc_dlopen_fn, next_dlopen_fn;
+
+/* glibc's dlopen, for this library's own loads and lookups: a dlopen
+ * interposer after this library does not see them. */
+static dlopen_fn glibc_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&glibc_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
+    dlsym_fn d = f ? NULL : real_dlsym();
+    if (d) f = (dlopen_fn)d(RTLD_NEXT, "dlopen");
+    if (f) __atomic_store_n(&glibc_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* The next dlopen after this library, for the calls it hands on: looked up
+ * unversioned, as the program's own call was bound, so a preload after this
+ * one that hooks dlopen without a version still gets every call (dlvsym's
+ * GLIBC_2.34 skips such a definition and goes straight to glibc's).
+ * noinline: dlopen below must make no indirect call but its tail call. */
+static __attribute__((noinline)) dlopen_fn next_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&next_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    dlsym_fn d = real_dlsym();
+    f = d ? (dlopen_fn)d(RTLD_NEXT, "dlopen") : NULL;
+    if (!f) f = glibc_dlopen();
+    if (f) __atomic_store_n(&next_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* A dlopen handle for the object with the code at addr, if that object
+ * defines ncclGetVersion itself (not only through a library it links);
+ * NULL otherwise. Release it with dlclose. The handle comes from dlopen
+ * (RTLD_NOLOAD; the main program's from dlopen(NULL)), never the object's
+ * link_map: ld.so builds no search list for one it loaded at startup
+ * (DT_NEEDED), and dlsym on that link_map crashes. */
+static void *nccl_object(const void *addr)
+{
+    Dl_info ci, si;
+    struct link_map *lm = NULL;
+    dlopen_fn g = glibc_dlopen();
+    if (!g || !dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return NULL;
+    void *h = g(lm->l_name && *lm->l_name ? lm->l_name : NULL, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return NULL;
+    void *s = real_dlsym()(h, "ncclGetVersion");
+    if (s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase) return h;
+    dlclose(h);
+    return NULL;
+}
+
+/* The library name as the object h would load it: from h's own search path
+ * first (DT_RPATH, LD_LIBRARY_PATH, DT_RUNPATH, in the order ld.so searches
+ * them; dlinfo lists them), then from the cache and the system directories,
+ * as any caller. A plain dlopen here searches this library's path and can
+ * load another copy: the distro's verbs over NCCL's private one. */
+static void *load_as(void *h, const char *name)
+{
+    dlopen_fn g = glibc_dlopen();
+    if (!g) return NULL;
+    Dl_serinfo sz;
+    if (!strchr(name, '/') && !dlinfo(h, RTLD_DI_SERINFOSIZE, &sz) && sz.dls_size >= sizeof(Dl_serinfo)) {
+        Dl_serinfo *si = malloc(sz.dls_size);
+        if (si) {
+            si->dls_size = sz.dls_size;
+            si->dls_cnt = sz.dls_cnt;
+            if (!dlinfo(h, RTLD_DI_SERINFO, si))
+                for (unsigned i = 0; i < si->dls_cnt; i++) {
+                    char p[4096];
+                    if (si->dls_serpath[i].dls_flags & LA_SER_DEFAULT) continue;  /* after the cache */
+                    if (snprintf(p, sizeof(p), "%s/%s", si->dls_serpath[i].dls_name, name) >= (int)sizeof(p) ||
+                        access(p, F_OK))
+                        continue;
+                    void *r = g(p, RTLD_NOW | RTLD_LOCAL);
+                    if (r) { free(si); return r; }  /* else on, as ld.so skips a file it cannot load */
+                }
+            free(si);
+        }
+    }
+    return g(name, RTLD_NOW | RTLD_LOCAL);
+}
+
+/* libnvsnap_ibv for NCCL's dlopen of the system's verbs (file, mode), from
+ * code at caller; NULL to leave the call as it was. */
+static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, const void *caller)
+{
+    if (!file || (strcmp(file, "libibverbs.so") && strcmp(file, "libibverbs.so.1")) ||
+        (mode & (RTLD_NOLOAD | RTLD_GLOBAL)))
+        return NULL;
+    /* A path only (the webhook sets one): a bare name would be searched
+     * from this library's RUNPATH, not NCCL's, and could load another file. */
+    const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
+    if (!base || strcmp(base + 1, "libnvsnap_ibv.so")) return NULL;
+    void *nccl = nccl_object(caller);
+    dlopen_fn next = next_dlopen(), g = glibc_dlopen();
+    if (!nccl || !next || !g) {
+        if (nccl) dlclose(nccl);
+        return NULL;
+    }
+    /* libnvsnap_ibv loads the real verbs by name from its own search path
+     * (no RUNPATH; nvsnap_ibv.c load_real). Load the copy NCCL would have
+     * loaded first: a loaded soname is matched before any path is searched,
+     * so libnvsnap_ibv gets it; kept for libnvsnap_ibv when it loads,
+     * released when it does not, so NCCL's own call then finds what it
+     * would have. */
+    const char *real = getenv("NVSNAP_IBV_REAL_LIB");
+    if (!real || !*real) real = "libibverbs.so.1";
+    void *backend = load_as(nccl, real);
+    const char *err = backend ? NULL : dlerror();
+    if (!backend) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
+              err ? err : "?");
+        dlclose(nccl);
+        return NULL;
+    }
+    dlclose(nccl);
+    /* What libnvsnap_ibv's own dlopen of that name will get (its search
+     * path is this library's): if not the copy NCCL's path found, it would
+     * wrap other verbs than NCCL would have used. */
+    void *same = g(real, RTLD_LAZY | RTLD_NOLOAD);
+    if (same) dlclose(same);
+    if (same != backend) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs NCCL's search path finds (%s); NCCL keeps the "
+              "system's verbs", file, lib, real);
+        dlclose(backend);
+        return NULL;
+    }
+    void *h = next(lib, mode);
+    if (h) {
+        logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
+        return h;
+    }
+    logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
+    dlclose(backend);
+    return NULL;
+}
+
+/* glibc's dlopen searches the caller's RUNPATH and namespace, so the call
+ * it is left to is a tail call (as dlsym above): the caller's, not ours. */
+void *dlopen(const char *file, int mode)
+{
+    void *h = ibv_redirect(file, mode, __builtin_return_address(0));
+    if (h) return h;
+#if __has_attribute(musttail)
+    __attribute__((musttail))
+#endif
+    return next_dlopen()(file, mode);
 }

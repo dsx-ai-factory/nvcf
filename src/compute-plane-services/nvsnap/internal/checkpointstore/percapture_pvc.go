@@ -391,7 +391,7 @@ func (b *PerCapturePVCBackend) Put(ctx context.Context, hash string, sources []C
 		return m, nil
 	}
 
-	rwxPVC, err := b.createRWXPVC(ctx, ns, rwxName, b.SizeBytesFor(hash, m))
+	rwxPVC, err := b.createRWXPVC(ctx, ns, rwxName, hash, b.SizeBytesFor(hash, m))
 	if err != nil {
 		_ = b.setState(hash, pvcStateFailed, "")
 		return Manifest{}, fmt.Errorf("create rwx PVC: %w", err)
@@ -666,7 +666,7 @@ func (b *PerCapturePVCBackend) waitForReady(ctx context.Context, ns, hash string
 // Idempotent: if the PVC already exists, returns the existing object.
 // Returns the (post-API-server) PVC so callers can use its UID for
 // OwnerReference back-pointers (e.g., MountHolder's GC-safety net).
-func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string, sizeBytes int64) (*corev1.PersistentVolumeClaim, error) {
+func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name, hash string, sizeBytes int64) (*corev1.PersistentVolumeClaim, error) {
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -676,6 +676,7 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string
 				"nvsnap.io/per-capture":        "true",
 				"nvsnap.io/role":               "writer",
 			},
+			Annotations: map[string]string{writerHashAnnotation: hash},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -701,7 +702,32 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name string
 	if getErr != nil {
 		return nil, fmt.Errorf("rwx PVC %s/%s exists but Get failed: %w", ns, name, getErr)
 	}
+	if why := b.foreignWriterPVC(existing, hash); why != "" {
+		return nil, fmt.Errorf("rwx PVC %s/%s exists but is not this capture's writer (%s); refusing to copy into it", ns, name, why)
+	}
 	return existing, nil
+}
+
+// writerHashAnnotation records the capture hash a writer PVC was made for.
+const writerHashAnnotation = "nvsnap.io/capture-hash"
+
+// foreignWriterPVC returns why pvc, found under the writer name of hash,
+// is not the writer PVC this backend makes for hash, or "". The name
+// alone proves nothing: the capture's namespace is its tenant's to write.
+func (b *PerCapturePVCBackend) foreignWriterPVC(pvc *corev1.PersistentVolumeClaim, hash string) string {
+	switch {
+	case pvc.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || pvc.Labels["nvsnap.io/role"] != "writer":
+		return "not labelled as an nvsnap writer"
+	case pvc.Annotations[writerHashAnnotation] == "":
+		// Agents before the annotation made writers without it. Their
+		// owner cannot be told from a tenant's, so it is not reused.
+		return "no " + writerHashAnnotation + " annotation; a writer from an older agent is deleted at upgrade, see docs/operate/INSTALL.md"
+	case pvc.Annotations[writerHashAnnotation] != hash:
+		return "made for another capture"
+	case pvc.Spec.StorageClassName == nil || *pvc.Spec.StorageClassName != b.StorageClass:
+		return "another storage class"
+	}
+	return ""
 }
 
 // runMountHolderCopy implements the v0.0.51 single-copy L2 writer

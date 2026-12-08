@@ -30,6 +30,7 @@ for platform in ${PLATFORMS:-linux/amd64 linux/arm64}; do
     hdr="$(mktemp -d)"
     cid="$(docker create --platform "$platform" "$cuda")"
     docker cp "$cid:/usr/local/cuda/include/cuda.h" "$hdr/cuda.h" >/dev/null
+    docker cp "$cid:/usr/local/cuda/include/nvml.h" "$hdr/nvml.h" >/dev/null
     docker rm "$cid" >/dev/null
     docker run --rm --platform "$platform" -e MAX_GLIBC="$max_glibc" \
         -v "$root:/src:ro" -v "$hdr:/cuda/include:ro" "$builder" bash -ceu '
@@ -45,7 +46,8 @@ for platform in ${PLATFORMS:-linux/amd64 linux/arm64}; do
             fi
             echo "$(basename "$bin"): needs glibc $need"
         done
-        /src/scripts/check-gpushare-entry.sh /tmp/gpushare/libnvsnap_gpushare.so'
+        /src/scripts/check-gpushare-entry.sh /tmp/gpushare/libnvsnap_gpushare.so
+        /src/scripts/check-gpushare-tailcall.sh /tmp/gpushare/libnvsnap_gpushare.so'
     rm -rf "$hdr"
     docker run --rm --platform "$platform" -v "$root:/src:ro" "$cuda" bash -ceu '
         cp -r /src/tests/gpushare /tmp/tests
