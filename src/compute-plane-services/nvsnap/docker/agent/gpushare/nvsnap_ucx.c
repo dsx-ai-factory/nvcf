@@ -931,6 +931,9 @@ API void ucp_cleanup(ucp_context_h context)
     struct ux_ucpl *l = ULIB(o);
     if (l) l->cleanup(UREAL(o, context));
     if (o) ux_free_obj(o);
+    pthread_mutex_lock(&ux_mu);
+    ux_own_after(NULL, -1);  /* the files it closed are not UCX's any more */
+    pthread_mutex_unlock(&ux_mu);
     ux_leave();
 }
 
@@ -999,6 +1002,9 @@ API void ucp_worker_destroy(ucp_worker_h worker)
     struct ux_ucpl *l = ULIB(o);
     if (l) l->worker_destroy(UREAL(o, worker));
     if (o) ux_free_obj(o);
+    pthread_mutex_lock(&ux_mu);
+    ux_own_after(NULL, -1);
+    pthread_mutex_unlock(&ux_mu);
     ux_leave();
 }
 
@@ -2478,12 +2484,14 @@ static int ux_rdma_list(int **out)
     return n;
 }
 
-/* ux_mu held, after a call that may open devices; before (nb files, from
- * ux_rdma_list before the call) is freed. UCX's files are then the files
- * open now that were UCX's or are new: before's are someone else's. A file
- * that is not open now is not UCX's any more. When now cannot be listed,
- * none is kept (left in, "quiesce" refuses); when before could not be,
- * none is added. */
+/* ux_mu held, after a call that may open or close devices; before (nb
+ * files, from ux_rdma_list before the call) is freed. UCX's files are then
+ * the files open now that were UCX's or are new: before's are someone
+ * else's. A file that is not open now (UCX closed it: ucp_cleanup,
+ * ucp_worker_destroy) is not UCX's any more, so a number another user
+ * gets later counts. When now cannot be listed, none is kept (left in,
+ * "quiesce" refuses); when before could not be (or, NULL and -1, after a
+ * call that only closes), none is added. */
 static void ux_own_after(int *before, int nb)
 {
     int *now, nn = ux_rdma_list(&now), k = 0;

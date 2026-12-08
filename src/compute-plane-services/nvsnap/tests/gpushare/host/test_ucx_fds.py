@@ -22,7 +22,9 @@ that
   * so are UCX's files when UCX opens 70 of them;
   * NCCL closing one of its files while UCX opens its own does not make a
     file another user opened before (above the old 64-file window) UCX's:
-    that file counts, and UCX's do not.
+    that file counts, and UCX's do not;
+  * after ucp_cleanup closed UCX's files, files another user opens under
+    the same numbers count.
 
 Run: python3 -I tests/gpushare/host/test_ucx_fds.py
 (CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
@@ -225,6 +227,13 @@ class UcxFds(unittest.TestCase):
         out = self.probe(NFDS=64, FOREIGN=1, UCX_N=2, SHIFT=1)
         self.assertEqual(out["ucx_own"], out["ucx_stub"], "another user's file was taken for UCX's: %s" % out)
         self.assertEqual((out["pause_open"], out["quiesce_ok"]), ("1", "0"), out)
+
+    def test_files_ucx_closed_at_cleanup_are_not_ucxs(self):
+        # ucp_cleanup closed UCX's 2 files; another user's 2 take their numbers.
+        out = self.probe(NFDS=2, UCX_N=2, CLEANUP=1, REOPEN=2)
+        self.assertEqual((out["ucx_own"], out["ucx_stub"]), ("-", "-"), "UCX's closed files are still UCX's: %s" % out)
+        self.assertEqual((out["pause_open"], out["quiesce_ok"]), ("2", "0"),
+                         "another user's files under UCX's old numbers were left out: %s" % out)
 
 
 if __name__ == "__main__":

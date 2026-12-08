@@ -583,8 +583,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   (memory UCX allocates), and `release` checks once more before it
   destroys anything. A worker is progressed only once no other thread is
   inside UCX, so none can be destroying it. Nothing is destroyed: the RDMA check leaves UCX's own device files
-  out (those opened while UCX made a context or worker), as it does
-  NCCL's, and a quiesce that goes no further (refused later, given up,
+  out (those opened while UCX made a context or worker, and not closed
+  since by `ucp_cleanup` or `ucp_worker_destroy`), as it does NCCL's, and a quiesce that goes no further (refused later, given up,
   `resume`, or the launch lease running out) lets UCX work run on as it
   was.
 - **`release`**: every rkey, endpoint, memory registration and worker,
