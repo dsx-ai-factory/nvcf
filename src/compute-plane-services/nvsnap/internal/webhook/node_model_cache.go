@@ -216,6 +216,11 @@ type ModelCacheDownload struct {
 	Watch []string
 	// Wrapped reports whether the init already runs under the helper.
 	Wrapped bool
+	// VariesByPod reports whether the download can read its pod's
+	// identity (variesByPod), and so write another tree for another pod
+	// of the key. The cache then shares only a tree the completeness rule
+	// proves complete (docs/design/node-model-cache.md).
+	VariesByPod bool
 }
 
 // modelCachePrefix starts a wrapped init's command.
@@ -267,8 +272,17 @@ func ResolveModelCacheDownload(ctx context.Context, tenants TenantScoper, pod *c
 	if tenants != nil {
 		scope = tenants.Scope(ctx, pod.Namespace)
 	}
-	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, downloadRecipe(pod, &init))
+	varies := variesByPod(pod, &init)
+	recipe := downloadRecipe(pod, &init)
+	if varies {
+		// The identity variables the recipe leaves out (GROVE_*, HOSTNAME)
+		// are not in the key: a pod that has them and one that does not
+		// would otherwise share a key whose trees one judges by identity.
+		recipe += "variesByPod\n"
+	}
+	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, recipe)
 	d.ShareKey, d.Landing, d.InitIndex, d.Download, d.Watch, d.Wrapped = res.ShareKey(), land, idx, containerArgv(&init), watch, wrapped
+	d.VariesByPod = varies
 	return d, true
 }
 
@@ -366,6 +380,76 @@ func readsLabelsOrAnnotations(pod *corev1.Pod, init *corev1.Container) bool {
 					}
 				}
 			}
+		}
+	}
+	return false
+}
+
+// identityEnv are env var names, or prefixes, that carry a pod's own
+// identity whatever their source: the runtime's host name (the pod name),
+// and the gang schedulers' per-pod indexes. Their values are not in the
+// recipe (orchestrationEnv), so a download that reads one can write
+// another tree per pod under one key.
+var identityEnv = []string{"HOSTNAME", "GROVE_", "DGD_"}
+
+// instanceEnv are the platform's per-instance variables: every function's
+// download init reads labels and annotations through them, and they name
+// the instance, not the pod.
+var instanceEnv = []string{"NVCF_", "KUBERNETES_", "OTEL_"}
+
+// variesByPod reports whether the download init can read its pod's own
+// identity, and so decide per pod what to download (a ModelExpress
+// replica fetches only metadata unless its ordinal or index makes it a
+// seed). It reads the spec only, so it cannot see a script that reads the
+// identity from a file it ships; the completeness rule covers those for
+// safetensors trees. Any of these counts:
+//
+//   - an env var named in identityEnv, from any source;
+//   - an env field reference to anything but the pod's namespace, except
+//     the platform's per-instance variables (instanceEnv);
+//   - a downward-API volume it mounts, plain or projected, with a field
+//     reference to anything but the namespace;
+//   - its command naming the host name ($HOSTNAME, hostname,
+//     /etc/hostname), which the runtime sets to the pod's name.
+func variesByPod(pod *corev1.Pod, init *corev1.Container) bool {
+	perPod := func(f *corev1.ObjectFieldSelector) bool { return f != nil && f.FieldPath != "metadata.namespace" }
+	for _, e := range init.Env {
+		if hasAnyPrefix(e.Name, identityEnv) {
+			return true
+		}
+		if e.ValueFrom != nil && perPod(e.ValueFrom.FieldRef) && !hasAnyPrefix(e.Name, instanceEnv) {
+			return true
+		}
+	}
+	items := func(files []corev1.DownwardAPIVolumeFile) bool {
+		for _, f := range files {
+			if perPod(f.FieldRef) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, vm := range init.VolumeMounts {
+		for i := range pod.Spec.Volumes {
+			v := &pod.Spec.Volumes[i]
+			if v.Name != vm.Name {
+				continue
+			}
+			if v.DownwardAPI != nil && items(v.DownwardAPI.Items) {
+				return true
+			}
+			if v.Projected != nil {
+				for _, src := range v.Projected.Sources {
+					if src.DownwardAPI != nil && items(src.DownwardAPI.Items) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	for _, a := range containerArgv(init) {
+		if strings.Contains(strings.ToLower(a), "hostname") {
+			return true
 		}
 	}
 	return false

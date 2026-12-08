@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package modelcache
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestJudgeAppliesTheCompletenessRule(t *testing.T) {
+	index := `{"weight_map":{"a":"s-1.safetensors","b":"s-2.safetensors","c":"s-2.safetensors"}}`
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		links map[string]string
+		want  Verdict
+	}{
+		{"every shard the index names", map[string]string{"m/i.safetensors.index.json": index, "m/s-1.safetensors": "1", "m/s-2.safetensors": "2"}, nil, Complete},
+		{"a shard missing (metadata only)", map[string]string{"m/i.safetensors.index.json": index, "m/s-1.safetensors": "1", "m/config.json": "{}"}, nil, Incomplete},
+		{"no shard at all (metadata only)", map[string]string{"m/i.safetensors.index.json": index, "m/config.json": "{}"}, nil, Incomplete},
+		{"an empty shard", map[string]string{"m/i.safetensors.index.json": index, "m/s-1.safetensors": "1", "m/s-2.safetensors": ""}, nil, Incomplete},
+		{"no index, nonzero shards", map[string]string{"model.safetensors": "w", "config.json": "{}"}, nil, Complete},
+		{"no index, an empty shard", map[string]string{"model.safetensors": "", "config.json": "{}"}, nil, Incomplete},
+		{"no safetensors at all", map[string]string{"model.bin": "w", "config.json": "{}"}, nil, Unjudged},
+		{"an index that is not JSON", map[string]string{"m/i.safetensors.index.json": "{", "m/s-1.safetensors": "1"}, nil, Incomplete},
+		{"an index that names no shard", map[string]string{"m/i.safetensors.index.json": `{"weight_map":{}}`, "m/s-1.safetensors": "1"}, nil, Incomplete},
+		{"an index naming a path out of the tree", map[string]string{"i.safetensors.index.json": `{"weight_map":{"a":"../s.safetensors"}}`}, nil, Incomplete},
+		{"a draft index over symlinked shards", map[string]string{"m/i.safetensors.index.json": index, "m/s-1.safetensors": "1", "m/s-2.safetensors": "2",
+			"m/d/i.safetensors.index.json": `{"weight_map":{"a":"s-1.safetensors"}}`}, map[string]string{"m/d/s-1.safetensors": "../s-1.safetensors"}, Complete},
+		{"a draft index whose shard link dangles", map[string]string{"m/d/i.safetensors.index.json": `{"weight_map":{"a":"s-1.safetensors"}}`, "m/x.safetensors": "x"},
+			map[string]string{"m/d/s-1.safetensors": "../s-1.safetensors"}, Incomplete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := t.TempDir()
+			for p, b := range tc.files {
+				must(t, os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755))
+				must(t, os.WriteFile(filepath.Join(src, p), []byte(b), 0o644))
+			}
+			for p, target := range tc.links {
+				must(t, os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755))
+				must(t, os.Symlink(target, filepath.Join(src, p)))
+			}
+			ents, err := Scan(src, 0)
+			must(t, err)
+			got, err := Judge(ents[1:], ReadUnder(src)) // ents[0] is the root
+			if got != tc.want {
+				t.Fatalf("verdict %d (%v), want %d", got, err, tc.want)
+			}
+			if (got == Incomplete) != errors.Is(err, ErrIncomplete) {
+				t.Fatalf("verdict %d with error %v", got, err)
+			}
+		})
+	}
+}
+
+// An index whose bytes are not those the manifest records is not trusted.
+func TestReadUnderChecksTheRecordedChecksum(t *testing.T) {
+	src := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(src, "i.safetensors.index.json"), []byte(`{"weight_map":{"a":"s.safetensors"}}`), 0o644))
+	must(t, os.WriteFile(filepath.Join(src, "s.safetensors"), []byte("w"), 0o644))
+	ents, err := Scan(src, 0)
+	must(t, err)
+	for i := range ents {
+		if ents[i].Path == "i.safetensors.index.json" {
+			ents[i].SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
+		}
+	}
+	if v, err := Judge(ents[1:], ReadUnder(src)); v != Incomplete || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("verdict %d, err %v; want incomplete, corrupt", v, err)
+	}
+}
+
+func TestHarvestPublishesOnlyAShareableTree(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	meta := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(meta, "i.safetensors.index.json"), []byte(`{"weight_map":{"a":"s.safetensors"}}`), 0o644))
+	if _, err := s.Harvest("k1", meta, Limits{}); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("harvest of a metadata-only tree: %v", err)
+	}
+	bin := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(bin, "w.bin"), []byte("w"), 0o644))
+	if _, err := s.Harvest("k2", bin, Limits{VariesByPod: true}); !errors.Is(err, ErrVariesByPod) {
+		t.Fatalf("harvest of an unjudged tree that varies by pod: %v", err)
+	}
+	for _, k := range []string{"k1", "k2"} {
+		if gens := s.Generations(k); len(gens) != 0 {
+			t.Fatalf("%s: generations left %v", k, gens)
+		}
+	}
+	if _, m, ok := s.Latest("k2"); ok {
+		t.Fatalf("served %+v", m)
+	}
+	gen, err := s.Harvest("k3", bin, Limits{})
+	must(t, err)
+	if _, m, ok := s.Latest("k3"); !ok || !m.Unjudged || m.Complete {
+		t.Fatalf("unjudged tree of a download that does not vary: %s %+v ok=%v", gen, m, ok)
+	}
+}
+
+func TestCheckRefusesAManifestBothCompleteAndUnjudged(t *testing.T) {
+	m := Manifest{Version: ManifestVersion, Complete: true, Unjudged: true}
+	if err := m.Check(Limits{}); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("check: %v", err)
+	}
+	if m.Servable() || (Manifest{}).Servable() {
+		t.Fatal("servable without exactly one verdict")
+	}
+}
+
+// A generation with no verdict (built before the rule) is not seeded,
+// even when a caller has its manifest.
+func TestSeedRefusesAGenerationWithoutAVerdict(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	gen := harvest(t, s, "k", modelTree(t))
+	m, err := ReadManifest(gen)
+	must(t, err)
+	m.Complete, m.Unjudged = false, false
+	if err := Seed(gen, m, t.TempDir()); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("seed: %v", err)
+	}
+}

@@ -187,9 +187,12 @@ A streaming node, when its source is `done`:
    (temporary files).
 2. Checks every file's sha256 against the final manifest. It compares the hash it made while writing, so nothing is
    read again.
-3. Gives every entry its recorded owner, mode and mtime, as a seed does, and writes `<key>/.done-<pod uid>`. The
-   helper exits `seeded`.
-4. Becomes `done` itself, for the nodes it feeds.
+3. Gives every entry its recorded owner, mode and mtime, as a seed does.
+4. Judges the tree by the completeness rule ([node-model-cache.md](node-model-cache.md), "Complete trees only"),
+   reading each index from the volume and checking it against the final manifest's sha256. A tree that fails (the
+   holder downloaded metadata only) gets no done marker: the stream ends, its heartbeat stops, and the helper empties
+   the volume and downloads. Otherwise it writes `<key>/.done-<pod uid>`, and the helper exits `seeded`.
+5. Becomes `done` itself, for the nodes it feeds.
 
 If the holder fails, its streaming nodes keep what they have. Under the next holder, a copy whose hash matches the
 new final manifest is kept, and the rest is copied.
@@ -220,6 +223,7 @@ Estimates for the 4-pod, 1.56 TB example, all on nodes with no copy, from the me
 | Holder makes no progress for 5 min (no entry's size or mtime changes) | Streaming nodes stop their heartbeat, and their helpers download. A downloader that writes nothing into the volume until the end looks like a stall, so this costs it 5 minutes and a second download, as today. Reading the pod's network bytes would tell it apart; that is section 9. |
 | Final manifest not ready within 120 s | The holder's helper exits anyway. The agent harvests as today if it can; streaming nodes see `failed` and download. |
 | A streamed file fails its hash at the end | It is copied again from the source's final tree. A second mismatch fails the stream, and the pod downloads. |
+| The holder downloaded metadata only (its identity chose it) | Its streaming pods get a tree whose index names shards it lacks. Each stream ends without the done marker, and each pod downloads on its own. The holder's tree is not harvested, and it keeps the Lease while its pod runs, so a later pod of the key streams its tree once and then downloads. Not built: handing the Lease to a pod that downloads the whole checkpoint. |
 | A stream does not finish within 5 hours, or starts over 20 times | It stops before the helper's own 6-hour bound, so it never writes into a volume the helper has given up on. The pod downloads. |
 | The holder's Lease update conflicts (streaming pods record their sources on it) | The renewal is retried; only another holder ends it. |
 | The holder published a copy, and a stream fails | No takeover: a new download would repeat a published copy. The stream copies the published copy from a node the sources ConfigMap lists, through the routes a fetch from a peer uses, and checks every file against that copy's manifest. If no listed node serves it, the pod downloads. |

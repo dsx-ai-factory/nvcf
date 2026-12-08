@@ -138,7 +138,19 @@ type Manifest struct {
 	Entries []Entry `json:"entries"`
 	// Bytes is the sum of the file sizes.
 	Bytes int64 `json:"bytes"`
+	// Complete and Unjudged are the completeness rule's verdict
+	// (complete.go), recorded when the generation was built: every shard
+	// the tree's indexes name is there, or the tree has no safetensors
+	// file the rule could judge (kept only for a download that does not
+	// vary by pod). A generation with neither, one built before the rule,
+	// is never served.
+	Complete bool `json:"complete,omitempty"`
+	Unjudged bool `json:"unjudged,omitempty"`
 }
+
+// Servable reports whether a generation with this manifest may be seeded
+// from or served: the completeness rule passed when it was built.
+func (m Manifest) Servable() bool { return m.Complete != m.Unjudged }
 
 // Limits bounds what a harvest or fetch writes. Zero means no limit.
 type Limits struct {
@@ -154,6 +166,10 @@ type Limits struct {
 	// Fingerprint, for a harvest, is the tree's Fingerprint as the
 	// download left it; the copy is published only if it matches.
 	Fingerprint string
+	// VariesByPod: the download can write another tree for another pod of
+	// the key (it reads the pod's identity). A tree the completeness rule
+	// cannot judge is then not kept.
+	VariesByPod bool
 }
 
 // ErrWrittenAfter: the tree changed after the download finished.
@@ -216,15 +232,11 @@ func newID() string {
 	return fmt.Sprintf("%020d-%s", time.Now().UnixNano(), hex.EncodeToString(b[:]))
 }
 
-// Latest returns key's newest complete generation and its manifest.
+// Latest returns key's newest servable generation and its manifest: one
+// complete on disk whose manifest records that the completeness rule
+// passed.
 func (s *Store) Latest(key string) (string, Manifest, bool) {
-	gens := s.Generations(key)
-	for i := len(gens) - 1; i >= 0; i-- {
-		if m, err := ReadManifest(gens[i]); err == nil {
-			return gens[i], m, true
-		}
-	}
-	return "", Manifest{}, false
+	return LatestIn(s.KeyDir(key))
 }
 
 // Generations lists key's complete generations, oldest first.
@@ -253,11 +265,13 @@ func Generations(keyDir string) []string {
 	return out
 }
 
-// LatestIn is Latest for a key directory given by path.
+// LatestIn is Latest for a key directory given by path. The helper calls
+// it on the key directory mounted into the pod, so a pod never seeds from
+// a generation the completeness rule did not pass.
 func LatestIn(keyDir string) (string, Manifest, bool) {
 	gens := Generations(keyDir)
 	for i := len(gens) - 1; i >= 0; i-- {
-		if m, err := ReadManifest(gens[i]); err == nil {
+		if m, err := ReadManifest(gens[i]); err == nil && m.Servable() {
 			return gens[i], m, true
 		}
 	}
@@ -286,6 +300,9 @@ func (m Manifest) Check(lim Limits) error {
 	}
 	if lim.MaxEntries > 0 && len(m.Entries) > lim.MaxEntries {
 		return fmt.Errorf("%w: %d entries", ErrTooLarge, len(m.Entries))
+	}
+	if m.Complete && m.Unjudged {
+		return fmt.Errorf("%w: a manifest both complete and unjudged", ErrUnsupported)
 	}
 	if m.Root != nil && (m.Root.Path != "." || m.Root.Type != TypeDir || m.Root.Mode > 0o7777) {
 		return fmt.Errorf("%w: manifest root", ErrUnsupported)
@@ -415,13 +432,19 @@ func (a *attempt) publish(m Manifest) (string, error) {
 
 // Harvest copies the tree at src (a pod's download volume, read from the
 // host) into a new generation of key. It hashes as it copies, and checks
-// each file did not change during its copy. Any error leaves nothing.
+// each file did not change during its copy. The copy is published only if
+// the completeness rule lets it be shared (ErrIncomplete, ErrVariesByPod
+// otherwise). Any error leaves nothing.
 func (s *Store) Harvest(key, src string, lim Limits) (string, error) {
 	a, err := s.newAttempt(key)
 	if err != nil {
 		return "", err
 	}
-	m, err := copyIn(src, filepath.Join(a.dir, TreeDir), lim)
+	tree := filepath.Join(a.dir, TreeDir)
+	m, err := copyIn(src, tree, lim)
+	if err == nil {
+		err = stamp(&m, tree, lim.VariesByPod)
+	}
 	if err != nil {
 		a.abort()
 		return "", err
@@ -597,7 +620,8 @@ func copyFrom(in *os.File, st unix.Stat_t, dst string) (string, error) {
 }
 
 // Fetch builds a new generation of key from a peer's manifest, reading
-// each file through open and checking it against the manifest. The
+// each file through open and checking it against the manifest. Like a
+// harvest, it publishes only a tree the completeness rule lets be shared. The
 // manifest is checked first: a path or link leaving the tree, or a tree
 // over the limits, is refused before anything is written. The cache's
 // own copy is readable by any user (a seeding init may not run as root);
@@ -612,6 +636,13 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 	}
 	tree := filepath.Join(a.dir, TreeDir)
 	if err := materializeAll(tree, m.Entries, func(e Entry) (ReadCloser, error) { return open(e.Path) }); err != nil {
+		a.abort()
+		return "", err
+	}
+	// The peer's verdict is not taken on its word: the tree as fetched is
+	// judged again.
+	m.Complete, m.Unjudged = false, false
+	if err := stamp(&m, tree, lim.VariesByPod); err != nil {
 		a.abort()
 		return "", err
 	}
@@ -633,6 +664,9 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 func Seed(gen string, m Manifest, dst string) error {
 	if err := m.Check(Limits{}); err != nil {
 		return err
+	}
+	if !m.Servable() {
+		return fmt.Errorf("%w: the generation does not record that the completeness rule passed", ErrIncomplete)
 	}
 	ents, err := os.ReadDir(dst)
 	if err != nil {

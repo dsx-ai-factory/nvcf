@@ -38,6 +38,7 @@ do not change, and any problem with the cache falls back to the pod's own downlo
 | Case | What fills the pod's volume |
 |---|---|
 | A complete copy of the same download on this node | The copy, every file checked against its manifest while it is copied |
+| A copy that lacks a shard its index names (a ModelExpress replica that downloaded metadata only) | Nothing: such a tree is never kept, served, fetched or streamed ([Complete trees only](#4-design)) |
 | A copy on another node | The agent fetches it while the init waits (at most `agent.nodeModelCache.wait`), then as above |
 | No copy anywhere, a corrupt copy, a failed fetch, no room | The pod's own download, unchanged; the agent then keeps a copy |
 
@@ -61,9 +62,10 @@ Without single flight, the first instance's pods still each download. With it (`
 - the download init's image;
 - its command and arguments;
 - its env in declared order, except the platform's per-instance metadata (`GROVE_*`, `NVCF_*`, `KUBERNETES_*`,
-  `HOSTNAME`, `OTEL_*`), which would split every redeploy's key. A field reference to the pod's own identity (its
-  name, namespace, uid, node or addresses) is keyed by its path, so it does not split the key: a download whose tree
-  depended on it could not be shared at all;
+  `HOSTNAME`, `OTEL_*`), which would split every redeploy's key. A field reference is keyed by its path, not its
+  value, so every replica of a recipe shares a key even when its download reads the pod's name or index;
+- whether the download can read its pod's identity (`variesByPod`, below). Only that it does is in the key, not
+  the value it reads;
 - its `envFrom` sources in order (the last one wins);
 - its volume mounts, each with its volume's full source;
 - the pod's and the init's security contexts (`fsGroup` and the users decide the owners a download leaves).
@@ -79,12 +81,51 @@ function's download init reads its labels and annotations through them, and they
 Admission and the agent both compute the key from the pod spec and the namespace (`ResolveModelCacheDownload`). The
 agent never takes it from the label admission sets: a pod that labels itself with another key is ignored.
 
+**Complete trees only.** Replicas of one key can download different trees. A Dynamo worker in ModelExpress mode
+downloads the whole checkpoint only when its identity makes it a seed (StatefulSet ordinal 0 by `POD_NAME`; DGD index
+0 by `DGD_SCALING_GROUP_INDEX`, `DGD_POD_INDEX` or `HOSTNAME`), and only the metadata otherwise
+(`MX_DGD_METADATA_ONLY_SCALE_OUT=1`), and whether a ready donor answers changes it too. A metadata-only replica
+finishes in seconds, so without a rule its tree is usually the one kept, and a full replica seeded from it starts
+without its weights while its init reports success. The rule (`modelcache.Judge`) is checked on the tree itself:
+
+| Tree | Verdict | Shared across pods of the key |
+|---|---|---|
+| Every shard named in each `*.safetensors.index.json` `weight_map` is present with a nonzero size (symlinks inside the tree followed); with no index, every `*.safetensors` file is nonzero | complete | yes |
+| An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
+| No `*.safetensors` file and no index (a `.bin` or TensorRT engine tree) | unjudged | only if the download does not vary by pod |
+
+The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
+it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree
+again and ignores the peer's verdict. Only a generation with a verdict is seeded or served (`Latest`, `LatestIn`,
+`Seed`): one built before the rule has none, so it is never used and a pod downloads; it is evicted as usual. A
+streamed copy (single flight) is judged when its stream ends, before the done marker: if it fails, the stream ends
+without it and the pod downloads on its own.
+
+A download **varies by pod** (`variesByPod`) when, by its spec, its init can read the pod's identity: an env var named
+`HOSTNAME` or `GROVE_*` or `DGD_*`, from any source; an env field reference to anything but `metadata.namespace`,
+except the platform's per-instance variables (`NVCF_*`, `KUBERNETES_*`, `OTEL_*`); a mounted downward-API volume with
+such a field; or a command that names the host name (`$HOSTNAME`, `hostname`, `/etc/hostname`). Such a download is
+still wrapped. Its complete trees are shared like any other; its unjudged trees are not kept.
+
+Trade-offs:
+
+- Folding the identity value into the key was not chosen: labels can be added after admission, a generated pod name
+  is not known at admission, and a ModelExpress seed's choice also depends on whether a donor answers at run time.
+  Judging the tree covers all of these for safetensors checkpoints.
+- The spec check cannot see a script that reads the identity from a file it ships. For safetensors trees the rule
+  still holds; an unjudged tree from such a download can be kept and shared. None is known in the Dynamo charts checked.
+- A replica that would have downloaded only metadata is seeded with a complete tree when its node has one: the copy
+  takes longer than its metadata download, and fills its volume with the whole checkpoint. This was already so before
+  the rule.
+- Under single flight, a metadata-only holder's streaming pods each fall back to their own download, after its stream
+  ends (section 5).
+
 **Layout on the node.** One directory per key under `agent.nodeModelCache.root`:
 
 | Path | What it holds |
 |---|---|
 | `<key>/gen-<id>/tree/` | the files |
-| `<key>/gen-<id>/MANIFEST` | every entry's path, type (file, directory, relative symlink), mode, size and sha256 |
+| `<key>/gen-<id>/MANIFEST` | every entry's path, type (file, directory, relative symlink), mode, size and sha256, and the completeness verdict |
 | `<key>/gen-<id>/.complete` | written last, after the tree is synced |
 | `<key>/.attempt-<id>/` | a harvest or fetch in progress, mode 0700 |
 
@@ -142,8 +183,8 @@ otherwise it refuses before writing and the pod downloads. The cache's own copie
   download; this is a limit of the shared peer resolver, not of the cache.
 - **Harvest.** For a pod whose init exited 0 and a key the node does not have, it copies the pod's `emptyDir` from
   the host into a new generation, hashing as it copies. It publishes the copy only if its fingerprint is the one the
-  init reported, so a file the engine removed, added or rewrote after starting is never cached. A download that
-  reported no fingerprint is not kept.
+  init reported, so a file the engine removed, added or rewrote after starting is never cached, and only if the
+  completeness rule lets it be shared. A download that reported no fingerprint is not kept.
   - The walk opens every file before copying any, then copies `Parallel` (8) files at a time from those
     descriptors. After each copy the file's size, mtime and change time must still be those the walk saw, so a
     shard rewritten in place, even with its mtime set back, is refused. Unlinking a file changes it too, so a pod
@@ -170,6 +211,10 @@ otherwise it refuses before writing and the pod downloads. The cache's own copie
 | Peer serves bytes that do not match its manifest | The fetch is discarded; the next peer is tried; with none left, the key is not fetched again for 10 minutes |
 | Agent restarts during a fetch | The heartbeat goes stale; waiting inits download; the attempt is removed at the next start |
 | Download init fails | Nothing is harvested |
+| The download left a tree that lacks a shard its index names (metadata only), or an unjudged tree of a download that varies by pod | Nothing is harvested (`harvest skipped`); the next pod of the key downloads |
+| A peer serves a tree that lacks a shard | The fetch is discarded, as for a bad checksum |
+| A streamed copy (single flight) lacks a shard | The stream ends without the done marker; the pod's helper downloads |
+| A generation from before the completeness rule | Not seeded or served; the pod downloads, and its download is kept if complete |
 | A file changes, or the pod is torn down, during a harvest | The harvest is discarded; the next cold start downloads and harvests again |
 | Disk short | The attempt is skipped; the pod downloads as before |
 | Feature off, or auth not required | The webhook does not wrap inits; the agent does not start the cache |

@@ -33,6 +33,13 @@ const mcNS = "nvsnap-system"
 // by the caller.
 func cachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 	t.Helper()
+	return cachePodWith(t, name, node, uid, nil)
+}
+
+// cachePodWith is cachePod with the pod's spec changed by mutate before
+// admission resolves its key.
+func cachePodWith(t *testing.T, name, node string, uid types.UID, mutate func(*corev1.Pod)) *corev1.Pod {
+	t.Helper()
 	gpu := corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "sr-fn", Name: name, UID: uid, Labels: map[string]string{}},
@@ -53,6 +60,9 @@ func cachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 			Volumes: []corev1.Volume{{Name: "ngc-models", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	if mutate != nil {
+		mutate(pod)
 	}
 	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
 	if !ok {

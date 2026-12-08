@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "modelcache",
     srcs = [
+        "complete.go",
         "live.go",
         "modelcache.go",
         "plan.go",
@@ -16,6 +17,7 @@ go_library(
 go_test(
     name = "modelcache_test",
     srcs = [
+        "complete_test.go",
         "live_test.go",
         "modelcache_test.go",
     ],

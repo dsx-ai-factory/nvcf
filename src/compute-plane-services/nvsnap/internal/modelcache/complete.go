@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package modelcache
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+)
+
+// The completeness rule (docs/design/node-model-cache.md, "Complete trees
+// only"). One key can hold the downloads of replicas that chose what to
+// fetch from their pod identity: a ModelExpress replica fetches only the
+// metadata, a seed replica every shard. The cache keeps, serves, fetches
+// and streams only a tree the rule finds complete, so a pod is never
+// seeded with a tree that lacks the weights its own download would have
+// written.
+
+// Verdict is what the completeness rule says of a tree.
+type Verdict int
+
+const (
+	// Incomplete: a shard an index names is missing or empty, an index
+	// cannot be read, or a safetensors file is empty.
+	Incomplete Verdict = iota
+	// Complete: every shard named by every safetensors index is present
+	// with a nonzero size; with no index, every safetensors file is.
+	Complete
+	// Unjudged: the tree has no safetensors file and no index, so the
+	// rule cannot tell a full tree from part of one.
+	Unjudged
+)
+
+var (
+	// ErrIncomplete: the tree lacks a shard its index names.
+	ErrIncomplete = errors.New("model cache: the tree is not complete")
+	// ErrVariesByPod: the rule cannot judge the tree, and the download
+	// can write another tree for another pod of the key.
+	ErrVariesByPod = errors.New("model cache: the tree cannot be judged complete, and the download varies by pod")
+)
+
+const (
+	// IndexSuffix ends a safetensors index's name; ShardSuffix a shard's.
+	IndexSuffix = ".safetensors.index.json"
+	ShardSuffix = ".safetensors"
+	// maxIndexBytes bounds an index the rule reads: a real one is a few
+	// megabytes. A larger one is not judged complete.
+	maxIndexBytes = 64 << 20
+	// maxLinkHops bounds the symlinks followed to a shard.
+	maxLinkHops = 40
+)
+
+// Judge applies the completeness rule to a tree's entries. read returns
+// the bytes of a file entry (an index); its errors make the tree
+// Incomplete. An Incomplete verdict comes with an error that says why.
+func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
+	byPath := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
+	// resolve follows symlinks, inside the tree, to the entry rel names.
+	resolve := func(rel string) (Entry, bool) {
+		for hop := 0; hop <= maxLinkHops; hop++ {
+			e, ok := byPath[rel]
+			if !ok {
+				return Entry{}, false
+			}
+			if e.Type != TypeSymlink {
+				return e, true
+			}
+			rel = path.Join(path.Dir(rel), e.Target)
+			if !validRel(rel) {
+				return Entry{}, false
+			}
+		}
+		return Entry{}, false
+	}
+	var indexes []Entry
+	shards := 0
+	for _, e := range entries {
+		name := strings.ToLower(path.Base(e.Path))
+		switch {
+		case strings.HasSuffix(name, IndexSuffix):
+			indexes = append(indexes, e)
+		case strings.HasSuffix(name, ShardSuffix):
+			f, ok := resolve(e.Path)
+			if !ok || f.Type != TypeFile || f.Size <= 0 {
+				return Incomplete, fmt.Errorf("%w: %s is missing or empty", ErrIncomplete, e.Path)
+			}
+			shards++
+		}
+	}
+	if len(indexes) == 0 && shards == 0 {
+		return Unjudged, nil
+	}
+	for _, ix := range indexes {
+		f, ok := resolve(ix.Path)
+		if !ok || f.Type != TypeFile {
+			return Incomplete, fmt.Errorf("%w: index %s is not a file in the tree", ErrIncomplete, ix.Path)
+		}
+		b, err := read(f)
+		if err != nil {
+			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+		}
+		var doc struct {
+			WeightMap map[string]string `json:"weight_map"`
+		}
+		if err := json.Unmarshal(b, &doc); err != nil {
+			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+		}
+		if len(doc.WeightMap) == 0 {
+			return Incomplete, fmt.Errorf("%w: index %s names no shard", ErrIncomplete, ix.Path)
+		}
+		// Shard names are relative to the index's own directory.
+		dir := path.Dir(ix.Path)
+		seen := map[string]bool{}
+		for _, shard := range doc.WeightMap {
+			if seen[shard] {
+				continue
+			}
+			seen[shard] = true
+			rel := path.Join(dir, shard)
+			if shard == "" || path.IsAbs(shard) || !validRel(rel) {
+				return Incomplete, fmt.Errorf("%w: index %s names %q", ErrIncomplete, ix.Path, shard)
+			}
+			s, ok := resolve(rel)
+			if !ok || s.Type != TypeFile || s.Size <= 0 {
+				return Incomplete, fmt.Errorf("%w: index %s names %s, which is missing or empty", ErrIncomplete, ix.Path, rel)
+			}
+		}
+	}
+	return Complete, nil
+}
+
+// ReadUnder returns a reader for Judge of the tree at root: it opens an
+// entry beneath root without following a symlink, and checks its bytes
+// against the entry's size and, when the entry has one, its sha256.
+func ReadUnder(root string) func(Entry) ([]byte, error) {
+	return func(e Entry) ([]byte, error) {
+		if e.Size > maxIndexBytes {
+			return nil, fmt.Errorf("%d bytes, over %d", e.Size, maxIndexBytes)
+		}
+		f, _, err := OpenBeneath(root, e.Path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, e.Size+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(b)) != e.Size {
+			return nil, ErrCorrupt
+		}
+		if e.SHA256 != "" {
+			sum := sha256.Sum256(b)
+			if hex.EncodeToString(sum[:]) != e.SHA256 {
+				return nil, ErrCorrupt
+			}
+		}
+		return b, nil
+	}
+}
+
+// Shareable reports whether a tree may be kept, served or streamed to
+// another pod of its key: the rule finds it complete, or cannot judge it
+// and the download does not vary by pod. The error says why not.
+func Shareable(entries []Entry, read func(Entry) ([]byte, error), variesByPod bool) (Verdict, error) {
+	v, err := Judge(entries, read)
+	switch {
+	case v == Incomplete:
+		return v, err
+	case v == Unjudged && variesByPod:
+		return v, ErrVariesByPod
+	}
+	return v, nil
+}
+
+// stamp judges the tree at root, whose manifest is m, and records the
+// verdict in m; a tree that may not be shared is an error.
+func stamp(m *Manifest, root string, variesByPod bool) error {
+	v, err := Shareable(m.Entries, ReadUnder(root), variesByPod)
+	if err != nil {
+		return err
+	}
+	m.Complete, m.Unjudged = v == Complete, v == Unjudged
+	return nil
+}

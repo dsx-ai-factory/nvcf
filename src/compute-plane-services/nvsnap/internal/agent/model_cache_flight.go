@@ -90,9 +90,12 @@ type flight struct {
 	uid           types.UID
 	role          string
 	vol           string
-	src           *liveSource // what this node serves for the key, when this pod's volume is it
-	cancel        context.CancelFunc
-	finalized     bool // finalize started (it runs once, in the background)
+	// variesByPod: the pod's download reads its identity
+	// (webhook.ModelCacheDownload.VariesByPod).
+	variesByPod bool
+	src         *liveSource // what this node serves for the key, when this pod's volume is it
+	cancel      context.CancelFunc
+	finalized   bool // finalize started (it runs once, in the background)
 	// tree and treeAt: once a stream is done, the fingerprint of the tree
 	// the agent wrote and checked, and when; the node harvests that tree
 	// as it would a download's.
@@ -164,7 +167,7 @@ func (c *nodeModelCache) flightPod(ctx context.Context, pod *corev1.Pod, d webho
 		c.becomeHolder(ctx, d.Key, identity, pod.UID, vol, nil, log)
 		return true
 	}
-	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, log)
+	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, d.VariesByPod, log)
 	return true
 }
 
@@ -542,7 +545,7 @@ func (c *nodeModelCache) clientFor(key, source string) liveClient {
 	return &httpLiveClient{c: c, node: node, uid: uid, key: key}
 }
 
-func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, log logrus.FieldLogger) {
+func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, variesByPod bool, log logrus.FieldLogger) {
 	keyDir := c.store.KeyDir(key)
 	stopHB := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
 	if err := modelcache.WritePlan(keyDir, string(uid), modelcache.PlanWait); err != nil {
@@ -551,7 +554,7 @@ func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity strin
 		return
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel}
+	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel, variesByPod: variesByPod}
 	c.mu.Lock()
 	if c.liveSources[key] == nil {
 		// This pod's volume is a relay for later streaming pods.
@@ -599,8 +602,7 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 		err := s.run(sctx)
 		cancel()
 		if err == nil {
-			done = true
-			c.streamed(f, s, start, log)
+			done = c.streamed(f, s, start, log)
 			return
 		}
 		if ctx.Err() != nil {
@@ -623,8 +625,7 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 			// downloads.
 			start = time.Now()
 			if c.copyPublished(ctx, s, f.key, peers, deadline, log) {
-				done = true
-				c.streamed(f, s, start, log)
+				done = c.streamed(f, s, start, log)
 				return
 			}
 			log.Warn("model cache: single flight: no published copy could be read; the pod downloads")
@@ -651,8 +652,20 @@ func (c *nodeModelCache) follow(ctx context.Context, f *flight, holder string, s
 	}
 }
 
-// streamed records a done stream into f's volume and tells the helper.
-func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log logrus.FieldLogger) {
+// streamed records a done stream into f's volume and tells the helper. A
+// tree the completeness rule does not let be shared (the holder downloaded
+// only metadata) is not reported: the stream ends without the done
+// marker, and the helper downloads on its own. It reports whether the
+// stream counts as done.
+func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log logrus.FieldLogger) bool {
+	if s.final == nil {
+		log.Warn("model cache: single flight: a stream ended with no final manifest; the pod downloads")
+		return false
+	}
+	if _, err := modelcache.Shareable(s.final.Entries, modelcache.ReadUnder(f.vol), f.variesByPod); err != nil {
+		log.WithError(err).Warn("model cache: single flight: the streamed tree is not complete; the pod downloads")
+		return false
+	}
 	if f.src != nil {
 		f.src.setDone(*s.final)
 	}
@@ -663,6 +676,7 @@ func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log l
 	}
 	_ = writeMarker(c.store.KeyDir(f.key), modelcache.DoneFile(string(f.uid)), "")
 	log.WithField("seconds", fmt.Sprintf("%.1f", time.Since(start).Seconds())).Info("model cache: single flight: streamed; the pod starts")
+	return true
 }
 
 // copyPublished ends s from a published copy of key on one of peers,

@@ -97,11 +97,15 @@ func TestNodeModelCacheKeyIsPerTenantAndPerRecipe(t *testing.T) {
 		return applyPatches(t, pod, m.nodeModelCachePatches(context.Background(), pod, true)).Labels[ModelCacheKeyLabel]
 	}
 	base := key(func(*corev1.Pod) {})
-	same := key(func(p *corev1.Pod) {
-		// Per-deployment env the download does not use does not split the key.
-		initByName(p, "download-ngc-model").Env = append(initByName(p, "download-ngc-model").Env, corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "x.other-ns.svc"})
-	})
-	if same != base {
+	grove := func(v string) func(*corev1.Pod) {
+		return func(p *corev1.Pod) {
+			initByName(p, "download-ngc-model").Env = append(initByName(p, "download-ngc-model").Env, corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: v})
+		}
+	}
+	// The value of per-deployment env does not split the key. (Its
+	// presence does: a Grove variable marks the download as one that can
+	// vary by pod, TestModelCacheMarksADownloadThatReadsItsPodsIdentity.)
+	if key(grove("x.one-ns.svc")) != key(grove("x.other-ns.svc")) {
 		t.Fatal("unrelated env changed the key")
 	}
 	for name, mut := range map[string]func(*corev1.Pod){
@@ -702,5 +706,86 @@ func TestNodeModelCacheWrapsAnInitThatReadsPlatformLabels(t *testing.T) {
 	u.Env = append(u.Env, ref("MODEL_VARIANT", "metadata.labels['variant']"))
 	if p := m.nodeModelCachePatches(context.Background(), user, true); p != nil {
 		t.Fatal("an init whose own variable reads a label is wrapped")
+	}
+}
+
+// A download that can read its pod's identity may write another tree per
+// pod (a ModelExpress replica downloads metadata only unless its ordinal
+// or index makes it a seed). Such a download is still wrapped, marked
+// VariesByPod, and keyed apart from the same recipe without it: the
+// identity variables' values are not in the key, so a pod that has one
+// and a pod that does not would otherwise share trees.
+func TestModelCacheMarksADownloadThatReadsItsPodsIdentity(t *testing.T) {
+	ref := func(name, path string) corev1.EnvVar {
+		return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: path}}}
+	}
+	resolve := func(mutate func(*corev1.Pod, *corev1.Container)) ModelCacheDownload {
+		t.Helper()
+		p := ngcFunctionPod()
+		c := initByName(p, "download-ngc-model")
+		if mutate != nil {
+			mutate(p, c)
+		}
+		d, ok := ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		if !ok {
+			t.Fatal("not a cache download")
+		}
+		return d
+	}
+	plain := resolve(nil)
+	if plain.VariesByPod {
+		t.Fatal("the plain NGC download is marked as varying by pod")
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Pod, *corev1.Container)
+		varies bool
+	}{
+		{"StatefulSet POD_NAME", func(_ *corev1.Pod, c *corev1.Container) { c.Env = append(c.Env, ref("POD_NAME", "metadata.name")) }, true},
+		{"node name", func(_ *corev1.Pod, c *corev1.Container) { c.Env = append(c.Env, ref("MY_NODE", "spec.nodeName")) }, true},
+		{"DGD index label", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "DGD_POD_INDEX", Value: "1"})
+		}, true},
+		{"Grove index", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Env = append(c.Env, ref("GROVE_PCLQ_POD_INDEX", "metadata.labels['grove.io/podclique-pod-index']"))
+		}, true},
+		{"HOSTNAME env", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "HOSTNAME", Value: "x"})
+		}, true},
+		{"host name in the script", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Args = []string{`[[ "${HOSTNAME:-}" =~ -([0-9]+)$ ]] && export NGC_MODEL_METADATA_ONLY=1; ` + strings.Join(c.Args, " ")}
+		}, true},
+		{"downward-API volume with the pod name", func(p *corev1.Pod, c *corev1.Container) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "podinfo", VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{
+				Items: []corev1.DownwardAPIVolumeFile{{Path: "name", FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}}})
+			c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "podinfo", MountPath: "/podinfo"})
+		}, true},
+		{"namespace only", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Env = append(c.Env, ref("POD_NAMESPACE", "metadata.namespace"))
+		}, false},
+		{"the platform's per-instance labels", func(_ *corev1.Pod, c *corev1.Container) {
+			c.Env = append(c.Env, ref("NVCF_FUNCTION_ID", "metadata.labels['function-id']"), ref("NVCF_INSTANCE_ID", "metadata.labels['nvca.nvcf.nvidia.io/miniservice-name']"))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := resolve(tc.mutate)
+			if d.VariesByPod != tc.varies {
+				t.Fatalf("VariesByPod = %v, want %v", d.VariesByPod, tc.varies)
+			}
+		})
+	}
+	// The identity variables' values are left out of the key, but their
+	// presence is not.
+	grove := resolve(func(_ *corev1.Pod, c *corev1.Container) {
+		c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_PCLQ_POD_INDEX", Value: "1"})
+	})
+	if grove.Key == plain.Key {
+		t.Fatal("a download that reads a Grove index shares its key with one that does not")
+	}
+	other := resolve(func(_ *corev1.Pod, c *corev1.Container) {
+		c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_PCLQ_POD_INDEX", Value: "2"})
+	})
+	if grove.Key != other.Key {
+		t.Fatal("the Grove index's value split the key")
 	}
 }

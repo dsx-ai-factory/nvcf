@@ -283,6 +283,7 @@ go_test(
         "modelvolume_release_test.go",
         "modelvolume_trust_test.go",
         "nim_backend_test.go",
+        "node_model_cache_complete_test.go",
         "node_model_cache_review_test.go",
         "node_model_cache_test.go",
         "ns_capture_agents_test.go",
