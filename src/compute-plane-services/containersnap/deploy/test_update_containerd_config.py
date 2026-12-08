@@ -178,9 +178,8 @@ class Editor(unittest.TestCase):
         run(node.config, "--revert")
         self.assertIn("config.toml.bak", node.snapshot())
 
-    def test_revert_without_a_record_refuses_when_containersnap_is_configured(self):
+    def test_revert_without_a_record_or_backup_refuses_when_containersnap_is_configured(self):
         node = Node(self)
-        node.write("config.toml.bak", "version = 2\n")
         text = node.snapshot()["config.toml"] + '[proxy_plugins.containersnap]\ntype = "snapshot"\n'
         node.write("config.toml", text)
         p = run(node.config, "--revert", check=False)
@@ -194,6 +193,80 @@ class Editor(unittest.TestCase):
         p = run("/etc/containerd/config.toml", "--root", node.dir, check=False)
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(node.snapshot(), files)
+
+    def legacy_node(self):
+        """A node an earlier editor configured: config.toml.bak is its copy of
+        the untouched file, and no edits are recorded."""
+        node = Node(self)
+        pristine = node.snapshot()["config.toml"]
+        node.write("config.toml.bak", pristine)
+        c = toml.loads(pristine)
+        cri = c["plugins"][CRI]
+        cri["containerd"]["snapshotter"] = "containersnap"
+        cri["disable_snapshot_annotations"] = False  # where that editor put it
+        c["plugins"][IMAGES] = {"snapshotter": "containersnap",
+                                "disable_snapshot_annotations": False}
+        c["proxy_plugins"] = {"containersnap": {"type": "snapshot", "address": "/s"}}
+        c["plugins"]["io.containerd.transfer.v1.local"] = {
+            "unpack_config": [{"platform": "linux/amd64", "snapshotter": "containersnap"}]}
+        node.write("config.toml", toml.dumps(c))
+        return node, toml.loads(pristine)
+
+    def test_a_legacy_install_is_migrated_and_reverts_to_its_backup(self):
+        node, pristine = self.legacy_node()
+        run(node.config, "--platforms", "linux/amd64,linux/arm64")
+        self.assertTrue(os.path.exists(node.path("containersnap-edits.json")))
+        run(node.config, "--revert")
+        self.assertEqual(node.load("config.toml"), pristine)
+
+    def test_a_legacy_install_reverts_without_a_record(self):
+        node, pristine = self.legacy_node()
+        run(node.config, "--revert")
+        self.assertEqual(node.load("config.toml"), pristine)
+        self.assertIn("config.toml.bak", node.snapshot(), "the backup is never removed")
+
+    def test_a_foreign_backup_undoes_only_containersnap_values(self):
+        # The backup lacks the CRI snapshotter key; config.toml's overlayfs
+        # value is not containersnap's, so revert must leave it.
+        node = Node(self)
+        node.write("config.toml.bak", "version = 2\n")
+        text = node.snapshot()["config.toml"] + '[proxy_plugins.containersnap]\ntype = "snapshot"\n'
+        node.write("config.toml", text)
+        run(node.config, "--revert")
+        c = node.load("config.toml")
+        self.assertNotIn("proxy_plugins", c)
+        self.assertEqual(c["plugins"][CRI]["containerd"]["snapshotter"], "overlayfs")
+
+    def test_edits_are_undone_when_the_record_cannot_be_written(self):
+        sys.path.insert(0, HERE)
+        import update_containerd_config as editor
+        node = Node(self)
+        before = node.snapshot()
+        real = editor.write_atomic
+
+        def failing(path, text):
+            if path.endswith("containersnap-edits.json"):
+                raise OSError("disk full")
+            real(path, text)
+        editor.write_atomic = failing
+        try:
+            with self.assertRaises(OSError):
+                editor.apply("/", node.config, "/s", ["linux/amd64"])
+        finally:
+            editor.write_atomic = real
+        self.assertEqual(node.snapshot(), before)
+
+    def test_revert_keeps_unpack_entries_added_since_install(self):
+        node = Node(self)
+        run(node.config)
+        c = node.load("config.toml")
+        unpack = c["plugins"]["io.containerd.transfer.v1.local"]["unpack_config"]
+        unpack.append({"platform": "linux/amd64", "snapshotter": "overlayfs"})
+        node.write("config.toml", toml.dumps(c))
+        p = run(node.config, "--revert")
+        self.assertIn("removed only the containersnap entries", p.stderr)
+        left = node.load("config.toml")["plugins"]["io.containerd.transfer.v1.local"]["unpack_config"]
+        self.assertEqual(left, [{"platform": "linux/amd64", "snapshotter": "overlayfs"}])
 
     def test_check_dump(self):
         d = tempfile.mkdtemp()
@@ -217,6 +290,13 @@ class Editor(unittest.TestCase):
             self.assertEqual(run("--check-dump", path, check=False).returncode == 0, ok, text)
             self.assertEqual(run("--check-dump", path, "--want", "absent",
                                  check=False).returncode == 0, "overlayfs" in text, text)
+        # Absent means nothing names containersnap, not only the snapshotter.
+        leftover = os.path.join(d, "leftover.toml")
+        with open(leftover, "w") as f:
+            f.write('version = 2\n[proxy_plugins.containersnap]\naddress = "s"\n'
+                    '[plugins."io.containerd.grpc.v1.cri".containerd]\nsnapshotter = "overlayfs"\n')
+        self.assertNotEqual(run("--check-dump", leftover, "--want", "absent",
+                                check=False).returncode, 0)
 
 
 @unittest.skipUnless(shutil.which("containerd"), "no containerd binary")

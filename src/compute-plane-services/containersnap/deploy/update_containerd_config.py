@@ -150,6 +150,62 @@ def read(root, f, originals, docs):
     docs[f] = toml.loads(originals[f])
 
 
+# Keys an earlier editor set in config.toml. It kept the untouched file as
+# config.toml.bak and recorded nothing else; it also set
+# disable_snapshot_annotations on the CRI plugin itself, where containerd
+# 1.7 ignores it.
+LEGACY_PATHS = [
+    ["proxy_plugins", SNAPSHOTTER],
+    ["plugins", CRI_V1, "containerd", "snapshotter"],
+    ["plugins", CRI_V1, "containerd", "disable_snapshot_annotations"],
+    ["plugins", CRI_V1, "disable_snapshot_annotations"],
+    ["plugins", IMAGES_V2, "snapshotter"],
+    ["plugins", IMAGES_V2, "disable_snapshot_annotations"],
+    ["plugins", TRANSFER, "unpack_config"],
+]
+
+
+def looks_set_by_us(path, value):
+    """Whether value is what this editor sets at path. Keeps a backup some
+    other tool made from undoing keys containersnap never touched."""
+    if path[0] == "proxy_plugins":
+        return value is not MISSING
+    if path[-1] == "snapshotter":
+        return value == SNAPSHOTTER
+    if path[-1] == "disable_snapshot_annotations":
+        return value is False
+    return isinstance(value, list) and any(
+        isinstance(e, dict) and e.get("snapshotter") == SNAPSHOTTER for e in value)
+
+
+def legacy_edits(root, config_path, current_text):
+    """The edits an earlier editor made, rebuilt from its config.toml.bak.
+
+    Used only when no edits are recorded, a config.toml.bak exists and
+    config.toml names containersnap: then the backup is that editor's copy
+    of the file before it. Returns [] otherwise.
+    """
+    bak = host(root, config_path) + ".bak"
+    if SNAPSHOTTER not in current_text or not os.path.exists(bak):
+        return []
+    with open(bak) as fh:
+        before_doc = toml.loads(fh.read())
+    current = toml.loads(current_text)
+    edits = []
+    for path in LEGACY_PATHS:
+        before, after = get(before_doc, path), get(current, path)
+        if before == after or not looks_set_by_us(path, after):
+            continue
+        created = [list(path[:i]) for i in range(1, len(path))
+                   if get(before_doc, path[:i]) is MISSING and get(current, path[:i]) is not MISSING]
+        edits.append({"file": config_path, "path": path, "before": before,
+                      "after": after, "created": created})
+    if edits:
+        print(f"no {STATE_NAME}; rebuilt {len(edits)} edits from "
+              f"{os.path.basename(bak)}, made by an earlier containersnap editor")
+    return edits
+
+
 def apply(root, config_path, socket, platforms):
     if not os.path.exists(host(root, config_path)):
         raise SystemExit(f"containerd config not found: {config_path}")
@@ -162,10 +218,12 @@ def apply(root, config_path, socket, platforms):
             raise SystemExit(f"{f} has its own imports; configure containerd by hand")
 
     state_path = state_file(root, config_path)
-    state = {"version": 1, "edits": []}
     if os.path.exists(state_path):
         with open(state_path) as fh:
             state = json.load(fh)
+    else:
+        state = {"version": 1,
+                 "edits": legacy_edits(root, config_path, originals[config_path])}
     recorded = {(e["file"], tuple(e["path"])): e for e in state["edits"]}
     changed = []
 
@@ -218,27 +276,38 @@ def apply(root, config_path, socket, platforms):
                     for p in platforms if p not in have]
         ensure(f, ["plugins", TRANSFER, "unpack_config"], entries)
 
-    if not changed:
+    if not changed and os.path.exists(state_path):
         print("containerd already configured for containersnap")
         return
     save(root, originals, docs, changed)
-    write_atomic(state_path, json.dumps(state, indent=2) + "\n")
+    try:
+        write_atomic(state_path, json.dumps(state, indent=2) + "\n")
+    except Exception:
+        # Without the record a revert cannot undo these edits: undo them now.
+        for f in changed:
+            write_atomic(host(root, f), originals[f])
+        raise
     print(f"recorded {len(state['edits'])} edits in {STATE_NAME}")
 
 
 def revert(root, config_path):
     state_path = state_file(root, config_path)
-    if not os.path.exists(state_path):
-        # No record of edits. A config.toml.bak may exist, but nothing shows
-        # who made it or when, so restoring it could undo other changes.
+    if os.path.exists(state_path):
+        with open(state_path) as fh:
+            state = json.load(fh)
+    else:
+        # No record of edits. A config.toml.bak is used only to rebuild an
+        # earlier editor's edits key by key (legacy_edits); it is never
+        # copied over config.toml, since other tools make one too.
         with open(host(root, config_path)) as fh:
-            if SNAPSHOTTER in fh.read():
+            text = fh.read()
+        state = {"edits": legacy_edits(root, config_path, text)}
+        if not state["edits"]:
+            if SNAPSHOTTER in text:
                 raise SystemExit(f"{config_path} names {SNAPSHOTTER} but no edits are "
                                  f"recorded in {STATE_NAME}; revert it by hand")
-        print("no recorded edits; nothing to revert")
-        return
-    with open(state_path) as fh:
-        state = json.load(fh)
+            print("no recorded edits; nothing to revert")
+            return
 
     originals, docs, changed = {}, {}, []
     for e in reversed(state["edits"]):
@@ -248,7 +317,22 @@ def revert(root, config_path):
                 print(f"{f}: gone; nothing to restore for {'.'.join(path)}")
                 continue
             read(root, f, originals, docs)
-        if get(docs[f], path) != e["after"]:
+        current = get(docs[f], path)
+        if current != e["after"] and path[-1] == "unpack_config" and isinstance(current, list):
+            # Changed since install: keep the other entries, but drop ours;
+            # one naming a snapshotter containerd no longer has breaks it.
+            kept = [x for x in current
+                    if not (isinstance(x, dict) and x.get("snapshotter") == SNAPSHOTTER)]
+            print(f"WARNING: {f}: {'.'.join(path)} changed since install; "
+                  f"removed only the {SNAPSHOTTER} entries", file=sys.stderr)
+            if kept or e["before"] != MISSING:
+                set_key(docs[f], path, kept)
+            else:
+                delete_key(docs[f], path, e["created"])
+            if f not in changed:
+                changed.append(f)
+            continue
+        if current != e["after"]:
             print(f"WARNING: {f}: {'.'.join(path)} changed since install; left as is",
                   file=sys.stderr)
             continue
@@ -260,12 +344,19 @@ def revert(root, config_path):
             changed.append(f)
         print(f"{f}: restored {'.'.join(path)}")
     save(root, originals, docs, changed)
-    os.remove(state_path)
+    if os.path.exists(state_path):
+        os.remove(state_path)
     print("containerd configuration reverted")
 
 
 def check_dump(dump_path, want):
-    """Check `containerd config dump` output, the configuration in effect."""
+    """Check `containerd config dump` output.
+
+    The dump merges the files on disk; a containerd that has not been
+    reloaded since they changed may still run with something else. The
+    installer reloads containerd after this check and then checks
+    `ctr plugins ls`.
+    """
     if dump_path == "-":
         dump = toml.loads(sys.stdin.read())
     else:
@@ -279,13 +370,18 @@ def check_dump(dump_path, want):
     snapshotter = section.get("snapshotter")
     annotations_off = section.get("disable_snapshot_annotations")
     proxy = dump.get("proxy_plugins", {}).get(SNAPSHOTTER)
-    print(f"in effect: snapshotter={snapshotter!r} "
+    unpack = plugins.get(TRANSFER, {}).get("unpack_config", [])
+    unpack_ours = any(isinstance(e, dict) and e.get("snapshotter") == SNAPSHOTTER
+                      for e in unpack)
+    print(f"in configuration: snapshotter={snapshotter!r} "
           f"disable_snapshot_annotations={annotations_off!r} "
-          f"proxy_plugins.{SNAPSHOTTER}={'present' if proxy else 'absent'}")
+          f"proxy_plugins.{SNAPSHOTTER}={'present' if proxy else 'absent'} "
+          f"unpack_config.{SNAPSHOTTER}={'present' if unpack_ours else 'absent'}")
     if want == SNAPSHOTTER:
         ok = snapshotter == SNAPSHOTTER and annotations_off is False and proxy
     else:
-        ok = snapshotter != SNAPSHOTTER
+        # Nothing may still name containersnap once it is gone.
+        ok = snapshotter != SNAPSHOTTER and not proxy and not unpack_ours
     if not ok:
         raise SystemExit(f"containerd's merged configuration is not as wanted ({want})")
 

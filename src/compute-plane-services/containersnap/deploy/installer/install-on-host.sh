@@ -145,7 +145,11 @@ require /host/etc/containerd
 #   unit_present         : /etc/systemd/system/containersnapd.service exists
 #   edits_present        : /etc/containerd/containersnap-edits.json exists
 #                          (update_containerd_config.py's record of its edits;
-#                          a config.toml.bak proves nothing, other tools make one)
+#                          or, from an earlier editor that kept no record,
+#                          config.toml.bak beside a config.toml that names
+#                          containersnap: the editor rebuilds the record from it;
+#                          a config.toml.bak alone proves nothing, other tools
+#                          make one)
 #   config_has_containersnap   : "containersnap" appears anywhere in /etc/containerd/config.toml
 #
 # Resulting state classification:
@@ -169,6 +173,10 @@ binary_matches_image=false
 [ -f "$bin_host"   ] && binary_present=true
 [ -f "$unit_host"  ] && unit_present=true
 [ -f "$edits_host" ] && edits_present=true
+if [ -f "$config_host" ] && grep -q containersnap "$config_host" 2>/dev/null \
+        && [ -f "$config_host.bak" ]; then
+    edits_present=true
+fi
 if [ -f "$config_host" ] && grep -q containersnap "$config_host" 2>/dev/null; then
     config_has_containersnap=true
 fi
@@ -464,8 +472,10 @@ python3 /opt/containersnap/update_containerd_config.py --root /host \
     --platforms "linux/$arch"
 if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
         | python3 /opt/containersnap/update_containerd_config.py --check-dump -; then
-    python3 /opt/containersnap/update_containerd_config.py --root /host --revert || true
-    die "containerd's merged configuration does not use containersnap; edits undone (see docs/operate/troubleshoot.md)"
+    if python3 /opt/containersnap/update_containerd_config.py --root /host --revert; then
+        die "containerd's merged configuration does not use containersnap; edits undone (see docs/operate/troubleshoot.md)"
+    fi
+    die "containerd's merged configuration does not use containersnap, and undoing the edits failed: check /etc/containerd by hand before containerd restarts (see docs/operate/troubleshoot.md)"
 fi
 
 # Try a graceful reload first (SIGHUP). Recent containerd builds
