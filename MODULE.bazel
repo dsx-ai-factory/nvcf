@@ -476,7 +476,7 @@ oci.pull(
 # JDK 25 matches --java_language_version=25 above.
 oci.pull(
     name = "distroless_java",
-    digest = "sha256:3160c01b86a90c2cf11cae052957ac5ce49951b3f668ced7665e12d63d5c6a83",
+    digest = "sha256:7416508fae39c4abe8635a8dadf87896b033d36302d5b836d0f247768b4892b4",
     image = "nvcr.io/nvidia/distroless/java",
     platforms = [
         "linux/amd64",

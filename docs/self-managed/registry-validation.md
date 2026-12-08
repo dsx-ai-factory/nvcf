@@ -31,7 +31,7 @@ Read these effects before you change a setting:
    | `docker` | `docker.io` |
    | `ecr` | `<account-id>.dkr.ecr.<region>.amazonaws.com`, for every AWS account and region |
    | `ecr-public` | `public.ecr.aws` |
-   | `acr` | Any hostname that contains `azurecr.io`, such as `<registry>.azurecr.io` |
+   | `acr` | `azurecr.io` or a subdomain such as `myregistry.azurecr.io` |
    | `volcengine` | `<registry>-<region>.cr.volces.com` |
    | `harbor` | The `hostname` that you set on the entry |
    | `artifactory` | The `hostname` that you set on the entry |

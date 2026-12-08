@@ -1379,6 +1379,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 			"test-function",
 			"v1.0",
 			&requestId,
+			acquisitionWindow{},
 		)
 
 		if err == nil {
@@ -1430,6 +1431,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 			"test-function",
 			"v1.0",
 			&requestId,
+			acquisitionWindow{},
 		)
 
 		if err != nil {
@@ -1604,7 +1606,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 
 		// First call to get a worker connection
 		workerConn1, err1 := director.getAndInitWorkerConnection(
-			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId)
+			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId, acquisitionWindow{})
 
 		if err1 != nil {
 			t.Errorf("first call: expected no error, got %v", err1)
@@ -1620,7 +1622,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 
 		// Second call with same parameters should detect closed connection and retry
 		workerConn2, err2 := director.getAndInitWorkerConnection(
-			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId)
+			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId, acquisitionWindow{})
 
 		if err2 != nil {
 			t.Errorf("second call: expected no error, got %v", err2)
@@ -1928,7 +1930,7 @@ func TestDispatchFailureLogsTheMintedRequest(t *testing.T) {
 	}))
 	defer director.Close()
 
-	_, err := director.getAndInitWorkerConnection(context.Background(), worker.NewConnectionTrackingConn(&net.TCPConn{}), "Bearer test-auth", testFunctionId, testFunctionVersionId, nil)
+	_, err := director.getAndInitWorkerConnection(context.Background(), worker.NewConnectionTrackingConn(&net.TCPConn{}), "Bearer test-auth", testFunctionId, testFunctionVersionId, nil, acquisitionWindow{})
 
 	if err == nil {
 		t.Fatal("expected the dispatch failure to be returned")

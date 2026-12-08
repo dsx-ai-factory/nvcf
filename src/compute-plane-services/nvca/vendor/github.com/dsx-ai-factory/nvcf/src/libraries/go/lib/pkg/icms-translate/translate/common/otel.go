@@ -204,6 +204,9 @@ func newOTelService(name string, selector map[string]string) *corev1.Service {
 	otelSvc.Name = name
 	otelSvc.Spec = corev1.ServiceSpec{
 		Selector: selector,
+		// The collector serves while another container keeps the selected pod
+		// NotReady, such as a worker that waits for its readiness check.
+		PublishNotReadyAddresses: true,
 	}
 
 	for _, port := range newOTelContainerPorts() {

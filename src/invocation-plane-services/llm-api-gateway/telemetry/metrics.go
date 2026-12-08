@@ -27,6 +27,7 @@ import (
 	otelmetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/requestid"
 )
 
 const (
@@ -98,6 +99,7 @@ func InitializeMetrics() {
 	_ = RateLimitSynchronizerEventsDropped()
 	_ = authRequestsTotal()
 	_ = authRequestDuration()
+	preInitCallerRequestIDMetrics()
 	preInitAuthMetrics()
 	preInitDecisionMetrics()
 	_ = lastClusterLookupDuration()
@@ -615,4 +617,26 @@ func preInitDecisionMetrics() {
 			))
 		}
 	}
+}
+
+func callerRequestIDsReplaced() otelmetric.Int64Counter {
+	return must.Get(Meter().Int64Counter(
+		metricPrefix+"caller_request_ids_replaced_total",
+		otelmetric.WithDescription("Caller request IDs replaced by reason; missing IDs are excluded."),
+	))
+}
+
+func preInitCallerRequestIDMetrics() {
+	counter := callerRequestIDsReplaced()
+	for _, reason := range []requestid.Reason{requestid.TooLong, requestid.InvalidCharacter} {
+		counter.Add(context.Background(), 0, otelmetric.WithAttributes(attribute.String("reason", string(reason))))
+	}
+}
+
+// RecordCallerRequestIDReplacement counts invalid caller IDs, excluding missing IDs.
+func RecordCallerRequestIDReplacement(ctx context.Context, reason requestid.Reason) {
+	if reason != requestid.TooLong && reason != requestid.InvalidCharacter {
+		return
+	}
+	callerRequestIDsReplaced().Add(ctx, 1, otelmetric.WithAttributes(attribute.String("reason", string(reason))))
 }

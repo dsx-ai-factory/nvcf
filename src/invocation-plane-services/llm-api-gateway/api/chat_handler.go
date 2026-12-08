@@ -39,7 +39,11 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
 )
 
-const msgUpstreamStreamIncomplete = "upstream stream ended before completion"
+const (
+	msgUpstreamStreamIncomplete        = "upstream stream ended before completion"
+	defaultChatStreamHeartbeatInterval = 15 * time.Second
+	chatStreamHeartbeatComment         = ": ping\n\n"
+)
 
 type UnaryResponseSender func(
 	c *GatewayContext,
@@ -204,8 +208,47 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 	header.Set(echo.HeaderCacheControl, "no-cache")
 	header.Set(echo.HeaderConnection, "keep-alive")
 	c.Response().WriteHeader(http.StatusOK)
+	c.Response().Flush()
 
-	for event := range wrappedStream {
+	if wrappedStream == nil {
+		_, err = c.Response().Write([]byte("data: [DONE]\n\n"))
+		if err == nil {
+			c.Response().Flush()
+		}
+		return err
+	}
+
+	interval := h.streamHeartbeatInterval()
+	var heartbeat *time.Ticker
+	var heartbeatCh <-chan time.Time
+	if interval > 0 {
+		heartbeat = time.NewTicker(interval)
+		defer heartbeat.Stop()
+		heartbeatCh = heartbeat.C
+	}
+
+	for {
+		var (
+			event provider.StreamEvent
+			ok    bool
+		)
+		select {
+		case event, ok = <-wrappedStream:
+			if !ok {
+				_, err = c.Response().Write([]byte("data: [DONE]\n\n"))
+				if err == nil {
+					c.Response().Flush()
+				}
+				return err
+			}
+		case <-heartbeatCh:
+			if _, err := c.Response().Write([]byte(chatStreamHeartbeatComment)); err != nil {
+				return err
+			}
+			c.Response().Flush()
+			continue
+		}
+
 		if event.Err != nil {
 			if errors.Is(event.Err, context.Canceled) {
 				return nil
@@ -232,14 +275,10 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 			return err
 		}
 		c.Response().Flush()
+		if heartbeat != nil {
+			heartbeat.Reset(interval)
+		}
 	}
-
-	_, err = c.Response().Write([]byte("data: [DONE]\n\n"))
-	if err == nil {
-		c.Response().Flush()
-	}
-
-	return err
 }
 
 // failChatCompletionStream ends a stream whose upstream failed after the 200: an error
@@ -487,4 +526,11 @@ func chunkHasContent(chunk *models.ChatCompletionChunk) bool {
 		}
 	}
 	return false
+}
+
+func (h *OpenAIChatHandlers) streamHeartbeatInterval() time.Duration {
+	if h == nil || h.handlers == nil {
+		return defaultChatStreamHeartbeatInterval
+	}
+	return h.handlers.chatStreamHeartbeatInterval
 }

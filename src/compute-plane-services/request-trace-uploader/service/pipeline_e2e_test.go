@@ -347,11 +347,14 @@ func TestAnUnreadableJournalKeepsTheProcessAliveButNotReady(t *testing.T) {
 func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	// The create hangs past the drain timeout, as a stalled destination
-	// would.
-	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	// Every create hangs, as a stalled destination would: the first one,
+	// which the drain cuts off one quiet window before its timeout, and
+	// the resends after it, until the drain timeout.
+	for range 10 {
+		fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	}
 	listener, base := listen(t)
-	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s"})
+	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s", config.EnvDrainQuiet: "500ms"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()
@@ -374,9 +377,10 @@ func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *tes
 	if gone(closed[0]) {
 		t.Fatal("source deleted although the create never finished")
 	}
-	// The next start finds the unfinished batch and submits it again once
-	// its short retry delay has passed.
-	next := newUploader(t, spool, fake, service.Options{}, nil)
+	// The next start, with the destination working again, finds the
+	// unfinished batch and submits it again once its short retry delay has
+	// passed.
+	next := newUploader(t, spool, backendtest.NewFake(), service.Options{}, nil)
 	waitFor(t, "the next start to upload the segment", func() bool {
 		if err := next.Pass(context.Background()); err != nil {
 			t.Fatal(err)
@@ -598,14 +602,16 @@ func TestStartupDoesNotWarnWhenDefaultBatchLimitsExceedTheBackend(t *testing.T) 
 func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 	cases := []struct {
 		name string
-		// slow holds the second create past the drain timeout.
+		// slow holds every create after the first past the drain timeout,
+		// the resend of the one the wait for quiet cut off included.
 		slow bool
 		// drain leaves the fast case room for the final intake, submit,
 		// poll and cleanup under load; the slow case must run out.
 		drain string
+		quiet string
 	}{
-		{name: "exported within the drain", drain: "10s"},
-		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s"},
+		{name: "exported within the drain", drain: "10s", quiet: "1s"},
+		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s", quiet: "500ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,13 +619,14 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 			lastActive := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
 			fake := backendtest.NewFake()
 			if tc.slow {
-				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute})
+				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute})
 			}
 			listener, _ := listen(t)
 			uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
 				config.EnvScanInterval:   "1h",
 				config.EnvStatusInterval: "1h",
 				config.EnvDrainTimeout:   tc.drain,
+				config.EnvDrainQuiet:     tc.quiet,
 			})
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)

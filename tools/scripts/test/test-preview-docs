@@ -47,7 +47,7 @@ if [[ "$5" == umbrella && "$6" == docs-mode ]]; then
   exit "${FAIL_MODE:-0}"
 fi
 [ "$1" = run ] && [ "$2" = -C ]
-[ "$3" = "$SOURCE_REPO/tools/docs-version-sync" ]
+[ "$3" = "${TOOL_ROOT:-$SOURCE_REPO}/tools/docs-version-sync" ]
 [ "$4" = . ] && [ "$5" = edition ] && [ "$6" = preview ] && [ "$7" = --repo ]
 [ "$8" != "$SOURCE_REPO" ]
 [ "$(cat "$8/fern/docs.yml")" = legacy ]
@@ -100,6 +100,54 @@ DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/default.txt" 2>&1
 [ "$(cat fern/docs.yml)" = legacy ]
 [ "$(cat docs/page.md)" = 'uncommitted candidate content' ]
 EXPECT_CHECK=1 DOCS_PREVIEW_ID='' tools/ci/preview-docs --check > "$workdir/default-check.txt" 2>&1
+# With DOCS_PREVIEW_SOURCE, content and Git history come from that checkout
+# while every script that runs comes from the checkout holding preview-docs.
+# A pull request's own copy of the tooling must never run.
+mkdir -p "$workdir/trusted/tools/ci"
+cp "$repo_root/tools/ci/preview-docs" "$workdir/trusted/tools/ci/preview-docs"
+cp tools/ci/run-fern "$workdir/trusted/tools/ci/run-fern"
+cp tools/ci/run-fern "$workdir/run-fern.orig"
+cp tools/ci/preview-docs "$workdir/preview-docs.orig"
+printf '#!/usr/bin/env bash\ntouch "%s/untrusted-tool-ran"\nexit 0\n' "$workdir" > tools/ci/run-fern
+cp tools/ci/run-fern tools/ci/preview-docs
+(cd "$workdir" && TOOL_ROOT="$workdir/trusted" DOCS_PREVIEW_SOURCE="$SOURCE_REPO" DOCS_PREVIEW_SKIP_COMMENT=1 \
+  FERN_CALL_LOG="$workdir/trusted-calls" "$workdir/trusted/tools/ci/preview-docs" > "$workdir/split.txt" 2>&1) \
+  || { echo 'preview with a separate source checkout failed'; cat "$workdir/split.txt"; exit 1; }
+[[ ! -e "$workdir/untrusted-tool-ran" ]] || { echo 'preview ran a script from the source checkout'; exit 1; }
+grep -q invoked "$workdir/trusted-calls"
+grep -q '^Preview URL: https://' "$workdir/split.txt"
+cp "$workdir/run-fern.orig" tools/ci/run-fern
+cp "$workdir/preview-docs.orig" tools/ci/preview-docs
+# Links in the docs tree are copied as content, and only when they resolve
+# inside the source checkout: a link to a file outside it stops the preview.
+printf 'outside file\n' > "$workdir/outside.txt"
+ln -s "$workdir/outside.txt" docs/outside.md
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/symlink.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a symlink out of the source checkout'; exit 1; }
+grep -q 'does not resolve to a file or directory inside docs/ or fern/' "$workdir/symlink.txt"
+rm docs/outside.md
+# A directory link that stays inside the checkout but leads to a link out of
+# it: the nested link must be checked too.
+mkdir -p linkdir
+ln -s "$workdir/outside.txt" linkdir/outside.md
+ln -s ../linkdir docs/link
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/nested.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a link nested behind a directory link'; exit 1; }
+rm docs/link
+mkdir -p docs/sub
+ln -s "$workdir/outside.txt" docs/sub/outside.md
+ln -s sub docs/link
+status=0
+DOCS_PREVIEW_SKIP_COMMENT=1 tools/ci/preview-docs > "$workdir/nested2.txt" 2>&1 || status=$?
+[ "$status" -ne 0 ] || { echo 'preview followed a nested link out of the docs tree'; exit 1; }
+rm -r docs/link docs/sub linkdir
+ln -s ../fern/candidate.yml docs/inside.md
+(cd "$workdir" && TOOL_ROOT="$workdir/trusted" DOCS_PREVIEW_SOURCE="$SOURCE_REPO" DOCS_PREVIEW_SKIP_COMMENT=1 \
+  "$workdir/trusted/tools/ci/preview-docs" > "$workdir/inside.txt" 2>&1) \
+  || { echo 'a symlink inside the source checkout was refused'; cat "$workdir/inside.txt"; exit 1; }
+rm docs/inside.md
 printf 'fixture registry\n' > fern/editions.yml
 for failure in failed unknown; do
   if [[ "$failure" == failed ]]; then
