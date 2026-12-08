@@ -57,6 +57,11 @@ const (
 	// again (CaptureEngine.Registrations): any restore of it would be
 	// unroutable.
 	ReasonNoRegistration = "no-registration"
+	// ReasonHoldExpired: a held namespace was never decided (its leader's
+	// agent gone, a driver gate or a plan that keeps waiting) and its hold
+	// expired. Not an attempt's: the agent releasing the hold counts it
+	// toward a due rule recapture (SpendRuleRecapture).
+	ReasonHoldExpired = "hold-expired"
 )
 
 var reasonClass = map[string]Class{
@@ -76,6 +81,7 @@ var reasonClass = map[string]Class{
 	ReasonOrderedStart:    Structural,
 	ReasonMemberSettling:  Transient,
 	ReasonNoRegistration:  Structural,
+	ReasonHoldExpired:     Transient,
 }
 
 // waits are the transient reasons that clear on their own while the

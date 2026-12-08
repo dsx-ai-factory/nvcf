@@ -202,9 +202,39 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 // considerHold releases a held edge pod of this node past the hold limit:
 // longer than any capture takes. The capture releases the edge it decides
 // on; this covers a capture that never decides (its leader's agent gone).
+// A pod admission held for a due rule recapture (stamped for the current
+// RecordRule) gets no refusal then, so its expiry counts as a transient
+// one (expiredRuleRecaptureHold): otherwise, when no instance is decided,
+// the recapture stays due and every scale-up waits out the hold limit.
 func (n *nsCapture) considerHold(ctx context.Context, pod *corev1.Pod) {
 	if capturehold.Held(pod) && holdExpired(pod) {
 		n.c.releaseCaptureHold(ctx, pod, "HoldExpired", "held longer than any capture takes")
+		n.expiredRuleRecaptureHold(ctx, pod)
+	}
+}
+
+// expiredRuleRecaptureHold counts pod's expired hold toward spending its
+// record's rule recapture when admission stamped it for the current
+// RecordRule (nsEngine.RefusedBeforeClaim: each namespace once, the
+// spent metric and event). The record is the one admission read: the
+// namespace's scope under the cluster's driver, which is ambiguous with
+// several driver majors (admission holds nothing for a recapture then).
+func (n *nsCapture) expiredRuleRecaptureHold(ctx context.Context, pod *corev1.Pod) {
+	a := nscapture.AdmissionOf(pod.Namespace, []corev1.Pod{*pod})
+	if a.HeldForRule != nscapture.RecordRule {
+		return
+	}
+	labels, err := n.a.namespaceLabels(ctx, pod.Namespace)
+	scope, ok := n.cfg.Scope(labels)
+	drivers := n.a.clusterDriver(ctx)
+	if err != nil || !ok || len(drivers.Majors) > 1 {
+		return
+	}
+	log := n.a.log.WithField("namespace", pod.Namespace)
+	e := &nsEngine{n: n, log: log, containers: map[string]string{}}
+	r := &nscapture.Refusal{Reason: nscapture.ReasonHoldExpired, Detail: "held longer than any capture takes"}
+	if err := e.RefusedBeforeClaim(ctx, nscapture.RecordKey(scope, drivers.Major()), a, r); err != nil {
+		log.WithError(err).Warn("namespace capture: cannot count an expired hold toward spending the rule recapture; this namespace goes uncounted")
 	}
 }
 

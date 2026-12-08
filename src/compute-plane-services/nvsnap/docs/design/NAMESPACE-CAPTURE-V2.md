@@ -487,7 +487,11 @@ cannot serve again.
     `agents-unsettled` (an agent rollout, already bounded per namespace
     by the transient wait) and `record-busy` (another capture holds the
     record: the recapture itself, whose claim ends its being due) never
-    count. A namespace held by an older-build webhook during a rollout
+    count. A stamped namespace that is never decided (its leader's agent
+    gone, a driver gate, a plan that keeps waiting) gets no refusal; its
+    hold expiring (`HoldExpired`) counts as a transient `hold-expired`
+    refusal of it, once like any other, so holds end even when no
+    instance is ever decided. A namespace held by an older-build webhook during a rollout
     carries no stamp and goes uncounted: the holds last until 3 stamped
     namespaces are refused. Spent, the record is
     served and restores nowhere, saying why: the configuration is cold
@@ -1006,6 +1010,7 @@ unused; v1 records are untouched by v2.
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
 | `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: container discovery mode without a readiness probe, or the registrations exceed the record's budget |
+| `hold-expired` | transient | not an attempt's: a namespace admission held for a due rule recapture was never decided and its hold expired; counted toward spending its rule recapture ([Slots and the restore session](#slots-and-the-restore-session)) |
 
 ### Waiting out a refusal
 

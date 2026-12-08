@@ -779,3 +779,84 @@ func TestOlderRuleRecapture_AdmissionSaysWhyItHolds(t *testing.T) {
 		t.Fatalf("made: %v %v %q", found, err, rec.HeldForRule)
 	}
 }
+
+// A namespace held for a due rule recapture whose capture is never
+// decided (the leader's agent gone, a driver gate or a plan that keeps
+// waiting) gets no refusal: its hold expires (considerHold, HoldExpired).
+// That expiry counts as a transient refusal of the namespace, once
+// however many of its pods expire, so the holds end after
+// nscapture.MaxRuleRecaptureRefusals such namespaces instead of every
+// scale-up waiting out the hold limit for good. An expired hold of a
+// namespace not stamped for the current rule never counts.
+func TestOlderRuleRecapture_ExpiredHoldsEndTheHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stamp string
+		spent bool
+	}{
+		{"stamped for the current rule", nscapture.RecordRule, true},
+		{"unstamped", "", false},
+		{"stamped for an older rule", "namespace", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-expired-"+strconv.Itoa(len(tc.name)))
+			ctx := context.Background()
+			key := b.key()
+			labels := map[string]string{"function-version-id": b.fv}
+			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+				"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
+			cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
+			cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0"
+			if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			b.namespace(t, "sr-new", time.Now())
+			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
+				if rec, found, _ := b.n.record(ctx, "sr-new", labels); found || rec.HeldForRule != nscapture.RecordRule {
+					t.Fatalf("namespace %d: not held for the rule recapture while it is due: %v %q", i, found, rec.HeldForRule)
+				}
+				ns := "sr-h" + strconv.Itoa(i)
+				b.namespace(t, ns, time.Now())
+				// Two held pods of the namespace expire: it counts once.
+				for _, name := range []string{"engine-0", "engine-1"} {
+					p := held(stsRank(name, "0", "1", types.UID("sts-"+ns), false), time.Now().Add(-captureHoldLimit-time.Minute))
+					p.Namespace = ns
+					if tc.stamp != "" {
+						p.Annotations[nscapture.HeldForRuleAnnotation] = tc.stamp
+					}
+					createPods(t, b.c.a.kubeClient, p)
+					cur, err := b.c.a.kubeClient.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					b.n.considerHold(ctx, cur)
+					if !settled(t, b.c.a.kubeClient, p) {
+						t.Fatalf("%s/%s: an expired hold was not released", ns, name)
+					}
+				}
+				d := b.get(t, key)
+				if tc.spent && i < nscapture.MaxRuleRecaptureRefusals-1 && !strings.HasSuffix(d[nscapture.RuleRecaptureRefusalsKey], ns) {
+					t.Fatalf("namespace %d: its expired hold did not count once: %v", i, d)
+				}
+			}
+			_, found, err := b.n.record(ctx, "sr-new", labels)
+			d := b.get(t, key)
+			if err != nil || found != tc.spent || nscapture.RuleRecaptureDue(d) == tc.spent || d["state"] != criuGroupStateComplete {
+				t.Fatalf("spent %v: next namespace served %v (%v), record %v", tc.spent, found, err, d)
+			}
+			if !tc.spent && d[nscapture.RuleRecaptureRefusalsKey] != "" {
+				t.Fatalf("expired holds not stamped for the current rule counted: %v", d)
+			}
+			ev := ""
+			for e := event(b.c.a.events.(*k8sevents.FakeRecorder)); e != ""; e = event(b.c.a.events.(*k8sevents.FakeRecorder)) {
+				if strings.Contains(e, eventRuleRecaptureSpent) {
+					ev = e
+				}
+			}
+			if (ev != "") != tc.spent {
+				t.Fatalf("spent %v, event %q", tc.spent, ev)
+			}
+		})
+	}
+}
