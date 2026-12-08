@@ -245,6 +245,12 @@ func checkICMSRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("refusing ICMS redirect to %s://%s: only the configured ICMS origin %s://%s is allowed",
 			req.URL.Scheme, req.URL.Host, via[0].URL.Scheme, via[0].URL.Host)
 	}
+	// Once a redirect reaches HTTPS, a later one may not return to HTTP, even
+	// on the configured origin.
+	if previous := via[len(via)-1].URL; strings.EqualFold(previous.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing ICMS redirect from %s://%s to %s://%s: an ICMS redirect may not leave HTTPS",
+			previous.Scheme, previous.Host, req.URL.Scheme, req.URL.Host)
+	}
 	return nil
 }
 

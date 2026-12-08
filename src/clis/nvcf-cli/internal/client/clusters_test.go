@@ -583,3 +583,33 @@ func TestCheckICMSRedirectStopsAfterTheLimit(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stopped after 10 ICMS redirects")
 }
+
+// checkICMSRedirect sees the original request first in via and the latest hop
+// last. Each case is a whole redirect chain ending in the hop being checked.
+func TestCheckICMSRedirectChains(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		chain   []string
+		wantErr string
+	}{
+		{"upgrade to HTTPS", []string{"http://sis.example.test", "https://sis.example.test/v1"}, ""},
+		{"stay on HTTPS after the upgrade", []string{"http://sis.example.test", "https://sis.example.test/v1", "https://sis.example.test/v2"}, ""},
+		{"return to HTTP after the upgrade", []string{"http://sis.example.test", "https://sis.example.test/v1", "http://sis.example.test/v2"}, "may not leave HTTPS"},
+		{"stay on the configured HTTP origin", []string{"http://sis.example.test:8080", "http://sis.example.test:8080/v1", "http://sis.example.test:8080/v2"}, ""},
+		{"leave the origin on a later hop", []string{"https://sis.example.test", "https://sis.example.test/v1", "https://other.example.test/v2"}, "refusing ICMS redirect"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var via []*http.Request
+			for _, hop := range tc.chain[:len(tc.chain)-1] {
+				via = append(via, httptest.NewRequest(http.MethodGet, hop, nil))
+			}
+			err := checkICMSRedirect(httptest.NewRequest(http.MethodGet, tc.chain[len(tc.chain)-1], nil), via)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}

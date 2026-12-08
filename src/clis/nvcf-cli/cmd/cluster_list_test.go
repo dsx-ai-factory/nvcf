@@ -20,12 +20,14 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/cobra"
@@ -292,6 +294,42 @@ func TestClusterListExplicitICMSKeyOverridesSavedKey(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"Bearer explicit-icms-key"}, *auths)
+}
+
+// The live cluster-groups BDD scenario reads this --debug line to prove which
+// credential each listing sent, so its wording is part of that contract.
+// Neither the debug line nor the HTTP debug log may print the credential.
+func TestClusterListDebugNamesTheCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		creds      map[string]string
+		wantSource string
+		secret     string
+	}{
+		{"ICMS API key", map[string]string{"icms_api_key": "nvapi-icms-secret", "token": "admin-secret", "debug": "true"}, "using the ICMS API key", "nvapi-icms-secret"},
+		{"admin token", map[string]string{"token": "admin-secret", "debug": "true"}, "using the admin token", "admin-secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := setupClusterListTest(t, tc.creds)
+			srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+			// JSON mode silences debug output, and another test may leave it on.
+			logging.SetJSONOutput(false)
+			var httpLog bytes.Buffer
+			originalLog := log.Writer()
+			log.SetOutput(&httpLog)
+			t.Cleanup(func() { log.SetOutput(originalLog) })
+
+			var err error
+			stdout := captureStdout(t, func() { _, err = runClusterListCmd(t, cmd, srv.URL) })
+
+			require.NoError(t, err)
+			assert.Equal(t, []string{"Bearer " + tc.secret}, *auths)
+			assert.Contains(t, stdout, "for account nvcf-default "+tc.wantSource)
+			assert.NotContains(t, stdout, tc.secret)
+			assert.Contains(t, httpLog.String(), "Authorization: [REDACTED]", "the HTTP debug log must cover the ICMS request")
+			assert.NotContains(t, httpLog.String(), tc.secret)
+		})
+	}
 }
 
 // With OAuth2 client credentials configured, the OAuth2 transport would
