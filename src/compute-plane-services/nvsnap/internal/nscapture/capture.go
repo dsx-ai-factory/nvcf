@@ -159,11 +159,23 @@ type Capturer struct {
 	// sampling the clients of a member that may start cold elsewhere
 	// (default 10 s); a sweep past it is a transient refusal.
 	SampleDeadline time.Duration
-	// ReadRef reads ConfigMap or Secret name (kind) of namespace ns, what
-	// a member's container references (Refs); nil reads none.
-	ReadRef func(ctx context.Context, ns, kind, name string) (data map[string]string, found bool, err error)
-	Now     func() time.Time
-	Sleep   func(context.Context, time.Duration) error
+	// ReadRef reads ConfigMap name of namespace ns, what a member's
+	// dumped container references (Refs); nil reads none. An error
+	// wrapping ErrRefTransient (a timeout, throttling, a server error) is
+	// tried again; any other leaves the reference unknown.
+	ReadRef func(ctx context.Context, ns, name string) (Ref, error)
+	// RefTimeout bounds one ReadRef (default 5 s), RefDeadline all of an
+	// attempt's (default 10 s).
+	RefTimeout, RefDeadline time.Duration
+	// Registrations reads, before anything is held or claimed, the
+	// Kubernetes registration of each member that has one to keep (a
+	// Kubernetes-discovery GPU worker), by member; "" for a member
+	// without. A refusal ends the attempt: transient when it may read
+	// later, structural when a member can never have one kept. nil: the
+	// Checkpoint results' registrations are used.
+	Registrations func(ctx context.Context, plan *Plan) ([]string, *Refusal)
+	Now           func() time.Time
+	Sleep         func(context.Context, time.Duration) error
 	// Seen returns when key was first asked about (and remembers now on
 	// the first call): when a worker was first seen unheld with its
 	// inference ready. nil: always now, so no worker ever times out.
@@ -418,6 +430,14 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
+	// So are the registrations a restore writes again: one that cannot
+	// be read now must not leave a capture that restores unroutable.
+	var regs []string
+	if c.Registrations != nil {
+		if regs, r = c.Registrations(ctx, plan); r != nil {
+			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
+		}
+	}
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
@@ -484,6 +504,14 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// How each member's restored container depends on the namespace;
 	// known only now, from the container each member's dump saved.
+	if regs != nil {
+		for i := range results {
+			results[i].Registrations = ""
+			if i < len(regs) {
+				results[i].Registrations = regs[i]
+			}
+		}
+	}
 	DecideNamespace(&rec, plan.Members, ns, results, clients, refs)
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
@@ -730,43 +758,80 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 // access to Secrets, so what one supplies cannot be told.
 var errSecretNotRead = errors.New("the agent does not read Secrets")
 
-// readRefs reads, through c.ReadRef, every ConfigMap that a container of
-// a member of plan references, and returns them as the Refs the
-// namespace dependence is judged with. One that does not exist reads as
-// absent. Any other error is a transient refusal (member-changed): the
-// attempt is tried again rather than a member recorded as depending on
-// the namespace in a way that cannot be told. Secrets are not read; nil
+// ErrRefTransient marks a ReadRef error that may clear on its own: a
+// timeout, throttling, or a server error.
+var ErrRefTransient = errors.New("transient")
+
+// readRefs reads, through c.ReadRef, every ConfigMap that the dumped
+// container of a member of plan references (Member.Container; every
+// regular container when not known), at once, each within RefTimeout and
+// all within RefDeadline, and returns them as the Refs the namespace
+// dependence is judged with. A transient error (ErrRefTransient, or a
+// read past its time) is a transient refusal (member-changed), tried
+// again. Any other error (Forbidden) leaves that reference unknown, which
+// counts as depending on the namespace by name: a member that cannot be
+// judged binds the capture, or starts cold elsewhere, rather than keep
+// the namespace from being captured at all. Secrets are not read; nil
 // ReadRef reads nothing (every reference is then unknown).
 func (c *Capturer) readRefs(ctx context.Context, plan *Plan) (Refs, *Refusal) {
 	if c.ReadRef == nil {
 		return nil, nil
 	}
+	per, all := c.RefTimeout, c.RefDeadline
+	if per == 0 {
+		per = 5 * time.Second
+	}
+	if all == 0 {
+		all = 10 * time.Second
+	}
+	actx, cancel := context.WithTimeout(ctx, all)
+	defer cancel()
 	type entry struct {
-		d     map[string]string
-		found bool
+		ref Ref
+		err error
+		by  string
 	}
-	got := map[string]entry{}
+	got := map[string]*entry{}
 	for _, m := range plan.Members {
-		for _, name := range ReferencedConfigMaps(m.Pod) {
-			if _, done := got[name]; done {
-				continue
+		for _, name := range ReferencedConfigMaps(m.Pod, m.Container) {
+			if got[name] == nil {
+				got[name] = &entry{by: m.Pod.Name}
 			}
-			d, found, err := c.ReadRef(ctx, plan.Namespace, "ConfigMap", name)
-			if err != nil {
-				return nil, refuse(ReasonMemberChanged, "pod %s: ConfigMap %s it references cannot be read: %v", m.Pod.Name, name, err)
-			}
-			got[name] = entry{d, found}
 		}
 	}
-	return func(kind, name string) (map[string]string, bool, error) {
+	var wg sync.WaitGroup
+	for name, e := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rctx, cancel := context.WithTimeout(actx, per)
+			defer cancel()
+			e.ref, e.err = c.ReadRef(rctx, plan.Namespace, name)
+			if e.err != nil && rctx.Err() != nil {
+				e.err = fmt.Errorf("%w: %w", ErrRefTransient, e.err)
+			}
+		}()
+	}
+	wg.Wait()
+	names := make([]string, 0, len(got))
+	for n := range got {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if e := got[n]; errors.Is(e.err, ErrRefTransient) || errors.Is(e.err, context.DeadlineExceeded) {
+			return nil, refuse(ReasonMemberChanged, "pod %s: ConfigMap %s it references cannot be read now: %v", e.by, n, e.err)
+		}
+	}
+	return func(kind, name string) (Ref, error) {
 		if kind != "ConfigMap" {
-			return nil, false, errSecretNotRead
+			return Ref{}, errSecretNotRead
 		}
-		e, ok := got[name]
-		if !ok {
-			return nil, false, fmt.Errorf("ConfigMap %s was not read before the capture", name)
+		e := got[name]
+		if e == nil {
+			return Ref{}, fmt.Errorf("ConfigMap %s was not read before the capture", name)
 		}
-		return e.d, e.found, nil
+		return e.ref, e.err
 	}, nil
 }
 

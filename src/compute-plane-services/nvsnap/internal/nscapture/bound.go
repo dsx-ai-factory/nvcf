@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -55,11 +56,22 @@ type Dependence struct {
 	ByName bool
 }
 
-// Refs reads what a container references in its pod's namespace: the
-// data of ConfigMap or Secret name (kind "ConfigMap" or "Secret"). found
-// is false for one that does not exist; err is set when it cannot be
-// read. A nil Refs reads nothing: every reference is unknown.
-type Refs func(kind, name string) (data map[string]string, found bool, err error)
+// Ref is a ConfigMap or Secret as a capture read it.
+type Ref struct {
+	// Data is its content; Found is false for one that does not exist.
+	Data  map[string]string
+	Found bool
+	// Changed is when it was last written (its newest managedFields
+	// time, or its creation), zero when not known. A reference written
+	// after the container started may not be what the container read:
+	// it counts as unknown.
+	Changed time.Time
+}
+
+// Refs reads what a container references in its pod's namespace:
+// ConfigMap or Secret name (kind "ConfigMap" or "Secret"); err is set when
+// it cannot be read. A nil Refs reads nothing: every reference is unknown.
+type Refs func(kind, name string) (Ref, error)
 
 // NamespaceDependence returns how container of pod depends on namespace
 // ns once restored, reading the ConfigMaps and Secrets it references
@@ -106,14 +118,18 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 		if refs == nil {
 			return nil, false, kind + " " + name + " is not read"
 		}
-		d, found, err := refs(kind, name)
+		r, err := refs(kind, name)
 		switch {
 		case err != nil:
 			return nil, false, kind + " " + name + " cannot be read: " + err.Error()
-		case !found:
+		case !r.Found:
 			return nil, false, ""
 		}
-		return d, true, ""
+		if started := containerStarted(pod, c.Name); !started.IsZero() && r.Changed.After(started) {
+			return nil, false, kind + " " + name + " was written at " + r.Changed.UTC().Format(time.RFC3339) +
+				", after the container started at " + started.UTC().Format(time.RFC3339) + ": what it read then cannot be told"
+		}
+		return r.Data, true, ""
 	}
 	var reads string
 	env := map[string]string{}
@@ -192,6 +208,17 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 		reads = c.Name + ": " + why
 	}
 	return Dependence{Why: reads}
+}
+
+// containerStarted is when container name of pod last started running,
+// zero when not known.
+func containerStarted(pod *corev1.Pod, name string) time.Time {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name && cs.State.Running != nil {
+			return cs.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
 }
 
 func orMissing(why string) string {
@@ -300,26 +327,36 @@ func isServiceAccountVolume(v corev1.Volume) bool {
 	return token && ca && nsFile
 }
 
-// ReferencedConfigMaps are the ConfigMaps any container of pod references
-// (envFrom, configMapKeyRef env, ConfigMap volumes and projected sources),
-// sorted, without the service-account volume's CA bundle.
-func ReferencedConfigMaps(pod *corev1.Pod) []string {
+// ReferencedConfigMaps are the ConfigMaps container of pod references
+// (envFrom, configMapKeyRef env, ConfigMap volumes and projected sources
+// mounted into it), sorted, without the service-account volume's CA
+// bundle. container "" is every regular container: the dump saves one of
+// them. Init containers start again in a placeholder: never read.
+func ReferencedConfigMaps(pod *corev1.Pod, container string) []string {
 	set := map[string]bool{}
-	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
-		for _, c := range cs {
-			for _, f := range c.EnvFrom {
-				if f.ConfigMapRef != nil {
-					set[f.ConfigMapRef.Name] = true
-				}
+	mounted := map[string]bool{}
+	for _, c := range pod.Spec.Containers {
+		if container != "" && c.Name != container {
+			continue
+		}
+		for _, f := range c.EnvFrom {
+			if f.ConfigMapRef != nil {
+				set[f.ConfigMapRef.Name] = true
 			}
-			for _, e := range c.Env {
-				if e.ValueFrom != nil && e.ValueFrom.ConfigMapKeyRef != nil {
-					set[e.ValueFrom.ConfigMapKeyRef.Name] = true
-				}
+		}
+		for _, e := range c.Env {
+			if e.ValueFrom != nil && e.ValueFrom.ConfigMapKeyRef != nil {
+				set[e.ValueFrom.ConfigMapKeyRef.Name] = true
 			}
+		}
+		for _, m := range c.VolumeMounts {
+			mounted[m.Name] = true
 		}
 	}
 	for _, v := range pod.Spec.Volumes {
+		if !mounted[v.Name] {
+			continue
+		}
 		switch {
 		case v.ConfigMap != nil:
 			set[v.ConfigMap.Name] = true

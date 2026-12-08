@@ -52,6 +52,11 @@ const (
 	// or whether a member reaches it could not be read: waited on
 	// (Capturer, settling); past the bound, not-warm.
 	ReasonMemberSettling = "member-settling"
+	// ReasonNoRegistration: a GPU member registers through Kubernetes,
+	// and its registration can never be kept for a restore to write
+	// again (CaptureEngine.Registrations): any restore of it would be
+	// unroutable.
+	ReasonNoRegistration = "no-registration"
 )
 
 var reasonClass = map[string]Class{
@@ -70,6 +75,7 @@ var reasonClass = map[string]Class{
 	ReasonRecordBusy:      Transient,
 	ReasonOrderedStart:    Structural,
 	ReasonMemberSettling:  Transient,
+	ReasonNoRegistration:  Structural,
 }
 
 // waits are the transient reasons that clear on their own while the

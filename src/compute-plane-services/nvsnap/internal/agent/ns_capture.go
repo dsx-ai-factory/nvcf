@@ -249,7 +249,7 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 		return nsDecidedRecheck
 	}
 	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt,
-		ReadRef: n.a.readMemberRef}
+		ReadRef: n.a.readMemberRef, Registrations: n.a.memberRegistrations}
 	res := capt.Attempt(ctx, ns)
 	fields := logrus.Fields{"outcome": res.Outcome, "record": res.Key, "members": res.Members, "holdMode": res.HoldMode}
 	if res.HoldDetail != "" {
@@ -417,6 +417,13 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 	a := e.n.a
 	var ranks, companions []*corev1.Pod
 	companionContainers := map[string]string{}
+	// The container each member's dump saves: its references are what
+	// the capture reads (nscapture.Member.Container).
+	defer func() {
+		for i, m := range plan.Members {
+			plan.Members[i].Container = e.containers[m.Pod.Name]
+		}
+	}()
 	for _, m := range plan.Members {
 		if m.GPU {
 			if !a.gpushareEnabledFor(m.Pod) {
@@ -549,32 +556,6 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
 			CaptureID: capture, Companion: !m.GPU, KeepPeers: plan.Addrs}
 	}
-	// Read while the members serve, as a v1 group capture does: a
-	// restore into another namespace writes a worker's registration again
-	// for its placeholder (kube_discovery.go). One that cannot be read is
-	// not kept: the member's capture then restores only into this
-	// namespace when it reads its namespace (nscapture.DecideNamespace).
-	regs := make([]string, len(plan.Members))
-	total := 0
-	for i, m := range plan.Members {
-		if !m.GPU || !kubeDiscoveryRank(m.Pod) {
-			continue
-		}
-		r, err := a.registrationsOf(ctx, m.Pod)
-		if err == nil {
-			var b []byte
-			if b, err = json.Marshal(r); err == nil {
-				if total += len(b); total > kubeRegistrationBudget {
-					err = fmt.Errorf("the members' registrations take more than %d bytes", kubeRegistrationBudget)
-				} else {
-					regs[i] = string(b)
-				}
-			}
-		}
-		if err != nil {
-			e.log.WithError(err).WithField("pod", m.Pod.Name).Info("namespace capture: the member's Kubernetes registration is not kept; its capture restores into another namespace only if it does not read its namespace")
-		}
-	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
 	defer cancel()
 	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1}, e.log)
@@ -602,7 +583,7 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 			dumped = reqs[i].ContainerName
 		}
 		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: dumped,
-			Bundle: webhook.PodBundleID(plan.Members[i].Pod), Registrations: regs[i]}
+			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
 	}
 	return out, stopped, nil
 }
@@ -797,19 +778,23 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	}()
 }
 
-// readMemberRef reads ConfigMap name (kind) of namespace ns for a
-// member's namespace dependence (nscapture.Refs). A Secret is not read:
-// the agent has no access to Secrets, so what one supplies is unknown.
-func (a *Agent) readMemberRef(ctx context.Context, ns, kind, name string) (map[string]string, bool, error) {
-	if kind != "ConfigMap" {
-		return nil, false, fmt.Errorf("the agent does not read %ss", kind)
-	}
+// readMemberRef reads ConfigMap name of namespace ns for a namespace
+// capture (nscapture.Capturer.ReadRef): its content, and when it was last
+// written (its newest managedFields time, else its creation; managedFields
+// can be stripped, and then an edit is not seen). A timeout, throttling or
+// a server error is nscapture.ErrRefTransient; anything else (Forbidden)
+// leaves the reference unknown. Secrets are never read: the agent has no
+// access to them.
+func (a *Agent) readMemberRef(ctx context.Context, ns, name string) (nscapture.Ref, error) {
 	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return nil, false, nil
+		return nscapture.Ref{}, nil
 	}
 	if err != nil {
-		return nil, false, err
+		if transientAPIError(err) || ctx.Err() != nil {
+			return nscapture.Ref{}, fmt.Errorf("%w: %w", nscapture.ErrRefTransient, err)
+		}
+		return nscapture.Ref{}, err
 	}
 	d := map[string]string{}
 	for k, v := range cm.Data {
@@ -818,7 +803,57 @@ func (a *Agent) readMemberRef(ctx context.Context, ns, kind, name string) (map[s
 	for k, v := range cm.BinaryData {
 		d[k] = string(v)
 	}
-	return d, true, nil
+	changed := cm.CreationTimestamp.Time
+	for _, f := range cm.ManagedFields {
+		if f.Time != nil && f.Time.After(changed) {
+			changed = f.Time.Time
+		}
+	}
+	return nscapture.Ref{Data: d, Found: true, Changed: changed}, nil
+}
+
+// transientAPIError reports an API error that may clear on its own: a
+// timeout, throttling, or a server error.
+func transientAPIError(err error) bool {
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+		apierrors.IsInternalError(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsUnexpectedServerError(err) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// memberRegistrations reads, for a namespace capture and before anything
+// is held or claimed, the Kubernetes registration of every GPU member
+// that registers through Kubernetes (kubeDiscoveryRank), by member: a
+// restore writes it again for the member's placeholder, the verify
+// restore included, since the restored worker keeps its instance and
+// does not register again. A member that can never have one kept (a
+// container-mode worker without a readiness probe, readyOnlyOnceRestored;
+// registrations past kubeRegistrationBudget) is a structural refusal: any
+// restore of it would be unroutable. One that cannot be read now (the
+// list failed, it has not registered yet) is transient.
+func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) ([]string, *nscapture.Refusal) {
+	out := make([]string, len(plan.Members))
+	total := 0
+	for i, m := range plan.Members {
+		if !m.GPU || !kubeDiscoveryRank(m.Pod) {
+			continue
+		}
+		if err := readyOnlyOnceRestored(m.Pod); err != nil {
+			return nil, &nscapture.Refusal{Reason: nscapture.ReasonNoRegistration, Detail: fmt.Sprintf("pod %s: %v", m.Pod.Name, err)}
+		}
+		r, err := a.registrationsOf(ctx, m.Pod)
+		if err != nil {
+			return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("pod %s: its Kubernetes registration cannot be read now: %v", m.Pod.Name, err)}
+		}
+		b, err := json.Marshal(r)
+		if err != nil {
+			return nil, &nscapture.Refusal{Reason: nscapture.ReasonNoRegistration, Detail: fmt.Sprintf("pod %s: %v", m.Pod.Name, err)}
+		}
+		if total += len(b); total > kubeRegistrationBudget {
+			return nil, &nscapture.Refusal{Reason: nscapture.ReasonNoRegistration, Detail: fmt.Sprintf("the members' registrations take more than %d bytes", kubeRegistrationBudget)}
+		}
+		out[i] = string(b)
+	}
+	return out, nil
 }
 
 // nsRecordReadBackoff are the waits between reads of a restore's record
@@ -1040,21 +1075,27 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	return nil
 }
 
-// writeNamespaceRegistrations writes, for each placeholder of ph (by
-// slot of rec, as nscapture.Record.For gives it) whose member's
+// writeNamespaceRegistrations writes, for each GPU member's placeholder of
+// ph (by slot of rec, as nscapture.Record.For gives it) whose member's
 // registration the capture kept (rec.Registrations), that registration as
 // the placeholder's, in the placeholder's namespace (writeRegistrations).
+// A GPU placeholder that registers through Kubernetes with none kept is
+// an error: its restore would be unroutable.
 func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+	// Every GPU member's placeholder (the members whose registration a
+	// capture keeps), so that one that registers through Kubernetes and
+	// has none kept fails the restore (writeRegistrations) rather than
+	// restore unroutable.
 	data := map[string]string{}
 	var ranks []*corev1.Pod
 	for i, p := range ph {
+		if i >= len(rec.GPU) || !rec.GPU[i] {
+			continue
+		}
 		if i < len(rec.Registrations) && rec.Registrations[i] != "" {
 			data[fmt.Sprintf(kubeRegistrationKey, len(ranks))] = rec.Registrations[i]
-			ranks = append(ranks, p)
 		}
-	}
-	if len(ranks) == 0 {
-		return nil
+		ranks = append(ranks, p)
 	}
 	return a.writeRegistrations(ctx, data, ranks)
 }

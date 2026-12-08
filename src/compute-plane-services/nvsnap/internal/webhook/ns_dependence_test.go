@@ -40,19 +40,19 @@ func realAdmitted(t *testing.T, name, ns string) *corev1.Pod {
 // configuration do not, and the optional NATS ConfigMap does not exist.
 // Secrets are not read.
 func realRefs(ns string) nscapture.Refs {
-	return func(kind, name string) (map[string]string, bool, error) {
+	return func(kind, name string) (nscapture.Ref, error) {
 		if kind != "ConfigMap" {
-			return nil, false, errors.New("secrets are not read")
+			return nscapture.Ref{}, errors.New("secrets are not read")
 		}
 		switch name {
 		case "grafana-alloy-config":
-			return map[string]string{"config.alloy": `"__address__" = "dynamo-frontend-0.dynamo-frontend-headless.` + ns + `.svc.cluster.local:8000"`}, true, nil
+			return nscapture.Ref{Data: map[string]string{"config.alloy": `"__address__" = "dynamo-frontend-0.dynamo-frontend-headless.` + ns + `.svc.cluster.local:8000"`}, Found: true}, nil
 		case "mini-service-frontend-router-policy":
-			return map[string]string{"policy.yaml": "mode: round-robin"}, true, nil
+			return nscapture.Ref{Data: map[string]string{"policy.yaml": "mode: round-robin"}, Found: true}, nil
 		case "mini-service-worker-readiness":
-			return map[string]string{"config.json": `{"port": 8000}`, "frontend-readiness.py": "import json"}, true, nil
+			return nscapture.Ref{Data: map[string]string{"config.json": `{"port": 8000}`, "frontend-readiness.py": "import json"}, Found: true}, nil
 		}
-		return nil, false, nil
+		return nscapture.Ref{}, nil
 	}
 }
 

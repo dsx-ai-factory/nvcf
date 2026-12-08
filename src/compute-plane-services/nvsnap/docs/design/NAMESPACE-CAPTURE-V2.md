@@ -485,20 +485,32 @@ aliases (`serviceAddrs`) are kept for the restore.
     `metadata.namespace` fieldRef standing for the namespace. A value read
     from a ConfigMap (`envFrom`, a `configMapKeyRef`, a ConfigMap volume
     or projected ConfigMap source mounted into the container) names it
-    when its content does. The capture reads every ConfigMap a member
-    references (`Capturer.ReadRef`) before it holds the edge or claims
-    the record. A read that fails for any reason but absence (a
-    throttle, a timeout) is a transient refusal (`member-changed`), tried
-    again: it never records a dependence that cannot be told. An
-    optional reference to a ConfigMap that does not exist supplies
-    nothing;
+    when its content does. Before it holds the edge or claims the
+    record, the capture reads the ConfigMaps that each member's dumped
+    container references (the container the engine's preflight picks,
+    `Member.Container`; init containers start again in a placeholder and
+    are not read), all at once, each within `RefTimeout` (5 s) and all
+    within `RefDeadline` (10 s) (`Capturer.ReadRef`). A timeout,
+    throttling or a server error is a transient refusal
+    (`member-changed`), tried again, and not counted against the
+    configuration's attempts. Any other error (Forbidden) leaves that
+    reference unknown, so a ConfigMap the agent may not read binds the
+    member's capture, or starts it cold elsewhere, rather than keep the
+    namespace from being captured at all. An optional reference to a
+    ConfigMap that does not exist supplies nothing. A ConfigMap written
+    after the dumped container started (its newest `managedFields` time,
+    else its creation) may not be what the process read at start, so it
+    is unknown too. The capture judges the spec this way rather than the
+    dumped process's environment, which it does not read before the
+    freeze. An edit that leaves no `managedFields` time is not seen;
   - by read: an env `metadata.namespace` fieldRef, or a downward-API
     volume carrying `metadata.namespace` that is mounted into the
     container;
   - unknown, which counts as by name: the dump names no container of the
-    pod; a required ConfigMap does not exist; or the container takes a
-    Secret (`envFrom`,
-    `secretKeyRef`, a Secret volume or projected source). The agent has no
+    pod; a required ConfigMap does not exist, may not be read
+    (Forbidden), or was written after the container started; or the
+    container takes a Secret (`envFrom`, `secretKeyRef`, a Secret volume
+    or projected source). The agent has no
     read access to Secrets, and is not given it for this.
 
   The service-account volume Kubernetes mounts into every pod is neutral,
@@ -533,15 +545,23 @@ aliases (`serviceAddrs`) are kept for the restore.
   | no GPU | any | starts cold, with every member of its controller, as a left-out member does. Exception: the capture is bound if a member of that controller holds GPU state, or if another member holds a client connection to one. |
 
   A kept registration is v1's. The agent reads it while the member
-  serves, for a GPU member that is a Kubernetes-discovery Dynamo component
-  (`kube_discovery.go` `registrationsOf`, with its container-mode
-  readiness check). The record keeps it as `kubeRegistrations.<i>`, the
+  serves, before the edge is held or the record claimed
+  (`Capturer.Registrations`, `memberRegistrations`), for every GPU member
+  that is a Kubernetes-discovery Dynamo component (`kube_discovery.go`
+  `registrationsOf`). One that cannot be read now (the list failed, the
+  worker has not registered yet) is a transient refusal. One that can
+  never be kept is `no-registration`, structural: a container-mode worker
+  without a readiness probe (`readyOnlyOnceRestored`), or registrations
+  past the record's budget. No capture is made that would restore
+  unroutable. The record keeps it as `kubeRegistrations.<i>`, the
   key a v1 group record uses, whatever the member's dependence: the
   verify restore writes it too, and binding (not dropping it) is what
   keeps a restore elsewhere from using it. Before the restore, it is
   written for the
   placeholder (`writeRegistrations`): named after the placeholder, owned
-  by it, at its address, in its namespace. If it cannot be written, the
+  by it, at its address, in its namespace. Every GPU member's placeholder
+  is passed, so one that registers through Kubernetes with none kept
+  fails the restore as a backstop. If it cannot be written, the
   namespace starts cold. A restored worker's own watches still point at
   the old namespace. A v1 restore of a Kubernetes-discovery worker into a
   new namespace runs the same way: those watches are refused (403), and
@@ -778,6 +798,7 @@ unused; v1 records are untouched by v2.
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
+| `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: container discovery mode without a readiness probe, or the registrations exceed the record's budget |
 
 ### Waiting out a refusal
 

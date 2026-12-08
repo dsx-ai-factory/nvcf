@@ -33,29 +33,34 @@ func repeated(c Conn) [][]Conn {
 
 // testRefs are the ConfigMaps of sr-a the tests reference: names (whose
 // key etcd names the namespace), nsonly (NS is the namespace), plain,
-// broken (cannot be read); absent does not exist. Secrets are not read.
-func testRefs(kind, name string) (map[string]string, bool, error) {
+// broken (Forbidden), throttled (a transient error), edited (written after
+// every container started); absent does not exist. Secrets are not read.
+func testRefs(kind, name string) (Ref, error) {
 	if kind != "ConfigMap" {
-		return nil, false, errors.New("secrets are not read")
+		return Ref{}, errors.New("secrets are not read")
 	}
 	switch name {
 	case "names":
-		return map[string]string{"etcd": "http://etcd.sr-a.svc:2379"}, true, nil
+		return Ref{Data: map[string]string{"etcd": "http://etcd.sr-a.svc:2379"}, Found: true}, nil
 	case "nsonly":
-		return map[string]string{"NS": "sr-a"}, true, nil
+		return Ref{Data: map[string]string{"NS": "sr-a"}, Found: true}, nil
 	case "plain":
-		return map[string]string{"x": "y"}, true, nil
+		return Ref{Data: map[string]string{"x": "y"}, Found: true}, nil
+	case "edited":
+		return Ref{Data: map[string]string{"x": "y"}, Found: true, Changed: time.Now().Add(time.Hour)}, nil
 	case "broken":
-		return nil, false, errors.New("forbidden")
+		return Ref{}, errors.New("configmaps \"broken\" is forbidden")
+	case "throttled":
+		return Ref{}, fmt.Errorf("%w: the server has received too many requests", ErrRefTransient)
 	case "kube-root-ca.crt":
-		return map[string]string{"ca.crt": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}, true, nil
+		return Ref{Data: map[string]string{"ca.crt": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"}, Found: true}, nil
 	}
-	return nil, false, nil
+	return Ref{}, nil
 }
 
 // readTestRefs is testRefs as a Capturer reads it.
-func readTestRefs(_ context.Context, _, kind, name string) (map[string]string, bool, error) {
-	return testRefs(kind, name)
+func readTestRefs(_ context.Context, _, name string) (Ref, error) {
+	return testRefs("ConfigMap", name)
 }
 
 func cmKeyRef(env, cm, key string, optional bool) corev1.EnvVar {
@@ -196,6 +201,16 @@ func TestNamespaceDependence(t *testing.T) {
 		{name: "env from a required ConfigMap that does not exist", pod: func(p *corev1.Pod) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "absent", "x", false))
 		}, why: "cannot be told (required", byName: true},
+		// MINOR 2 (third review): a ConfigMap written after the container
+		// started may not be what it read: unknown.
+		{name: "env from a ConfigMap written after the container started", pod: func(p *corev1.Pod) {
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now())}}}}
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "edited", "x", false))
+		}, why: "after the container started", byName: true},
+		{name: "env from a ConfigMap written before the container started", pod: func(p *corev1.Pod) {
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(time.Now().Add(2 * time.Hour))}}}}
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "edited", "x", false))
+		}, why: ""},
 		{name: "env from a ConfigMap that cannot be read", pod: func(p *corev1.Pod) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "broken", "x", false))
 		}, why: "cannot be read", byName: true},
@@ -652,13 +667,13 @@ func TestClientSamplingFailureIsTriedAgain(t *testing.T) {
 func TestUnreadableReferenceIsTriedAgainNotBound(t *testing.T) {
 	b := newCaptureBed(t, shapes[1], "sr-a")
 	p := podNamed(b, "dsv-0-prefill")
-	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"), cmKeyRef("X", "broken", "x", false))
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"), cmKeyRef("X", "throttled", "x", false))
 	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
 	b.eng.registrations = map[string]string{p.Name: `{"podIP":"10.0.0.1","objects":[]}`}
 	b.cap.ReadRef = readTestRefs
 	res := b.cap.Attempt(context.Background(), "sr-a")
 	if res.Outcome == CaptureCaptured || len(b.eng.records) != 0 || res.Refusal == nil || res.Refusal.Class() != Transient ||
-		!strings.Contains(res.Detail, "ConfigMap broken it references cannot be read") {
+		!strings.Contains(res.Detail, "ConfigMap throttled it references cannot be read now") {
 		t.Fatalf("%+v records %v", res, b.eng.records)
 	}
 	if b.eng.marks != 0 || b.eng.claims != 0 || len(b.eng.checkpoints) != 0 {
@@ -689,5 +704,120 @@ func TestClientSamplingSweepIsParallelAndBounded(t *testing.T) {
 	}
 	if b.eng.unmarks == 0 || b.eng.claims != 0 {
 		t.Fatalf("unmarked %d claimed %d", b.eng.unmarks, b.eng.claims)
+	}
+}
+
+// MINOR 1 (third review): only the dumped container's references are
+// read, at once and each within RefTimeout. A Forbidden one leaves that
+// member unknown (here the GPU worker binds the capture) instead of
+// refusing the namespace for ever; one of an init or another container
+// is not read at all; a read past its time is transient.
+func TestReferenceReadsAreTheDumpedContainersAndBounded(t *testing.T) {
+	setup := func(t *testing.T, mod func(p *corev1.Pod)) *captureBed {
+		b := newCaptureBed(t, shapes[1], "sr-a")
+		p := podNamed(b, "dsv-0-prefill")
+		mod(p)
+		p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+		b.cap.ReadRef = readTestRefs
+		return b
+	}
+	t.Run("Forbidden: unknown, captured and bound", func(t *testing.T) {
+		b := setup(t, func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("X", "broken", "x", false))
+		})
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		rec := b.eng.records[res.Key]
+		if res.Outcome != CaptureCaptured || !strings.Contains(rec.BoundBy, "ConfigMap broken cannot be read") {
+			t.Fatalf("%+v bound %q by %q", res, rec.BoundNamespace, rec.BoundBy)
+		}
+	})
+	t.Run("an init container's and another container's are not read", func(t *testing.T) {
+		b := setup(t, func(p *corev1.Pod) {
+			p.Spec.InitContainers = []corev1.Container{{Name: "init", Env: []corev1.EnvVar{cmKeyRef("X", "throttled", "x", false)}}}
+			p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "sidecar", Env: []corev1.EnvVar{cmKeyRef("Y", "throttled", "y", false)}})
+			for _, cs := range p.Status.ContainerStatuses {
+				if cs.Name == "main" {
+					cs.Name = "sidecar"
+					p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, cs)
+					break
+				}
+			}
+		})
+		b.eng.preflightContainers = map[string]string{podNamed(b, "dsv-0-prefill").Name: "main"}
+		if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured {
+			t.Fatalf("%+v", res)
+		}
+	})
+	t.Run("a read past its time is transient, and reads run at once", func(t *testing.T) {
+		b := setup(t, func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("A", "slow-a", "x", true), cmKeyRef("B", "slow-b", "x", true))
+		})
+		b.cap.RefTimeout, b.cap.RefDeadline = 300*time.Millisecond, time.Second
+		b.cap.ReadRef = func(ctx context.Context, _, _ string) (Ref, error) {
+			select {
+			case <-time.After(200 * time.Millisecond):
+				return Ref{}, nil
+			case <-ctx.Done():
+				return Ref{}, ctx.Err()
+			}
+		}
+		b.cap.RefDeadline = 300 * time.Millisecond
+		if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureCaptured {
+			t.Fatalf("two 200 ms reads within a 300 ms deadline, read one after another: %+v", res)
+		}
+		b = setup(t, func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, cmKeyRef("A", "hangs", "x", false))
+		})
+		b.cap.RefTimeout = 50 * time.Millisecond
+		b.cap.ReadRef = func(ctx context.Context, _, _ string) (Ref, error) {
+			<-ctx.Done()
+			return Ref{}, ctx.Err()
+		}
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Refusal == nil || res.Refusal.Class() != Transient || b.eng.marks != 0 || b.eng.claims != 0 {
+			t.Fatalf("%+v marks %d claims %d", res, b.eng.marks, b.eng.claims)
+		}
+	})
+}
+
+// MAJOR (third review): a registration that cannot be read now is a
+// transient refusal before the edge is held or the record claimed; one
+// that can never be kept is structural. A read one is what the record
+// keeps, whatever the Checkpoint results say.
+func TestRegistrationsAreReadBeforeTheHold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		r     *Refusal
+		class Class
+	}{
+		{"cannot be read now", refuse(ReasonMemberChanged, "list DynamoWorkerMetadata: timeout"), Transient},
+		{"can never be kept", refuse(ReasonNoRegistration, "no readiness probe"), Structural},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[1], "sr-a")
+			b.cap.Registrations = func(context.Context, *Plan) ([]string, *Refusal) { return nil, tc.r }
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Refusal == nil || res.Refusal.Class() != tc.class || b.eng.marks != 0 || b.eng.claims != 0 || len(b.eng.checkpoints) != 0 {
+				t.Fatalf("%+v marks %d claims %d", res, b.eng.marks, b.eng.claims)
+			}
+		})
+	}
+	b := newCaptureBed(t, shapes[1], "sr-a")
+	b.eng.registrations = map[string]string{podNamed(b, "dsv-0-prefill").Name: "stale"}
+	var plan *Plan
+	b.cap.Registrations = func(_ context.Context, p *Plan) ([]string, *Refusal) {
+		plan = p
+		out := make([]string, len(p.Members))
+		for i, m := range p.Members {
+			if strings.Contains(m.Pod.Name, "prefill") {
+				out[i] = "read"
+			}
+		}
+		return out, nil
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	rec := b.eng.records[res.Key]
+	if res.Outcome != CaptureCaptured || plan == nil || rec.Registrations[slotOf(t, rec, "prefill")] != "read" {
+		t.Fatalf("%+v registrations %q", res, rec.Registrations)
 	}
 }

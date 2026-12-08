@@ -50,6 +50,9 @@ type fakeEngine struct {
 	// inboundDelay: pod name -> how long its InboundConns takes (or until
 	// its context ends).
 	inboundDelay map[string]time.Duration
+	// preflightContainers: pod name -> the container Preflight says the
+	// dump saves.
+	preflightContainers map[string]string
 	// claims counts ClaimRecord's calls: a capture attempt counted
 	// against the configuration's budget.
 	claims int
@@ -168,7 +171,12 @@ func (e *fakeEngine) setHold(edge []*corev1.Pod, status corev1.ConditionStatus, 
 	}
 }
 
-func (e *fakeEngine) Preflight(context.Context, *Plan) *Refusal { return e.preflight }
+func (e *fakeEngine) Preflight(_ context.Context, plan *Plan) *Refusal {
+	for i, m := range plan.Members {
+		plan.Members[i].Container = e.preflightContainers[m.Pod.Name]
+	}
+	return e.preflight
+}
 
 func (e *fakeEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]Conn, error) {
 	e.mu.Lock()
