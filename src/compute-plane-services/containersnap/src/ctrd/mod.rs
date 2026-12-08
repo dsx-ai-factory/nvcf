@@ -173,6 +173,7 @@ pub async fn run(
         build_stop: Mutex::new(None),
         cfg,
     });
+    publish_state(&ctx);
 
     let t = ctx.clone();
     let port = ctx.cfg.trigger_port;
@@ -208,12 +209,12 @@ pub async fn run(
     Ok(())
 }
 
-/// A pull of `reference` is starting: inject what we can for it in time.
 /// Whether `reference` starts with one of `prefixes`.
 fn allowed(prefixes: &[String], reference: &str) -> bool {
     prefixes.iter().any(|p| reference.starts_with(p.as_str()))
 }
 
+/// A pull of `reference` is starting: inject what we can for it in time.
 async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
     if !allowed(&ctx.cfg.allow_refs, &reference) {
         // A registry is listed for its allowed prefixes; other images in
@@ -243,6 +244,7 @@ async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
             ctx.cfg.fetch_timeout
         ))),
     };
+    publish_state(ctx);
     match result {
         Ok((how, ready, total)) => {
             ctx.metrics.inc_ctrd_lookup(how);
@@ -377,9 +379,16 @@ async fn fetch_layer(ctx: &Ctx, chain: &str) -> Result<()> {
 async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
     ensure_trigger(ctx);
     repair_missing(ctx).await;
+    publish_state(ctx);
 
     let images = match ctx.api.images().await {
         Ok(i) => i,
+        // Expected on the first tick of a boot: containerd starts after us.
+        Err(e) if e.is::<api::NotRunning>() => {
+            debug!("containerd: {:#}; next tick", e);
+            publish_state(ctx);
+            return;
+        }
         Err(e) => {
             warn!("containerd: {:#}", e);
             return;
@@ -446,6 +455,13 @@ async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
     if let Err(e) = tokio::task::spawn_blocking(move || collect(&c, &held)).await {
         warn!("containerd: gc task: {}", e);
     }
+    publish_state(ctx);
+}
+
+/// Injected and missing layers and trigger registrations, to the metrics.
+/// Called whenever they change, not only at the end of a tick: right after
+/// a boot is when layers are most likely missing.
+fn publish_state(ctx: &Ctx) {
     let registered = ctx.registered.lock().unwrap().len() as u64;
     let missing = ctx.missing.lock().unwrap().len() as u64;
     ctx.metrics.set_ctrd_state(

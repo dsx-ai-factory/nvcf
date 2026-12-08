@@ -64,7 +64,10 @@ the result is `miss` or `error`. Check, in order:
    `curl http://<peer>:9880/chains`.
 4. Port 9880 is open between the nodes.
 5. `journalctl -u containersnapd | grep 'containerd: pull'` gives each pull's
-   result and the error, if any.
+   result and the error, if any. Pulls that go to the registry are logged
+   only at debug level: add `Environment=RUST_LOG=containersnapd=debug` in a
+   drop-in for `containersnapd.service` (`systemctl edit containersnapd`) and
+   restart containersnapd, which leaves containers and containerd alone.
 
 ## An injected layer is missing
 

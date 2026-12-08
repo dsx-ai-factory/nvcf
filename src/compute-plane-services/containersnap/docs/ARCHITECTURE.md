@@ -223,8 +223,10 @@ A node adopting a layer downloads the erofs image from one peer in 8
 parallel range requests (`src/peerfetch.rs`; one request below 1 MB),
 retrying each up to 3 times, and checks its SHA-256 against the
 `X-Containersnap-SHA256` header before it mounts it. containersnapd sends
-that header unless it cannot hash its copy; a receiver refuses an HTTP
-download without it (`src/peerfetch.rs` `verify`). A mismatch deletes the
+the SHA-256 recorded when it built or received the image; it leaves the
+header out for a copy it cannot hash or that changed on disk since
+(`not vouching for` in its log), and a receiver refuses an HTTP download
+without it (`src/peerfetch.rs` `verify`). A mismatch deletes the
 download, counts in `containersnap_p2p_checksum_mismatches_total`, and the
 layer is not adopted from that peer.
 

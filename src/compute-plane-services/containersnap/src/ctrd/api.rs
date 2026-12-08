@@ -240,7 +240,13 @@ impl Containerd {
         let r = c
             .list(self.req(ListImagesRequest { filters: vec![] }, None))
             .await
-            .map_err(|s| anyhow::anyhow!("list images: {s}"))?;
+            .map_err(|s| {
+                if s.code() == tonic::Code::Unavailable {
+                    anyhow::Error::new(NotRunning)
+                } else {
+                    anyhow::anyhow!("list images: {s}")
+                }
+            })?;
         Ok(r.into_inner()
             .images
             .into_iter()
@@ -248,6 +254,19 @@ impl Containerd {
             .collect())
     }
 }
+
+/// containerd is not answering on its socket (not started yet: containersnapd
+/// starts before it at boot, or restarting).
+#[derive(Debug)]
+pub struct NotRunning;
+
+impl std::fmt::Display for NotRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("containerd is not running")
+    }
+}
+
+impl std::error::Error for NotRunning {}
 
 /// The directory holding a snapshot's own layer, from the mounts containerd
 /// returned for it. Prepare: the upper dir (overlay `upperdir=`, or the bind

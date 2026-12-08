@@ -628,12 +628,15 @@ pub struct DownloadResult {
 }
 
 /// Build the `X-Containersnap-SHA256: <hex>\r\n` line for an HTTP response,
-/// or empty if the sidecar isn't computable. Best-effort: if hashing
-/// fails we just skip the header rather than fail the request.
+/// or empty if there is no trustworthy hash (the file changed after it was
+/// recorded, or cannot be read). Peers refuse a file sent without it.
 fn sha256_header(file_path: &std::path::Path) -> String {
     match crate::integrity::ensure_sha256(file_path) {
         Ok(d) => format!("{}: {}\r\n", SHA_HEADER_NAME, d),
-        Err(_) => String::new(),
+        Err(e) => {
+            warn!("not vouching for {}: {:#}", file_path.display(), e);
+            String::new()
+        }
     }
 }
 

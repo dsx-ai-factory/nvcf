@@ -233,11 +233,14 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // RUST_LOG, when set, replaces the default (so it can raise the level,
+    // e.g. RUST_LOG=containersnapd=debug). Colours only on a terminal: the
+    // service logs to journald.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,containersnapd=info"));
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("containersnapd=info".parse()?),
-        )
+        .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
     let args = Args::parse();

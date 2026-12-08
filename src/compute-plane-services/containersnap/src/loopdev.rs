@@ -56,6 +56,10 @@ const LOOP_CONTROL: &str = "/dev/loop-control";
 // free loop device number.
 ioctl_none_bad!(loop_ctl_get_free, 0x4C82);
 
+/// How many times `attach` asks for another free device when the one it
+/// was given is taken first.
+const ATTACH_TRIES: usize = 32;
+
 // LOOP_SET_FD — _IO(0x4C, 0x00). Arg is the backing file fd, passed
 // through ioctl as an int.
 ioctl_write_int_bad!(loop_set_fd, 0x4C00);
@@ -139,26 +143,31 @@ impl LoopDevice {
 
         let ctl = File::open(LOOP_CONTROL).with_context(|| format!("open {}", LOOP_CONTROL))?;
 
-        // SAFETY: ioctl on /dev/loop-control, no buffers involved.
-        let num = unsafe { loop_ctl_get_free(ctl.as_raw_fd()) }.context("LOOP_CTL_GET_FREE")?;
-        if num < 0 {
-            return Err(anyhow!("LOOP_CTL_GET_FREE returned negative: {}", num));
-        }
-
-        let path = PathBuf::from(format!("/dev/loop{}", num));
-        let dev = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .with_context(|| format!("open {}", path.display()))?;
-
-        // Attach the backing fd. If the kernel says "device busy"
-        // here, another caller raced us between GET_FREE and SET_FD;
-        // surface the error rather than retry — the next outer call
-        // will get a different free number.
-        // SAFETY: passing an integer (fd) — `loop_set_fd` is the
-        // _bad_ variant that takes the raw value, not a pointer.
-        unsafe { loop_set_fd(dev.as_raw_fd(), backing.as_raw_fd()) }
-            .with_context(|| format!("LOOP_SET_FD on {}", path.display()))?;
+        // GET_FREE only names a free device; another attach (ours, from a
+        // concurrent pull, or any other process) can take it before our
+        // SET_FD, which then fails with EBUSY. Ask again, as losetup does.
+        let mut tries = 0;
+        let (path, dev) = loop {
+            // SAFETY: ioctl on /dev/loop-control, no buffers involved.
+            let num = unsafe { loop_ctl_get_free(ctl.as_raw_fd()) }.context("LOOP_CTL_GET_FREE")?;
+            if num < 0 {
+                return Err(anyhow!("LOOP_CTL_GET_FREE returned negative: {}", num));
+            }
+            let path = PathBuf::from(format!("/dev/loop{}", num));
+            let dev = OpenOptions::new()
+                .read(true)
+                .open(&path)
+                .with_context(|| format!("open {}", path.display()))?;
+            // SAFETY: passing an integer (fd) — `loop_set_fd` is the
+            // _bad_ variant that takes the raw value, not a pointer.
+            match unsafe { loop_set_fd(dev.as_raw_fd(), backing.as_raw_fd()) } {
+                Ok(_) => break (path, dev),
+                Err(nix::errno::Errno::EBUSY) if tries < ATTACH_TRIES => tries += 1,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("LOOP_SET_FD on {}", path.display()))
+                }
+            }
+        };
 
         // RO flag + name stamp. No AUTOCLEAR — see the module docstring
         // for why we want explicit cleanup instead.
@@ -220,7 +229,36 @@ mod tests {
         std::fs::write(tmp.path(), b"hello").unwrap();
 
         let loop_dev = LoopDevice::attach(tmp.path()).expect("attach");
-        assert!(loop_dev.path.starts_with("/dev/loop"));
+        assert!(loop_dev.path.to_string_lossy().starts_with("/dev/loop"));
         loop_dev.detach().expect("detach");
+    }
+
+    /// Concurrent attaches race between GET_FREE and SET_FD; each must
+    /// still get its own device (found on a node: two pulls injecting at
+    /// once, one failed with EBUSY). Needs root:
+    ///   cargo test --release -- --ignored loopdev::tests::concurrent
+    #[test]
+    #[ignore]
+    fn concurrent_attaches_all_succeed() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), vec![0u8; 4096]).unwrap();
+        let path = tmp.path().to_path_buf();
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || LoopDevice::attach(&p))
+            })
+            .collect();
+        let devs: Vec<LoopDevice> = threads
+            .into_iter()
+            .map(|t| t.join().unwrap().expect("attach"))
+            .collect();
+        let mut names: Vec<_> = devs.iter().map(|d| d.path.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), devs.len(), "each attach has its own device");
+        for d in devs {
+            d.detach().expect("detach");
+        }
     }
 }

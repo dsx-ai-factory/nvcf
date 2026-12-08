@@ -211,10 +211,16 @@ fn links_to(dir: &Path, mnt: &Path) -> bool {
     std::fs::read_link(dir).is_ok_and(|t| t == mnt)
 }
 
-/// Mount `erofs` at `mnt`, creating it.
+/// Mount `erofs` at `mnt`, creating it. On failure `mnt` is removed again:
+/// an empty directory there would turn the snapshot's dangling link into a
+/// link to an empty layer, and a container would start on it.
 fn mount_at(mounter: &dyn Mounter, erofs: &Path, mnt: &Path) -> Result<()> {
     std::fs::create_dir_all(mnt).with_context(|| format!("create {}", mnt.display()))?;
-    mounter.mount(erofs, mnt)
+    let mounted = mounter.mount(erofs, mnt);
+    if mounted.is_err() {
+        let _ = std::fs::remove_dir(mnt);
+    }
+    mounted
 }
 
 /// Unmount `mnt` if mounted and remove it.
@@ -346,6 +352,8 @@ pub fn restore(records: &Records, mounter: &dyn Mounter) -> Vec<String> {
                 Err(e) => warn!("containerd: remount {}: {:#}", r.mnt.display(), e),
             }
         }
+        // Keep the link dangling: no empty directory where the layer was.
+        let _ = std::fs::remove_dir(&r.mnt);
         missing.push(r.chain.clone());
     }
     missing
@@ -480,10 +488,13 @@ mod tests {
     #[derive(Default)]
     struct FakeMounter {
         mounted: Mutex<HashSet<PathBuf>>,
+        /// Every mount fails (no loop device, bad image).
+        fail: bool,
     }
 
     impl Mounter for FakeMounter {
         fn mount(&self, _: &Path, dir: &Path) -> Result<()> {
+            anyhow::ensure!(!self.fail, "mount failed");
             anyhow::ensure!(dir.is_dir(), "no dir {}", dir.display());
             self.mounted.lock().unwrap().insert(dir.to_path_buf());
             Ok(())
@@ -612,6 +623,44 @@ mod tests {
         // A second restore changes nothing.
         assert!(restore(&records, &m).is_empty());
         assert_eq!(records.all().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_remount_leaves_the_link_dangling() {
+        // Found on a node: the erofs image was there but the mount failed
+        // (no loop device yet). The empty mount point it left made the
+        // link resolve, and a container started on an empty layer.
+        let d = tempfile::tempdir().unwrap();
+        let (root, run) = (d.path().join("ovl"), d.path().join("run"));
+        let erofs = d.path().join("layer.erofs");
+        std::fs::write(&erofs, b"x").unwrap();
+        let records = Records::load(d.path().join("injected.json")).unwrap();
+        let r = injected(
+            &root,
+            &run,
+            1,
+            "sha256:a",
+            &erofs,
+            &FakeMounter::default(),
+            &records,
+        );
+        std::fs::remove_dir_all(&run).unwrap();
+        let failing = FakeMounter {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(restore(&records, &failing), vec!["sha256:a".to_string()]);
+        assert!(links_to(&r.dir, &r.mnt) && !r.dir.exists(), "link dangles");
+        assert!(!repair(&records, &failing, "sha256:a", &erofs));
+        assert!(!r.dir.exists(), "still dangles after a failed repair");
+        // A mount point left empty by an earlier run is removed too.
+        std::fs::create_dir_all(&r.mnt).unwrap();
+        assert_eq!(restore(&records, &failing).len(), 1);
+        assert!(!r.mnt.exists());
+        // Mounts work again: repaired.
+        let m = FakeMounter::default();
+        assert!(repair(&records, &m, "sha256:a", &erofs));
+        assert!(m.is_mounted(&r.mnt) && r.dir.exists());
     }
 
     #[test]

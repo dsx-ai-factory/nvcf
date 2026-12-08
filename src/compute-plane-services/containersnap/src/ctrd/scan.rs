@@ -108,9 +108,15 @@ fn read_blob(content_root: &Path, digest: &str) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-/// The layer list of the image `target` points at, for this platform.
-fn read_image(content_root: &Path, target: &Descriptor, arch: &str) -> Result<ImageInfo> {
+/// The layer list of the image `target` points at, for this platform, and,
+/// when `target` is an index, the digest of this platform's manifest.
+fn read_image(
+    content_root: &Path,
+    target: &Descriptor,
+    arch: &str,
+) -> Result<(ImageInfo, Option<String>)> {
     let mut doc: Doc = serde_json::from_slice(&read_blob(content_root, &target.digest)?)?;
+    let mut platform = None;
     let media = if doc.media_type.is_empty() {
         target.media_type.clone()
     } else {
@@ -128,6 +134,7 @@ fn read_image(content_root: &Path, target: &Descriptor, arch: &str) -> Result<Im
             })
             .with_context(|| format!("no linux/{arch} manifest in index {}", target.digest))?;
         doc = serde_json::from_slice(&read_blob(content_root, &m.digest)?)?;
+        platform = Some(m.digest);
     }
     let layers = doc.layers.context("manifest has no layers")?;
     let config = doc.config.context("manifest has no config")?;
@@ -157,7 +164,18 @@ fn read_image(content_root: &Path, target: &Descriptor, arch: &str) -> Result<Im
         });
         parent = Some(c);
     }
-    Ok(ImageInfo { layers: out })
+    Ok((ImageInfo { layers: out }, platform))
+}
+
+/// `name` without its tag or digest.
+fn repository(name: &str) -> &str {
+    if let Some((repo, _)) = name.split_once('@') {
+        return repo;
+    }
+    match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => &name[..i],
+        _ => name,
+    }
 }
 
 /// Group `images` (name, target) by target and read each one's layers.
@@ -180,7 +198,15 @@ pub fn scan(images: &[(String, Descriptor)], content_root: &Path, arch: &str) ->
     targets.sort_by(|a, b| a.0.digest.cmp(&b.0.digest));
     for (target, mut refs) in targets {
         match read_image(content_root, &target, arch) {
-            Ok(info) => {
+            Ok((info, platform)) => {
+                // containerd asks the trigger for an index's platform
+                // manifest too (by digest): name the image by it as well,
+                // or that request finds nothing and counts as a miss.
+                if let Some(m) = platform {
+                    let repos: Vec<String> =
+                        refs.iter().map(|r| repository(r).to_string()).collect();
+                    refs.extend(repos.into_iter().map(|r| format!("{r}@{m}")));
+                }
                 refs.sort();
                 refs.dedup();
                 out.images.push(Image { refs, info });
@@ -286,14 +312,41 @@ pub(crate) mod tests {
         assert_eq!(s.images.len(), 1);
         assert_eq!(s.images[0].info, want);
         want.validate().unwrap();
-        assert_eq!(
-            s.images[0].refs,
-            vec![
-                "nvcr.io/nvidia/cuda:12".to_string(),
-                format!("nvcr.io/nvidia/cuda@{}", target.digest)
-            ]
-        );
+        // The index's amd64 manifest names the image too: containerd asks
+        // the trigger for it by digest.
+        let platform = {
+            let index: Doc =
+                serde_json::from_slice(&read_blob(dir.path(), &target.digest).unwrap()).unwrap();
+            index.manifests.unwrap()[1].digest.clone()
+        };
+        let mut expect = vec![
+            "nvcr.io/nvidia/cuda:12".to_string(),
+            format!("nvcr.io/nvidia/cuda@{}", target.digest),
+            format!("nvcr.io/nvidia/cuda@{platform}"),
+        ];
+        expect.sort();
+        assert_eq!(s.images[0].refs, expect);
         assert!(s.sources.is_empty());
+    }
+
+    #[test]
+    fn repository_strips_tag_and_digest() {
+        assert_eq!(
+            repository("docker.io/library/busybox:1.37"),
+            "docker.io/library/busybox"
+        );
+        assert_eq!(
+            repository("registry:5000/e2e/nginx:1.27"),
+            "registry:5000/e2e/nginx"
+        );
+        assert_eq!(
+            repository("registry:5000/e2e/nginx"),
+            "registry:5000/e2e/nginx"
+        );
+        assert_eq!(
+            repository("registry.example.com/x/y@sha256:abc"),
+            "registry.example.com/x/y"
+        );
     }
 
     #[test]

@@ -15,11 +15,13 @@
 
 //! End-to-end integrity for erofs transfer.
 //!
-//! When containersnap builds an erofs image, it writes a sidecar `<name>.sha256`
-//! file holding the lowercase hex sha256 of the erofs bytes. The HTTP
-//! transfer layer reads this sidecar to populate an `X-Containersnap-SHA256`
-//! response header on every `/erofs/*` response. The downloading peer
-//! verifies the bytes it received against that header before mounting.
+//! When containersnap builds or receives an erofs image, it writes a sidecar
+//! `<name>.sha256` file holding the lowercase hex sha256 of the erofs bytes.
+//! The HTTP transfer layer reads this sidecar to populate an
+//! `X-Containersnap-SHA256` response header on every `/erofs/*` response,
+//! and leaves the header out for a file that changed after its sidecar was
+//! written. The downloading peer verifies the bytes it received against
+//! that header before mounting, and refuses a file sent without one.
 //!
 //! Failure mode this prevents: a peer delivers bytes that mount as a
 //! valid erofs but whose contents diverge from what the source built —
@@ -42,31 +44,51 @@ pub fn sidecar_for(file_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Compute and persist the sha256 of `file_path`. Idempotent and cheap on
-/// the hot path: if a fresh sidecar already exists it is reused; otherwise
-/// the hash is computed once and the sidecar is written.
+/// Compute the sha256 of a file just built or received and record it in
+/// its sidecar, replacing any earlier one.
+pub fn record_sha256(file_path: &Path) -> Result<String> {
+    let digest = compute_sha256(file_path)
+        .with_context(|| format!("compute sha256 of {}", file_path.display()))?;
+    std::fs::write(sidecar_for(file_path), &digest)
+        .with_context(|| format!("write sidecar of {}", file_path.display()))?;
+    Ok(digest)
+}
+
+/// The recorded sha256 of `file_path`, to send with it. Cheap on the hot
+/// path: a sidecar at least as new as the file is used as is.
 ///
-/// "Fresh" means the sidecar's mtime is at or after the file's mtime —
-/// we never trust a sidecar that's older than its file.
+/// A file modified after its sidecar was written is hashed again, and
+/// refused if it no longer matches: serving it with a fresh hash would
+/// pass a corrupted or tampered image on to every peer that fetches it.
+/// With no sidecar at all, the hash is computed and recorded.
 pub fn ensure_sha256(file_path: &Path) -> Result<String> {
     let sidecar = sidecar_for(file_path);
-
-    // Try the cached sidecar first.
     if let Some(cached) = read_fresh_sidecar(file_path, &sidecar) {
         return Ok(cached);
     }
-
-    // Compute the digest by streaming the file (so we don't load
-    // multi-GB erofs images into memory).
+    let recorded = read_sidecar(&sidecar);
     let digest = compute_sha256(file_path)
         .with_context(|| format!("compute sha256 of {}", file_path.display()))?;
-
+    if let Some(recorded) = recorded {
+        anyhow::ensure!(
+            recorded == digest,
+            "{} changed after its sha256 was recorded ({} now, {} recorded)",
+            file_path.display(),
+            digest,
+            recorded
+        );
+    }
     // Best-effort write; if the sidecar can't be persisted we still return
-    // the digest — the caller gets the right answer, future requests just
-    // recompute.
+    // the digest — future requests just recompute.
     let _ = std::fs::write(&sidecar, &digest);
-
     Ok(digest)
+}
+
+/// The digest in `sidecar`, if it holds one.
+fn read_sidecar(sidecar: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(sidecar).ok()?;
+    let digest = s.trim().to_string();
+    (digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit())).then_some(digest)
 }
 
 /// Read the sidecar iff it exists and is at-or-newer than the file.
@@ -78,13 +100,7 @@ fn read_fresh_sidecar(file_path: &Path, sidecar: &Path) -> Option<String> {
     if sidecar_mtime < file_mtime {
         return None;
     }
-    let s = std::fs::read_to_string(sidecar).ok()?;
-    let digest = s.trim().to_string();
-    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(digest)
-    } else {
-        None
-    }
+    read_sidecar(sidecar)
 }
 
 /// Stream the file through Sha256 and return the lowercase hex digest.
@@ -148,28 +164,58 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_sha256_invalidates_stale_sidecar() {
+    fn test_ensure_sha256_refuses_a_file_changed_after_its_hash() {
+        // Found in an end-to-end test: an erofs image modified on the
+        // serving node was rehashed and served, and the receiver injected
+        // the corrupted layer.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("file.bin");
         std::fs::write(&path, b"hello world").unwrap();
-
-        // Plant a wrong sidecar with mtime BEFORE the file (stale).
+        let recorded = record_sha256(&path).unwrap();
         let sidecar = sidecar_for(&path);
-        std::fs::write(&sidecar, "0".repeat(64)).unwrap();
-        // Make the file newer than the sidecar.
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
-        let file = std::fs::File::open(&path).unwrap();
-        file.set_modified(later).unwrap();
+        // The sidecar predates the file's last write.
+        let age = |p: &Path| {
+            let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(earlier)
+                .unwrap();
+        };
 
-        // ensure_sha256 must ignore the stale sidecar and recompute.
-        let d = ensure_sha256(&path).unwrap();
+        // Rewritten with the same bytes: confirmed, sidecar refreshed.
+        age(&sidecar);
+        std::fs::write(&path, b"hello world").unwrap();
+        assert_eq!(ensure_sha256(&path).unwrap(), recorded);
+        assert!(read_fresh_sidecar(&path, &sidecar).is_some());
+
+        // Changed after the hash was recorded: refused, sidecar kept.
+        age(&sidecar);
+        std::fs::write(&path, b"hello w0rld").unwrap();
+        let err = ensure_sha256(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("changed after its sha256 was recorded"),
+            "{err}"
+        );
+        assert_eq!(read_sidecar(&sidecar).unwrap(), recorded);
+
+        // Rebuilt: record_sha256 replaces the hash.
+        let rebuilt = record_sha256(&path).unwrap();
+        assert_ne!(rebuilt, recorded);
+        assert_eq!(ensure_sha256(&path).unwrap(), rebuilt);
+    }
+
+    #[test]
+    fn test_ensure_sha256_ignores_a_malformed_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        std::fs::write(sidecar_for(&path), "not a digest").unwrap();
+        std::fs::write(&path, b"hello world").unwrap();
         assert_eq!(
-            d,
+            ensure_sha256(&path).unwrap(),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
-        // And it should have rewritten the sidecar.
-        let new_on_disk = std::fs::read_to_string(&sidecar).unwrap();
-        assert_eq!(new_on_disk.trim(), d);
     }
 
     #[test]

@@ -54,12 +54,12 @@ pub fn build_image(src_dir: &Path, dst_path: &Path) -> Result<()> {
 
     std::fs::rename(&tmp_path, dst_path)?;
 
-    // Eagerly compute and persist the sha256 sidecar so the first /erofs/*
-    // request doesn't pay the hashing cost. Best-effort: if this fails we
-    // log and continue — the transfer layer recomputes on demand.
-    if let Err(e) = crate::integrity::ensure_sha256(dst_path) {
+    // Record the sha256 of what was built, replacing any earlier sidecar;
+    // peers verify what they download against it. Best-effort: if this
+    // fails we log and continue — the transfer layer computes it on demand.
+    if let Err(e) = crate::integrity::record_sha256(dst_path) {
         warn!(
-            "ensure_sha256 failed for {} (transfer layer will recompute): {}",
+            "record_sha256 failed for {} (transfer layer will compute it): {}",
             dst_path.display(),
             e
         );
