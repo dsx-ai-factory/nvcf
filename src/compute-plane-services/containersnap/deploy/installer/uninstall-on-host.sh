@@ -20,27 +20,20 @@
 # clean host (no-op) or on a half-installed host (cleans up what's there).
 #
 # Sequence:
-#   0. Drain containersnap-namespace snapshots from containerd's meta.db via
-#      ctr. Done WHILE containersnapd is still serving so each
-#      Remove call routes through the proxy plugin and clears both
-#      sides (containerd's bookkeeping + containersnap's redb). Without this,
-#      every uninstall leaves orphan refs that become landmines for any
-#      future containersnap install or any switch to a different snapshotter.
 #   1. Undo the recorded containerd configuration edits
 #      (update_containerd_config.py --revert) and check the merged result
 #   2. Stop + disable containersnapd systemd unit
-#   3. Restart containerd to pick up the reverted config
+#   3. Restart containerd to pick up the reverted config, if it still has
+#      the containersnap plugin
 #   4. Remove containersnapd binary, mkfs.erofs binary, systemd unit
-#   5. Remove /var/lib/containersnap and /run/containersnap
+#   5. Empty /run/containersnap (/var/lib/containersnap is kept; see step 5)
 #   6. Remove cached containersnap-installer image (so a fresh install pulls
 #      fresh content under the now-restored default snapshotter)
 #
-# Optional env vars:
-#   CONTAINERSNAP_DRAIN_TIMEOUT  Seconds to spend draining snapshots before
-#                          giving up. Default: 60. Set to 0 to skip the
-#                          drain (revert-force semantics — only do this
-#                          on a node where containersnapd is already wedged
-#                          and you accept the orphan-refs cost).
+# containersnap snapshots are not removed through containerd first:
+# containersnapd's Remove does not check whether a running container uses
+# the snapshot, so removing them could take a running container's root
+# filesystem.
 #
 # Required hostPath mounts: same as install-on-host.sh.
 # nsenter requires hostPID:true + privileged.
@@ -80,103 +73,11 @@ log "  containerd config:    $(grep -q containersnap $config_host 2>/dev/null &&
 log "  containerd edits record: $([ -f $edits_host ] && echo present || echo absent)"
 log "  /var/lib/containersnap:     $([ -d $state_host ] && echo present || echo absent)"
 
-# 0. Drain containersnap-namespace snapshots from containerd's meta.db via
-# ctr. This is critical for clean uninstall: without it,
-# containerd's meta.db retains snapshot refs in containersnap's namespace.
-# Those refs are landmines for any future containersnap install (drift fence
-# will fire) or for switching to a different snapshotter
-# (every new pod extract fails with `parent does not exist`).
-#
-# We do this BEFORE stopping containersnapd because the snapshotter API is
-# a proxy plugin — Remove RPCs route through containersnap's gRPC to clean
-# both containerd's bookkeeping and containersnap's redb atomically. Once
-# containersnapd is stopped there's no proxy to remove through.
-#
-# Best-effort: failures here log warnings but don't block the revert.
-# A node with containersnapd already wedged can set CONTAINERSNAP_DRAIN_TIMEOUT=0
-# to skip this step entirely (revert-force semantics).
-drain_containersnap_snapshots() {
-    local timeout="${CONTAINERSNAP_DRAIN_TIMEOUT:-60}"
-    if [ "$timeout" = "0" ]; then
-        log "[0/7] CONTAINERSNAP_DRAIN_TIMEOUT=0 — skipping snapshot drain (force mode)"
-        return 0
-    fi
-
-    # If containersnapd isn't active we can't drain via the proxy. Skip with
-    # a clear warning so operators understand orphan refs may remain.
-    if ! nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1; then
-        warn "[0/7] containersnapd not active; skipping snapshot drain."
-        warn "      Orphan refs may remain in containerd meta.db. Future containersnap"
-        warn "      installs will hit the startup self-fence until"
-        warn "      the coupled wipe in docs/operate/troubleshoot.md is performed."
-        return 0
-    fi
-
-    # Confirm ctr can reach containerd. If not, no point trying the
-    # per-namespace walk.
-    if ! nsenter $HOST_NS_FLAGS -- ctr version >/dev/null 2>&1; then
-        warn "[0/7] ctr version failed; skipping snapshot drain"
-        return 0
-    fi
-
-    local namespaces
-    namespaces=$(nsenter $HOST_NS_FLAGS -- ctr namespaces ls -q 2>/dev/null || true)
-    if [ -z "$namespaces" ]; then
-        log "[0/7] no containerd namespaces — nothing to drain"
-        return 0
-    fi
-
-    local drained=0
-    local skipped=0
-    local deadline=$(( $(date +%s) + timeout ))
-    for ns in $namespaces; do
-        # ctr's --snapshotter is a top-level flag, not per-subcommand.
-        # The output of `snapshots ls` is "KEY KIND PARENT LABELS"
-        # (header line first). Skip the header, grab the key column.
-        local keys
-        keys=$(nsenter $HOST_NS_FLAGS -- ctr --namespace="$ns" --snapshotter=containersnap snapshots ls 2>/dev/null \
-               | tail -n +2 | awk '{print $1}' | grep -v '^$' || true)
-        if [ -z "$keys" ]; then
-            continue
-        fi
-        local count
-        count=$(echo "$keys" | wc -l)
-        log "[0/7] draining $count containersnap snapshots in namespace $ns"
-        while IFS= read -r key; do
-            [ -z "$key" ] && continue
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-                warn "[0/7] drain timeout (${timeout}s) reached; $(( count - drained )) snapshots left in $ns"
-                break 2
-            fi
-            if nsenter $HOST_NS_FLAGS -- ctr --namespace="$ns" --snapshotter=containersnap \
-                   snapshots rm "$key" 2>/dev/null; then
-                drained=$(( drained + 1 ))
-            else
-                # Most likely: key is mounted by a running container.
-                # containerd will GC the snapshot when the container
-                # exits. Surfacing this lets operators understand why
-                # full drain didn't happen but isn't a revert blocker.
-                skipped=$(( skipped + 1 ))
-            fi
-        done <<< "$keys"
-    done
-
-    log "[0/7] drain complete: removed=$drained, skipped=$skipped (in-use)"
-    if [ "$skipped" -gt 0 ]; then
-        warn "      $skipped snapshot(s) skipped because they're in use by running containers."
-        warn "      These orphan refs will linger in containerd meta.db until those"
-        warn "      containers exit. For a guaranteed clean revert, kubectl drain"
-        warn "      the node first, then re-run revert."
-    fi
-}
-
-drain_containersnap_snapshots
-
 # 1. Undo the containerd configuration edits, and check containerd's merged
 # configuration no longer names containersnap. This runs before containersnapd
 # stops, so a failed check leaves the node as it was: still served by
 # containersnapd, and containerd not restarted.
-log "[1/7] reverting the containerd configuration"
+log "[1/6] reverting the containerd configuration"
 python3 /opt/containersnap/update_containerd_config.py --root /host --revert
 if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
         | python3 /opt/containersnap/update_containerd_config.py --check-dump - --want absent; then
@@ -187,43 +88,64 @@ fi
 
 # 2. Stop + disable containersnapd
 if nsenter $HOST_NS_FLAGS -- systemctl list-unit-files containersnapd.service >/dev/null 2>&1; then
-    log "[2/7] stopping containersnapd"
+    log "[2/6] stopping containersnapd"
     nsenter $HOST_NS_FLAGS -- systemctl stop containersnapd 2>&1 || \
         warn "systemctl stop containersnapd returned non-zero (already stopped?)"
-    log "[2/7] disabling containersnapd"
+    log "[2/6] disabling containersnapd"
     nsenter $HOST_NS_FLAGS -- systemctl disable containersnapd 2>&1 || \
         warn "systemctl disable containersnapd returned non-zero (already disabled?)"
 else
-    log "[2/7] no containersnapd unit found, skipping stop/disable"
+    log "[2/6] no containersnapd unit found, skipping stop/disable"
 fi
 
-# 3. Restart containerd to load reverted config
-log "[3/7] restarting containerd"
-nsenter $HOST_NS_FLAGS -- systemctl restart containerd
-
-# Wait for containerd to be responsive
-log "[3/7] waiting for containerd CRI"
-ready=false
-for _ in $(seq 1 30); do
-    if nsenter $HOST_NS_FLAGS -- crictl info >/dev/null 2>&1; then
-        ready=true
-        break
+# 3. Restart containerd to load the reverted configuration, only while the
+# running containerd still has the containersnap plugin: a revert that runs
+# again (an init container retry) must not restart containerd each time.
+#
+# containerd_needs_restart CMD...: CMD lists containerd's plugins. True unless
+# it answered and the list has no containersnap plugin. ctr's whole answer is
+# read before matching: `ctr ... | grep -q` under pipefail also fails when
+# ctr fails or dies of SIGPIPE, and that skipped this restart on a node.
+# Tested by test/test_containerd_restart_check.sh.
+containerd_needs_restart() {
+    local plugins
+    plugins=$("$@" 2>/dev/null) || return 0
+    grep -qE '[[:space:]]containersnap[[:space:]]' <<<"$plugins"
+}
+if containerd_needs_restart nsenter $HOST_NS_FLAGS -- ctr plugins ls; then
+    log "[3/6] restarting containerd"
+    nsenter $HOST_NS_FLAGS -- systemctl restart containerd
+    ready=false
+    for _ in $(seq 1 30); do
+        if nsenter $HOST_NS_FLAGS -- ctr version >/dev/null 2>&1; then
+            ready=true
+            break
+        fi
+        sleep 1
+    done
+    if $ready; then
+        log "[3/6] containerd responsive"
+    else
+        warn "[3/6] containerd did not respond within 30s — continuing anyway"
     fi
-    sleep 1
-done
-if $ready; then
-    log "[3/7] containerd CRI responsive"
 else
-    warn "[3/7] containerd CRI did not respond within 30s — continuing anyway"
+    log "[3/6] containerd no longer has the containersnap plugin; not restarting it"
 fi
 
 # 4. Remove binaries + systemd unit
-log "[4/7] removing containersnapd binaries + systemd unit"
+log "[4/6] removing containersnapd binaries + systemd unit"
 rm -f "$bin_host" "$mkfs_host" "$unit_host" "$unit_link"
 
-# 5. Remove state directories
-log "[5/7] removing $state_host and $run_host"
-rm -rf "$state_host" "$run_host"
+# 5. Empty /run/containersnap; keep /var/lib/containersnap. Containers
+# started while containersnap was the snapshotter have root filesystems
+# built from directories there, and containerd keeps its records of those
+# snapshots: without containersnap it cannot remove them. Emptying the
+# directory would empty those containers' filesystems, and a later install
+# would fail to unpack any image whose layers containerd still believes are
+# there ("parent does not exist"). A later install uses the directory as it
+# is; docs/operate/troubleshoot.md#coupled-wipe removes both sides together.
+log "[5/6] emptying $run_host; keeping $state_host ($(du -sh "$state_host" 2>/dev/null | cut -f1))"
+[ -d "$run_host" ] && find "$run_host" -xdev -mindepth 1 -delete 2>/dev/null || true
 
 # 6. Force re-pull of the installer image on next install attempt.
 # Without this, kubelet will still see the image cached under the OLD
@@ -231,15 +153,16 @@ rm -rf "$state_host" "$run_host"
 # and the cached image's snapshot under containersnap is orphan. Better to drop
 # the cached image entirely so a future install pulls + extracts under
 # the now-restored default snapshotter cleanly. (This is the same root
-# cause as the snapshotter-switch race we hit on first install.)
-log "[6/7] removing cached containersnap-installer images so next install pulls fresh"
-images=$(nsenter $HOST_NS_FLAGS -- crictl images 2>/dev/null \
-         | awk '/containersnap-installer/ {print $3}' | sort -u || true)
+# cause as the snapshotter-switch race we hit on first install.) ctr, not
+# crictl: ctr ships with containerd, crictl is often absent.
+log "[6/6] removing cached containersnap-installer images so next install pulls fresh"
+images=$(nsenter $HOST_NS_FLAGS -- ctr -n k8s.io images ls -q 2>/dev/null \
+         | grep containersnap-installer || true)
 if [ -n "$images" ]; then
     for img in $images; do
         log "  rmi $img"
-        nsenter $HOST_NS_FLAGS -- crictl rmi "$img" 2>&1 || \
-            warn "could not remove $img (image in use?)"
+        nsenter $HOST_NS_FLAGS -- ctr -n k8s.io images rm "$img" >/dev/null 2>&1 || \
+            warn "could not remove $img"
     done
 else
     log "  no containersnap-installer image cached"
@@ -251,5 +174,5 @@ log "host state after revert:"
 log "  containersnapd binary:      $([ -f $bin_host ] && echo present || echo absent)"
 log "  containersnapd unit:        $([ -f $unit_host ] && echo present || echo absent)"
 log "  containerd config:    $(grep -q containersnap $config_host 2>/dev/null && echo 'STILL HAS containersnap' || echo 'clean')"
-log "  /var/lib/containersnap:     $([ -d $state_host ] && echo present || echo absent)"
+log "  /var/lib/containersnap:     kept"
 log "revert complete on $(hostname)"

@@ -379,11 +379,13 @@ chain ID; without it, delegate) and `containerd.io/snapshot/cri.image-ref`
 containerd reads `config.toml`, then each file in its `imports` in order (a
 glob in lexical order), and a plugin section in a later file replaces the
 earlier one whole. The NVIDIA Container Toolkit, for example, writes
-`conf.d/99-nvidia.toml` from `containerd config dump`: the whole CRI section
-plus its runtimes, so `config.toml`'s CRI section has no effect. The editor
-therefore sets each key in the last file that defines its plugin section
-(`config.toml` when none does), keeps everything else in that file, and
-records each edit with its previous value in
+`conf.d/99-nvidia.toml` with the whole CRI section plus its runtimes, so
+`config.toml`'s CRI section has no effect. Whenever its pod restarts, the
+toolkit (v1.19.1, on a containerd 1.7 node) rebuilds that file from
+`config.toml` and containerd's defaults, dropping any key set only in the
+file. The editor therefore sets each key both in `config.toml` and in the
+last file that defines its plugin section, keeps everything else in those
+files, and records each edit with its previous value in
 `/etc/containerd/containersnap-edits.json`. It refuses imported files that
 have imports of their own.
 
@@ -393,9 +395,10 @@ not use containersnap, it undoes the edits and fails before it reloads
 containerd. Revert (`--revert`) restores each recorded key whose value is
 still the one the editor set, and leaves a key someone changed since; the
 uninstaller then checks the merged configuration no longer names
-containersnap before it stops containersnapd. The toolkit builds its file
-from `containerd config dump`, so a rewrite should keep these settings; that
-is read from its source, not tested on a node.
+containersnap before it stops containersnapd. On a GPU node with that
+toolkit, the settings survived a toolkit pod restart, and revert restored
+both files byte for byte (the toolkit's rebuild afterwards matched the
+original checksums).
 
 ## 10. Copies on the data path
 

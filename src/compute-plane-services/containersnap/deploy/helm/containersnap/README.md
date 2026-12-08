@@ -142,8 +142,9 @@ kubectl -n containersnap rollout status daemonset/containersnap --timeout=5m
 helm uninstall containersnap -n containersnap
 ```
 
-In revert mode the installer drains containersnap snapshots from
-containerd, undoes the recorded containerd configuration edits, stops
-containersnapd, restarts containerd, and removes the binary and state. Images
-pulled through containersnap are pulled again under overlayfs. See
+In revert mode the installer undoes the recorded containerd configuration
+edits, stops containersnapd, restarts containerd, and removes the binary. It
+keeps `/var/lib/containersnap`: containerd still has records of the
+snapshots in it. Images pulled through containersnap are pulled again under
+overlayfs. See
 [docs/operate/containerd.md](../../../docs/operate/containerd.md#remove-with-helm).

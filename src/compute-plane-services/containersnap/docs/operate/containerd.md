@@ -49,8 +49,11 @@ helm install containersnap deploy/helm/containersnap \
   --set discovery.mesh.seedPeers=<node-ip>:9881,<node-ip>:9881
 ```
 
-Install does not touch existing images or snapshots: they keep using
-overlayfs, and only new pulls go through containersnap.
+Install removes every image reference in containerd's `k8s.io` namespace
+once containersnapd serves, so each image is pulled again, through
+containersnap, the next time a pod needs it; running containers keep
+their snapshots. An installer pod that restarts on an installed node does
+this again.
 
 The chart's values (discovery, allow-list, erofs cap, BitTorrent port) are
 listed in its [README](../../deploy/helm/containersnap/README.md).
@@ -90,22 +93,26 @@ helm uninstall containersnap -n containersnap
 
 On each node, `deploy/installer/uninstall-on-host.sh`:
 
-1. Removes the `containersnap` snapshots from containerd's `meta.db` while
-   containersnapd still serves, so both sides drop them together. Snapshots
-   that running containers use are skipped and logged; containerd removes
-   them when the pods exit. `CONTAINERSNAP_DRAIN_TIMEOUT` (default 60 s; 0
-   skips this step) bounds it.
-2. Undoes the recorded containerd configuration edits and checks that
+1. Undoes the recorded containerd configuration edits and checks that
    containerd's merged configuration no longer names containersnap; if it
    does, stops here with containersnapd still running.
-3. Stops and disables containersnapd.
-4. Restarts containerd and waits for its CRI to answer.
-5. Removes the binary, the unit, `/var/lib/containersnap` and
-   `/run/containersnap`, and the cached installer images.
+2. Stops and disables containersnapd.
+3. Restarts containerd if it still has the containersnap plugin, and waits
+   for it to answer. A revert that runs again does not restart it again.
+4. Removes the binary, the unit, the contents of `/run/containersnap`, and
+   the cached installer images.
+
+Revert keeps `/var/lib/containersnap`. Containers started while containersnap
+was the snapshotter, the revert pod among them, have root filesystems built
+from it, and containerd keeps its records of those snapshots: without
+containersnap it cannot remove them. Emptying the directory would empty
+those containers' filesystems, and a later install would fail to unpack any
+image whose layers containerd still believes are there (`parent does not
+exist`). A later install uses the directory as it is. To remove it, do a
+[coupled wipe](troubleshoot.md#coupled-wipe) on a drained node.
 
 Images pulled through containersnap are pulled again, with overlayfs, the
-next time a pod needs them. For a revert that leaves nothing behind,
-`kubectl drain` the node first so step 1 skips nothing.
+next time a pod needs them.
 
 ## One test node without Kubernetes
 

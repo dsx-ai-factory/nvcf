@@ -139,8 +139,9 @@ class Editor(unittest.TestCase):
         self.assertEqual(nv["default_runtime_name"], "nvidia")
         c = node.load("config.toml")
         self.assertIn("containersnap", c["proxy_plugins"])
-        self.assertEqual(c["plugins"][CRI]["containerd"]["snapshotter"], "overlayfs",
-                         "config.toml's CRI section is replaced, so it is left alone")
+        # Also in config.toml: the toolkit rebuilds its drop-in from it.
+        self.assertEqual(c["plugins"][CRI]["containerd"]["snapshotter"], "containersnap")
+        self.assertIs(c["plugins"][CRI]["containerd"]["disable_snapshot_annotations"], False)
         self.assertFalse([f for f in os.listdir(node.path("conf.d")) if "tmp" in f])
 
         run(node.config.replace(node.dir, ""), "--root", node.dir, "--revert")
@@ -157,6 +158,8 @@ class Editor(unittest.TestCase):
 
         p = run("/etc/containerd/config.toml", "--root", node.dir, "--revert")
         self.assertIn("changed since install", p.stderr)
+        self.assertEqual(node.load("config.toml")["plugins"][CRI]["containerd"]["snapshotter"],
+                         "overlayfs")
         nv = node.load("conf.d/99-nvidia.toml")["plugins"][CRI]["containerd"]
         self.assertEqual(nv["snapshotter"], "stargz")
         self.assertIs(nv["disable_snapshot_annotations"], True)

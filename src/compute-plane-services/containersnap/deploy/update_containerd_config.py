@@ -22,8 +22,10 @@ a glob expands in lexical order. A plugin section defined in a later file
 replaces the earlier one whole: settings are not merged inside it
 (containerd services/server/config mergeConfig). A GPU operator's
 conf.d/99-nvidia.toml, for example, carries the whole CRI section, so an edit
-to config.toml's CRI section has no effect. This editor therefore sets each
-key in the last file that defines its plugin section, records every edit in
+to config.toml's CRI section has no effect; and the toolkit rebuilds that
+drop-in from config.toml when its pod restarts. This editor therefore sets
+each key both in config.toml and in the last file that defines its plugin
+section, records every edit in
 containersnap-edits.json beside config.toml, and --revert undoes exactly
 those edits. Whatever this editor decides, the installer checks the merged
 result with `containerd config dump` and --check-dump before it reloads
@@ -187,25 +189,34 @@ def apply(root, config_path, socket, platforms):
     ensure(config_path, ["proxy_plugins", SNAPSHOTTER],
            {"type": "snapshot", "address": socket, "platforms": platforms})
 
+    # Each key goes in config.toml and in the last file that defines its
+    # section, which is the one containerd uses. config.toml matters too: the
+    # NVIDIA Container Toolkit rebuilds its drop-in from config.toml and
+    # containerd's defaults whenever its pod restarts, so a key kept only in
+    # the drop-in is lost then.
+    def targets(plugin):
+        return list(dict.fromkeys([config_path, last_definer(files, docs, plugin)]))
+
     # containerd 1.7 reads the snapshotter and the annotations switch from
     # the CRI plugin's `containerd` table, and defaults the switch to true,
     # which strips the chain ID label from Prepare: containersnap would then
     # never adopt. containerd 2.x reads both from the images plugin.
-    cri = last_definer(files, docs, CRI_V1)
-    ensure(cri, ["plugins", CRI_V1, "containerd", "snapshotter"], SNAPSHOTTER)
-    ensure(cri, ["plugins", CRI_V1, "containerd", "disable_snapshot_annotations"], False)
-    images = last_definer(files, docs, IMAGES_V2)
-    ensure(images, ["plugins", IMAGES_V2, "snapshotter"], SNAPSHOTTER)
-    ensure(images, ["plugins", IMAGES_V2, "disable_snapshot_annotations"], False)
+    for f in targets(CRI_V1):
+        ensure(f, ["plugins", CRI_V1, "containerd", "snapshotter"], SNAPSHOTTER)
+        ensure(f, ["plugins", CRI_V1, "containerd", "disable_snapshot_annotations"], False)
+    for f in targets(IMAGES_V2):
+        ensure(f, ["plugins", IMAGES_V2, "snapshotter"], SNAPSHOTTER)
+        ensure(f, ["plugins", IMAGES_V2, "disable_snapshot_annotations"], False)
 
     # containerd 2.x fails every pull with "no unpack platforms defined"
     # unless the transfer plugin lists a (platform, snapshotter) pair.
-    transfer = last_definer(files, docs, TRANSFER)
-    unpack = get(docs[transfer], ["plugins", TRANSFER, "unpack_config"])
-    entries = [] if unpack is MISSING else copy.deepcopy(unpack)
-    have = {e.get("platform") for e in entries if e.get("snapshotter") == SNAPSHOTTER}
-    entries += [{"platform": p, "snapshotter": SNAPSHOTTER} for p in platforms if p not in have]
-    ensure(transfer, ["plugins", TRANSFER, "unpack_config"], entries)
+    for f in targets(TRANSFER):
+        unpack = get(docs[f], ["plugins", TRANSFER, "unpack_config"])
+        entries = [] if unpack is MISSING else copy.deepcopy(unpack)
+        have = {e.get("platform") for e in entries if e.get("snapshotter") == SNAPSHOTTER}
+        entries += [{"platform": p, "snapshotter": SNAPSHOTTER}
+                    for p in platforms if p not in have]
+        ensure(f, ["plugins", TRANSFER, "unpack_config"], entries)
 
     if not changed:
         print("containerd already configured for containersnap")

@@ -100,7 +100,7 @@ jobs:
       - name: Installer script unit tests
         run: |
           bash deploy/installer/test/test_data_root_migration.sh
-          bash deploy/installer/test/test_drain_parser.sh
+          bash deploy/installer/test/test_containerd_restart_check.sh
 
       - name: Python syntax
         run: python3 -m py_compile deploy/*.py scripts/*.py

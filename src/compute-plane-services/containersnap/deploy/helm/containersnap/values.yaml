@@ -22,7 +22,7 @@ image:
   # The installer image: contains the containersnapd binary, mkfs.erofs, the
   # install-on-host script, and the python containerd-config editor.
   # Used by the DaemonSet's initContainer.
-  # Built by //src/compute-plane-services/containersnap:installer_image;
+  # Built from deploy/installer/Dockerfile (linux/amd64 and linux/arm64);
   # set this to the registry you push it to.
   repository: registry.example.com/containersnap-installer
   tag: ""           # empty → uses Chart.appVersion
@@ -112,7 +112,8 @@ restartContainerd: true
 # `install` (default) — installer DS does the install on each scheduled node
 # `revert`             — installer DS undoes the install (undoes the recorded
 #                        containerd configuration edits, stops containersnapd,
-#                        restarts containerd, removes binaries + state)
+#                        restarts containerd, removes the binaries; keeps
+#                        /var/lib/containersnap)
 #
 # Recovery / uninstall flow:
 #   helm upgrade containersnap chart --reuse-values --set mode=revert

@@ -263,6 +263,13 @@ elif $binary_present && $unit_present && $edits_present && $config_has_container
 else
     state=HALF_STATE
 fi
+# An install whose containerd settings were reset since (a GPU operator
+# rewriting its drop-in, say) is re-applied, not left as a no-op.
+if [ "$state" = INSTALLED_SAME_VERSION ] && ! nsenter $HOST_NS_FLAGS -- containerd config dump 2>/dev/null \
+        | python3 /opt/containersnap/update_containerd_config.py --check-dump - >/dev/null; then
+    log "containerd's merged configuration no longer uses containersnap; re-applying"
+    state=INSTALLED_DIFFERENT_VERSION
+fi
 log "classified state: $state"
 
 case "$state" in
