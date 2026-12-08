@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// The Dynamo chart's worker and frontend download one model version with
+// two recipes: the worker's init also has the node-cache variables and its
+// node name. Two keys, one family.
+
+func workerCachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
+	t.Helper()
+	pod := cachePod(t, name, node, uid)
+	init := &pod.Spec.InitContainers[0]
+	init.Env = append(init.Env,
+		corev1.EnvVar{Name: "NGC_NODE_CACHE_DIR", Value: "/ngc-node-cache"},
+		corev1.EnvVar{Name: "NODE_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}}})
+	return relabel(t, pod)
+}
+
+func frontendCachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
+	t.Helper()
+	pod := cachePod(t, name, node, uid)
+	pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	return relabel(t, pod)
+}
+
+// relabel sets the key label the pod's (changed) recipe resolves to.
+func relabel(t *testing.T, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	if !ok {
+		t.Fatal("fixture is not a cache download")
+	}
+	pod.Labels[webhook.ModelCacheKeyLabel] = d.Key
+	return pod
+}
+
+func familyOf(t *testing.T, pod *corev1.Pod) string {
+	t.Helper()
+	d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	return d.Family
+}
+
+// cachedWorker leaves a harvested worker key on node n, its pod gone.
+func cachedWorker(t *testing.T, n *mcNode, kube *fake.Clientset, name string, uid types.UID, files map[string]string) *corev1.Pod {
+	t.Helper()
+	w := initDone(workerCachePod(t, name, "a", uid), 0)
+	addPod(t, kube, w)
+	n.downloaded(t, w, files)
+	n.c.tick(context.Background())
+	mcEventually(t, "worker harvest", func() bool { return n.has(keyOf(w)) })
+	return w
+}
+
+var modelFiles = map[string]string{"model/config.json": "{}", "model/w.bin": "weights"}
+
+func ino(t *testing.T, p string) uint64 {
+	t.Helper()
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Sys().(*syscall.Stat_t).Ino
+}
+
+// The failure this fixes: a frontend's init (another recipe, so another
+// key) found no copy of its key on a node that held its workers' copy of
+// the same model, and downloaded the whole model again. Its key now gets
+// a generation sharing the worker's files before its init runs: no
+// registry download, no second copy on disk.
+func TestModelCacheLinksAFrontendToItsWorkersCopy(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
+	fe := frontendCachePod(t, "fe", "a", "ufe")
+	if keyOf(fe) == keyOf(w) || familyOf(t, fe) != familyOf(t, w) {
+		t.Fatalf("fixture: keys %s %s should differ, families %s %s should match", keyOf(fe), keyOf(w), familyOf(t, fe), familyOf(t, w))
+	}
+	addPod(t, kube, fe)
+	a.c.tick(context.Background())
+	fgen, _, ok := a.c.store.Latest(keyOf(fe))
+	if !ok {
+		t.Fatal("the frontend's key has no generation: its init downloads the model again")
+	}
+	wgen, _, _ := a.c.store.Latest(keyOf(w))
+	if ino(t, filepath.Join(fgen, modelcache.TreeDir, "model/w.bin")) != ino(t, filepath.Join(wgen, modelcache.TreeDir, "model/w.bin")) {
+		t.Fatal("the frontend's generation is a second copy, not the worker's files")
+	}
+	if a.c.store.FamilyOf(keyOf(fe)) != familyOf(t, fe) {
+		t.Fatal("the linked key's family is not recorded")
+	}
+}
+
+// Do no harm: a sibling is used only when it is unambiguous and any user
+// can read it, and only for a download that writes nothing else.
+func TestModelCacheDoesNotLinkAnUncertainSibling(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(t *testing.T, a *mcNode, kube *fake.Clientset)
+		fe    func(t *testing.T) *corev1.Pod
+	}{
+		// Two siblings that hold different trees (one a metadata-only
+		// download): which the frontend's recipe makes cannot be told.
+		"siblings disagree": {
+			setup: func(t *testing.T, a *mcNode, kube *fake.Clientset) {
+				cachedWorker(t, a, kube, "w1", "uw1", modelFiles)
+				p := workerCachePod(t, "w2", "a", "uw2")
+				p.Spec.InitContainers[0].Env = append(p.Spec.InitContainers[0].Env, corev1.EnvVar{Name: "NGC_MODEL_METADATA_ONLY", Value: "1"})
+				p = initDone(relabel(t, p), 0)
+				addPod(t, kube, p)
+				a.downloaded(t, p, map[string]string{"model/config.json": "{}"})
+				a.c.tick(context.Background())
+				mcEventually(t, "second harvest", func() bool { return a.has(keyOf(p)) })
+			},
+			fe: func(t *testing.T) *corev1.Pod { return frontendCachePod(t, "fe", "a", "ufe") },
+		},
+		"the sibling is not world-readable": {
+			setup: func(t *testing.T, a *mcNode, kube *fake.Clientset) {
+				w := workerCachePod(t, "w", "a", "uw")
+				w = initDone(w, 0)
+				addPod(t, kube, w)
+				a.downloaded(t, w, modelFiles)
+				dir := filepath.Join(a.c.podsRoot, "uw", "volumes", "kubernetes.io~empty-dir", "ngc-models")
+				if err := os.Chmod(filepath.Join(dir, "model/w.bin"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				a.downloaded(t, w, nil) // report the tree as it is now
+				a.c.tick(context.Background())
+				mcEventually(t, "harvest", func() bool { return a.has(keyOf(w)) })
+			},
+			fe: func(t *testing.T) *corev1.Pod { return frontendCachePod(t, "fe", "a", "ufe") },
+		},
+		// The frontend's download also writes a volume its engine reads: a
+		// seed would not produce that output.
+		"the download writes another volume": {
+			setup: func(t *testing.T, a *mcNode, kube *fake.Clientset) {
+				cachedWorker(t, a, kube, "w", "uw", modelFiles)
+			},
+			fe: func(t *testing.T) *corev1.Pod {
+				p := frontendCachePod(t, "fe", "a", "ufe")
+				p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "spec", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+				p.Spec.InitContainers[0].VolumeMounts = append(p.Spec.InitContainers[0].VolumeMounts, corev1.VolumeMount{Name: "spec", MountPath: "/spec"})
+				p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "spec", MountPath: "/spec"})
+				return relabel(t, p)
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			a := newMCNode(t, kube, "a", map[string]string{})
+			tc.setup(t, a, kube)
+			fe := tc.fe(t)
+			addPod(t, kube, fe)
+			a.c.tick(context.Background())
+			if a.has(keyOf(fe)) {
+				t.Fatal("the frontend's key was linked to an uncertain sibling")
+			}
+		})
+	}
+}
+
+// A key of a family a pending or running pod uses is never evicted, a
+// sibling of the pod's own key included: the pod's key may share its
+// files, or be linked from it next.
+func TestModelCacheDoesNotEvictASiblingOfAKeyInUse(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
+	if err := kube.CoreV1().Pods(w.Namespace).Delete(context.Background(), w.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fe := frontendCachePod(t, "fe", "a", "ufe")
+	addPod(t, kube, fe)
+	// A budget nothing fits in: every unused key goes.
+	a.c.statfs = func(string) (int64, int64, error) { return 1, 1, nil }
+	a.c.tick(context.Background())
+	if !a.has(keyOf(w)) {
+		t.Fatal("the worker's key, the sibling of a key a pod on the node uses, was evicted")
+	}
+}
+
+// A frontend that downloaded (no sibling at the time) keeps no second copy
+// once a sibling it can link is there: its key is linked, not harvested.
+func TestModelCacheLinksInsteadOfHarvestingASecondCopy(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
+	fe := initDone(frontendCachePod(t, "fe", "a", "ufe"), 0)
+	addPod(t, kube, fe)
+	a.downloaded(t, fe, modelFiles)
+	a.c.tick(context.Background())
+	mcEventually(t, "frontend key", func() bool { return a.has(keyOf(fe)) })
+	fgen, _, _ := a.c.store.Latest(keyOf(fe))
+	wgen, _, _ := a.c.store.Latest(keyOf(w))
+	if ino(t, filepath.Join(fgen, modelcache.TreeDir, "model/w.bin")) != ino(t, filepath.Join(wgen, modelcache.TreeDir, "model/w.bin")) {
+		t.Fatal("the frontend's download was harvested as a second copy")
+	}
+}

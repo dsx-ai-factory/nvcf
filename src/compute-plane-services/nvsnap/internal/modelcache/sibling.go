@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package modelcache
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"golang.org/x/sys/unix"
+)
+
+// Siblings (docs/design/node-model-cache.md, "Sibling keys"). Two
+// downloads of one model version for one tenant whose recipes differ (a
+// Dynamo frontend's init and its workers') have two keys. They form a
+// family: the tenant scope and the model's ShareKey, without the recipe.
+// A key with no generation of its own may be given one that shares a
+// sibling's files (Link): no second copy of the model on disk, and the
+// seed that serves it still checks every file against the manifest.
+
+// familyFile, in a key directory, names the key's family.
+const familyFile = ".family"
+
+// Family is the family of the keys Key makes from scope and shareKey,
+// whatever the image and recipe. It is hex, like a key, but never one.
+func Family(scope, shareKey string) string {
+	h := sha256.New()
+	for _, s := range []string{"family", scope, shareKey} {
+		fmt.Fprintf(h, "%d:%s\n", len(s), s)
+	}
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// SetFamily records key's family, replacing the file whole.
+func (s *Store) SetFamily(key, family string) error {
+	if !ValidKey(key) && !testKey(key) {
+		return fmt.Errorf("model cache: bad key %q", key)
+	}
+	if !ValidKey(family) {
+		return fmt.Errorf("model cache: bad family %q", family)
+	}
+	dir := s.KeyDir(key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, familyFile+".tmp")
+	if err := os.WriteFile(tmp, []byte(family), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, familyFile))
+}
+
+// FamilyOf is key's recorded family, "" when none is.
+func (s *Store) FamilyOf(key string) string {
+	b, err := os.ReadFile(filepath.Join(s.KeyDir(key), familyFile))
+	if err != nil || !ValidKey(string(b)) {
+		return ""
+	}
+	return string(b)
+}
+
+// Siblings lists, sorted, the keys other than key whose recorded family is
+// family and that have a complete generation.
+func (s *Store) Siblings(family, key string) []string {
+	if family == "" {
+		return nil
+	}
+	var out []string
+	for _, k := range s.Keys() {
+		if k == key || s.FamilyOf(k) != family {
+			continue
+		}
+		if _, _, ok := s.Latest(k); ok {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ContentDigest is what a tree holds: every entry's path, type, size,
+// sha256 and link target. Owners, modes and times are left out: two
+// downloads of one model version hold the same content whenever and by
+// whom they ran, and a tree missing files (a metadata-only download)
+// differs.
+func ContentDigest(m Manifest) string {
+	h := sha256.New()
+	for _, e := range m.Entries {
+		fmt.Fprintf(h, "%d:%s %s %d %s %d:%s\n", len(e.Path), e.Path, e.Type, e.Size, e.SHA256, len(e.Target), e.Target)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// WorldReadable reports whether any user can read the tree a seed of m
+// leaves: every file and the root readable by others, every directory
+// readable and searchable. A sibling's tree was written by another
+// recipe, perhaps as another user; only such a tree serves a pod whatever
+// user its engine runs as.
+func WorldReadable(m Manifest) bool {
+	if m.Root != nil && m.Root.Mode&0o005 != 0o005 {
+		return false
+	}
+	for _, e := range m.Entries {
+		switch e.Type {
+		case TypeDir:
+			if e.Mode&0o005 != 0o005 {
+				return false
+			}
+		case TypeFile:
+			if e.Mode&0o004 == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Link publishes a generation of key whose files are hard links to those
+// of generation gen (a sibling's), with gen's manifest m. Each linked
+// file must be the regular file of the size its entry records; content is
+// checked by every seed (Seed hashes each file as it copies). Directories
+// and symlinks are made anew. Any error leaves nothing.
+func (s *Store) Link(key, gen string, m Manifest) (string, error) {
+	if err := m.Check(Limits{}); err != nil {
+		return "", err
+	}
+	a, err := s.newAttempt(key)
+	if err != nil {
+		return "", err
+	}
+	src, dst := filepath.Join(gen, TreeDir), filepath.Join(a.dir, TreeDir)
+	for _, e := range m.Entries {
+		out := filepath.Join(dst, filepath.FromSlash(e.Path))
+		switch e.Type {
+		case TypeDir:
+			err = os.Mkdir(out, 0o755)
+		case TypeSymlink:
+			err = os.Symlink(e.Target, out)
+		case TypeFile:
+			err = linkFile(filepath.Join(src, filepath.FromSlash(e.Path)), out, e)
+		default:
+			err = ErrUnsupported
+		}
+		if err != nil {
+			a.abort()
+			return "", fmt.Errorf("%s: %w", e.Path, err)
+		}
+	}
+	out, err := a.publish(m)
+	if err != nil {
+		a.abort()
+		return "", err
+	}
+	return out, nil
+}
+
+// linkFile links in to out after checking in is a regular file (not a
+// symlink) of e's size.
+func linkFile(in, out string, e Entry) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(in, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != e.Size {
+		return ErrCorrupt
+	}
+	if err := os.Link(in, out); err != nil {
+		return err
+	}
+	// The link is the file checked above only if nothing swapped it in
+	// between.
+	var got unix.Stat_t
+	if err := unix.Lstat(out, &got); err != nil {
+		return err
+	}
+	if got.Ino != st.Ino || got.Dev != st.Dev {
+		return ErrChanged
+	}
+	return nil
+}
+
+// TreeMatches reports whether the tree at root (a pod's finished download
+// volume) holds exactly m's content (ContentDigest): the same entries, each
+// file of the same size and sha256. It reads every file, without following
+// a symlink anywhere.
+func TreeMatches(root string, m Manifest, max int) (bool, error) {
+	ents, err := Scan(root, max)
+	if err != nil {
+		return false, err
+	}
+	if len(ents) != len(m.Entries)+1 {
+		return false, nil
+	}
+	want := make(map[string]Entry, len(m.Entries))
+	for _, e := range m.Entries {
+		want[e.Path] = e
+	}
+	for _, e := range ents[1:] { // [0] is the root
+		w, ok := want[e.Path]
+		if !ok || w.Type != e.Type || w.Target != e.Target || (e.Type == TypeFile && w.Size != e.Size) {
+			return false, nil
+		}
+	}
+	for _, e := range m.Entries {
+		if e.Type != TypeFile {
+			continue
+		}
+		f, st, err := OpenBeneath(root, e.Path)
+		if err != nil {
+			return false, err
+		}
+		sum, err := HashOpen(f, st)
+		f.Close()
+		if err != nil {
+			return false, err
+		}
+		if sum != e.SHA256 {
+			return false, nil
+		}
+	}
+	return true, nil
+}

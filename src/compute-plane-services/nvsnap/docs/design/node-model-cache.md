@@ -139,6 +139,7 @@ Trade-offs:
 | `<key>/gen-<id>/MANIFEST` | every entry's path, type (file, directory, relative symlink), mode, size and sha256, and the completeness verdict |
 | `<key>/gen-<id>/.complete` | written last, after the tree is synced |
 | `<key>/.attempt-<id>/` | a harvest or fetch in progress, mode 0700 |
+| `<key>/.family` | the key's family (below), written once the key has a generation |
 
 A generation is immutable once complete. A new copy is always built in an attempt directory and renamed into place,
 so no directory anyone has mounted is replaced.
@@ -220,11 +221,37 @@ otherwise it refuses before writing and the pod downloads. The cache's own copie
   recently used keys first. A key used by a pending or running pod on the node, or busy with a fill, harvest or
   transfer, is never evicted. The node is removed from a key's sources before its files go.
 
+**Sibling keys.** Two downloads of one model version for one tenant whose recipes differ have two keys. A Dynamo
+frontend's download init and its workers' are such a pair: the workers' also carries the node-cache variables and
+the node name, so the frontend never found the workers' copy and downloaded the whole model again. Keys with the
+same tenant scope and `ShareKey` form a family (`modelcache.Family`), recorded in `<key>/.family`. A key with no
+generation on the node is given one whose files are hard links to a sibling's (`Store.Link`, `model_cache_sibling.go`):
+the pod seeds from it, every file checked against the manifest as it copies, and the node keeps one copy of the
+model. The agent links:
+
+- before the pod's init runs and before any single-flight plan, so the helper finds a copy and seeds; and
+- instead of harvesting a finished download that holds exactly a sibling's content (`TreeMatches`: the same
+  entries, every file's sha256), so a frontend that downloaded keeps no second copy.
+
+It links only when all of these hold, and otherwise the pod downloads as before:
+
+- the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
+- every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
+  link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe
+  makes;
+- any user can read the tree (`WorldReadable`): another recipe wrote it, perhaps as another user.
+
+Each linked file must be the regular file of its recorded size, and the seed checks its bytes. A linked file
+shares its inode with the sibling's, so `Usage` counts it once and evicting either key leaves the other whole. A
+key whose family a pending or running pod on the node uses is not evicted: that pod's key may share its files or
+be linked from it next.
+
 ## 5. Failure handling
 
 | Failure | Result |
 |---|---|
 | Corrupt or missing cached file | The helper's copy fails its checksum; the pod downloads |
+| Sibling keys on the node hold different trees, or one not every user can read | No link; the pod downloads |
 | Peer serves bytes that do not match its manifest | The fetch is discarded; the next peer is tried; with none left, the key is not fetched again for 10 minutes |
 | Agent restarts during a fetch | The heartbeat goes stale; waiting inits download; the attempt is removed at the next start |
 | Download init fails | Nothing is harvested |

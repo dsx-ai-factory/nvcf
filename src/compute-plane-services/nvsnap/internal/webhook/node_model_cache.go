@@ -220,8 +220,12 @@ func (m *Mutator) placeholderModelCachePatches(ctx context.Context, pod *corev1.
 
 // ModelCacheDownload is a pod's model download the node cache can serve.
 type ModelCacheDownload struct {
-	Key       string
-	ShareKey  string
+	Key      string
+	ShareKey string
+	// Family is the key's family (modelcache.Family): the tenant scope and
+	// ShareKey without the recipe. Keys of one family download one model
+	// version for one tenant.
+	Family    string
 	Landing   modelid.Landing
 	InitIndex int
 	// Download is the init's own download command, with the helper's
@@ -298,6 +302,7 @@ func ResolveModelCacheDownload(ctx context.Context, tenants TenantScoper, pod *c
 		recipe += "variesByPod\n"
 	}
 	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, recipe)
+	d.Family = modelcache.Family(scope, res.ShareKey())
 	d.ShareKey, d.Landing, d.InitIndex, d.Download, d.Watch, d.Wrapped = res.ShareKey(), land, idx, containerArgv(&init), watch, wrapped
 	d.VariesByPod = varies
 	return d, true

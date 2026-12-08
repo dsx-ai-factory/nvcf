@@ -906,9 +906,12 @@ func (s *Store) Keys() []string {
 
 // Usage is the disk the cache's complete generations take: allocated
 // blocks, directories included. Attempts in flight are left out: their
-// owners account for them by reservation.
+// owners account for them by reservation. A file linked into several
+// generations (a sibling's, Link) is counted once.
 func (s *Store) Usage() (int64, error) {
 	var total int64
+	type fileID struct{ dev, ino uint64 }
+	seen := map[fileID]bool{}
 	err := filepath.WalkDir(s.Root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -926,6 +929,13 @@ func (s *Store) Usage() (int64, error) {
 		}
 		if fi, err := d.Info(); err == nil {
 			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				if st.Nlink > 1 && !d.IsDir() {
+					id := fileID{uint64(st.Dev), st.Ino}
+					if seen[id] {
+						return nil
+					}
+					seen[id] = true
+				}
 				total += st.Blocks * 512
 			}
 		}
