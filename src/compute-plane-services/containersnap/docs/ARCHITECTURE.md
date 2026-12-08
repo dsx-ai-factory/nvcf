@@ -240,9 +240,9 @@ containersnapd serves on `--http-port` (9880, `src/transfer.rs`):
 A node adopting a layer downloads the erofs image from one peer in 8
 parallel range requests (`src/peerfetch.rs`; one request below 1 MB),
 retrying each up to 3 times, and checks its SHA-256 against the
-`X-Containersnap-SHA256` header before it mounts it. containersnapd always
-sends that header; a receiver does not require it, and accepts an image that
-comes without one unchecked (`src/peerfetch.rs`). A mismatch deletes the
+`X-Containersnap-SHA256` header before it mounts it. containersnapd sends
+that header unless it cannot hash its copy; a receiver refuses an HTTP
+download without it (`src/peerfetch.rs` `verify`). A mismatch deletes the
 download, counts in `containersnap_p2p_checksum_mismatches_total`, and the
 layer is not adopted from that peer.
 
@@ -292,14 +292,13 @@ next advertisement refill both tables.
 | Live advertisement TTL | 45 s | `ADVERTISEMENT_TTL` |
 | Pending advertisement TTL | 300 s | `PENDING_ADVERTISEMENT_TTL` |
 | RPC deadline | 2 s | `RPC_TIMEOUT` |
-| Re-advertisement | at the end of each background pass (§4): every 30 s, later when a pass builds for longer | `src/main.rs` |
+| Re-advertisement | every 15 s, and when the served set changes | `ADVERTISE_INTERVAL` (`src/discovery.rs` `Advertiser`) |
 | Panicked gossip loop | restarted with backoff from 1 s to 30 s | `src/mesh/gossip.rs` |
 
-A Live advertisement lives 45 s and is refreshed at the end of each
-background pass, and passes start 30 s apart. A pass that runs more than
-15 s longer than the one before it (building large erofs images) therefore
-lets the node's advertisements lapse on their trackers until it ends; peers
-do not find the node's chains meanwhile (§13).
+A Live advertisement lives 45 s. A task of its own re-sends the node's
+advertisements every 15 s, so a background pass that spends minutes
+building erofs images does not let them lapse; each pass hands the task
+the chains it can now serve, which are advertised at once.
 
 Gossip does not move erofs images: a chain's trackers hold only who has it.
 
@@ -431,14 +430,13 @@ but not the erofs content against the DiffID.
   reference is known), or one no peer has.
 - It does not copy erofs images to other nodes ahead of a pull; a layer
   spreads as nodes pull it.
-- It does not move images already on a node at install into containersnap;
-  in containerd mode those keep using overlayfs, and after an uninstall the
-  images pulled through containersnap are pulled again.
+- It does not convert images already on a node at install: in containerd
+  mode install drops every cached image reference, so each image is pulled
+  again through containersnap on next use; after a revert, images pulled
+  through containersnap are pulled again with overlayfs.
 - With etcd or a static peer, it does not coordinate a stampede (§2).
 
 ## 13. Where other documents disagree with the code
 
-| Document | Says | The code does |
-|---|---|---|
-| `src/state_marker.rs` module comment | Drift can be acknowledged with `CONTAINERSNAP_ACK_DRIFT=1` or an `--ack-drift` flag | There is no `--ack-drift` flag; only the environment variable (`src/main.rs`). |
-| `src/mesh/discovery.rs` `heartbeat` comment | Advertisements are refreshed by a 10 s tick | They are refreshed at the end of each background pass, every 30 s or later (§6). Whether a lapse during a long build pass costs adoptions has not been measured. |
+None known. A disagreement found later is listed here, with what the
+document says and what the code does, until one of them is fixed.

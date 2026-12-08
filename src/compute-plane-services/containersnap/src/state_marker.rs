@@ -57,7 +57,7 @@
 //!
 //! ## Operator escape hatch
 //!
-//! `CONTAINERSNAP_ACK_DRIFT=1` env var (or `--ack-drift` flag) tells containersnapd
+//! The `CONTAINERSNAP_ACK_DRIFT=1` environment variable tells containersnapd
 //! "I've reviewed the drift, proceed anyway, refresh the marker". This
 //! is the explicit operator-in-the-loop reconciliation step. Without
 //! it, drift is a hard failure that an operator must observe.
