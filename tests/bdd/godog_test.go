@@ -578,6 +578,33 @@ func TestValidatePullSecretContexts(t *testing.T) {
 	}
 }
 
+// attachClusterListFake answers cluster list --debug with the credential the
+// CLI selects: the ICMS key after api-key generate --for icms, until api-key
+// clear drops it, and the admin token otherwise.
+func attachClusterListFake(runner *fakeRunner) {
+	previous := runner.onRun
+	savedICMSKey := false
+	runner.onRun = func(command string) error {
+		switch {
+		case strings.Contains(command, " api-key clear"):
+			savedICMSKey = false
+		case strings.Contains(command, " api-key generate --for icms"):
+			savedICMSKey = true
+		case strings.HasSuffix(command, " cluster list --debug"):
+			credential := "admin token"
+			if savedICMSKey {
+				credential = "ICMS API key"
+			}
+			runner.results[command] = harness.Result{Stdout: "[DEBUG] Listing cluster groups from http://sis.localhost:8080 for account nvcf-default using the " +
+				credential + "\nFound 1 cluster groups:\n\nID: test-cluster-group-id\n"}
+		}
+		if previous != nil {
+			return previous(command)
+		}
+		return nil
+	}
+}
+
 // icmsKeyHTTPFake models the API Keys and ICMS calls added to the Helmfile scenario.
 type icmsKeyHTTPFake struct {
 	next harness.HTTPClient
@@ -668,10 +695,6 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"rawResponse\":\"bdd-helm-echo\"}\n",
 		},
-		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list": {
-			ExitCode: 0,
-			Stdout:   "Listing cluster groups...\nFound 1 cluster groups:\n\nID: test-cluster-group-id\n---\n",
-		},
 		invalidHelmFunctionDeployCommand: {
 			ExitCode: 1,
 			Stderr:   "deployment failed: function deployment failed with status: ERROR\n",
@@ -728,6 +751,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	decisionRoutes.attach(runner, suite.Config.RepoRoot)
 	requestBody := newVanityRequestBodyFake("", vanityShadow)
 	requestBody.attach(runner)
+	attachClusterListFake(runner)
 	functionKeyProbe := &functionKeyHTTPFake{next: &icmsKeyHTTPFake{next: requestBody}, runner: runner}
 	suite.HTTP = functionKeyProbe
 	sc := steps.NewScenarioContext(suite)

@@ -328,10 +328,11 @@ func runAPIKeyGenerate(cmd *cobra.Command, args []string) error {
 		if !IsJSONOutput() {
 			logging.Info("Generating ICMS API key...")
 		}
-		icmsKey, genErr := generateICMSAPIKey(config, apikeyDescription, expirationTime, apikeyScopes)
+		created, genErr := generateICMSAPIKey(config, apikeyDescription, expirationTime, apikeyScopes)
 		if genErr != nil {
 			return fmt.Errorf("failed to generate ICMS API key: %w", genErr)
 		}
+		icmsKey := created.Value
 		if icmsKey == "" {
 			return fmt.Errorf("received empty ICMS API key from generation service")
 		}
@@ -339,7 +340,7 @@ func runAPIKeyGenerate(cmd *cobra.Command, args []string) error {
 		if len(effectiveScopes) == 0 {
 			effectiveScopes = apikeys.DefaultICMSScopes()
 		}
-		sm.SetICMSAPIKey(icmsKey, expirationTime)
+		sm.SetICMSAPIKey(icmsKey, created.ID, expirationTime)
 		sm.SetAPIKeyBindings("", "", "", icmsKeyBinding(config))
 		generated = append(generated, generatedKey{Service: "icms", Key: icmsKey, Scopes: effectiveScopes})
 		if err := SaveStateForCurrentCommand(); err != nil {
@@ -448,8 +449,8 @@ func generateEventLedgerAPIKey(config *client.Config, description string, expire
 
 // generateICMSAPIKey generates a key for the ICMS audience. ICMS accepts only
 // keys issued for its own audience; it is issued under the NVCF issuer.
-func generateICMSAPIKey(config *client.Config, description string, expiresAt time.Time, customScopes []string) (string, error) {
-	return apikeys.NewClient(icmsAPIKeysConfig(config, "")).GenerateAPIKey(context.Background(), description, expiresAt, customScopes)
+func generateICMSAPIKey(config *client.Config, description string, expiresAt time.Time, customScopes []string) (*apikeys.APIKey, error) {
+	return apikeys.NewClient(icmsAPIKeysConfig(config, "")).CreateAPIKey(context.Background(), description, expiresAt, customScopes)
 }
 
 // nvcfAPIKeysConfig builds the api-keys client config for NVCF (function) keys.
@@ -636,13 +637,13 @@ func validateICMSAPIKey(config *client.Config, apiKey string) error {
 // listICMSKeys lists keys under the ICMS issuer. A stack that predates ICMS
 // API keys does not register that issuer; that case is reported and skipped
 // so the other keys are still handled. Any other error is returned.
-func listICMSKeys(ctx context.Context, c *apikeys.Client) ([]apikeys.APIKey, error) {
-	keys, err := c.ListAPIKeys(ctx)
+func listICMSKeys(ctx context.Context, c *apikeys.Client) (keys []apikeys.APIKey, skipped bool, err error) {
+	keys, err = c.ListAPIKeys(ctx)
 	if errors.Is(err, apikeys.ErrServiceNotRegistered) {
 		logging.Warning("Skipping ICMS API keys: this stack does not register the ICMS issuer")
-		return nil, nil
+		return nil, true, nil
 	}
-	return keys, err
+	return keys, false, err
 }
 
 // apikeyListCmd represents the api-key list command
@@ -810,7 +811,7 @@ func runListAPIKeys(cmd *cobra.Command, args []string) error {
 		keys = append(keys, listedAPIKey{APIKey: k, Service: "event-ledger"})
 	}
 
-	icmsKeys, err := listICMSKeys(ctx, icmsClient)
+	icmsKeys, _, err := listICMSKeys(ctx, icmsClient)
 	if err != nil {
 		logging.Warning("Skipping ICMS API keys: %v", err)
 	}
@@ -876,9 +877,11 @@ func runDeleteAPIKey(cmd *cobra.Command, args []string) error {
 
 	ctx := context.Background()
 
-	if err := deleteAPIKeyAcrossIssuers(ctx, config, keyID); err != nil {
+	issuer, err := deleteAPIKeyAcrossIssuers(ctx, config, keyID)
+	if err != nil {
 		return fmt.Errorf("failed to delete API key: %w", err)
 	}
+	forgotSavedKey := forgetDeletedICMSKey(issuer, keyID)
 	if IsJSONOutput() {
 		return OutputJSON(map[string]interface{}{
 			"status": "deleted",
@@ -887,6 +890,9 @@ func runDeleteAPIKey(cmd *cobra.Command, args []string) error {
 	}
 
 	logging.Success("API key '%s' deleted successfully", keyID)
+	if forgotSavedKey {
+		logging.Info("Removed the deleted ICMS API key from local state")
+	}
 	return nil
 }
 
@@ -914,9 +920,11 @@ func runRevokeAPIKey(cmd *cobra.Command, args []string) error {
 
 	ctx := context.Background()
 
-	if err := deleteAPIKeyAcrossIssuers(ctx, config, keyID); err != nil {
+	issuer, err := deleteAPIKeyAcrossIssuers(ctx, config, keyID)
+	if err != nil {
 		return fmt.Errorf("failed to revoke API key: %w", err)
 	}
+	forgotSavedKey := forgetDeletedICMSKey(issuer, keyID)
 	if IsJSONOutput() {
 		return OutputJSON(map[string]interface{}{
 			"status": "revoked",
@@ -925,12 +933,34 @@ func runRevokeAPIKey(cmd *cobra.Command, args []string) error {
 	}
 
 	logging.Success("API key '%s' revoked successfully", keyID)
+	if forgotSavedKey {
+		logging.Info("Removed the revoked ICMS API key from local state")
+	}
 	return nil
+}
+
+// forgetDeletedICMSKey removes the saved ICMS key from state when it is the
+// key just deleted, so cluster list stops sending it. It reports whether the
+// saved key was removed.
+func forgetDeletedICMSKey(issuer, keyID string) bool {
+	if issuer != "icms" || keyID == "" {
+		return false
+	}
+	if err := LoadStateForCurrentCommand(); err != nil || GetCurrentState().ICMSAPIKeyID != keyID {
+		return false
+	}
+	GetStateManagerForCurrentCommand().ClearICMSAPIKey()
+	if err := SaveStateForCurrentCommand(); err != nil {
+		logging.Warning("Failed to remove the deleted ICMS API key from state: %v", err)
+		return false
+	}
+	return true
 }
 
 // Both delete and revoke use DELETE. A key ID does not identify its issuer,
 // so try each issuer and continue only when the service reports not found.
-func deleteAPIKeyAcrossIssuers(ctx context.Context, config *client.Config, keyID string) error {
+// It returns the issuer that deleted the key.
+func deleteAPIKeyAcrossIssuers(ctx context.Context, config *client.Config, keyID string) (string, error) {
 	issuers := []struct {
 		name   string
 		config *apikeys.Config
@@ -943,13 +973,13 @@ func deleteAPIKeyAcrossIssuers(ctx context.Context, config *client.Config, keyID
 	for _, issuer := range issuers {
 		err := apikeys.NewClient(issuer.config).DeleteAPIKey(ctx, keyID)
 		if err == nil {
-			return nil
+			return issuer.name, nil
 		}
 		if !errors.Is(err, apikeys.ErrKeyNotFound) {
-			return fmt.Errorf("API key %q under %s issuer: %w", keyID, issuer.name, err)
+			return "", fmt.Errorf("API key %q under %s issuer: %w", keyID, issuer.name, err)
 		}
 	}
-	return fmt.Errorf("API key %q under function, task, event-ledger or icms issuers: %w", keyID, apikeys.ErrKeyNotFound)
+	return "", fmt.Errorf("API key %q under function, task, event-ledger or icms issuers: %w", keyID, apikeys.ErrKeyNotFound)
 }
 
 type savedAPIKey struct {
@@ -1136,7 +1166,7 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to list Event Ledger API keys: %w", err)
 	}
-	icmsKeys, err := listICMSKeys(ctx, icmsClient)
+	icmsKeys, icmsSkipped, err := listICMSKeys(ctx, icmsClient)
 	if err != nil {
 		return fmt.Errorf("failed to list ICMS API keys: %w", err)
 	}
@@ -1197,22 +1227,24 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 	}
 
 	// Delete each key through the client whose issuer matches its origin, and
-	// record which issuers had every key deleted.
+	// record which issuers had every key deleted. A skipped issuer confirmed
+	// nothing, so its saved key is kept.
 	deletedCount := 0
 	allDeleted := map[string]bool{}
 	for _, issuer := range []struct {
 		service string
 		client  *apikeys.Client
 		keys    []apikeys.APIKey
+		skipped bool
 	}{
-		{"function", nvcfClient, functionKeys},
-		{"task", nvctClient, taskKeys},
-		{"event-ledger", eventLedgerClient, eventLedgerKeys},
-		{"icms", icmsClient, icmsKeys},
+		{"function", nvcfClient, functionKeys, false},
+		{"task", nvctClient, taskKeys, false},
+		{"event-ledger", eventLedgerClient, eventLedgerKeys, false},
+		{"icms", icmsClient, icmsKeys, icmsSkipped},
 	} {
 		n := deleteAllKeys(ctx, issuer.client, issuer.keys, issuer.service)
 		deletedCount += n
-		allDeleted[issuer.service] = n == len(issuer.keys)
+		allDeleted[issuer.service] = !issuer.skipped && n == len(issuer.keys)
 	}
 
 	// Clear saved keys only when clearing the current actor's keys (no explicit

@@ -139,7 +139,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		sm.SetAPIKeyBindings("", "", prev.EventLedgerAPIKeyBinding, "")
 	}
 	if keepICMSKey {
-		sm.SetICMSAPIKey(prev.ICMSAPIKey, prev.ICMSAPIKeyExpiration)
+		sm.SetICMSAPIKey(prev.ICMSAPIKey, prev.ICMSAPIKeyID, prev.ICMSAPIKeyExpiration)
 		sm.SetAPIKeyBindings("", "", "", prev.ICMSAPIKeyBinding)
 	}
 	sm.SetConfig("", "", false) // No cluster mode needed anymore

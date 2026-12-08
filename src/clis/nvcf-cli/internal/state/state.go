@@ -86,6 +86,9 @@ type State struct {
 	// ICMS API key for cluster-group listing (issued for the ICMS audience)
 	ICMSAPIKey           string    `json:"icmsApiKey,omitempty"`
 	ICMSAPIKeyExpiration time.Time `json:"icmsApiKeyExpiration,omitempty"`
+	// ICMSAPIKeyID identifies the saved ICMS key, so deleting or revoking that
+	// key also removes it from state.
+	ICMSAPIKeyID string `json:"icmsApiKeyId,omitempty"`
 
 	// Last used endpoints and settings
 	LastBaseURL   string `json:"lastBaseUrl,omitempty"`
@@ -257,6 +260,7 @@ func (sm *StateManager) ClearTokens() {
 	sm.state.EventLedgerAPIKeyExpiration = time.Time{}
 	sm.state.ICMSAPIKey = ""
 	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
 	sm.state.APIKeyBinding = ""
 	sm.state.NVCTAPIKeyBinding = ""
 	sm.state.EventLedgerAPIKeyBinding = ""
@@ -371,9 +375,11 @@ func (sm *StateManager) ClearEventLedgerAPIKey() {
 	sm.state.EventLedgerAPIKeyBinding = ""
 }
 
-// SetICMSAPIKey stores an ICMS API key and its expiration.
-func (sm *StateManager) SetICMSAPIKey(key string, expiration time.Time) {
+// SetICMSAPIKey stores an ICMS API key, its ID and its expiration. The ID may
+// be empty when the issuing service did not return one.
+func (sm *StateManager) SetICMSAPIKey(key, keyID string, expiration time.Time) {
 	sm.state.ICMSAPIKey = key
+	sm.state.ICMSAPIKeyID = keyID
 	sm.state.ICMSAPIKeyExpiration = expiration
 }
 
@@ -381,6 +387,7 @@ func (sm *StateManager) SetICMSAPIKey(key string, expiration time.Time) {
 func (sm *StateManager) ClearICMSAPIKey() {
 	sm.state.ICMSAPIKey = ""
 	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
 	sm.state.ICMSAPIKeyBinding = ""
 }
 

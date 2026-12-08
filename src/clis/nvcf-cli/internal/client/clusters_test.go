@@ -23,6 +23,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -493,4 +495,91 @@ func TestListClusterGroups(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to decode response")
 	})
+}
+
+// Go drops Authorization on a redirect to another host, and the NVCF
+// transports would fill the empty header with an NVCF credential. ICMS calls
+// must therefore not follow a redirect off the configured origin.
+func TestICMSRequestsRefuseRedirectToAnotherOrigin(t *testing.T) {
+	var leaked []string
+	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		leaked = append(leaked, r.Header.Get("Authorization"))
+	}))
+	defer target.Close()
+	// The ICMS server listens on 127.0.0.1; "localhost" is another host to Go.
+	otherHost := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+	icms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, otherHost+r.URL.Path, http.StatusFound)
+	}))
+	defer icms.Close()
+	c := newTestClient(&http.Client{Transport: newMultiTokenTransport("nvapi-function-key", "admin-token", http.DefaultTransport)})
+
+	t.Run("cluster-group listing", func(t *testing.T) {
+		_, err := c.ListClusterGroups(context.Background(), icms.URL, "nvcf-default", "nvapi-icms-key")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing ICMS redirect")
+	})
+	t.Run("other ICMS requests", func(t *testing.T) {
+		_, err := c.ListClusters(context.Background(), icms.URL, "nvcf-default")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing ICMS redirect")
+	})
+	assert.Empty(t, leaked, "no request may reach the other origin")
+}
+
+func TestListClusterGroupsFollowsSameOriginRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/moved" {
+			http.Redirect(w, r, "/moved", http.StatusFound)
+			return
+		}
+		assert.Equal(t, "Bearer nvapi-icms-key", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"clusterGroups":[{"id":"cg-1"}]}`))
+	}))
+	defer server.Close()
+	c := newTestClient(&http.Client{Transport: newMultiTokenTransport("nvapi-function-key", "admin-token", http.DefaultTransport)})
+
+	got, err := c.ListClusterGroups(context.Background(), server.URL, "nvcf-default", "nvapi-icms-key")
+
+	require.NoError(t, err)
+	require.Len(t, got.ClusterGroups, 1)
+}
+
+func TestICMSRedirectAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"https://sis.example.test", "https://sis.example.test/v1/other", true},
+		{"https://sis.example.test", "https://SIS.example.test:443/v1", true},
+		{"http://sis.example.test:8080", "http://sis.example.test:8080/v1", true},
+		{"http://sis.example.test", "https://sis.example.test/v1", true},
+		{"http://sis.example.test:80", "https://sis.example.test:443/v1", true},
+		{"https://sis.example.test", "https://other.example.test/v1", false},
+		{"https://sis.example.test", "https://api.sis.example.test/v1", false},
+		{"https://sis.example.test", "https://sis.example.test:8443/v1", false},
+		{"https://sis.example.test", "http://sis.example.test/v1", false},
+		{"http://sis.example.test:8080", "https://sis.example.test:8443/v1", false},
+		{"http://sis.example.test:8080", "https://sis.example.test/v1", false},
+	} {
+		t.Run(tc.from+" -> "+tc.to, func(t *testing.T) {
+			from, err := url.Parse(tc.from)
+			require.NoError(t, err)
+			to, err := url.Parse(tc.to)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, icmsRedirectAllowed(from, to))
+		})
+	}
+}
+
+func TestCheckICMSRedirectStopsAfterTheLimit(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://sis.example.test/v1", nil)
+	via := make([]*http.Request, maxICMSRedirects)
+	for i := range via {
+		via[i] = req
+	}
+	err := checkICMSRedirect(req, via)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "stopped after 10 ICMS redirects")
 }

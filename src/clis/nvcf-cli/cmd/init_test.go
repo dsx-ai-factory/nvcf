@@ -95,7 +95,8 @@ func setupInitTest(t *testing.T, onMint func()) {
 			_, _ = w.Write([]byte(`{"value":"new-admin-token"}`))
 		case "/v1/keys":
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"value":"nvapi-` + strings.ToLower(r.Header.Get("Key-Issuer-Service")) + `"}`))
+			issuer := strings.ToLower(r.Header.Get("Key-Issuer-Service"))
+			_, _ = w.Write([]byte(`{"id":"key-` + issuer + `","value":"nvapi-` + issuer + `"}`))
 		default:
 			w.WriteHeader(http.StatusOK)
 		}
@@ -498,11 +499,13 @@ func TestInit_KeepsICMSKeyGeneratedForTheSameRoute(t *testing.T) {
 	generateICMSKey(t)
 	before := *state.DefaultStateManager.GetState()
 	require.NotEmpty(t, before.ICMSAPIKey)
+	require.NotEmpty(t, before.ICMSAPIKeyID)
 
 	require.NoError(t, runInit(nil, nil))
 
 	got := state.DefaultStateManager.GetState()
 	assert.Equal(t, before.ICMSAPIKey, got.ICMSAPIKey)
+	assert.Equal(t, before.ICMSAPIKeyID, got.ICMSAPIKeyID)
 	assert.True(t, before.ICMSAPIKeyExpiration.Equal(got.ICMSAPIKeyExpiration))
 	assert.Equal(t, before.ICMSAPIKeyBinding, got.ICMSAPIKeyBinding)
 }

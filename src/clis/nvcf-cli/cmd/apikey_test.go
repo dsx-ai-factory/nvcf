@@ -36,6 +36,7 @@ import (
 	"nvcf-cli/internal/logging"
 	"nvcf-cli/internal/state"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -894,7 +895,7 @@ func seedSavedAPIKeys(t *testing.T) {
 	sm.SetTokens("admin-token", "nvapi-fn", exp, exp)
 	sm.SetNVCTAPIKey("nvapi-task", exp)
 	sm.SetEventLedgerAPIKey("nvapi-el", exp)
-	sm.SetICMSAPIKey("nvapi-icms", exp)
+	sm.SetICMSAPIKey("nvapi-icms", "icms-1", exp)
 	require.NoError(t, SaveStateForCurrentCommand())
 }
 
@@ -1117,7 +1118,7 @@ func TestApikeyGenerate_ICMSUsesICMSAudienceAndPolicy(t *testing.T) {
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload))
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"value":"nvapi-icms-key"}`))
+		_, _ = w.Write([]byte(`{"id":"icms-key-id","value":"nvapi-icms-key"}`))
 	}))
 	t.Cleanup(srv.Close)
 	configureApikeyTest(t, srv.URL)
@@ -1145,8 +1146,55 @@ func TestApikeyGenerate_ICMSUsesICMSAudienceAndPolicy(t *testing.T) {
 	assert.Equal(t, "icms", keys[0].(map[string]interface{})["service"])
 	st := GetCurrentState()
 	assert.Equal(t, "nvapi-icms-key", st.ICMSAPIKey)
+	assert.Equal(t, "icms-key-id", st.ICMSAPIKeyID, "the key ID lets delete and revoke forget the saved key")
 	assert.NotEmpty(t, st.ICMSAPIKeyBinding)
 	assert.Equal(t, "nvapi-existing-function-key", st.APIKey, "an ICMS key must not replace the function key")
+}
+
+// Deleting or revoking the saved ICMS key also removes it from state, so
+// cluster list falls back to the admin token instead of sending a revoked key.
+func TestApikeyDeleteAndRevoke_ForgetSavedICMSKey(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		run      func(*cobra.Command, []string) error
+		issuerID string
+		keyID    string
+		wantKept bool
+	}{
+		{"delete the saved ICMS key", runDeleteAPIKey, "icms-test-service-id", "icms-1", false},
+		{"revoke the saved ICMS key", runRevokeAPIKey, "icms-test-service-id", "icms-1", false},
+		{"delete another ICMS key", runDeleteAPIKey, "icms-test-service-id", "icms-2", true},
+		{"delete a key of another issuer with the same ID", runDeleteAPIKey, "nvcf-test-service-id", "icms-1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete || r.Header.Get("Key-Issuer-Id") != tc.issuerID {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(srv.Close)
+			configureApikeyTest(t, srv.URL)
+			seedSavedAPIKeys(t)
+			deleteForce = true
+			t.Cleanup(func() { deleteForce = false })
+
+			require.NoError(t, tc.run(nil, []string{tc.keyID}))
+
+			require.NoError(t, LoadStateForCurrentCommand())
+			st := GetCurrentState()
+			if tc.wantKept {
+				assert.Equal(t, "nvapi-icms", st.ICMSAPIKey)
+				assert.Equal(t, "icms-1", st.ICMSAPIKeyID)
+			} else {
+				assert.Empty(t, st.ICMSAPIKey)
+				assert.Empty(t, st.ICMSAPIKeyID)
+			}
+			assert.Equal(t, "admin-token", st.Token)
+			assert.Equal(t, "nvapi-fn", st.APIKey, "other saved keys are kept")
+		})
+	}
 }
 
 func TestApikeyGenerate_ValidateICMSKeyUsesICMSAudience(t *testing.T) {
@@ -1269,12 +1317,16 @@ func TestApikeyClearAll_SkipsUnregisteredICMSIssuer(t *testing.T) {
 	resetApikeyFlags(t)
 	srv, deleted := fakeAPIKeysServerFailingICMSList(t, http.StatusBadRequest, `{"detail":"Caller service not registered","status":400}`)
 	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
 	clearForce = true
 	t.Cleanup(func() { clearForce = false })
 
 	require.NoError(t, runClearAllAPIKeys(nil, nil))
 
 	assert.Equal(t, []string{"fn-1"}, *deleted)
+	st := GetCurrentState()
+	assert.Empty(t, st.APIKey, "the function issuer was emptied, so its saved key is cleared")
+	assert.Equal(t, "nvapi-icms", st.ICMSAPIKey, "a skipped issuer confirmed nothing, so its saved key is kept")
 }
 
 // Any other ICMS listing failure must stop clear-all before it deletes keys or

@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // RegisterClusterRequest represents the request to register a cluster with ICMS
@@ -192,7 +193,7 @@ func (c *Client) ListClusterGroups(ctx context.Context, sisURL, ncaID, bearer st
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.icmsHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf(errFailedToSendRequest, err)
 	}
@@ -220,7 +221,59 @@ func (c *Client) makeICMSRequest(ctx context.Context, method, sisURL, endpoint s
 	if err != nil {
 		return nil, err
 	}
-	return c.httpClient.Do(req)
+	return c.icmsHTTPClient().Do(req)
+}
+
+// maxICMSRedirects matches the net/http default redirect limit.
+const maxICMSRedirects = 10
+
+// icmsHTTPClient returns the client for ICMS requests. It follows a redirect
+// only within the configured ICMS origin. Go drops the Authorization header on
+// a redirect to another host, and the NVCF transports would then fill it with
+// an NVCF credential that the redirect target must not receive.
+func (c *Client) icmsHTTPClient() *http.Client {
+	icmsClient := *c.httpClient
+	icmsClient.CheckRedirect = checkICMSRedirect
+	return &icmsClient
+}
+
+func checkICMSRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxICMSRedirects {
+		return fmt.Errorf("stopped after %d ICMS redirects", maxICMSRedirects)
+	}
+	if !icmsRedirectAllowed(via[0].URL, req.URL) {
+		return fmt.Errorf("refusing ICMS redirect to %s://%s: only the configured ICMS origin %s://%s is allowed",
+			req.URL.Scheme, req.URL.Host, via[0].URL.Scheme, via[0].URL.Host)
+	}
+	return nil
+}
+
+// icmsRedirectAllowed reports whether a redirect from the configured ICMS URL
+// stays within its origin: the same scheme, host and port. The one exception
+// is an upgrade from HTTP to HTTPS on the same host and the default ports.
+func icmsRedirectAllowed(from, to *url.URL) bool {
+	if !strings.EqualFold(from.Hostname(), to.Hostname()) {
+		return false
+	}
+	fromScheme, toScheme := strings.ToLower(from.Scheme), strings.ToLower(to.Scheme)
+	if fromScheme == toScheme {
+		return urlPort(from) == urlPort(to)
+	}
+	return fromScheme == "http" && toScheme == "https" && urlPort(from) == "80" && urlPort(to) == "443"
+}
+
+// urlPort returns the URL's port, or the default port for its scheme.
+func urlPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
 }
 
 func (c *Client) newICMSRequest(ctx context.Context, method, sisURL, endpoint string, body interface{}) (*http.Request, error) {

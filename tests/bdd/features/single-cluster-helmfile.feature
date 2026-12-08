@@ -194,11 +194,16 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         """
         ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml api-key clear --force
         """
+      # --debug names the credential cluster list sent, so each listing proves
+      # its credential path. The admin token stays in state for the second
+      # listing, so without this check a CLI that ignored the ICMS key would
+      # still pass.
       When I run command:
         """
-        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list --debug
         """
       Then the command exit code should be 0
+      And the command output should contain "using the admin token"
       And the command output should contain "Found"
 
       When I successfully generate an ICMS API key with CLI options:
@@ -206,9 +211,10 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         | --description | bdd-cluster-groups |
       When I run command:
         """
-        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list --debug
         """
       Then the command exit code should be 0
+      And the command output should contain "using the ICMS API key"
       And the command output should contain "Found"
 
       When I successfully run command:

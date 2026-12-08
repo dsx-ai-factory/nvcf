@@ -215,7 +215,7 @@ func seedSavedICMSKeyExpiring(t *testing.T, icmsURL string, expiration time.Time
 	cfg, err := client.LoadConfigWithoutAuth()
 	require.NoError(t, err)
 	sm := state.DefaultStateManager
-	sm.SetICMSAPIKey("saved-icms-key", expiration)
+	sm.SetICMSAPIKey("saved-icms-key", "icms-key-id", expiration)
 	sm.SetAPIKeyBindings("", "", "", icmsKeyBindingFor(cfg, icmsURL))
 	require.NoError(t, sm.Save())
 }

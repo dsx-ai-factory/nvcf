@@ -251,21 +251,24 @@ func TestICMSAPIKey_SetAndClear(t *testing.T) {
 	sm := newTestStateManager(t)
 	exp := time.Now().Add(24 * time.Hour).UTC().Round(time.Second)
 
-	sm.SetICMSAPIKey("nvapi-icms-key", exp)
+	sm.SetICMSAPIKey("nvapi-icms-key", "icms-key-id", exp)
 	sm.SetAPIKeyBindings("", "", "", "icms-binding")
 	assert.Equal(t, "nvapi-icms-key", sm.GetState().ICMSAPIKey)
+	assert.Equal(t, "icms-key-id", sm.GetState().ICMSAPIKeyID)
 	assert.True(t, exp.Equal(sm.GetState().ICMSAPIKeyExpiration))
 	assert.Equal(t, "icms-binding", sm.GetState().ICMSAPIKeyBinding)
 
 	sm.ClearICMSAPIKey()
 	assert.Empty(t, sm.GetState().ICMSAPIKey)
+	assert.Empty(t, sm.GetState().ICMSAPIKeyID)
 	assert.True(t, sm.GetState().ICMSAPIKeyExpiration.IsZero())
 	assert.Empty(t, sm.GetState().ICMSAPIKeyBinding)
 
-	sm.SetICMSAPIKey("nvapi-icms-key", exp)
+	sm.SetICMSAPIKey("nvapi-icms-key", "icms-key-id", exp)
 	sm.SetAPIKeyBindings("", "", "", "icms-binding")
 	sm.ClearTokens()
 	assert.Empty(t, sm.GetState().ICMSAPIKey)
+	assert.Empty(t, sm.GetState().ICMSAPIKeyID)
 	assert.Empty(t, sm.GetState().ICMSAPIKeyBinding)
 }
 

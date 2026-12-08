@@ -640,7 +640,9 @@ a function API key, which ICMS rejects. It accepts the same `--nca-id` and
 ```
 
 ICMS accepts an API key only on stacks that support ICMS API keys; see
-[ICMS API keys](../self-managed/icms-api-keys.md).
+[ICMS API keys](../self-managed/icms-api-keys.md). Deleting or revoking the
+saved ICMS key with `api-key delete` or `api-key revoke` also removes it from
+local state, so `cluster list` falls back to the admin token.
 
 ### General Commands
 
