@@ -290,8 +290,8 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 	if !have {
 		have = c.restampLegacy(d)
 	}
-	if st != nil && st.State.Terminated != nil {
-		c.countInit(pod.UID, st.State.Terminated)
+	if st != nil && st.State.Terminated != nil && c.countInit(pod.UID, st.State.Terminated) {
+		c.reportSource(pod, d, st.State.Terminated)
 	}
 	switch {
 	case st == nil || st.State.Terminated == nil:
@@ -311,7 +311,9 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			if (!failed || time.Since(last) > modelCacheRetry) && c.begin(d.Key, true) {
 				go func() {
 					defer c.end(d.Key)
-					c.fill(ctx, d.Key, d.VariesByPod)
+					if n := c.fill(ctx, d.Key, d.VariesByPod); n > 0 {
+						metrics.AddModelCacheSourceBytes(d.ShareKey, metrics.ModelSourcePeer, n)
+					}
 					c.recordFamily(d)
 				}()
 			}
@@ -403,14 +405,15 @@ func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
 	return ok
 }
 
-// countInit counts a wrapped init's outcome once per pod.
-func (c *nodeModelCache) countInit(uid types.UID, t *corev1.ContainerStateTerminated) {
+// countInit counts a wrapped init's outcome once per pod, and reports
+// whether this was the first time.
+func (c *nodeModelCache) countInit(uid types.UID, t *corev1.ContainerStateTerminated) bool {
 	c.mu.Lock()
 	done := c.counted[uid]
 	c.counted[uid] = true
 	c.mu.Unlock()
 	if done {
-		return
+		return false
 	}
 	result := "failed"
 	switch {
@@ -421,6 +424,44 @@ func (c *nodeModelCache) countInit(uid types.UID, t *corev1.ContainerStateTermin
 		result = "downloaded"
 	}
 	metrics.CountModelCacheInit(result)
+	return true
+}
+
+// initSource is where a successful wrapped init's volume came from: the
+// init's own download (ngc), a stream from another node (peer: this
+// node's single-flight follower), or this node's cache (node).
+func (c *nodeModelCache) initSource(uid types.UID, t *corev1.ContainerStateTerminated) string {
+	if !strings.Contains(t.Message, modelcache.InitSeeded) {
+		return metrics.ModelSourceNGC
+	}
+	c.mu.Lock()
+	f := c.flights[uid]
+	c.mu.Unlock()
+	if f != nil && f.role == roleFollower {
+		return metrics.ModelSourcePeer
+	}
+	return metrics.ModelSourceNode
+}
+
+// reportSource counts, and logs, where a successful wrapped init's volume
+// came from and its bytes, by model: the gate fails on a model downloaded
+// twice. Metric labels are the model and source only.
+func (c *nodeModelCache) reportSource(pod *corev1.Pod, d webhook.ModelCacheDownload, t *corev1.ContainerStateTerminated) {
+	if t.ExitCode != 0 {
+		return
+	}
+	source := c.initSource(pod.UID, t)
+	var bytes int64
+	if dir, err := c.emptyDirPath(pod, d.Landing.VolumeName); err == nil {
+		if ents, err := modelcache.Scan(dir, modelCacheMaxEntries); err == nil {
+			for _, e := range ents {
+				bytes += e.Size
+			}
+		}
+	}
+	metrics.CountModelCacheSourceInit(d.ShareKey, source, bytes)
+	c.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "model": d.ShareKey, "key": d.Key,
+		"source": source, "bytes": bytes}).Info("model cache: the model download init finished")
 }
 
 // heartbeat keeps the key's fetch heartbeat fresh until stop is closed,
@@ -585,11 +626,12 @@ type modelPeerManifest struct {
 }
 
 // fill brings key to this node from the first peer that serves it whole
-// and complete (variesByPod as for a harvest).
-func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool) {
+// and complete (variesByPod as for a harvest), and returns the bytes it
+// fetched.
+func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool) int64 {
 	peers := c.sources(ctx, key)
 	if len(peers) == 0 {
-		return
+		return 0
 	}
 	stop := c.heartbeat(key)
 	defer stop()
@@ -609,12 +651,13 @@ func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool)
 		if err := c.register(ctx, key, filepath.Base(gen)); err != nil {
 			log.WithError(err).Warn("model cache: registering the fetched key failed")
 		}
-		return
+		return bytes
 	}
 	metrics.CountModelCacheOp("fetch", "error")
 	c.mu.Lock()
 	c.failed[key] = time.Now()
 	c.mu.Unlock()
+	return 0
 }
 
 func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string, variesByPod bool) (gen string, bytes int64, err error) {

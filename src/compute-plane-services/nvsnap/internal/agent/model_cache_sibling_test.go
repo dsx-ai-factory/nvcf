@@ -10,11 +10,14 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -209,5 +212,47 @@ func TestModelCacheLinksInsteadOfHarvestingASecondCopy(t *testing.T) {
 	wgen, _, _ := a.c.store.Latest(keyOf(w))
 	if ino(t, filepath.Join(fgen, modelcache.TreeDir, "model/w.bin")) != ino(t, filepath.Join(wgen, modelcache.TreeDir, "model/w.bin")) {
 		t.Fatal("the frontend's download was harvested as a second copy")
+	}
+}
+
+// Every wrapped init that finishes is counted by model and source, with
+// its bytes: a model downloaded by two inits shows source="ngc" twice.
+// Labels are the model and source only.
+func TestModelCacheCountsEachInitsSourceAndBytes(t *testing.T) {
+	defer metrics.SetFirstSightHold(metrics.SetFirstSightHold(0))
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	model := func(p *corev1.Pod) string {
+		d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, p, 0)
+		return d.ShareKey
+	}
+	get := func(v *prometheus.CounterVec, m, src string) float64 {
+		var out dto.Metric
+		if err := v.WithLabelValues(m, src).Write(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.GetCounter().GetValue()
+	}
+	w := initDone(workerCachePod(t, "w", "a", "uw"), 0)
+	m := model(w)
+	n0, b0 := get(metrics.ModelCacheSourceInits, m, "ngc"), get(metrics.ModelCacheSourceBytes, m, "ngc")
+	s0 := get(metrics.ModelCacheSourceInits, m, "node")
+	addPod(t, kube, w)
+	a.downloaded(t, w, modelFiles)
+	a.c.tick(context.Background())
+	mcEventually(t, "harvest", func() bool { return a.has(keyOf(w)) })
+	if get(metrics.ModelCacheSourceInits, m, "ngc")-n0 != 1 || get(metrics.ModelCacheSourceBytes, m, "ngc")-b0 != float64(len("{}")+len("weights")) {
+		t.Fatalf("ngc inits +%v bytes +%v", get(metrics.ModelCacheSourceInits, m, "ngc")-n0, get(metrics.ModelCacheSourceBytes, m, "ngc")-b0)
+	}
+	// A pod that seeded from this node's copy.
+	fe := frontendCachePod(t, "fe", "a", "ufe")
+	a.downloaded(t, fe, modelFiles) // what the seed wrote
+	fe = initDone(fe, 0)
+	fe.Status.InitContainerStatuses[0].State.Terminated.Message = modelcache.InitSeeded
+	addPod(t, kube, fe)
+	a.c.tick(context.Background())
+	a.c.tick(context.Background()) // counted once
+	if get(metrics.ModelCacheSourceInits, m, "node")-s0 != 1 || get(metrics.ModelCacheSourceInits, m, "ngc")-n0 != 1 {
+		t.Fatalf("node inits +%v, ngc +%v; want 1 and 1", get(metrics.ModelCacheSourceInits, m, "node")-s0, get(metrics.ModelCacheSourceInits, m, "ngc")-n0)
 	}
 }
