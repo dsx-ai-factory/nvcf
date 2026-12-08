@@ -45,6 +45,7 @@ import (
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	nvcabelister "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvcf/v1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	nvcaoperatorerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
 	nvcaopotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/otel"
@@ -539,4 +540,194 @@ func overheadTestActiveRequest(t *testing.T) *unstructured.Unstructured {
 	req := overheadTestICMSRequest("sr-1", overheadTestInstanceType,
 		nvcav2beta1.ICMSRequestStatusCompleted, string(nvcatypes.ICMSInstanceRunning))
 	return overheadTestObjects(t, req)[0].(*unstructured.Unstructured)
+}
+
+// overheadTestDaemonSetPod returns a running DaemonSet pod bound to nodeName
+// that requests storage of ephemeral storage.
+func overheadTestDaemonSetPod(name, nodeName, storage string) *corev1.Pod {
+	isController := true
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "kube-system",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "DaemonSet", Name: "ds-" + name, Controller: &isController,
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: nodeName,
+			Containers: []corev1.Container{{
+				Name: "main",
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
+					corev1.ResourceEphemeralStorage: resource.MustParse(storage),
+				}},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+}
+
+// overheadTestStorageConfig returns an agent configuration that reserves
+// storage of ephemeral storage for each instance.
+func overheadTestStorageConfig(storage string, featureFlags ...string) nvcaconfig.Config {
+	cfg := overheadTestAgentConfig("", featureFlags...)
+	cfg.Agent.AdditionalResourceOverhead = nvcaconfig.ResourceList{
+		corev1.ResourceEphemeralStorage: resource.MustParse(storage),
+	}
+	return cfg
+}
+
+// The agent subtracts the ephemeral storage that DaemonSet pods request on its
+// nodes from an instance type before the overhead, and skips the nodes outside
+// the shared-cluster pool, so the check has to see the same storage.
+func TestValidateInfraOverheadForActiveInstances_DaemonSetStorage(t *testing.T) {
+	enforce := featureflag.EnforceContainerFunctionResourceLimits.Key
+	running := string(nvcatypes.ICMSInstanceRunning)
+	active := overheadTestICMSRequest("sr-1", overheadTestInstanceType, nvcav2beta1.ICMSRequestStatusCompleted, running)
+	inPool := func(node *corev1.Node) *corev1.Node {
+		node.Labels[sharedcluster.ScheduleLabelKey] = "true"
+		return node
+	}
+	withCPU := func(node *corev1.Node, cpu string) *corev1.Node {
+		node.Status.Capacity[corev1.ResourceCPU] = resource.MustParse(cpu)
+		node.Status.Allocatable = node.Status.Capacity
+		return node
+	}
+
+	tests := []struct {
+		name      string
+		cfg       nvcaconfig.Config
+		objects   []runtime.Object
+		wantError []string
+	}{
+		{
+			name: "DaemonSet storage and the overhead use up an instance type with active instances",
+			cfg:  overheadTestStorageConfig("10Gi", enforce),
+			objects: []runtime.Object{
+				overheadTestGPUNode("gpu-node-1"),
+				overheadTestDaemonSetPod("ds-1", "gpu-node-1", "95Gi"),
+			},
+			wantError: []string{
+				"NCP.GPU.A100_1x (ephemeral-storage 5Gi before overhead; active instances: function fn-sr-1 version v1 (1))",
+				"lower byoo.additionalResourceOverhead.ephemeral-storage (10Gi)",
+			},
+		},
+		{
+			name: "DaemonSet storage leaves room for the overhead",
+			cfg:  overheadTestStorageConfig("10Gi", enforce),
+			objects: []runtime.Object{
+				overheadTestGPUNode("gpu-node-1"),
+				overheadTestDaemonSetPod("ds-1", "gpu-node-1", "10Gi"),
+			},
+		},
+		{
+			name: "pods on other nodes and pods without a DaemonSet are not counted",
+			cfg:  overheadTestStorageConfig("10Gi", enforce),
+			objects: []runtime.Object{
+				overheadTestGPUNode("gpu-node-1"),
+				overheadTestDaemonSetPod("ds-1", "cpu-node-1", "95Gi"),
+				func() *corev1.Pod {
+					pod := overheadTestDaemonSetPod("workload-1", "gpu-node-1", "95Gi")
+					pod.OwnerReferences = nil
+					return pod
+				}(),
+			},
+		},
+		{
+			name: "shared cluster: DaemonSet storage on a node outside the pool is not counted",
+			cfg:  overheadTestStorageConfig("10Gi", enforce),
+			objects: []runtime.Object{
+				inPool(overheadTestGPUNode("gpu-node-1")),
+				overheadTestGPUNode("gpu-node-2"),
+				overheadTestDaemonSetPod("ds-1", "gpu-node-1", "10Gi"),
+				overheadTestDaemonSetPod("ds-2", "gpu-node-2", "95Gi"),
+			},
+		},
+		{
+			name: "shared cluster: DaemonSet storage on a node of the pool is counted",
+			cfg:  overheadTestStorageConfig("10Gi", enforce),
+			objects: []runtime.Object{
+				inPool(overheadTestGPUNode("gpu-node-1")),
+				overheadTestGPUNode("gpu-node-2"),
+				overheadTestDaemonSetPod("ds-1", "gpu-node-1", "95Gi"),
+				overheadTestDaemonSetPod("ds-2", "gpu-node-2", "10Gi"),
+			},
+			wantError: []string{"NCP.GPU.A100_1x (ephemeral-storage 5Gi before overhead"},
+		},
+		{
+			name: "shared cluster: a larger node outside the pool does not hide a removed instance type",
+			cfg:  overheadTestAgentConfig(overheadTestNodeCPU, enforce),
+			objects: []runtime.Object{
+				inPool(overheadTestGPUNode("gpu-node-1")),
+				withCPU(overheadTestGPUNode("gpu-node-2"), "64"),
+			},
+			wantError: []string{"NCP.GPU.A100_1x (cpu 7910m before overhead"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+				K8s:           fakek8sclient.NewSimpleClientset(tt.objects...),
+				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme(), overheadTestObjects(t, active)...),
+			}}
+
+			err := bc.validateInfraOverheadForActiveInstances(ctx, nil, overheadTestAgentConfigCM(t, tt.cfg))
+			if len(tt.wantError) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.True(t, isInvalidAgentConfigError(err))
+			for _, want := range tt.wantError {
+				assert.ErrorContains(t, err, want)
+			}
+		})
+	}
+}
+
+func TestValidateInfraOverheadForActiveInstances_PodListErrors(t *testing.T) {
+	cfg := overheadTestStorageConfig("10Gi", featureflag.EnforceContainerFunctionResourceLimits.Key)
+	podsGR := corev1.Resource("pods")
+
+	tests := []struct {
+		name      string
+		listErr   error
+		wantRetry bool
+	}{
+		{
+			name:      "transient errors retry the check",
+			listErr:   k8serrors.NewServerTimeout(podsGR, "list", 1),
+			wantRetry: true,
+		},
+		{
+			name:    "other errors allow the rollout",
+			listErr: k8serrors.NewForbidden(podsGR, "", fmt.Errorf("denied")),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			k8sClient := fakek8sclient.NewSimpleClientset(overheadTestGPUNode("gpu-node-1"))
+			k8sClient.PrependReactor("list", "pods",
+				func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tt.listErr })
+			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{
+				K8s: k8sClient,
+				DynamicClient: fakedynamic.NewSimpleDynamicClient(newTestScheme(), overheadTestObjects(t,
+					overheadTestICMSRequest("sr-1", overheadTestInstanceType, nvcav2beta1.ICMSRequestStatusCompleted,
+						string(nvcatypes.ICMSInstanceRunning)))...),
+			}}
+
+			err := bc.validateInfraOverheadForActiveInstances(ctx, nil, overheadTestAgentConfigCM(t, cfg))
+			if !tt.wantRetry {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.False(t, isInvalidAgentConfigError(err))
+			assert.ErrorContains(t, err, "list pods")
+		})
+	}
 }

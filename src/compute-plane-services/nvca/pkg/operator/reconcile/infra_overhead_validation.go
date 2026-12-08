@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
@@ -39,6 +40,7 @@ import (
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
@@ -176,20 +178,33 @@ func (bc *BackendK8sCache) instanceTypesRemovedByOverhead(
 		return nil, skipOrRetryOverheadCheck(ctx, "list nodes", err)
 	}
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	// The agent turns shared-cluster mode on when one of these nodes has the
+	// schedule label, and then discovers only the labeled nodes. The check does the
+	// same, so it sees the instance types, and the DaemonSet storage, of the nodes
+	// the agent uses.
+	sharedClusterOn := &atomic.Bool{}
 	for i := range nodes.Items {
 		if err := indexer.Add(&nodes.Items[i]); err != nil {
 			return nil, fmt.Errorf("index node %s: %w", nodes.Items[i].Name, err)
 		}
+		if nodes.Items[i].Labels[sharedcluster.ScheduleLabelKey] == "true" {
+			sharedClusterOn.Store(true)
+		}
 	}
 
-	// Shared-cluster node filtering is not repeated here. Counting more nodes can
-	// only make an instance type look larger, so it cannot cause a false rejection.
-	nfc := nodefeatures.NewDynamicClient(nil, listersv1.NewNodeLister(indexer), provider,
-		nodefeatures.DynamicClientOptions{
-			MultipleGPUTypesAllowed: fetcher.IsFeatureFlagEnabled(featureflag.MultipleGPUTypesAllowed),
-			UniformInstanceLabels:   fetcher.IsFeatureFlagEnabled(featureflag.UniformInstanceLabels),
-			AttributeFetcher:        fetcher,
-		})
+	opts := nodefeatures.DynamicClientOptions{
+		MultipleGPUTypesAllowed: fetcher.IsFeatureFlagEnabled(featureflag.MultipleGPUTypesAllowed),
+		UniformInstanceLabels:   fetcher.IsFeatureFlagEnabled(featureflag.UniformInstanceLabels),
+		SharedClusterOn:         sharedClusterOn,
+		AttributeFetcher:        fetcher,
+	}
+	// The agent subtracts DaemonSet pod storage from its instance types under this flag.
+	if fetcher.IsFeatureFlagEnabled(featureflag.InfraResourceOverhead) {
+		if opts.PodLister, err = bc.listPodsForOverheadCheck(ctx); err != nil {
+			return nil, skipOrRetryOverheadCheck(ctx, "list pods", err)
+		}
+	}
+	nfc := nodefeatures.NewDynamicClient(nil, listersv1.NewNodeLister(indexer), provider, opts)
 	backendGPUs, err := nfc.GetAllBackendGPUs(ctx)
 	if err != nil {
 		// No GPUs, or a GPU layout the agent rejects for another reason.
@@ -198,6 +213,24 @@ func (bc *BackendK8sCache) instanceTypesRemovedByOverhead(
 	}
 	return nvcatypes.BackendGPUs(backendGPUs).InstanceTypesRemovedByOverhead(
 		fetcher.IsFeatureFlagEnabled(featureflag.MultiNodeWorkloads), overhead), nil
+}
+
+// listPodsForOverheadCheck lists the pods of the cluster once and returns a
+// lister over them, the operator's stand-in for the agent's cluster-wide pod
+// informer. Discovery reads the DaemonSet pods bound to the GPU nodes from it.
+func (bc *BackendK8sCache) listPodsForOverheadCheck(ctx context.Context) (listersv1.PodLister, error) {
+	pods, err := bc.clients.K8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+		cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for i := range pods.Items {
+		if err := indexer.Add(&pods.Items[i]); err != nil {
+			return nil, fmt.Errorf("index pod %s/%s: %w", pods.Items[i].Namespace, pods.Items[i].Name, err)
+		}
+	}
+	return listersv1.NewPodLister(indexer), nil
 }
 
 // activeWorkloadsByInstanceType returns, for each instance type with instances
