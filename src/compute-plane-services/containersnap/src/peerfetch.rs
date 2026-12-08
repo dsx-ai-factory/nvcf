@@ -77,7 +77,7 @@ pub async fn fetch_erofs(
     let start = std::time::Instant::now();
     // A peer without --bt-port answers /bt/info with 404, so fetch fails
     // and we fall back to HTTP: BT never blocks adoption.
-    let result = if bt_port > 0 && peers.len() >= 2 {
+    let (result, via) = if bt_port > 0 && peers.len() >= 2 {
         match bt_fetch(&peers, &peer, bt_port, my_addr, key, &erofs_local).await {
             Ok(r) => {
                 info!(
@@ -86,47 +86,34 @@ pub async fn fetch_erofs(
                     peers.len(),
                     r.size / 1_000_000
                 );
-                r
+                (r, Via::Bt)
             }
             Err(e) => {
                 warn!("BT swarm for {} failed ({}); falling back to HTTP", key, e);
                 // Clear any partial artifact the BT path may have left.
                 let _ = std::fs::remove_file(&erofs_local);
-                transfer::parallel_download(&erofs_url, &erofs_local, 8).await?
+                (
+                    transfer::parallel_download(&erofs_url, &erofs_local, 8).await?,
+                    Via::Http,
+                )
             }
         }
     } else {
-        transfer::parallel_download(&erofs_url, &erofs_local, 8).await?
+        (
+            transfer::parallel_download(&erofs_url, &erofs_local, 8).await?,
+            Via::Http,
+        )
     };
     let size = result.size;
     let download_time = start.elapsed();
 
-    // End-to-end integrity check: if the source advertised a sha256 in its
-    // response headers, our received bytes must match. A mismatch means a
-    // network bit-flip or a divergent peer; refuse the file.
-    if let Some(expected) = result.source_sha256.as_ref() {
-        match crate::integrity::compute_sha256(&erofs_local) {
-            Ok(actual) if actual == *expected => {
-                // Trusted: write the sidecar so we don't hash it again when a
-                // downstream peer asks us for this same erofs.
-                let _ = std::fs::write(crate::integrity::sidecar_for(&erofs_local), &actual);
-            }
-            Ok(actual) => {
-                metrics.inc_p2p_checksum_mismatch();
-                let _ = std::fs::remove_file(&erofs_local);
-                anyhow::bail!(
-                    "erofs sha256 mismatch for {}: source advertised {}, got {}",
-                    key,
-                    expected,
-                    actual
-                );
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&erofs_local);
-                anyhow::bail!("compute sha256 of {}: {}", erofs_local.display(), e);
-            }
-        }
-    }
+    verify(
+        key,
+        &erofs_local,
+        result.source_sha256.as_deref(),
+        via,
+        metrics,
+    )?;
 
     // Counted only when the download (and integrity check) succeeded.
     metrics.inc_p2p_adopted(size);
@@ -139,6 +126,65 @@ pub async fn fetch_erofs(
         peer,
         download_time,
     })
+}
+
+/// How the image arrived.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    /// BT peer wire: each piece was checked against the info peer's
+    /// per-piece SHA-256 as it arrived.
+    Bt,
+    /// HTTP from one peer: checked here against the peer's
+    /// `X-Containersnap-SHA256` header, which is required.
+    Http,
+}
+
+/// Check the downloaded image before it is used; on failure remove it, so
+/// the caller falls back to the registry.
+///
+/// Over HTTP the peer must send the SHA-256 of the image. A peer that
+/// cannot hash its copy omits the header; those bytes are not used, since
+/// nothing else checks them.
+fn verify(
+    key: &str,
+    path: &Path,
+    expected: Option<&str>,
+    via: Via,
+    metrics: &Metrics,
+) -> Result<()> {
+    let expected = match (expected, via) {
+        (Some(e), _) => e,
+        (None, Via::Bt) => return Ok(()),
+        (None, Via::Http) => {
+            let _ = std::fs::remove_file(path);
+            anyhow::bail!(
+                "peer sent no SHA-256 for {}; not using unchecked bytes",
+                key
+            );
+        }
+    };
+    match crate::integrity::compute_sha256(path) {
+        Ok(actual) if actual == expected => {
+            // Trusted: write the sidecar so we don't hash it again when a
+            // downstream peer asks us for this same erofs.
+            let _ = std::fs::write(crate::integrity::sidecar_for(path), &actual);
+            Ok(())
+        }
+        Ok(actual) => {
+            metrics.inc_p2p_checksum_mismatch();
+            let _ = std::fs::remove_file(path);
+            anyhow::bail!(
+                "erofs sha256 mismatch for {}: source advertised {}, got {}",
+                key,
+                expected,
+                actual
+            );
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(path);
+            anyhow::bail!("compute sha256 of {}: {}", path.display(), e);
+        }
+    }
 }
 
 /// Swarm-download an erofs image from all `peers` via the BT peer wire.
@@ -163,5 +209,48 @@ mod tests {
     fn sanitize_replaces_colon_and_slash() {
         assert_eq!(sanitize("sha256:abc"), "sha256_abc");
         assert_eq!(sanitize("a/b:c"), "a_b_c");
+    }
+
+    fn image(dir: &Path) -> (PathBuf, String) {
+        let path = dir.join("l.erofs");
+        std::fs::write(&path, b"erofs bytes").unwrap();
+        let sha = crate::integrity::compute_sha256(&path).unwrap();
+        (path, sha)
+    }
+
+    #[test]
+    fn verify_accepts_matching_sha_and_writes_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, sha) = image(dir.path());
+        verify("k", &path, Some(&sha), Via::Http, &Metrics::new()).unwrap();
+        assert!(path.exists());
+        assert!(crate::integrity::sidecar_for(&path).exists());
+    }
+
+    #[test]
+    fn verify_rejects_mismatch_and_removes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = image(dir.path());
+        let wrong = "0".repeat(64);
+        assert!(verify("k", &path, Some(&wrong), Via::Http, &Metrics::new()).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn verify_rejects_http_without_sha() {
+        // A peer that could not hash its copy omits the header: before,
+        // those bytes were mounted unchecked.
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = image(dir.path());
+        assert!(verify("k", &path, None, Via::Http, &Metrics::new()).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn verify_accepts_bt_checked_per_piece() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = image(dir.path());
+        verify("k", &path, None, Via::Bt, &Metrics::new()).unwrap();
+        assert!(path.exists());
     }
 }
