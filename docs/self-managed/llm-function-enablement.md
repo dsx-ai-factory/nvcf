@@ -66,8 +66,8 @@ container's own shutdown output after the pause may not be sent.
 
 A Helm-based LLM function runs the `pylon` sidecar in the instance's worker
 pod, `utils`, which forwards to the chart's inference Service. When the
-instance is removed, NVCA deletes the worker pod first and deletes the chart
-only after the worker pod is gone, so the chart keeps serving while `pylon`
+instance is removed, NVCA deletes the worker pod first and normally deletes the
+chart only after the worker pod is gone, so the chart keeps serving while `pylon`
 drains. The chart's pods get no pause, and the chart needs no changes. `pylon`
 gets the same `PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS`, and the worker pod the same
 termination grace period, as a container-based worker pod. With BYOO, the
