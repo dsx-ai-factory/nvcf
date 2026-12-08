@@ -828,6 +828,11 @@ func materialize(root string, e Entry, open func() (ReadCloser, error)) error {
 			return err
 		}
 		defer in.Close()
+		if src, ok := in.(*os.File); ok {
+			// A local generation (a seed): cloned where the filesystem
+			// can, then checked.
+			return cloneChecked(src, out, e)
+		}
 		f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 		if err != nil {
 			return err

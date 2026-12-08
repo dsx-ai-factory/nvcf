@@ -173,8 +173,13 @@ before and after the download; a download that changed one is not cached.
 1. If the volume already has content, a restarted init, it runs the download, which knows how to continue.
    Copies run 8 files at a time: a model of a terabyte and more, in shards of gigabytes, copies at disk or network
    speed only with several streams. The same holds for a peer fetch.
-2. If a complete generation exists, it copies it in, checking each file's size and sha256 as it copies. On any
-   mismatch it empties the volume and runs the download.
+2. If a complete generation exists, it fills the volume from it, then checks each file's size and sha256. On any
+   mismatch it empties the volume and runs the download. Each file goes through `copy_file_range`: where the cache
+   root and the volume share a filesystem that clones extents (XFS with `reflink=1`, btrfs), the kernel clones the
+   file, copy-on-write, so no byte of the model is copied and the workload's writes never reach the cache. On ext4
+   the kernel copies the bytes. The check still reads every byte: a 4 GiB shard on ext4 took 2.2 s, against 2.3 s
+   through user space, and allocated all 4 GiB (`TestSeedWallTimeOnALargeSparseShard`, this build, a developer
+   machine). Cloning on XFS or btrfs has not been measured.
 3. It waits only while the agent's fetch heartbeat (`<key>/.incoming`) is fresh, and never past `wait` seconds.
 4. Otherwise it runs the download unchanged, and passes its exit code through.
 
@@ -281,6 +286,10 @@ disk is too small for such a model; the agent then keeps nothing and says why (`
 budget`).
 
 ## 8. Not built
+
+- **A seed with no copy on ext4.** ext4 cannot clone a file, and a hard link or bind mount of the cache's files into
+  the pod's volume would let the workload change the cache, so a seed there copies (in the kernel). Putting `root`
+  and the kubelet's pods directory on XFS with reflink, or btrfs, makes seeds clones.
 
 - **Cross-node deduplication of the first download** is single flight, a separate design and switch
   ([model-cache-single-flight.md](model-cache-single-flight.md)).
