@@ -356,9 +356,17 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		if !a.identityRecordVisible(target, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
+		if a.criuRestorer().verifyEnded(ctx, cm.Data) {
+			return webhook.CRIUGroup{}, false
+		}
 		g, ok := parseCRIUGroup(target, cm.Data)
 		g.Slots = slots
 		return g, ok
+	}
+	if a.criuRestorer().verifyEnded(ctx, cm.Data) {
+		// Its verification ended with its namespace (verify_abandoned.go):
+		// a same-named namespace is another instance.
+		return webhook.CRIUGroup{}, false
 	}
 	return parseCRIUGroup(key, cm.Data)
 }
@@ -1295,10 +1303,10 @@ func (c *criuAutoRestorer) writeGroupAliases(ctx context.Context, key, scope str
 // criuGroupRecaptures reports whether a group record lets its
 // configuration be captured again by an agent running node bundle
 // version bundle: its capture failed under another bundle version, or its
-// restore failed, and attempts remain; or its capture stopped without
-// finishing.
+// restore failed, or its verification was abandoned, and attempts remain
+// (captureBudgetLeft); or its capture stopped without finishing.
 func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) bool {
-	n, _ := strconv.Atoi(data["captures"])
+	left := captureBudgetLeft(data, false)
 	switch data["state"] {
 	case criuGroupStateFailed, criuGroupStateGPUShareFailed:
 		// A namespace capture failed as an ordered start under the
@@ -1308,19 +1316,19 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		// recapture replaces the record, which then carries no
 		// orderedStart key, so it is never recaptured on this ground
 		// again.
-		if n <= criuGroupMaxCaptures && orderedStartUnderTimingRule(data) {
+		if captureBudgetLeft(data, true) && orderedStartUnderTimingRule(data) {
 			return true
 		}
-		return n < criuGroupMaxCaptures && data[groupAgentBundleKey] != bundle
-	case criuGroupStateRestoreFailed:
-		return n < criuGroupMaxCaptures
+		return left && data[groupAgentBundleKey] != bundle
+	case criuGroupStateRestoreFailed, criuGroupStateAbandoned:
+		return left
 	case criuGroupStateVerifying:
 		// Its own instance never got to restore from it.
 		stalls, _ := strconv.Atoi(data["stalls"])
-		return n < criuGroupMaxCaptures && stalls >= criuGroupMaxStalls
+		return left && stalls >= criuGroupMaxStalls
 	case criuGroupStateCapturing:
 		started, err := time.Parse(time.RFC3339, data["startedAt"])
-		return n < criuGroupMaxCaptures && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+		return left && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
 	case criuGroupStateComplete:
 		// A namespace capture recorded before captures kept their
 		// members' namespace dependence restores nowhere: its
@@ -1328,7 +1336,7 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		// are spent, or it would start cold for good. The recapture
 		// counts past criuGroupMaxCaptures and records its namespace
 		// dependence, so it is never captured again on this ground.
-		return n <= criuGroupMaxCaptures && nscapture.RecordedUnderOlderRule(data)
+		return captureBudgetLeft(data, true) && nscapture.RecordedUnderOlderRule(data)
 	}
 	return false
 }
@@ -1343,30 +1351,21 @@ func orderedStartUnderTimingRule(d map[string]string) bool {
 }
 
 // groupRecaptures is criuGroupRecaptures with the one fact the record
-// cannot hold: whether the namespace of a capture being verified still
-// exists. Only that namespace restores from such a capture, so once it is
-// gone (the function undeployed, or scaled to zero, before a restore of
-// it had served) the capture can never be verified or retried there, and
-// the configuration would start cold for good. The next Ready instance
-// captures it anew instead.
+// cannot hold: whether the namespace of a capture being verified has
+// ended (verifyEnded). Only that namespace restores from such a capture,
+// so once it ends the capture is abandoned (verify_abandoned.go), and is
+// read so here before the record says it.
 func (c *criuAutoRestorer) groupRecaptures(ctx context.Context, data map[string]string) bool {
 	if criuGroupRecaptures(data, time.Now(), c.a.currentBundle()) {
 		return true
 	}
-	if data["state"] != criuGroupStateVerifying || data["sourceNamespace"] == "" {
-		return false
-	}
-	if n, _ := strconv.Atoi(data["captures"]); n >= criuGroupMaxCaptures {
-		return false
-	}
-	return c.namespaceGone(ctx, data["sourceNamespace"])
+	return c.verifyEnded(ctx, data) && criuGroupRecaptures(abandoned(data), time.Now(), c.a.currentBundle())
 }
 
-// namespaceGone reports a namespace that no longer exists or is being
-// deleted. Any other error reads as present: a record is only given up on
-// what is known.
-func (c *criuAutoRestorer) namespaceGone(ctx context.Context, name string) bool {
-	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+// goneOrDeleting reports a namespace read as ns, err that does not exist
+// or is being deleted. Any other error reads as present: a record is only
+// given up on what is known.
+func goneOrDeleting(ns *corev1.Namespace, err error) bool {
 	if apierrors.IsNotFound(err) {
 		return true
 	}
@@ -1405,6 +1404,14 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	if err != nil {
 		return nil, err
 	}
+	if c.verifyEnded(ctx, prev.Data) {
+		// Its verification ended with its namespace: abandoned first, so
+		// the outcome is counted and the attempt is not spent.
+		c.abandonVerify(ctx, key, prev.Data["sourceNamespace"], prev.Data["startedAt"], time.Now())
+		if prev, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); err != nil {
+			return nil, err
+		}
+	}
 	replace := false
 	if !c.groupRecaptures(ctx, prev.Data) {
 		for _, f := range replaceIf {
@@ -1419,6 +1426,9 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 		n = 0 // a new configuration: its own attempts
 	}
 	data["captures"] = strconv.Itoa(n + 1)
+	if a := prev.Data[groupAbandonedCapturesKey]; a != "" && !replace {
+		data[groupAbandonedCapturesKey] = a
+	}
 	if prev.Data["reason"] != "" {
 		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
 	}

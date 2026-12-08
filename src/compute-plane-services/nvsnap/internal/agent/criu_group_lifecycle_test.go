@@ -713,8 +713,9 @@ func TestTruncateMiddleRuneBoundaries(t *testing.T) {
 // A capture being verified restores only into its own namespace. Once that
 // namespace is gone (the function undeployed, or scaled to zero, before a
 // restore of it served), the configuration is captured again by the next
-// Ready instance instead of starting cold for good. While the namespace
-// exists, or the attempts are spent, the record stands.
+// Ready instance instead of starting cold for good, even at its last
+// attempt: an abandoned capture spends none. While the namespace exists,
+// or the abandoned captures are at their bound, the record stands.
 func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 	ctx := context.Background()
 	terminating := metav1.Now()
@@ -734,7 +735,9 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"its namespace exists", verifying("fn", "1"), false},
 		{"its namespace is gone", verifying("gone", "1"), true},
 		{"its namespace is being deleted", verifying("leaving", "1"), true},
-		{"its namespace is gone, attempts spent", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), false},
+		{"its namespace is gone, at the last attempt", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), true},
+		{"its namespace is gone, abandoned at the bound", map[string]string{"state": criuGroupStateVerifying, "captures": "3",
+			"sourceNamespace": "gone", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned - 1)}, false},
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {

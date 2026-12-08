@@ -344,6 +344,7 @@ go_test(
         "tar_extract_test.go",
         "tar_pipe_test.go",
         "teardown_barrier_test.go",
+        "verify_abandoned_budget_test.go",
         "verify_abandoned_test.go",
         "workload_exited_test.go",
     ],

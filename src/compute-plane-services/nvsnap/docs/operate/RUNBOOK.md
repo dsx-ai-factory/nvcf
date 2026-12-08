@@ -149,7 +149,7 @@ of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/age
 only its own namespace restores from it.
 
 **Check:**
-`kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying" and (.data.abandonedAt|not)) | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
+`kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying") | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
 An instance deleted and restored again within 6 min each time (a test loop) never verifies; otherwise
 [follow its last restore](#following-one-capture-or-restore).
 
@@ -194,6 +194,11 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
+
+A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
+final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not
+spent attempts. A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
+sooner, delete the record.
 
 ## Node model cache
 

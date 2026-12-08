@@ -488,7 +488,8 @@ cannot serve again.
      A verify restore (the captured namespace restoring from its own
      capture) that ends cold fails the capture (`restore-failed`,
      `coldVerifyFailed`): the next warm instance captures again while the
-     configuration has capture attempts left (3), and never past them.
+     configuration has capture attempts left ([Records](#records)), and
+     never past them.
      Placeholders run every init that writes a data volume a container
      (or a kept init) reads; as in v1, an init that writes nothing read
      (a wait, a check) runs the helper's skip in its place. No volume is
@@ -835,6 +836,24 @@ that add one label or annotation with different values are a bug:
   [Admission parity](#admission-parity)).
 - v2 ignores v1 records. This build's v1 code refuses a record with a
   schema version it does not know.
+- **Attempts.** `captures` counts the record's captures,
+  `abandonedCaptures` those abandoned. A configuration is captured again
+  while fewer than 3 (`criuGroupMaxCaptures`) are spent (failed, or
+  `captures` less `abandonedCaptures`) and fewer than 3
+  (`criuGroupMaxAbandoned`) were abandoned: at most five captures, each a
+  freeze of a serving instance, until the record retires. A claim and a
+  commit keep both counts (`nsKeptKeys`); only retirement, or a record
+  replaced for another process configuration, starts them over.
+- **Abandoned.** A `verifying` capture whose namespace ends before any
+  outcome (deleted, being deleted, or created again under the same name
+  after the capture's `startedAt`) is `abandoned`: neither a failure nor a
+  success. Admission holds the configuration's next instance for a
+  capture, in any namespace, a same-named one included, and its capture
+  takes the record over with the abandoned attempt not spent. Each node
+  sweep (10 min) ends every such record; a claim ends it first if the sweep
+  has not. A verify restore that ended cold while its namespace existed
+  is `restore-failed` and counts, whenever the namespace goes
+  (`internal/agent/verify_abandoned.go`).
 
 ## Configuration
 

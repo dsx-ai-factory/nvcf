@@ -18,7 +18,7 @@ import (
 )
 
 // A capture being verified whose namespace is gone (deleted, or being
-// deleted) is marked abandoned once, and its outcome counted once, however
+// deleted) is abandoned once, and its outcome counted once, however
 // many sweeps and agents find it. Captures that can still be verified,
 // and records in other states, are left alone.
 func TestResolveAbandonedVerifies(t *testing.T) {
@@ -56,7 +56,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	c.resolveAbandonedVerifies(ctx, now.Add(10*time.Minute)) // the next sweep
 	other := &criuAutoRestorer{a: c.a}                       // another agent's
 	other.resolveAbandonedVerifies(ctx, now.Add(20*time.Minute))
-	other.abandonVerify(ctx, "gone", "deleted", now.Add(20*time.Minute))
+	other.abandonVerify(ctx, "gone", "deleted", started, now.Add(20*time.Minute))
 	if got := metricValue(t, metrics.CaptureOutcomes, labels) - before; got != 2 {
 		t.Fatalf("abandoned captures counted %v times, want 2 (once each)", got)
 	}
@@ -74,8 +74,8 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 		if d[groupAbandonedKey] != now.UTC().Format(time.RFC3339) || !strings.HasPrefix(d["reason"], "abandoned: namespace ") {
 			t.Errorf("%s: not marked abandoned at the first sweep: %v", key, d)
 		}
-		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
-			t.Errorf("%s: the record's state changed: %v", key, d)
+		if d["state"] != criuGroupStateAbandoned || d[groupAbandonedCapturesKey] != "1" || d["sourceNamespace"] == "" {
+			t.Errorf("%s: not abandoned once: %v", key, d)
 		}
 	}
 	for _, key := range []string{"live", "done", "failed"} {
@@ -104,10 +104,10 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 // The abandon reason says what happens next: captured again on the next
 // deployment within the attempts, cold until retirement past them.
 func TestAbandonReasonSaysWhatComesNext(t *testing.T) {
-	if r := abandonReason("ns", map[string]string{"captures": "1"}); !strings.Contains(r, "next deployment captures it again") {
+	if r := abandonReason("ns", map[string]string{"captures": "3", groupAbandonedCapturesKey: "1"}); !strings.Contains(r, "next deployment captures it again") {
 		t.Errorf("within the attempts: %q", r)
 	}
-	r := abandonReason("ns", map[string]string{"captures": strconv.Itoa(criuGroupMaxCaptures)})
+	r := abandonReason("ns", map[string]string{"captures": "3", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned)})
 	if strings.Contains(r, "captures it again") || !strings.Contains(r, "until this record is retired, 7 days") {
 		t.Errorf("past the attempts: %q", r)
 	}
