@@ -1104,7 +1104,13 @@ never made.
   that did not drain, the state lock), `synchronize: ...`, a `/proc` read
   that failed (`UCX cannot be released: this process's epoll sets cannot
   be read` included), the memory guard, timeouts, and any reply this
-  agent does not know. These stay `capture-failed` as before: the record
+  agent does not know. The shim answers a moment's state with its own
+  transient reply, never with a structural one: NCCL's RDMA files
+  changing during the quiesce's scan is `busy (NCCL RDMA files changed
+  during the scan)`, no memory to list the DEVX objects is `busy (no
+  memory to list the DEVX objects)`, and a DEVX object made with no
+  memory left to count it is `a DEVX object was made with no memory left
+  to count it: ...`. These stay `capture-failed` as before: the record
   `failed`, the attempt counted, captured again under the existing rule
   (`criuGroupRecaptures`: another node bundle, attempts left). A reply
   reworded in the shim therefore falls back to transient: it costs at

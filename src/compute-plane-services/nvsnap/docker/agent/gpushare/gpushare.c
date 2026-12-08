@@ -1417,16 +1417,26 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     return bad ? (errno = EIO, -1) : 0;
 }
 
+/* Set by rdma_files: NCCL's list of its files changed during the scan, so
+ * every file was counted, NCCL's too. A count that says nothing of what the
+ * process holds, only of a moment: "quiesce" refuses it busy, never with
+ * the reply that names RDMA the code holds (which the agent reads as a
+ * property of the workload). */
+static int rdma_list_changed;
+
 /* -1 (errno set) when the scan could not finish: see rdma_scan. */
 static int rdma_files(int *open, int *mapped, int nccl)
 {
+    rdma_list_changed = 0;
     int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
     int n = nccl ? nccl_rdma_fds(own) : 0;
     if (rdma_scan(open, mapped, own, n) < 0) return -1;
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
-    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
+    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int)))) {
+        rdma_list_changed = 1;
         return rdma_scan(open, mapped, own, 0);
+    }
     return 0;
 }
 
@@ -1500,6 +1510,8 @@ static void do_quiesce(char *reply, size_t n)
     if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
+    else if (!reply[0] && (ro || rm) && rdma_list_changed)
+        snprintf(reply, n, "err busy (NCCL RDMA files changed during the scan)");
     else if (!reply[0] && (ro || rm))
         snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library: CRIU "
                  "cannot dump them", ro, rm);

@@ -576,10 +576,18 @@ first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
 would not connect). Other users of verbs in the process (UCX, NIXL) are not
 covered: their devices still fail the dump, which rolls the workload back,
-unless they release them first. ModelExpress (`mx-pause`) and vLLM's NIXL
-KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
-devices. Their checks that no RDMA is left (device files, verbs event files
-and device mappings) skip NCCL's files, which the library names
+unless they release them first. `quiesce` refuses RDMA left outside NCCL's
+verbs library (`err N RDMA device file(s) open, M mapped, outside NCCL's
+verbs library: CRIU cannot dump them`), which namespace capture reads as a
+property of the workload (NAMESPACE-CAPTURE-V2.md, "Refusals at the
+quiesce"). When NCCL opens or closes a device while `quiesce` scans the
+process's files, every file is counted, NCCL's too, and `quiesce` answers
+`err busy (NCCL RDMA files changed during the scan)` instead (the tool
+tries again; the agent reads it as transient). ModelExpress (`mx-pause`)
+and vLLM's NIXL KV connector (`nixl-pause`) do, before `quiesce`, while
+NCCL still holds its devices. Their checks that no RDMA is left (device
+files, verbs event files and device mappings) skip NCCL's files, which the
+library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
 still fails the pause, even on one of NCCL's devices. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told

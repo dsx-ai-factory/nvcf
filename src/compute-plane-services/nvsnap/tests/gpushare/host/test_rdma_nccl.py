@@ -221,7 +221,8 @@ int main(int argc, char **argv)
     printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d\n", q);
+    printf("quiesce_ok=%d quiesce_busy=%d quiesce_rdma=%d\n", q, !strncmp(rep, "err busy", 8),
+           strstr(rep, "RDMA device file(s) open") != NULL);
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -424,6 +425,17 @@ class RdmaNCCL(unittest.TestCase):
     def test_a_list_that_changes_during_the_check_leaves_nothing_out(self):
         out = self.probe("owned", FLIP="1")
         self.assertEqual((out["pause_open"], out["pause_mapped"]), ("2", "1"), out)
+
+    def test_a_list_that_changes_during_the_quiesce_is_busy_not_named(self):
+        # NCCL opening or closing a device while "quiesce" scans: the
+        # count of every file is no finding about what the code holds,
+        # only a moment's. The quiesce refuses busy (the tool tries again,
+        # the agent reads it transient), never with the named RDMA reply
+        # the agent reads as structural.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "0", "1"), out)
 
     def test_a_mapping_of_nccls_device_without_its_file_is_not_seen(self):
         # rdma-core unmaps at close, so another user leaves none; if one is

@@ -244,6 +244,11 @@ func TestQuiesceRefusalClasses(t *testing.T) {
 		{"UCX cannot be released: this process's epoll sets cannot be read (Permission denied): the app's watch on a UCX worker's event fd would be lost", false},
 		{"cannot read this process's open files (Permission denied): RDMA a dump cannot save was not looked for", false},
 		{"a reply this agent has never seen", false},
+		// A moment's, not the code's: NCCL's files changing during the
+		// scan, no memory to list or count DEVX objects.
+		{"busy (NCCL RDMA files changed during the scan)", false},
+		{"busy (no memory to list the DEVX objects)", false},
+		{"a DEVX object was made with no memory left to count it: GIN use cannot be ruled out", false},
 	} {
 		r := quiesceRefusal([]GroupMemberResult{
 			{Namespace: "sr-a", PodName: "frontend-0", Error: "group capture s1: aborted at the freeze point"},
@@ -323,6 +328,26 @@ func TestStructuralQuiesceRepliesAreTheShims(t *testing.T) {
 		}
 		if !strings.Contains(src.String(), strings.TrimSuffix(p.lit, `"`)) {
 			t.Errorf("%d: the shim no longer prints %s", i, p.lit)
+		}
+	}
+	// The shim's transient replies for a moment's state that would
+	// otherwise print a structural one: each in the sources, each read
+	// transient.
+	for _, p := range []struct{ lit, owner string }{
+		{`"err busy (NCCL RDMA files changed during the scan)"`, "gpushare.c"},
+		{`"err busy (no memory to list the DEVX objects)"`, "nvsnap_rdma_users.c"},
+		{`"err a DEVX object was made with no memory left to count it: GIN use cannot be ruled out"`, "nvsnap_rdma_users.c"},
+	} {
+		lit := p.lit
+		if reply := structuralQuiesceReply("pid=1 quiesce: " + strings.Trim(lit, `"`)); reply != "" {
+			t.Errorf("%s is read as structural", lit)
+		}
+		if !inTree(p.owner) {
+			t.Logf("%s is not in this tree; %s is not pinned", p.owner, lit)
+			continue
+		}
+		if !strings.Contains(src.String(), lit) {
+			t.Errorf("the shim no longer prints %s", lit)
 		}
 	}
 	// And every pattern is pinned above (one literal per pattern, the UCX
