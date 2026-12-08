@@ -37,6 +37,10 @@ import (
 // retry the delete under a different issuer).
 var ErrKeyNotFound = errors.New("api key not found")
 
+// ErrServiceNotRegistered is returned by ListAPIKeys when the service rejects
+// the issuer as unregistered, as a stack that predates that issuer does.
+var ErrServiceNotRegistered = errors.New("api key issuer service not registered")
+
 // Client provides API Keys service operations via direct HTTP calls
 type Client struct {
 	config     *Config
@@ -355,6 +359,9 @@ func (c *Client) ListAPIKeys(ctx context.Context) ([]APIKey, error) {
 	}
 
 	// Check status code
+	if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "Caller service not registered") {
+		return nil, fmt.Errorf("%w: API error %d: %s", ErrServiceNotRegistered, resp.StatusCode, string(body))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("API error %d: %s", resp.StatusCode, string(body))
 	}

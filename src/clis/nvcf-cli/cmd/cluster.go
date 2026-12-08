@@ -27,6 +27,7 @@ import (
 	"nvcf-cli/internal/logging"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 )
 
 // clusterCmd represents the cluster command group
@@ -74,13 +75,23 @@ func init() {
 
 // clusterListCredential picks the credential ICMS accepts for cluster-group
 // listing: an ICMS-audience API key, then the admin token. A function API key
-// is never used because ICMS rejects keys issued for another audience.
-func clusterListCredential(config *client.Config) (bearer, source string, err error) {
-	if config.ICMSAPIKey != "" {
+// is never used because ICMS rejects keys issued for another audience. A key
+// saved by api-key generate is sent only to the ICMS route it was generated
+// for; a key set in NVCF_ICMS_API_KEY or icms_api_key is used as given.
+func clusterListCredential(config *client.Config, savedKeyRouteMatches bool) (bearer, source string, err error) {
+	explicitKey := viper.GetString("icms_api_key") != ""
+	if config.ICMSAPIKey != "" && (explicitKey || savedKeyRouteMatches) {
 		return config.ICMSAPIKey, "ICMS API key", nil
+	}
+	skippedSavedKey := config.ICMSAPIKey != ""
+	if skippedSavedKey {
+		logging.Warning("Not sending the saved ICMS API key: it was generated for a different ICMS endpoint")
 	}
 	if config.Token != "" {
 		return config.Token, "admin token", nil
+	}
+	if skippedSavedKey {
+		return "", "", fmt.Errorf("the saved ICMS API key was generated for a different ICMS endpoint: run 'nvcf-cli api-key generate --for icms' for this endpoint or 'nvcf-cli init'")
 	}
 	return "", "", fmt.Errorf("no credential for ICMS cluster listing: run 'nvcf-cli api-key generate --for icms' or 'nvcf-cli init'")
 }
@@ -92,15 +103,18 @@ func runClusterList(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf(errFailedToLoadConfig, err)
 	}
-	bearer, source, err := clusterListCredential(config)
+	icmsURL := getICMSURL(cmd, config)
+	if err := LoadStateForCurrentCommand(); err != nil && config.Debug {
+		logging.Debug("Could not load state: %v", err)
+	}
+	savedKeyRouteMatches := GetCurrentState().ICMSAPIKeyBinding == icmsKeyBindingFor(config, icmsURL)
+	bearer, source, err := clusterListCredential(config, savedKeyRouteMatches)
 	if err != nil {
 		return err
 	}
-	// An ICMS key alone sets no NVCF credential, and the client needs an auth
-	// type. The request carries its own credential either way.
-	if config.AuthType == "" {
-		config.AuthType = client.AuthTypeBearer
-	}
+	// The request carries its own credential. The bearer transports keep it,
+	// while OAuth2 would replace it, and an ICMS key alone sets no auth type.
+	config.AuthType = client.AuthTypeBearer
 
 	c, err := client.NewClient(config)
 	if err != nil {
@@ -111,7 +125,6 @@ func runClusterList(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), config.DefaultTimeout)
 	defer cancel()
 
-	icmsURL := getICMSURL(cmd, config)
 	if config.Debug {
 		logging.Debug("Listing cluster groups from %s for account %s using the %s", icmsURL, ncaID, source)
 	}

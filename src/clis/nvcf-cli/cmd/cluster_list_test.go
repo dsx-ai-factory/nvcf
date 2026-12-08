@@ -23,7 +23,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/cobra"
@@ -199,4 +201,78 @@ func TestClusterListNoGroups(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Contains(t, out, "No cluster groups found.")
+}
+
+// seedSavedICMSKey saves an ICMS key bound to icmsURL, as api-key generate
+// --for icms does for the route it was generated for.
+func seedSavedICMSKey(t *testing.T, icmsURL string) {
+	t.Helper()
+	cfg, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	sm := state.DefaultStateManager
+	sm.SetICMSAPIKey("saved-icms-key", time.Now().Add(time.Hour))
+	sm.SetAPIKeyBindings("", "", "", icmsKeyBindingFor(cfg, icmsURL))
+	require.NoError(t, sm.Save())
+}
+
+func TestClusterListUsesSavedICMSKeyForItsRoute(t *testing.T) {
+	cmd := setupClusterListTest(t, map[string]string{"token": "admin-token"})
+	srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+	seedSavedICMSKey(t, srv.URL)
+
+	_, err := runClusterListCmd(t, cmd, srv.URL)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Bearer saved-icms-key"}, *auths)
+}
+
+// A saved key is bound to the ICMS route it was generated for, so --icms-url
+// pointing elsewhere must not receive it.
+func TestClusterListDoesNotSendSavedICMSKeyToAnotherRoute(t *testing.T) {
+	cmd := setupClusterListTest(t, map[string]string{"token": "admin-token"})
+	srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+	seedSavedICMSKey(t, "http://sis.other.test:8080")
+
+	_, err := runClusterListCmd(t, cmd, srv.URL)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Bearer admin-token"}, *auths)
+}
+
+func TestClusterListFailsForSavedICMSKeyOfAnotherRouteWithoutAdminToken(t *testing.T) {
+	cmd := setupClusterListTest(t, nil)
+	srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+	seedSavedICMSKey(t, "http://sis.other.test:8080")
+
+	_, err := runClusterListCmd(t, cmd, srv.URL)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "different ICMS endpoint")
+	assert.Empty(t, *auths, "no request may be sent")
+}
+
+// With OAuth2 client credentials configured, the OAuth2 transport would
+// replace the request's credential. cluster list must still send the ICMS key
+// and never fetch an OAuth2 token.
+func TestClusterListKeepsICMSKeyWhenOAuth2IsConfigured(t *testing.T) {
+	var tokenRequests int
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		tokenRequests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"oauth2-token","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokenSrv.Close)
+	cmd := setupClusterListTest(t, map[string]string{
+		"icms_api_key":          "icms-key",
+		"oauth2_client_id":      "client",
+		"oauth2_client_secret":  "secret",
+		"oauth2_token_endpoint": tokenSrv.URL,
+	})
+	srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+
+	_, err := runClusterListCmd(t, cmd, srv.URL)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Bearer icms-key"}, *auths)
+	assert.Zero(t, tokenRequests)
 }

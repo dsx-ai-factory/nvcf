@@ -1185,6 +1185,7 @@ func TestApikeyList_SkipsICMSIssuerErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Key-Issuer-Id") == "icms-test-service-id" {
 			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"detail":"Caller service not registered","status":400}`))
 			return
 		}
 		keys := []map[string]string{}
@@ -1231,4 +1232,66 @@ func TestApikeyDelete_FallsBackToICMSIssuer(t *testing.T) {
 	require.NoError(t, runDeleteAPIKey(nil, []string{"icms-1"}))
 
 	assert.Equal(t, []string{"icms-1"}, rec.deletedIDs, "ICMS key should be deleted via the ICMS issuer")
+}
+
+// fakeAPIKeysServerFailingICMSList serves list and delete for the function
+// issuer and answers the ICMS issuer's list with the given status and body.
+func fakeAPIKeysServerFailingICMSList(t *testing.T, status int, body string) (*httptest.Server, *[]string) {
+	t.Helper()
+	var deleted []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch {
+		case r.Method == http.MethodGet && issuerID == "icms-test-service-id":
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		case r.Method == http.MethodGet:
+			keys := []map[string]string{}
+			if issuerID == "nvcf-test-service-id" {
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case r.Method == http.MethodDelete:
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/v1/keys/"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &deleted
+}
+
+// A stack that predates ICMS API keys rejects the ICMS issuer as unregistered.
+// clear-all skips it and still deletes the other keys.
+func TestApikeyClearAll_SkipsUnregisteredICMSIssuer(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, deleted := fakeAPIKeysServerFailingICMSList(t, http.StatusBadRequest, `{"detail":"Caller service not registered","status":400}`)
+	configureApikeyTest(t, srv.URL)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	assert.Equal(t, []string{"fn-1"}, *deleted)
+}
+
+// Any other ICMS listing failure must stop clear-all before it deletes keys or
+// clears saved ones, or a live ICMS key would be dropped from state while it
+// still works on the server.
+func TestApikeyClearAll_StopsOnICMSListError(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, deleted := fakeAPIKeysServerFailingICMSList(t, http.StatusInternalServerError, "upstream unavailable")
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	err := runClearAllAPIKeys(nil, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to list ICMS API keys")
+	assert.Empty(t, *deleted, "no key may be deleted after the ICMS listing failed")
+	assert.Equal(t, "nvapi-icms", GetCurrentState().ICMSAPIKey, "saved keys must be kept")
 }

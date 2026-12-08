@@ -180,7 +180,12 @@ func eventLedgerKeyBinding(c *client.Config) string {
 }
 
 func icmsKeyBinding(c *client.Config) string {
-	return keyBinding(c.ClientID, configuredICMSURL(c), c.ICMSHost)
+	return icmsKeyBindingFor(c, configuredICMSURL(c))
+}
+
+// icmsKeyBindingFor is the binding of an ICMS key sent to icmsURL.
+func icmsKeyBindingFor(c *client.Config, icmsURL string) string {
+	return keyBinding(c.ClientID, icmsURL, c.ICMSHost)
 }
 
 // keyBinding ignores trailing slashes: the clients trim them before building
@@ -629,15 +634,15 @@ func validateICMSAPIKey(config *client.Config, apiKey string) error {
 }
 
 // listICMSKeys lists keys under the ICMS issuer. A stack that predates ICMS
-// API keys may reject that issuer, so a failure is reported and skipped
-// rather than failing the whole command.
-func listICMSKeys(ctx context.Context, c *apikeys.Client) []apikeys.APIKey {
+// API keys does not register that issuer; that case is reported and skipped
+// so the other keys are still handled. Any other error is returned.
+func listICMSKeys(ctx context.Context, c *apikeys.Client) ([]apikeys.APIKey, error) {
 	keys, err := c.ListAPIKeys(ctx)
-	if err != nil {
-		logging.Warning("Skipping ICMS API keys: %v", err)
-		return nil
+	if errors.Is(err, apikeys.ErrServiceNotRegistered) {
+		logging.Warning("Skipping ICMS API keys: this stack does not register the ICMS issuer")
+		return nil, nil
 	}
-	return keys
+	return keys, err
 }
 
 // apikeyListCmd represents the api-key list command
@@ -805,7 +810,11 @@ func runListAPIKeys(cmd *cobra.Command, args []string) error {
 		keys = append(keys, listedAPIKey{APIKey: k, Service: "event-ledger"})
 	}
 
-	for _, k := range listICMSKeys(ctx, icmsClient) {
+	icmsKeys, err := listICMSKeys(ctx, icmsClient)
+	if err != nil {
+		logging.Warning("Skipping ICMS API keys: %v", err)
+	}
+	for _, k := range icmsKeys {
 		keys = append(keys, listedAPIKey{APIKey: k, Service: "icms"})
 	}
 
@@ -1113,7 +1122,10 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to list Event Ledger API keys: %w", err)
 	}
-	icmsKeys := listICMSKeys(ctx, icmsClient)
+	icmsKeys, err := listICMSKeys(ctx, icmsClient)
+	if err != nil {
+		return fmt.Errorf("failed to list ICMS API keys: %w", err)
+	}
 
 	// Distinct owner IDs whose keys were actually found (an owner appears only
 	// if it had keys; deduped when an override makes multiple issuers the same owner).

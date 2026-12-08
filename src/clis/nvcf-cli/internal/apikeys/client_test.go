@@ -20,6 +20,7 @@ package apikeys
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -242,6 +243,36 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 			} else {
 				assert.NotErrorIs(t, err, ErrKeyNotFound)
 			}
+		})
+	}
+}
+
+// Only the "issuer not registered" rejection marks a stack that predates an
+// issuer. Other failures must stay distinguishable so callers do not treat
+// them as an empty key list.
+func TestListAPIKeys_ServiceNotRegistered(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		status        int
+		body          string
+		notRegistered bool
+	}{
+		{"unregistered issuer", http.StatusBadRequest, `{"detail":"Caller service not registered","status":400,"title":"Bad Request"}`, true},
+		{"other bad request", http.StatusBadRequest, `{"detail":"Invalid owner","status":400}`, false},
+		{"unauthorized", http.StatusUnauthorized, `{"title":"Unauthorized"}`, false},
+		{"server error", http.StatusInternalServerError, "upstream unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(srv.Close)
+			keys, err := NewClient(&Config{ServiceURL: srv.URL}).ListAPIKeys(context.Background())
+			require.Error(t, err)
+			assert.Nil(t, keys)
+			assert.Equal(t, tc.notRegistered, errors.Is(err, ErrServiceNotRegistered), err.Error())
 		})
 	}
 }
