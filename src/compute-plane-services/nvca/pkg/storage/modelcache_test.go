@@ -3027,3 +3027,95 @@ func TestDoInitModelCacheNVMesh_StuckDetachKeepsWaiting(t *testing.T) {
 		})
 	}
 }
+
+// TestDoInitModelCacheNVMesh_TakeoverWhileWriterDetachPending covers the case
+// where the lease holder's ICMSRequest is gone while the completed writer's
+// volume is still attached. A competing request takes the lease over and must
+// reuse the existing writer Job, not start a second one, and must not publish
+// the primary PV until the volume detaches.
+func TestDoInitModelCacheNVMesh_TakeoverWhileWriterDetachPending(t *testing.T) {
+	ctx := context.Background()
+	handle := "takeoverhandle"
+	pvName := "pv-" + handle
+	now := time.Now()
+	done := metav1.NewTime(now.Add(-time.Minute))
+
+	initJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "writer-job-" + handle, Namespace: ModelCacheInitNamespace,
+			UID: "original-writer", Labels: map[string]string{modelCacheHandleLabelKey: handle}},
+		Spec:   batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"job": handle}}},
+		Status: batchv1.JobStatus{Succeeded: 1, CompletionTime: &done},
+	}
+	rwPVC := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "rw-pvc-" + handle, Namespace: ModelCacheInitNamespace,
+			Labels: map[string]string{modelCacheHandleLabelKey: handle}},
+		Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+	}
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: pvName},
+		Spec: corev1.PersistentVolumeSpec{
+			AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+		},
+	}
+	va := &storagev1.VolumeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Name: "va-" + handle},
+		Spec:       storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName}},
+		Status:     storagev1.VolumeAttachmentStatus{Attached: true},
+	}
+	// Held by a request whose ICMSRequest no longer exists.
+	holder := "icms-gone"
+	dur := int32(3600)
+	acquired := metav1.NewMicroTime(now.Add(-time.Minute))
+	lease := &coordv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: buildInitLeaseName(handle), Namespace: ModelCacheInitNamespace},
+		Spec: coordv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur,
+			AcquireTime: &acquired, RenewTime: &acquired},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(initJob, rwPVC, pv, va, lease).Build()
+	r := &Reconciler{Client: c, metrics: newTestMetrics(), fff: &featureflagmock.Fetcher{},
+		nowFunc: func() time.Time { return now }, k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+		initStatuses: newInitStatusCache(c)}
+
+	st := nvcav1new.StorageRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns2"},
+		Spec: nvcav1new.StorageRequestSpec{Type: nvcav1new.ModelCacheRequest, ICMSRequestName: "icms-competitor",
+			ModelCache: &nvcav1new.ModelCacheSpec{CacheHandle: handle}},
+		Status: nvcav1new.StorageRequestStatus{Phase: nvcav1new.StorageUnknown},
+	}
+	for pass := 0; pass < 5; pass++ {
+		stCopy := st.DeepCopy()
+		freshJob := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: initJob.Name}}
+		freshJob.Spec.Template.Spec.Containers = []corev1.Container{{Name: "writer", Image: "new-writer"}}
+		freshPVC := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: rwPVC.Name,
+			Namespace: ModelCacheInitNamespace, Labels: rwPVC.Labels}}
+		_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, freshPVC, freshJob, nil, HelmCacheBackendNVMesh)
+		require.NoError(t, err, "pass %d", pass)
+		st.Status = stCopy.Status
+	}
+
+	got := &coordv1.Lease{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(lease), got))
+	assert.Equal(t, "icms-competitor", *got.Spec.HolderIdentity, "competing request takes the lease over")
+
+	jobs := &batchv1.JobList{}
+	require.NoError(t, c.List(ctx, jobs, client.InNamespace(ModelCacheInitNamespace)))
+	require.Len(t, jobs.Items, 1, "no second writer Job may be created")
+	assert.Equal(t, "original-writer", string(jobs.Items[0].UID))
+	assert.Empty(t, jobs.Items[0].Spec.Template.Spec.Containers, "the original writer Job must not be replaced")
+
+	gotPV := &corev1.PersistentVolume{}
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, gotPV))
+	assert.NotContains(t, gotPV.Labels, primaryPVLabelKey, "primary PV stays unpublished while the volume is attached")
+	assert.Equal(t, nvcav1new.StorageInitRunning, st.Status.Phase)
+
+	// Detach: the takeover request now publishes the primary PV.
+	require.NoError(t, c.Delete(ctx, va))
+	stCopy := st.DeepCopy()
+	_, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, gotPV))
+	assert.Contains(t, gotPV.Labels, primaryPVLabelKey, "primary PV published after detach")
+}
