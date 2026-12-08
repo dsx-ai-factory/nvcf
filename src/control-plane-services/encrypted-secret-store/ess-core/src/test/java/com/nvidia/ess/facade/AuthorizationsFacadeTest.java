@@ -24,6 +24,8 @@ import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.exceptions.ConflictException;
 import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.ess.auth.AuthProperties;
+import com.nvidia.ess.auth.IssuerOriginPolicy;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.nvidia.ess.constants.Constants;
 import com.nvidia.ess.controller.request.CreateAuthorizationRequest;
 import com.nvidia.ess.controller.response.AuthorizationInfo;
@@ -74,7 +76,8 @@ class AuthorizationsFacadeTest {
     @BeforeEach
     void setUp() {
         MockitoAnnotations.openMocks(this);
-        authorizationsFacade.setAuthProperties(authProperties);
+        authorizationsFacade.setIssuerOriginPolicy(
+                new IssuerOriginPolicy(authProperties, new SimpleMeterRegistry()));
     }
 
     @ParameterizedTest

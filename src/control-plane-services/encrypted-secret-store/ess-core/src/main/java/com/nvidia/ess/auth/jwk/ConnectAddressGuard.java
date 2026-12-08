@@ -21,7 +21,6 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
-import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 
 /**
@@ -42,8 +41,7 @@ final class ConnectAddressGuard extends ChannelOutboundHandlerAdapter {
     @Override
     public void connect(ChannelHandlerContext ctx, SocketAddress remoteAddress,
                         SocketAddress localAddress, ChannelPromise promise) throws Exception {
-        if (remoteAddress instanceof InetSocketAddress address && !address.isUnresolved()
-                && policy.allows(address.getAddress())) {
+        if (policy.allowsConnection(remoteAddress)) {
             super.connect(ctx, remoteAddress, localAddress, promise);
             return;
         }

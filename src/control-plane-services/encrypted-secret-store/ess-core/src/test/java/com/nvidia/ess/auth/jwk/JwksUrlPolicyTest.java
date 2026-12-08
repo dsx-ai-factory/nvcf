@@ -16,6 +16,7 @@
  */
 package com.nvidia.ess.auth.jwk;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -26,6 +27,8 @@ import com.nvidia.boot.exceptions.UnauthorizedException;
 import com.nvidia.ess.auth.AuthProperties;
 import com.nvidia.ess.telemetry.TelemetryComponents;
 import com.sun.net.httpserver.HttpServer;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -50,55 +53,50 @@ class JwksUrlPolicyTest {
             // The rest of the AWS-reserved fd00:ec2::/32: DNS, NTP, Pod Identity, KMS.
             "fd00:ec2::253", "fd00:ec2::123", "fd00:ec2::23", "fd00:ec2::250",
             "fd00:ec2:ffff:ffff:ffff:ffff:ffff:ffff"})
-    void rejectsHostsThatResolveToInternalAddresses(String address) {
-        var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
-                InetAddress.getByName(address)});
-
-        assertThatThrownBy(() -> policy.check("https://idp.example/.well-known/jwks.json"))
-                .isInstanceOf(UnauthorizedException.class);
+    void blocksInternalAddresses(String address) throws Exception {
+        assertThat(new JwksUrlPolicy(false).allows(InetAddress.getByName(address))).isFalse();
     }
 
-    // URI.getHost() keeps the brackets of an IPv6 literal and InetAddress.getAllByName accepts
-    // them. If it did not, the lookup would fail with UnknownHostException and check() would
-    // let these URLs through.
     @ParameterizedTest
-    @ValueSource(strings = {"http://[fd00:ec2::254%250]/jwks", "http://[fd00:ec2::253]/jwks",
-            "http://[::ffff:a9fe:a9fe]/jwks", "http://[64:ff9b::a9fe:a9fe]:8080/jwks",
-            "http://[0:0:0:0:0:0:0:1]/jwks"})
-    void rejectsBlockedIpv6LiteralsInTheUrl(String url) {
-        var policy = new JwksUrlPolicy(false, InetAddress::getAllByName);
+    @ValueSource(strings = {"http://[fd00:ec2::253]/jwks", "http://[::ffff:a9fe:a9fe]/jwks",
+            "http://[64:ff9b::a9fe:a9fe]:8080/jwks", "http://[0:0:0:0:0:0:0:1]/jwks",
+            "http://127.0.0.1/jwks", "http://169.254.169.254/latest", "http://100.100.100.200/"})
+    void rejectsBlockedIpLiteralsInTheUrl(String url) {
+        var policy = new JwksUrlPolicy(false);
 
-        assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
+        assertThatThrownBy(() -> policy.check(url))
+                .isInstanceOf(UnauthorizedException.class)
+                .hasMessageContaining("host is a blocked address");
     }
 
     // The JDK cannot resolve an unknown named zone, while the HTTP client drops the zone and
-    // connects to the literal, so these must be rejected rather than skipped.
+    // connects to the literal, so a zone ID is rejected outright.
     @ParameterizedTest
-    @ValueSource(strings = {"http://[::1%doesnotexist]/jwks", "http://[fd00:ec2::254%x]/jwks",
-            "http://[::ffff:169.254.169.254%x]/jwks", "http://[fe80::1%doesnotexist]:8080/jwks",
-            "http://[2001:db8::1%doesnotexist]/jwks"})
+    @ValueSource(strings = {"http://[fd00:ec2::254%250]/jwks", "http://[::1%doesnotexist]/jwks",
+            "http://[fd00:ec2::254%x]/jwks", "http://[::ffff:169.254.169.254%x]/jwks",
+            "http://[fe80::1%doesnotexist]:8080/jwks", "http://[2001:db8::1%doesnotexist]/jwks"})
     void rejectsZoneScopedLiterals(String url) {
-        var policy = new JwksUrlPolicy(true, InetAddress::getAllByName);
+        var policy = new JwksUrlPolicy(true);
 
-        assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
+        assertThatThrownBy(() -> policy.check(url))
+                .isInstanceOf(UnauthorizedException.class)
+                .hasMessageContaining("zone ID");
     }
 
-    @Test
-    void failsClosedWhenTheHostDoesNotResolve() {
-        var policy = new JwksUrlPolicy(false, host -> {
-            throw new java.net.UnknownHostException(host);
-        });
-
-        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
-                .isInstanceOf(UnauthorizedException.class);
+    // Host names are checked at connect time by ConnectAddressGuard, so check() must not need
+    // them to resolve.
+    @ParameterizedTest
+    @ValueSource(strings = {"https://idp.invalid/jwks", "http://10.0.0.5/jwks",
+            "http://[2001:db8::1]/jwks"})
+    void acceptsHostNamesAndAllowedLiteralsWithoutLookingThemUp(String url) {
+        assertThatCode(() -> new JwksUrlPolicy(false).check(url)).doesNotThrowAnyException();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"::ffff:0:0/96", "::ffff:0:0/16", "::ffff:10.0.0.0/104",
             "::10.0.0.0/104", "::a00:0/104"})
     void rejectsIpv4MappedAndCompatibleRanges(String range) {
-        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range),
-                InetAddress::getAllByName))
+        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("IPv4 notation");
     }
@@ -115,130 +113,127 @@ class JwksUrlPolicyTest {
         logger.setLevel(ch.qos.logback.classic.Level.WARN);
         logger.addAppender(appender);
         try {
-            new JwksUrlPolicy(false, List.of(), InetAddress::getAllByName);
-            new JwksUrlPolicy(false, List.of("203.0.113.0/24"), InetAddress::getAllByName);
+            new JwksUrlPolicy(false, List.of());
+            new JwksUrlPolicy(false, List.of("203.0.113.0/24"));
         } finally {
             logger.detachAppender(appender);
             logger.setLevel(level);
         }
 
-        org.assertj.core.api.Assertions.assertThat(appender.list)
+        assertThat(appender.list)
                 .filteredOn(e -> e.getLevel() == ch.qos.logback.classic.Level.WARN)
                 .singleElement()
-                .satisfies(e -> org.assertj.core.api.Assertions.assertThat(e.getFormattedMessage())
+                .satisfies(e -> assertThat(e.getFormattedMessage())
                         .contains("blocked-jwks-ranges is empty"));
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"203.0.113.7", "::ffff:203.0.113.7", "64:ff9b::cb00:7107",
             "2001:db8:1::5", "2001:db8:1:ffff::1"})
-    void rejectsConfiguredRanges(String address) {
-        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", " 2001:db8:1::/48 "),
-                host -> new InetAddress[] {InetAddress.getByName(address)});
+    void blocksConfiguredRanges(String address) throws Exception {
+        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", " 2001:db8:1::/48 "));
 
-        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
-                .isInstanceOf(UnauthorizedException.class);
+        assertThat(policy.allows(InetAddress.getByName(address))).isFalse();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"100.100.100.200", "fd00:ec2::254", "203.0.114.1", "2001:db8:2::5"})
-    void configuredRangesReplaceTheDefault(String address) {
-        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", "2001:db8:1::/48"),
-                host -> new InetAddress[] {InetAddress.getByName(address)});
+    void configuredRangesReplaceTheDefault(String address) throws Exception {
+        var policy = new JwksUrlPolicy(false, List.of("203.0.113.0/24", "2001:db8:1::/48"));
 
-        assertThatCode(() -> policy.check("https://idp.example/jwks")).doesNotThrowAnyException();
+        assertThat(policy.allows(InetAddress.getByName(address))).isTrue();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"0.0.0.1", "169.254.169.254", "127.0.0.1", "::", "::1", "fe80::1",
             "::ffff:169.254.169.254", "64:ff9b::7f00:1"})
-    void alwaysBlocksUnspecifiedLinkLocalAndLoopback(String address) {
-        var policy = new JwksUrlPolicy(false, List.of(),
-                host -> new InetAddress[] {InetAddress.getByName(address)});
+    void alwaysBlocksUnspecifiedLinkLocalAndLoopback(String address) throws Exception {
+        var policy = new JwksUrlPolicy(false, List.of());
 
-        assertThatThrownBy(() -> policy.check("https://idp.example/jwks"))
-                .isInstanceOf(UnauthorizedException.class);
+        assertThat(policy.allows(InetAddress.getByName(address))).isFalse();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"metadata.internal", "10.0.0.0/33", "fd00::/129", "10.0.0.0/x",
-            "10.0.0/8", "fe80::1%1/64", "", "/8"})
+            "10.0.0/8", "10/8", "fe80::1%1/64", "", "/8", "10.0.0.0/+8", "10.0.0.0/-1",
+            "1.2.3.4.5/32", "a:b.example/64", "::g/64", "1:2:3:4:5:6:7:8:9/64", "fd00:ec2:/32",
+            "[fd00:ec2::]/32"})
     void rejectsInvalidConfiguredRanges(String range) {
-        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range),
-                InetAddress::getAllByName)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new JwksUrlPolicy(false, List.of(range)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     void defaultsComeFromAuthProperties() {
         var properties = new AuthProperties();
-        org.assertj.core.api.Assertions.assertThat(properties.getBlockedJwksRanges())
+        assertThat(properties.getBlockedJwksRanges())
                 .containsExactly("100.100.100.200/32", "fd00:ec2::/32");
 
         properties.setBlockedJwksRanges(List.of("10.0.0.0/8"));
-        var policy = new JwksUrlPolicy(properties);
+        var policy = new JwksUrlPolicy(properties, new SimpleMeterRegistry());
         assertThatThrownBy(() -> policy.check("http://10.1.2.3/jwks"))
                 .isInstanceOf(UnauthorizedException.class);
     }
 
     @Test
-    void jwkSetServiceConnectsOnlyToTheCheckedAddress() throws Exception {
+    void preInitializesTheBlockedCounterForEachRange() {
+        var registry = new SimpleMeterRegistry();
+        new JwksUrlPolicy(false, List.of("203.0.113.0/24"), registry);
+
+        assertThat(registry.find(JwksUrlPolicy.BLOCKED_IP_METRIC).counters())
+                .extracting(c -> c.getId().getTag(JwksUrlPolicy.BLOCKED_RANGE_TAG))
+                .containsExactlyInAnyOrder("0.0.0.0/8", "169.254.0.0/16", "::/128", "fe80::/10",
+                        "127.0.0.0/8", "::1/128", "203.0.113.0/24", JwksUrlPolicy.UNRESOLVED);
+        assertThat(blockedCount(registry)).isZero();
+    }
+
+    @Test
+    void countsBlockedLiteralsByMatchingRange() {
+        var registry = new SimpleMeterRegistry();
+        var policy = new JwksUrlPolicy(false, AuthProperties.DEFAULT_BLOCKED_JWKS_RANGES, registry);
+
+        assertThatThrownBy(() -> policy.check("http://[::ffff:100.100.100.200]/jwks"))
+                .isInstanceOf(UnauthorizedException.class);
+
+        assertThat(registry.get(JwksUrlPolicy.BLOCKED_IP_METRIC)
+                .tag(JwksUrlPolicy.BLOCKED_RANGE_TAG, "100.100.100.200/32").counter().count())
+                .isEqualTo(1.0);
+    }
+
+    @Test
+    void jwkSetServiceRefusesHostNamesThatResolveToBlockedAddresses() throws Exception {
         var hits = new AtomicInteger();
         var server = server(hits, false);
+        var registry = new SimpleMeterRegistry();
         try {
-            // The pre-check sees a public address, but the client's own lookup of the name,
-            // as a rebinding name would, gives loopback. The connection must not use it.
-            var service = service(new JwksUrlPolicy(false, host -> new InetAddress[] {
-                    InetAddress.getByName("10.255.255.1")}));
+            // localhost passes the URL check as a host name; the client's own lookup gives
+            // loopback, which the connect guard must refuse.
+            var service = service(new JwksUrlPolicy(false,
+                    AuthProperties.DEFAULT_BLOCKED_JWKS_RANGES, registry));
 
             StepVerifier.create(service.loadJWKSet(
                             "http://localhost:" + server.getAddress().getPort() + "/jwks"))
                     .expectError(UnauthorizedException.class)
                     .verify(Duration.ofSeconds(20));
-            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+            assertThat(hits.get()).isZero();
+            assertThat(blockedCount(registry)).isPositive();
         } finally {
             server.stop(0);
         }
     }
 
     @Test
-    void jwkSetServiceDoesNotLookUpHostsOnTheEventLoop() throws Exception {
+    void jwkSetServiceFetchesAllowedUrls() throws Exception {
         var hits = new AtomicInteger();
         var server = server(hits, false);
-        var lookupThreads = new java.util.concurrent.CopyOnWriteArrayList<String>();
         try {
-            var service = service(new JwksUrlPolicy(true, host -> {
-                lookupThreads.add(Thread.currentThread().getName());
-                return InetAddress.getAllByName(host);
-            }));
+            var service = service(new JwksUrlPolicy(true));
 
             StepVerifier.create(service.loadJWKSet(
                             "http://localhost:" + server.getAddress().getPort() + "/jwks"))
                     .expectNextCount(1)
                     .verifyComplete();
-            org.assertj.core.api.Assertions.assertThat(hits.get()).isOne();
-            org.assertj.core.api.Assertions.assertThat(lookupThreads)
-                    .isNotEmpty()
-                    .allSatisfy(name -> org.assertj.core.api.Assertions.assertThat(name)
-                            .startsWith("boundedElastic"));
-        } finally {
-            server.stop(0);
-        }
-    }
-
-    @Test
-    void jwkSetServiceChecksLiteralDestinationsAtConnect() throws Exception {
-        var hits = new AtomicInteger();
-        var server = server(hits, false);
-        try {
-            // The pre-check is told the host is public, but the client parses the literal
-            // itself and never asks the resolver. The connection must still be refused.
-            var service = service(new JwksUrlPolicy(false, host -> new InetAddress[] {
-                    InetAddress.getByName("10.255.255.1")}));
-
-            StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
-                    .expectError(UnauthorizedException.class)
-                    .verify(Duration.ofSeconds(20));
-            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+            assertThat(hits.get()).isOne();
         } finally {
             server.stop(0);
         }
@@ -247,32 +242,24 @@ class JwksUrlPolicyTest {
     @ParameterizedTest
     @ValueSource(strings = {"10.0.0.5", "100.100.100.201", "100.64.0.1", "fd00:ec3::254",
             "fd12:3456:789a::10", "fc00::1"})
-    void acceptsOtherAddresses(String address) {
-        var policy = new JwksUrlPolicy(false, host -> new InetAddress[] {
-                InetAddress.getByName(address)});
-
-        assertThatCode(() -> policy.check("http://issuer.ns.svc.cluster.local/.well-known/jwks.json"))
-                .doesNotThrowAnyException();
+    void allowsOtherAddresses(String address) throws Exception {
+        assertThat(new JwksUrlPolicy(false).allows(InetAddress.getByName(address))).isTrue();
     }
 
     @Test
-    void allowsLoopbackOnlyWhenConfigured() {
-        var policy = new JwksUrlPolicy(true, host -> new InetAddress[] {
-                InetAddress.getByName("127.0.0.1")});
+    void allowsLoopbackOnlyWhenConfigured() throws Exception {
+        var policy = new JwksUrlPolicy(true);
 
-        assertThatCode(() -> policy.check("http://localhost:9102/.well-known/jwks.json"))
-                .doesNotThrowAnyException();
-        assertThatThrownBy(() -> new JwksUrlPolicy(true, host -> new InetAddress[] {
-                InetAddress.getByName("169.254.169.254")})
-                .check("http://metadata/.well-known/jwks.json"))
-                .isInstanceOf(UnauthorizedException.class);
+        assertThat(policy.allows(InetAddress.getByName("127.0.0.1"))).isTrue();
+        assertThat(policy.allows(InetAddress.getByName("::1"))).isTrue();
+        assertThat(policy.allows(InetAddress.getByName("169.254.169.254"))).isFalse();
+        assertThat(new JwksUrlPolicy(false).allows(InetAddress.getByName("127.0.0.1"))).isFalse();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"ftp://idp.example/jwks", "https://user@idp.example/jwks", "jwks"})
     void rejectsUrlsThatAreNotPlainHttp(String url) {
-        var policy = new JwksUrlPolicy(true, host -> new InetAddress[] {
-                InetAddress.getByName("10.0.0.5")});
+        var policy = new JwksUrlPolicy(true);
 
         assertThatThrownBy(() -> policy.check(url)).isInstanceOf(UnauthorizedException.class);
     }
@@ -282,12 +269,12 @@ class JwksUrlPolicyTest {
         var hits = new AtomicInteger();
         var server = server(hits, false);
         try {
-            var service = service(new JwksUrlPolicy(false, InetAddress::getAllByName));
+            var service = service(new JwksUrlPolicy(false));
 
             StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
                     .expectError(UnauthorizedException.class)
                     .verify(Duration.ofSeconds(10));
-            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+            assertThat(hits.get()).isZero();
         } finally {
             server.stop(0);
         }
@@ -298,15 +285,20 @@ class JwksUrlPolicyTest {
         var hits = new AtomicInteger();
         var server = server(hits, true);
         try {
-            var service = service(new JwksUrlPolicy(true, InetAddress::getAllByName));
+            var service = service(new JwksUrlPolicy(true));
 
             StepVerifier.create(service.loadJWKSet(url(server, "/jwks")))
                     .expectError(UnauthorizedException.class)
                     .verify(Duration.ofSeconds(10));
-            org.assertj.core.api.Assertions.assertThat(hits.get()).isZero();
+            assertThat(hits.get()).isZero();
         } finally {
             server.stop(0);
         }
+    }
+
+    private static double blockedCount(MeterRegistry registry) {
+        return registry.find(JwksUrlPolicy.BLOCKED_IP_METRIC).counters().stream()
+                .mapToDouble(Counter::count).sum();
     }
 
     private static JwkSetService service(JwksUrlPolicy policy) {

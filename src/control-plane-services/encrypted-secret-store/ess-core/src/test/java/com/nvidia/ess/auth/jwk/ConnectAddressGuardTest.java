@@ -19,6 +19,9 @@ package com.nvidia.ess.auth.jwk;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.nvidia.boot.exceptions.UnauthorizedException;
+import com.nvidia.ess.auth.AuthProperties;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -28,7 +31,9 @@ import org.junit.jupiter.api.Test;
 
 class ConnectAddressGuardTest {
 
-    private final JwksUrlPolicy policy = new JwksUrlPolicy(false, InetAddress::getAllByName);
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final JwksUrlPolicy policy =
+            new JwksUrlPolicy(false, AuthProperties.DEFAULT_BLOCKED_JWKS_RANGES, registry);
 
     @ParameterizedTest
     @ValueSource(strings = {"127.0.0.1", "::1", "169.254.169.254", "fd00:ec2::254",
@@ -40,6 +45,8 @@ class ConnectAddressGuardTest {
 
         assertThat(connect.isDone()).isTrue();
         assertThat(connect.cause()).isInstanceOf(UnauthorizedException.class);
+        assertThat(registry.find(JwksUrlPolicy.BLOCKED_IP_METRIC).counters().stream()
+                .mapToDouble(Counter::count).sum()).isEqualTo(1.0);
         channel.finishAndReleaseAll();
     }
 
@@ -50,6 +57,9 @@ class ConnectAddressGuardTest {
         var connect = channel.connect(InetSocketAddress.createUnresolved("idp.example", 80));
 
         assertThat(connect.cause()).isInstanceOf(UnauthorizedException.class);
+        assertThat(registry.get(JwksUrlPolicy.BLOCKED_IP_METRIC)
+                .tag(JwksUrlPolicy.BLOCKED_RANGE_TAG, JwksUrlPolicy.UNRESOLVED).counter().count())
+                .isEqualTo(1.0);
         channel.finishAndReleaseAll();
     }
 

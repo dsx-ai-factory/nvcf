@@ -90,7 +90,7 @@ class JwkSetServiceTest {
         when(jwkCacheProperties.getRefreshAfterWrite()).thenReturn(Duration.ofNanos(1));
 
         JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents,
-                new JwksUrlPolicy(false, host -> new java.net.InetAddress[0]));
+                new JwksUrlPolicy(false));
 
         var jwkSet1 = new JWKSet(new RSAKeyGenerator(2048)
                 .keyUse(KeyUse.SIGNATURE)
@@ -136,7 +136,7 @@ class JwkSetServiceTest {
         when(jwkCacheProperties.getRefreshAfterWrite()).thenReturn(Duration.ofNanos(1));
 
         JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents,
-                new JwksUrlPolicy(false, host -> new java.net.InetAddress[0]));
+                new JwksUrlPolicy(false));
 
         var jwkSet1 = new JWKSet(new RSAKeyGenerator(2048)
                 .keyUse(KeyUse.SIGNATURE)

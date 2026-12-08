@@ -36,7 +36,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import org.springframework.web.reactive.function.client.WebClientRequestException;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 import reactor.netty.http.client.HttpClient;
 
 @Service
@@ -92,10 +91,10 @@ public class JwkSetService {
     }
 
     public Mono<JWKSet> loadJWKSet(String jwksUrl)  {
-        // Resolve and check the destination before every fetch. The web client does not follow
-        // redirects, so a 3xx response cannot send the request elsewhere.
+        // Check the URL before every fetch; the connect guard checks the address it resolves to.
+        // The web client does not follow redirects, so a 3xx response cannot send the request
+        // elsewhere.
         return Mono.fromRunnable(() -> jwksUrlPolicy.check(jwksUrl))
-                .subscribeOn(Schedulers.boundedElastic())
                 .then(fetchJWKSet(jwksUrl));
     }
 

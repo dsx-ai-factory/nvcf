@@ -27,10 +27,14 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.nimbusds.jose.jwk.JWKSet;
+import com.nvidia.ess.auth.AuthProperties;
+import com.nvidia.ess.auth.IssuerOriginPolicy;
 import com.nvidia.ess.auth.jwk.JwkCacheProperties;
 import com.nvidia.ess.auth.jwk.JwkSetService;
 import com.nvidia.ess.persistence.models.AuthorizationUdt;
@@ -42,7 +46,9 @@ import com.nvidia.ess.encryption.exceptions.KeyFetchError;
 import com.nvidia.ess.encryption.exceptions.MissingKeyException;
 import com.nvidia.ess.encryption.persistence.models.EncryptionKeyModel;
 import com.nvidia.ess.encryption.persistence.services.CrudEncryptionKeyService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -77,6 +83,7 @@ class ServiceWarmupTest {
 
     private final JwkCacheProperties jwkCacheProperties = new JwkCacheProperties();
     private final EncryptionProperties encryptionProperties = new EncryptionProperties();
+    private final AuthProperties authProperties = new AuthProperties();
 
     private ServiceWarmup serviceWarmup;
 
@@ -93,7 +100,8 @@ class ServiceWarmupTest {
 
         serviceWarmup =
                 spy(new ServiceWarmup(true, TEST_TIMEOUT_DURATION, jwkSetService, namespaceService,
-                        jwkCacheProperties, crudEncryptionKeyService, encryptionProperties));
+                        jwkCacheProperties, crudEncryptionKeyService, encryptionProperties,
+                        new IssuerOriginPolicy(authProperties, new SimpleMeterRegistry())));
         serviceWarmup.setSelf(serviceWarmup);
     }
 
@@ -274,6 +282,30 @@ class ServiceWarmupTest {
         // cannot match warmupError, pipeline test run does not log suppressed errors
         assertTrue(outputString.contains("warmup with 1 errors"));
         assertTrue(outputString.contains(format("%s warmup completed", serviceWarmup.getClass().getName())));
+    }
+
+    @Test
+    void jwksCacheWarmup_skipsStoredAuthorizationsWithDisallowedOrigins() {
+        authProperties.setAllowedIssuerOrigins(List.of("https://idp.example.com"));
+        var namespaceModel = mock(NamespaceModel.class);
+        when(namespaceModel.getOauthAuthorizations())
+                .thenReturn(Map.of("allowed", AuthorizationUdt.builder()
+                                .id("allowed")
+                                .issuer("https://idp.example.com")
+                                .jwksUrl("https://idp.example.com/.well-known/jwks.json")
+                                .build(),
+                        "disallowed", AuthorizationUdt.builder()
+                                .id("disallowed")
+                                .issuer("https://old-idp.example.org")
+                                .jwksUrl("https://old-idp.example.org/.well-known/jwks.json")
+                                .build()));
+        when(namespaceService.getNamespaces()).thenReturn(Flux.just(namespaceModel));
+        when(jwkSetService.getJwkSet(anyString())).thenReturn(Mono.just(mock(JWKSet.class)));
+
+        serviceWarmup.jwksCacheWarmup();
+
+        verify(jwkSetService).getJwkSet("https://idp.example.com/.well-known/jwks.json");
+        verify(jwkSetService, never()).getJwkSet("https://old-idp.example.org/.well-known/jwks.json");
     }
 
     @Test
