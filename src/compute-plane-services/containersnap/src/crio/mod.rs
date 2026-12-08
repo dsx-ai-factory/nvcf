@@ -217,7 +217,7 @@ pub async fn run(
 }
 
 /// Tell systemd we are ready (`Type=notify`), if it asked.
-fn sd_notify_ready() {
+pub(crate) fn sd_notify_ready() {
     let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
         return;
     };
@@ -430,7 +430,7 @@ async fn fetch_layer(ctx: &Ctx, chain: &str) -> Result<()> {
 }
 
 /// GET `/imageinfo/<stem>.json` from a peer that advertises the image.
-async fn fetch_imageinfo(peer: &PeerInfo, key: &str) -> Result<ImageInfo> {
+pub(crate) async fn fetch_imageinfo(peer: &PeerInfo, key: &str) -> Result<ImageInfo> {
     let url = format!(
         "http://{}:{}/imageinfo/{}.json",
         peer.addr,
@@ -579,7 +579,7 @@ fn build_layers(ctx: &Ctx, todo: Vec<build::Candidate>) -> Option<(BuildStop, us
 
 /// Write one `<stem>.imageinfo.json` per image key, and delete the ones for
 /// images that are gone.
-fn write_imageinfo(erofs_dir: &Path, images: &HashMap<String, ImageInfo>) -> Result<()> {
+pub(crate) fn write_imageinfo(erofs_dir: &Path, images: &HashMap<String, ImageInfo>) -> Result<()> {
     let wanted: HashSet<String> = images
         .keys()
         .map(|k| format!("{}.imageinfo.json", sanitize(k)))

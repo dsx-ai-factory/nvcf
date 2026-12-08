@@ -65,6 +65,30 @@ pub fn reference_from_path(path: &str) -> Option<String> {
     tag_ok.then(|| format!("{registry}/{repo}:{r}"))
 }
 
+/// The reference a manifest request names. CRI-O puts the registry in the
+/// path (mirror location `127.0.0.1:<port>/<registry>`); containerd sends
+/// the plain registry path with the upstream registry in the `ns` query
+/// parameter, as it does for every mirror (`remotes/docker/resolver.go`).
+pub fn reference_from_uri(path: &str, query: Option<&str>) -> Option<String> {
+    let ns = query.and_then(|q| {
+        q.split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == "ns")
+            .map(|(_, v)| {
+                urlencoding::decode(v)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default()
+            })
+    });
+    match ns {
+        Some(ns) if !ns.is_empty() && !ns.contains('/') => {
+            let rest = path.strip_prefix("/v2/")?;
+            reference_from_path(&format!("/v2/{ns}/{rest}"))
+        }
+        _ => reference_from_path(path),
+    }
+}
+
 /// Serve the trigger on `127.0.0.1:port`. `on_manifest` runs to completion
 /// (it bounds itself) before the 404 goes out.
 pub async fn serve<F, Fut>(port: u16, on_manifest: F) -> Result<()>
@@ -74,7 +98,7 @@ where
 {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    info!("crio: pull trigger listening on {}", addr);
+    info!("pull trigger listening on {}", addr);
     let on_manifest = Arc::new(on_manifest);
     loop {
         let (stream, _) = match listener.accept().await {
@@ -110,6 +134,7 @@ where
     Fut: Future<Output = ()>,
 {
     let path = req.uri().path();
+    let query = req.uri().query();
     let mut resp = Response::new(Empty::new());
     if path == "/v2/" || path == "/v2" {
         // The registry API version check every client starts with.
@@ -120,7 +145,7 @@ where
         return resp;
     }
     if matches!(*req.method(), Method::GET | Method::HEAD) {
-        if let Some(reference) = reference_from_path(path) {
+        if let Some(reference) = reference_from_uri(path, query) {
             on_manifest(reference).await;
         }
     }
@@ -169,6 +194,33 @@ mod tests {
         ] {
             assert!(reference_from_path(p).is_none(), "{p}");
         }
+    }
+
+    #[test]
+    fn parses_containerd_ns_query() {
+        assert_eq!(
+            reference_from_uri("/v2/library/nginx/manifests/1.27", Some("ns=docker.io")).as_deref(),
+            Some("docker.io/library/nginx:1.27")
+        );
+        let d = format!("sha256:{}", "b".repeat(64));
+        assert_eq!(
+            reference_from_uri(
+                &format!("/v2/nvidia/cuda/manifests/{d}"),
+                Some("x=1&ns=nvcr.io")
+            ),
+            Some(format!("nvcr.io/nvidia/cuda@{d}"))
+        );
+        assert_eq!(
+            reference_from_uri("/v2/test/cuda/manifests/orig", Some("ns=127.0.0.1%3A5000"))
+                .as_deref(),
+            Some("127.0.0.1:5000/test/cuda:orig")
+        );
+        // Without ns, the CRI-O form; a bad ns is ignored.
+        assert_eq!(
+            reference_from_uri("/v2/nvcr.io/nvidia/cuda/manifests/1", None).as_deref(),
+            Some("nvcr.io/nvidia/cuda:1")
+        );
+        assert!(reference_from_uri("/v2/x/manifests/1", Some("ns=a/b")).is_none());
     }
 
     #[tokio::test]

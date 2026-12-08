@@ -40,7 +40,7 @@ it.
 - Uses the [glossary](GLOSSARY.md)'s words with their meanings, and none of
   its retired words. A new term goes into the glossary in the same commit.
 - States only what the code in this directory does. Names the code behind a
-  claim by path and symbol (`src/snapshotter.rs` `wait_or_pull`), not by line
+  claim by path and symbol (`src/ctrd/inject.rs` `inject`), not by line
   number.
 - States a rule as the condition and the code that enforces it, and a limit
   as what is not done. Leaves out what is planned.

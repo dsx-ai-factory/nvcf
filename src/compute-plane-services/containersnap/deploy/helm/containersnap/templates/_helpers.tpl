@@ -51,17 +51,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{ printf "%s:%s" .Values.image.repository $tag }}
 {{- end -}}
 
-{{- /*
-  The watchdog container's image. Must be a different image from
-  `containersnap.image` to avoid the snapshotter-switch first-install race
-  kubelet pre-pulls the installer image under
-  the OLD snapshotter for the init container, the install swaps the
-  default snapshotter, and the watchdog then fails to extract under the
-  NEW snapshotter because containerd's content store has no uncompressed-
-  tar for that digest. Using a different (and tiny) image avoids the
-  whole race because the watchdog image is pulled fresh under the new
-  snapshotter, not re-extracted.
-*/}}
+{{- /* The watchdog container's image: anything that idles (values.yaml). */}}
 {{- define "containersnap.watchdogImage" -}}
 {{ printf "%s:%s" .Values.image.watchdog.repository .Values.image.watchdog.tag }}
 {{- end -}}

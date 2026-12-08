@@ -42,8 +42,11 @@ Third-party source in this tree
 -------------------------------
 
 proto/snapshots.proto
+proto/leases.proto
+proto/images.proto
 proto/types/mount.proto
-    containerd snapshots API and mount type
+proto/types/descriptor.proto
+    containerd snapshots, leases and images APIs, mount and descriptor types
     https://github.com/containerd/containerd
     Copyright The containerd Authors.
     License: Apache-2.0

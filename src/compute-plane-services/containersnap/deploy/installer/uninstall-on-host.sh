@@ -14,130 +14,80 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# uninstall-on-host.sh — runs INSIDE the installer DaemonSet's init
-# container in revert mode (CONTAINERSNAP_MODE=revert). Undoes what
-# install-on-host.sh did, without restarting or reloading containerd.
-# Idempotent: safe on a clean host, a half-installed one, or again after a
-# staged revert.
+# uninstall-on-host.sh — remove containersnapd from one containerd node,
+# leaving every image and container as it is. containerd is not restarted.
 #
-#   1. Undo the recorded containerd configuration edits
-#      (update_containerd_config.py --revert) and check the merged result.
-#   2. If the running containerd does not use containersnap (it never
-#      started with it, or has started since without it), finish now:
-#      containersnap-activate stops containersnapd, removes its files and,
-#      if containerd ran with containersnap, drops the cached images.
-#   3. Otherwise stage the revert: containersnapd keeps serving the running
-#      containerd, and containersnap-activate finishes the revert when
-#      containerd next starts (node reboot, upgrade).
+# Runs in the installer DaemonSet's init container in revert mode
+# (CONTAINERSNAP_MODE=revert), or on the node through deploy/uninstall.sh.
+# Idempotent: safe on a clean node and after a revert that stopped part way.
 #
-# /var/lib/containersnap is kept: containers started while containersnap was
-# the snapshotter have root filesystems built from it, and containerd keeps
-# its records of those snapshots. Emptying it would empty those containers'
-# filesystems, and a later install would fail to unpack images whose layers
-# containerd believes are there ("parent does not exist").
-# docs/operate/troubleshoot.md#coupled-wipe removes both sides together.
+#   1. Stop containersnapd, so it puts nothing back.
+#   2. `containersnapd --mode containerd-revert` with the unit's own
+#      arguments: takes the pull trigger out of every hosts.toml, then turns
+#      each injected layer into plain files in its containerd snapshot
+#      (copy, then unmount the erofs image). Containers keep running: their
+#      overlay mounts hold the layers they started with.
+#   3. Only when no injected layer remains: remove the unit and binaries.
+#      Otherwise start containersnapd again (it must put the layers back
+#      after a reboot) and fail, so the revert is retried.
 #
-# Required hostPath mounts: same as install-on-host.sh.
-# nsenter requires hostPID:true + privileged.
+# The data root is kept; nothing reads it after a revert. It is printed so
+# it can be removed by hand.
 
 set -euo pipefail
 
 log()  { echo "[containersnap-revert] $*"; }
-warn() { echo "[containersnap-revert] WARN: $*" >&2; }
+die()  { echo "[containersnap-revert] FATAL: $*" >&2; exit 1; }
 
-require() {
-    local what="$1"
-    if [ ! -e "$what" ]; then
-        echo "[containersnap-revert] FATAL: $what is not mounted; check DaemonSet hostPath volumes" >&2
-        exit 1
-    fi
-}
-require /host/usr/local/bin
-require /host/etc/systemd/system
-require /host/etc/containerd
-
-HOST_NS_FLAGS="--target 1 --mount --uts --ipc --net --pid"
-
-bin_host=/host/usr/local/bin/containersnapd
-unit_host=/host/etc/systemd/system/containersnapd.service
-edits_host=/host/etc/containerd/containersnap-edits.json
-drop_pending_host=/host/etc/containerd/containersnap-drop-pending
-revert_pending_host=/host/etc/containerd/containersnap-revert-pending
-activate_host=/host/usr/local/bin/containersnap-activate
-run_host=/host/run/containersnap
-
-# containerd_runs_containersnap CMD...: CMD lists containerd's plugins. True
-# unless it answered and the list has no containersnap plugin: when ctr
-# fails, containerd may still use containersnapd, so the revert is staged
-# rather than stopping it. ctr's whole answer is read before matching:
-# `ctr ... | grep -q` under pipefail also fails when ctr dies of SIGPIPE.
-# Tested by test/test_revert_check.sh.
-containerd_runs_containersnap() {
-    local plugins
-    plugins=$("$@" 2>/dev/null) || return 0
-    grep -E '[[:space:]]containersnap[[:space:]]' >/dev/null <<<"$plugins"
-}
-
-log "starting revert on $(hostname)"
-log "  containersnapd binary:   $([ -f $bin_host ] && echo present || echo absent)"
-log "  containersnapd unit:     $([ -f $unit_host ] && echo present || echo absent)"
-log "  edits record:            $([ -f $edits_host ] && echo present || echo absent)"
-log "  revert already staged:   $([ -e $revert_pending_host ] && echo yes || echo no)"
-
-# 1. Undo the containerd configuration edits, and check containerd's merged
-# configuration no longer names containersnap. A failed check leaves the node
-# as it was.
-log "[1/3] reverting the containerd configuration"
-python3 /opt/containersnap/update_containerd_config.py --root /host --revert
-if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
-        | python3 /opt/containersnap/update_containerd_config.py --check-dump - --want absent; then
-    echo "[containersnap-revert] FATAL: containerd's merged configuration still names containersnap" >&2
-    echo "[containersnap-revert]        (containerd config dump); fix it by hand, then re-run revert." >&2
-    exit 1
+H="${CONTAINERSNAP_HOST_ROOT-/host}"
+if [ "${CONTAINERSNAP_ON_HOST:-0}" = 1 ]; then
+    host() { "$@"; }
+else
+    host() { nsenter --target 1 --mount --uts --ipc --net --pid -- "$@"; }
 fi
 
-if [ ! -f "$bin_host" ] && [ ! -f "$unit_host" ] && [ ! -f "$activate_host" ]; then
-    log "containersnap is not installed on this node; nothing more to do"
-    rm -f "$drop_pending_host" "$revert_pending_host"
+bin_host="$H/usr/local/bin/containersnapd"
+unit_host="$H/etc/systemd/system/containersnapd.service"
+
+if host test -e /etc/containerd/containersnap-edits.json \
+        || host test -e /usr/local/bin/containersnap-activate; then
+    die "an earlier containersnap release (proxy snapshotter) is installed; revert it with that release:
+  docs/operate/containerd.md#from-an-earlier-release"
+fi
+if [ ! -f "$unit_host" ] && [ ! -f "$bin_host" ]; then
+    log "containersnapd is not installed; nothing to do"
     exit 0
 fi
+[ -f "$unit_host" ] || die "${bin_host#"$H"} is present without its unit; remove it by hand"
+[ -f "$bin_host" ] || die "${unit_host#"$H"} is present without its binary; remove it by hand"
 
-# 2./3. containerd keeps the snapshotter it started with. The marker tells
-# containersnap-activate what to finish, now or at containerd's next start.
-# A drop marker still present means containerd never ran with containersnap:
-# its cached images were never unpacked under it and are kept.
-if [ -e "$drop_pending_host" ] && [ ! -e "$revert_pending_host" ]; then
-    echo keep-images > "$revert_pending_host"
-else
-    [ -e "$revert_pending_host" ] || : > "$revert_pending_host"
+# revert_args UNIT: the unit's ExecStart arguments, in revert mode (tested
+# by test/test_revert_args.sh).
+revert_args() {
+    sed -n 's/^ExecStart=[^ ]*containersnapd //p' "$1" | head -1 \
+        | sed 's/--mode containerd\( \|$\)/--mode containerd-revert\1/'
+}
+args=$(revert_args "$unit_host")
+case " $args " in
+*" --mode containerd-revert "*) ;;
+*) die "no containerd-mode ExecStart in ${unit_host#"$H"}" ;;
+esac
+data_root=$(awk '{ for (i = 1; i < NF; i++) if ($i == "--data-root") { print $(i+1); exit } }' <<<"$args")
+
+log "[1/3] stopping containersnapd"
+host systemctl stop containersnapd
+
+log "[2/3] removing the pull trigger and turning injected layers into plain files"
+# shellcheck disable=SC2086 # the unit's arguments, split as systemd splits them
+if ! host /usr/local/bin/containersnapd $args; then
+    log "starting containersnapd again: it must keep restoring the remaining layers"
+    host systemctl start containersnapd || true
+    die "revert did not finish (above); run it again"
 fi
-rm -f "$drop_pending_host"
 
-if containerd_runs_containersnap nsenter $HOST_NS_FLAGS -- ctr plugins ls; then
-    log "[2/3] the running containerd uses containersnap; containerd is not restarted"
-    log "[3/3] revert staged: containersnapd keeps serving until containerd next starts"
-    log "      (node reboot or containerd upgrade), when containersnap-activate"
-    log "      stops it and removes its files"
-    exit 0
-fi
-
-log "[2/3] the running containerd does not use containersnap; finishing now"
-if [ -x "$activate_host" ]; then
-    nsenter $HOST_NS_FLAGS -- /usr/local/bin/containersnap-activate || true
-else
-    # An install from before containersnap-activate: do its part here.
-    nsenter $HOST_NS_FLAGS -- systemctl disable --now containersnapd >/dev/null 2>&1 || true
-    rm -f "$bin_host" /host/usr/local/bin/mkfs.erofs "$unit_host" \
-          /host/etc/systemd/system/multi-user.target.wants/containersnapd.service \
-          "$revert_pending_host"
-fi
-nsenter $HOST_NS_FLAGS -- systemctl daemon-reload || warn "systemctl daemon-reload failed"
-
-log "[3/3] emptying $run_host; keeping /var/lib/containersnap"
-[ -d "$run_host" ] && find "$run_host" -xdev -mindepth 1 -delete 2>/dev/null || true
-
-if [ -e "$revert_pending_host" ] || [ -f "$bin_host" ]; then
-    warn "revert did not finish: $(ls "$revert_pending_host" "$bin_host" 2>/dev/null | tr '\n' ' ')"
-    exit 1
-fi
-log "revert complete on $(hostname)"
+log "[3/3] removing containersnapd"
+host systemctl disable containersnapd >/dev/null 2>&1 || true
+rm -f "$unit_host" "$bin_host" "$H/usr/local/bin/mkfs.erofs"
+host systemctl daemon-reload
+log "revert complete; containerd was not restarted"
+log "the data root ${data_root:-/var/lib/containersnap} is no longer used and may be removed"

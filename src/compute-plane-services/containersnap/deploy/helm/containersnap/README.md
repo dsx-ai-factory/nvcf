@@ -7,28 +7,27 @@ a P2P container image distribution layer for GPU clusters.
 
 Installs a privileged DaemonSet on every node. The initContainer:
 
-1. Copies the `containersnapd` binary to `/usr/local/bin/` on the host.
-2. Writes `/etc/systemd/system/containersnapd.service`, and a
-   `containerd.service` drop-in that runs `containersnap-activate` each time
-   containerd starts.
-3. Starts `containersnapd` as a systemd service.
-4. Sets the containerd configuration (`[proxy_plugins.containersnap]`, the
-   CRI snapshotter, `unpack_config` for containerd 2.x) in the file whose
-   section containerd uses, and checks containerd's merged configuration.
+1. Checks containerd's running configuration (`containerd config dump`)
+   allows containersnapd: the CRI registry `config_path` is set and the
+   snapshotter is overlayfs. A node that does not qualify is left as it is,
+   and its init container fails with the reason.
+2. Copies `containersnapd` and `mkfs.erofs` to `/usr/local/bin/` on the host.
+3. Writes `/etc/systemd/system/containersnapd.service` and (re)starts it.
 
-It never restarts or reloads containerd. containersnap takes effect on a
-node when its containerd next starts (node reboot, containerd upgrade, new
-node); see
-[docs/operate/containerd.md](../../../docs/operate/containerd.md#when-it-takes-effect).
+containerd is never restarted, reloaded or reconfigured. containersnapd
+lists a pull trigger on 127.0.0.1 first in each `allowRefs` registry's
+`hosts.toml`, which containerd reads on every pull, and injects layers it
+gets from peers into containerd as overlayfs snapshots. It works from its
+first minute on the node; see
+[docs/operate/containerd.md](../../../docs/operate/containerd.md).
 
 This chart is for containerd. For CRI-O, see
 [docs/operate/crio.md](../../../docs/operate/crio.md).
 
-The actual `containersnapd` runs as a **host systemd service**, not as the
-DaemonSet pod's main process. This avoids the chicken-and-egg of "the
-snapshotter pod needs the snapshotter to schedule." The DaemonSet's
-main container is a thin watchdog so the DaemonSet stays Ready, and
-re-running the install is just `kubectl rollout restart`.
+`containersnapd` runs as a **host systemd service**, not as the DaemonSet
+pod's main process: at boot it must put the injected layers back before
+containerd starts. The DaemonSet's main container idles so the DaemonSet
+stays Ready, and re-running the install is `kubectl rollout restart`.
 
 ## Install
 
@@ -113,14 +112,15 @@ single seeder (N=2 clusters) BT is skipped in favor of HTTP.
 
 ## Tune the allow-list
 
-Only image refs matching one of these prefixes go through P2P. Default
-covers the public `docker.io/` and NVIDIA `nvcr.io/` registries:
+Only image refs matching one of these prefixes go through P2P, and each
+prefix's registry gets the pull trigger in its `hosts.toml`. Default covers
+the public `docker.io/` and NVIDIA `nvcr.io/` registries:
 
 ```yaml
 allowRefs: "docker.io/,nvcr.io/,my-private-registry.example.com/"
 ```
 
-System pods (pause, calico, etc.) always use `overlayfs` directly.
+Pulls from other registries are untouched.
 
 ## Verify
 
@@ -146,23 +146,20 @@ Grafana dashboard as a sidecar ConfigMap. See
 
 ## Uninstall
 
-`helm uninstall` alone removes the DaemonSet but leaves the host-side
-artifacts (containersnapd binary, systemd unit, containerd config edits).
-Revert the nodes first, then uninstall:
+`helm uninstall` alone removes the DaemonSet but leaves containersnapd
+running on the nodes. Revert the nodes first, then uninstall:
 
 ```bash
 helm upgrade containersnap ./deploy/helm/containersnap -n containersnap \
     --reuse-values --set mode=revert
-kubectl -n containersnap rollout status daemonset/containersnap --timeout=5m
+kubectl -n containersnap rollout status daemonset/containersnap --timeout=30m
 helm uninstall containersnap -n containersnap
 ```
 
-In revert mode the installer undoes the recorded containerd configuration
-edits; containerd is not restarted. Where the running containerd does not
-use containersnap, containersnapd and its files are removed at once; where
-it does, they stay until containerd next starts, when a containerd.service
-hook removes them. It
-keeps `/var/lib/containersnap`: containerd still has records of the
-snapshots in it. Images pulled through containersnap are pulled again under
-overlayfs. See
+In revert mode the installer stops containersnapd, takes the pull trigger
+out of the `hosts.toml` files, and copies every injected layer into plain
+files in its containerd snapshot; then it removes containersnapd. Images and
+running containers are kept, and containerd is not restarted. The copy
+needs disk: a node that would go under the free-space floor stops, keeps
+containersnapd, and its init container fails until it can finish. See
 [docs/operate/containerd.md](../../../docs/operate/containerd.md#remove-with-helm).

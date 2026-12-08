@@ -21,29 +21,22 @@
 mod cache;
 mod chainindex;
 mod crio;
+mod ctrd;
 pub mod discovery;
 mod disk_pressure;
 mod erofs;
 mod erofs_budget;
 mod integrity;
 mod loopdev;
-mod manifest;
 mod mesh;
 mod metrics;
-mod overlay;
 mod peerfetch;
-mod snapshotter;
-mod startup;
-mod state_marker;
 mod transfer;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use std::net::IpAddr;
 use std::path::PathBuf;
-use tokio::net::UnixListener;
-use tokio::signal;
-use tonic::transport::Server;
 use tracing::{error, info, warn};
 
 // `clippy::tabs_in_doc_comments` is from upstream containerd protobuf;
@@ -51,6 +44,16 @@ use tracing::{error, info, warn};
 #[allow(clippy::tabs_in_doc_comments)]
 pub mod proto {
     tonic::include_proto!("containerd.services.snapshots.v1");
+}
+
+#[allow(clippy::tabs_in_doc_comments)]
+pub mod proto_leases {
+    tonic::include_proto!("containerd.services.leases.v1");
+}
+
+#[allow(clippy::tabs_in_doc_comments)]
+pub mod proto_images {
+    tonic::include_proto!("containerd.services.images.v1");
 }
 
 #[allow(clippy::tabs_in_doc_comments)]
@@ -75,16 +78,43 @@ enum DbBackend {
     about = "P2P container snapshotter for GPU clusters"
 )]
 struct Args {
-    /// Runtime mode: "containerd" (gRPC snapshotter), "crio" (read-only
-    /// image store + pull trigger; see crio/mod.rs), or "crio-unpublish"
-    /// (one-shot, for rollback with containersnapd stopped: unpublish every
-    /// layer CRI-O does not use; exits 1 if any remain)
+    /// Runtime mode: "containerd" (injects erofs layers into the running
+    /// containerd; see ctrd/mod.rs), "containerd-revert" (one-shot, with
+    /// containersnapd stopped: remove the pull trigger and turn every
+    /// injected layer into plain files; exits 1 if any remain), "crio"
+    /// (read-only image store + pull trigger; see crio/mod.rs), or
+    /// "crio-unpublish" (one-shot, for rollback with containersnapd stopped:
+    /// unpublish every layer CRI-O does not use; exits 1 if any remain)
     #[arg(long, default_value = "containerd")]
     mode: String,
 
-    /// Unix socket address for containerd proxy plugin (containerd mode only)
-    #[arg(long, default_value = "/run/containersnap/snapshotter.sock")]
-    address: PathBuf,
+    /// containerd mode: containerd's API socket
+    #[arg(long, default_value = "/run/containerd/containerd.sock")]
+    containerd_socket: PathBuf,
+
+    /// containerd mode: containerd's root directory (its content store is
+    /// read for manifests and configs)
+    #[arg(long, default_value = "/var/lib/containerd")]
+    containerd_root: PathBuf,
+
+    /// containerd mode: the CRI plugin's namespace
+    #[arg(long, default_value = "k8s.io")]
+    containerd_namespace: String,
+
+    /// containerd mode: the CRI plugin's snapshotter; layers are injected
+    /// into it
+    #[arg(long, default_value = "overlayfs")]
+    containerd_snapshotter: String,
+
+    /// containerd mode: the CRI registry `config_path` (one directory, or a
+    /// `:`-separated list, as in containerd's configuration), where the
+    /// pull trigger is listed in each registry's hosts.toml
+    #[arg(long, default_value = "/etc/containerd/certs.d")]
+    containerd_config_path: String,
+
+    /// containerd mode: port of the pull trigger on 127.0.0.1
+    #[arg(long, default_value_t = 19891)]
+    containerd_trigger_port: u16,
 
     /// crio mode: our read-only image store, as listed in CRI-O's
     /// storage.conf `additionalimagestores`
@@ -104,22 +134,15 @@ struct Args {
     #[arg(long, default_value = "/var/lib/containers/storage")]
     crio_storage: PathBuf,
 
-    /// crio mode: how long a pull may wait for peer downloads before CRI-O
-    /// is let through to the registry
-    #[arg(long, default_value_t = 300)]
-    crio_fetch_timeout_secs: u64,
+    /// How long a pull may wait for peer downloads before the runtime is
+    /// let through to the registry. Keep it under containerd's
+    /// image_pull_progress_timeout (5 min by default).
+    #[arg(long, alias = "crio-fetch-timeout-secs", default_value_t = 240)]
+    fetch_timeout_secs: u64,
 
-    /// Overlay root directory (separate from containerd's overlayfs)
-    #[arg(long, default_value = "/var/lib/containersnap/overlay")]
-    overlay_root: PathBuf,
-
-    /// Data root directory (erofs images, chain-index)
+    /// Data root directory (erofs images, records)
     #[arg(long, default_value = "/var/lib/containersnap")]
     data_root: PathBuf,
-
-    /// Snapshotter name (must match containerd config)
-    #[arg(long, default_value = "containersnap")]
-    name: String,
 
     /// Static peer IP (simple mode, no registry needed)
     #[arg(long)]
@@ -194,14 +217,9 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     erofs_cache_cap_bytes: u64,
 
-    /// Disk-pressure circuit-breaker threshold: minimum free bytes on
-    /// the filesystem hosting `--overlay-root`. When the filesystem
-    /// drops below this floor, new `Prepare` ops are refused with
-    /// `ResourceExhausted` rather than risking a half-committed
-    /// snapshot that produces cross-store metadata drift.
-    /// No erofs image is built that would leave less free (CRI-O mode:
-    /// on the filesystem hosting `--data-root`, where peer downloads
-    /// stop at it too). Default: 1 GiB.
+    /// Free-space floor, in bytes, on the filesystem hosting
+    /// `--data-root`: no erofs image is built and no peer download starts
+    /// that would leave less free. Default: 1 GiB.
     #[arg(long, default_value_t = 1024 * 1024 * 1024)]
     disk_min_free_bytes: u64,
 
@@ -224,8 +242,15 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     match args.mode.as_str() {
-        "containerd" => {}
-        "crio" => return run_crio_mode(args).await,
+        "containerd" => run_ctrd_mode(args).await,
+        "containerd-revert" => {
+            let remaining = ctrd::revert(&ctrd_config(&args))?;
+            if remaining > 0 {
+                anyhow::bail!("{remaining} injected layer(s) remain");
+            }
+            Ok(())
+        }
+        "crio" => run_crio_mode(args).await,
         "crio-unpublish" => {
             let remaining = crio::unpublish_unused(
                 &args.crio_storage,
@@ -235,405 +260,82 @@ async fn main() -> Result<()> {
             if remaining > 0 {
                 anyhow::bail!("{remaining} published layer(s) are still in use");
             }
-            return Ok(());
+            Ok(())
         }
         other => anyhow::bail!(
-            "unknown mode: {} (use 'containerd', 'crio' or 'crio-unpublish')",
+            "unknown mode: {} (use 'containerd', 'containerd-revert', 'crio' or 'crio-unpublish')",
             other
         ),
     }
-    info!("containersnapd starting (mode={})", args.mode);
-    info!("  overlay-root: {}", args.overlay_root.display());
-    info!("  data-root:    {}", args.data_root.display());
-    info!("  address:      {}", args.address.display());
-    info!("  http-port:    {}", args.http_port);
-    info!("  allow-refs:   {}", args.allow_refs);
-    if args.erofs_cache_cap_bytes > 0 {
-        info!(
-            "  erofs cap:    {} MB ({} bytes)",
-            args.erofs_cache_cap_bytes / 1_000_000,
-            args.erofs_cache_cap_bytes
-        );
-    } else {
-        info!("  erofs cap:    unlimited (--erofs-cache-cap-bytes=0)");
+}
+
+fn ctrd_config(args: &Args) -> ctrd::Config {
+    ctrd::Config {
+        socket: args.containerd_socket.clone(),
+        namespace: args.containerd_namespace.clone(),
+        snapshotter: args.containerd_snapshotter.clone(),
+        content_root: args
+            .containerd_root
+            .join("io.containerd.content.v1.content"),
+        hosts_roots: ctrd::hosts::roots(&args.containerd_config_path),
+        mnt_root: PathBuf::from("/run/containersnap/layers"),
+        registries: ctrd::hosts::registries(&args.allow_refs),
+        allow_refs: args
+            .allow_refs
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(String::from)
+            .collect(),
+        work: args.data_root.join("containerd"),
+        trigger_port: args.containerd_trigger_port,
+        fetch_timeout: std::time::Duration::from_secs(args.fetch_timeout_secs),
+        bt_port: args.bt_port,
+        erofs_cache_cap_bytes: args.erofs_cache_cap_bytes,
+        disk_floor: disk_pressure::DiskPressureConfig {
+            min_free_bytes: args.disk_min_free_bytes,
+            min_free_pct: args.disk_min_free_pct,
+        },
     }
-    if let Some(ref peer) = args.peer {
-        info!("  peer:         {}", peer);
-    }
+}
 
-    // Ensure directories exist.
-    std::fs::create_dir_all(&args.overlay_root)?;
-    std::fs::create_dir_all(&args.data_root)?;
-
-    // Create the overlay delegate (manages boltdb + snapshot dirs).
-    // Open this first so startup cleanup can ask it which erofs mounts
-    // are still valid (i.e. backing committed snapshots) and preserve
-    // them. Without that, every restart would unmount perfectly good
-    // P2P-adopted chains and we'd silently lose their content.
-    let overlay = overlay::Overlay::open(&args.overlay_root)?;
-
-    // Build the set of mountpoints the redb still wants live: every
-    // committed snapshot's `snapshots/<id>/fs` path. The startup
-    // cleanup preserves any erofs mount in this set.
-    let live_mountpoints: std::collections::HashSet<String> = overlay
-        .live_committed_fs_paths()
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-
-    // Startup cleanup: clean socket + unmount only orphan erofs mounts.
-    let preserved_mounts = startup::cleanup(&args.address, &args.data_root, &live_mountpoints)?;
-
-    // Process-wide metrics. Created early so startup self-heal counts
-    // can be folded in.
-    let metrics = metrics::Metrics::new();
-
-    // Self-heal at startup: remove orphan redb entries / snapshot dirs / erofs
-    // files. Grace window of 0 because nothing is in flight before the gRPC
-    // server is up.
-    let startup_report = overlay.reconcile_with_grace(std::time::Duration::ZERO)?;
-    if startup_report.total() > 0 {
-        info!(
-            "startup self-heal: removed {} orphan redb entries, {} snapshot dirs, {} erofs files",
-            startup_report.orphan_redb_entries_removed,
-            startup_report.orphan_filesystem_dirs_removed,
-            startup_report.orphan_erofs_files_removed
-        );
-        metrics.add_reconcile_heals(startup_report.total() as u64);
-        metrics.record_drift(
-            startup_report.orphan_redb_entries_removed as u64,
-            startup_report.orphan_filesystem_dirs_removed as u64,
-            startup_report.orphan_erofs_files_removed as u64,
-        );
-    }
-
-    // Startup self-fence. Before we bind the gRPC socket
-    // and start accepting Prepare RPCs, compare the persistent state
-    // marker at /var/lib/containersnap/.state-marker.json against the
-    // current redb. Path drift (--data-root changed silently while
-    // new path's redb is empty) and count drift (redb wiped out of
-    // band) both raise the fence. Existing in-kernel erofs mounts
-    // continue to serve their containers; only NEW Prepare RPCs are
-    // refused with FailedPrecondition until the operator sets
-    // CONTAINERSNAP_ACK_DRIFT=1 and restarts. See state_marker.rs.
-    let marker_path = state_marker::marker_path_from_env();
-    let drift_check = match state_marker::read_marker(&marker_path) {
-        Ok(opt) => {
-            let count = overlay.snapshot_count().unwrap_or(0);
-            state_marker::classify_drift(opt.as_ref(), &args.data_root, count)
-        }
-        Err(e) => {
-            // Corrupt marker — log loudly but treat as no-prior-marker
-            // so a partially-written file from a crashed containersnapd
-            // doesn't permanently fence the node. Operator can `rm`
-            // the marker to clear; we'll refresh on next Commit.
-            warn!(
-                "startup state-marker read failed: {} — proceeding as if absent",
-                e
-            );
-            state_marker::DriftCheck::NoPriorMarker
-        }
-    };
-    state_marker::log_drift(&drift_check, &marker_path);
-    let drift_acked = state_marker::ack_drift_from_env();
-    let drift_fence_raised = drift_check.is_drift() && !drift_acked;
-    if drift_check.is_drift() {
-        metrics.inc_startup_drift_detected();
-        if drift_acked {
-            info!(
-                "startup drift detected but CONTAINERSNAP_ACK_DRIFT set — proceeding and refreshing marker"
-            );
-        }
-    }
-    // Refresh the marker to reflect the path we're ACTUALLY using
-    // now. Either we're consistent (refresh keeps it current) or
-    // operator acknowledged the drift (refresh records the new
-    // post-ack state). When the fence is raised without ack we DO
-    // NOT refresh — the marker stays pointing at the old data_root
-    // so a subsequent boot still sees the drift until an operator
-    // acts.
-    if !drift_fence_raised {
-        let count = overlay.snapshot_count().unwrap_or(0);
-        if let Err(e) = state_marker::refresh_marker(&marker_path, &args.data_root, count) {
-            warn!("state marker refresh failed: {} (non-fatal)", e);
-        }
-    }
-
-    // Empty-fs prune: catch the corruption pattern where a Committed
-    // snapshot exists in redb but its fs/ on disk is empty. Caused by
-    // pre-fix builds that allowed empty-fs commits, or by external
-    // tools / backups / botched manual cleanups. Without this scan,
-    // every Prepare that selects one of these as a parent fails the
-    // verify_layer_fs gate forever, with no operator-free recovery.
-    match overlay.prune_empty_committed_snapshots() {
-        Ok((scanned, pruned)) if pruned > 0 => {
-            info!(
-                "startup empty-fs prune: scanned {} committed snapshots, removed {}",
-                scanned, pruned
-            );
-            metrics.add_reconcile_heals(pruned as u64);
-        }
-        Ok(_) => {}
-        Err(e) => warn!("startup empty-fs prune skipped: {}", e),
-    }
-
-    // Build chain-index from overlay metadata.
-    let chain_index = chainindex::ChainIndex::new(args.overlay_root.clone());
-    chain_index.rebuild(&overlay)?;
-
-    // Parse allow-refs.
-    let allow_refs: Vec<String> = args
-        .allow_refs
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let (discovery, my_advertise_addr) = build_discovery(&args, &metrics).await?;
-
-    // Process-wide LRU tracker for erofs cache eviction.
-    let erofs_cache = cache::ErofsCache::new();
-
-    // Create the snapshotter service.
-    let disk_pressure_cfg = disk_pressure::DiskPressureConfig {
-        min_free_bytes: args.disk_min_free_bytes,
-        min_free_pct: args.disk_min_free_pct,
-    };
+/// containerd mode: a client of the running containerd; see ctrd/mod.rs.
+async fn run_ctrd_mode(args: Args) -> Result<()> {
+    let cfg = ctrd_config(&args);
+    info!("containersnapd starting (mode=containerd)");
     info!(
-        "  disk floor:   {} bytes OR {:.1}% free",
-        disk_pressure_cfg.min_free_bytes,
-        disk_pressure_cfg.min_free_pct * 100.0
+        "  containerd:   {} (namespace {}, snapshotter {})",
+        cfg.socket.display(),
+        cfg.namespace,
+        cfg.snapshotter
     );
-    let snapshotter = snapshotter::NvSnapshotter::new(
-        overlay.clone(),
-        chain_index.clone(),
-        discovery.clone(),
-        allow_refs,
-        args.overlay_root.clone(),
-        args.data_root.clone(),
-        args.http_port,
-        args.bt_port,
-        metrics.clone(),
-        erofs_cache.clone(),
-        disk_pressure_cfg,
+    info!("  config_path:  {}", args.containerd_config_path);
+    info!("  registries:   {}", cfg.registries.join(", "));
+    info!("  trigger-port: {}", cfg.trigger_port);
+    info!("  work dir:     {}", cfg.work.display());
+    info!("  http-port:    {}", args.http_port);
+    info!(
+        "  disk floor:   {} bytes and {:.1}% free; erofs cap {} bytes (0: none)",
+        args.disk_min_free_bytes,
+        args.disk_min_free_pct * 100.0,
+        args.erofs_cache_cap_bytes
     );
+    std::fs::create_dir_all(&cfg.work)?;
+    let booted = ctrd::boot(&cfg)?;
 
-    // Raise the startup self-fence on the snapshotter if state-marker
-    // drift was detected and not operator-acknowledged. Existing erofs
-    // mounts (restored above) keep serving — only NEW Prepare RPCs
-    // hit the fence. The snapshotter stays bound to gRPC so /metrics
-    // and other RPCs continue working; this gives operators visibility
-    // into the degraded state without taking the node fully offline.
-    if drift_fence_raised {
-        snapshotter.raise_drift_fence();
-        warn!(
-            "containersnapd starting in DEGRADED mode: drift fence raised, \
-             new Prepare RPCs will return FailedPrecondition. \
-             Operator must reconcile and set CONTAINERSNAP_ACK_DRIFT=1 to clear."
-        );
-    }
-
-    // Re-register the erofs mounts we preserved across the restart.
-    // Without this, Remove() for a P2P-adopted chain wouldn't unmount
-    // the kernel-side erofs and the cache eviction logic wouldn't
-    // protect the file from being deleted out from under a live mount.
-    let restored = snapshotter.restore_erofs_mounts(preserved_mounts);
-    if restored > 0 {
-        info!("restored {} erofs mounts across restart", restored);
-    }
-
+    let metrics = metrics::Metrics::new();
+    let (discovery, my_advertise_addr) = build_discovery(&args, &metrics).await?;
+    let erofs_cache = cache::ErofsCache::new();
+    let chain_index = chainindex::ChainIndex::new(cfg.work.clone());
     spawn_peer_servers(
         &args,
-        args.overlay_root.clone(),
+        cfg.work.clone(),
         &chain_index,
-        Some(overlay.clone()),
         &metrics,
         &erofs_cache,
         my_advertise_addr,
     );
-
-    run_containerd_mode(args, chain_index, snapshotter, discovery).await
-}
-
-async fn run_containerd_mode(
-    args: Args,
-    chain_index: chainindex::ChainIndex,
-    snapshotter: snapshotter::NvSnapshotter,
-    discovery: std::sync::Arc<dyn discovery::Discovery>,
-) -> Result<()> {
-    // Background builder: wakes on Commit or every 30s.
-    let bg_chain_index = chain_index.clone();
-    let bg_snapshotter = snapshotter.clone();
-    let bg_data_root = args.data_root.clone();
-    let bg_erofs_dir = args.overlay_root.join("erofs");
-    let bg_cap_bytes = args.erofs_cache_cap_bytes;
-    let bg_limits = erofs_budget::Limits {
-        floor: disk_pressure::DiskPressureConfig {
-            min_free_bytes: args.disk_min_free_bytes,
-            min_free_pct: args.disk_min_free_pct,
-        },
-        cap: args.erofs_cache_cap_bytes,
-    };
-    let advertiser = discovery::Advertiser::spawn(discovery.clone());
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        let mut tick = 0u64;
-        // Layer sizes, counted once per chain (a committed snapshot does
-        // not change), and what stopped the last pass, to log changes only.
-        let mut sizes: std::collections::HashMap<String, u64> = Default::default();
-        let mut last_stop: Option<metrics::BuildStop> = None;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {},
-                _ = bg_snapshotter.build_notify().notified() => {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                },
-            }
-            if let Err(e) = bg_chain_index.rebuild(bg_snapshotter.overlay()) {
-                error!("chain-index rebuild: {}", e);
-            }
-            // Build erofs images for committed layers that have none, each
-            // only if it fits above the free-space floor and under the cap
-            // (crate::erofs_budget). mkfs.erofs blocks
-            // for tens of seconds on multi-GB layers, so this runs on
-            // tokio's blocking pool, not a runtime thread.
-            let blk_index = bg_chain_index.clone();
-            let blk_metrics = bg_snapshotter.metrics().clone();
-            let blk_cache = bg_snapshotter.erofs_cache().clone();
-            let blk_dir = bg_erofs_dir.clone();
-            let blk_limits = bg_limits.clone();
-            let mut blk_sizes = std::mem::take(&mut sizes);
-            let pass = tokio::task::spawn_blocking(move || {
-                let todo = blk_index.build_candidates(&mut blk_sizes);
-                let pass = erofs_budget::build_within(
-                    &blk_dir,
-                    todo,
-                    &blk_limits,
-                    &blk_metrics,
-                    &blk_cache,
-                );
-                (pass, blk_sizes)
-            })
-            .await;
-            if let Ok((pass, s)) = pass {
-                sizes = s;
-                let now = pass.skipped.map(|(s, _)| s);
-                if now != last_stop {
-                    match pass.skipped {
-                        Some((s, n)) => warn!(
-                            "{} layer(s) wait for an erofs image: {}",
-                            n,
-                            match s {
-                                metrics::BuildStop::DiskFloor =>
-                                    "the disk is at its free-space floor",
-                                metrics::BuildStop::Cap => "the erofs cache is at its cap",
-                            }
-                        ),
-                        None => info!("every committed layer has an erofs image"),
-                    }
-                    last_stop = now;
-                }
-            }
-
-            // Advertise every chain we can serve (those with an erofs image
-            // on disk). The advertiser re-sends the set on its own schedule,
-            // so a long build pass does not let it lapse.
-            advertiser.set(
-                bg_chain_index
-                    .list_chains()
-                    .into_iter()
-                    .filter(|c| c.erofs)
-                    .map(|c| c.id)
-                    .collect(),
-            );
-
-            startup::check_mount_health(&bg_data_root);
-
-            // Enforce erofs disk cap (LRU eviction). Cheap when under cap;
-            // we walk the dir at most once per tick. Skipped when cap is 0.
-            if bg_cap_bytes > 0 {
-                let mounted = bg_snapshotter.mounted_erofs_paths();
-                let evicted =
-                    bg_snapshotter
-                        .erofs_cache()
-                        .enforce_cap(&bg_erofs_dir, bg_cap_bytes, &mounted);
-                if evicted > 0 {
-                    info!(
-                        "erofs cache: evicted {} files to stay under {} MB cap",
-                        evicted,
-                        bg_cap_bytes / 1_000_000
-                    );
-                    bg_snapshotter.metrics().add_erofs_evictions(evicted as u64);
-                }
-            }
-
-            // Self-heal every other tick (~60s). Grace window of 60s avoids
-            // racing with in-flight Prepare/Commit operations whose dir
-            // creation and redb write happen ms apart.
-            tick = tick.wrapping_add(1);
-            if tick.is_multiple_of(2) {
-                let grace = std::time::Duration::from_secs(60);
-                match bg_snapshotter.overlay().reconcile_with_grace(grace) {
-                    Ok(r) if r.total() > 0 => {
-                        info!(
-                            "background self-heal: removed {} orphan redb entries, {} snapshot dirs, {} erofs files",
-                            r.orphan_redb_entries_removed,
-                            r.orphan_filesystem_dirs_removed,
-                            r.orphan_erofs_files_removed
-                        );
-                        bg_snapshotter
-                            .metrics()
-                            .add_reconcile_heals(r.total() as u64);
-                        bg_snapshotter.metrics().record_drift(
-                            r.orphan_redb_entries_removed as u64,
-                            r.orphan_filesystem_dirs_removed as u64,
-                            r.orphan_erofs_files_removed as u64,
-                        );
-                    }
-                    Err(e) => error!("reconcile failed: {}", e),
-                    _ => {}
-                }
-            }
-
-            // Refresh the state marker. Cheap — one redb
-            // read tx for the count + one atomic file write. Skipped
-            // when the drift fence is raised so a degraded node
-            // doesn't overwrite the marker that's still pointing at
-            // the divergent state an operator needs to reconcile.
-            if !bg_snapshotter.is_drift_fenced() {
-                if let Ok(count) = bg_snapshotter.overlay().snapshot_count() {
-                    let marker_path = state_marker::marker_path_from_env();
-                    if let Err(e) = state_marker::refresh_marker(&marker_path, &bg_data_root, count)
-                    {
-                        warn!("background marker refresh failed: {} (non-fatal)", e);
-                    }
-                }
-            }
-        }
-    });
-
-    // gRPC server on Unix socket.
-    if let Some(parent) = args.address.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let uds = UnixListener::bind(&args.address)?;
-    info!("gRPC listening on {}", args.address.display());
-
-    let svc = proto::snapshots_server::SnapshotsServer::new(snapshotter);
-
-    Server::builder()
-        .add_service(svc)
-        .serve_with_incoming_shutdown(
-            tokio_stream::wrappers::UnixListenerStream::new(uds),
-            async {
-                signal::ctrl_c().await.ok();
-                info!("shutting down");
-            },
-        )
-        .await?;
-
-    Ok(())
+    ctrd::run(cfg, booted, chain_index, discovery, metrics, erofs_cache).await
 }
 
 /// CRI-O mode: no snapshot database and none of containerd mode's startup
@@ -665,7 +367,6 @@ async fn run_crio_mode(args: Args) -> Result<()> {
         &args,
         work.clone(),
         &chain_index,
-        None,
         &metrics,
         &erofs_cache,
         my_advertise_addr,
@@ -677,7 +378,7 @@ async fn run_crio_mode(args: Args) -> Result<()> {
             work,
             trigger_port: args.crio_trigger_port,
             crio_socket: args.crio_socket.clone(),
-            fetch_timeout: std::time::Duration::from_secs(args.crio_fetch_timeout_secs),
+            fetch_timeout: std::time::Duration::from_secs(args.fetch_timeout_secs),
             bt_port: args.bt_port,
             erofs_cache_cap_bytes: args.erofs_cache_cap_bytes,
             disk_floor: disk_pressure::DiskPressureConfig {
@@ -707,24 +408,19 @@ async fn build_discovery(
         .unwrap_or_else(detect_local_ip);
 
     // Helper: a failure to reach the configured discovery backend at
-    // startup MUST NOT take containersnapd down. Without this fallback, an
-    // etcd outage cascades catastrophically: containersnapd
-    // crashes -> systemd respawns -> gRPC socket never appears ->
-    // containerd's CRI hangs every CreateContainer call against this
-    // node -> ALL pod creates fail, including the containersnap-installer
-    // pod we'd use to push a fix. We instead log loudly and degrade
-    // to `NoPeer` for the lifetime of this process. The cluster
-    // loses P2P optimization but containersnap keeps serving as a
-    // correct overlayfs pass-through. Operator restarts containersnapd
-    // once discovery recovers.
+    // startup MUST NOT take containersnapd down: it would crash-loop and
+    // stop restoring injected layers and serving peers. We log loudly and
+    // degrade to `NoPeer` for the lifetime of this process: pulls still
+    // work (from local erofs images, or from the registry), only P2P is
+    // lost. Operator restarts containersnapd once discovery recovers.
     fn fallback_to_nopeer(
         backend: &str,
         e: anyhow::Error,
     ) -> std::sync::Arc<dyn discovery::Discovery> {
         warn!(
             "discovery backend `{}` failed to initialize: {}. \
-             Continuing in degraded mode (NoPeer — no P2P, plain overlayfs \
-             pass-through). Restart containersnapd once discovery is reachable.",
+             Continuing in degraded mode (NoPeer: no P2P; pulls fall \
+             back to the registry). Restart containersnapd once discovery is reachable.",
             backend, e,
         );
         std::sync::Arc::new(discovery::NoPeer)
@@ -956,7 +652,6 @@ fn spawn_peer_servers(
     args: &Args,
     root: PathBuf,
     chain_index: &chainindex::ChainIndex,
-    overlay: Option<std::sync::Arc<overlay::Overlay>>,
     metrics: &std::sync::Arc<metrics::Metrics>,
     erofs_cache: &std::sync::Arc<cache::ErofsCache>,
     my_advertise_addr: IpAddr,
@@ -965,8 +660,7 @@ fn spawn_peer_servers(
     // Runs in both containerd and CRI-O modes — serves erofs images to peers.
     let http_chain_index = chain_index.clone();
     let bt_erofs_dir = root.join("erofs");
-    let http_overlay_root = root;
-    let http_overlay = overlay;
+    let http_root = root;
     let http_metrics = metrics.clone();
     let http_cache = erofs_cache.clone();
     let http_port = args.http_port;
@@ -985,9 +679,8 @@ fn spawn_peer_servers(
     tokio::spawn(async move {
         if let Err(e) = transfer::serve_http(
             http_port,
-            http_overlay_root,
+            http_root,
             http_chain_index,
-            http_overlay,
             http_metrics,
             http_cache,
             http_bt_cache,

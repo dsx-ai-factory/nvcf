@@ -440,7 +440,7 @@ fn make_private_mount(dir: &Path) -> Result<()> {
 
 /// Mount an erofs image read-only at `target` through a loop device
 /// (file-backed erofs needs kernel ≥ 6.5 with the legacy mount API).
-fn mount_erofs(image: &Path, target: &Path) -> Result<()> {
+pub(crate) fn mount_erofs(image: &Path, target: &Path) -> Result<()> {
     let dev = LoopDevice::attach(image)?;
     let mounted = mount(
         Some(dev.path.as_path()),

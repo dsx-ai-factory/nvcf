@@ -2,11 +2,11 @@ containersnap has been installed.
 
 The installer DaemonSet is rolling out across your cluster. On each
 node, the initContainer is:
-  1. Copying containersnapd to /usr/local/bin/
-  2. Writing /etc/systemd/system/containersnapd.service
-  3. Setting the containerd configuration and checking containerd's merge of it
-  4. Restarting containerd to pick up the proxy plugin
-  5. Starting containersnapd as a host systemd service
+  1. Checking containerd's configuration allows containersnapd
+     (CRI registry config_path set, overlayfs snapshotter)
+  2. Copying containersnapd and mkfs.erofs to /usr/local/bin/
+  3. Writing /etc/systemd/system/containersnapd.service and starting it
+containerd is not restarted, reloaded or reconfigured.
 
 Watch the rollout:
   kubectl -n {{ .Release.Namespace }} rollout status daemonset/{{ include "containersnap.fullname" . }}
@@ -16,7 +16,7 @@ Verify on a node (replace <node>):
 
 Or via SSH:
   systemctl is-active containersnapd
-  ctr plugins ls | grep containersnap
+  grep -l 'containersnap: begin' /etc/containerd/certs.d/*/hosts.toml
 
 Metrics + health (port {{ .Values.httpPort }} on each node's host network):
   curl http://<node>:{{ .Values.httpPort }}/healthz
@@ -42,20 +42,15 @@ Uninstall (the proper way — runs revert on each node before tearing down):
   helm upgrade {{ .Release.Name }} -n {{ .Release.Namespace }} . \
       --reuse-values --set mode=revert
   kubectl -n {{ .Release.Namespace }} rollout status \
-      daemonset/{{ include "containersnap.fullname" . }} --timeout=5m
+      daemonset/{{ include "containersnap.fullname" . }} --timeout=30m
   # Verify the revert ran on every node by spot-checking logs:
   kubectl -n {{ .Release.Namespace }} logs \
       -l app.kubernetes.io/name=containersnap --container install --tail=5
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 
-The revert init container is idempotent. It undoes the containerd
-configuration edits the install recorded and checks containerd's merged
-configuration no longer names containersnap (and stops there if it does).
-It never restarts containerd: where the running containerd does not use
-containersnap, it removes containersnapd at once; where it does,
-containersnapd keeps serving until containerd next starts (node reboot,
-upgrade), when a containerd.service hook removes it.
-
-Reinstalling on a node where a previous install was abandoned mid-way
-is now detected and refused with a clear diagnostic. See
-docs/operate/troubleshoot.md for the failure modes.
+The revert is idempotent and keeps images and running containers: it
+stops containersnapd, takes the pull trigger out of the hosts.toml files,
+copies each injected layer into plain files in its containerd snapshot,
+then removes containersnapd. containerd is not restarted. A node that
+cannot finish (disk floor, a missing erofs image) keeps containersnapd and
+its init container fails; see docs/operate/containerd.md.

@@ -13,8 +13,8 @@ request. Words are used as the [glossary](GLOSSARY.md) defines them.
 
 - [1. What containersnap does](#1-what-containersnap-does)
 - [2. containerd mode](#2-containerd-mode)
-  - [Prepare](#prepare)
-  - [Wait-or-pull](#wait-or-pull)
+  - [Pull trigger](#pull-trigger)
+  - [Inject](#inject)
 - [3. CRI-O mode](#3-cri-o-mode)
   - [When it takes effect](#when-it-takes-effect)
 - [4. erofs images](#4-erofs-images)
@@ -23,7 +23,7 @@ request. Words are used as the [glossary](GLOSSARY.md) defines them.
   - [Mesh](#mesh)
   - [etcd](#etcd)
 - [7. State](#7-state)
-- [8. Self-heal and the startup self-fence](#8-self-heal-and-the-startup-self-fence)
+- [8. Reboot, image removal and revert](#8-reboot-image-removal-and-revert)
 - [9. What containersnap needs from containerd](#9-what-containersnap-needs-from-containerd)
 - [10. Copies on the data path](#10-copies-on-the-data-path)
 - [11. Trust](#11-trust)
@@ -50,96 +50,78 @@ either runtime:
 
 | Runtime | How containersnapd plugs in | Install restarts the runtime |
 |---|---|---|
-| containerd | A proxy snapshotter (§2) | No: takes effect when containerd next starts |
+| containerd | A containerd client: injects layers from peers as committed overlayfs snapshots, when a pull trigger listed first in the registry's `hosts.toml` is asked (§2) | No: takes effect at once |
 | CRI-O | A read-only containers/storage store plus a registry mirror used as a pull trigger (§3) | No: takes effect when CRI-O next starts |
 
 ![containersnap with containerd](figures/containersnap-containerd.svg)
 
 ## 2. containerd mode
 
-containerd calls containersnapd's Snapshots gRPC service (`proto/snapshots.proto`)
-on `/run/containersnap/snapshotter.sock` for every snapshot of an image
-pulled with the `containersnap` snapshotter. containersnapd keeps its own
-snapshot tree in redb and uses overlayfs for the snapshots it does not adopt
-(`src/overlay.rs`).
+containersnapd is a client of containerd (`/run/containerd/containerd.sock`,
+namespace `k8s.io`), not a plugin: containerd keeps its overlayfs
+snapshotter and its configuration, and is never restarted (`src/ctrd/`).
 
-### Prepare
+### Pull trigger
 
-`src/snapshotter.rs` `prepare` decides, for each layer containerd is about to
-unpack:
+containerd's CRI reads `<config_path>/<registry>/hosts.toml` on every pull,
+asks its hosts in file order, and moves to the next on a 404 or a refused
+connection (containerd 1.7.28: `pkg/cri/sbserver/image_pull.go`
+`registryHosts`, `remotes/docker/resolver.go`). containersnapd lists
+`http://127.0.0.1:19891` with `capabilities = ["resolve"]` first in the file
+of every registry named in `--allow-refs`, between
+`# containersnap: begin` and `# containersnap: end` markers
+(`src/ctrd/hosts.rs`). It finds the file the way containerd does
+(`<host>_<port>_`, then `<host>`, then `_default`, in each `config_path`
+root in turn); a registry with no file of its own gets one copied from the
+`_default` it would otherwise use. Other tools rewrite these files (NVCF's
+container cache does when its pod starts), so every 30 s the entry is put
+back if it is gone.
 
-1. containersnapd already has a committed snapshot of the chain: answer
-   `AlreadyExists`.
-2. The image reference is outside the allow-list: delegate. containerd 2.2
-   no longer passes the image reference (the `cri.image-ref` label); when it
-   is empty containersnapd tries a peer anyway, because only layers some
-   peer pulled through an allowed reference can be found.
-3. Discovery names a peer with the chain: adopt it (§5), mount it, answer
-   `AlreadyExists`. containerd skips the download and the unpack.
-4. Otherwise: wait-or-pull (below), then delegate. containerd downloads and
-   unpacks the layer into an overlayfs snapshot; after the Commit,
-   containersnapd builds the layer's erofs image (§4) and advertises it.
+The first request of a pull is `HEAD /v2/<name>/manifests/<ref>?ns=<registry>`.
+containersnapd provides what it can of the image (below), then answers 404,
+and containerd resolves and pulls at the next host as it would have. A pull
+waits at most `--fetch-timeout-secs` (240 s); an image outside the
+`--allow-refs` prefixes is answered at once.
 
-The data root's filesystem below its free-space floor (§4) refuses Prepare
-with `RESOURCE_EXHAUSTED` before anything is written
-(`src/disk_pressure.rs`), so a full disk fails a pull cleanly instead of
-leaving containerd's and containersnapd's metadata out of step (§7).
+### Inject
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CA as containerd (node A)
-    participant SA as containersnapd (node A)
-    participant R as Registry
+    participant C as containerd (node B)
+    participant T as containersnapd (node B)<br/>trigger 127.0.0.1:19891
     participant D as Discovery
-    participant SB as containersnapd (node B)
-    participant CB as containerd (node B)
-    CA->>SA: Prepare(chain X)
-    SA->>D: who has X?
-    D-->>SA: nobody
-    SA-->>CA: delegate to overlayfs
-    CA->>R: download layer
-    CA->>SA: unpack, Commit(chain X)
-    SA->>SA: mkfs.erofs, SHA-256
-    SA->>D: advertise X
-    CB->>SB: Prepare(chain X), any time later
-    SB->>D: who has X?
-    D-->>SB: node A
-    SB->>SA: GET /erofs/X.erofs (8 ranges)
-    SB->>SB: check SHA-256, loop device, mount
-    SB-->>CB: AlreadyExists: no download, no unpack
+    participant P as containersnapd (node A)
+    participant R as Registry
+    C->>T: HEAD /v2/<name>/manifests/<ref>?ns=<registry>
+    T->>D: who has the image?
+    D-->>T: node A
+    T->>P: GET /imageinfo/<image key>.json
+    T->>P: GET /erofs/<chain ID>.erofs, each missing layer
+    T->>T: check SHA-256
+    T->>C: per layer: Prepare, mount erofs, symlink, Commit(chain ID)
+    T-->>C: 404
+    C->>R: manifest and config
+    C->>C: chains committed: no download, no unpack
 ```
 
-### Wait-or-pull
+For each layer, bottom up (`src/ctrd/inject.rs`): Prepare a snapshot on the
+parent chain under a lease that expires after an hour; mount the erofs image
+read-only through a loop device at `/run/containersnap/layers/<snapshot id>`;
+replace the snapshot's empty `fs` directory with a symlink to that mount;
+record it in `injected.json`; Commit the snapshot under the layer's chain ID.
+containerd's unpacker then finds the chain committed and skips the layer's
+download and unpack (`metadata/snapshot.go`, `target snapshot ... already
+exists`); overlayfs follows the symlink when it mounts a container's root
+filesystem. Injection stops at the first layer without an erofs image; the
+rest of the image comes from the registry.
 
-When several nodes need a chain that no peer has yet, each would pull it
-from the registry. With **mesh** discovery they pick one puller instead
-(`src/snapshotter.rs` `wait_or_pull`):
-
-```mermaid
-flowchart TD
-    P["Prepare(chain X), no peer has it"] --> C[advertise Pending, wait 500 ms]
-    C --> N{"other nodes Pending on X?"}
-    N -- no --> PULL([pull from the registry])
-    N -- yes --> S{"claimants × image size ≥ 100 GiB?"}
-    S -- no --> PULL
-    S -- yes --> H{"HRW over the claimants:<br/>this node?"}
-    H -- yes --> PULL2([pull; refresh Pending every 30 s])
-    H -- no --> W[poll every 3 s]
-    W --> L{X Live?}
-    L -- yes --> A([adopt X])
-    L -- "Pending gone for 10 s:<br/>puller died" --> H
-    L -- "15 min" --> PULL
-```
-
-Below two claimants, or below 100 GiB in total (the image size comes from
-the registry manifest, `src/manifest.rs`), every node pulls: parallel pulls
-of a small image cost less than waiting. The puller's Pending advertisement
-expires 300 s after its last refresh.
-
-The other backends have no Pending advertisement (the `Discovery` trait's
-default `advertise_pending` does nothing), so with etcd or a static peer
-every node that finds no Live peer pulls.
+Every 30 s containersnapd lists containerd's images (Images API), reads
+their manifests and configs from containerd's content store
+(`src/ctrd/scan.rs`), builds an erofs image of each layer of the images
+pulled while it ran (through a snapshot View, §4), and advertises the chains
+and the image documents, in the same format as CRI-O mode (§3). Images
+already on the node at install are left alone.
 
 ## 3. CRI-O mode
 
@@ -180,7 +162,7 @@ most `--crio-fetch-timeout-secs` (300 s) for peer downloads.
 
 Every 30 s containersnapd builds an erofs image of each layer of the images
 pulled while it ran, once CRI-O has unpacked them, and advertises it under
-its chain ID, the same key and format as containerd mode. Images already on
+its chain ID, the same key and format as containerd mode (§2). Images already on
 the node at install are left alone. A published layer that no image or
 container uses is unpublished 10 minutes after the last pull that asked for
 it.
@@ -200,14 +182,14 @@ loaded, and the trigger answers 404 at once and publishes nothing
 
 ## 4. erofs images
 
-containersnapd builds an erofs image of each committed layer with
+containersnapd builds an erofs image of a layer with
 `mkfs.erofs -zlz4 -Enoinline_data` (`src/erofs.rs`): LZ4-compressed for the
 transfer and mountable by the kernel on arrival. It writes the image's
 SHA-256 beside it (`<chain ID>.erofs.sha256`, `src/integrity.rs`).
 
-A background pass (`src/main.rs`) runs every 30 s and 500 ms after each
-Commit. It rebuilds the chain index, builds the missing erofs images on
-tokio's blocking pool, then advertises every chain it can serve.
+A background pass (`src/ctrd/mod.rs`, `src/crio/mod.rs`) runs every 30 s.
+It builds the missing erofs images on tokio's blocking pool, then
+advertises every chain it can serve.
 
 Disk use is bounded (`src/erofs_budget.rs`):
 
@@ -219,8 +201,8 @@ Disk use is bounded (`src/erofs_budget.rs`):
   100 GiB). It is built on a later pass, when there is room.
 - Above the cap, the least recently used erofs images are evicted; mounted
   ones never are (`src/cache.rs`).
-- An erofs image no committed snapshot (containerd mode) or no image on the
-  node (CRI-O mode) uses is deleted after a grace period (§8).
+- An erofs image no image on the node uses, and no injected layer mounts,
+  is deleted.
 
 `containersnap_erofs_builds_deferred{reason="disk_floor|cap"}` counts the
 layers the last pass left unbuilt.
@@ -261,7 +243,7 @@ containersnapd picks its discovery backend from its flags (`src/main.rs`
 
 | Flags | Backend | Notes |
 |---|---|---|
-| `--db-backend mesh --seed-peer <host:9881>[,...]` | Mesh | No external service. The only backend with wait-or-pull (§2). |
+| `--db-backend mesh --seed-peer <host:9881>[,...]` | Mesh | No external service. |
 | `--db-url <endpoints>` (`--db-backend etcd`, the default) | etcd v3 | For a cluster that already runs etcd. `--db-backend etcd` alone, without `--db-url`, selects nothing. |
 | `--registry <url>` | HTTP registry client | Talks to a registry server (`POST /registry/register`, `GET /registry/peers/<chain ID>`) that this repository does not ship. |
 | `--peer <ip>` | One static peer | For tests with two nodes. |
@@ -295,7 +277,6 @@ next advertisement refill both tables.
 | Gossip to a Dead member or seed | one round in 10; every round when no member is live | `PROBE_EVERY` |
 | Trackers per chain | 3 (all members when fewer) | `REPLICATION_K` |
 | Live advertisement TTL | 45 s | `ADVERTISEMENT_TTL` |
-| Pending advertisement TTL | 300 s | `PENDING_ADVERTISEMENT_TTL` |
 | RPC deadline | 2 s | `RPC_TIMEOUT` |
 | Re-advertisement | every 15 s, and when the served set changes | `ADVERTISE_INTERVAL` (`src/discovery.rs` `Advertiser`) |
 | Chains advertised at once | 64 | `REGISTER_CONCURRENCY` |
@@ -324,102 +305,83 @@ startup. `--db-token user:password` for etcd auth.
 
 | Store | Path | Owner |
 |---|---|---|
-| Snapshot tree (redb) | `<overlay root>/metadata.db` | containersnapd |
-| Snapshot directories | `<overlay root>/snapshots/<id>/` | containersnapd |
-| erofs images and SHA-256 files | `<overlay root>/erofs/` (containerd), `<data root>/crio/erofs/` (CRI-O) | containersnapd |
-| Startup marker | `/var/lib/containersnap/.state-marker.json` | containersnapd |
-| Image and snapshot references | `/var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db` | containerd |
-| Layer blobs | `/var/lib/containerd/io.containerd.content.v1.content/` | containerd |
-| Plugin configuration | `/etc/containerd/config.toml` and the import that defines each CRI section; the record of edits in `containersnap-edits.json` beside it | the installer |
+| Injected layers | `<data root>/containerd/injected.json` | containersnapd |
+| Images pulled while it ran | `<data root>/containerd/wanted.json` | containersnapd |
+| erofs images, SHA-256 files, image documents | `<data root>/containerd/erofs/` (containerd), `<data root>/crio/erofs/` (CRI-O) | containersnapd |
+| erofs mounts of injected layers | `/run/containersnap/layers/<snapshot id>` (tmpfs) | containersnapd |
+| Pull trigger entry | `<config_path>/<registry>/hosts.toml`, between the markers | containersnapd |
+| Image and snapshot references | `<containerd root>/io.containerd.metadata.v1.bolt/meta.db` | containerd |
+| Snapshot directories (an injected one's `fs` is a symlink to its mount) | `<containerd root>/io.containerd.snapshotter.v1.overlayfs/snapshots/<id>/` | containerd |
+| Manifests, configs, layer blobs | `<containerd root>/io.containerd.content.v1.content/` | containerd |
 
-`<overlay root>` is `--overlay-root`, default `/var/lib/containersnap/overlay`.
+`<data root>` is `--data-root`, default `/var/lib/containersnap`.
 
-containerd's `meta.db` and containersnapd's redb describe the same snapshots
-and must change together:
+containerd's metadata is the only record of which snapshots exist;
+`injected.json` only says which of them have an erofs image behind them.
+It is written whole and synced on every change. Deleting the data root
+while containerd keeps its snapshots leaves the injected ones pointing at
+nothing after the next reboot, with no record to report them: remove those
+images (`crictl rmi`) and pull them again.
 
-- If `meta.db` lists a `containersnap` snapshot that redb does not have,
-  containerd answers `AlreadyExists` from its own metadata without asking
-  containersnapd, and the next pull fails with `target snapshot ... already
-  exists`. Only a coupled wipe repairs it.
-- Prepare refuses a snapshot whose parent chain is not complete in redb
-  (`ErrNotFound`, `src/overlay.rs` `prepare`), so containerd unpacks the
-  missing layers again instead of mounting an overlay with no lower
-  directory. `build_mounts` refuses to emit such a mount as well.
-- redb records a schema version (`CURRENT_SCHEMA_VERSION`, 1); a binary
-  upgrade keeps the tree.
+## 8. Reboot, image removal and revert
 
-## 8. Self-heal and the startup self-fence
+**Reboot.** Mounts and `/run` do not survive one. containersnapd's unit is
+`Type=notify` and ordered before `containerd.service`: at start, before
+anything that waits on the network, it mounts each recorded erofs image
+again, then reports ready (`src/ctrd/mod.rs` `boot`). A layer whose erofs
+image is gone keeps a dangling symlink, so a container on it fails to start
+(the overlay mount finds no lower directory) instead of starting on an
+empty layer; it counts in `containersnap_containerd_missing_layers` and is
+mounted again once a peer serves the image. If containersnapd does not
+start at all, containerd starts anyway, and every injected layer fails the
+same way until it does.
 
-At startup, and every 60 s for entries older than 60 s
-(`src/overlay.rs` `reconcile_with_grace`), containersnapd removes what one of its three
-stores has and the others do not: a redb entry without a directory, a
-directory without a redb entry, an erofs image without a committed
-snapshot. A missing erofs image is built on the next pass. Each removal is
-logged as `auto-healed: ...` and counted in
-`containersnap_reconcile_heals_total`. The grace period keeps it clear of an
-in-flight Prepare or Commit.
+**Image removal.** When containerd removes a snapshot (image garbage
+collection), it deletes the directory, symlink included; the next pass
+unmounts the erofs image and drops the record. A snapshot prepared but
+never committed is dropped once its lease has expired.
 
-It does not repair `meta.db`: that is containerd's, and only a coupled wipe
-does.
-
-The startup marker records the data root and the snapshot count of the last
-run (`src/state_marker.rs`). If containersnapd starts with a different data
-root and an empty redb, or the same data root and an empty redb where the
-marker counted snapshots, it **fences**: it starts, keeps existing mounts
-and `/metrics`, counts `containersnap_startup_drift_detected_total`, and
-answers every new Prepare with `FAILED_PRECONDITION` and the reason. Pods on
-the node fail to start with that message until an operator decides what was
-lost: [operate/troubleshoot.md](operate/troubleshoot.md#a-node-refuses-every-new-pod-startup-drift).
+**Revert** (`--mode containerd-revert`, with containersnapd stopped). It
+takes the trigger out of every `hosts.toml` (deleting the files it created),
+then, for each injected layer, copies the erofs image's files (`cp -a`,
+keeping owners, modes, hard links, whiteouts and xattrs) into a new
+directory beside the symlink, swaps the two in one step
+(`renameat2(RENAME_EXCHANGE)`), deletes the symlink and detaches the mount.
+Running containers keep the erofs image they opened; new ones read the
+plain files. It stops before a copy would go under the free-space floor
+(§4) and exits 1 while any injected layer remains.
 
 ## 9. What containersnap needs from containerd
 
-`deploy/update_containerd_config.py` sets these, idempotently:
+containersnapd changes nothing in containerd's configuration; the installer
+checks the running one (`deploy/containerd_config.py` on
+`containerd config dump`) and refuses a node without:
 
 | Setting | Why |
 |---|---|
-| `[proxy_plugins.containersnap]` `type = "snapshot"`, `address`, `platforms` | Registers the plugin; containerd 2.0.2 and later require `platforms`. |
-| `snapshotter = "containersnap"` in `[plugins."io.containerd.grpc.v1.cri".containerd]` (1.7) and `[plugins."io.containerd.cri.v1.images"]` (2.x) | CRI pulls use containersnap. |
-| `disable_snapshot_annotations = false` in the same two tables | Passes the chain ID label to Prepare. containerd 1.7 defaults it to `true`; then no Prepare carries a chain ID and containersnap never adopts, with no error. |
-| `unpack_config` with `snapshotter = "containersnap"` (2.x) | Without it every pull fails with `no unpack platforms defined`. |
+| CRI registry `config_path` (1.7: `plugins."io.containerd.grpc.v1.cri".registry`; 2.x: `plugins."io.containerd.cri.v1.images".registry`) | containerd reads `hosts.toml` only with it, and then on every pull: the trigger takes effect without a restart. |
+| CRI snapshotter `overlayfs` | Layers are injected as overlayfs snapshots. |
 
-containersnapd reads two Prepare labels: `containerd.io/snapshot.ref` (the
-chain ID; without it, delegate) and `containerd.io/snapshot/cri.image-ref`
-(the image reference, for the allow-list; §2).
+It relies on these behaviors, read in containerd 1.7.28's source. The first
+and the last were seen on a containerd 1.7.28 node, with the erofs image
+mounted on `fs` directly; the hosts.toml trigger and the symlinked `fs` are
+not yet tried on a node. containerd 2.1's source has the same pull path
+(`internal/cri/server/images/image_pull.go`); not yet tried on a 2.x node.
 
-containerd reads `config.toml`, then each file in its `imports` in order (a
-glob in lexical order), and a plugin section in a later file replaces the
-earlier one whole. The NVIDIA Container Toolkit, for example, writes
-`conf.d/99-nvidia.toml` with the whole CRI section plus its runtimes, so
-`config.toml`'s CRI section has no effect. Whenever its pod restarts, the
-toolkit (v1.19.1, on a containerd 1.7 node) rebuilds that file from
-`config.toml` and containerd's defaults, dropping any key set only in the
-file. The editor therefore sets each key both in `config.toml` and in the
-last file that defines its plugin section, keeps everything else in those
-files, and records each edit with its previous value in
-`/etc/containerd/containersnap-edits.json`. It refuses imported files that
-have imports of their own.
+- The metadata snapshotter answers `AlreadyExists` when Committing, or
+  Preparing for unpack, a chain that is already committed, and the unpacker
+  then skips that layer's fetch and unpack.
+- Hosts are tried in file order; a 404 or a refused connection moves to the
+  next.
+- overlayfs snapshots live in `snapshots/<id>/{fs,work}`; `fs` is passed to
+  the kernel as a path, so it may be a symlink.
+- Snapshots without a lease or a reference are garbage-collected, so
+  containersnapd holds a lease until each is committed.
 
-The installer then runs `containerd config dump` on the host and
-`update_containerd_config.py --check-dump`; if the merged configuration does
-not use containersnap, it tries to undo the edits and fails, saying
-whether the undo worked. It never restarts or reloads containerd: containerd
-handles no SIGHUP (v1.7.28 and v2.1.4 handle SIGTERM, SIGINT, SIGUSR1 and
-SIGPIPE, `cmd/containerd/command/main_unix.go`), the stock unit has no
-`ExecReload`, and proxy snapshotters load only at start. A
-`containerd.service` drop-in runs `containersnap-activate` each time
-containerd starts; it drops the images cached under the previous
-snapshotter once the running containerd has switched, and finishes a staged
-revert (docs/operate/containerd.md#when-it-takes-effect). Revert (`--revert`)
-restores each recorded key whose value is still the one the editor set, and
-leaves a key someone changed since, except that it always removes its own
-`unpack_config` entries. Both uninstallers then check that the merged
-configuration has no containersnap snapshotter, proxy plugin or unpack entry
-before they stop containersnapd. A node configured by an earlier editor has
-no record, only that editor's `config.toml.bak`: the editor rebuilds the
-record from it, key by key, for keys whose value is containersnap's. On a GPU node with that
-toolkit, the settings survived a toolkit pod restart, and revert restored
-both files byte for byte (the toolkit's rebuild afterwards matched the
-original checksums).
+containerd has no configuration reload: it handles no SIGHUP (v1.7.28 and
+v2.1.4 handle SIGTERM, SIGINT, SIGUSR1 and SIGPIPE,
+`cmd/containerd/command/main_unix.go`) and the stock unit has no
+`ExecReload`. That is why containersnap needs nothing configured.
 
 ## 10. Copies on the data path
 
@@ -448,21 +410,16 @@ but not the erofs content against the DiffID.
 
 - It does not change images or need anything from the registry or the push
   side.
-- It does not adopt a layer outside the allow-list (when the image
-  reference is known), or one no peer has.
+- It does not provide an image outside the allow-list, or a layer no peer
+  has.
 - It does not copy erofs images to other nodes ahead of a pull; a layer
   spreads as nodes pull it.
-- It does not convert images already on a node at install. In containerd
-  mode, when containerd first starts with containersnap,
-  `containersnap-activate` drops the cached image references in
-  containerd's `k8s.io` namespace (the one the kubelet uses), once, so each
-  image is pulled again through containersnap on next use. The drop is best
-  effort: an image it cannot remove is logged and left. After a revert,
-  when containerd starts without containersnap, images pulled through it
-  are dropped the same way and pulled again with overlayfs.
-- It does not switch a running containerd: install and revert take effect
-  when containerd next starts.
-- With etcd or a static peer, it does not coordinate a stampede (§2).
+- It does not convert images already on a node at install: they are
+  built only when pulled again while it runs.
+- It does not change containerd's configuration: a node without the CRI
+  registry `config_path`, or not on overlayfs, is refused (§9).
+- It does not coordinate a stampede: nodes that need a layer no peer has
+  yet each pull it from the registry.
 
 ## 13. Where other documents disagree with the code
 

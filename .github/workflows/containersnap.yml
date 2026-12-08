@@ -110,9 +110,7 @@ jobs:
 
       - name: Installer script unit tests
         run: |
-          bash deploy/installer/test/test_data_root_migration.sh
-          bash deploy/installer/test/test_revert_check.sh
-          bash deploy/installer/test/test_activate.sh
+          bash deploy/installer/test/test_unit_args.sh
 
       - name: Python syntax
         run: python3 -m py_compile deploy/*.py scripts/*.py
@@ -121,13 +119,10 @@ jobs:
         working-directory: src/compute-plane-services/containersnap/deploy
         run: python3 -m unittest -v test_update_crio_config
 
-      - name: containerd config editor tests
-        # With containerd on the runner, the merge tests also check the
-        # edits with `containerd config dump`.
+      - name: containerd config check tests
+        # With containerd on the runner, also reads its default configuration.
         working-directory: src/compute-plane-services/containersnap/deploy
-        run: |
-          python3 -m pip install --user toml==0.10.2
-          python3 -m unittest -v test_update_containerd_config
+        run: python3 -m unittest -v test_containerd_config
 
       - uses: azure/setup-helm@v4
         with:

@@ -215,7 +215,7 @@ fn base64_std(input: &[u8]) -> String {
 }
 
 /// containers/storage (`pkg/archive`) compression value of a layer media type.
-fn compression_of(media_type: &str) -> u8 {
+pub(crate) fn compression_of(media_type: &str) -> u8 {
     if media_type.ends_with("gzip") {
         2
     } else if media_type.ends_with("zstd") {

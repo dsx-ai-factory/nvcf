@@ -7,7 +7,8 @@ needs the layer downloads that image from a peer, checks its SHA-256 and
 mounts it, instead of downloading and unpacking the layer from the registry.
 
 - Works with images exactly as they were pushed, gzip included.
-- **containerd:** containersnapd is a proxy snapshotter.
+- **containerd:** containersnapd injects layers into the running containerd
+  through its API; install and revert do not restart or reconfigure it.
 - **CRI-O:** containersnapd keeps a read-only image store of erofs layers;
   install and rollback do not restart CRI-O.
 - Peers find each other through mesh gossip (no external service) or etcd.

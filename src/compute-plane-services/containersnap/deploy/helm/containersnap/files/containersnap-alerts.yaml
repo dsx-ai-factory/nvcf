@@ -11,15 +11,15 @@ groups:
   - name: containersnap
     rules:
       - alert: ContainersnapdDown
-        # containerd sends every new snapshot on the node to containersnapd:
-        # while it is down, new pods on the node fail to start.
+        # containersnapd is down or unreachable: pulls skip it (no P2P) and,
+        # after a reboot, injected layers stay unmounted.
         expr: up{job="containersnapd"} == 0
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "containersnapd on {{ $labels.instance }} does not answer"
-          description: "New pods on this node fail to start while containersnapd is down. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
+          description: "Pulls on this node go to the registries while containersnapd is down. After a reboot, containers on injected layers do not start until it runs. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
       - alert: ContainersnapMetricsAbsent
         # Fires when nothing is scraped at all: the ServiceMonitor is not
         # selected by any Prometheus, or no node runs containersnap.
@@ -30,16 +30,43 @@ groups:
         annotations:
           summary: "No containersnapd target is scraped"
           description: "No Prometheus scrapes containersnapd, so the other containersnap alerts cannot fire. Check the ServiceMonitor's labels against the Prometheus serviceMonitorSelector (metrics.serviceMonitor.labels)."
-      - alert: ContainersnapNodeFenced
-        # The startup self-fence: containersnapd found its stores disagree
-        # and refuses every new snapshot until an operator acts.
-        expr: containersnap_startup_drift_detected_total > 0
-        for: 1m
+      - alert: ContainersnapInjectedLayerMissing
+        # An injected layer's erofs image is gone (deleted, or a disk
+        # replaced): its snapshot points at nothing, so containers of the
+        # images using it fail to start on this node.
+        expr: containersnap_containerd_missing_layers > 0
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "containersnapd on {{ $labels.instance }} is fenced"
-          description: "The node refuses every new pod until the drift is resolved. See docs/operate/troubleshoot.md#a-node-refuses-every-new-pod-startup-drift."
+          summary: "{{ $labels.instance }} has {{ $value }} injected layer(s) without their erofs image"
+          description: "Containers of images using those layers fail to start on this node until a peer serves the image again or the images are removed (crictl rmi) and pulled again. See docs/operate/troubleshoot.md#an-injected-layer-is-missing."
+      - alert: ContainersnapTriggerNotListed
+        # A registry's hosts.toml lacks the pull trigger for 15 m: every
+        # tick puts it back, so something keeps rewriting the file or it
+        # cannot be written. Pulls from that registry skip containersnap.
+        expr: containersnap_containerd_trigger_registries < containersnap_containerd_trigger_registries_wanted
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The pull trigger is missing from a registry's hosts.toml on {{ $labels.instance }}"
+          description: "Pulls from that registry go straight to it, without containersnap. See `trigger entry` lines in `journalctl -u containersnapd`, and docs/operate/troubleshoot.md#pulls-skip-containersnap."
+      - alert: ContainersnapTriggerErrors
+        # Most pulls the trigger saw failed inside containersnapd (not a
+        # miss: an error looking up, fetching or injecting).
+        expr: |
+          (
+            sum by (instance) (increase(containersnap_containerd_lookups_total{result="error"}[30m]))
+            / sum by (instance) (increase(containersnap_containerd_lookups_total[30m]))
+          ) > 0.5
+          and sum by (instance) (increase(containersnap_containerd_lookups_total[30m])) >= 5
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Most pulls fail inside containersnapd on {{ $labels.instance }}"
+          description: "{{ $value | humanizePercentage }} of pulls the trigger saw over 30 m ended in an error; those pulls went to the registries. See `containerd:` warnings in `journalctl -u containersnapd`."
       - alert: ContainersnapChecksumMismatch
         # A peer served a layer whose SHA-256 did not match. The layer was
         # refused and pulled from the registry, but the peer is suspect.
@@ -64,14 +91,6 @@ groups:
         annotations:
           summary: "Most peer fetches fail on {{ $labels.instance }}"
           description: "{{ $value | humanizePercentage }} of peer fetches failed over 30 m; those layers came from the registry. See `P2P FAILED` lines in `journalctl -u containersnapd`."
-      - alert: ContainersnapDiskFloor
-        # Prepare refused a snapshot because free space is under the floor.
-        expr: increase(containersnap_prepare_disk_pressure_refused_total[15m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "containersnapd on {{ $labels.instance }} is refusing snapshots for disk space"
-          description: "Free space under the containersnap data root is below the floor. Free disk or lower erofsCacheCapBytes."
       - alert: ContainersnapErofsBuildsDeferred
         # erofs images left unbuilt for hours: the node serves fewer layers
         # to its peers.

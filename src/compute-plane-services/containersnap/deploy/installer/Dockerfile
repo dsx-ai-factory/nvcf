@@ -14,15 +14,14 @@
 # limitations under the License.
 
 # Installer image for containersnap. Runs as a privileged DaemonSet on every
-# node. The initContainer's job is one-shot: copy the containersnapd binary
-# to /usr/local/bin on the host, write the systemd unit, edit
-# containerd's config, and install the containerd.service hook that
-# finishes the switch when containerd next starts. It never restarts
-# containerd.
+# node. The initContainer's job is one-shot: check containerd's
+# configuration allows containersnapd, copy the binaries to /usr/local/bin
+# on the host, write the systemd unit and (re)start it. It never restarts,
+# reloads or reconfigures containerd.
 #
-# The actual containersnapd process then runs as a host systemd service
-# (clean lifecycle, survives DaemonSet pod restarts, doesn't have the
-# chicken-and-egg of "containersnapd-as-pod needs containerd-needs-containersnapd").
+# containersnapd then runs as a host systemd service: it survives DaemonSet
+# pod restarts, and at boot it restores injected layers before containerd
+# starts, which a pod could not.
 
 # --- erofs-utils build stage -----------------------------------------
 # Build mkfs.erofs as a static musl binary so it runs on any host
@@ -77,14 +76,13 @@ RUN cargo build --release --locked && \
     ! readelf -d target/release/containersnapd | grep -q 'NEEDED'
 
 # --- Runtime stage ----------------------------------------------------
-# Tiny image: just the binaries, the install scripts, and Python+toml
-# for the containerd config editor. No curl, no shell utilities beyond
-# alpine's busybox.
+# Tiny image: just the binaries, the install scripts, and Python (tomllib)
+# for the containerd configuration check. No curl, no shell utilities
+# beyond alpine's busybox.
 FROM alpine:3.20
 RUN apk add --no-cache \
         bash \
         python3 \
-        py3-toml \
         util-linux       # for nsenter
 
 # containersnapd binary (static musl — runs on any glibc/musl host).
@@ -98,17 +96,17 @@ COPY --from=erofs-build /erofs-utils/mkfs/mkfs.erofs \
 
 # The install scripts the DaemonSet runs against the host filesystem.
 COPY deploy/install.sh                       /opt/containersnap/install.sh
-COPY deploy/update_containerd_config.py      /opt/containersnap/update_containerd_config.py
+COPY deploy/containerd_config.py             /opt/containersnap/containerd_config.py
+COPY deploy/uninstall.sh                     /opt/containersnap/uninstall.sh
 COPY deploy/installer/install-on-host.sh     /opt/containersnap/install-on-host.sh
 COPY deploy/installer/uninstall-on-host.sh   /opt/containersnap/uninstall-on-host.sh
-COPY deploy/installer/containersnap-activate.sh /opt/containersnap/containersnap-activate.sh
 COPY deploy/installer/entrypoint.sh          /opt/containersnap/entrypoint.sh
 # CRI-O mode install kit (run by hand on a CRI-O node; see docs/operate/crio.md).
 # crio-install.sh finds containersnapd and mkfs.erofs in ../bin.
 COPY deploy/crio-install.sh                  /opt/containersnap/crio/crio-install.sh
 COPY deploy/crio-rollback.sh                 /opt/containersnap/crio/crio-rollback.sh
 COPY deploy/update_crio_config.py            /opt/containersnap/crio/update_crio_config.py
-RUN chmod +x /opt/containersnap/install.sh \
+RUN chmod +x /opt/containersnap/install.sh /opt/containersnap/uninstall.sh \
              /opt/containersnap/install-on-host.sh \
              /opt/containersnap/uninstall-on-host.sh \
              /opt/containersnap/entrypoint.sh

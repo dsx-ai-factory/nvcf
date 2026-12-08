@@ -22,7 +22,7 @@
 //!
 //! Each node:
 //! 1. Registers its available chains after building erofs images
-//! 2. Queries for peers when it needs a chain during Prepare()
+//! 2. Queries for peers when a pull needs a chain it does not have
 //! 3. Heartbeats to keep registrations alive (lease/TTL)
 //!
 //! MeshDiscovery (src/mesh) needs no external service; EtcdDiscovery keeps

@@ -33,8 +33,9 @@ cargo_toml_env_vars(
     src = "Cargo.toml",
 )
 
-# Generates the containerd snapshots API, its mount type and the mesh
-# discovery API from proto/ with tonic-build. The hermetic protoc carries no
+# Generates the containerd snapshots, leases and images client APIs (with
+# their mount and descriptor types) and the mesh discovery API from proto/
+# with tonic-build. The hermetic protoc carries no
 # well-known types, so PROTOC_WKT_DIR points build.rs at them; the
 # cargo_build_script runs from _main/src/compute-plane-services/containersnap.
 cargo_build_script(

@@ -22,21 +22,23 @@ listed as not recorded.
 
 | Runtime | Status | Evidence |
 |---|---|---|
-| containerd 1.7 | Supported | `deploy/update_containerd_config.py` writes the 1.7 CRI section; `deploy/test_update_containerd_config.sh` checks it |
-| containerd 2.x | Supported | The same script also writes the 2.x CRI section, `platforms` and `unpack_config`; the same test checks the CRI section only |
+| containerd 1.7 | Supported, with the CRI registry `config_path` set and the overlayfs snapshotter | `deploy/containerd_config.py` reads the 1.7 CRI section; `deploy/test_containerd_config.py`. Injection seen on 1.7.28 ([ARCHITECTURE.md §9](ARCHITECTURE.md#9-what-containersnap-needs-from-containerd)) |
+| containerd 2.x | Same requirements; not yet run on a 2.x node | `deploy/containerd_config.py` reads the 2.x CRI images section; same test |
 | CRI-O | Supported in CRI-O mode, installed by hand per node | `deploy/update_crio_config.py`; `deploy/test_update_crio_config.py` |
 | Any other runtime | Not supported | No code |
 
-containerd 1.7.26, 2.1.5 and 2.2.1 and CRI-O 1.34.0 have been run with
-containersnap; no record of those runs is kept in this tree.
+CRI-O 1.34.0 has been run with containersnap, and containerd 1.7.26, 2.1.5
+and 2.2.1 with its earlier proxy-snapshotter design; no record of those runs
+is kept in this tree.
 
 ## What the node needs
 
 | Need | Refused when missing | Where |
 |---|---|---|
-| Kernel `erofs` | CRI-O mode: yes. containerd mode: no; erofs mounts fail at pull time | `deploy/crio-install.sh` |
+| Kernel `erofs` | CRI-O mode: yes. containerd mode: no; injection fails and pulls go to the registry | `deploy/crio-install.sh` |
 | `mkfs.erofs` | No: the installer image carries one | `deploy/installer/Dockerfile` |
-| Python 3.11 or later (CRI-O mode) | Yes | `deploy/crio-install.sh` |
+| Python 3.11 or later | Yes | `deploy/crio-install.sh`, `deploy/containerd_config.py` (the installer image carries one) |
+| Port 19891 free on 127.0.0.1 (containerd mode) | No: containersnapd fails to start | `src/crio/trigger.rs` |
 | Port 19890 free on 127.0.0.1 (CRI-O mode) | Yes | `deploy/crio-install.sh` |
 | Ports 9880, and 9881 or `btPort` if used, open between nodes only | No | [SECURITY.md](../SECURITY.md) |
 
@@ -44,10 +46,10 @@ containersnap; no record of those runs is kept in this tree.
 
 | Setup | Effect | Evidence |
 |---|---|---|
-| An imported containerd file with `imports` of its own | The installer refuses | `deploy/update_containerd_config.py` |
-| A merged containerd configuration that still does not use containersnap after the edits | The installer tries to undo its edits and fails, saying whether the undo worked | `deploy/installer/install-on-host.sh`, [ARCHITECTURE.md §9](ARCHITECTURE.md#9-what-containersnap-needs-from-containerd) |
-| Changing `--data-root` on a node that already has state | The installer refuses | `deploy/installer/install-on-host.sh` |
-| A half-finished earlier install | The installer refuses and points at revert mode | `deploy/installer/install-on-host.sh` |
+| containerd without the CRI registry `config_path`, or not on overlayfs | The installer refuses | `deploy/containerd_config.py` |
+| The proxy snapshotter of an earlier release | The installer refuses | `deploy/installer/install-on-host.sh` |
+| Changing `--data-root` on a node with injected layers | The installer refuses | `deploy/installer/install-on-host.sh` |
+| A tool that rewrites `hosts.toml` without the trigger on a loop | Pulls from that registry skip containersnap | [troubleshoot.md](operate/troubleshoot.md#pulls-skip-containersnap) |
 | `discovery.registry.url` (`--registry`) | Needs a registry server this repository does not ship | [ARCHITECTURE.md §6](ARCHITECTURE.md#6-discovery) |
 
 ## No recorded run

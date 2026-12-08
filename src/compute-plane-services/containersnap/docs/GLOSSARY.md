@@ -18,30 +18,27 @@ A new term goes here in the same commit that first uses it.
 
 | Term | Meaning |
 |---|---|
-| adopt | Download a layer's erofs image from a peer, check its SHA-256 and mount it, instead of downloading and unpacking the layer from the registry (`src/snapshotter.rs` `try_adopt_from_peer`). |
-| advertisement | A discovery record that a node has a chain: Live (its erofs image is on disk and served) or Pending (it is pulling the chain from the registry now). Pending exists only with mesh discovery. |
-| allow-list | `--allow-refs`, the image-reference prefixes whose layers may be adopted (default `docker.io/,nvcr.io/`). A safety filter, not a membership check. |
+| adopt | Download a layer's erofs image from a peer and check its SHA-256, so the node mounts it instead of downloading and unpacking the layer from the registry (`src/peerfetch.rs`). |
+| advertisement | A discovery record that a node serves a chain or an image key: its erofs images are on disk. |
+| allow-list | `--allow-refs`, the image-reference prefixes containersnap provides (default `docker.io/,nvcr.io/`). In containerd mode their registries also get the pull trigger. A safety filter, not a membership check. |
 | chain ID | The OCI chain ID of a layer: the digest of its DiffID and its parent chain's ID. The key containersnap stores, serves and advertises a layer under, in both modes. |
 | chain index | The list of chains a node serves, rebuilt from the erofs directory every 30 s and served at `GET /chains` (`src/chainindex.rs`). |
-| coupled wipe | Deleting containerd's `meta.db` and containersnapd's redb metadata in the same step, with both services stopped. The only safe way to reset either ([operate/troubleshoot.md](operate/troubleshoot.md)). |
 | data root | `--data-root`, default `/var/lib/containersnap`: where containersnapd keeps its state. |
-| delegate | Pass a Prepare through to the overlayfs implementation in `src/overlay.rs`, so containerd downloads and unpacks the layer as without containersnap. |
 | discovery | How a node learns which peers have a chain: mesh, etcd, a static peer, or none ([ARCHITECTURE.md §6](ARCHITECTURE.md#6-discovery)). |
 | erofs image | A compressed, read-only erofs filesystem holding one layer, built with `mkfs.erofs -zlz4 -Enoinline_data` (`src/erofs.rs`). The unit containersnap transfers and mounts. |
-| image document | CRI-O mode: a JSON file listing an image's layers by chain ID, served at `GET /imageinfo/<image key>.json`. |
-| image key | CRI-O mode: a hash of an image reference (by tag and by digest), advertised for an image whose layers all have erofs images. |
-| mode | `--mode`: `containerd` (proxy snapshotter, the default), `crio` (read-only store and pull trigger) or `crio-unpublish` (empty the store; used by rollback). |
+| image document | A JSON file listing an image's layers by chain ID, served at `GET /imageinfo/<image key>.json`. |
+| image key | A hash of an image reference (by tag and by digest), advertised for an image whose layers all have erofs images. |
+| inject | containerd mode: make a layer a committed overlayfs snapshot in containerd whose `fs` is a symlink to the layer's erofs mount, so containerd skips its download and unpack ([ARCHITECTURE.md §2](ARCHITECTURE.md#inject)). |
+| mode | `--mode`: `containerd` (inject layers into containerd, the default), `containerd-revert` (undo that; used by the revert), `crio` (read-only store and pull trigger) or `crio-unpublish` (empty the store; used by rollback). |
 | node | A Kubernetes node or a host running containerd or CRI-O with one containersnapd. |
-| pull trigger | CRI-O mode: the registry mirror containersnapd listens on at `127.0.0.1:19890`. It always answers 404; a manifest request only tells containersnapd to publish the image's layers first. |
-| puller | Under mesh discovery, the one node among those that want a chain at the same time that pulls it from the registry while the others wait to adopt it. |
+| pull trigger | An endpoint on 127.0.0.1 listed first for each covered registry: `:19891` in containerd's `hosts.toml` (containerd mode), `:19890` as a registry mirror (CRI-O mode). It always answers 404; a manifest request only tells containersnapd to provide the image's layers first. |
 | read-only store | CRI-O mode: the containers/storage store at `<data root>/crio/store` whose layers are erofs mounts, listed in CRI-O's `storage.conf` `additionalimagestores`. |
-| self-fence | containersnapd refusing every new Prepare after it finds its state lost or moved at startup ([ARCHITECTURE.md §8](ARCHITECTURE.md#8-self-heal-and-the-startup-self-fence)). |
 | tracker | Mesh discovery: one of the 3 nodes that HRW picks to hold a chain's advertisements. It holds records, not the erofs image. |
-| wait-or-pull | Mesh discovery: the arbitration that picks one puller when several nodes want the same chain and no peer has it yet ([ARCHITECTURE.md §2](ARCHITECTURE.md#2-containerd-mode)). |
 
 ## Retired words
 
 | Word | Use instead | Why |
 |---|---|---|
 | source node, follower | the first node to pull; a later node | A node is both, for different chains. |
+| delegate, Prepare, wait-or-pull, self-fence, coupled wipe | inject; none | The proxy snapshotter they described was replaced by injection ([ARCHITECTURE.md §2](ARCHITECTURE.md#2-containerd-mode)). |
 | HTTP registry (as a discovery backend) | none | `--registry` is a client of a registry server this repository does not ship ([ARCHITECTURE.md §6](ARCHITECTURE.md#6-discovery)). |

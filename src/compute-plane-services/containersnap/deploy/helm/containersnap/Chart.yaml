@@ -26,7 +26,6 @@ maintainers:
   - name: NVIDIA CORPORATION & AFFILIATES
 keywords:
   - containerd
-  - snapshotter
   - p2p
   - gpu
   - ai-inference

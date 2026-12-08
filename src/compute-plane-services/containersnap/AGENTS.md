@@ -68,7 +68,8 @@ cargo deny --locked check licenses bans sources
 scripts/gen-notice.py --check
 scripts/check-hygiene.py
 python3 -m unittest -v deploy/test_update_crio_config.py
-bash deploy/test_update_containerd_config.sh
+(cd deploy && python3 -m unittest -v test_containerd_config)
+bash deploy/installer/test/test_unit_args.sh
 bash deploy/helm/containersnap/test/render-asserts.sh
 ```
 

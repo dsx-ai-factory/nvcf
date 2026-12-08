@@ -25,11 +25,7 @@
 #      `erofsCacheCapBytes: 107374182400` → `"1.073741824e+11"` bug only
 #      after a manual --dry-run; CI was clean.)
 #
-#   2. The watchdog container's image must be DIFFERENT from the
-#      installer container's image. (Sharing the image
-#      triggers a snapshotter-switch first-install race on fresh nodes.)
-#
-#   3. Required environment variables are present on the installer
+#   2. Required environment variables are present on the installer
 #      container.
 #
 # Run from the repo root:
@@ -82,38 +78,6 @@ assert_not_grep() {
   fi
 }
 
-# Extract a container's image from rendered YAML by container name.
-# Uses yq if available, else falls back to awk.
-container_image() {
-  local file="$1"; local container="$2"
-  if command -v yq >/dev/null 2>&1; then
-    yq eval ".spec.template.spec.containers[]
-              | select(.name == \"$container\") | .image" "$file" \
-      | grep -v '^null$' | head -1
-    return
-  fi
-  # awk fallback: find the named container block, then its image: line.
-  awk -v name="$container" '
-    /^      - name: / { in_block = ($4 == name) ? 1 : 0; next }
-    in_block && /^        image: / { print $2; exit }
-  ' "$file"
-}
-
-# Same for initContainers.
-init_container_image() {
-  local file="$1"; local container="$2"
-  if command -v yq >/dev/null 2>&1; then
-    yq eval ".spec.template.spec.initContainers[]
-              | select(.name == \"$container\") | .image" "$file" \
-      | grep -v '^null$' | head -1
-    return
-  fi
-  awk -v name="$container" '
-    /^        - name: / { in_block = ($4 == name) ? 1 : 0; next }
-    in_block && /^          image: / { print $2; exit }
-  ' "$file"
-}
-
 # --- scenarios -------------------------------------------------------
 
 TMPDIR_R=$(mktemp -d)
@@ -157,29 +121,23 @@ assert_grep '^[[:space:]]+- name: CONTAINERSNAP_MODE$' \
     "$TMPDIR_R/default-mesh.yaml" \
     "CONTAINERSNAP_MODE env var present"
 
-# CONTAINERSNAP_INSTALLER_IMAGE env var must be set
-# and must match exactly what the init container's `image:` field
-# resolves to. Without it, the install script can't rmi its own image
-# at the end of install, and future pod replacements hit the
-# snapshotter-switch re-extract race.
-assert_grep '^[[:space:]]+- name: CONTAINERSNAP_INSTALLER_IMAGE$' \
-    "$TMPDIR_R/default-mesh.yaml" \
-    "CONTAINERSNAP_INSTALLER_IMAGE env var present"
-# The value next to CONTAINERSNAP_INSTALLER_IMAGE must match the installer
-# image referenced by the init container. Otherwise we'd rmi the wrong
-# image at end-of-install.
-INSTALLER_IMAGE_RENDER=$(init_container_image "$TMPDIR_R/default-mesh.yaml" install)
-INSTALLER_IMAGE_ENV=$(grep -A1 'CONTAINERSNAP_INSTALLER_IMAGE' "$TMPDIR_R/default-mesh.yaml" \
-                     | grep -E '^[[:space:]]+value: ' | head -1 \
-                     | sed -E 's/.*value: "([^"]+)".*/\1/')
-if [[ "$INSTALLER_IMAGE_RENDER" == "$INSTALLER_IMAGE_ENV" ]]; then
-  green "  PASS: CONTAINERSNAP_INSTALLER_IMAGE matches init container image"
+# The trigger port reaches the installer.
+if grep -A1 'CONTAINERSNAP_TRIGGER_PORT' "$TMPDIR_R/default-mesh.yaml" \
+   | grep -E '^[[:space:]]+value: "19891"$' >/dev/null; then
+  green "  PASS: CONTAINERSNAP_TRIGGER_PORT defaults to \"19891\""
   PASS=$((PASS + 1))
 else
-  red   "  FAIL: CONTAINERSNAP_INSTALLER_IMAGE value ($INSTALLER_IMAGE_ENV)"
-  red   "        does not match init container image ($INSTALLER_IMAGE_RENDER)"
-  red   "        the snapshotter-switch mitigation would rmi the wrong image at end-of-install"
+  red   "  FAIL: CONTAINERSNAP_TRIGGER_PORT default is not \"19891\""
   FAIL=$((FAIL + 1))
+fi
+# The installer reads the host through nsenter; it mounts only what it writes.
+if grep -E 'mountPath: /host/(etc/containerd|run/containersnap|var/lib/containersnap)$' \
+     "$TMPDIR_R/default-mesh.yaml" >/dev/null; then
+  red   "  FAIL: the installer mounts host paths it does not write"
+  FAIL=$((FAIL + 1))
+else
+  green "  PASS: the installer mounts only /usr/local/bin and /etc/systemd/system"
+  PASS=$((PASS + 1))
 fi
 # Default mode renders as "install".
 if grep -A2 'CONTAINERSNAP_MODE' "$TMPDIR_R/default-mesh.yaml" \
@@ -241,23 +199,6 @@ else
   grep -A6 "CONTAINERSNAP_EROFS_CACHE_CAP_BYTES" "$TMPDIR_R/default-mesh.yaml" \
     | sed 's/^/        /' >&2
   FAIL=$((FAIL + 1))
-fi
-
-# Watchdog and installer must use different images.
-INSTALLER_IMAGE=$(init_container_image "$TMPDIR_R/default-mesh.yaml" install)
-WATCHDOG_IMAGE=$(container_image "$TMPDIR_R/default-mesh.yaml" watchdog)
-echo "    installer: $INSTALLER_IMAGE"
-echo "    watchdog:  $WATCHDOG_IMAGE"
-if [[ -z "$INSTALLER_IMAGE" || -z "$WATCHDOG_IMAGE" ]]; then
-  red "  FAIL: could not extract installer or watchdog image from rendered yaml"
-  FAIL=$((FAIL + 1))
-elif [[ "$INSTALLER_IMAGE" == "$WATCHDOG_IMAGE" ]]; then
-  red "  FAIL: watchdog uses the SAME image as installer ($INSTALLER_IMAGE)"
-  red "        This triggers snapshotter-switch first-install race."
-  FAIL=$((FAIL + 1))
-else
-  green "  PASS: watchdog image differs from installer image"
-  PASS=$((PASS + 1))
 fi
 
 # Scenario 2: large erofsCacheCapBytes override (what triggered that bug).

@@ -26,7 +26,6 @@
 use crate::cache::ErofsCache;
 use crate::chainindex::ChainIndex;
 use crate::metrics::{Gauges, Metrics};
-use crate::overlay::{Overlay, SnapshotKind};
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -56,15 +55,13 @@ const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_http(
     port: u16,
-    overlay_root: PathBuf,
+    root: PathBuf,
     chain_index: ChainIndex,
-    // None in CRI-O mode, which has no snapshot database.
-    overlay: Option<Arc<Overlay>>,
     metrics: Arc<Metrics>,
     erofs_cache: Arc<ErofsCache>,
     bt_info_cache: Option<Arc<BtInfoCache>>,
 ) -> Result<()> {
-    let erofs_dir = overlay_root.join("erofs");
+    let erofs_dir = root.join("erofs");
     let addr: std::net::SocketAddr = ([0, 0, 0, 0], port).into();
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -89,7 +86,6 @@ pub async fn serve_http(
         }
         let erofs_dir = erofs_dir.clone();
         let chain_index = chain_index.clone();
-        let overlay = overlay.clone();
         let metrics = metrics.clone();
         let erofs_cache = erofs_cache.clone();
         let bt_info_cache = bt_info_cache.clone();
@@ -99,7 +95,6 @@ pub async fn serve_http(
                 &mut stream,
                 &erofs_dir,
                 &chain_index,
-                overlay.as_deref(),
                 &metrics,
                 &erofs_cache,
                 &bt_info_cache,
@@ -113,26 +108,9 @@ pub async fn serve_http(
     }
 }
 
-/// Compute the on-demand gauges from overlay + chain-index + erofs/ dir.
-/// Cheap: walks the redb once and stat()s each erofs file.
-fn collect_gauges(
-    overlay: Option<&Overlay>,
-    chain_index: &ChainIndex,
-    erofs_dir: &std::path::Path,
-) -> Gauges {
-    let mut active = 0u64;
-    let mut committed = 0u64;
-    if let Some(overlay) = overlay {
-        let _ = overlay.walk(|info| {
-            match info.kind {
-                SnapshotKind::Active => active += 1,
-                SnapshotKind::Committed => committed += 1,
-                SnapshotKind::View => {}
-            }
-            Ok(())
-        });
-    }
-
+/// Compute the on-demand gauges from the chain-index and the erofs/ dir.
+/// Cheap: stat()s each erofs file.
+fn collect_gauges(chain_index: &ChainIndex, erofs_dir: &std::path::Path) -> Gauges {
     let chain_count = chain_index.snapshot_map().len() as u64;
 
     let mut erofs_files = 0u64;
@@ -151,15 +129,9 @@ fn collect_gauges(
     }
 
     Gauges {
-        snapshots_active: active,
-        snapshots_committed: committed,
         chain_index_entries: chain_count,
         erofs_files,
         erofs_bytes,
-        containerd_switch_pending: std::path::Path::new(crate::metrics::CONTAINERD_SWITCH_MARKER)
-            .exists() as u64,
-        containerd_revert_pending: std::path::Path::new(crate::metrics::CONTAINERD_REVERT_MARKER)
-            .exists() as u64,
     }
 }
 
@@ -168,7 +140,6 @@ async fn handle_connection(
     stream: &mut tokio::net::TcpStream,
     erofs_dir: &std::path::Path,
     chain_index: &ChainIndex,
-    overlay: Option<&Overlay>,
     metrics: &Metrics,
     erofs_cache: &ErofsCache,
     bt_info_cache: &Option<Arc<BtInfoCache>>,
@@ -259,7 +230,7 @@ async fn handle_connection(
         if path == "/health" || path == "/healthz" {
             write_response(&mut writer, 200, "text/plain", b"ok").await?;
         } else if path == "/metrics" {
-            let gauges = collect_gauges(overlay, chain_index, erofs_dir);
+            let gauges = collect_gauges(chain_index, erofs_dir);
             let body = metrics.render(&gauges);
             // Prometheus exposition format uses text/plain; version 0.0.4
             write_response(

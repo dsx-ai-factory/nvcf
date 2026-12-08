@@ -15,7 +15,7 @@
       }
     ]
   },
-  "description": "Operator dashboard for the containersnap P2P snapshotter. Mirrors the metric groups documented in docs/operate/observe.md.",
+  "description": "Operator dashboard for containersnap. Mirrors the metric groups documented in docs/operate/observe.md.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -147,7 +147,7 @@
     {
       "type": "row",
       "id": 101,
-      "title": "Stampede coordination",
+      "title": "containerd pulls",
       "gridPos": {"h": 1, "w": 24, "x": 0, "y": 13},
       "collapsed": false,
       "panels": []
@@ -155,14 +155,16 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Coordination decisions (per-second)",
-      "description": "Where each Prepare's coordination decision landed: SkipSmallN (lone pull), SkipSmallSize (small image), Engage (stampede worth coordinating).",
+      "title": "Pulls the trigger saw, by result",
+      "description": "Each pull containerd sent to the trigger: local (layers here), peer (fetched from a peer), miss (no erofs anywhere: the registry serves it), error (failed inside containersnapd; the registry serves it).",
       "gridPos": {"h": 6, "w": 12, "x": 0, "y": 14},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
-        {"expr": "sum(rate(containersnap_pending_small_n_skipped_total[1m]))", "refId": "A", "legendFormat": "skip: small N"},
-        {"expr": "sum(rate(containersnap_coordination_skipped_size_total[1m]))", "refId": "B", "legendFormat": "skip: small size"},
-        {"expr": "sum(rate(containersnap_coordination_engaged_size_total[1m]))", "refId": "C", "legendFormat": "engage"}
+        {
+          "expr": "sum by (result) (rate(containersnap_containerd_lookups_total[5m]))",
+          "refId": "A",
+          "legendFormat": "{{result}}"
+        }
       ],
       "fieldConfig": {
         "defaults": {
@@ -174,14 +176,13 @@
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Wait-for-pending outcomes",
-      "description": "What happened to non-elected claimants that waited for the elected puller. Steady timed_out / puller_died > 0 means the elected puller is slow or unstable.",
+      "title": "Injected and missing layers (per node)",
+      "description": "Layers injected into containerd as erofs mounts, and those whose erofs image is missing (containers on them fail to start).",
       "gridPos": {"h": 6, "w": 12, "x": 12, "y": 14},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
-        {"expr": "sum(rate(containersnap_wait_for_pending_adopted_total[1m]))", "refId": "A", "legendFormat": "adopted"},
-        {"expr": "sum(rate(containersnap_wait_for_pending_timed_out_total[1m]))", "refId": "B", "legendFormat": "timed out"},
-        {"expr": "sum(rate(containersnap_wait_for_pending_puller_died_total[1m]))", "refId": "C", "legendFormat": "puller died"}
+        {"expr": "containersnap_containerd_injected_layers", "refId": "A", "legendFormat": "injected {{instance}}"},
+        {"expr": "containersnap_containerd_missing_layers", "refId": "B", "legendFormat": "missing {{instance}}"}
       ],
       "fieldConfig": {
         "defaults": {
@@ -193,35 +194,29 @@
     {
       "id": 8,
       "type": "stat",
-      "title": "Coordination engagement fraction (1h)",
-      "description": "Of all multi-claimant Prepares, the fraction where coordination engaged (large image × N). Closer to 1 means most stampedes were large-image; closer to 0 means most were small-image and parallelized.",
+      "title": "Pulls served without the registry (1h)",
+      "description": "Of the pulls the trigger saw, the fraction whose layers came from this node or a peer.",
       "gridPos": {"h": 4, "w": 8, "x": 0, "y": 20},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
         {
-          "expr": "sum(rate(containersnap_coordination_engaged_size_total[1h])) / clamp_min(sum(rate(containersnap_coordination_engaged_size_total[1h])) + sum(rate(containersnap_coordination_skipped_size_total[1h])), 1e-9)",
+          "expr": "sum(rate(containersnap_containerd_lookups_total{result=~\"local|peer\"}[1h])) / clamp_min(sum(rate(containersnap_containerd_lookups_total[1h])), 1e-9)",
           "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percentunit",
-          "min": 0,
-          "max": 1
-        }
-      },
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}}
     },
     {
       "id": 9,
       "type": "stat",
-      "title": "Pending advertisement effectiveness (1h)",
-      "description": "Fraction of initial Pending advertisements that produced an adopted waiter (rather than timing out or being dropped).",
+      "title": "Nodes missing the trigger",
+      "description": "Nodes where some allowRefs registry's hosts.toml lacks the pull trigger: their pulls skip containersnap.",
       "gridPos": {"h": 4, "w": 8, "x": 8, "y": 20},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
         {
-          "expr": "sum(rate(containersnap_wait_for_pending_adopted_total[1h])) / clamp_min(sum(rate(containersnap_pending_advertise_initial_total[1h])), 1e-9)",
+          "expr": "count(containersnap_containerd_trigger_registries < containersnap_containerd_trigger_registries_wanted) or vector(0)",
           "refId": "A"
         }
       ],
@@ -231,14 +226,12 @@
     {
       "id": 10,
       "type": "stat",
-      "title": "Heartbeat refreshes (rate)",
-      "description": "Pending heartbeat refreshes per second cluster-wide. Healthy: roughly (initial_advertise_rate) × (settle_period / heartbeat_interval).",
+      "title": "Injected layers without their erofs image",
+      "description": "Across the cluster. Containers on these layers fail to start; see docs/operate/troubleshoot.md#an-injected-layer-is-missing.",
       "gridPos": {"h": 4, "w": 8, "x": 16, "y": 20},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "targets": [
-        {"expr": "sum(rate(containersnap_pending_heartbeat_refresh_total[1m]))", "refId": "A"}
-      ],
-      "fieldConfig": {"defaults": {"unit": "ops"}},
+      "targets": [{"expr": "sum(containersnap_containerd_missing_layers) or vector(0)", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}}
     },
     {
@@ -287,23 +280,11 @@
       "panels": []
     },
     {
-      "id": 13,
-      "type": "timeseries",
-      "title": "Reconcile heals (rate)",
-      "description": "Self-heal events: orphan redb / snapshot dir / erofs file cleaned up. Sustained > 0.1/s indicates a drift-producing bug.",
-      "gridPos": {"h": 6, "w": 12, "x": 0, "y": 33},
-      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
-      "targets": [
-        {"expr": "sum(rate(containersnap_reconcile_heals_total[5m]))", "refId": "A", "legendFormat": "heals/s"}
-      ],
-      "fieldConfig": {"defaults": {"unit": "ops"}}
-    },
-    {
       "id": 14,
       "type": "timeseries",
       "title": "Erofs files + bytes on disk (per node)",
       "description": "Current count of cached erofs images and their total size on /var/lib/containersnap/overlay/erofs/. Hard cap is erofsCacheCapBytes.",
-      "gridPos": {"h": 6, "w": 12, "x": 12, "y": 33},
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 33},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "targets": [
         {"expr": "containersnap_erofs_files", "refId": "A", "legendFormat": "files {{instance}}"},
@@ -314,7 +295,7 @@
   ],
   "refresh": "30s",
   "schemaVersion": 39,
-  "tags": ["containersnap", "p2p", "snapshotter"],
+  "tags": ["containersnap", "p2p"],
   "templating": {
     "list": [
       {
@@ -336,7 +317,7 @@
   "time": {"from": "now-1h", "to": "now"},
   "timepicker": {},
   "timezone": "",
-  "title": "Containersnap P2P Snapshotter",
+  "title": "Containersnap",
   "uid": "containersnap-p2p",
   "version": 1,
   "weekStart": ""

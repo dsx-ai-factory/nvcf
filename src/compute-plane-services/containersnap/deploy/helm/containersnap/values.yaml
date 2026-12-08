@@ -20,7 +20,7 @@
 # --- Image -----------------------------------------------------------
 image:
   # The installer image: contains the containersnapd binary, mkfs.erofs, the
-  # install-on-host script, and the python containerd-config editor.
+  # install-on-host script, and the containerd configuration check.
   # Used by the DaemonSet's initContainer.
   # Built from deploy/installer/Dockerfile (linux/amd64 and linux/arm64);
   # set this to the registry you push it to.
@@ -28,16 +28,8 @@ image:
   tag: ""           # empty → uses Chart.appVersion
   pullPolicy: IfNotPresent
 
-  # Separate image for the watchdog container. MUST be a DIFFERENT image
-  # from the installer. The race: kubelet pre-pulls the
-  # installer image under the OLD snapshotter (overlayfs) for the init
-  # container; the init swaps containerd's default snapshotter to containersnap;
-  # the watchdog then needs the SAME image under the NEW snapshotter, and
-  # containerd's re-extract path looks up the uncompressed-tar by digest
-  # in content store and misses, producing "content not found" on first
-  # install. registry.k8s.io/pause is the canonical "do nothing forever"
-  # PID-1 image and is small enough that fresh-pull under containersnap is
-  # immediate.
+  # The watchdog container's image: anything that idles. The pod only has
+  # to stay Ready so a rolling update re-runs the installer.
   watchdog:
     repository: registry.k8s.io/pause
     tag: "3.10"
@@ -85,6 +77,9 @@ discovery:
 # --- Containersnap configuration ------------------------------------------
 allowRefs: "docker.io/,nvcr.io/"  # comma-separated image-prefix allow-list
 httpPort: 9880
+# The pull trigger, on 127.0.0.1 only; listed first in each allowRefs
+# registry's hosts.toml. Free on the node's loopback.
+triggerPort: 19891
 
 # BitTorrent peer-wire port for erofs swarming on large clusters.
 # 0 (default) = disabled; erofs transfer uses HTTP only. Set to a port
@@ -95,7 +90,7 @@ httpPort: 9880
 # blocks adoption. All nodes must use the same value.
 btPort: 0
 
-# Disk cap on /var/lib/containersnap/overlay/erofs/ in bytes.
+# Disk cap on the erofs images under hostPaths.containersnapState, in bytes.
 # Default: 107374182400 (100 GiB). Holds ~5–10 typical AI inference images
 # (vLLM/SGLang/NGC PyTorch are 10–30 GB each). When the cap is exceeded,
 # containersnapd evicts least-recently-used erofs images.
@@ -104,27 +99,28 @@ btPort: 0
 erofsCacheCapBytes: 107374182400
 
 # --- Mode -----------------------------------------------------------
-# Neither mode restarts or reloads containerd (it has no configuration
-# reload): a change of snapshotter takes effect when containerd next starts
-# on its own (node reboot, upgrade). See docs/operate/containerd.md.
+# Neither mode restarts, reloads or reconfigures containerd.
+# See docs/operate/containerd.md.
 #
-# `install` (default) — installer DS does the install on each scheduled node:
-#                        starts containersnapd and stages the containerd
-#                        configuration
-# `revert`             — installer DS undoes the install: undoes the recorded
-#                        containerd configuration edits, then removes
-#                        containersnapd at once if containerd does not use it,
-#                        or when containerd next starts if it does; keeps
-#                        /var/lib/containersnap
+# `install` (default) — on each node: check containerd's configuration
+#                        allows containersnapd (CRI registry config_path
+#                        set, overlayfs snapshotter), install containersnapd
+#                        and (re)start it. A node whose containerd does not
+#                        qualify keeps its init container failing, with the
+#                        reason in its log; nothing on it changes.
+# `revert`             — on each node: stop containersnapd, take the pull
+#                        trigger out of the hosts.toml files, turn every
+#                        injected layer into plain files in its containerd
+#                        snapshot, then remove containersnapd. Images and
+#                        running containers are kept.
 #
-# Recovery / uninstall flow:
+# Uninstall:
 #   helm upgrade containersnap chart --reuse-values --set mode=revert
-#   kubectl rollout status ds/containersnap -n containersnap --timeout=5m
+#   kubectl rollout status ds/containersnap -n containersnap --timeout=30m
 #   helm uninstall containersnap -n containersnap
 #
-# The revert init container script is idempotent — running it on a clean
-# node is a no-op. The install init container detects half-installed
-# state and refuses to proceed, pointing operators at this revert flow.
+# Both are idempotent: a revert that stopped part way (disk floor, a
+# missing erofs image) leaves containersnapd running and is run again.
 mode: install
 
 # --- DaemonSet placement --------------------------------------------
@@ -198,11 +194,11 @@ metrics:
 priorityClassName: ""
 
 # --- Host paths ------------------------------------------------------
-# These are the directories the initContainer needs hostPath mounts for.
+# The directories the initContainer writes on the host.
 # Override only if your distro puts these somewhere else.
 hostPaths:
   bin: /usr/local/bin
   systemd: /etc/systemd/system
-  containerdConfigDir: /etc/containerd
+  # containersnapd's data root: erofs images and its records. Put it on
+  # fast local disk; containersnapd creates it.
   containersnapState: /var/lib/containersnap
-  containersnapRun: /run/containersnap

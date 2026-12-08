@@ -35,8 +35,8 @@ spec:
       labels:
         {{- include "containersnap.selectorLabels" . | nindent 8 }}
     spec:
-      # nsenter into PID 1 + privileged is required to write systemd
-      # units and run systemctl and ctr on the host from inside the pod.
+      # nsenter into PID 1 + privileged: the installer runs systemctl and
+      # `containerd config dump` on the host from inside the pod.
       hostPID: true
       # The pod's address is the node's, so the metrics Service's endpoints
       # reach containersnapd, which runs on the host (templates/service.yaml).
@@ -110,6 +110,8 @@ spec:
               value: {{ .Values.allowRefs | quote }}
             - name: CONTAINERSNAP_HTTP_PORT
               value: {{ .Values.httpPort | quote }}
+            - name: CONTAINERSNAP_TRIGGER_PORT
+              value: {{ default 19891 .Values.triggerPort | quote }}
             - name: CONTAINERSNAP_BT_PORT
               value: {{ default 0 .Values.btPort | quote }}
             - name: CONTAINERSNAP_EROFS_CACHE_CAP_BYTES
@@ -117,35 +119,17 @@ spec:
               # get YAML-parsed as float and would render as scientific notation
               # otherwise, which containersnapd's u64 parser rejects.
               value: {{ printf "%d" (int64 .Values.erofsCacheCapBytes) | quote }}
-            # Pass the operator-chosen state path through to install-on-host.sh
-            # so containersnapd's --data-root + --overlay-root args land on the same
-            # filesystem the chart's hostPath mounts. Critical when the boot
-            # disk is slow — on a GKE H100 node pool moving from
-            # pd-balanced /var/lib/containersnap to local-NVMe
-            # /mnt/stateful_partition/kube-ephemeral-ssd/containersnap is a 34× cold-
-            # read speedup. The install script defaults to /var/lib/containersnap
-            # if this env is empty.
+            # containersnapd's --data-root. Put it on fast local disk: on a
+            # GKE H100 node pool, local NVMe
+            # (/mnt/stateful_partition/kube-ephemeral-ssd/containersnap)
+            # reads erofs images 34x faster than the pd-balanced boot disk.
             - name: CONTAINERSNAP_DATA_ROOT
               value: {{ .Values.hostPaths.containersnapState | quote }}
-            # Installer image ref, used by install-on-host.sh at the end
-            # of a successful install to drop the locally-cached image so
-            # future pod replacements get a fresh re-pull. Mitigates the
-            # snapshotter-switch race that fires on re-extract of an
-            # image originally pulled under a different snapshotter
-            #. MUST match `containersnap.image` exactly.
-            - name: CONTAINERSNAP_INSTALLER_IMAGE
-              value: {{ include "containersnap.image" . | quote }}
           volumeMounts:
             - name: host-bin
               mountPath: /host/usr/local/bin
             - name: host-systemd
               mountPath: /host/etc/systemd/system
-            - name: host-containerd
-              mountPath: /host/etc/containerd
-            - name: host-containersnap-state
-              mountPath: /host/var/lib/containersnap
-            - name: host-containersnap-run
-              mountPath: /host/run/containersnap
           resources:
             {{- toYaml .Values.resources.initContainer | nindent 12 }}
 
@@ -154,11 +138,6 @@ spec:
         # (managed by the initContainer). The watchdog just keeps the
         # DaemonSet pod Ready so a future operator-driven rolling update
         # re-runs the initContainer.
-        #
-        # IMPORTANT: this MUST be a different image from the installer.
-        # See `containersnap.watchdogImage` comment in _helpers.tpl.
-        # `registry.k8s.io/pause` is the canonical do-nothing PID-1 image
-        # and the right default — no shell, no command, no surprises.
         - name: watchdog
           image: {{ include "containersnap.watchdogImage" . }}
           imagePullPolicy: {{ .Values.image.watchdog.pullPolicy }}
@@ -175,15 +154,3 @@ spec:
           hostPath:
             path: {{ .Values.hostPaths.systemd }}
             type: Directory
-        - name: host-containerd
-          hostPath:
-            path: {{ .Values.hostPaths.containerdConfigDir }}
-            type: Directory
-        - name: host-containersnap-state
-          hostPath:
-            path: {{ .Values.hostPaths.containersnapState }}
-            type: DirectoryOrCreate
-        - name: host-containersnap-run
-          hostPath:
-            path: {{ .Values.hostPaths.containersnapRun }}
-            type: DirectoryOrCreate

@@ -15,8 +15,8 @@
 
 //! Download one erofs image from peers and verify it.
 //!
-//! Shared by the containerd snapshotter (`Prepare`) and CRI-O mode (pull
-//! trigger). Both key erofs images by the layer's OCI chain ID.
+//! Shared by containerd and CRI-O mode (both on a pull trigger). Both key
+//! erofs images by the layer's OCI chain ID.
 
 use crate::cache::ErofsCache;
 use crate::discovery::{Discovery, PeerInfo};
@@ -24,7 +24,6 @@ use crate::metrics::Metrics;
 use crate::transfer;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tracing::{info, warn};
 
 /// File name stem used for a key on disk and in peer URLs: `sha256:abc` → `sha256_abc`.
@@ -33,13 +32,6 @@ pub fn sanitize(key: &str) -> String {
 }
 
 /// A verified erofs image now on local disk.
-pub struct Fetched {
-    pub path: PathBuf,
-    pub size: u64,
-    pub peer: PeerInfo,
-    pub download_time: Duration,
-}
-
 /// Find a peer that serves `key`, download its erofs image into `erofs_dir`,
 /// and verify it. Fails if no peer has the key or the bytes don't verify; the
 /// caller then falls back to the registry.
@@ -54,7 +46,7 @@ pub async fn fetch_erofs(
     bt_port: u16,
     metrics: &Metrics,
     erofs_cache: &ErofsCache,
-) -> Result<Fetched> {
+) -> Result<PathBuf> {
     let peers = discovery.find_peers(key).await?;
     if peers.is_empty() {
         anyhow::bail!("no peer has {}", key);
@@ -74,11 +66,60 @@ pub async fn fetch_erofs(
         peer.addr, peer.port, sanitized
     );
 
+    // A peer has it: from here on this is a P2P attempt that adopts or fails.
+    metrics.inc_p2p_attempt();
     let start = std::time::Instant::now();
+    let fetched = download(
+        key,
+        &peers,
+        &peer,
+        bt_port,
+        my_addr,
+        &erofs_url,
+        &erofs_local,
+        metrics,
+    )
+    .await;
+    let size = match fetched {
+        Ok(size) => size,
+        Err(e) => {
+            metrics.inc_p2p_failed();
+            return Err(e);
+        }
+    };
+    let download_time = start.elapsed();
+    // Counted only when the download (and integrity check) succeeded.
+    metrics.inc_p2p_adopted(size);
+    metrics.observe_p2p_adopt(download_time.as_secs_f64(), size);
+    // Successful adoption = recently used, for LRU purposes.
+    erofs_cache.mark_used(&erofs_local);
+    info!(
+        "fetched {} from {} ({} MB in {:?})",
+        key,
+        peer.addr,
+        size / 1_000_000,
+        download_time
+    );
+    Ok(erofs_local)
+}
+
+/// Download `key` into `erofs_local` (BT swarm or HTTP) and verify it.
+/// Returns its size.
+#[allow(clippy::too_many_arguments)]
+async fn download(
+    key: &str,
+    peers: &[PeerInfo],
+    peer: &PeerInfo,
+    bt_port: u16,
+    my_addr: std::net::IpAddr,
+    erofs_url: &str,
+    erofs_local: &Path,
+    metrics: &Metrics,
+) -> Result<u64> {
     // A peer without --bt-port answers /bt/info with 404, so fetch fails
     // and we fall back to HTTP: BT never blocks adoption.
     let (result, via) = if bt_port > 0 && peers.len() >= 2 {
-        match bt_fetch(&peers, &peer, bt_port, my_addr, key, &erofs_local).await {
+        match bt_fetch(peers, peer, bt_port, my_addr, key, erofs_local).await {
             Ok(r) => {
                 info!(
                     "fetched {} via BT swarm ({} peers, {} MB)",
@@ -91,41 +132,27 @@ pub async fn fetch_erofs(
             Err(e) => {
                 warn!("BT swarm for {} failed ({}); falling back to HTTP", key, e);
                 // Clear any partial artifact the BT path may have left.
-                let _ = std::fs::remove_file(&erofs_local);
+                let _ = std::fs::remove_file(erofs_local);
                 (
-                    transfer::parallel_download(&erofs_url, &erofs_local, 8).await?,
+                    transfer::parallel_download(erofs_url, erofs_local, 8).await?,
                     Via::Http,
                 )
             }
         }
     } else {
         (
-            transfer::parallel_download(&erofs_url, &erofs_local, 8).await?,
+            transfer::parallel_download(erofs_url, erofs_local, 8).await?,
             Via::Http,
         )
     };
-    let size = result.size;
-    let download_time = start.elapsed();
-
     verify(
         key,
-        &erofs_local,
+        erofs_local,
         result.source_sha256.as_deref(),
         via,
         metrics,
     )?;
-
-    // Counted only when the download (and integrity check) succeeded.
-    metrics.inc_p2p_adopted(size);
-    // Successful adoption = recently used, for LRU purposes.
-    erofs_cache.mark_used(&erofs_local);
-
-    Ok(Fetched {
-        path: erofs_local,
-        size,
-        peer,
-        download_time,
-    })
+    Ok(result.size)
 }
 
 /// How the image arrived.

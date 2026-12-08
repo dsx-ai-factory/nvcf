@@ -14,7 +14,7 @@
 // limitations under the License.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // snapshots.proto imports google/protobuf well-known types. A system
+    // The containerd protos import google/protobuf well-known types. A system
     // protoc finds them in its own include dir; the hermetic protoc Bazel
     // passes in PROTOC does not, so Bazel sets PROTOC_WKT_DIR to them.
     let mut includes = vec!["proto".to_string()];
@@ -23,17 +23,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let includes: Vec<&str> = includes.iter().map(String::as_str).collect();
 
+    // containerd's own API, as a client: containersnapd injects snapshots
+    // through Snapshots and Leases, and lists images through Images.
     tonic_build::configure()
-        .build_server(true)
-        .build_client(false)
+        .build_server(false)
+        .build_client(true)
         .extern_path(".containerd.types", "crate::proto_types")
-        .compile_protos(&["proto/snapshots.proto"], &includes)?;
+        .compile_protos(
+            &[
+                "proto/snapshots.proto",
+                "proto/leases.proto",
+                "proto/images.proto",
+            ],
+            &includes,
+        )?;
 
     // Build types separately so we can include it as proto_types.
     tonic_build::configure()
         .build_server(false)
         .build_client(false)
-        .compile_protos(&["proto/types/mount.proto"], &includes)?;
+        .compile_protos(
+            &["proto/types/mount.proto", "proto/types/descriptor.proto"],
+            &includes,
+        )?;
 
     // Mesh discovery (HRW + gossip). Need both client and server —
     // containersnapd hosts the ContainersnapMesh service AND dials its peers via

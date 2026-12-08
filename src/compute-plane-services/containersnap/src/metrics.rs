@@ -165,71 +165,6 @@ pub struct Metrics {
     erofs_serves: AtomicU64,
     erofs_evictions: AtomicU64,
 
-    // Snapshotter call counts (bucketed by outcome)
-    prepare_cache_hit: AtomicU64,
-    prepare_p2p_adopted: AtomicU64,
-    prepare_delegated: AtomicU64,
-    prepare_not_found: AtomicU64,
-    /// Prepare ops refused at the disk-pressure pre-check. Operators should alert when this rises — it signals
-    /// the cluster's about to run out of disk on this node and containersnap
-    /// is fail-fasting to avoid producing cross-store drift.
-    prepare_disk_pressure_refused: AtomicU64,
-    commits_total: AtomicU64,
-    removes_total: AtomicU64,
-
-    // Self-healing
-    reconcile_heals: AtomicU64,
-
-    // Drift detection. reconcile_heals counts
-    // total actions; the per-direction breakdown below tells the
-    // operator WHICH way drift was happening — useful for diagnosing
-    // root cause.
-    //
-    //   redb_only:  redb claimed a snapshot existed but the filesystem
-    //               dir was gone (the "we crashed mid-Commit / mid-
-    //               Remove" direction)
-    //   fs_only:    filesystem dir existed but no redb entry (the "we
-    //               were in the middle of creating it" direction)
-    //   erofs_only: erofs file existed for a chain we have no
-    //               committed snapshot for (orphan from a Remove that
-    //               ran after we built the erofs but before redb agreed)
-    drift_redb_only: AtomicU64,
-    drift_fs_only: AtomicU64,
-    drift_erofs_only: AtomicU64,
-
-    // Startup self-fence. Bumped once per containersnapd boot
-    // when the persistent state-marker check at
-    // /var/lib/containersnap/.state-marker.json detects path drift (data_root
-    // changed while redb went empty) or count drift (redb wiped
-    // out-of-band). When this counter is > 0, Prepare RPCs return
-    // FailedPrecondition until the operator acknowledges via
-    // CONTAINERSNAP_ACK_DRIFT=1 and restarts. Operators should alert when
-    // this is > 0 — the node is in degraded mode and pods can't extract
-    // images through containersnap until reconciled.
-    startup_drift_detected: AtomicU64,
-
-    // Stampede prevention. Counts how often we acted as a puller
-    // (advertise_pending), refreshed via heartbeat, and waited for an
-    // active Pending peer to commit. Together with the existing
-    // prepare_p2p_adopted / prepare_delegated counters these tell the
-    // operator how the wait-or-pull arbitration is performing.
-    pending_advertise_initial: AtomicU64,
-    pending_heartbeat_refresh: AtomicU64,
-    pending_small_n_skipped: AtomicU64,
-    /// Coordination skipped because the cluster-aggregate work
-    /// (N × image_size) didn't justify the wait+P2P overhead. Hot
-    /// path for small images; bench tool for tuning
-    /// COORDINATION_PAYOFF_BYTES.
-    coordination_skipped_size: AtomicU64,
-    /// Coordination engaged because the aggregate work crossed the
-    /// payoff threshold. Counterpart of the above; together they
-    /// describe what the size-aware decision is actually doing.
-    coordination_engaged_size: AtomicU64,
-    wait_for_pending_started: AtomicU64,
-    wait_for_pending_adopted: AtomicU64,
-    wait_for_pending_timed_out: AtomicU64,
-    wait_for_pending_puller_died: AtomicU64,
-
     // Mesh discovery — only nonzero when --db-backend=mesh is selected.
     // Counters are sticky across the process lifetime; absence of motion
     // is itself a useful diagnostic ("are we gossiping at all?").
@@ -263,15 +198,8 @@ pub struct Metrics {
     // Naming convention: `containersnap_<thing>_seconds` for durations,
     // `containersnap_<thing>_bytes` for sizes. Prometheus histogram text
     // format with cumulative buckets + _sum + _count.
-    /// Time spent by a follower waiting for the elected puller to
-    /// commit a chain (from "I joined wait_for_pending" to "puller
-    /// committed, I can adopt"). Long tail here = puller is slow
-    /// for some chains, or coordination overhead is excessive.
-    wait_for_pending_seconds: Histogram,
-
-    /// End-to-end time for one P2P adoption: from "decided to adopt
-    /// from peer" to "erofs file fetched + mounted + chain committed
-    /// to redb". Includes HTTP transfer + erofs mount + commit.
+    /// Time for one P2P adoption: from "found a peer" to "erofs file
+    /// downloaded and verified".
     /// Compare to the bytes histogram below for an effective transfer-
     /// rate distribution.
     p2p_adopt_seconds: Histogram,
@@ -300,6 +228,17 @@ pub struct Metrics {
 
     /// CRI-O mode: 1 when the running CRI-O has loaded our store.
     crio_store_loaded: AtomicU64,
+
+    /// containerd mode: pulls the trigger saw, by [`CtrdLookup`] result.
+    ctrd_lookups: [AtomicU64; 4],
+    /// containerd mode: layers we injected (erofs mounts we own).
+    ctrd_injected_layers: AtomicU64,
+    /// containerd mode: injected layers whose erofs image is missing.
+    ctrd_missing_layers: AtomicU64,
+    /// containerd mode: registries whose hosts.toml lists the trigger first.
+    ctrd_trigger_registries: AtomicU64,
+    /// containerd mode: registries the trigger should be listed for.
+    ctrd_trigger_registries_wanted: AtomicU64,
 
     /// Layers left without an erofs image by the last build pass, by what
     /// stopped them ([`BuildStop`]).
@@ -345,6 +284,26 @@ impl CrioLookup {
     const LABELS: [&'static str; 5] = ["local", "peer", "miss", "error", "inactive"];
 }
 
+/// What the pull trigger did for one containerd pull (label `result` of
+/// `containersnap_containerd_lookups_total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtrdLookup {
+    /// Layers injected from erofs images already on this node (or already
+    /// in containerd).
+    Local = 0,
+    /// Layers injected after downloading erofs images from peers.
+    Peer = 1,
+    /// No peer has the image: containerd pulls every layer itself.
+    Miss = 2,
+    /// Lookup, download or injection failed (or timed out): containerd
+    /// pulls the layers we did not inject.
+    Error = 3,
+}
+
+impl CtrdLookup {
+    const LABELS: [&'static str; 4] = ["local", "peer", "miss", "error"];
+}
+
 impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -357,27 +316,6 @@ impl Metrics {
             erofs_builds: AtomicU64::new(0),
             erofs_serves: AtomicU64::new(0),
             erofs_evictions: AtomicU64::new(0),
-            prepare_cache_hit: AtomicU64::new(0),
-            prepare_p2p_adopted: AtomicU64::new(0),
-            prepare_delegated: AtomicU64::new(0),
-            prepare_not_found: AtomicU64::new(0),
-            prepare_disk_pressure_refused: AtomicU64::new(0),
-            commits_total: AtomicU64::new(0),
-            removes_total: AtomicU64::new(0),
-            reconcile_heals: AtomicU64::new(0),
-            drift_redb_only: AtomicU64::new(0),
-            drift_fs_only: AtomicU64::new(0),
-            drift_erofs_only: AtomicU64::new(0),
-            startup_drift_detected: AtomicU64::new(0),
-            pending_advertise_initial: AtomicU64::new(0),
-            pending_heartbeat_refresh: AtomicU64::new(0),
-            pending_small_n_skipped: AtomicU64::new(0),
-            coordination_skipped_size: AtomicU64::new(0),
-            coordination_engaged_size: AtomicU64::new(0),
-            wait_for_pending_started: AtomicU64::new(0),
-            wait_for_pending_adopted: AtomicU64::new(0),
-            wait_for_pending_timed_out: AtomicU64::new(0),
-            wait_for_pending_puller_died: AtomicU64::new(0),
             mesh_gossip_ticks: AtomicU64::new(0),
             mesh_gossip_errors: AtomicU64::new(0),
             mesh_sync_rpc_in: AtomicU64::new(0),
@@ -396,7 +334,6 @@ impl Metrics {
             mesh_membership_epoch: AtomicU64::new(0),
 
             // Histograms with appropriate bucket sets.
-            wait_for_pending_seconds: new_duration_histogram(),
             p2p_adopt_seconds: new_duration_histogram(),
             p2p_adopt_bytes: new_bytes_histogram(),
             erofs_build_seconds: new_duration_histogram(),
@@ -404,6 +341,11 @@ impl Metrics {
             http_serve_bytes: new_bytes_histogram(),
             crio_lookups: Default::default(),
             crio_store_loaded: AtomicU64::new(0),
+            ctrd_lookups: Default::default(),
+            ctrd_injected_layers: AtomicU64::new(0),
+            ctrd_missing_layers: AtomicU64::new(0),
+            ctrd_trigger_registries: AtomicU64::new(0),
+            ctrd_trigger_registries_wanted: AtomicU64::new(0),
             erofs_builds_deferred: Default::default(),
             erofs_removed: AtomicU64::new(0),
         })
@@ -429,6 +371,21 @@ impl Metrics {
 
     pub fn add_erofs_removed(&self, n: u64) {
         self.erofs_removed.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn inc_ctrd_lookup(&self, result: CtrdLookup) {
+        self.ctrd_lookups[result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// containerd mode: injected layers, those without their erofs image,
+    /// and registries whose hosts.toml lists the trigger first, of how many.
+    pub fn set_ctrd_state(&self, injected: u64, missing: u64, registries: u64, wanted: u64) {
+        self.ctrd_injected_layers.store(injected, Ordering::Relaxed);
+        self.ctrd_missing_layers.store(missing, Ordering::Relaxed);
+        self.ctrd_trigger_registries
+            .store(registries, Ordering::Relaxed);
+        self.ctrd_trigger_registries_wanted
+            .store(wanted, Ordering::Relaxed);
     }
 
     pub fn inc_crio_lookup(&self, result: CrioLookup) {
@@ -463,46 +420,8 @@ impl Metrics {
         }
     }
 
-    pub fn inc_prepare_cache_hit(&self) {
-        self.prepare_cache_hit.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_prepare_p2p_adopted(&self) {
-        self.prepare_p2p_adopted.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_prepare_delegated(&self) {
-        self.prepare_delegated.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_prepare_not_found(&self) {
-        self.prepare_not_found.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_prepare_disk_pressure_refused(&self) {
-        self.prepare_disk_pressure_refused
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    /// Read-only accessor for the disk-pressure refused counter.
-    /// Used by tests to verify the wired-up pre-check actually fired.
-    #[allow(dead_code)] // used in #[cfg(test)] modules only; bin target sees as dead
-    pub fn prepare_disk_pressure_refused_count(&self) -> u64 {
-        self.prepare_disk_pressure_refused.load(Ordering::Relaxed)
-    }
-
-    /// Bumped once per containersnapd boot when the state marker check
-    /// detects drift. Snapshot of the counter exposed for tests +
-    /// future operator alerting.
-    pub fn inc_startup_drift_detected(&self) {
-        self.startup_drift_detected.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[allow(dead_code)] // accessor for future operator-alerting integration + tests
-    pub fn startup_drift_detected_count(&self) -> u64 {
-        self.startup_drift_detected.load(Ordering::Relaxed)
-    }
-
     // --- Histogram observe methods ---
 
-    pub fn observe_wait_for_pending_seconds(&self, seconds: f64) {
-        self.wait_for_pending_seconds.observe(seconds);
-    }
     pub fn observe_p2p_adopt(&self, seconds: f64, bytes: u64) {
         self.p2p_adopt_seconds.observe(seconds);
         self.p2p_adopt_bytes.observe(bytes as f64);
@@ -513,74 +432,6 @@ impl Metrics {
     pub fn observe_http_serve(&self, seconds: f64, bytes: u64) {
         self.http_serve_seconds.observe(seconds);
         self.http_serve_bytes.observe(bytes as f64);
-    }
-    pub fn inc_commit(&self) {
-        self.commits_total.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_remove(&self) {
-        self.removes_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn add_reconcile_heals(&self, n: u64) {
-        if n > 0 {
-            self.reconcile_heals.fetch_add(n, Ordering::Relaxed);
-        }
-    }
-
-    /// Record per-direction drift counts from a reconcile pass. Each
-    /// call adds to the cumulative counters. `redb_only` / `fs_only` /
-    /// `erofs_only` correspond directly to the three fields of
-    /// `overlay::ReconcileReport`. Use this in addition to (not
-    /// instead of) `add_reconcile_heals` — the labeled counters tell
-    /// the operator which direction drift was; the total tells them
-    /// how much work the self-heal did.
-    pub fn record_drift(&self, redb_only: u64, fs_only: u64, erofs_only: u64) {
-        if redb_only > 0 {
-            self.drift_redb_only.fetch_add(redb_only, Ordering::Relaxed);
-        }
-        if fs_only > 0 {
-            self.drift_fs_only.fetch_add(fs_only, Ordering::Relaxed);
-        }
-        if erofs_only > 0 {
-            self.drift_erofs_only
-                .fetch_add(erofs_only, Ordering::Relaxed);
-        }
-    }
-
-    pub fn inc_pending_advertise_initial(&self) {
-        self.pending_advertise_initial
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_pending_heartbeat_refresh(&self) {
-        self.pending_heartbeat_refresh
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_pending_small_n_skipped(&self) {
-        self.pending_small_n_skipped.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_coordination_skipped_size(&self) {
-        self.coordination_skipped_size
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_coordination_engaged_size(&self) {
-        self.coordination_engaged_size
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_wait_for_pending_started(&self) {
-        self.wait_for_pending_started
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_wait_for_pending_adopted(&self) {
-        self.wait_for_pending_adopted
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_wait_for_pending_timed_out(&self) {
-        self.wait_for_pending_timed_out
-            .fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn inc_wait_for_pending_puller_died(&self) {
-        self.wait_for_pending_puller_died
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     // --- mesh ---
@@ -656,29 +507,6 @@ impl Metrics {
             erofs_builds: self.erofs_builds.load(Ordering::Relaxed),
             erofs_serves: self.erofs_serves.load(Ordering::Relaxed),
             erofs_evictions: self.erofs_evictions.load(Ordering::Relaxed),
-            prepare_cache_hit: self.prepare_cache_hit.load(Ordering::Relaxed),
-            prepare_p2p_adopted: self.prepare_p2p_adopted.load(Ordering::Relaxed),
-            prepare_delegated: self.prepare_delegated.load(Ordering::Relaxed),
-            prepare_not_found: self.prepare_not_found.load(Ordering::Relaxed),
-            prepare_disk_pressure_refused: self
-                .prepare_disk_pressure_refused
-                .load(Ordering::Relaxed),
-            commits_total: self.commits_total.load(Ordering::Relaxed),
-            removes_total: self.removes_total.load(Ordering::Relaxed),
-            reconcile_heals: self.reconcile_heals.load(Ordering::Relaxed),
-            drift_redb_only: self.drift_redb_only.load(Ordering::Relaxed),
-            drift_fs_only: self.drift_fs_only.load(Ordering::Relaxed),
-            drift_erofs_only: self.drift_erofs_only.load(Ordering::Relaxed),
-            startup_drift_detected: self.startup_drift_detected.load(Ordering::Relaxed),
-            pending_advertise_initial: self.pending_advertise_initial.load(Ordering::Relaxed),
-            pending_heartbeat_refresh: self.pending_heartbeat_refresh.load(Ordering::Relaxed),
-            pending_small_n_skipped: self.pending_small_n_skipped.load(Ordering::Relaxed),
-            coordination_skipped_size: self.coordination_skipped_size.load(Ordering::Relaxed),
-            coordination_engaged_size: self.coordination_engaged_size.load(Ordering::Relaxed),
-            wait_for_pending_started: self.wait_for_pending_started.load(Ordering::Relaxed),
-            wait_for_pending_adopted: self.wait_for_pending_adopted.load(Ordering::Relaxed),
-            wait_for_pending_timed_out: self.wait_for_pending_timed_out.load(Ordering::Relaxed),
-            wait_for_pending_puller_died: self.wait_for_pending_puller_died.load(Ordering::Relaxed),
             mesh_gossip_ticks: self.mesh_gossip_ticks.load(Ordering::Relaxed),
             mesh_gossip_errors: self.mesh_gossip_errors.load(Ordering::Relaxed),
             mesh_sync_rpc_in: self.mesh_sync_rpc_in.load(Ordering::Relaxed),
@@ -762,170 +590,8 @@ impl Metrics {
             "Total erofs files evicted by LRU cache cap.",
             s.erofs_evictions,
         );
-        line(
-            &mut out,
-            "containersnap_prepare_cache_hit_total",
-            "counter",
-            "Prepare calls that returned AlreadyExists from local DB.",
-            s.prepare_cache_hit,
-        );
-        line(
-            &mut out,
-            "containersnap_prepare_p2p_adopted_total",
-            "counter",
-            "Prepare calls that adopted from a peer.",
-            s.prepare_p2p_adopted,
-        );
-        line(
-            &mut out,
-            "containersnap_prepare_delegated_total",
-            "counter",
-            "Prepare calls that fell through to overlay delegate.",
-            s.prepare_delegated,
-        );
-        line(
-            &mut out,
-            "containersnap_prepare_not_found_total",
-            "counter",
-            "Prepare calls that returned NotFound (e.g. unknown parent chain).",
-            s.prepare_not_found,
-        );
-        line(
-            &mut out,
-            "containersnap_prepare_disk_pressure_refused_total",
-            "counter",
-            "Prepare calls refused at the disk-pressure pre-check (free \
-             space below threshold). Defence against the metadata-drift \
-             class. Sustained > 0 means the node is about to \
-             ENOSPC; operator should alert.",
-            s.prepare_disk_pressure_refused,
-        );
-        line(
-            &mut out,
-            "containersnap_drift_redb_only_total",
-            "counter",
-            "Drift detected by reconcile: snapshots that existed in redb \
-             but had no filesystem dir. Signal of interrupted Remove or \
-             OOM-killed Commit.",
-            s.drift_redb_only,
-        );
-        line(
-            &mut out,
-            "containersnap_drift_fs_only_total",
-            "counter",
-            "Drift detected by reconcile: filesystem dirs that existed \
-             without a matching redb entry. Signal of interrupted Prepare \
-             or crash mid-create.",
-            s.drift_fs_only,
-        );
-        line(
-            &mut out,
-            "containersnap_drift_erofs_only_total",
-            "counter",
-            "Drift detected by reconcile: erofs cache files with no \
-             matching committed chain in redb. Orphan from a Remove \
-             that completed after the erofs was built.",
-            s.drift_erofs_only,
-        );
-        line(
-            &mut out,
-            "containersnap_startup_drift_detected_total",
-            "counter",
-            "Startup self-fence: bumped once per containersnapd \
-             boot when the persistent state marker disagrees with the \
-             current redb — e.g. data_root changed silently or redb \
-             was wiped out-of-band. While > 0, Prepare RPCs are \
-             refused with FailedPrecondition until the operator \
-             acknowledges via CONTAINERSNAP_ACK_DRIFT=1 and restarts. Alert \
-             when this is > 0.",
-            s.startup_drift_detected,
-        );
-        line(
-            &mut out,
-            "containersnap_commits_total",
-            "counter",
-            "Total Commit RPCs handled.",
-            s.commits_total,
-        );
-        line(
-            &mut out,
-            "containersnap_removes_total",
-            "counter",
-            "Total Remove RPCs handled.",
-            s.removes_total,
-        );
-        line(
-            &mut out,
-            "containersnap_reconcile_heals_total",
-            "counter",
-            "Total self-heal actions taken (orphan redb/dir/erofs/sidecar removals).",
-            s.reconcile_heals,
-        );
 
         // Pending-advertisement / wait-or-pull arbitration counters.
-        line(
-            &mut out,
-            "containersnap_pending_advertise_initial_total",
-            "counter",
-            "Times this node became the HRW-designated puller and claimed a Pending advertisement at the start of a fetch.",
-            s.pending_advertise_initial,
-        );
-        line(
-            &mut out,
-            "containersnap_pending_heartbeat_refresh_total",
-            "counter",
-            "Pending-advertisement heartbeat refreshes sent — keeps the cluster-visible 'I'm pulling' marker alive while the pull is in progress.",
-            s.pending_heartbeat_refresh,
-        );
-        line(
-            &mut out,
-            "containersnap_pending_small_n_skipped_total",
-            "counter",
-            "Times the wait-or-pull arbitration was skipped because concurrent claimants were below STAMPEDE_THRESHOLD — small-N fast path, every claimant pulls in parallel.",
-            s.pending_small_n_skipped,
-        );
-        line(
-            &mut out,
-            "containersnap_coordination_skipped_size_total",
-            "counter",
-            "Times coordination was skipped because (N claimants × image bytes) was below COORDINATION_PAYOFF_BYTES — small image / small N regime where parallel pulls win wall-clock.",
-            s.coordination_skipped_size,
-        );
-        line(
-            &mut out,
-            "containersnap_coordination_engaged_size_total",
-            "counter",
-            "Times coordination engaged because the cluster-aggregate work crossed COORDINATION_PAYOFF_BYTES — large image or high N regime where coordination pays back.",
-            s.coordination_engaged_size,
-        );
-        line(
-            &mut out,
-            "containersnap_wait_for_pending_started_total",
-            "counter",
-            "Times this node entered the wait-for-Live loop because another peer holds the Pending slot for a chain.",
-            s.wait_for_pending_started,
-        );
-        line(
-            &mut out,
-            "containersnap_wait_for_pending_adopted_total",
-            "counter",
-            "Wait-for-Live loops that successfully adopted after the puller's Pending → Live promotion.",
-            s.wait_for_pending_adopted,
-        );
-        line(
-            &mut out,
-            "containersnap_wait_for_pending_timed_out_total",
-            "counter",
-            "Wait-for-Live loops that hit the absolute backstop without seeing Live — fell through to registry. Sustained motion indicates a wedged puller.",
-            s.wait_for_pending_timed_out,
-        );
-        line(
-            &mut out,
-            "containersnap_wait_for_pending_puller_died_total",
-            "counter",
-            "Wait-for-Live loops that exited early because the Pending marker disappeared (puller crashed or never claimed).",
-            s.wait_for_pending_puller_died,
-        );
 
         // Mesh discovery counters. All zero when --db-backend != mesh.
         line(
@@ -1002,20 +668,6 @@ impl Metrics {
         // Gauges
         line(
             &mut out,
-            "containersnap_snapshots_active",
-            "gauge",
-            "Active snapshots in containersnapd's redb.",
-            gauges.snapshots_active,
-        );
-        line(
-            &mut out,
-            "containersnap_snapshots_committed",
-            "gauge",
-            "Committed snapshots in containersnapd's redb.",
-            gauges.snapshots_committed,
-        );
-        line(
-            &mut out,
             "containersnap_chain_index_entries",
             "gauge",
             "Chain-index entries (one per committed chain ID).",
@@ -1034,20 +686,6 @@ impl Metrics {
             "gauge",
             "Total bytes of .erofs files on disk.",
             gauges.erofs_bytes,
-        );
-        line(
-            &mut out,
-            "containersnap_containerd_switch_pending",
-            "gauge",
-            "1 while containerd has not yet started with containersnap since install; it switches at its next start (reboot, upgrade).",
-            gauges.containerd_switch_pending,
-        );
-        line(
-            &mut out,
-            "containersnap_containerd_revert_pending",
-            "gauge",
-            "1 while a revert waits for containerd's next start to drop containersnap.",
-            gauges.containerd_revert_pending,
         );
 
         // Mesh gauges. Frozen at zero until the gossip loop runs;
@@ -1098,14 +736,9 @@ impl Metrics {
         // --- Histograms ---
         // These tell us where time is going inside the dissemination
         // pipeline. Without them, bench numbers are uninterpretable.
-        self.wait_for_pending_seconds.render(
-            "containersnap_wait_for_pending_seconds",
-            "Follower wait time from joining wait_for_pending to puller's commit.",
-            &mut out,
-        );
         self.p2p_adopt_seconds.render(
             "containersnap_p2p_adopt_seconds",
-            "End-to-end P2P adoption time: HTTP fetch + erofs mount + redb commit.",
+            "P2P adoption time: erofs download from a peer and verification.",
             &mut out,
         );
         self.p2p_adopt_bytes.render(
@@ -1147,6 +780,39 @@ impl Metrics {
                 self.crio_store_loaded.load(Ordering::Relaxed)
             )
             .ok();
+            let name = "containersnap_containerd_lookups_total";
+            writeln!(out, "# HELP {name} containerd mode: pulls the trigger saw, by result (miss and error: containerd pulls the layers itself).").ok();
+            writeln!(out, "# TYPE {name} counter").ok();
+            for (i, label) in CtrdLookup::LABELS.iter().enumerate() {
+                let v = self.ctrd_lookups[i].load(Ordering::Relaxed);
+                writeln!(out, "{name}{{result=\"{label}\"}} {v}").ok();
+            }
+            for (name, help, v) in [
+                (
+                    "containersnap_containerd_injected_layers",
+                    "containerd mode: layers injected into containerd as erofs mounts.",
+                    &self.ctrd_injected_layers,
+                ),
+                (
+                    "containersnap_containerd_missing_layers",
+                    "containerd mode: injected layers whose erofs image is missing; containers on them fail to start.",
+                    &self.ctrd_missing_layers,
+                ),
+                (
+                    "containersnap_containerd_trigger_registries",
+                    "containerd mode: registries whose hosts.toml lists the pull trigger first.",
+                    &self.ctrd_trigger_registries,
+                ),
+                (
+                    "containersnap_containerd_trigger_registries_wanted",
+                    "containerd mode: registries the pull trigger should be listed for (from --allow-refs); 0 in other modes.",
+                    &self.ctrd_trigger_registries_wanted,
+                ),
+            ] {
+                writeln!(out, "# HELP {name} {help}").ok();
+                writeln!(out, "# TYPE {name} gauge").ok();
+                writeln!(out, "{name} {}", v.load(Ordering::Relaxed)).ok();
+            }
             let name = "containersnap_erofs_builds_deferred";
             writeln!(out, "# HELP {name} Layers left without an erofs image by the last build pass because building would cross the free-space floor or the erofs cap, by which (first reason seen).").ok();
             writeln!(out, "# TYPE {name} gauge").ok();
@@ -1178,27 +844,6 @@ struct Snapshot {
     erofs_builds: u64,
     erofs_serves: u64,
     erofs_evictions: u64,
-    prepare_cache_hit: u64,
-    prepare_p2p_adopted: u64,
-    prepare_delegated: u64,
-    prepare_not_found: u64,
-    prepare_disk_pressure_refused: u64,
-    commits_total: u64,
-    removes_total: u64,
-    reconcile_heals: u64,
-    drift_redb_only: u64,
-    drift_fs_only: u64,
-    drift_erofs_only: u64,
-    startup_drift_detected: u64,
-    pending_advertise_initial: u64,
-    pending_heartbeat_refresh: u64,
-    pending_small_n_skipped: u64,
-    coordination_skipped_size: u64,
-    coordination_engaged_size: u64,
-    wait_for_pending_started: u64,
-    wait_for_pending_adopted: u64,
-    wait_for_pending_timed_out: u64,
-    wait_for_pending_puller_died: u64,
     mesh_gossip_ticks: u64,
     mesh_gossip_errors: u64,
     mesh_sync_rpc_in: u64,
@@ -1222,22 +867,10 @@ struct Snapshot {
 /// chain-index from this module.
 #[derive(Default)]
 pub struct Gauges {
-    pub snapshots_active: u64,
-    pub snapshots_committed: u64,
     pub chain_index_entries: u64,
     pub erofs_files: u64,
     pub erofs_bytes: u64,
-    /// 1 while /etc/containerd/containersnap-drop-pending exists: installed,
-    /// waiting for containerd's next start to switch to containersnap.
-    pub containerd_switch_pending: u64,
-    /// 1 while /etc/containerd/containersnap-revert-pending exists: reverted,
-    /// waiting for containerd's next start to drop containersnap.
-    pub containerd_revert_pending: u64,
 }
-
-/// Where the installer's markers live (deploy/installer/containersnap-activate.sh).
-pub const CONTAINERD_SWITCH_MARKER: &str = "/etc/containerd/containersnap-drop-pending";
-pub const CONTAINERD_REVERT_MARKER: &str = "/etc/containerd/containersnap-revert-pending";
 
 fn line(out: &mut String, name: &str, kind: &str, help: &str, value: u64) {
     use std::fmt::Write;
@@ -1259,13 +892,6 @@ mod tests {
         m.inc_p2p_checksum_mismatch();
         m.inc_erofs_build();
         m.inc_erofs_serve();
-        m.inc_prepare_cache_hit();
-        m.inc_prepare_p2p_adopted();
-        m.inc_prepare_delegated();
-        m.inc_prepare_not_found();
-        m.inc_commit();
-        m.inc_remove();
-        m.add_reconcile_heals(3);
         m.inc_mesh_gossip_tick();
         m.inc_mesh_gossip_error();
         m.inc_mesh_sync_rpc_in();
@@ -1277,13 +903,9 @@ mod tests {
         m.set_mesh_gauges(4, 1, 2, 7, 14, 42);
 
         let gauges = Gauges {
-            snapshots_active: 2,
-            snapshots_committed: 27,
             chain_index_entries: 27,
             erofs_files: 27,
             erofs_bytes: 1_234_567_890,
-            containerd_switch_pending: 1,
-            containerd_revert_pending: 0,
         };
 
         let out = m.render(&gauges);
@@ -1298,18 +920,6 @@ mod tests {
             "containersnap_erofs_builds_total",
             "containersnap_erofs_serves_total",
             "containersnap_erofs_evictions_total",
-            "containersnap_prepare_cache_hit_total",
-            "containersnap_prepare_p2p_adopted_total",
-            "containersnap_prepare_delegated_total",
-            "containersnap_prepare_not_found_total",
-            "containersnap_prepare_disk_pressure_refused_total",
-            "containersnap_drift_redb_only_total",
-            "containersnap_drift_fs_only_total",
-            "containersnap_drift_erofs_only_total",
-            "containersnap_startup_drift_detected_total",
-            "containersnap_commits_total",
-            "containersnap_removes_total",
-            "containersnap_reconcile_heals_total",
             "containersnap_mesh_gossip_ticks_total",
             "containersnap_mesh_gossip_errors_total",
             "containersnap_mesh_sync_rpc_in_total",
@@ -1325,13 +935,13 @@ mod tests {
             "containersnap_mesh_advertisement_chains",
             "containersnap_mesh_advertisement_entries",
             "containersnap_mesh_membership_epoch",
-            "containersnap_snapshots_active",
-            "containersnap_snapshots_committed",
             "containersnap_chain_index_entries",
             "containersnap_erofs_files",
             "containersnap_erofs_bytes",
-            "containersnap_containerd_switch_pending",
-            "containersnap_containerd_revert_pending",
+            "containersnap_containerd_injected_layers",
+            "containersnap_containerd_missing_layers",
+            "containersnap_containerd_trigger_registries",
+            "containersnap_containerd_trigger_registries_wanted",
             "containersnap_mesh_evicted_total",
         ] {
             assert!(
@@ -1355,10 +965,8 @@ mod tests {
         // Specific values landed.
         assert!(out.contains("containersnap_p2p_adopted_total 1\n"));
         assert!(out.contains("containersnap_p2p_bytes_in_total 1024\n"));
-        assert!(out.contains("containersnap_reconcile_heals_total 3\n"));
         assert!(out.contains("containersnap_erofs_bytes 1234567890\n"));
-        assert!(out.contains("containersnap_containerd_switch_pending 1\n"));
-        assert!(out.contains("containersnap_containerd_revert_pending 0\n"));
+        assert!(out.contains("containersnap_containerd_lookups_total{result=\"peer\"} 0\n"));
         assert!(out.contains("containersnap_mesh_gossip_ticks_total 1\n"));
         assert!(out.contains("containersnap_mesh_marked_dead_total 2\n"));
         assert!(out.contains("containersnap_mesh_members_alive 4\n"));
@@ -1392,16 +1000,6 @@ mod tests {
         assert!(m
             .render(&g)
             .contains("containersnap_p2p_attempts_total 3\n"));
-    }
-
-    #[test]
-    fn test_add_reconcile_heals_zero_is_noop() {
-        let m = Metrics::new();
-        m.add_reconcile_heals(0);
-        let g = Gauges::default();
-        assert!(m
-            .render(&g)
-            .contains("containersnap_reconcile_heals_total 0\n"));
     }
 
     // --- Histogram tests ---
@@ -1484,7 +1082,6 @@ mod tests {
     fn metrics_render_includes_histograms() {
         let m = Metrics::new();
         m.observe_p2p_adopt(2.5, 100 * 1024 * 1024);
-        m.observe_wait_for_pending_seconds(0.5);
         m.observe_erofs_build_seconds(10.0);
         m.observe_http_serve(1.2, 50 * 1024 * 1024);
         let g = Gauges::default();
@@ -1496,11 +1093,6 @@ mod tests {
         );
         assert!(
             out.contains("containersnap_p2p_adopt_bytes_count 1\n"),
-            "got:\n{}",
-            out
-        );
-        assert!(
-            out.contains("containersnap_wait_for_pending_seconds_count 1\n"),
             "got:\n{}",
             out
         );

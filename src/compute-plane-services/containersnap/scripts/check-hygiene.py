@@ -67,7 +67,13 @@ def extra_rules():
 
 SOURCE_EXT = {".rs", ".proto", ".py", ".sh", ".yaml", ".yml", ".toml", ".tpl", ".bazel", ".bzl"}
 # Third-party files that keep their own license header (listed in NOTICE).
-HEADER_SKIP = {"proto/snapshots.proto", "proto/types/mount.proto"}
+HEADER_SKIP = {
+    "proto/snapshots.proto",
+    "proto/types/mount.proto",
+    "proto/images.proto",
+    "proto/leases.proto",
+    "proto/types/descriptor.proto",
+}
 BINARY_OK = re.compile(r"^docs/figures/(assets/containersnap/[a-z-]+|containersnap-[a-z]+-(light|dark))\.png$")
 SELF = "scripts/check-hygiene.py"
 

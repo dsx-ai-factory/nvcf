@@ -25,7 +25,7 @@ tests:
           - exp_labels: {severity: warning, job: containersnapd, instance: node-a}
             exp_annotations:
               summary: "containersnapd on node-a does not answer"
-              description: "New pods on this node fail to start while containersnapd is down. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
+              description: "Pulls on this node go to the registries while containersnapd is down. After a reboot, containers on injected layers do not start until it runs. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
       - eval_time: 20m
         alertname: ContainersnapMetricsAbsent
         exp_alerts: []
@@ -47,21 +47,79 @@ tests:
               summary: "No containersnapd target is scraped"
               description: "No Prometheus scrapes containersnapd, so the other containersnap alerts cannot fire. Check the ServiceMonitor's labels against the Prometheus serviceMonitorSelector (metrics.serviceMonitor.labels)."
 
-  - name: fenced node
+  - name: injected layer missing for 10 m
     interval: 1m
     input_series:
-      - series: 'containersnap_startup_drift_detected_total{instance="node-a"}'
-        values: '1x5'
-      - series: 'containersnap_startup_drift_detected_total{instance="node-b"}'
-        values: '0x5'
+      - series: 'containersnap_containerd_missing_layers{instance="node-a"}'
+        values: '2x20'
+      - series: 'containersnap_containerd_missing_layers{instance="node-b"}'
+        values: '0x20'
     alert_rule_test:
-      - eval_time: 3m
-        alertname: ContainersnapNodeFenced
+      - eval_time: 8m
+        alertname: ContainersnapInjectedLayerMissing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ContainersnapInjectedLayerMissing
         exp_alerts:
           - exp_labels: {severity: warning, instance: node-a}
             exp_annotations:
-              summary: "containersnapd on node-a is fenced"
-              description: "The node refuses every new pod until the drift is resolved. See docs/operate/troubleshoot.md#a-node-refuses-every-new-pod-startup-drift."
+              summary: "node-a has 2 injected layer(s) without their erofs image"
+              description: "Containers of images using those layers fail to start on this node until a peer serves the image again or the images are removed (crictl rmi) and pulled again. See docs/operate/troubleshoot.md#an-injected-layer-is-missing."
+
+  - name: trigger not listed; CRI-O nodes (0 of 0) never fire
+    interval: 1m
+    input_series:
+      - series: 'containersnap_containerd_trigger_registries{instance="node-a"}'
+        values: '1x30'
+      - series: 'containersnap_containerd_trigger_registries_wanted{instance="node-a"}'
+        values: '2x30'
+      - series: 'containersnap_containerd_trigger_registries{instance="node-b"}'
+        values: '2x30'
+      - series: 'containersnap_containerd_trigger_registries_wanted{instance="node-b"}'
+        values: '2x30'
+      - series: 'containersnap_containerd_trigger_registries{instance="crio-node"}'
+        values: '0x30'
+      - series: 'containersnap_containerd_trigger_registries_wanted{instance="crio-node"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ContainersnapTriggerNotListed
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ContainersnapTriggerNotListed
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "The pull trigger is missing from a registry's hosts.toml on node-a"
+              description: "Pulls from that registry go straight to it, without containersnap. See `trigger entry` lines in `journalctl -u containersnapd`, and docs/operate/troubleshoot.md#pulls-skip-containersnap."
+
+  - name: trigger errors need a majority and at least 5 pulls
+    interval: 1m
+    input_series:
+      # node-a: a pull a minute, all errors.
+      - series: 'containersnap_containerd_lookups_total{instance="node-a", result="error"}'
+        values: '0+1x90'
+      - series: 'containersnap_containerd_lookups_total{instance="node-a", result="local"}'
+        values: '0x90'
+      # node-b: 10 a minute, 1 an error.
+      - series: 'containersnap_containerd_lookups_total{instance="node-b", result="error"}'
+        values: '0+1x90'
+      - series: 'containersnap_containerd_lookups_total{instance="node-b", result="peer"}'
+        values: '0+9x90'
+      # node-c: errors only, but 2 pulls.
+      - series: 'containersnap_containerd_lookups_total{instance="node-c", result="error"}'
+        values: '0 1 2 2x88'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: ContainersnapTriggerErrors
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: ContainersnapTriggerErrors
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: node-a}
+            exp_annotations:
+              summary: "Most pulls fail inside containersnapd on node-a"
+              description: "100% of pulls the trigger saw over 30 m ended in an error; those pulls went to the registries. See `containerd:` warnings in `journalctl -u containersnapd`."
 
   - name: checksum mismatch fires on one, clears after 15 m
     interval: 1m
@@ -113,20 +171,6 @@ tests:
             exp_annotations:
               summary: "Most peer fetches fail on node-a"
               description: "100% of peer fetches failed over 30 m; those layers came from the registry. See `P2P FAILED` lines in `journalctl -u containersnapd`."
-
-  - name: disk floor
-    interval: 1m
-    input_series:
-      - series: 'containersnap_prepare_disk_pressure_refused_total{instance="node-a"}'
-        values: '0 0 3 3 3'
-    alert_rule_test:
-      - eval_time: 3m
-        alertname: ContainersnapDiskFloor
-        exp_alerts:
-          - exp_labels: {severity: warning, instance: node-a}
-            exp_annotations:
-              summary: "containersnapd on node-a is refusing snapshots for disk space"
-              description: "Free space under the containersnap data root is below the floor. Free disk or lower erofsCacheCapBytes."
 
   - name: erofs builds deferred for 2 h
     interval: 1m

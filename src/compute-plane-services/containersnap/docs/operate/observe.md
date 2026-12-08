@@ -11,11 +11,10 @@ cluster. Every name below is exported by `src/metrics.rs`.
 **Contents**
 
 - [Scrape](#scrape)
-- [Has the node switched?](#has-the-node-switched)
+- [Are pulls going through it?](#are-pulls-going-through-it)
 - [Is it adopting?](#is-it-adopting)
-- [Is wait-or-pull engaging?](#is-wait-or-pull-engaging)
 - [Is mesh discovery healthy?](#is-mesh-discovery-healthy)
-- [Disk and self-heal](#disk-and-self-heal)
+- [Disk](#disk)
 - [CRI-O mode](#cri-o-mode)
 - [Logs](#logs)
 - [Alerts](#alerts)
@@ -43,35 +42,35 @@ Targets have `job="containersnapd"` and `instance` set to the node name.
 Without the operator, scrape every node's address at port 9880 with a
 `kubernetes_sd_configs` role `node` job.
 
-## Has the node switched?
+## Are pulls going through it?
 
-Install and revert take effect when containerd next starts
-([containerd.md](containerd.md#when-it-takes-effect)).
+containerd mode. One count per pull the trigger saw
+([ARCHITECTURE.md §2](../ARCHITECTURE.md#2-containerd-mode)).
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_containerd_switch_pending` | 1: installed, and containerd has not started with containersnap yet. |
-| `containersnap_containerd_revert_pending` | 1: reverted, and containerd has not started without containersnap yet. |
+| `containersnap_containerd_lookups_total{result="local\|peer\|miss\|error"}` | `local`: the layers were on this node; `peer`: fetched from a peer; `miss`: nobody had them; `error`: failed inside containersnapd. On `miss` and `error` the registry serves every layer. |
+| `containersnap_containerd_trigger_registries`, `_wanted` | Registries whose `hosts.toml` lists the trigger first, and how many should (from `--allow-refs`; 0 in CRI-O mode). Below wanted: pulls from the rest skip containersnap. |
+| `containersnap_containerd_injected_layers` | Layers injected into containerd as erofs mounts. |
+| `containersnap_containerd_missing_layers` | Injected layers whose erofs image is missing: containers on them fail to start ([troubleshoot.md](troubleshoot.md#an-injected-layer-is-missing)). |
 
-Nodes still waiting for a containerd start:
+The share of pulls served without the registry:
 
 ```promql
-sum(containersnap_containerd_switch_pending)
+sum(rate(containersnap_containerd_lookups_total{result=~"local|peer"}[1h]))
+/ sum(rate(containersnap_containerd_lookups_total[1h]))
 ```
 
 ## Is it adopting?
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_p2p_attempts_total` | Prepare tried to adopt a layer from a peer. |
-| `containersnap_p2p_adopted_total` | Adopted: downloaded, checked, mounted. |
-| `containersnap_p2p_failed_total` | The attempt failed and the layer was delegated. |
+| `containersnap_p2p_attempts_total` | A layer was fetched from a peer. |
+| `containersnap_p2p_adopted_total` | Downloaded and checked. |
+| `containersnap_p2p_failed_total` | The fetch failed; the layer comes from the registry. |
 | `containersnap_p2p_checksum_mismatches_total` | A download did not match its SHA-256. |
 | `containersnap_p2p_bytes_in_total` | Bytes received from peers. |
-| `containersnap_p2p_adopt_seconds` | Histogram: time per adoption. |
-| `containersnap_prepare_cache_hit_total` | The chain was already committed on this node. |
-| `containersnap_prepare_delegated_total` | Prepare went to overlayfs without trying a peer. |
-| `containersnap_prepare_disk_pressure_refused_total` | Prepare refused below the free-space floor. |
+| `containersnap_p2p_adopt_seconds` | Histogram: time per download, verification included. |
 | `containersnap_erofs_builds_total`, `containersnap_erofs_build_seconds` | erofs images built, and how long each took. |
 | `containersnap_erofs_serves_total` | erofs images served to peers. |
 
@@ -82,32 +81,15 @@ sum(rate(containersnap_p2p_adopted_total[5m]))
 / sum(rate(containersnap_p2p_attempts_total[5m]))
 ```
 
-Every first pull of a layer on a cluster is a registry pull, so the ratio
-is below 1 by design; what a healthy ratio is for a workload has not been
-established.
-
-## Is wait-or-pull engaging?
-
-Mesh discovery only ([ARCHITECTURE.md §2](../ARCHITECTURE.md#wait-or-pull)).
-
-| Metric | Meaning |
-|---|---|
-| `containersnap_pending_advertise_initial_total` | This node advertised Pending for a chain. |
-| `containersnap_pending_small_n_skipped_total` | No other claimant: this node pulled. |
-| `containersnap_coordination_skipped_size_total` | Claimants × image size under 100 GiB: every claimant pulled. |
-| `containersnap_coordination_engaged_size_total` | HRW picked one puller. |
-| `containersnap_pending_heartbeat_refresh_total` | The puller refreshed its Pending advertisement. |
-| `containersnap_wait_for_pending_started_total` | This node waited for the puller. |
-| `containersnap_wait_for_pending_adopted_total` | The wait ended in an adoption. |
-| `containersnap_wait_for_pending_puller_died_total` | The puller's Pending advertisement disappeared; HRW ran again. |
-| `containersnap_wait_for_pending_timed_out_total` | The wait hit 15 minutes; this node pulled. |
-| `containersnap_wait_for_pending_seconds` | Histogram: time from the start of a wait to the adoption. |
+Every first pull of a layer on a cluster is a registry pull, and so is
+every pull while a layer's erofs image is still being built; what a healthy
+share is for a workload has not been established.
 
 ## Is mesh discovery healthy?
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them. Alive is the cluster size minus one once gossip has converged. A Dead member is removed 10 m after it was last seen. |
+| `containersnap_mesh_members_alive`, `_suspect`, `_dead` | Members by state, as this node sees them, itself included: Alive is the cluster size once gossip has converged. A Dead member is removed 10 m after it was last seen. |
 | `containersnap_mesh_membership_epoch` | This node's membership incarnation. |
 | `containersnap_mesh_gossip_ticks_total` | Gossip rounds; about one per second. |
 | `containersnap_mesh_gossip_errors_total` | Failed `Sync` calls. A steady rate means an unreachable member. |
@@ -117,17 +99,14 @@ Mesh discovery only ([ARCHITECTURE.md §2](../ARCHITECTURE.md#wait-or-pull)).
 | `containersnap_mesh_advertisement_chains`, `_entries` | Chains, and advertisements, this node holds as a tracker. |
 | `containersnap_mesh_{advertise,lookup}_rpc_{in,out}_total`, `containersnap_mesh_sync_rpc_in_total` | Mesh RPCs. |
 
-## Disk and self-heal
+## Disk
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_erofs_files`, `containersnap_erofs_bytes` | erofs images on this node, and their size. |
+| `containersnap_erofs_files`, `containersnap_erofs_bytes`, `containersnap_chain_index_entries` | erofs images on this node, their size, and the chains served. |
 | `containersnap_erofs_builds_deferred{reason="disk_floor\|cap"}` | Layers the last pass left unbuilt, by reason. Non-zero for long means this node serves fewer layers. |
 | `containersnap_erofs_evictions_total` | erofs images evicted by the cap. |
-| `containersnap_erofs_removed_total` | CRI-O mode: erofs images deleted because no image uses them. |
-| `containersnap_reconcile_heals_total`, `containersnap_drift_{redb,fs,erofs}_only_total` | Self-heal removals, by which store had the orphan ([ARCHITECTURE.md §8](../ARCHITECTURE.md#8-self-heal-and-the-startup-self-fence)). A steady climb means something keeps producing orphans. |
-| `containersnap_startup_drift_detected_total` | Non-zero: the node is fenced ([troubleshoot.md](troubleshoot.md#a-node-refuses-every-new-pod-startup-drift)). |
-| `containersnap_snapshots_active`, `containersnap_snapshots_committed`, `containersnap_chain_index_entries` | Snapshots in redb; chains served. |
+| `containersnap_erofs_removed_total` | erofs images deleted because no image uses them. |
 
 ## CRI-O mode
 
@@ -138,11 +117,12 @@ Mesh discovery only ([ARCHITECTURE.md §2](../ARCHITECTURE.md#wait-or-pull)).
 
 ## Logs
 
-`journalctl -u containersnapd`. In containerd mode each Prepare logs one of
-`CACHE HIT`, `TRYING P2P` then `P2P ADOPTED` or `P2P FAILED`, or a
-delegation; in CRI-O mode each pull logs one line such as
-`crio: pull registry.example.com/x:1: 5/5 layer(s) ready (Local, 239µs)`.
-Self-heal logs `auto-healed: ...`; a fence logs `STARTUP DRIFT DETECTED`.
+`journalctl -u containersnapd`. Each pull the trigger answers logs one line
+such as `containerd: pull nvcr.io/x:1: 5/5 layer(s) ready (Peer, 2.1s)`
+(`crio: pull ...` in CRI-O mode); a miss is logged at debug level, an error
+as a warning. Peer downloads log `P2P ADOPTED` or `P2P FAILED`; trigger
+entries log `go through the trigger` and `was rewritten without the
+trigger`.
 
 ## Alerts
 
@@ -154,20 +134,21 @@ against a cluster's data.
 
 | Alert | Fires when |
 |---|---|
-| `ContainersnapdDown` | A node's containersnapd has not answered a scrape for 5 m. New pods on that node fail to start. |
+| `ContainersnapdDown` | A node's containersnapd has not answered a scrape for 5 m. Pulls there go to the registries; after a reboot, containers on injected layers do not start. |
 | `ContainersnapMetricsAbsent` | No containersnapd target has been scraped for 15 m: the other alerts cannot fire. |
-| `ContainersnapNodeFenced` | A node is fenced by startup drift and refuses every new pod. |
+| `ContainersnapInjectedLayerMissing` | Injected layers have had no erofs image for 10 m: containers on them fail to start. |
+| `ContainersnapTriggerNotListed` | A registry's `hosts.toml` has lacked the trigger for 15 m. |
+| `ContainersnapTriggerErrors` | More than half of a node's pulls through the trigger (at least 5) ended in an error over 30 m, for 30 m. |
 | `ContainersnapChecksumMismatch` | A peer served a layer that failed its SHA-256 check in the last 15 m. |
 | `ContainersnapPeerFetchFailing` | More than half of a node's peer fetches (at least 5) failed over 30 m, for 30 m. |
-| `ContainersnapDiskFloor` | Prepare refused a snapshot for disk space in the last 15 m. |
 | `ContainersnapErofsBuildsDeferred` | A node has left erofs builds deferred for 2 h. |
 | `ContainersnapGossipRestarting` | The mesh gossip loop panicked in the last 15 m. |
 
 ## Dashboard
 
-`deploy/helm/containersnap/files/containersnap-dashboard.json`: 14 panels
-on peer adoption, wait-or-pull coordination, mesh membership and
-self-heal. With `metrics.dashboard.enabled=true` the chart ships it as a
+`deploy/helm/containersnap/files/containersnap-dashboard.json`: panels on
+peer adoption, containerd pulls through the trigger, mesh membership and
+disk. With `metrics.dashboard.enabled=true` the chart ships it as a
 ConfigMap labelled for the Grafana dashboard sidecar
 (`metrics.dashboard.labels`, `metrics.dashboard.namespace`); otherwise
 import the file in Grafana. It takes its datasource from a
