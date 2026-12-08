@@ -1301,6 +1301,12 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 	if err != nil {
 		return nscapture.Record{}, false, err
 	}
+	if n.c.verifyEnded(ctx, cm.Data) {
+		// Its verification ended with its namespace (verify_abandoned.go):
+		// it restores nowhere, a same-named namespace included, and the
+		// namespace is admitted as one without a capture, held for it.
+		return nscapture.Record{}, false, nil
+	}
 	rec, ok, err := nscapture.DecodeRecord(key, cm.Data)
 	if !ok || err != nil {
 		return nscapture.Record{}, false, err

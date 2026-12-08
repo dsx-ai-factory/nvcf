@@ -4,16 +4,30 @@
 package agent
 
 // A capture being verified is verified only by a restore of it, in its
-// own namespace, whose pods serve (restored_verify.go). When the namespace
-// goes first (the function undeployed, before any restore of it or before
-// one had served for restoredServedFor), nothing can verify it any more,
-// and nothing said so: the record stayed "verifying", with no outcome
-// counted and no summary line. The node reaper (reapNode) now marks such a
-// record abandoned: once, by whichever agent updates it first, which
-// counts the outcome (metrics.CaptureAbandoned) and writes the summary
-// line. The record keeps its state, so admission and the next deployment's
-// capture (groupRecaptures) treat it as before; nvsnap-server shows it as
-// abandoned (fnstatus).
+// own namespace, whose pods serve (restored_verify.go). When that
+// namespace ends first (the function undeployed or scaled to zero before
+// a restore of it served), nothing can verify it any more: the
+// verification has ended, with neither outcome. Its namespace ends when
+// it is deleted, being deleted, or created again under the same name
+// after the capture started (another instance, which the capture was not
+// taken from).
+//
+// Such a capture is abandoned (state criuGroupStateAbandoned): a final
+// state, so admission holds the configuration's next instance for a
+// capture, the capture is not refused, and the record retires once idle
+// (record_retire.go). An abandoned capture is neither a failure nor a
+// success, so it does not spend the configuration's capture attempts
+// (criuGroupMaxCaptures, which bound the captures that failed); its own
+// bound, criuGroupMaxAbandoned, keeps a configuration whose namespaces
+// keep vanishing mid-verify from being captured without end. A verify
+// restore that ended cold while its namespace existed is a failure
+// (resolveColdVerify), counted as one, whenever the namespace goes.
+//
+// The node reaper (reapNode) ends every such record in one sweep; a claim
+// of the record (claimGroupRecord) ends it first too, and admission and
+// the capture's checks (groupRecaptures) read it as ended before either
+// has run. The outcome (metrics.CaptureAbandoned) and its summary line are
+// recorded once, by the agent that first marks the record.
 
 import (
 	"context"
@@ -27,14 +41,97 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fnstatus"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
-// groupAbandonedKey is when a capture being verified was found with its
-// namespace gone (fnstatus.AbandonedKey).
-const groupAbandonedKey = fnstatus.AbandonedKey
+const (
+	// criuGroupStateAbandoned is a capture whose verification ended with
+	// its namespace, before any outcome.
+	criuGroupStateAbandoned = fnstatus.StateAbandoned
+	// groupAbandonedKey is when a capture was first found abandoned
+	// (fnstatus.AbandonedKey).
+	groupAbandonedKey = fnstatus.AbandonedKey
+	// groupAbandonedCapturesKey counts a record's captures that were
+	// abandoned; they are not among its spent attempts.
+	groupAbandonedCapturesKey = "abandonedCaptures"
+	// criuGroupMaxAbandoned bounds the abandoned captures of one
+	// configuration. Each capture freezes a serving instance; one whose
+	// namespaces keep going before a restore serves (an undeploy right
+	// after each scale-up) pays that for nothing. Three matches
+	// criuGroupMaxCaptures: with both, one configuration is captured at
+	// most criuGroupMaxCaptures+criuGroupMaxAbandoned-1 times (five) until
+	// its record retires.
+	criuGroupMaxAbandoned = 3
+)
 
-// resolveAbandonedVerifies marks abandoned every capture being verified
-// whose namespace is gone.
+// captureBudgetLeft reports whether group record d may be captured again
+// as far as its attempts go: fewer than criuGroupMaxCaptures not
+// abandoned (spent: failed, or under way), and fewer than
+// criuGroupMaxAbandoned abandoned. olderRule allows one capture past the
+// spent bound (criuGroupRecaptures).
+func captureBudgetLeft(d map[string]string, olderRule bool) bool {
+	n, _ := strconv.Atoi(d["captures"])
+	abandoned, _ := strconv.Atoi(d[groupAbandonedCapturesKey])
+	spent := n - abandoned
+	if olderRule {
+		return spent <= criuGroupMaxCaptures && abandoned < criuGroupMaxAbandoned
+	}
+	return spent < criuGroupMaxCaptures && abandoned < criuGroupMaxAbandoned
+}
+
+// verifyEnded reports a capture being verified whose namespace has ended
+// (namespaceEnded). Unknown reads as not ended: a record is only given
+// up on what is known.
+func (c *criuAutoRestorer) verifyEnded(ctx context.Context, d map[string]string) bool {
+	ns := d["sourceNamespace"]
+	if d["state"] != criuGroupStateVerifying || ns == "" {
+		return false
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	return c.namespaceEnded(ctx, ns, started)
+}
+
+// namespaceEnded reports a namespace that is gone or being deleted
+// (goneOrDeleting), or was created after since: another namespace of the
+// same name. A zero since checks only that it is gone.
+func (c *criuAutoRestorer) namespaceEnded(ctx context.Context, name string, since time.Time) bool {
+	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if goneOrDeleting(ns, err) {
+		return true
+	}
+	return err == nil && !since.IsZero() && ns.CreationTimestamp.After(since)
+}
+
+// abandoned is record data d as it reads once its ended verification is
+// abandoned (abandonVerify), for a decision taken before the record is
+// written.
+func abandoned(d map[string]string) map[string]string {
+	v := make(map[string]string, len(d)+3)
+	for k, x := range d {
+		v[k] = x
+	}
+	abandonData(v, d["sourceNamespace"], time.Now())
+	return v
+}
+
+// abandonData makes record data d, a capture being verified in namespace
+// ns, abandoned at now. It reports whether this is the capture's first
+// abandonment: an earlier agent may have stamped groupAbandonedKey and
+// kept the state, and its outcome is counted already.
+func abandonData(d map[string]string, ns string, now time.Time) bool {
+	first := d[groupAbandonedKey] == ""
+	if first {
+		d[groupAbandonedKey] = now.UTC().Format(time.RFC3339)
+	}
+	n, _ := strconv.Atoi(d[groupAbandonedCapturesKey])
+	d[groupAbandonedCapturesKey] = strconv.Itoa(n + 1)
+	d["state"] = criuGroupStateAbandoned
+	d["reason"] = abandonReason(ns, d)
+	return first
+}
+
+// resolveAbandonedVerifies abandons every capture being verified whose
+// namespace has ended, unless its verify restore ended cold first.
 func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now time.Time) {
 	records, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).List(ctx,
 		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
@@ -45,32 +142,35 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 	for i := range records.Items {
 		r := &records.Items[i]
 		key, ok := strings.CutPrefix(r.Name, criuGroupConfigMapPrefix)
-		ns := r.Data["sourceNamespace"]
-		if !ok || r.Data["state"] != criuGroupStateVerifying || ns == "" || r.Data[groupAbandonedKey] != "" {
+		if !ok || !c.verifyEnded(ctx, r.Data) {
 			continue
 		}
-		if !c.namespaceGone(ctx, ns) {
-			continue
+		ns := r.Data["sourceNamespace"]
+		if _, v2 := r.Data[nscapture.SchemaVersionKey]; v2 {
+			// A verify restore that ended cold failed, wherever its
+			// namespace is now.
+			if n := c.a.namespaceCapture(); n != nil && n.resolveColdVerify(ctx, key, ns, logrus.NewEntry(c.a.log)) {
+				continue
+			}
 		}
 		c.abandonVerify(ctx, key, ns, now)
 	}
 }
 
-// abandonVerify marks the capture of record key, being verified in
-// namespace ns, abandoned, and records the outcome when this agent is the
-// one that marked it.
+// abandonVerify abandons the capture of record key, being verified in
+// namespace ns, and records the outcome when this agent is the first to
+// mark it.
 func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, now time.Time) {
 	var (
-		marked bool
-		data   map[string]string
+		first bool
+		data  map[string]string
 	)
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		marked = false
-		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d[groupAbandonedKey] != "" {
-			return false // verified, captured again, or marked by another agent
+		first, data = false, nil
+		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns {
+			return false // verified, failed, captured again, or ended by another agent
 		}
-		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), abandonReason(ns, d)
-		marked = true
+		first = abandonData(d, ns, now)
 		data = make(map[string]string, len(d))
 		for k, v := range d {
 			data[k] = v
@@ -80,22 +180,20 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 		c.a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU capture: cannot mark an abandoned verification; trying on the next sweep")
 		return
 	}
-	if marked {
+	if first {
 		c.observeAbandoned(ctx, key, ns, data, now)
 	}
 }
 
 // abandonReason is the reason recorded for the abandoned capture d of
-// namespace ns: what happens to its configuration next. Within its capture
-// attempts the next deployment captures it again (groupRecaptures); past
-// them only the record's retirement once idle (record_retire.go) does.
+// namespace ns: what happens to its configuration next.
 func abandonReason(ns string, d map[string]string) string {
 	next := "the configuration's next deployment captures it again"
-	if n, _ := strconv.Atoi(d["captures"]); n >= criuGroupMaxCaptures {
-		next = fmt.Sprintf("the configuration has used its %d capture attempts and starts cold until this record is retired, %d days after its last use",
-			criuGroupMaxCaptures, int(idleRecordAge/(24*time.Hour)))
+	if !captureBudgetLeft(d, false) {
+		next = fmt.Sprintf("the configuration is out of capture attempts (%d failed or %d abandoned) and starts cold until this record is retired, %d days after its last use",
+			criuGroupMaxCaptures, criuGroupMaxAbandoned, int(idleRecordAge/(24*time.Hour)))
 	}
-	return fmt.Sprintf("abandoned: namespace %s was removed before a restore of this capture served; %s", ns, next)
+	return fmt.Sprintf("abandoned: namespace %s ended before a restore of this capture served; %s", ns, next)
 }
 
 // observeAbandoned records a capture abandoned before its verification:
@@ -105,7 +203,8 @@ func (c *criuAutoRestorer) observeAbandoned(ctx context.Context, key, ns string,
 	ranks := recordRanks(d)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureAbandoned, "", gpu, ranks)
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "outcome": metrics.CaptureAbandoned,
-		"namespace": ns, "ranks": ranks, "gpu": gpu, "restores": len(strings.Fields(d["restores"])), "bundle": c.a.currentBundle()}
+		"namespace": ns, "ranks": ranks, "gpu": gpu, "restores": len(strings.Fields(d["restores"])), "bundle": c.a.currentBundle(),
+		"captures": d["captures"], "abandonedCaptures": d[groupAbandonedCapturesKey]}
 	if t, err := time.Parse(time.RFC3339, d["startedAt"]); err == nil {
 		fields["seconds"] = int(now.Sub(t).Seconds())
 	}
