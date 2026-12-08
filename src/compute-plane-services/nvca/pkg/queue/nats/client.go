@@ -97,29 +97,7 @@ func NewClientWithURLAndHostOverride(
 		return nil, fmt.Errorf("create nkey auth option: %w", err)
 	}
 
-	opts := []nats.Option{
-		nkeyAuthOption,
-		nats.Name(fmt.Sprintf("nvca-queue-client/%s", clusterID)),
-	}
-	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
-
-	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
-	if err != nil {
-		return nil, fmt.Errorf("connect to NATS: %w", err)
-	}
-
-	js, err := jetstream.New(nc)
-	if err != nil {
-		_ = nc.Drain()
-		return nil, fmt.Errorf("init jetstream: %w", err)
-	}
-
-	return &client{
-		clusterID: clusterID,
-		nc:        nc,
-		js:        js,
-		consumers: map[string]jetstream.Consumer{},
-	}, nil
+	return newClientWithAuth(ctx, natsURL, natsHostOverride, clusterID, nkeyAuthOption)
 }
 
 func natsURLOrDefault(natsURL string) string {

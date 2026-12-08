@@ -1232,7 +1232,7 @@
                 },
                 "natsURL": {
                     "type": "string",
-                    "description": "(REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration.",
+                    "description": "(REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration. Use one URL that load-balances across the NATS servers.",
                     "default": ""
                 },
                 "natsHostOverride": {
