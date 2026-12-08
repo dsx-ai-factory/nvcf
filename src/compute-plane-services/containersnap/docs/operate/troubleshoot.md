@@ -23,10 +23,13 @@ refers to is described in [ARCHITECTURE.md §7](../ARCHITECTURE.md#7-state).
 `containersnap_p2p_attempts_total` stays at 0, or every attempt ends in
 `P2P FAILED`. Check, in order:
 
-1. `crictl info | grep '"snapshotter"'` says `containersnap`. If not, a
-   file in containerd's `imports` changed after install, or containerd was
-   not reloaded: `containerd config dump | python3 update_containerd_config.py --check-dump -`
-   shows what is in effect.
+1. `crictl info | grep '"snapshotter"'` (or, without crictl,
+   `ctr plugins ls | grep containersnap`) shows what the running containerd
+   uses. `containerd config dump` shows what its files say; if the two
+   differ, containerd was not reloaded since the files changed. If the
+   files no longer name containersnap, a file in containerd's `imports`
+   changed after install: restart the installer pod on that node, which
+   sets the configuration again.
 2. `disable_snapshot_annotations` is `false` in the merged configuration.
    With `true`, no Prepare carries a chain ID and containersnap delegates
    every layer, with no error.
@@ -103,15 +106,22 @@ image on the node is pulled again afterwards, and running containers lose
 their images' snapshots: drain the node first.
 
 ```bash
+# containersnapd's overlay root: the unit's --overlay-root, if it sets one
+overlay=$(systemctl cat containersnapd | grep -o -- '--overlay-root [^ ]*' | cut -d' ' -f2)
+overlay=${overlay:-/var/lib/containersnap/overlay}
 systemctl stop kubelet containersnapd containerd
 rm -f /var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db
 rm -rf /var/lib/containerd/io.containerd.snapshotter.v1.containersnap/*
-rm -rf /var/lib/containersnap/overlay/{metadata.db,snapshots/*,erofs/*}
+rm -rf "$overlay"/{metadata.db,snapshots/*,erofs/*}
+# the state marker still counts the old snapshots; without it containersnapd
+# starts unfenced and records the new, empty state
+rm -f /var/lib/containersnap/.state-marker.json
 systemctl start containerd containersnapd kubelet
 ```
 
 Wiping only one side, or only containersnapd's database while it is
-stopped, causes the failure above.
+stopped, causes the failure above. Keeping the state marker makes
+containersnapd fence itself ([startup drift](#a-node-refuses-every-new-pod-startup-drift)).
 
 Deleting `meta.db` keeps the layer blobs in containerd's content store, so
 the next pull of an image may download nothing. For a cold-pull

@@ -440,7 +440,8 @@
     {
       "id": "containersnap",
       "path": "src/compute-plane-services/containersnap",
-      "service_name": "containersnap"
+      "service_name": "containersnap",
+      "initial_version": "0.1.0"
     },
     {
       "id": "cloud-tasks",

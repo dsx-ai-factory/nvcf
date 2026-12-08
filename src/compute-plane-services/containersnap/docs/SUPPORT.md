@@ -45,7 +45,7 @@ containersnap; no record of those runs is kept in this tree.
 | Setup | Effect | Evidence |
 |---|---|---|
 | An imported containerd file with `imports` of its own | The installer refuses | `deploy/update_containerd_config.py` |
-| A merged containerd configuration that still does not use containersnap after the edits | The installer undoes its edits and fails | `deploy/installer/install-on-host.sh`, [ARCHITECTURE.md §9](ARCHITECTURE.md#9-what-containersnap-needs-from-containerd) |
+| A merged containerd configuration that still does not use containersnap after the edits | The installer tries to undo its edits and fails, saying whether the undo worked | `deploy/installer/install-on-host.sh`, [ARCHITECTURE.md §9](ARCHITECTURE.md#9-what-containersnap-needs-from-containerd) |
 | Changing `--data-root` on a node that already has state | The installer refuses | `deploy/installer/install-on-host.sh` |
 | A half-finished earlier install | The installer refuses and points at revert mode | `deploy/installer/install-on-host.sh` |
 | `discovery.registry.url` (`--registry`) | Needs a registry server this repository does not ship | [ARCHITECTURE.md §6](ARCHITECTURE.md#6-discovery) |

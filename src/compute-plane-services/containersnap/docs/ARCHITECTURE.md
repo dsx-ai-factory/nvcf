@@ -390,11 +390,15 @@ have imports of their own.
 
 The installer then runs `containerd config dump` on the host and
 `update_containerd_config.py --check-dump`; if the merged configuration does
-not use containersnap, it undoes the edits and fails before it reloads
-containerd. Revert (`--revert`) restores each recorded key whose value is
-still the one the editor set, and leaves a key someone changed since; the
-uninstaller then checks the merged configuration no longer names
-containersnap before it stops containersnapd. On a GPU node with that
+not use containersnap, it tries to undo the edits and fails before it
+reloads containerd, saying whether the undo worked. Revert (`--revert`)
+restores each recorded key whose value is still the one the editor set, and
+leaves a key someone changed since, except that it always removes its own
+`unpack_config` entries. Both uninstallers then check that the merged
+configuration has no containersnap snapshotter, proxy plugin or unpack entry
+before they stop containersnapd. A node configured by an earlier editor has
+no record, only that editor's `config.toml.bak`: the editor rebuilds the
+record from it, key by key, for keys whose value is containersnap's. On a GPU node with that
 toolkit, the settings survived a toolkit pod restart, and revert restored
 both files byte for byte (the toolkit's rebuild afterwards matched the
 original checksums).

@@ -46,7 +46,7 @@ itself is not a pod, so it does not depend on the snapshotter it provides.
 helm install containersnap deploy/helm/containersnap \
   --namespace containersnap --create-namespace \
   --set image.repository=<registry>/containersnap-installer \
-  --set discovery.mesh.seedPeers=<node-ip>:9881,<node-ip>:9881
+  --set 'discovery.mesh.seedPeers=<node-ip>:9881\,<node-ip>:9881'
 ```
 
 Install removes every image reference in containerd's `k8s.io` namespace
