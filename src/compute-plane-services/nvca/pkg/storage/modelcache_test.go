@@ -2957,3 +2957,73 @@ func TestDoInitModelCacheNVMesh_TransientDetachCheckRetriesWithinPollInterval(t 
 	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, got))
 	assert.NotContains(t, got.Labels, primaryPVLabelKey, "primary PV must not be published when attachment state is unknown")
 }
+
+// TestDoInitModelCacheNVMesh_StuckDetachKeepsWaiting proves a writer volume that
+// stays attached long after the Job completed is reported and polled more
+// slowly, but never fails the init: failing would run cleanup and release the
+// init lease while the volume is still attached.
+func TestDoInitModelCacheNVMesh_StuckDetachKeepsWaiting(t *testing.T) {
+	ctx := context.Background()
+	handle := "stuckdetachhandle"
+	pvName := "pv-" + handle
+	now := time.Now()
+	for _, tc := range []struct {
+		name      string
+		sinceDone time.Duration
+		want      time.Duration
+	}{
+		{"recent completion polls fast", volumeDetachStuckAfter / 2, volumeDetachRequeueInterval},
+		{"long wait polls slowly, no failure", volumeDetachStuckAfter + time.Minute, volumeDetachStuckRequeueInterval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := metav1.NewTime(now.Add(-tc.sinceDone))
+			initJob := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: "writer-job-" + handle, Namespace: ModelCacheInitNamespace,
+					Labels: map[string]string{modelCacheHandleLabelKey: handle}},
+				Status: batchv1.JobStatus{Succeeded: 1, CompletionTime: &done},
+			}
+			rwPVC := &corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "rw-pvc-" + handle, Namespace: ModelCacheInitNamespace,
+					Labels: map[string]string{modelCacheHandleLabelKey: handle}},
+				Spec:   corev1.PersistentVolumeClaimSpec{VolumeName: pvName},
+				Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+			}
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: pvName},
+				Spec: corev1.PersistentVolumeSpec{
+					AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+				},
+			}
+			va := &storagev1.VolumeAttachment{
+				ObjectMeta: metav1.ObjectMeta{Name: "va-" + handle},
+				Spec:       storagev1.VolumeAttachmentSpec{Source: storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName}},
+				Status:     storagev1.VolumeAttachmentStatus{Attached: true},
+			}
+			st := nvcav1new.StorageRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: nvcav1new.ModelCacheRequest.Name(), Namespace: "ns1"},
+				Spec: nvcav1new.StorageRequestSpec{Type: nvcav1new.ModelCacheRequest, ICMSRequestName: "icms-" + handle,
+					ModelCache: &nvcav1new.ModelCacheSpec{CacheHandle: handle}},
+				Status: nvcav1new.StorageRequestStatus{Phase: nvcav1new.StorageInitRunning},
+			}
+			stCopy := st.DeepCopy()
+			lease := newInitLease(stCopy)
+			acquired := metav1.NewMicroTime(now)
+			lease.Spec.AcquireTime = &acquired
+			lease.Spec.RenewTime = &acquired
+
+			c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(initJob, rwPVC, pv, va, lease).Build()
+			r := &Reconciler{Client: c, metrics: newTestMetrics(), fff: &featureflagmock.Fetcher{},
+				nowFunc: func() time.Time { return now }, k8sTimeConfig: (&k8sutil.TimeConfig{}).Complete(),
+				initStatuses: newInitStatusCache(c)}
+
+			res, err := r.doInitModelCacheNVMesh(ctx, st, stCopy, rwPVC.DeepCopy(), initJob.DeepCopy(), nil, HelmCacheBackendNVMesh)
+			require.NoError(t, err, "a stuck detach must never fail the init")
+			assert.Equal(t, tc.want, res.RequeueAfter)
+			got := &corev1.PersistentVolume{}
+			require.NoError(t, c.Get(ctx, client.ObjectKey{Name: pvName}, got))
+			assert.NotContains(t, got.Labels, primaryPVLabelKey)
+			assert.Equal(t, nvcav1new.StorageInitRunning, stCopy.Status.Phase)
+		})
+	}
+}

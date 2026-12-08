@@ -1428,6 +1428,15 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 					return reconcile.Result{}, err
 				}
 				if !detached {
+					if initJob.Status.CompletionTime != nil {
+						if waited := r.nowFunc().Sub(initJob.Status.CompletionTime.Time); waited > volumeDetachStuckAfter {
+							log.Error(errors.New("writer volume still attached"),
+								"Writer volume has not detached; primary PV stays unpublished, still waiting",
+								"pv", rwPVC.Spec.VolumeName, "waited", waited.Round(time.Second).String(),
+								"detachError", r.volumeDetachError(ctx, rwPVC.Spec.VolumeName))
+							return reconcile.Result{RequeueAfter: volumeDetachStuckRequeueInterval}, nil
+						}
+					}
 					log.V(1).Info("Cache init RW PVC bound, waiting for the writer volume to detach before publishing the primary PV",
 						"pv", rwPVC.Spec.VolumeName)
 					return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
@@ -2024,6 +2033,24 @@ func (r *Reconciler) isVolumeDetached(ctx context.Context, volumeName string) (b
 		return false, nil
 	}
 	return true, nil
+}
+
+// volumeDetachError returns the CSI detach error reported on volumeName's
+// VolumeAttachment, or a note that none was reported. Diagnostic only.
+func (r *Reconciler) volumeDetachError(ctx context.Context, volumeName string) string {
+	vaList := &storagev1.VolumeAttachmentList{}
+	if err := r.Client.List(ctx, vaList); err != nil {
+		return fmt.Sprintf("volume attachments unavailable: %v", err)
+	}
+	for _, va := range vaList.Items {
+		if va.Spec.Source.PersistentVolumeName == nil || *va.Spec.Source.PersistentVolumeName != volumeName {
+			continue
+		}
+		if va.Status.DetachError != nil && va.Status.DetachError.Message != "" {
+			return va.Status.DetachError.Message
+		}
+	}
+	return "no detach error reported"
 }
 
 // Cross-namespace NVMesh volumes (in NVMesh 3.2) are a required feature for this controller's
