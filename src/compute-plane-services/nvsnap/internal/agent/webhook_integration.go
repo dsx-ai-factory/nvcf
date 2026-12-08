@@ -267,9 +267,6 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 	}
 	if a.kubeClient != nil {
 		mut.Kube = a.kubeClient
-		// The node model cache serves a pod without the node bundle (a
-		// frontend without GPUs) only where every node it may run on has it.
-		mut.RunsOnAgentNodes = a.podRunsOnAgentNodes
 	}
 	if a.kubeClient != nil {
 		// A checkpoint that failed to restore starts its next pods fresh.

@@ -5,7 +5,7 @@ package webhook
 
 import (
 	"context"
-	"errors"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -99,72 +99,43 @@ func TestGroupCompanionPlaceholderSeedsItsDownloadFromTheNodeCache(t *testing.T)
 	}
 }
 
-// A cold pod without GPUs: wrapped when every node it may run on has an
-// agent (so the bundle the helper runs from), left exactly as it was
-// otherwise: on a node without the bundle, a wrapped init could never start.
-func TestColdPodWithoutGPUsSeedsOnlyWhereEveryNodeHasTheBundle(t *testing.T) {
-	pod := noGPU(ngcFunctionPod())
-	for name, tc := range map[string]struct {
-		hook func(context.Context, *corev1.Pod) (bool, error)
-		wrap bool
-	}{
-		"every node has an agent": {func(context.Context, *corev1.Pod) (bool, error) { return true, nil }, true},
-		"a node without an agent": {func(context.Context, *corev1.Pod) (bool, error) { return false, nil }, false},
-		"the nodes cannot be read": {func(context.Context, *corev1.Pod) (bool, error) {
-			return true, errors.New("list nodes: forbidden")
-		}, false},
-		"no placement check": {nil, false},
+// A cold pod without GPUs is admitted exactly as before: nothing proves at
+// admission that it lands on a node with the bundle the helper runs from
+// (an agent placed is not an agent running, and a pool can scale from
+// zero), and a wrapped init on a node without it never starts. Mutate
+// leaves its download init, mounts and volumes byte-identical, even when
+// the pod declares the bundle's helper volume itself.
+func TestColdPodWithoutGPUsIsLeftAsItWas(t *testing.T) {
+	dir := corev1.HostPathDirectory
+	for name, mut := range map[string]func(*corev1.Pod){
+		"plain":          func(*corev1.Pod) {},
+		"gpushare asked": func(p *corev1.Pod) { p.Annotations = map[string]string{GPUShareAnnotation: "true"} },
+		"declares the bundle helper": func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: helperVolumeName,
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/bundle/nvsnap", Type: &dir}}})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := nodeCacheMutator(t)
 			m.HostBundleRoot = "/bundle"
-			m.RunsOnAgentNodes = tc.hook
+			pod := noGPU(ngcFunctionPod())
+			mut(pod)
 			in := pod.DeepCopy()
 			ops, err := m.Mutate(context.Background(), in)
 			if err != nil {
 				t.Fatal(err)
 			}
 			out := applyPatches(t, in, ops)
-			c := initByName(out, "download-ngc-model")
-			if wrappedByCache(c) != tc.wrap {
-				t.Fatalf("wrapped = %v, want %v: %q", wrappedByCache(c), tc.wrap, c.Command)
+			if !reflect.DeepEqual(out.Spec.InitContainers, pod.Spec.InitContainers) {
+				t.Fatalf("init containers changed:\n%+v\nwant\n%+v", out.Spec.InitContainers, pod.Spec.InitContainers)
 			}
-			if !tc.wrap {
-				orig := initByName(pod, "download-ngc-model")
-				if !equalStrings(c.Command, orig.Command) || !equalStrings(c.Args, orig.Args) ||
-					len(c.VolumeMounts) != len(orig.VolumeMounts) || hasVolume(out, ModelCacheVolume) || hasVolume(out, helperVolumeName) {
-					t.Fatalf("a pod the cache cannot serve was changed: command %q args %q mounts %+v", c.Command, c.Args, c.VolumeMounts)
-				}
+			if hasVolume(out, ModelCacheVolume) || out.Labels[ModelCacheKeyLabel] != "" {
+				t.Fatal("the cache was added to a cold pod without GPUs")
 			}
 		})
 	}
-}
-
-// The placement check is asked only for a pod that is not already on the
-// bundle and has a download the cache can serve.
-func TestRunsOnAgentNodesIsAskedOnlyWhenItDecides(t *testing.T) {
-	m := nodeCacheMutator(t)
-	asked := 0
-	m.RunsOnAgentNodes = func(context.Context, *corev1.Pod) (bool, error) { asked++; return true, nil }
-	_ = m.nodeModelCachePatches(context.Background(), ngcFunctionPod(), true)
-	_ = m.nodeModelCachePatches(context.Background(), noGPU(stockVLLMPod()), false)
-	if asked != 0 {
-		t.Fatalf("asked %d times", asked)
+	// Direct: a pod without GPUs is not wrapped even when called bundled.
+	if ops := nodeCacheMutator(t).nodeModelCachePatches(context.Background(), noGPU(ngcFunctionPod()), true); ops != nil {
+		t.Fatalf("patched: %v", ops)
 	}
-	_ = m.nodeModelCachePatches(context.Background(), noGPU(ngcFunctionPod()), false)
-	if asked != 1 {
-		t.Fatalf("asked %d times, want 1", asked)
-	}
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

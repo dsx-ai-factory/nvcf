@@ -337,69 +337,6 @@ func (a *Agent) placesAgent(node *corev1.Node) (bool, error) {
 	return election.Admits(agentPod, node) && agentTolerates(placement.Tolerations, node), nil
 }
 
-// podRunsOnAgentNodes reports whether every node pod may be scheduled on
-// runs an agent (placesAgent), so has the node bundle staged; false when it
-// may be scheduled on none. The nodes counted are the one it is bound to,
-// or those its node selector and required node affinity admit
-// (election.Admits) and whose NoSchedule and NoExecute taints it
-// tolerates. A node it could land on later (one added after admission) is
-// not seen; a node the placement covers whose agent has not staged the
-// bundle yet only delays the pod until it does.
-func (a *Agent) podRunsOnAgentNodes(ctx context.Context, pod *corev1.Pod) (bool, error) {
-	if a.kubeClient == nil {
-		return false, nil
-	}
-	var nodes []corev1.Node
-	if pod.Spec.NodeName != "" {
-		n, err := a.kubeClient.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
-		if err != nil {
-			return false, err
-		}
-		nodes = []corev1.Node{*n}
-	} else {
-		list, err := a.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
-		if err != nil {
-			return false, fmt.Errorf("list nodes: %w", err)
-		}
-		nodes = list.Items
-	}
-	counted := 0
-	for i := range nodes {
-		n := &nodes[i]
-		if pod.Spec.NodeName == "" && (!election.Admits(pod, n) || !podTolerates(pod.Spec.Tolerations, n)) {
-			continue
-		}
-		counted++
-		ok, err := a.placesAgent(n)
-		if err != nil || !ok {
-			return false, err
-		}
-	}
-	return counted > 0, nil
-}
-
-// podTolerates reports whether a pod with tolerations may be scheduled on
-// node: every NoSchedule and NoExecute taint of it is tolerated.
-func podTolerates(tolerations []corev1.Toleration, node *corev1.Node) bool {
-	for i := range node.Spec.Taints {
-		taint := &node.Spec.Taints[i]
-		if taint.Effect == corev1.TaintEffectPreferNoSchedule {
-			continue
-		}
-		tolerated := false
-		for j := range tolerations {
-			if tolerations[j].ToleratesTaint(taint) {
-				tolerated = true
-				break
-			}
-		}
-		if !tolerated {
-			return false
-		}
-	}
-	return true
-}
-
 // daemonSetTolerations are the tolerations the DaemonSet controller adds to
 // every pod of a DaemonSet.
 var daemonSetTolerations = []corev1.Toleration{

@@ -28,7 +28,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
 	"golang.org/x/sys/unix"
@@ -812,60 +811,5 @@ func TestAgentTolerates(t *testing.T) {
 		if got := agentTolerates(tc.tolerations, n); got != tc.want {
 			t.Errorf("%s: %v, want %v", name, got, tc.want)
 		}
-	}
-}
-
-// A pod that does not mount the node bundle may start to (the node model
-// cache's helper) only if every node it may be scheduled on runs an agent:
-// on one without, the bundle is never staged and the pod never starts.
-func TestPodRunsOnAgentNodes(t *testing.T) {
-	gpuTaint := corev1.Taint{Key: "nvidia.com/gpu", Value: "present", Effect: corev1.TaintEffectNoSchedule}
-	node := func(name string, labels map[string]string, taints ...corev1.Taint) *corev1.Node {
-		return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}, Spec: corev1.NodeSpec{Taints: taints}}
-	}
-	nodes := []runtime.Object{
-		node("gpu-1", map[string]string{"pool": "gpu"}, gpuTaint),
-		node("gpu-2", map[string]string{"pool": "gpu"}, gpuTaint),
-		node("cpu-1", map[string]string{"pool": "cpu"}),
-		node("sys-1", map[string]string{"pool": "sys"}, corev1.Taint{Key: "CriticalAddonsOnly", Effect: corev1.TaintEffectNoSchedule}),
-	}
-	// The agent runs on the GPU pool, tolerating its taint.
-	placement := `{"nodeSelector":{"pool":"gpu"},"tolerations":[{"key":"nvidia.com/gpu","operator":"Exists"}]}`
-	tolerateGPU := []corev1.Toleration{{Key: "nvidia.com/gpu", Operator: corev1.TolerationOpExists}}
-	tolerateAll := []corev1.Toleration{{Operator: corev1.TolerationOpExists}}
-	for name, tc := range map[string]struct {
-		spec corev1.PodSpec
-		want bool
-	}{
-		// A frontend with no placement of its own may land on cpu-1.
-		"no placement":                      {corev1.PodSpec{}, false},
-		"the GPU pool's selector":           {corev1.PodSpec{NodeSelector: map[string]string{"pool": "gpu"}, Tolerations: tolerateGPU}, true},
-		"tolerates the GPU taint only":      {corev1.PodSpec{Tolerations: tolerateGPU}, false},
-		"a selector no node has":            {corev1.PodSpec{NodeSelector: map[string]string{"pool": "none"}}, false},
-		"the CPU pool":                      {corev1.PodSpec{NodeSelector: map[string]string{"pool": "cpu"}}, false},
-		"bound to an agent node":            {corev1.PodSpec{NodeName: "gpu-2", Tolerations: tolerateGPU}, true},
-		"bound to a node without an agent":  {corev1.PodSpec{NodeName: "cpu-1"}, false},
-		"tolerates everything, no selector": {corev1.PodSpec{Tolerations: tolerateAll}, false},
-		"required affinity to the GPU pool": {corev1.PodSpec{Tolerations: tolerateGPU, Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
-				MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "pool", Operator: corev1.NodeSelectorOpIn, Values: []string{"gpu"}}}}}}}}}, true},
-	} {
-		a := &Agent{kubeClient: fake.NewSimpleClientset(nodes...)}
-		a.config.Webhook.AgentPlacement = placement
-		got, err := a.podRunsOnAgentNodes(context.Background(), &corev1.Pod{Spec: tc.spec})
-		if err != nil || got != tc.want {
-			t.Errorf("%s: %v (%v), want %v", name, got, err, tc.want)
-		}
-	}
-
-	// The nodes cannot be read: no.
-	cs := fake.NewSimpleClientset(nodes...)
-	cs.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("forbidden")
-	})
-	a := &Agent{kubeClient: cs}
-	a.config.Webhook.AgentPlacement = placement
-	if got, err := a.podRunsOnAgentNodes(context.Background(), &corev1.Pod{Spec: corev1.PodSpec{NodeSelector: map[string]string{"pool": "gpu"}}}); got || err == nil {
-		t.Errorf("list error: %v (%v), want false with an error", got, err)
 	}
 }

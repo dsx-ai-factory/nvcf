@@ -152,16 +152,13 @@ It wraps an init only when all of these hold:
   branches, and rootfs or cachedir restores, take their model from elsewhere. A pod stamped with
   `nvsnap.io/restore-from` whose hash restores nothing (no capture yet, or a CRIU capture not restored) is a cold
   pod too.
-- The pod runs where the node's nvsnap bundle is, because the helper comes from it. What decides is where the pod
-  runs, not whether it requests GPUs: a Dynamo frontend without GPUs downloads the same model its workers do. The
-  pod qualifies when it already uses the bundle (the gpushare library is placed, or it is a restore placeholder,
-  which mounts the bundle's tools), or when every node it may be scheduled on runs an nvsnap agent: the node it
-  is bound to, or every node its node selector and required node affinity admit and whose `NoSchedule` and
-  `NoExecute` taints it tolerates (`podRunsOnAgentNodes`, `internal/agent/companion_tools.go`). A pod that may
-  land on a node without an agent, or whose nodes cannot be read, is left exactly as it was and downloads as
-  before: on such a node the bundle is never staged and a wrapped init could never start. A volume the pod
-  declares under the helper's name counts only if it is a `hostPath` to the bundle; from anything else, the
-  init is left unwrapped.
+- The pod already uses the node's nvsnap bundle, because the helper comes from it. A cold pod qualifies when it
+  requests GPUs and the gpushare library is placed; a pod that did not depend on the bundle does not start to,
+  since admission cannot prove it lands on a node whose agent has staged the bundle (an agent placed there may be
+  pending or rolling, and a node pool may scale up later). A cold pod without GPUs is left as it was. A restore
+  placeholder, with GPUs or without (a Dynamo frontend), qualifies: it already mounts the bundle's tools and the
+  helper. A volume the pod declares under the helper's name counts only if it is a `hostPath` to the bundle; from
+  anything else, the init is left unwrapped.
 - The init mounts its download volume whole, with no `subPath`.
 - No restartable sidecar (an earlier init with `restartPolicy: Always`) mounts the download volume read-write. Such
   a sidecar runs beside the download and the engine, so the volume would not hold only the download's tree.
