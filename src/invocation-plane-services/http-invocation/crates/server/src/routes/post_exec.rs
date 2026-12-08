@@ -95,6 +95,7 @@ pub async fn exec(
     Extension(Authorization(bearer)): Extension<Authorization<Bearer>>,
     request: Request,
 ) -> Result<(StatusCode, Json<InvokeFunctionResponse>), AppError> {
+    let _in_flight = worker_stream_service.start_invocation();
     let function_id = function_routing.function_id;
     let function_version_id = function_routing.function_version_id;
 

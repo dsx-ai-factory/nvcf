@@ -24,6 +24,16 @@ use nvcf_invocation_service::{
 };
 use std::{collections::HashMap, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
 
+/// Time for Kubernetes to stop sending new connections after SIGTERM.
+const ENDPOINT_REMOVAL_DELAY: Duration = Duration::from_secs(10);
+
+async fn stop_signal(sigterm: &mut tokio::signal::unix::Signal) -> &'static str {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     rustls::crypto::ring::default_provider()
@@ -106,23 +116,29 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Started pprof server on port {}", pprof_port);
     }
 
-    // Kubernetes stops a pod with SIGTERM. Graceful shutdown stops accepting
-    // connections, but workers call back on new connections, so first keep
-    // serving until no call here waits for a worker. The pod's termination
-    // grace period caps the wait.
+    // Kubernetes sends SIGTERM while it removes the pod from Service endpoints,
+    // so keep serving while that spreads. Graceful shutdown stops accepting
+    // connections, but workers call back on new connections, so then keep
+    // serving until no invocation is in flight. A second signal skips the wait.
+    // The pod's termination grace period caps it.
     let quit_sig = async move {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("failed to install the SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => tracing::info!("Caught Ctrl+C."),
-            _ = sigterm.recv() => tracing::info!("Caught SIGTERM."),
-        }
+        let caught = stop_signal(&mut sigterm).await;
         tracing::info!(
-            pending_callbacks = worker_streams.pending_callbacks(),
-            "Waiting for pending worker callbacks before graceful shutdown."
+            signal = caught,
+            "Caught stop signal. Serving until no invocation is in flight."
         );
-        worker_streams.wait_for_pending_callbacks().await;
-        tracing::info!("No worker callbacks pending. Initiating graceful shutdown.");
+        tokio::select! {
+            _ = async {
+                tokio::time::sleep(ENDPOINT_REMOVAL_DELAY).await;
+                worker_streams.wait_for_idle().await;
+            } => tracing::info!("No invocations in flight. Initiating graceful shutdown."),
+            caught = stop_signal(&mut sigterm) => tracing::warn!(
+                signal = caught,
+                "Caught a second stop signal. Initiating graceful shutdown now."
+            ),
+        }
     }
     .shared();
 

@@ -26,6 +26,12 @@ invocation:
 
   replicaCount: 1
 
+  # Seconds a stopping pod keeps serving before it is killed. The server waits
+  # until no invocation is in flight, so workers can still call back. 90 s
+  # covers the default 60 s poll and the 10 s endpoint removal delay. Raise it
+  # if callers set a longer NVCF-POLL-SECONDS.
+  terminationGracePeriodSeconds: 90
+
   podDisruptionBudget:
     enabled: false
     # minAvailable and maxUnavailable are mutually exclusive; set exactly one.

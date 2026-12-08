@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -123,12 +124,22 @@ impl Drop for StreamToken {
     }
 }
 
+/// Counts an invocation as in flight on this server until dropped.
+pub struct InvocationGuard(Arc<WorkerStreamService>);
+
+impl Drop for InvocationGuard {
+    fn drop(&mut self) {
+        self.0.active_invocations.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkerStreamService {
     properties: WorkerStreamProperties,
     self_address: String,
     request_tokens: DashMap<String, RequestEntry, RandomState>,
     response_tokens: DashMap<String, ResponseEntry, RandomState>,
+    active_invocations: AtomicUsize,
 }
 
 impl WorkerStreamService {
@@ -173,6 +184,7 @@ impl WorkerStreamService {
             properties: properties.clone(),
             request_tokens: DashMap::with_hasher(RandomState::new()),
             response_tokens: DashMap::with_hasher(RandomState::new()),
+            active_invocations: AtomicUsize::new(0),
         })
     }
 
@@ -238,15 +250,32 @@ impl WorkerStreamService {
         self.properties.proxy_address.as_deref()
     }
 
-    /// Calls on this server still waiting for their worker callback. A
-    /// response token leaves the map when the worker attaches or the call ends.
-    pub fn pending_callbacks(&self) -> usize {
-        self.response_tokens.len()
+    /// Marks an invocation handler as in flight until the guard is dropped.
+    /// Take it before any await, so a call that has not created its response
+    /// token yet is counted too. The token lives inside the handler.
+    pub fn start_invocation(self: &Arc<Self>) -> InvocationGuard {
+        self.active_invocations.fetch_add(1, Ordering::Relaxed);
+        InvocationGuard(self.clone())
     }
 
-    /// Resolves once no call on this server is waiting for a worker callback.
-    pub async fn wait_for_pending_callbacks(&self) {
-        while self.pending_callbacks() > 0 {
+    pub fn active_invocations(&self) -> usize {
+        self.active_invocations.load(Ordering::Relaxed)
+    }
+
+    /// Resolves once no invocation handler is in flight, so no call can still
+    /// need a worker callback. Logs the count every 5 s while it waits.
+    pub async fn wait_for_idle(&self) {
+        for second in 0u64.. {
+            let active = self.active_invocations();
+            if active == 0 {
+                return;
+            }
+            if second % 5 == 0 {
+                tracing::info!(
+                    active_invocations = active,
+                    "Waiting for invocations in flight."
+                );
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
@@ -415,7 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_wait_for_pending_callbacks() {
+    async fn test_wait_for_idle() {
         let properties = WorkerStreamProperties {
             self_address: Some("http://example.com".to_string()),
             ..Default::default()
@@ -423,29 +452,24 @@ mod tests {
         let service =
             Arc::new(WorkerStreamService::new(&properties).expect("Should create service"));
 
-        let (waiting_tx, _waiting_rx) = oneshot::channel();
-        let waiting = service.generate_response_token(RequestId::new(), waiting_tx);
-        let (attached_tx, _attached_rx) = oneshot::channel();
-        let attached = service.generate_response_token(RequestId::new(), attached_tx);
-        assert_eq!(service.pending_callbacks(), 2);
+        // An invocation counts from the start of its handler, before it has a
+        // response token, so shutdown cannot start while it is still in auth.
+        let first = service.start_invocation();
+        let second = service.start_invocation();
+        assert_eq!(service.active_invocations(), 2);
 
-        // A call whose worker has attached no longer waits for a callback.
-        service
-            .validate_response_token(attached.token())
-            .expect("token should be valid");
-        assert_eq!(service.pending_callbacks(), 1);
-        assert!(tokio::time::timeout(
-            Duration::from_millis(100),
-            service.wait_for_pending_callbacks()
-        )
-        .await
-        .is_err());
+        drop(first);
+        assert_eq!(service.active_invocations(), 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), service.wait_for_idle())
+                .await
+                .is_err()
+        );
 
-        // Dropping the token, as a finished or abandoned call does, ends the wait.
-        drop(waiting);
-        assert_eq!(service.pending_callbacks(), 0);
-        tokio::time::timeout(Duration::from_secs(5), service.wait_for_pending_callbacks())
+        drop(second);
+        assert_eq!(service.active_invocations(), 0);
+        tokio::time::timeout(Duration::from_secs(5), service.wait_for_idle())
             .await
-            .expect("wait should end once no callback is pending");
+            .expect("wait should end once no invocation is in flight");
     }
 }
