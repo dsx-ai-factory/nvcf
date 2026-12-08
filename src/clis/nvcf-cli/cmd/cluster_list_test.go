@@ -207,10 +207,15 @@ func TestClusterListNoGroups(t *testing.T) {
 // --for icms does for the route it was generated for.
 func seedSavedICMSKey(t *testing.T, icmsURL string) {
 	t.Helper()
+	seedSavedICMSKeyExpiring(t, icmsURL, time.Now().Add(time.Hour))
+}
+
+func seedSavedICMSKeyExpiring(t *testing.T, icmsURL string, expiration time.Time) {
+	t.Helper()
 	cfg, err := client.LoadConfigWithoutAuth()
 	require.NoError(t, err)
 	sm := state.DefaultStateManager
-	sm.SetICMSAPIKey("saved-icms-key", time.Now().Add(time.Hour))
+	sm.SetICMSAPIKey("saved-icms-key", expiration)
 	sm.SetAPIKeyBindings("", "", "", icmsKeyBindingFor(cfg, icmsURL))
 	require.NoError(t, sm.Save())
 }
@@ -249,6 +254,44 @@ func TestClusterListFailsForSavedICMSKeyOfAnotherRouteWithoutAdminToken(t *testi
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "different ICMS endpoint")
 	assert.Empty(t, *auths, "no request may be sent")
+}
+
+// An expired saved key is never sent, even to the route it was generated for.
+func TestClusterListSkipsExpiredSavedICMSKey(t *testing.T) {
+	t.Run("falls back to the admin token", func(t *testing.T) {
+		cmd := setupClusterListTest(t, map[string]string{"token": "admin-token"})
+		srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+		seedSavedICMSKeyExpiring(t, srv.URL, time.Now().Add(-time.Minute))
+
+		_, err := runClusterListCmd(t, cmd, srv.URL)
+
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Bearer admin-token"}, *auths)
+	})
+	t.Run("fails without an admin token", func(t *testing.T) {
+		cmd := setupClusterListTest(t, nil)
+		srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+		seedSavedICMSKeyExpiring(t, srv.URL, time.Now().Add(-time.Minute))
+
+		_, err := runClusterListCmd(t, cmd, srv.URL)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no credential for ICMS cluster listing")
+		assert.Empty(t, *auths, "no request may be sent")
+	})
+}
+
+// An ICMS key set in NVCF_ICMS_API_KEY or the config file is used as given,
+// whatever route a saved key is bound to.
+func TestClusterListExplicitICMSKeyOverridesSavedKey(t *testing.T) {
+	cmd := setupClusterListTest(t, map[string]string{"icms_api_key": "explicit-icms-key"})
+	srv, auths, _ := fakeClusterGroupsServer(t, http.StatusOK, clusterGroupsBody)
+	seedSavedICMSKey(t, srv.URL)
+
+	_, err := runClusterListCmd(t, cmd, srv.URL)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Bearer explicit-icms-key"}, *auths)
 }
 
 // With OAuth2 client credentials configured, the OAuth2 transport would

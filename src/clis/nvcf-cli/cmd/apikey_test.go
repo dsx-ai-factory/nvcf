@@ -1295,3 +1295,43 @@ func TestApikeyClearAll_StopsOnICMSListError(t *testing.T) {
 	assert.Empty(t, *deleted, "no key may be deleted after the ICMS listing failed")
 	assert.Equal(t, "nvapi-icms", GetCurrentState().ICMSAPIKey, "saved keys must be kept")
 }
+
+// When an ICMS key's deletion fails, clear-all must keep the saved ICMS key,
+// which may still be valid, while clearing the keys whose issuer was emptied.
+func TestApikeyClearAll_KeepsSavedKeyWhoseDeletionFailed(t *testing.T) {
+	resetApikeyFlags(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch r.Method {
+		case http.MethodGet:
+			keys := []map[string]string{}
+			switch issuerID {
+			case "nvcf-test-service-id":
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			case "icms-test-service-id":
+				keys = append(keys, map[string]string{"id": "icms-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case http.MethodDelete:
+			if issuerID == "icms-test-service-id" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	st := GetCurrentState()
+	assert.Equal(t, "admin-token", st.Token)
+	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
+	assert.Empty(t, st.NVCTAPIKey)
+	assert.Equal(t, "nvapi-icms", st.ICMSAPIKey, "the ICMS key deletion failed, so its saved copy is kept")
+}

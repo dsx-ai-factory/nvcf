@@ -22,9 +22,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/logging"
+	"nvcf-cli/internal/state"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -76,15 +78,22 @@ func init() {
 // clusterListCredential picks the credential ICMS accepts for cluster-group
 // listing: an ICMS-audience API key, then the admin token. A function API key
 // is never used because ICMS rejects keys issued for another audience. A key
-// saved by api-key generate is sent only to the ICMS route it was generated
-// for; a key set in NVCF_ICMS_API_KEY or icms_api_key is used as given.
-func clusterListCredential(config *client.Config, savedKeyRouteMatches bool) (bearer, source string, err error) {
-	explicitKey := viper.GetString("icms_api_key") != ""
-	if config.ICMSAPIKey != "" && (explicitKey || savedKeyRouteMatches) {
-		return config.ICMSAPIKey, "ICMS API key", nil
+// set in NVCF_ICMS_API_KEY or icms_api_key is used as given. A key saved by
+// api-key generate is sent only before it expires and only to the ICMS route
+// it was generated for. The saved key and its binding are read from the same
+// state, so a concurrent api-key command cannot pair one key with another
+// key's route.
+func clusterListCredential(config *client.Config, saved *state.State, icmsURL string) (bearer, source string, err error) {
+	if key := viper.GetString("icms_api_key"); key != "" {
+		return key, "ICMS API key", nil
 	}
-	skippedSavedKey := config.ICMSAPIKey != ""
-	if skippedSavedKey {
+	skippedSavedKey := false
+	if saved != nil && saved.ICMSAPIKey != "" &&
+		(saved.ICMSAPIKeyExpiration.IsZero() || time.Now().Before(saved.ICMSAPIKeyExpiration)) {
+		if saved.ICMSAPIKeyBinding == icmsKeyBindingFor(config, icmsURL) {
+			return saved.ICMSAPIKey, "ICMS API key", nil
+		}
+		skippedSavedKey = true
 		logging.Warning("Not sending the saved ICMS API key: it was generated for a different ICMS endpoint")
 	}
 	if config.Token != "" {
@@ -107,8 +116,7 @@ func runClusterList(cmd *cobra.Command, args []string) error {
 	if err := LoadStateForCurrentCommand(); err != nil && config.Debug {
 		logging.Debug("Could not load state: %v", err)
 	}
-	savedKeyRouteMatches := GetCurrentState().ICMSAPIKeyBinding == icmsKeyBindingFor(config, icmsURL)
-	bearer, source, err := clusterListCredential(config, savedKeyRouteMatches)
+	bearer, source, err := clusterListCredential(config, GetCurrentState(), icmsURL)
 	if err != nil {
 		return err
 	}

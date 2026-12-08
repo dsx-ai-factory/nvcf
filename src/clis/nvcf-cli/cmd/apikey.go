@@ -1032,12 +1032,26 @@ func hasSavedAPIKeys(s *state.State) bool {
 // clearSavedAPIKeys drops the function, task, Event Ledger and ICMS keys from state
 // and keeps the admin token.
 func clearSavedAPIKeys(s *state.State) {
-	SetCurrentTokens(s.Token, "", s.TokenExpiration, time.Time{})
-	s.APIKeyBinding = ""
+	clearSavedAPIKeysFor(s, map[string]bool{"function": true, "task": true, "event-ledger": true, "icms": true})
+}
+
+// clearSavedAPIKeysFor drops the saved key of each service set in services and
+// keeps the admin token and every other saved key.
+func clearSavedAPIKeysFor(s *state.State, services map[string]bool) {
 	sm := GetStateManagerForCurrentCommand()
-	sm.ClearNVCTAPIKey()
-	sm.ClearEventLedgerAPIKey()
-	sm.ClearICMSAPIKey()
+	if services["function"] {
+		SetCurrentTokens(s.Token, "", s.TokenExpiration, time.Time{})
+		s.APIKeyBinding = ""
+	}
+	if services["task"] {
+		sm.ClearNVCTAPIKey()
+	}
+	if services["event-ledger"] {
+		sm.ClearEventLedgerAPIKey()
+	}
+	if services["icms"] {
+		sm.ClearICMSAPIKey()
+	}
 }
 
 func runClearAPIKey(cmd *cobra.Command, args []string) error {
@@ -1182,20 +1196,34 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Delete each key through the client whose issuer matches its origin.
-	deletedCount := deleteAllKeys(ctx, nvcfClient, functionKeys, "function")
-	deletedCount += deleteAllKeys(ctx, nvctClient, taskKeys, "task")
-	deletedCount += deleteAllKeys(ctx, eventLedgerClient, eventLedgerKeys, "event-ledger")
-	deletedCount += deleteAllKeys(ctx, icmsClient, icmsKeys, "icms")
+	// Delete each key through the client whose issuer matches its origin, and
+	// record which issuers had every key deleted.
+	deletedCount := 0
+	allDeleted := map[string]bool{}
+	for _, issuer := range []struct {
+		service string
+		client  *apikeys.Client
+		keys    []apikeys.APIKey
+	}{
+		{"function", nvcfClient, functionKeys},
+		{"task", nvctClient, taskKeys},
+		{"event-ledger", eventLedgerClient, eventLedgerKeys},
+		{"icms", icmsClient, icmsKeys},
+	} {
+		n := deleteAllKeys(ctx, issuer.client, issuer.keys, issuer.service)
+		deletedCount += n
+		allDeleted[issuer.service] = n == len(issuer.keys)
+	}
 
-	// Clear the local API key from state only when clearing the current actor's
-	// keys (no explicit owner override) and something was actually deleted.
+	// Clear saved keys only when clearing the current actor's keys (no explicit
+	// owner override) and something was actually deleted. A saved key whose
+	// issuer still has an undeleted key is kept, since it may still be valid.
 	clearedLocal := false
 	if ownerOverride == "" && deletedCount > 0 {
 		if err := LoadStateForCurrentCommand(); err == nil {
 			currentState := GetCurrentState()
 			if hasSavedAPIKeys(currentState) {
-				clearSavedAPIKeys(currentState)
+				clearSavedAPIKeysFor(currentState, allDeleted)
 				if err := SaveStateForCurrentCommand(); err != nil {
 					logging.Warning("Failed to clear local API key from state: %v", err)
 				} else {
