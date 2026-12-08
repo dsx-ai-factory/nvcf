@@ -447,8 +447,8 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   process run again without a release (the gates opening, a `hold` to catch
   up again) lets the calls run too.
 - `quiesce` also refuses RDMA device files, verbs event files or device
-  mappings left in the process other than NCCL's, before anything stops: the
-  dump could not save them.
+  mappings left in the process other than NCCL's and UCX's (which `release`
+  closes; see "UCX"), before anything stops: the dump could not save them.
 - `release` empties every completion queue, then destroys every queue pair,
   completion queue, registration, protection domain and device, so the
   process holds no RDMA device file.
