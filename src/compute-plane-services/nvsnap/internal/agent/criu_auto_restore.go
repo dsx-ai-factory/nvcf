@@ -133,23 +133,7 @@ func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
 	factory := informers.NewSharedInformerFactoryWithOptions(a.kubeClient, 30*time.Second,
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.FieldSelector = "spec.nodeName=" + a.config.NodeName }))
 	informer := factory.Core().V1().Pods().Informer()
-	handle := func(obj any) {
-		if pod, ok := obj.(*corev1.Pod); ok {
-			c.consider(ctx, pod)
-		}
-	}
-	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    handle,
-		UpdateFunc: func(_, obj any) { handle(obj) },
-		DeleteFunc: func(obj any) {
-			if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-				obj = t.Obj
-			}
-			if pod, ok := obj.(*corev1.Pod); ok {
-				c.forgetPod(pod)
-			}
-		},
-	}); err != nil {
+	if _, err := informer.AddEventHandler(c.podEvents(ctx)); err != nil {
 		return fmt.Errorf("CRIU auto-restore: %w", err)
 	}
 	go factory.Start(ctx.Done())
@@ -169,6 +153,30 @@ func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
 	}()
 	a.log.WithField("node", a.config.NodeName).Info("CRIU auto-restore: watching this node's pods")
 	return nil
+}
+
+// podEvents handles this node's pod events. An update is never filtered
+// for an unchanged object: the informer's periodic resync (old == new) is
+// the only event a pod waiting on a clock gets (a lapsed worker hold,
+// considerWorkerHoldLapse; an expired capture hold).
+func (c *criuAutoRestorer) podEvents(ctx context.Context) cache.ResourceEventHandlerFuncs {
+	handle := func(obj any) {
+		if pod, ok := obj.(*corev1.Pod); ok {
+			c.consider(ctx, pod)
+		}
+	}
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc:    handle,
+		UpdateFunc: func(_, obj any) { handle(obj) },
+		DeleteFunc: func(obj any) {
+			if t, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = t.Obj
+			}
+			if pod, ok := obj.(*corev1.Pod); ok {
+				c.forgetPod(pod)
+			}
+		},
+	}
 }
 
 func (a *Agent) criuRestorer() *criuAutoRestorer {

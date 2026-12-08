@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
@@ -965,5 +966,71 @@ func TestOlderRuleRecapture_WorkerModeCountsTheLapseNotTheGate(t *testing.T) {
 	}
 	if ev == "" {
 		t.Fatal("no spent event")
+	}
+}
+
+// lapsedWorkerBed is a bed whose record is due its rule recapture, with a
+// stamped worker pod of namespace ns whose worker hold lapsed undecided
+// (past nsWorkerHoldLimit, deadline passed), no attempt running.
+func lapsedWorkerBed(t *testing.T, gpu, ns string) (*abandonBed, *corev1.Pod) {
+	t.Helper()
+	b := newAbandonBed(t, gpu)
+	ctx := context.Background()
+	key := b.key()
+	b.c.a.nsCapture = b.n
+	b.c.a.nsCaptureOnce.Do(func() {})
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
+	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
+	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0"
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.namespace(t, ns, time.Now())
+	b.n.next.Store(ns, time.Now().Add(time.Hour)) // no attempt runs
+	p := stsRank("engine-0", "0", "1", types.UID("sts-"+ns), false)
+	p.Namespace, p.UID = ns, types.UID(ns+"-engine-0")
+	p.CreationTimestamp = metav1.NewTime(time.Now().Add(-nsWorkerHoldLimit - time.Minute))
+	p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i-" + ns}}
+	p.Annotations[nscapture.HoldAnnotation] = nscapture.FormatHold(time.Now().Add(-time.Minute))
+	p.Annotations[nscapture.HeldForRuleAnnotation] = nscapture.RecordRule
+	createPods(t, b.c.a.kubeClient, &p)
+	cur, err := b.c.a.kubeClient.CoreV1().Pods(ns).Get(ctx, "engine-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b, cur
+}
+
+// The informer's periodic resync delivers UpdateFunc(old, new) with the
+// same object: a lapsed worker hold gets no other event, so the handler
+// must not filter unchanged objects, and the resync alone counts it.
+func TestOlderRuleRecapture_ResyncCountsALapsedWorkerHold(t *testing.T) {
+	b, pod := lapsedWorkerBed(t, "GB300-resync", "sr-r")
+	b.c.podEvents(context.Background()).OnUpdate(pod, pod)
+	if got := b.get(t, b.key())[nscapture.RuleRecaptureRefusalsKey]; got != nscapture.RecordRule+"=sr-r" {
+		t.Fatalf("a resync of a lapsed stamped worker pod did not count it: %q", got)
+	}
+}
+
+// A pod deleted (a force delete included: only DeleteFunc, maybe as a
+// tombstone) is forgotten: its lapsed-hold entry goes with it.
+func TestOlderRuleRecapture_ForgetPodClearsLapsed(t *testing.T) {
+	for _, tombstone := range []bool{false, true} {
+		b, pod := lapsedWorkerBed(t, "GB300-forget-"+strconv.FormatBool(tombstone), "sr-f")
+		h := b.c.podEvents(context.Background())
+		h.OnUpdate(pod, pod)
+		if _, ok := b.n.lapsed.Load(pod.UID); !ok {
+			t.Fatal("the lapsed hold was not recorded")
+		}
+		var obj any = pod
+		if tombstone {
+			obj = cache.DeletedFinalStateUnknown{Key: pod.Namespace + "/" + pod.Name, Obj: pod}
+		}
+		h.OnDelete(obj)
+		if _, ok := b.n.lapsed.Load(pod.UID); ok {
+			t.Fatalf("tombstone %v: a deleted pod's lapsed entry was kept", tombstone)
+		}
 	}
 }

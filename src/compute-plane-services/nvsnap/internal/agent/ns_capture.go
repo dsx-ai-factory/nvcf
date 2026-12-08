@@ -113,7 +113,8 @@ type nsCapture struct {
 	// so that a deferral is logged at Info once per reason.
 	deferred sync.Map
 	// lapsed: pod UID -> its lapsed worker hold was counted toward
-	// spending a rule recapture (considerWorkerHoldLapse).
+	// spending a rule recapture (considerWorkerHoldLapse); dropped when
+	// the pod is deleted (forgetPod).
 	lapsed sync.Map
 }
 
@@ -185,7 +186,6 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 		return false
 	}
 	if pod.DeletionTimestamp != nil {
-		n.lapsed.Delete(pod.UID)
 		return true
 	}
 	n.renewWorkerHold(ctx, pod)
