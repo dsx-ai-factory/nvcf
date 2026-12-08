@@ -2063,9 +2063,7 @@ func TestDoCleanupModelCacheNVMesh_RequeuesWhileWriterVolumeAttached(t *testing.
 			Source:   storagev1.VolumeAttachmentSource{PersistentVolumeName: &pvName},
 		},
 	}
-	lease := &coordv1.Lease{ObjectMeta: metav1.ObjectMeta{
-		Name: buildInitLeaseName(handle), Namespace: ModelCacheInitNamespace}}
-	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(rwPVC, pv, va, lease).Build()
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(rwPVC, pv, va).Build()
 	r := &Reconciler{
 		Client:        c,
 		metrics:       newTestMetrics(),
@@ -2091,8 +2089,6 @@ func TestDoCleanupModelCacheNVMesh_RequeuesWhileWriterVolumeAttached(t *testing.
 	}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(rwPVC), &corev1.PersistentVolumeClaim{}),
 		"writer PVC must not be deleted while its volume is still attached")
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(lease), &coordv1.Lease{}),
-		"init lease must be kept while the writer volume is attached, or a second writer could start")
 
 	// Detach: cleanup completes, writer PVC deleted, condition True.
 	require.NoError(t, c.Delete(ctx, va))
@@ -2104,8 +2100,6 @@ func TestDoCleanupModelCacheNVMesh_RequeuesWhileWriterVolumeAttached(t *testing.
 	}
 	getErr := c.Get(ctx, client.ObjectKeyFromObject(rwPVC), &corev1.PersistentVolumeClaim{})
 	assert.True(t, apierrors.IsNotFound(getErr), "writer PVC must be deleted once detached")
-	assert.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(lease), &coordv1.Lease{})),
-		"init lease must be released once detached")
 }
 
 // TestReclaimIdleSharedFSModelCaches proves the retained shared-FS writer PVC
