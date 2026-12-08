@@ -436,7 +436,9 @@ version is removed, it stops the worker before the chart:
 
 If the worker Pod is still present 15 seconds after its termination grace
 period ends, for example because its node is unreachable, NVCA removes the
-chart anyway. Removal therefore takes longer while requests are in flight, by
+chart anyway. NVCA also removes the chart without waiting if the Kubernetes API
+rejects reading or deleting the worker Pod, for example when access is denied.
+Removal therefore takes longer while requests are in flight, by
 at most the worker Pod's grace period (120 seconds by default) plus 15
 seconds. Charts need no changes for this order.
 
