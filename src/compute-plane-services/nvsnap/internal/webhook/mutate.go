@@ -405,6 +405,11 @@ type Mutator struct {
 	// AgentPlacement is the agent DaemonSet's node placement; the download
 	// Job runs within it.
 	AgentPlacement AgentPlacement
+	// RunsOnAgentNodes reports whether every node pod may be scheduled on
+	// runs an nvsnap agent, so has the node bundle staged: a pod that does
+	// not already mount the bundle may then start to (node_model_cache.go).
+	// An error, or nil, is no.
+	RunsOnAgentNodes func(ctx context.Context, pod *corev1.Pod) (bool, error)
 
 	// DynamoNamespace is the fixed Dynamo namespace the webhook gives
 	// every Dynamo component whose etcd and NATS are its instance's own

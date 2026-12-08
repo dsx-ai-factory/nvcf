@@ -863,7 +863,7 @@ a table names it. The tables, each entry with its reason, are in the code
 | restore placeholder (v2, v1 group, v1 single) | gpushare | it mounts the checkpoint's chunk store read-only, and the library version the checkpoint recorded |
 | | capture-hold, namespace | it is gated on its restore (`nvsnap.io/restored`), and is not captured again |
 | | companion-tools | it mounts the recorded bundle version under the same volume, into the same containers |
-| | model-cache | it runs only the inits that fill a volume a container reads |
+| | model-cache | it runs only the inits that fill a volume a container reads; a download it runs is seeded from the node's copy (`placeholderModelCachePatches`), for every member, with GPUs or without (a frontend) |
 | | cachedir | it is restored, not captured |
 | | criu-identity | the cache rank stamps (`cache-ordinal`, `cache-group-size`) are a capture pod's; the agent reads a placeholder's ranks from its record. A GPU placeholder gets `cache-uri`, which the restore's trust check reads, from its own patches |
 | model volume, election, rootfs or cachedir restore | model-cache, cachedir | the model comes from elsewhere |

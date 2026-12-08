@@ -162,11 +162,6 @@ func TestNodeModelCacheLeavesOtherPodsAlone(t *testing.T) {
 	m := nodeCacheMutator(t)
 	for name, pod := range map[string]*corev1.Pod{
 		"engine downloads itself": stockVLLMPod(),
-		"no gpu": func() *corev1.Pod {
-			p := ngcFunctionPod()
-			p.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
-			return p
-		}(),
 		"init without a command": func() *corev1.Pod {
 			p := ngcFunctionPod()
 			initByName(p, "download-ngc-model").Command = nil
@@ -206,6 +201,11 @@ func TestNodeModelCacheLeavesOtherPodsAlone(t *testing.T) {
 	}
 	if ops := nodeCacheMutator(t).nodeModelCachePatches(context.Background(), ngcFunctionPod(), false); ops != nil {
 		t.Error("a pod not on the node bundle: patched")
+	}
+	// A pod without GPUs is not on the bundle unless placed there; where
+	// every node it may run on has it, see cpu_model_cache_test.go.
+	if ops := nodeCacheMutator(t).nodeModelCachePatches(context.Background(), noGPU(ngcFunctionPod()), false); ops != nil {
+		t.Error("a pod without GPUs, not on the node bundle: patched")
 	}
 	both := nodeCacheMutator(t)
 	both.ModelVolume = &modelvolume.Provisioner{}

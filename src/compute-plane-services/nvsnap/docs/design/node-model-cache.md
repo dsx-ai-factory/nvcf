@@ -147,12 +147,21 @@ so no directory anyone has mounted is replaced.
 `<root>/<key>` read-only into that init only, and labels and annotates the pod with the key, the volume and the init.
 It wraps an init only when all of these hold:
 
-- The pod is a cold pod: the restore and election branches of admission did not take it. A pod stamped with
+- The pod is a cold pod, or a CRIU restore placeholder (v2 namespace, v1 group, v1 single, a member with or
+  without GPUs) whose download init still runs (`placeholderModelCachePatches`). The election and model-volume
+  branches, and rootfs or cachedir restores, take their model from elsewhere. A pod stamped with
   `nvsnap.io/restore-from` whose hash restores nothing (no capture yet, or a CRIU capture not restored) is a cold
   pod too.
-- The pod already uses the node's nvsnap bundle, because the gpushare library is placed. The helper comes from the
-  same bundle, so a pod that did not depend on the bundle does not start to. A volume the pod declares under the
-  helper's name counts only if it is a `hostPath` to the bundle; from anything else, the init is left unwrapped.
+- The pod runs where the node's nvsnap bundle is, because the helper comes from it. What decides is where the pod
+  runs, not whether it requests GPUs: a Dynamo frontend without GPUs downloads the same model its workers do. The
+  pod qualifies when it already uses the bundle (the gpushare library is placed, or it is a restore placeholder,
+  which mounts the bundle's tools), or when every node it may be scheduled on runs an nvsnap agent: the node it
+  is bound to, or every node its node selector and required node affinity admit and whose `NoSchedule` and
+  `NoExecute` taints it tolerates (`podRunsOnAgentNodes`, `internal/agent/companion_tools.go`). A pod that may
+  land on a node without an agent, or whose nodes cannot be read, is left exactly as it was and downloads as
+  before: on such a node the bundle is never staged and a wrapped init could never start. A volume the pod
+  declares under the helper's name counts only if it is a `hostPath` to the bundle; from anything else, the
+  init is left unwrapped.
 - The init mounts its download volume whole, with no `subPath`.
 - No restartable sidecar (an earlier init with `restartPolicy: Always`) mounts the download volume read-write. Such
   a sidecar runs beside the download and the engine, so the volume would not hold only the download's tree.

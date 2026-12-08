@@ -75,6 +75,7 @@ go_test(
         "cachedir_noshim_test.go",
         "cachedir_test.go",
         "capture_hold_test.go",
+        "cpu_model_cache_test.go",
         "criu_companion_test.go",
         "criu_fallback_test.go",
         "criu_group_test.go",

@@ -89,13 +89,18 @@ var orchestrationEnv = []string{"GROVE_", "NVCF_", "KUBERNETES_", "HOSTNAME", "O
 // nodeModelCachePatches wraps the pod's model download init, or returns
 // nil when the pod has none the cache can serve.
 //
-// bundled says the pod already mounts the node's nvsnap bundle (the
-// gpushare library is placed): the helper comes from that bundle, and a
-// pod that did not depend on it before must not start to, or it could
-// wait for a directory its node never has.
+// What decides is where the pod runs, not what it requests: a pod without
+// GPUs (a Dynamo frontend) downloads the same model its workers do. The
+// helper comes from the node's nvsnap bundle, so the pod must run where
+// the bundle is. bundled says the pod already depends on it (the gpushare
+// library is placed, or it is a restore placeholder, which mounts the
+// bundle's tools). Any other pod is wrapped only if every node it may be
+// scheduled on runs an agent (RunsOnAgentNodes): a pod that did not
+// depend on the bundle before must not start to on a node that never has
+// it, where its init could not start. Such a pod downloads as before.
 func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bundled bool) []PatchOp {
 	c := m.NodeModelCache
-	if c == nil || c.Root == "" || m.ModelVolume != nil || !bundled || gpuRequest(pod) == 0 {
+	if c == nil || c.Root == "" || m.ModelVolume != nil {
 		return nil
 	}
 	// The pod's own volume under the helper's name would be mounted where
@@ -112,6 +117,9 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	}
 	idx, init, land, key := d.InitIndex, &pod.Spec.InitContainers[d.InitIndex], d.Landing, d.Key
 	log := m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "model": d.ShareKey, "key": key})
+	if !bundled && !m.runsOnAgentNodes(ctx, pod, log) {
+		return nil
+	}
 
 	to := initMountFor(init, land)
 	wait := c.Wait
@@ -178,6 +186,24 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	patches = append(patches, mp.annotation(ModelCacheInitAnnotation, init.Name)...)
 	log.WithField("init", init.Name).Info("node model cache: download init seeds from the node's copy when it has one")
 	return patches
+}
+
+// runsOnAgentNodes reports whether every node pod may be scheduled on runs
+// an agent (Mutator.RunsOnAgentNodes); no when that is not set or cannot
+// tell.
+func (m *Mutator) runsOnAgentNodes(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) bool {
+	if m.RunsOnAgentNodes == nil {
+		return false
+	}
+	ok, err := m.RunsOnAgentNodes(ctx, pod)
+	if err != nil {
+		log.WithError(err).Warn("node model cache: not wrapping; cannot tell whether every node the pod may run on has the node bundle")
+		return false
+	}
+	if !ok {
+		log.Debug("node model cache: not wrapping; the pod may run on a node without an nvsnap agent")
+	}
+	return ok
 }
 
 // placeholderModelCachePatches is nodeModelCachePatches for a CRIU

@@ -300,6 +300,9 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 	)
 	cp = append(cp, newMetaPatcher(pod).label(CRIUGroupLabel, rec.Key)...)
 	if !gpu {
+		// A member without GPUs (a frontend) that downloads the model
+		// seeds it from the node's copy as a GPU member does.
+		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 		return mergePatchPlan(withPIDReserve(pod, cp)), nil
 	}
 	vp, err := m.placeholderModelPatches(ctx, pod)

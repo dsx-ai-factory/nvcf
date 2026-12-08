@@ -281,6 +281,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if companion {
 		cp = append(cp, PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupCompanionAnnotation), Value: "true"})
 		log.WithFields(logrus.Fields{"checkpoint": id, "slot": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its instance's companion placeholder")
+		// A companion's download (a frontend's model) seeds from the node's
+		// copy as a rank's does.
+		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 		return mergePatchPlan(withPIDReserve(pod, cp))
 	}
 	// The restored processes keep the mounts they were dumped with, so the
