@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -159,11 +160,27 @@ type Capturer struct {
 	Node string
 	// EdgeWindow is the time between the two inbound samples.
 	EdgeWindow time.Duration
-	// ReadRef reads ConfigMap or Secret name (kind) of namespace ns, what
-	// a member's container references (Refs); nil reads none.
-	ReadRef func(ctx context.Context, ns, kind, name string) (data map[string]string, found bool, err error)
-	Now     func() time.Time
-	Sleep   func(context.Context, time.Duration) error
+	// SampleDeadline bounds one sweep of the members' connections when
+	// sampling the clients of a member that may start cold elsewhere
+	// (default 10 s); a sweep past it is a transient refusal.
+	SampleDeadline time.Duration
+	// ReadRef reads ConfigMap name of namespace ns, what a member's
+	// dumped container references (Refs); nil reads none. An error
+	// wrapping ErrRefTransient (a timeout, throttling, a server error) is
+	// tried again; any other leaves the reference unknown.
+	ReadRef func(ctx context.Context, ns, name string) (Ref, error)
+	// RefTimeout bounds one ReadRef (default 5 s), RefDeadline all of an
+	// attempt's (default 10 s).
+	RefTimeout, RefDeadline time.Duration
+	// Registrations reads, before anything is held or claimed, the
+	// Kubernetes registration of each member that has one to keep (a
+	// Kubernetes-discovery GPU worker), by member; "" for a member
+	// without. A refusal ends the attempt: transient when it may read
+	// later, structural when a member can never have one kept. nil: the
+	// Checkpoint results' registrations are used.
+	Registrations func(ctx context.Context, plan *Plan) ([]string, *Refusal)
+	Now           func() time.Time
+	Sleep         func(context.Context, time.Duration) error
 	// Seen returns when key was first asked about (and remembers now on
 	// the first call): when a worker was first seen unheld with its
 	// inference ready. nil: always now, so no worker ever times out.
@@ -422,6 +439,21 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	} else if fmt.Sprint(again) != fmt.Sprint(scale) {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "a controller's replicas changed during the attempt"), warmAt))
 	}
+	// What the members reference (ConfigMaps), read before anything is
+	// held or claimed: a read that fails is a refusal tried again, never
+	// a dependence that cannot be told recorded for good.
+	refs, r := c.readRefs(ctx, plan)
+	if r != nil {
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
+	}
+	// So are the registrations a restore writes again: one that cannot
+	// be read now must not leave a capture that restores unroutable.
+	var regs []string
+	if c.Registrations != nil {
+		if regs, r = c.Registrations(ctx, plan); r != nil {
+			return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
+		}
+	}
 	// The edge's hold runs out from when it became warm; a capture that
 	// starts late (after a wait) must not outlive it, so the hold is
 	// restarted for the capture's timeout from now.
@@ -436,7 +468,6 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// Which members that may start cold in another namespace another
 	// member is a client of: read with the edge held, while they run.
-	refs := c.refsCache(ctx, ns)
 	clients, r := c.clientsOfDependent(ctx, plan, ns, nowSvcs, refs)
 	if r != nil {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
@@ -457,9 +488,29 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err == nil && len(results) != len(plan.Members) {
 		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
 	}
-	if err != nil {
-		f := refuse(ReasonCaptureFailed, "%v", err)
-		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+	var f *Refusal
+	switch {
+	case err != nil:
+		f = refuse(ReasonCaptureFailed, "%v", err)
+	default:
+		// The references read before the hold are the container the
+		// preflight said the dump saves; a dump of another one was not
+		// judged on what it reads: tried again, not bound on a
+		// reference "not read".
+		for i, m := range plan.Members {
+			if m.Container != "" && results[i].Container != m.Container {
+				f = refuse(ReasonMemberChanged, "pod %s: the dump saved container %q, not %q whose references were read", m.Pod.Name, results[i].Container, m.Container)
+				break
+			}
+		}
+	}
+	if f != nil {
+		if f.Reason == ReasonCaptureFailed {
+			_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+		}
+		// Otherwise (member-changed) nothing is committed: the record is
+		// left capturing, and a later attempt takes it over once its
+		// capture is past its time, within the configuration's attempts.
 		if stopped {
 			// Never resumed: what keeps time around a stopped engine has
 			// seen the stop. Its controllers replace every member, cold.
@@ -479,6 +530,14 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	}
 	// How each member's restored container depends on the namespace;
 	// known only now, from the container each member's dump saved.
+	if regs != nil {
+		for i := range results {
+			results[i].Registrations = ""
+			if i < len(regs) {
+				results[i].Registrations = regs[i]
+			}
+		}
+	}
 	DecideNamespace(&rec, plan.Members, ns, results, clients, refs)
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
@@ -585,11 +644,15 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 	for i, m := range members {
 		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container, refs)
 		d := deps[i]
-		reg := ""
+		// A kept registration is written again by every restore, the
+		// verify restore into ns included: the restored worker keeps its
+		// instance and does not register again, and its captured pod's
+		// registration went with that pod. Binding, not dropping it, is
+		// what stops a restore elsewhere.
+		reg := results[i].Registrations
 		switch {
 		case d.Why == "":
-		case m.GPU && !d.ByName && results[i].Registrations != "":
-			reg = results[i].Registrations
+		case m.GPU && !d.ByName && reg != "":
 		case m.GPU && !d.ByName:
 			bind(i, d.Why+"; no registration of it was kept for a restore elsewhere to write again")
 		case m.GPU:
@@ -662,17 +725,39 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 	if window == 0 {
 		window = 2 * time.Second
 	}
+	deadline := c.SampleDeadline
+	if deadline == 0 {
+		deadline = 10 * time.Second
+	}
+	// One sweep reads every member at once, within deadline: the edge
+	// stays held while it runs, so a slow agent must not hold it longer.
 	sample := func() (map[*corev1.Pod][]Conn, *Refusal) {
+		sctx, cancel := context.WithTimeout(ctx, deadline)
+		defer cancel()
+		conns := make([][]Conn, len(plan.Members))
+		errs := make([]error, len(plan.Members))
+		var wg sync.WaitGroup
+		for i, m := range plan.Members {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				conns[i], errs[i] = c.Engine.InboundConns(sctx, m.Pod)
+			}()
+		}
+		wg.Wait()
 		got := map[*corev1.Pod][]Conn{}
-		for _, m := range plan.Members {
-			cs, err := c.Engine.InboundConns(ctx, m.Pod)
-			if err != nil {
-				if errors.Is(err, ErrAgentUnreachable) {
-					return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: %v", m.Pod.Name, err)
-				}
-				return nil, refuse(ReasonMemberChanged, "whether a member is the client of a member that depends on its namespace: pod %s: cannot read its connections: %v", m.Pod.Name, err)
+		for i, m := range plan.Members {
+			err := errs[i]
+			switch {
+			case err == nil:
+				got[m.Pod] = conns[i]
+				continue
+			case errors.Is(err, ErrAgentUnreachable):
+				return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: %v", m.Pod.Name, err)
+			case sctx.Err() != nil && ctx.Err() == nil:
+				return nil, refuse(ReasonAgentsUnsettled, "whether a member is the client of a member that depends on its namespace: pod %s: its connections were not read within %s: %v", m.Pod.Name, deadline, err)
 			}
-			got[m.Pod] = cs
+			return nil, refuse(ReasonMemberChanged, "whether a member is the client of a member that depends on its namespace: pod %s: cannot read its connections: %v", m.Pod.Name, err)
 		}
 		return got, nil
 	}
@@ -717,28 +802,85 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 	return out, nil
 }
 
-// refsCache reads each ConfigMap or Secret of namespace ns once per
-// attempt through c.ReadRef; nil when there is no ReadRef (every
-// reference is then unknown).
-func (c *Capturer) refsCache(ctx context.Context, ns string) Refs {
+// errSecretNotRead is what a Secret reference reads as: the agent has no
+// access to Secrets, so what one supplies cannot be told.
+var errSecretNotRead = errors.New("the agent does not read Secrets")
+
+// ErrRefTransient marks a ReadRef error that may clear on its own: a
+// timeout, throttling, or a server error.
+var ErrRefTransient = errors.New("transient")
+
+// readRefs reads, through c.ReadRef, every ConfigMap that the dumped
+// container of a member of plan references (Member.Container; every
+// regular container when not known), at once, each within RefTimeout and
+// all within RefDeadline, and returns them as the Refs the namespace
+// dependence is judged with. A transient error (ErrRefTransient, or a
+// read past its time) is a transient refusal (member-changed), tried
+// again. Any other error (Forbidden) leaves that reference unknown, which
+// counts as depending on the namespace by name: a member that cannot be
+// judged binds the capture, or starts cold elsewhere, rather than keep
+// the namespace from being captured at all. Secrets are not read; nil
+// ReadRef reads nothing (every reference is then unknown).
+func (c *Capturer) readRefs(ctx context.Context, plan *Plan) (Refs, *Refusal) {
 	if c.ReadRef == nil {
-		return nil
+		return nil, nil
 	}
+	per, all := c.RefTimeout, c.RefDeadline
+	if per == 0 {
+		per = 5 * time.Second
+	}
+	if all == 0 {
+		all = 10 * time.Second
+	}
+	actx, cancel := context.WithTimeout(ctx, all)
+	defer cancel()
 	type entry struct {
-		d     map[string]string
-		found bool
-		err   error
+		ref Ref
+		err error
+		by  string
 	}
-	seen := map[string]entry{}
-	return func(kind, name string) (map[string]string, bool, error) {
-		k := kind + "/" + name
-		e, ok := seen[k]
-		if !ok {
-			e.d, e.found, e.err = c.ReadRef(ctx, ns, kind, name)
-			seen[k] = e
+	got := map[string]*entry{}
+	for _, m := range plan.Members {
+		for _, name := range ReferencedConfigMaps(m.Pod, m.Container) {
+			if got[name] == nil {
+				got[name] = &entry{by: m.Pod.Name}
+			}
 		}
-		return e.d, e.found, e.err
 	}
+	var wg sync.WaitGroup
+	for name, e := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rctx, cancel := context.WithTimeout(actx, per)
+			defer cancel()
+			e.ref, e.err = c.ReadRef(rctx, plan.Namespace, name)
+			if e.err != nil && rctx.Err() != nil {
+				e.err = fmt.Errorf("%w: %w", ErrRefTransient, e.err)
+			}
+		}()
+	}
+	wg.Wait()
+	names := make([]string, 0, len(got))
+	for n := range got {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if e := got[n]; errors.Is(e.err, ErrRefTransient) || errors.Is(e.err, context.DeadlineExceeded) {
+			return nil, refuse(ReasonMemberChanged, "pod %s: ConfigMap %s it references cannot be read now: %v", e.by, n, e.err)
+		}
+	}
+	return func(kind, name string) (Ref, error) {
+		if kind != "ConfigMap" {
+			return Ref{}, errSecretNotRead
+		}
+		e := got[name]
+		if e == nil {
+			return Ref{}, fmt.Errorf("ConfigMap %s was not read before the capture", name)
+		}
+		return e.ref, e.err
+	}, nil
 }
 
 // settling are the members of plan that LeaveOut kept but may yet leave

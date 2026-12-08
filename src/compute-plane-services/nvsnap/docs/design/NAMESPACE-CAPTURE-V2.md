@@ -539,25 +539,43 @@ cannot serve again.
     `metadata.namespace` fieldRef standing for the namespace. A value read
     from a ConfigMap (`envFrom`, a `configMapKeyRef`, a ConfigMap volume
     or projected ConfigMap source mounted into the container) names it
-    when its content does: the capture reads those ConfigMaps from the
-    namespace (`Capturer.ReadRef`). An optional reference to a ConfigMap
-    that does not exist supplies nothing;
+    when its content does. Before it holds the edge or claims the
+    record, the capture reads the ConfigMaps that each member's dumped
+    container references (the container the engine's preflight picks,
+    `Member.Container`; init containers start again in a placeholder and
+    are not read), all at once, each within `RefTimeout` (5 s) and all
+    within `RefDeadline` (10 s) (`Capturer.ReadRef`). A timeout,
+    throttling or a server error is a transient refusal
+    (`member-changed`), tried again, and not counted against the
+    configuration's attempts. Any other error (Forbidden) leaves that
+    reference unknown, so a ConfigMap the agent may not read binds the
+    member's capture, or starts it cold elsewhere, rather than keep the
+    namespace from being captured at all. An optional reference to a
+    ConfigMap that does not exist supplies nothing. A ConfigMap written
+    after the dumped container started (its newest `managedFields` time,
+    else its creation) may not be what the process read at start, so it
+    is unknown too. The capture judges the spec this way rather than the
+    dumped process's environment, which it does not read before the
+    freeze. An edit that leaves no `managedFields` time is not seen;
   - by read: an env `metadata.namespace` fieldRef, or a downward-API
     volume carrying `metadata.namespace` that is mounted into the
     container;
   - unknown, which counts as by name: the dump names no container of the
-    pod; a referenced ConfigMap could not be read, or a required one does
-    not exist; or the container takes a Secret (`envFrom`,
-    `secretKeyRef`, a Secret volume or projected source). The agent has no
+    pod; a required ConfigMap does not exist, may not be read
+    (Forbidden), or was written after the container started; or the
+    container takes a Secret (`envFrom`, `secretKeyRef`, a Secret volume
+    or projected source). The agent has no
     read access to Secrets, and is not given it for this.
 
-  In the service-account volume (a projected volume with a
-  `serviceAccountToken` source, `kube-api-access-*`, which every pod
-  mounts) the namespace file and the cluster CA bundle
-  (`kube-root-ca.crt`) are neutral. The namespace file is the default
+  The service-account volume Kubernetes mounts into every pod is neutral,
+  in exactly that shape: named `kube-api-access-*`, projecting a
+  service-account token, the `kube-root-ca.crt` CA bundle and a
+  namespace file, and nothing else. The namespace file is the default
   namespace of an in-cluster API client, not how a member reaches its
-  peers. Any other source projected into that volume counts. The real-pod fixtures carry it (`webhook/testdata/realpods`), so
-  the tests see what admission sees.
+  peers. A projected volume of any other shape, a token volume of one's
+  own included, counts as any volume does. The real-pod fixtures carry
+  the service-account volume (`webhook/testdata/realpods`), so the tests
+  see what admission sees.
 
   Only the restored container counts. Init containers, native sidecars and
   other containers start again in the placeholder from the new
@@ -581,12 +599,25 @@ cannot serve again.
   | no GPU | any | starts cold, with every member of its controller, as a left-out member does. Exception: the capture is bound if a member of that controller holds GPU state, or if another member holds a client connection to one. |
 
   A kept registration is v1's. The agent reads it while the member
-  serves, for a GPU member that is a Kubernetes-discovery Dynamo component
-  (`kube_discovery.go` `registrationsOf`, with its container-mode
-  readiness check). The record keeps it as `kubeRegistrations.<i>`, the
-  key a v1 group record uses. Before the restore, it is written for the
+  serves, before the edge is held or the record claimed
+  (`Capturer.Registrations`, `memberRegistrations`), for every GPU member
+  that is a Kubernetes-discovery Dynamo component (`kube_discovery.go`
+  `registrationsOf`), from one list of the namespace's
+  DynamoWorkerMetadata within `nsRegistrationsDeadline` (10 s). One that
+  cannot be read now (the list failed or ran past the deadline, the
+  worker has not registered yet) is a transient refusal. One that can
+  never be kept is `no-registration`, structural: a container-mode worker
+  without a readiness probe (`readyOnlyOnceRestored`), or registrations
+  past the record's budget. No capture is made that would restore
+  unroutable. The record keeps it as `kubeRegistrations.<i>`, the
+  key a v1 group record uses, whatever the member's dependence: the
+  verify restore writes it too, and binding (not dropping it) is what
+  keeps a restore elsewhere from using it. Before the restore, it is
+  written for the
   placeholder (`writeRegistrations`): named after the placeholder, owned
-  by it, at its address, in its namespace. If it cannot be written, the
+  by it, at its address, in its namespace. Every GPU member's placeholder
+  is passed, so one that registers through Kubernetes with none kept
+  fails the restore as a backstop. If it cannot be written, the
   namespace starts cold. A restored worker's own watches still point at
   the old namespace. A v1 restore of a Kubernetes-discovery worker into a
   new namespace runs the same way: those watches are refused (403), and
@@ -599,6 +630,25 @@ cannot serve again.
   holds the instance) ends the verify restore cold, and the capture is
   failed and captured again while attempts remain
   (`TestNSRestoreFailsWhenTheRegistrationWriteFails`).
+
+  Sidecar-registered workers. On the real DeepSeek and canary workers
+  the Dynamo env (`DYN_DISCOVERY_BACKEND=kubernetes`) is not on the GPU
+  container but on the native `runtime` sidecar, a restartable init
+  container. The worker classification (`kubeDiscoveryRank`,
+  `readyOnlyOnceRestored`, `webhook.dynamoComponent`) reads only regular
+  containers, so for this shape no registration is kept, none is
+  required at restore, and the backstop does not fire. The dump saves the
+  GPU container; the sidecar starts cold in the placeholder, from the
+  new namespace's spec, and registers the worker itself. This shape
+  therefore relies on the sidecar registering again, which the
+  cross-namespace canary run is to prove before the classification
+  changes (`TestRealDynamoSidecarWorkersKeepNoRegistration` pins it).
+
+  The references are read for the container the preflight says the dump
+  saves (`Member.Container`). A dump that saved another container is
+  refused (`member-changed`) and nothing is committed: the record is left
+  capturing, and a later attempt takes it over once that capture is past
+  its time, within the configuration's attempts.
 
   Known limit: a restored Kubernetes-discovery worker still watches its
   old namespace (the watches are refused there, or see the old
@@ -625,8 +675,20 @@ cannot serve again.
   under traffic still see a fresh per-request dial in both. A connection
   the cold member opened to a server that restores does not count. That
   server sees a dead peer, as it would from any client that went away.
-  A sample that fails is a transient refusal: the edge is released, and
-  the namespace is tried again (`agents-unsettled` or `member-changed`).
+  One sample reads every member at once, within `SampleDeadline` (10 s),
+  so the edge is held for at most two of them and `EdgeWindow`. A sample
+  that fails, or runs past the deadline, is a transient refusal: the edge
+  is released, and the namespace is tried again (`agents-unsettled` or
+  `member-changed`). It comes before the record is claimed, so it does
+  not count against the configuration's capture attempts; the same holds
+  for a ConfigMap that cannot be read.
+
+  Known limit: a client that dials a new connection per request and
+  closes it holds no connection across the two samples while the edge is
+  held, so it is not detected. Its server then starts cold in another
+  namespace while the client restores warm; the client's next dial
+  resolves the server's name in the new namespace (a name without the
+  namespace) or fails as against any server that went away.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
@@ -812,6 +874,7 @@ unused; v1 records are untouched by v2.
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
+| `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: container discovery mode without a readiness probe, or the registrations exceed the record's budget |
 
 ### Waiting out a refusal
 

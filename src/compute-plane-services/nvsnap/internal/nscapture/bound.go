@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -39,12 +40,6 @@ func RestoreNeutral(c *corev1.Container, name string) bool {
 // a pod's scaling group.
 const GroveScalingGroupSizeEnv = "GROVE_PCSG_TEMPLATE_NUM_PODS"
 
-// NamesNamespace returns where container of pod depends on namespace ns
-// (NamespaceDependence, with no references read), "" when it does not.
-func NamesNamespace(pod *corev1.Pod, ns, container string) string {
-	return NamespaceDependence(pod, ns, container, nil).Why
-}
-
 // Dependence is how a restored container depends on its pod's namespace.
 type Dependence struct {
 	// Why names the first place it does ("<container>: <ENV>", "...:
@@ -61,11 +56,22 @@ type Dependence struct {
 	ByName bool
 }
 
-// Refs reads what a container references in its pod's namespace: the
-// data of ConfigMap or Secret name (kind "ConfigMap" or "Secret"). found
-// is false for one that does not exist; err is set when it cannot be
-// read. A nil Refs reads nothing: every reference is unknown.
-type Refs func(kind, name string) (data map[string]string, found bool, err error)
+// Ref is a ConfigMap or Secret as a capture read it.
+type Ref struct {
+	// Data is its content; Found is false for one that does not exist.
+	Data  map[string]string
+	Found bool
+	// Changed is when it was last written (its newest managedFields
+	// time, or its creation), zero when not known. A reference written
+	// after the container started may not be what the container read:
+	// it counts as unknown.
+	Changed time.Time
+}
+
+// Refs reads what a container references in its pod's namespace:
+// ConfigMap or Secret name (kind "ConfigMap" or "Secret"); err is set when
+// it cannot be read. A nil Refs reads nothing: every reference is unknown.
+type Refs func(kind, name string) (Ref, error)
 
 // NamespaceDependence returns how container of pod depends on namespace
 // ns once restored, reading the ConfigMaps and Secrets it references
@@ -88,9 +94,9 @@ type Refs func(kind, name string) (data map[string]string, found bool, err error
 //
 // A reference that cannot be read, or that is required and missing, is a
 // dependence that cannot be told, as is a container that is not known
-// ("", or not in the pod). The service-account volume (a projected volume
-// with a serviceAccountToken source) never counts: every pod has it, and
-// its namespace file is the default namespace of the API client it
+// ("", or not in the pod). The service-account volume Kubernetes mounts
+// (isServiceAccountVolume) never counts: every pod has it, and its
+// namespace file is the default namespace of the API client it
 // authenticates. Every other container of the pod (init containers, native
 // sidecars, other containers) starts again in the placeholder from the
 // new namespace's spec. RestoreNeutral env never counts.
@@ -112,14 +118,18 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 		if refs == nil {
 			return nil, false, kind + " " + name + " is not read"
 		}
-		d, found, err := refs(kind, name)
+		r, err := refs(kind, name)
 		switch {
 		case err != nil:
 			return nil, false, kind + " " + name + " cannot be read: " + err.Error()
-		case !found:
+		case !r.Found:
 			return nil, false, ""
 		}
-		return d, true, ""
+		if started := containerStarted(pod, c.Name); !started.IsZero() && r.Changed.After(started) {
+			return nil, false, kind + " " + name + " was written at " + r.Changed.UTC().Format(time.RFC3339) +
+				", after the container started at " + started.UTC().Format(time.RFC3339) + ": what it read then cannot be told"
+		}
+		return r.Data, true, ""
 	}
 	var reads string
 	env := map[string]string{}
@@ -198,6 +208,17 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 		reads = c.Name + ": " + why
 	}
 	return Dependence{Why: reads}
+}
+
+// containerStarted is when container name of pod last started running,
+// zero when not known.
+func containerStarted(pod *corev1.Pod, name string) time.Time {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == name && cs.State.Running != nil {
+			return cs.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
 }
 
 func orMissing(why string) string {
@@ -281,24 +302,86 @@ func expandEnv(s string, env map[string]string) string {
 // Kubernetes publishes in every namespace, for the service-account volume.
 const rootCAConfigMap = "kube-root-ca.crt"
 
-// saNamespaceOnly reports downward-API items that carry nothing but
-// metadata.namespace, as the service-account volume's namespace file does.
-func saNamespaceOnly(items []corev1.DownwardAPIVolumeFile) bool {
-	for _, it := range items {
-		if it.FieldRef == nil || it.FieldRef.FieldPath != "metadata.namespace" {
-			return false
+// isServiceAccountVolume reports the service-account volume as Kubernetes
+// mounts it into every pod: kube-api-access-<suffix>, projecting a
+// service-account token, the kube-root-ca.crt CA bundle and the
+// namespace file, and nothing else. Its namespace file is the default
+// namespace of the in-cluster API client, not how a member reaches its
+// peers. A projected volume of any other shape counts as any volume does.
+func isServiceAccountVolume(v corev1.Volume) bool {
+	if v.Projected == nil || !strings.HasPrefix(v.Name, "kube-api-access-") || len(v.Projected.Sources) != 3 {
+		return false
+	}
+	token, ca, nsFile := false, false, false
+	for _, src := range v.Projected.Sources {
+		switch {
+		case src.ServiceAccountToken != nil:
+			token = true
+		case src.ConfigMap != nil && src.ConfigMap.Name == rootCAConfigMap:
+			ca = true
+		case src.DownwardAPI != nil && len(src.DownwardAPI.Items) == 1 && src.DownwardAPI.Items[0].FieldRef != nil &&
+			src.DownwardAPI.Items[0].FieldRef.FieldPath == "metadata.namespace":
+			nsFile = true
 		}
 	}
-	return true
+	return token && ca && nsFile
+}
+
+// ReferencedConfigMaps are the ConfigMaps container of pod references
+// (envFrom, configMapKeyRef env, ConfigMap volumes and projected sources
+// mounted into it), sorted, without the service-account volume's CA
+// bundle. container "" is every regular container: the dump saves one of
+// them. Init containers start again in a placeholder: never read.
+func ReferencedConfigMaps(pod *corev1.Pod, container string) []string {
+	set := map[string]bool{}
+	mounted := map[string]bool{}
+	for _, c := range pod.Spec.Containers {
+		if container != "" && c.Name != container {
+			continue
+		}
+		for _, f := range c.EnvFrom {
+			if f.ConfigMapRef != nil {
+				set[f.ConfigMapRef.Name] = true
+			}
+		}
+		for _, e := range c.Env {
+			if e.ValueFrom != nil && e.ValueFrom.ConfigMapKeyRef != nil {
+				set[e.ValueFrom.ConfigMapKeyRef.Name] = true
+			}
+		}
+		for _, m := range c.VolumeMounts {
+			mounted[m.Name] = true
+		}
+	}
+	for _, v := range pod.Spec.Volumes {
+		if !mounted[v.Name] {
+			continue
+		}
+		switch {
+		case v.ConfigMap != nil:
+			set[v.ConfigMap.Name] = true
+		case v.Projected != nil && !isServiceAccountVolume(v):
+			for _, src := range v.Projected.Sources {
+				if src.ConfigMap != nil {
+					set[src.ConfigMap.Name] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for n := range set {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // namespaceVolume says how a volume mounted into c depends on the
 // namespace: a downward-API volume (or projected downward-API source)
 // carrying metadata.namespace (a read), or a ConfigMap or Secret volume
 // (or projected source) whose content names it, or whose content cannot
-// be read (unknown, by name). "" for none. In the service-account volume
-// (projected, with a serviceAccountToken source) the namespace file and
-// the cluster CA bundle are neutral.
+// be read (unknown, by name). "" for none. The service-account volume
+// (isServiceAccountVolume) is neutral.
 func namespaceVolume(pod *corev1.Pod, c *corev1.Container, names func(string) bool,
 	read func(kind, name string) (map[string]string, bool, string)) (why string, byName bool) {
 	mounted := map[string]bool{}
@@ -355,18 +438,11 @@ func namespaceVolume(pod *corev1.Pod, c *corev1.Container, names func(string) bo
 				return why, true
 			}
 		case v.Projected != nil:
-			// The service-account volume: its namespace file is the
-			// default namespace of an in-cluster API client, and
-			// kube-root-ca.crt is the cluster's CA bundle. Neither is how
-			// a member reaches its peers. Any other source of it counts.
-			sa := false
-			for _, src := range v.Projected.Sources {
-				sa = sa || src.ServiceAccountToken != nil
+			if isServiceAccountVolume(v) {
+				continue
 			}
 			for _, src := range v.Projected.Sources {
 				switch {
-				case sa && src.DownwardAPI != nil && saNamespaceOnly(src.DownwardAPI.Items):
-				case sa && src.ConfigMap != nil && src.ConfigMap.Name == rootCAConfigMap:
 				case src.DownwardAPI != nil:
 					if carries(src.DownwardAPI.Items) && reads == "" {
 						reads = "volume " + v.Name + " (downward API metadata.namespace)"

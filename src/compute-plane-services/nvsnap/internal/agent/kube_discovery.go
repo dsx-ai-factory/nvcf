@@ -105,9 +105,23 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
+	return registrationsIn(pod, list.Items)
+}
+
+// registrationsIn is registrationsOf over the DynamoWorkerMetadata objects
+// items of pod's namespace, as listed.
+func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
+	var out rankRegistrations
+	ip := pod.Status.PodIP
+	if net.ParseIP(ip).To4() == nil {
+		return out, fmt.Errorf("pod %s has no IPv4 address (%q)", pod.Name, ip)
+	}
+	if err := readyOnlyOnceRestored(pod); err != nil {
+		return out, err
+	}
 	out.PodIP = ip
-	for i := range list.Items {
-		o := &list.Items[i]
+	for i := range items {
+		o := &items[i]
 		owner, controller := false, false
 		for _, r := range o.GetOwnerReferences() {
 			if r.UID == pod.UID {

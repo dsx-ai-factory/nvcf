@@ -5,7 +5,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,10 +18,16 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -57,7 +68,7 @@ func newCrossBed(t *testing.T) *crossBed {
 		Checkpoints:   []string{"ck-fe", "ck-etcd", "ck-w"},
 		Nodes:         []string{"n", "n", "n"},
 		Containers:    []string{"main", "main", "main"},
-		GPU:           []bool{false, false, false},
+		GPU:           []bool{false, false, true},
 		DependsOn:     []string{"main: POD_NAMESPACE (downward API metadata.namespace)", "", ""},
 		Registrations: []string{"", "", string(rb)},
 		ColdElsewhere: []nscapture.LeftOutMember{{Pod: "fe-0", Controller: "apps/ReplicaSet/fe", Why: "main: POD_NAMESPACE (downward API metadata.namespace)"}},
@@ -65,6 +76,7 @@ func newCrossBed(t *testing.T) *crossBed {
 	a := &Agent{kubeClient: kc, dynClient: fakeDyn(), log: logrus.New()}
 	b := &crossBed{kc: kc, a: a, c: a.criuRestorer(), rec: rec}
 	b.put(t, rec)
+	vouchScope(t, b.c, scope, "ck-w")
 	return b
 }
 
@@ -206,5 +218,317 @@ func TestNSDriveUsesTheView(t *testing.T) {
 	s, err := n.sessions.Get(context.Background(), "b")
 	if err != nil || s == nil || s.State != nscapture.SessionCold || !strings.Contains(s.Reason, "held by pod w-other") {
 		t.Fatalf("session %+v %v: the driver did not restore the view's placeholders", s, err)
+	}
+}
+
+// The verify restore, into the captured namespace, writes the worker's
+// kept registration for its placeholder before it restores: the restored
+// worker keeps its instance and does not register again.
+func TestNSVerifyRestoreWritesTheRegistration(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+	b.put(t, rec)
+	view, ok, why := rec.For("a")
+	if !ok {
+		t.Fatal(why)
+	}
+	var ph []*corev1.Pod
+	for i, id := range view.Checkpoints {
+		ph = append(ph, b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
+	}
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	// No runtime here: the restore itself fails after the write.
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	if err != nil && strings.Contains(err.Error(), "registrations:") {
+		t.Fatal(err)
+	}
+	got, gerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{})
+	if gerr != nil {
+		t.Fatalf("the verify restore did not write the worker's registration: %v", gerr)
+	}
+	if refs := got.GetOwnerReferences(); len(refs) != 1 || refs[0].UID != "a/ph-ck-w" {
+		t.Fatalf("owner %+v", refs)
+	}
+}
+
+// vouchScope makes checkpoints ids captures of tenant scope, as the
+// capture records them (rankRefusal).
+func vouchScope(t *testing.T, c *criuAutoRestorer, scope string, ids ...string) {
+	t.Helper()
+	if c.a.config.CheckpointDir == "" {
+		c.a.config.CheckpointDir = t.TempDir()
+	}
+	if c.a.captureBackend == nil {
+		local, err := checkpointstore.NewLocal(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.a.captureBackend = checkpointstore.NewConfigMapBackend(local, c.a.kubeClient, "nvsnap-system", logrus.New())
+	}
+	for _, id := range ids {
+		sum := sha256.Sum256([]byte(id))
+		hash := hex.EncodeToString(sum[:])
+		if err := os.MkdirAll(filepath.Join(c.a.config.CheckpointDir, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(CheckpointMetadata{ID: id, Hash: hash})
+		if err := os.WriteFile(filepath.Join(c.a.config.CheckpointDir, id, "metadata.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		meta := map[string]string{"engine": "criu", "checkpoint_id": id, checkpointstore.CRIUScopeMetaKey: scope}
+		if err := c.a.captureBackend.(checkpointstore.ManifestRecorder).RecordManifest(context.Background(), hash,
+			checkpointstore.Manifest{Hash: hash, CaptureMethod: "criu", SourcePodMeta: meta}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// MAJOR (third review), the backstop: a GPU member's placeholder that
+// registers through Kubernetes and whose registration the capture did not
+// keep fails the restore before anything is restored, in the captured
+// namespace too, rather than restore unroutable.
+func TestNSRestoreRefusesAKubeDiscoveryWorkerWithoutARegistration(t *testing.T) {
+	for _, ns := range []string{"a", "b"} {
+		t.Run(ns, func(t *testing.T) {
+			b := newCrossBed(t)
+			rec := b.rec
+			rec.Registrations = []string{"", "", ""}
+			if ns == "a" {
+				rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+			}
+			b.put(t, rec)
+			view, ok, why := rec.For(ns)
+			if !ok {
+				t.Fatal(why)
+			}
+			var ph []*corev1.Pod
+			for i, id := range view.Checkpoints {
+				ph = append(ph, b.placeholder(ns, "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
+			}
+			n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+			err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(context.Background(), view, ph)
+			if err == nil || !strings.Contains(err.Error(), "its capture kept no registration") {
+				t.Fatalf("restore: %v", err)
+			}
+		})
+	}
+}
+
+// MAJOR (third review): a namespace capture reads its Kubernetes-discovery
+// GPU workers' registrations before anything is held (the Capturer's
+// Registrations): one that can never be kept (container discovery mode
+// without a readiness probe) is a structural refusal, one that cannot be
+// read now (the list failed) transient. Members that do not register
+// through Kubernetes have none.
+func TestNamespaceMemberRegistrations(t *testing.T) {
+	ctx := context.Background()
+	worker := func() *corev1.Pod {
+		p := kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}
+		return p
+	}
+	plan := func(p *corev1.Pod) *nscapture.Plan {
+		etcd := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "etcd-0"}}
+		other := kubeRank("a", "plain", "u-plain", "10.0.0.3", "etcd")
+		return &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{{Pod: etcd}, {Pod: other, GPU: true}, {Pod: p, GPU: true}}}
+	}
+	a := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	regs, r := a.memberRegistrations(ctx, plan(worker()))
+	if r != nil || len(regs) != 3 || regs[0] != "" || regs[1] != "" || !strings.Contains(regs[2], "10.0.0.1") {
+		t.Fatalf("%q %+v", regs, r)
+	}
+	p := worker()
+	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"})
+	if _, r := a.memberRegistrations(ctx, plan(p)); r == nil || r.Reason != nscapture.ReasonNoRegistration || r.Class() != nscapture.Structural {
+		t.Fatalf("container mode without a readiness probe: %+v", r)
+	}
+	dyn := fakeDyn()
+	dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTooManyRequests("slow down", 1)
+	})
+	if _, r := (&Agent{dynClient: dyn}).memberRegistrations(ctx, plan(worker())); r == nil || r.Class() != nscapture.Transient {
+		t.Fatalf("list failed: %+v", r)
+	}
+}
+
+// MINOR 3 (third review), end to end: a capture of namespace a whose
+// Kubernetes-discovery worker depends on nothing of it keeps the
+// worker's registration (memberRegistrations, DecideNamespace), and the
+// verify restore into a writes it for the worker's placeholder.
+func TestNSCaptureToVerifyRestoreWritesTheRegistration(t *testing.T) {
+	ctx := context.Background()
+	b := newCrossBed(t)
+	b.a.dynClient = fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))
+	worker := kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")
+	worker.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	members := []nscapture.Member{
+		{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "fe-0"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}}, Slot: b.rec.Slots[0]},
+		{Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "etcd-0"}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main"}}}}, Slot: b.rec.Slots[1]},
+		{Pod: worker, Slot: b.rec.Slots[2], GPU: true},
+	}
+	regs, r := b.a.memberRegistrations(ctx, &nscapture.Plan{Namespace: "a", Members: members})
+	if r != nil {
+		t.Fatal(r)
+	}
+	results := make([]nscapture.MemberResult, len(members))
+	for i := range members {
+		results[i] = nscapture.MemberResult{CheckpointID: b.rec.Checkpoints[i], Container: "main", Registrations: regs[i]}
+	}
+	rec := nscapture.Record{Key: b.rec.Key, State: nscapture.StateVerifying, Scope: b.rec.Scope, SourceNamespace: "a",
+		Slots: b.rec.Slots, Controllers: b.rec.Controllers, Checkpoints: b.rec.Checkpoints, Nodes: b.rec.Nodes,
+		Containers: b.rec.Containers, GPU: b.rec.GPU}
+	nscapture.DecideNamespace(&rec, members, "a", results, nil, func(string, string) (nscapture.Ref, error) { return nscapture.Ref{}, nil })
+	if rec.DependsOn[2] != "" || rec.Registrations[2] == "" {
+		t.Fatalf("worker depends %q, registration %q", rec.DependsOn[2], rec.Registrations[2])
+	}
+	b.put(t, rec)
+	d := map[string]string{}
+	rec.Encode(d)
+	back, _, err := nscapture.DecodeRecord(rec.Key, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, ok, why := back.For("a")
+	if !ok {
+		t.Fatal(why)
+	}
+	b.a.dynClient = fakeDyn()
+	var ph []*corev1.Pod
+	for i, id := range view.Checkpoints {
+		ph = append(ph, b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
+	}
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	if err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph); err != nil && strings.Contains(err.Error(), "registrations:") {
+		t.Fatal(err)
+	}
+	if _, err := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{}); err != nil {
+		t.Fatalf("the verify restore did not write the registration: %v", err)
+	}
+}
+
+// MINOR 1 and 2 (third review): a ConfigMap read is transient only for a
+// timeout, throttling or a server error; Forbidden is not (the reference
+// is then unknown). What it reads carries when it was last written.
+func TestReadMemberRef(t *testing.T) {
+	ctx := context.Background()
+	edited := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
+	kc := fake.NewSimpleClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "cm",
+		CreationTimestamp: metav1.NewTime(edited.Add(-time.Hour)),
+		ManagedFields:     []metav1.ManagedFieldsEntry{{Manager: "kubectl", Time: &edited}}}, Data: map[string]string{"k": "v"}})
+	a := &Agent{kubeClient: kc}
+	r, err := a.readMemberRef(ctx, "a", "cm")
+	if err != nil || !r.Found || r.Data["k"] != "v" || !r.Changed.Equal(edited.Time) {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if r, err := a.readMemberRef(ctx, "a", "absent"); err != nil || r.Found {
+		t.Fatalf("absent: %+v %v", r, err)
+	}
+	for _, tc := range []struct {
+		err       error
+		transient bool
+	}{
+		{apierrors.NewTooManyRequests("slow down", 1), true},
+		{apierrors.NewServiceUnavailable("down"), true},
+		{apierrors.NewTimeoutError("slow", 1), true},
+		{apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "cm", errors.New("no")), false},
+	} {
+		kc := fake.NewSimpleClientset()
+		kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, tc.err })
+		_, err := (&Agent{kubeClient: kc}).readMemberRef(ctx, "a", "cm")
+		if err == nil || errors.Is(err, nscapture.ErrRefTransient) != tc.transient {
+			t.Errorf("%v: %v, transient want %v", tc.err, err, tc.transient)
+		}
+	}
+}
+
+// Item 1 (final review): the namespace's registrations are listed once,
+// whatever the number of workers, and within nsRegistrationsDeadline;
+// past it the attempt is refused, transient.
+func TestMemberRegistrationsListOnceWithinADeadline(t *testing.T) {
+	ctx := context.Background()
+	rank := func(name, uid, ip string) *corev1.Pod {
+		p := kubeRank("a", name, uid, ip, "kubernetes")
+		p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}
+		return p
+	}
+	plan := &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{
+		{Pod: rank("w-0", "u-0", "10.0.0.1"), GPU: true}, {Pod: rank("w-1", "u-1", "10.0.0.2"), GPU: true}}}
+	dyn := fakeDyn(workerCR("a", "w-0", "w-0", "u-0", true, workerSpec("10.0.0.1")), workerCR("a", "w-1", "w-1", "u-1", true, workerSpec("10.0.0.2")))
+	lists := 0
+	dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lists++
+		return false, nil, nil
+	})
+	regs, r := (&Agent{dynClient: dyn}).memberRegistrations(ctx, plan)
+	if r != nil || regs[0] == "" || regs[1] == "" || lists != 1 {
+		t.Fatalf("%q %+v, %d lists", regs, r, lists)
+	}
+	defer func(d time.Duration) { nsRegistrationsDeadline = d }(nsRegistrationsDeadline)
+	nsRegistrationsDeadline = 20 * time.Millisecond
+	slow := fakeDyn()
+	slow.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(100 * time.Millisecond)
+		return false, nil, nil
+	})
+	if _, r := (&Agent{dynClient: slow}).memberRegistrations(ctx, plan); r == nil || r.Class() != nscapture.Transient || !strings.Contains(r.Detail, "past") {
+		t.Fatalf("past the deadline: %+v", r)
+	}
+}
+
+// realPod is a real pod fixture of the webhook's tests, in namespace ns.
+func realPod(t *testing.T, name, ns string) *corev1.Pod {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "webhook", "testdata", "realpods", name+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p corev1.Pod
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Namespace, p.Name, p.UID = ns, name, types.UID(ns+"/"+name)
+	p.Status.PodIP = "10.0.0.7"
+	return &p
+}
+
+// Item 3 (final review), pinned as it is: on the real DeepSeek workers the
+// Dynamo env (DYN_DISCOVERY_BACKEND=kubernetes) is on the native "runtime"
+// sidecar, a restartable init container, not on the GPU container. Such a
+// pod is not read as a Kubernetes-discovery worker: no registration is
+// kept, none is required at restore (the restore proceeds), and the
+// container the capture dumps is the GPU container, never the sidecar,
+// which starts cold in the placeholder and registers again. Changing the
+// classification must change this test (NAMESPACE-CAPTURE-V2.md).
+func TestRealDynamoSidecarWorkersKeepNoRegistration(t *testing.T) {
+	ctx := context.Background()
+	for _, name := range []string{"prefill", "decode-leader"} {
+		p := realPod(t, name, "a")
+		sidecar := false
+		for _, c := range p.Spec.InitContainers {
+			if c.Name == "runtime" && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				for _, e := range c.Env {
+					sidecar = sidecar || (e.Name == "DYN_DISCOVERY_BACKEND" && e.Value == "kubernetes")
+				}
+			}
+		}
+		if !sidecar {
+			t.Fatalf("%s: the fixture no longer has the Kubernetes-discovery runtime sidecar", name)
+		}
+		if kubeDiscoveryRank(p) {
+			t.Fatalf("%s: now read as a Kubernetes-discovery worker: the classification changed", name)
+		}
+		if got := gpuContainer(p); got != "main" {
+			t.Fatalf("%s: the dumped container is %q, not the GPU container", name, got)
+		}
+		regs, r := (&Agent{}).memberRegistrations(ctx, &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{{Pod: p, GPU: true}}})
+		if r != nil || regs[0] != "" {
+			t.Fatalf("%s: %q %+v", name, regs, r)
+		}
+		rec := nscapture.Record{GPU: []bool{true}, Registrations: []string{""}}
+		if err := (&Agent{}).writeNamespaceRegistrations(ctx, rec, []*corev1.Pod{realPod(t, name, "b")}); err != nil {
+			t.Fatalf("%s: the restore does not proceed: %v", name, err)
+		}
 	}
 }

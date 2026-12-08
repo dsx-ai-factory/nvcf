@@ -361,6 +361,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/rootfsonly:go_srcs",
         "//src/compute-plane-services/nvsnap/internal/tenant:go_srcs",
         "//src/compute-plane-services/nvsnap/internal/webhook:go_srcs",
+        "//src/compute-plane-services/nvsnap/internal/webhook:realpods",
     ],  # keep
     embed = [":agent"],
     deps = [

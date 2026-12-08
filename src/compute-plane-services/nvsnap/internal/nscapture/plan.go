@@ -22,6 +22,9 @@ type Member struct {
 	Pod  *corev1.Pod
 	Slot Slot
 	GPU  bool
+	// Container is the container the capture dumps, as the engine's
+	// Preflight chose it; "" when not known before the dump.
+	Container string
 }
 
 // Plan is what a capture of a namespace does, decided from its objects.
