@@ -443,7 +443,24 @@ cannot serve again.
     name where the controller name embeds it;
   - the fingerprint hashes the containers of the pod as submitted (image,
     command, args, env names, resources), stamped by the webhook at
-    admission (`nvsnap.io/ns-fingerprint`) before any patch;
+    admission (`nvsnap.io/ns-fingerprint`) before any patch. The pod's
+    namespace, as a whole token (`NamespacePattern`, the rule the process
+    configuration uses), is replaced by `$(namespace)` in command and
+    args, init containers included: an operator's init that waits for
+    `mini-service-nats.<ns>.svc` has one fingerprint in every namespace,
+    so the capture restores into a new one. It is safe: init containers
+    and containers not dumped start again from the new namespace's spec,
+    and a dumped container whose command or args name its namespace is
+    found by `NamespaceDependence`, which binds the capture or starts that
+    member cold elsewhere. The image is never normalized (no check reads
+    it for the namespace, and the restored container runs on it).
+    A fingerprint starts with its rule (`FingerprintRule`, `n1-<hash>`).
+    A stamp of an older rule is no fingerprint (`no-fingerprint`,
+    transient). A complete record with an older-rule fingerprint is
+    `RecordedUnderOlderRule`: admission reads it as no capture and holds
+    the namespace, and its next warm instance captures it again, once,
+    also with its attempts spent. Nothing is counted against the capture
+    meanwhile;
   - the index from the first configured label the pod carries
     (`apps.kubernetes.io/pod-index`, `statefulset.kubernetes.io/pod-name`,
     `grove.io/podclique-pod-index`,
@@ -933,7 +950,7 @@ unused; v1 records are untouched by v2.
 | `no-scale` | structural | a member's controller kind has no configured `/scale` |
 | `ordered-start` | structural | a controller of the members creates a pod only once another is Ready ([Ordered start](#ordered-start)) |
 | `transport` | structural | a process holds RDMA device files nothing releases (the v1 preflight's `rdma` finding): not NCCL's through `libnvsnap_ibv.so`, and not UCX's in a GPU process whose shim releases UCX at the quiesce (the shim exports `ucp_*` and the bundle's tool has the `ucx` verb). Whether that release succeeds is decided at the quiesce, which refuses with the workload running on |
-| `no-fingerprint` | transient | a member was admitted before v2 was on |
+| `no-fingerprint` | transient | a member was admitted before v2 was on, or under an older fingerprint rule |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote (a kubelet probe is not; [Edge hold](#edge-hold)), or its connections could not be read |
 | `edge-dependency` | transient | a member has not started while the edge is held |

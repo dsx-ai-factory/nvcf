@@ -87,7 +87,7 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 		}
 		return nsAdmission{owned: true, patches: m.nsWorkerHold(pod, mp)}
 	}
-	stamp := mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec))
+	stamp := mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec, pod.Namespace))
 	rec, found, err := m.nsRecord(ctx, pod, labels)
 	if err != nil {
 		log.WithError(err).Warn("namespace capture: cannot read the namespace's capture; the pod starts cold")

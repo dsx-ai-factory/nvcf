@@ -143,7 +143,7 @@ func TestFingerprintIsOfTheProcessNotThePlacement(t *testing.T) {
 	b := newPod("ns-b", "y", gpu(8))
 	b.Spec.NodeName = "node-7"
 	b.Spec.Containers[0].Env[0].Value = "per-pod value"
-	if Fingerprint(&a.Spec) != Fingerprint(&b.Spec) {
+	if Fingerprint(&a.Spec, a.Namespace) != Fingerprint(&b.Spec, b.Namespace) {
 		t.Fatal("node and env values must not change the fingerprint")
 	}
 	c := newPod("ns", "z", gpu(8), image("registry.example/engine:2.0"))
@@ -151,7 +151,7 @@ func TestFingerprintIsOfTheProcessNotThePlacement(t *testing.T) {
 	e := newPod("ns", "z", gpu(8))
 	e.Spec.Containers[0].Env = append(e.Spec.Containers[0].Env, corev1.EnvVar{Name: "NEW_SETTING"})
 	for _, p := range []*corev1.Pod{c, d, e} {
-		if Fingerprint(&p.Spec) == Fingerprint(&a.Spec) {
+		if Fingerprint(&p.Spec, p.Namespace) == Fingerprint(&a.Spec, a.Namespace) {
 			t.Fatalf("image, resources and env names are the process: %v", p.Spec.Containers[0])
 		}
 	}
@@ -494,5 +494,92 @@ func TestGPUPodIsNeverExcluded(t *testing.T) {
 	}
 	if !c.Exclude.Excluded(newPod("sr-a", "utils-x", withWorker())) {
 		t.Error("the CPU worker pod (a Helm function's utils) stays excluded")
+	}
+}
+
+// waitsForPeers adds the init containers an operator gives its pods: they
+// wait for services of their own namespace, by its name.
+func waitsForPeers(p *corev1.Pod) {
+	p.Spec.InitContainers = append(p.Spec.InitContainers,
+		corev1.Container{Name: "wait-for-nats", Image: "registry.example/busybox:1.36", Command: []string{"sh", "-c"},
+			Args: []string{"until nc -z mini-service-nats." + p.Namespace + ".svc.cluster.local 4222; do sleep 1; done"}},
+		corev1.Container{Name: "wait-for-etcd", Image: "registry.example/busybox:1.36", Command: []string{"sh", "-c"},
+			Args: []string{"until nc -z mini-service-etcd." + p.Namespace + ".svc.cluster.local 2379; do sleep 1; done"}})
+}
+
+// One configuration deployed into two namespaces has one fingerprint, also
+// when its containers name their namespace in command or args (an init
+// that waits for <service>.<ns>.svc): every deployment runs in its own.
+func TestFingerprintIsOfTheConfigurationNotTheNamespace(t *testing.T) {
+	a := newPod("sr-a", "w-0", gpu(8))
+	b := newPod("sr-b", "w-0", gpu(8))
+	for _, p := range []*corev1.Pod{a, b} {
+		waitsForPeers(p)
+		p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--peer=frontend."+p.Namespace+".svc", p.Namespace+"-cache")
+	}
+	fa, fb := Fingerprint(&a.Spec, a.Namespace), Fingerprint(&b.Spec, b.Namespace)
+	if fa != fb {
+		t.Fatalf("fingerprints %s and %s: the namespace must not change it", fa, fb)
+	}
+	if !CurrentFingerprint(fa) {
+		t.Fatalf("fingerprint %s does not name its rule", fa)
+	}
+	// What is not the namespace as a whole token is the configuration:
+	// a longer name that starts with it, another image, other args.
+	for name, change := range map[string]func(p *corev1.Pod){
+		"image":      func(p *corev1.Pod) { p.Spec.InitContainers[0].Image = "registry.example/busybox:1.37" },
+		"main image": func(p *corev1.Pod) { p.Spec.Containers[0].Image = "registry.example/engine:2.0" },
+		"another port": func(p *corev1.Pod) {
+			p.Spec.InitContainers[1].Args[0] = strings.Replace(p.Spec.InitContainers[1].Args[0], "2379", "2380", 1)
+		},
+		"a longer name": func(p *corev1.Pod) {
+			p.Spec.InitContainers[0].Args[0] = strings.Replace(p.Spec.InitContainers[0].Args[0], ".sr-b.", ".sr-bx.", 1)
+		},
+	} {
+		c := b.DeepCopy()
+		change(c)
+		if Fingerprint(&c.Spec, c.Namespace) == fb {
+			t.Errorf("%s: same fingerprint", name)
+		}
+	}
+	// An image that names the namespace is kept as it is: the restored
+	// container runs on it.
+	ia, ib := a.DeepCopy(), b.DeepCopy()
+	ia.Spec.Containers[0].Image, ib.Spec.Containers[0].Image = "registry.example/engine:sr-a", "registry.example/engine:sr-b"
+	if Fingerprint(&ia.Spec, ia.Namespace) == Fingerprint(&ib.Spec, ib.Namespace) {
+		t.Error("images that differ have one fingerprint")
+	}
+}
+
+// A member stamped under an older fingerprint rule has no fingerprint a
+// restore admitted now would match: the capture refuses it (transient),
+// rather than record a slot nothing restores into.
+func TestSlotOfAnOlderRuleStampIsNoFingerprint(t *testing.T) {
+	p := newPod("sr-a", "w-0", ownedBy("apps/v1", "StatefulSet", "w"), gpu(8), stamped())
+	if _, err := DefaultConfig().SlotOf(p); err != nil {
+		t.Fatalf("current stamp: %v", err)
+	}
+	p.Annotations[FingerprintAnnotation] = "01b2b0956e538ebe"
+	if _, err := DefaultConfig().SlotOf(p); !errors.Is(err, ErrNoFingerprint) {
+		t.Fatalf("older stamp: %v", err)
+	}
+}
+
+// A complete capture whose slots carry fingerprints of an older rule is
+// of an older rule: its configuration is captured again.
+func TestRecordWithOlderRuleFingerprintsIsOfAnOlderRule(t *testing.T) {
+	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Namespace: "sr-a", Checkpoints: []string{"c", "c2"},
+		Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: FingerprintRule + "-0a", Index: "0"},
+			{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "01b2b0956e538ebe", Index: "1"}}}
+	d := map[string]string{}
+	r.Encode(d)
+	if !RecordedUnderOlderRule(d) {
+		t.Fatal("a record with an older-rule fingerprint is not of an older rule")
+	}
+	r.Slots[1].Fingerprint = FingerprintRule + "-0b"
+	d = map[string]string{}
+	r.Encode(d)
+	if RecordedUnderOlderRule(d) {
+		t.Fatal("a record of the current rule is of an older one")
 	}
 }

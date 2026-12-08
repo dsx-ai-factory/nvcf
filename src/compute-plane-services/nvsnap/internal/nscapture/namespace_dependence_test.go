@@ -342,7 +342,7 @@ func TestNamespaceDependence(t *testing.T) {
 // namespace dependence restores nowhere, says so without an empty "()",
 // and its configuration is captured again.
 func TestRecordUnderAnOlderRule(t *testing.T) {
-	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}}, Checkpoints: []string{"c"},
+	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: FingerprintRule + "-f", Index: "0"}}, Checkpoints: []string{"c"},
 		BoundNamespace: "sr-a"}
 	d := map[string]string{}
 	r.Encode(d)
@@ -391,7 +391,7 @@ func groveDecide(t *testing.T, set func(b *captureBed)) Record {
 		set(b)
 	}
 	for i := range b.eng.pods {
-		b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec)
+		b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec, b.eng.pods[i].Namespace)
 	}
 	res := b.cap.Attempt(context.Background(), "sr-a")
 	if res.Outcome != CaptureCaptured {
@@ -612,7 +612,7 @@ func TestCaptureCompanionServerStaysBoundWhileItsClientsRestore(t *testing.T) {
 		e := podNamed(b, "etcd-0")
 		e.Spec.Containers[0].Env = append(e.Spec.Containers[0].Env, nsFieldRef("MY_POD_NAMESPACE"),
 			corev1.EnvVar{Name: "ETCD_ADVERTISE_CLIENT_URLS", Value: "http://etcd-0.etcd.$(MY_POD_NAMESPACE).svc:2379"})
-		e.Annotations[FingerprintAnnotation] = Fingerprint(&e.Spec)
+		e.Annotations[FingerprintAnnotation] = Fingerprint(&e.Spec, e.Namespace)
 		if client {
 			b.eng.inbound["worker-0"] = repeated(Conn{Local: "10.0.1.1:51000", Remote: e.Status.PodIP + ":2379"})
 		}
@@ -697,7 +697,7 @@ func edgeFrontendBed(t *testing.T) *captureBed {
 		Spec: corev1.ServiceSpec{Selector: map[string]string{"app": "frontend"}, ClusterIP: "172.20.0.10"}}}
 	fe := podNamed(b, "dsv-0-frontend")
 	fe.Spec.Containers[0].Env = append(fe.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"))
-	fe.Annotations[FingerprintAnnotation] = Fingerprint(&fe.Spec)
+	fe.Annotations[FingerprintAnnotation] = Fingerprint(&fe.Spec, fe.Namespace)
 	return b
 }
 
@@ -775,7 +775,7 @@ func TestUnreadableReferenceIsTriedAgainNotBound(t *testing.T) {
 	b := newCaptureBed(t, shapes[1], "sr-a")
 	p := podNamed(b, "dsv-0-prefill")
 	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("POD_NAMESPACE"), cmKeyRef("X", "throttled", "x", false))
-	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, p.Namespace)
 	b.eng.registrations = map[string]string{p.Name: `{"podIP":"10.0.0.1","objects":[]}`}
 	b.cap.ReadRef = readTestRefs
 	res := b.cap.Attempt(context.Background(), "sr-a")
@@ -824,7 +824,7 @@ func TestReferenceReadsAreTheDumpedContainersAndBounded(t *testing.T) {
 		b := newCaptureBed(t, shapes[1], "sr-a")
 		p := podNamed(b, "dsv-0-prefill")
 		mod(p)
-		p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+		p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, p.Namespace)
 		b.cap.ReadRef = readTestRefs
 		return b
 	}
@@ -945,7 +945,7 @@ func TestDumpOfAnotherContainerIsTriedAgain(t *testing.T) {
 			break
 		}
 	}
-	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, p.Namespace)
 	b.cap.ReadRef = readTestRefs
 	b.eng.preflightContainers = map[string]string{p.Name: "main"}
 	b.eng.dumped = map[string]string{p.Name: "other"}
@@ -970,7 +970,7 @@ func TestDumpOfAnotherContainerDeletesNoMember(t *testing.T) {
 			break
 		}
 	}
-	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec)
+	p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, p.Namespace)
 	b.cap.ReadRef = readTestRefs
 	b.eng.preflightContainers = map[string]string{p.Name: "main"}
 	b.eng.dumped = map[string]string{p.Name: "other"}
@@ -984,5 +984,42 @@ func TestDumpOfAnotherContainerDeletesNoMember(t *testing.T) {
 	}
 	if len(b.eng.released) == 0 {
 		t.Fatalf("edge not released into service: %+v", res)
+	}
+}
+
+// The fingerprint leaves the namespace out of a dumped container's args,
+// but its restore does not: a GPU worker whose args name its namespace
+// has the same fingerprint in another namespace, and its capture is bound
+// to its own, so nothing restores it there with the old name.
+func TestNamespaceInDumpedArgsStillBindsTheCapture(t *testing.T) {
+	pod := func(ns string) *corev1.Pod {
+		p := newPod(ns, "w-0", ownedBy("apps/v1", "StatefulSet", "w"), gpu(8), label("apps.kubernetes.io/pod-index", "0"))
+		p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=etcd."+ns+".svc:2379")
+		p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, ns)
+		return p
+	}
+	src, dst := pod("sr-a"), pod("sr-b")
+	if src.Annotations[FingerprintAnnotation] != dst.Annotations[FingerprintAnnotation] {
+		t.Fatal("the namespace in args changed the fingerprint")
+	}
+	c := DefaultConfig()
+	s, err := c.SlotOf(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Slots: []Slot{s}, Checkpoints: []string{"c"}, GPU: []bool{true},
+		Controllers: map[string]int{s.ControllerKey(): 1}}
+	DecideNamespace(&rec, []Member{{Pod: src, Slot: s, GPU: true}}, "sr-a", []MemberResult{{CheckpointID: "c", Container: "main"}}, nil, nil)
+	if rec.BoundNamespace != "sr-a" || !strings.Contains(rec.BoundBy, "args") {
+		t.Fatalf("bound %q by %q: a worker naming its namespace in args must bind the capture", rec.BoundNamespace, rec.BoundBy)
+	}
+	if ok, _ := rec.Restorable("sr-b"); ok {
+		t.Fatal("restorable into another namespace")
+	}
+	if _, ok, _ := rec.For("sr-b"); ok {
+		t.Fatal("a view for another namespace")
+	}
+	if ok, why := rec.Restorable("sr-a"); !ok {
+		t.Fatalf("not restorable in its own namespace: %s", why)
 	}
 }

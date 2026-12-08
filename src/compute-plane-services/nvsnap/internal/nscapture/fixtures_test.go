@@ -57,7 +57,7 @@ func created(at time.Time) podOpt {
 
 // stamped gives the pod its admission fingerprint, as the webhook does.
 func stamped() podOpt {
-	return func(p *corev1.Pod) { p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec) }
+	return func(p *corev1.Pod) { p.Annotations[FingerprintAnnotation] = Fingerprint(&p.Spec, p.Namespace) }
 }
 
 // warmSince makes the pod Running with every container started and ready

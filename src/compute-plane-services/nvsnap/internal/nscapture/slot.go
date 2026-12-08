@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -91,19 +92,24 @@ var (
 	ErrNoFingerprint = errors.New("the pod was admitted without its spec fingerprint")
 )
 
-// SlotOf is the slot of a running member, from its fingerprint stamp.
+// SlotOf is the slot of a running member, from its fingerprint stamp. A
+// stamp of an older rule (FingerprintRule) is no fingerprint: a restore
+// admitted under this rule would never match it.
 func (c Config) SlotOf(p *corev1.Pod) (Slot, error) {
 	fp := p.Annotations[FingerprintAnnotation]
 	if fp == "" {
 		return Slot{}, ErrNoFingerprint
 	}
+	if !CurrentFingerprint(fp) {
+		return Slot{}, fmt.Errorf("%w under rule %s (its stamp %s is of an older rule)", ErrNoFingerprint, FingerprintRule, fp)
+	}
 	return c.slotWith(p, fp)
 }
 
 // SlotOfSubmitted is the slot of a pod being admitted, its spec as
-// submitted.
+// submitted, in its namespace.
 func (c Config) SlotOfSubmitted(p *corev1.Pod) (Slot, error) {
-	return c.slotWith(p, Fingerprint(&p.Spec))
+	return c.slotWith(p, Fingerprint(&p.Spec, p.Namespace))
 }
 
 func (c Config) slotWith(p *corev1.Pod, fp string) (Slot, error) {
@@ -211,15 +217,73 @@ type containerFP struct {
 	Init     bool              `json:"init,omitempty"`
 }
 
+// FingerprintRule names the rule Fingerprint hashes under. Every
+// fingerprint starts with it ("<rule>-<hash>"), so a stamp or a record of
+// an older rule, whose fingerprints no pod admitted now matches, is told
+// apart (SlotOf, RecordedUnderOlderRule). Change it with the rule.
+const FingerprintRule = "n1"
+
+// CurrentFingerprint reports a fingerprint of the current rule.
+func CurrentFingerprint(fp string) bool { return strings.HasPrefix(fp, FingerprintRule+"-") }
+
+// NamespaceToken stands for a pod's namespace where a value names it.
+const NamespaceToken = "$(namespace)"
+
+// NamespacePattern matches namespace ns as a whole token of a value: not
+// preceded or followed by a lowercase letter or digit (<ns>-<name>,
+// <name>.<ns>.svc). Submatches 1 and 3 are the characters around it.
+func NamespacePattern(ns string) *regexp.Regexp {
+	return regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(ns) + `([^a-z0-9]|$)`)
+}
+
+// NormalizeNamespace is s with each whole-token occurrence of ns
+// (NamespacePattern) replaced by NamespaceToken; s when ns is "".
+func NormalizeNamespace(s, ns string) string {
+	if ns == "" || !strings.Contains(s, ns) {
+		return s
+	}
+	re := NamespacePattern(ns)
+	// Two occurrences separated by one character share it: replace until
+	// none is left.
+	for {
+		t := re.ReplaceAllString(s, "${1}"+NamespaceToken+"${2}")
+		if t == s {
+			return s
+		}
+		s = t
+	}
+}
+
 // Fingerprint hashes a pod spec's containers (init containers too): image,
 // command, args, env names and resources. Env values are left out (they
 // carry per-pod values the platform sets, such as an instance id); env
 // names are kept, so a changed set of settings is a changed spec.
-func Fingerprint(spec *corev1.PodSpec) string {
+//
+// The pod's namespace ns is normalized out of command and args
+// (NormalizeNamespace): every deployment runs in its own namespace, and a
+// container that names it there (an init that waits for
+// <service>.<ns>.svc) has the same spec in any of them. A restore is safe
+// across it: init containers and containers that are not dumped start
+// again in the placeholder from the new namespace's spec, and a dumped
+// container whose command or args name its namespace is found by the
+// capture's NamespaceDependence, which binds the capture to it or starts
+// that member cold elsewhere. The image is kept as it is: no check reads
+// it for the namespace, and the restored container runs on it.
+func Fingerprint(spec *corev1.PodSpec, ns string) string {
+	norm := func(v []string) []string {
+		if ns == "" || len(v) == 0 {
+			return v
+		}
+		out := make([]string, len(v))
+		for i, s := range v {
+			out[i] = NormalizeNamespace(s, ns)
+		}
+		return out
+	}
 	var cs []containerFP
 	add := func(list []corev1.Container, init bool) {
 		for _, c := range list {
-			fp := containerFP{Name: c.Name, Image: c.Image, Command: c.Command, Args: c.Args, Init: init}
+			fp := containerFP{Name: c.Name, Image: c.Image, Command: norm(c.Command), Args: norm(c.Args), Init: init}
 			for _, e := range c.Env {
 				fp.Env = append(fp.Env, e.Name)
 			}
@@ -233,7 +297,7 @@ func Fingerprint(spec *corev1.PodSpec) string {
 	add(spec.Containers, false)
 	b, _ := json.Marshal(cs) // map keys are sorted by encoding/json
 	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:8])
+	return FingerprintRule + "-" + hex.EncodeToString(sum[:8])
 }
 
 func quantities(rl corev1.ResourceList) map[string]string {

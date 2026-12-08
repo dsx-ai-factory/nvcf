@@ -62,9 +62,9 @@ func newCrossBed(t *testing.T) *crossBed {
 	scope := "function-version/fv-x"
 	rec := nscapture.Record{Key: nscapture.RecordKey(scope, 0), State: nscapture.StateComplete, Scope: scope, Namespace: "a",
 		Slots: []nscapture.Slot{
-			{Group: "apps", Kind: "ReplicaSet", Name: "fe", Fingerprint: "f", Index: "0"},
-			{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: "f", Index: "0"},
-			{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}},
+			{Group: "apps", Kind: "ReplicaSet", Name: "fe", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
+			{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
+			{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}},
 		Controllers:   map[string]int{"apps/ReplicaSet/fe": 1, "apps/StatefulSet/etcd": 1, "apps/StatefulSet/w": 1},
 		Checkpoints:   []string{"ck-fe", "ck-etcd", "ck-w"},
 		Nodes:         []string{"n", "n", "n"},

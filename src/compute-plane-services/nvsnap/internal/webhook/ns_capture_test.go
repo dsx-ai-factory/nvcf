@@ -216,7 +216,7 @@ func TestNSCaptureHoldsOnlyTheEdge(t *testing.T) {
 	for _, p := range nsShapes[1].pods("sr-a", "1") {
 		got := b.admit(t, p)
 		fp := got.Annotations[nscapture.FingerprintAnnotation]
-		if fp == "" || fp != nscapture.Fingerprint(&p.Spec) {
+		if fp == "" || fp != nscapture.Fingerprint(&p.Spec, p.Namespace) {
 			t.Fatalf("%s: fingerprint %q, want the submitted spec's", got.GenerateName, fp)
 		}
 		edge := p.Labels["app"] == "frontend"
@@ -340,7 +340,7 @@ func recordOf(t *testing.T, sh nsShape, ns string, scale nsScale, mod ...func(*c
 		if q.Annotations == nil {
 			q.Annotations = map[string]string{}
 		}
-		q.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&p.Spec)
+		q.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&p.Spec, p.Namespace)
 		q.Status.Phase = corev1.PodRunning
 		pods = append(pods, *q)
 	}
@@ -381,7 +381,7 @@ func TestNSCaptureAdmitsEveryShapeAsPlaceholders(t *testing.T) {
 					t.Fatalf("slot %d restores %q (slots so far %v)", slot, a[CRIURestoreAnnotation], slots)
 				}
 				slots[a[nscapture.SlotAnnotation]] = true
-				if a[nscapture.FingerprintAnnotation] != nscapture.Fingerprint(&p.Spec) {
+				if a[nscapture.FingerprintAnnotation] != nscapture.Fingerprint(&p.Spec, p.Namespace) {
 					t.Fatalf("placeholder not stamped: %v", a)
 				}
 				if got.Spec.Containers[0].Command[0] != IdleBin || held(got) {
@@ -715,5 +715,23 @@ func TestNSDryRunAdmissionHasNoSideEffects(t *testing.T) {
 		if got.Annotations[nscapture.SessionAnnotation] != rec.Key {
 			t.Fatalf("%s%s starts cold after a dry run: %v", got.Name, got.GenerateName, got.Annotations)
 		}
+	}
+}
+
+// Admission stamps a member with the fingerprint of its namespace's
+// deployment, not of the namespace: one whose init containers wait for
+// services of its namespace by name has one stamp in any namespace.
+func TestNSCaptureStampIsTheSameInEveryNamespace(t *testing.T) {
+	b := newNSBed(t)
+	stamps := map[string]string{}
+	for _, ns := range []string{"sr-a", "sr-b"} {
+		b.labels[ns] = nsFnLabels
+		p := nsShapes[0].pods(ns, "1")[0].DeepCopy()
+		p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "wait-for-nats", Image: "registry.example/busybox:1.36",
+			Command: []string{"sh", "-c"}, Args: []string{"until nc -z mini-service-nats." + ns + ".svc.cluster.local 4222; do sleep 1; done"}})
+		stamps[ns] = b.admit(t, p).Annotations[nscapture.FingerprintAnnotation]
+	}
+	if stamps["sr-a"] == "" || stamps["sr-a"] != stamps["sr-b"] {
+		t.Fatalf("stamps %v: the namespace changed the fingerprint", stamps)
 	}
 }

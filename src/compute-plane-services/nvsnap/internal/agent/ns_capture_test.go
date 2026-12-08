@@ -213,7 +213,7 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	scope, _ := adm.Config.Scope(labels)
 	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
 	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
-		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
+		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
 	d := map[string]string{}
 	rec.Encode(d)
 	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
@@ -443,8 +443,8 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-any"})
 			key := nscapture.RecordKey(scope, 0)
 			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
-				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"},
-					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "1"}},
+				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
+					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "1"}},
 				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
 			d := map[string]string{}
 			rec.Encode(d)
@@ -638,8 +638,8 @@ func TestUnfilledRestoreElsewhereCountsAgainstTheCapture(t *testing.T) {
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-u"})
 			key := nscapture.RecordKey(scope, 0)
 			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
-				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"},
-					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "1"}},
+				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
+					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "1"}},
 				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
 			d := map[string]string{}
 			rec.Encode(d)
@@ -700,5 +700,57 @@ func TestEndCapture(t *testing.T) {
 		if tc.ended && (d["state"] != criuGroupStateRestoreFailed || d["reason"] != "no session" || !criuGroupRecaptures(d, time.Now(), "b")) {
 			t.Errorf("%s: %v", tc.name, d)
 		}
+	}
+}
+
+// A complete capture whose slots carry fingerprints of an older rule
+// (FingerprintRule), which no pod admitted now matches, is captured again
+// once: admission finds no capture and holds the namespace for it, also
+// with its attempts spent, and its next warm instance captures. Past that
+// one recapture it is found again, and no budget is spent meanwhile.
+func TestNamespaceCaptureOlderRuleFingerprintsAreCapturedAgain(t *testing.T) {
+	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-new", Labels: map[string]string{"function-version-id": "fv-fp"}}})
+	b := newTestAgent(t, t.TempDir())
+	b.kubeClient = kc
+	adm := b.namespaceCaptureAdmission()
+	ctx := context.Background()
+	labels := map[string]string{"function-version-id": "fv-fp"}
+	scope, _ := adm.Config.Scope(labels)
+	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
+		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "01b2b0956e538ebe", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
+	d := map[string]string{}
+	rec.Encode(d)
+	d["captures"] = strconv.Itoa(criuGroupMaxCaptures)
+	cms := kc.CoreV1().ConfigMaps(b.criuFailedNamespace())
+	if _, err := cms.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: b.criuFailedNamespace()}, Data: d}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !criuGroupRecaptures(d, time.Now(), b.currentBundle()) {
+		t.Fatal("the configuration is not captured again")
+	}
+	if _, ok, err := adm.Record(ctx, "sr-new", labels); ok || err != nil {
+		t.Fatalf("admission found the older-rule capture (its pods would start cold, never captured again): %v %v", ok, err)
+	}
+	// The recapture spends the one attempt past the budget; a record
+	// still of the older rule after it is found, and not captured again.
+	d["captures"] = strconv.Itoa(criuGroupMaxCaptures + 1)
+	if criuGroupRecaptures(d, time.Now(), b.currentBundle()) {
+		t.Fatal("captured again past its one recapture")
+	}
+	// The recapture's record, of the current rule, is found.
+	rec.Slots[0].Fingerprint = nscapture.Fingerprint(&corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "i"}}}, "sr-cap")
+	d2 := map[string]string{"captures": d["captures"]}
+	rec.Encode(d2)
+	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	cm.Data = d2
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if criuGroupRecaptures(d2, time.Now(), b.currentBundle()) {
+		t.Fatal("a current-rule capture is captured again")
+	}
+	if got, ok, err := adm.Record(ctx, "sr-new", labels); !ok || err != nil || got.Key != key {
+		t.Fatalf("the current-rule capture is not found: %v %v", ok, err)
 	}
 }

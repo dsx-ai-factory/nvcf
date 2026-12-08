@@ -806,3 +806,30 @@ func TestDriveBacksOffItsLooks(t *testing.T) {
 		}
 	}
 }
+
+// operatorShape is the StatefulSet shape whose pods' init containers wait
+// for their namespace's services by name, as an operator writes them.
+var operatorShape = shape{name: "StatefulSet with namespace-naming inits", members: 3, indexed: 3, pods: func(ns, salt string) []corev1.Pod {
+	pods := shapes[0].pods(ns, salt)
+	for i := range pods {
+		waitsForPeers(&pods[i])
+		pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&pods[i].Spec, pods[i].Namespace)
+	}
+	return pods
+}}
+
+// A capture of a namespace whose pods name it in their init containers'
+// args restores into a new namespace: every member is admitted to its slot.
+func TestRestoreIntoANewNamespaceWhosePodsNameIt(t *testing.T) {
+	b := newSessionBed(t, operatorShape)
+	b.rec.Namespace = "sr-src"
+	var live []corev1.Pod
+	for _, p := range operatorShape.pods("sr-new", "9") {
+		sub := submitted(p, "sr-new")
+		a, err := b.s.Admit(context.Background(), sub, b.rec, live)
+		if err != nil || !a.Restore {
+			t.Fatalf("%s: %+v %v", p.Name, a, err)
+		}
+		live = append(live, admitted(sub, b.rec.Key, a.Slot, p.Name))
+	}
+}

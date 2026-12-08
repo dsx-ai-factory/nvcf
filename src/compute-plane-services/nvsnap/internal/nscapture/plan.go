@@ -94,7 +94,7 @@ func (c Config) Plan(ns string, nsLabels map[string]string, pods []corev1.Pod, s
 		case errors.Is(err, ErrNoController):
 			return nil, refuse(ReasonNoController, "pod %s: deleted for its restore, nothing would recreate it", pod.Name)
 		case errors.Is(err, ErrNoFingerprint):
-			return nil, refuse(ReasonNoFingerprint, "pod %s", pod.Name)
+			return nil, refuse(ReasonNoFingerprint, "pod %s: %v", pod.Name, err)
 		case err != nil:
 			return nil, refuse(ReasonNoController, "pod %s: %v", pod.Name, err)
 		}

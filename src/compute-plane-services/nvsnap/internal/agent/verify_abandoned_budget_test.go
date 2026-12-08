@@ -59,7 +59,7 @@ func (b *abandonBed) record(t *testing.T, key string, v2 bool, d map[string]stri
 	t.Helper()
 	d["size"], d["node.0"], d["checkpoint.0"] = "1", "n0", "ck-0"
 	if v2 {
-		d[nscapture.SchemaVersionKey], d["slot.0"] = nscapture.SchemaVersion, "apps/StatefulSet/engine/fp/0"
+		d[nscapture.SchemaVersionKey], d["slot.0"] = nscapture.SchemaVersion, "apps/StatefulSet/engine/"+nscapture.FingerprintRule+"-fp/0"
 	}
 	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key),
@@ -310,7 +310,7 @@ func TestAbandonedVerify_StuckRecordsResolveInOneSweep(t *testing.T) {
 // slotOf is a v2 slot of the bed's engine.
 func slotOf(t *testing.T) nscapture.Slot {
 	t.Helper()
-	s, err := nscapture.ParseSlot("apps/StatefulSet/engine/fp/0")
+	s, err := nscapture.ParseSlot("apps/StatefulSet/engine/" + nscapture.FingerprintRule + "-fp/0")
 	if err != nil {
 		t.Fatal(err)
 	}

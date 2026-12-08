@@ -339,7 +339,7 @@ func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 				if tc.pod != nil {
 					tc.pod(&b.eng.pods[i])
 				}
-				b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec)
+				b.eng.pods[i].Annotations[FingerprintAnnotation] = Fingerprint(&b.eng.pods[i].Spec, b.eng.pods[i].Namespace)
 			}
 			res := b.cap.Attempt(context.Background(), "sr-a")
 			if res.Outcome != CaptureCaptured {

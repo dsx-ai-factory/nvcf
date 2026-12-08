@@ -40,7 +40,7 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 	}
 	b, _ := json.Marshal(regs)
 	rec := nscapture.Record{Key: "ns2-x", State: nscapture.StateComplete, Namespace: "a",
-		Slots:         []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: "f", Index: "0"}, {Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "f", Index: "0"}},
+		Slots:         []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}, {Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}},
 		Checkpoints:   []string{"ck-etcd", "ck-w"},
 		Registrations: []string{"", string(b)}}
 	d := map[string]string{}

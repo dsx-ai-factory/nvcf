@@ -180,11 +180,25 @@ func (r Record) Encode(d map[string]string) {
 const RegistrationsKey = "kubeRegistrations."
 
 // RecordedUnderOlderRule reports v2 record data d of a complete capture
-// written before captures recorded their members' namespace dependence
-// (no "namespace"): it restores nowhere (Restorable), and its
-// configuration is captured again while it has attempts left.
+// written under an older rule, whose configuration is captured again while
+// it has attempts left: before captures recorded their members' namespace
+// dependence (no "namespace"; it restores nowhere, Restorable), or with a
+// slot fingerprint of an older rule (FingerprintRule), which no pod
+// admitted now matches.
 func RecordedUnderOlderRule(d map[string]string) bool {
-	return d[SchemaVersionKey] == SchemaVersion && d["state"] == StateComplete && d["namespace"] == ""
+	if d[SchemaVersionKey] != SchemaVersion || d["state"] != StateComplete {
+		return false
+	}
+	if d["namespace"] == "" {
+		return true
+	}
+	n, _ := strconv.Atoi(d["size"])
+	for i := range n {
+		if s, err := ParseSlot(d["slot."+strconv.Itoa(i)]); err == nil && !CurrentFingerprint(s.Fingerprint) {
+			return true
+		}
+	}
+	return false
 }
 
 // LeftOutController reports whether controller (Slot.ControllerKey) is

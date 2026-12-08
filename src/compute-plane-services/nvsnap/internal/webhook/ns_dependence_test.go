@@ -30,7 +30,7 @@ func realAdmitted(t *testing.T, name, ns string) *corev1.Pod {
 	if adm.Annotations == nil {
 		adm.Annotations = map[string]string{}
 	}
-	adm.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&p.Spec)
+	adm.Annotations[nscapture.FingerprintAnnotation] = nscapture.Fingerprint(&p.Spec, p.Namespace)
 	return adm
 }
 

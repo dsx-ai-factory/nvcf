@@ -217,7 +217,7 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 	// As a whole name or a part of one (<ns>-<name>, <name>.<ns>.svc). A
 	// short namespace may match an unrelated word; the member is then
 	// taken as depending on it.
-	token := regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(ns) + `([^a-z0-9]|$)`)
+	token := NamespacePattern(ns)
 	// A pod name under a neutral headless service that names ns does not
 	// count here: it is a name a restore can follow (Follows).
 	hs, gang := groveHeadlessService(c)
