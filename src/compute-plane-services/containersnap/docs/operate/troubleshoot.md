@@ -26,8 +26,6 @@ says why; nothing on the node was changed.
 - `unsupported containerd configuration`: the CRI registry `config_path` is
   not set, or the snapshotter is not overlayfs
   ([containerd.md](containerd.md#requirements)).
-- `an earlier containersnap release (proxy snapshotter) is installed`:
-  [From an earlier release](containerd.md#from-an-earlier-release).
 - `containersnapd has injected layers under ...`:
   [Moving the data root](containerd.md#moving-the-data-root).
 

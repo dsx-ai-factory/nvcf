@@ -25,13 +25,10 @@ preconditions, not settings to change:
     is listed (containerd 1.7: plugins."io.containerd.grpc.v1.cri".registry;
     2.x: plugins."io.containerd.cri.v1.images".registry);
   - the CRI snapshotter is overlayfs: layers are injected as overlayfs
-    snapshots;
-  - containerd does not run the containersnap proxy snapshotter of earlier
-    releases (leave it first: docs/operate/containerd.md).
+    snapshots.
 
 On success prints three lines, `root`, `config_path` and `snapshotter`, and
-exits 0. Otherwise prints why on stderr and exits 1 (unsupported) or 3
-(earlier proxy-snapshotter install).
+exits 0. Otherwise prints why on stderr and exits 1.
 
 Usage: containerd config dump | containerd_config.py
 """
@@ -41,23 +38,16 @@ import tomllib
 
 CRI_17 = "io.containerd.grpc.v1.cri"
 CRI_IMAGES_2 = "io.containerd.cri.v1.images"
-LEGACY_NAME = "containersnap"
 
 
 class Unsupported(Exception):
     """containerd's configuration lacks something containersnapd needs."""
 
 
-class Legacy(Exception):
-    """containerd runs the proxy snapshotter of an earlier release."""
-
-
 def read(dump: str) -> dict:
     """Return root, config_path and snapshotter from a config dump."""
     cfg = tomllib.loads(dump)
     plugins = cfg.get("plugins", {})
-    if LEGACY_NAME in cfg.get("proxy_plugins", {}):
-        raise Legacy("proxy_plugins has a containersnap entry")
 
     if CRI_IMAGES_2 in plugins:  # containerd 2.x
         images = plugins[CRI_IMAGES_2]
@@ -70,8 +60,6 @@ def read(dump: str) -> dict:
     else:
         raise Unsupported("no CRI plugin in containerd's configuration")
 
-    if snapshotter == LEGACY_NAME:
-        raise Legacy("the CRI snapshotter is containersnap")
     if snapshotter != "overlayfs":
         raise Unsupported(
             f"the CRI snapshotter is {snapshotter or '(unset)'}; containersnapd needs overlayfs"
@@ -94,9 +82,6 @@ def read(dump: str) -> dict:
 def main() -> int:
     try:
         got = read(sys.stdin.read())
-    except Legacy as e:
-        print(f"containerd runs the earlier containersnap snapshotter: {e}", file=sys.stderr)
-        return 3
     except (Unsupported, tomllib.TOMLDecodeError) as e:
         print(f"unsupported containerd configuration: {e}", file=sys.stderr)
         return 1

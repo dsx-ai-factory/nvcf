@@ -18,7 +18,6 @@ take it off again. How it works with containerd:
 - [Upgrade](#upgrade)
 - [Remove with Helm](#remove-with-helm)
 - [Moving the data root](#moving-the-data-root)
-- [From an earlier release](#from-an-earlier-release)
 - [One test node without Kubernetes](#one-test-node-without-kubernetes)
 <!-- /toc -->
 
@@ -35,9 +34,7 @@ running containerd must already allow it. The installer reads
   lists its pull trigger. A node on the older `registry.mirrors` settings
   needs `config_path` set and a containerd start before containersnap can
   install;
-- the CRI snapshotter is `overlayfs`;
-- containerd does not run the containersnap proxy snapshotter of an earlier
-  release ([From an earlier release](#from-an-earlier-release)).
+- the CRI snapshotter is `overlayfs`.
 
 Also check the node against [SUPPORT.md](../SUPPORT.md) (kernel erofs
 support), pick one discovery backend
@@ -130,15 +127,6 @@ revert is run again once the cause is fixed. The data root
 Injected layers are erofs images under the data root. The installer refuses
 to change `hostPaths.containersnapState` on a node with injected layers:
 revert first, then install with the new path.
-
-## From an earlier release
-
-Releases before this one made containersnapd containerd's snapshotter
-(`[proxy_plugins.containersnap]`, a `containerd.service` drop-in running
-`containersnap-activate`). Leaving that needs that release's revert
-(`mode=revert` with its chart) and a containerd start, so the installer
-refuses such a node and names the leftover files. Revert with the earlier
-release, let containerd start again (a node reboot), then install this one.
 
 ## One test node without Kubernetes
 

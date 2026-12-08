@@ -86,34 +86,18 @@ done
 [ -x "$BIN_DIR/containersnapd" ] || die "no containersnapd in $BIN_DIR"
 [ -f "$CHECKER" ] || die "containerd_config.py not found beside $0"
 
-# --- 1. Earlier releases: the proxy snapshotter --------------------------
-# Earlier releases made containersnapd containerd's snapshotter by editing
-# its configuration. Leaving that needs the earlier release's revert and a
-# containerd start, which this installer never causes.
-legacy=""
-for f in /etc/containerd/containersnap-edits.json \
-         /usr/local/bin/containersnap-activate \
-         /etc/systemd/system/containerd.service.d/50-containersnap.conf; do
-    if host test -e "$f"; then legacy+=" $f"; fi
-done
-if [ -n "$legacy" ]; then
-    die "an earlier containersnap release (proxy snapshotter) is installed:${legacy}.
-  Revert it with that release first: docs/operate/containerd.md#from-an-earlier-release"
-fi
-
-# --- 2. containerd's configuration, as it runs ----------------------------
+# --- 1. containerd's configuration, as it runs ----------------------------
 dump=$(host containerd config dump) || die "containerd config dump failed; is containerd installed?"
 rc=0
 cfg=$(python3 "$CHECKER" <<<"$dump") || rc=$?
 case $rc in
 0) ;;
-3) die "containerd runs the earlier containersnap snapshotter: docs/operate/containerd.md#from-an-earlier-release" ;;
 *) die "containerd's configuration does not allow containersnapd (above): docs/operate/containerd.md#requirements" ;;
 esac
 { read -r ctrd_root; read -r config_path; read -r snapshotter; } <<<"$cfg"
 log "containerd: root $ctrd_root, config_path $config_path, snapshotter $snapshotter"
 
-# --- 3. Data root ---------------------------------------------------------
+# --- 2. Data root ---------------------------------------------------------
 # Injected layers are erofs images under the data root, mounted into
 # containerd's snapshots. Moving the data root out from under them would
 # leave those snapshots empty after the next reboot.
@@ -132,7 +116,7 @@ if [ -n "$existing_root" ] && [ "$existing_root" != "$CONTAINERSNAP_DATA_ROOT" ]
     fi
 fi
 
-# --- 4. Binaries ----------------------------------------------------------
+# --- 3. Binaries ----------------------------------------------------------
 # install(1) replaces the file: a running containersnapd keeps its copy
 # until it is restarted below.
 changed=false
@@ -150,7 +134,7 @@ elif ! host sh -c 'command -v mkfs.erofs' >/dev/null; then
     die "mkfs.erofs is not on the host's PATH (erofs-utils)"
 fi
 
-# --- 5. The unit ----------------------------------------------------------
+# --- 4. The unit ----------------------------------------------------------
 exec_start="/usr/local/bin/containersnapd --mode containerd"
 exec_start+=" --data-root ${CONTAINERSNAP_DATA_ROOT}"
 exec_start+=" --containerd-root ${ctrd_root}"
@@ -204,7 +188,7 @@ if [ "$(cat "$unit_host" 2>/dev/null)" != "$unit" ]; then
     log "wrote ${unit_host#"$H"}"
 fi
 
-# --- 6. (Re)start ---------------------------------------------------------
+# --- 5. (Re)start ---------------------------------------------------------
 # Restarting containersnapd touches no container: the mounts stay, and
 # pulls during the restart find the trigger closed (connection refused) and
 # go to the next host in hosts.toml.

@@ -47,7 +47,6 @@ is kept in this tree.
 | Setup | Effect | Evidence |
 |---|---|---|
 | containerd without the CRI registry `config_path`, or not on overlayfs | The installer refuses | `deploy/containerd_config.py` |
-| The proxy snapshotter of an earlier release | The installer refuses | `deploy/installer/install-on-host.sh` |
 | Changing `--data-root` on a node with injected layers | The installer refuses | `deploy/installer/install-on-host.sh` |
 | A tool that rewrites `hosts.toml` without the trigger on a loop | Pulls from that registry skip containersnap | [troubleshoot.md](operate/troubleshoot.md#pulls-skip-containersnap) |
 | `discovery.registry.url` (`--registry`) | Needs a registry server this repository does not ship | [ARCHITECTURE.md §6](ARCHITECTURE.md#6-discovery) |

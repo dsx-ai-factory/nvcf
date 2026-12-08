@@ -69,13 +69,6 @@ class ReadTest(unittest.TestCase):
         with self.assertRaisesRegex(cc.Unsupported, "needs overlayfs"):
             cc.read(V17.replace('"overlayfs"', '"zfs"'))
 
-    def test_earlier_proxy_snapshotter(self):
-        with self.assertRaises(cc.Legacy):
-            cc.read(V17.replace('"overlayfs"', '"containersnap"'))
-        proxy = V17 + '[proxy_plugins.containersnap]\n  type = "snapshot"\n  address = "/run/x.sock"\n'
-        with self.assertRaises(cc.Legacy):
-            cc.read(proxy)
-
     def test_no_cri(self):
         with self.assertRaises(cc.Unsupported):
             cc.read('version = 2\n[plugins."io.containerd.gc.v1.scheduler"]\n')
@@ -94,7 +87,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual(ok.stdout.splitlines(),
                          ["/var/lib/containerd", "/etc/containerd/certs.d", "overlayfs"])
         self.assertEqual(self.run_cli(V17.replace('"overlayfs"', '"zfs"')).returncode, 1)
-        self.assertEqual(self.run_cli(V17.replace('"overlayfs"', '"containersnap"')).returncode, 3)
         self.assertEqual(self.run_cli("not toml [").returncode, 1)
 
     @unittest.skipUnless(shutil.which("containerd"), "containerd not installed")

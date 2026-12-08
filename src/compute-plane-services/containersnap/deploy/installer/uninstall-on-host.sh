@@ -49,11 +49,6 @@ fi
 bin_host="$H/usr/local/bin/containersnapd"
 unit_host="$H/etc/systemd/system/containersnapd.service"
 
-if host test -e /etc/containerd/containersnap-edits.json \
-        || host test -e /usr/local/bin/containersnap-activate; then
-    die "an earlier containersnap release (proxy snapshotter) is installed; revert it with that release:
-  docs/operate/containerd.md#from-an-earlier-release"
-fi
 if [ ! -f "$unit_host" ] && [ ! -f "$bin_host" ]; then
     log "containersnapd is not installed; nothing to do"
     exit 0
