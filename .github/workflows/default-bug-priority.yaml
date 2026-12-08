@@ -46,7 +46,14 @@ jobs:
 
           set_default() {
             local n="$1"
-            local has
+            local cur has
+            # Re-read the issue: the event payload or backfill list may be stale
+            # (e.g. retyped to Task or closed before this step runs).
+            cur=$(api "repos/${REPO}/issues/${n}" --jq '"\(.state)/\(.type.name // "")"')
+            if [ "${cur}" != "open/Bug" ]; then
+              echo "#${n}: no longer an open Bug (${cur}), skipping"
+              return
+            fi
             has=$(api "repos/${REPO}/issues/${n}/issue-field-values" \
               --jq "[.[] | select(.issue_field_id == ${PRIORITY_FIELD_ID})] | length")
             if [ "${has}" != "0" ]; then
@@ -63,8 +70,9 @@ jobs:
           if [ -n "${ISSUE}" ]; then
             set_default "${ISSUE}"
           elif [ "${BACKFILL}" = "true" ]; then
-            gh issue list -R "${REPO}" --state open --limit 1000 \
-              --search 'type:Bug' --json number --jq '.[].number' |
+            # REST list (paginated) rather than search, which caps at 1,000 results.
+            api --paginate "repos/${REPO}/issues?state=open&type=Bug&per_page=100" \
+              --jq '.[] | select(.pull_request == null) | .number' |
               while read -r n; do set_default "$n"; done
           else
             echo "Nothing to do (dispatch with backfill=true to backfill)."
